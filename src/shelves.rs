@@ -1,11 +1,13 @@
-//! What the owner keeps in a folder of the profile, one owner-only JSON file each, written
-//! atomically under the folder's lock: lead sessions (see [`crate::develop`]) and chat
-//! conversations (see [`crate::chats`]). At most [`Kind::most_at_hand`] are at hand; starting
+//! What the owner keeps in a folder of the profile, one owner-only JSON file each unless its kind
+//! keeps it otherwise (see [`Shelved::load`]: a chat conversation is a folder, see
+//! [`crate::chats`]), written atomically under the folder's lock: lead sessions (see
+//! [`crate::develop`]) and chat conversations. At most [`Kind::most_at_hand`] are at hand; starting
 //! one past that archives the one least recently active that isn't pinned, busy or held (into
 //! `archive`, at most [`Kind::most_archived`]), so none is dropped. A deleted one waits in
 //! `deleted` for [`Kind::undo_ms`], in case the owner undoes it; then it is removed, with the
 //! images sent with its messages (see [`Shelves::images`]), by the next change or
-//! [`Shelves::purge_deleted`].
+//! [`Shelves::purge_deleted`]. One that is full goes on in another (see
+//! [`Shelves::update_or_continue`]).
 
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -39,7 +41,88 @@ pub trait Shelved: Serialize + DeserializeOwned {
     /// The owner brought it back at `now_ms`: restored it from the archive, or undid its
     /// deletion.
     fn restored(&mut self, _now_ms: u64) {}
+    /// The one it goes on in, once full (see [`Shelves::update_or_continue`]).
+    fn continued_in(&self) -> Option<&str> {
+        None
+    }
+    /// It goes on in `next`, the one started when it was full.
+    fn continue_in(&mut self, _next: &str) {}
+
+    /// Reads the one with id `id` from folder `shelf` (a shelf's); none when it isn't there.
+    /// Each is one owner-only JSON file, `<id>.json`, unless its kind keeps it otherwise.
+    fn load(shelf: &Path, id: &str) -> Result<Option<Self>> {
+        read_json(&json_path(shelf, id))
+    }
+    /// Writes it in folder `shelf`, owner-only.
+    fn save(&mut self, shelf: &Path) -> Result<()> {
+        write_atomic_private(
+            &json_path(shelf, self.id()),
+            &serde_json::to_vec_pretty(self)?,
+        )
+    }
+    /// Moves it from folder `from` to folder `to`, as it is: written there first, so a failure
+    /// loses nothing.
+    fn shelve(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.save(to)?;
+        remove_file(&json_path(from, self.id()))?;
+        Ok(())
+    }
+    /// Removes the one with id `id` from folder `shelf`. Whether there was one.
+    fn unkeep(shelf: &Path, id: &str) -> Result<bool> {
+        remove_file(&json_path(shelf, id))
+    }
+    /// Whether the one with id `id` is in folder `shelf`.
+    fn is_kept(shelf: &Path, id: &str) -> bool {
+        json_path(shelf, id).exists()
+    }
+    /// The ids of those in folder `shelf`.
+    fn kept_ids(shelf: &Path) -> Result<Vec<String>> {
+        let entries = match std::fs::read_dir(shelf) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", shelf.display())),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json"))
+                && is_id(id)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
 }
+
+/// The file the one with id `id` is kept in, in folder `shelf`, as one JSON file.
+fn json_path(shelf: &Path, id: &str) -> PathBuf {
+    shelf.join(format!("{id}.json"))
+}
+
+/// Reads the JSON file at `path`; none when there is none.
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("parsing {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Removes the file at `path`. Whether there was one.
+fn remove_file(path: &Path) -> Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
+    }
+}
+
+/// The most of those gone on in, one after another, that a change follows (see
+/// [`Shelves::update_or_continue`]).
+const MOST_GONE_ON: usize = 100;
 
 /// What a kind of kept thing is called, and how many of it are kept.
 #[derive(Debug)]
@@ -177,69 +260,43 @@ impl<T: Shelved> Shelves<T> {
         }
     }
 
-    fn path_in(&self, shelf: Shelf, id: &str) -> Result<PathBuf> {
+    /// `id`, from `shelf`; none when it isn't there.
+    fn load(&self, shelf: Shelf, id: &str) -> Result<Option<T>> {
         self.check_id(id)?;
-        Ok(self.shelf_dir(shelf).join(format!("{id}.json")))
+        T::load(&self.shelf_dir(shelf), id)
     }
 
-    fn read(path: &Path) -> Result<Option<T>> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .with_context(|| format!("parsing {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
-    }
-
-    fn write_in(&self, shelf: Shelf, item: &T) -> Result<()> {
-        let path = self.path_in(shelf, item.id())?;
+    fn write_in(&self, shelf: Shelf, item: &mut T) -> Result<()> {
+        self.check_id(item.id())?;
+        let dir = self.shelf_dir(shelf);
         if shelf != Shelf::Hand {
-            let dir = self.shelf_dir(shelf);
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        write_atomic_private(&path, &serde_json::to_vec_pretty(item)?)
+        item.save(&dir)
     }
 
-    fn remove(path: &Path) -> Result<bool> {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("deleting {}", path.display())),
-        }
+    /// Removes `id` from `shelf`. Whether it was there.
+    fn remove(&self, shelf: Shelf, id: &str) -> Result<bool> {
+        self.check_id(id)?;
+        T::unkeep(&self.shelf_dir(shelf), id)
     }
 
-    /// Moves `item` from shelf `from` to shelf `to`: written there first, so a failure loses
-    /// nothing.
-    fn shelve(&self, from: Shelf, to: Shelf, item: &T) -> Result<()> {
-        self.write_in(to, item)?;
-        Self::remove(&self.path_in(from, item.id())?)?;
-        Ok(())
+    /// Moves `item` from shelf `from` to shelf `to`: a failure loses nothing.
+    fn shelve(&self, from: Shelf, to: Shelf, item: &mut T) -> Result<()> {
+        self.check_id(item.id())?;
+        let dir = self.shelf_dir(to);
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        item.shelve(&self.shelf_dir(from), &dir)
     }
 
-    /// The ids of those at hand, from their files' names.
+    /// The ids of those at hand.
     pub fn ids(&self) -> Result<Vec<String>> {
         self.ids_in(Shelf::Hand)
     }
 
-    /// The ids of those on `shelf`, from their files' names.
+    /// The ids of those on `shelf`.
     fn ids_in(&self, shelf: Shelf) -> Result<Vec<String>> {
-        let dir = self.shelf_dir(shelf);
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-        };
-        let mut ids = Vec::new();
-        for entry in entries {
-            let name = entry?.file_name();
-            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json"))
-                && is_id(id)
-            {
-                ids.push(id.to_owned());
-            }
-        }
-        Ok(ids)
+        T::kept_ids(&self.shelf_dir(shelf))
     }
 
     /// Those at hand, the latest changed first. A file that can't be read is left out.
@@ -256,7 +313,7 @@ impl<T: Shelved> Shelves<T> {
         let mut items: Vec<T> = self
             .ids_in(shelf)?
             .iter()
-            .filter_map(|id| Self::read(&self.path_in(shelf, id).ok()?).ok().flatten())
+            .filter_map(|id| self.load(shelf, id).ok().flatten())
             .collect();
         items.sort_by(|a, b| b.updated_ms().cmp(&a.updated_ms()).then(b.id().cmp(a.id())));
         Ok(items)
@@ -264,10 +321,19 @@ impl<T: Shelved> Shelves<T> {
 
     /// `id`, at hand or archived.
     pub fn get(&self, id: &str) -> Result<Option<T>> {
-        match Self::read(&self.path_in(Shelf::Hand, id)?)? {
+        match self.load(Shelf::Hand, id)? {
             Some(item) => Ok(Some(item)),
-            None => Self::read(&self.path_in(Shelf::Archive, id)?),
+            None => self.load(Shelf::Archive, id),
         }
+    }
+
+    /// The folder of the shelf `id` is on, at hand or archived; none when it is on neither.
+    pub fn shelf_of(&self, id: &str) -> Result<Option<PathBuf>> {
+        self.check_id(id)?;
+        Ok([Shelf::Hand, Shelf::Archive]
+            .into_iter()
+            .map(|shelf| self.shelf_dir(shelf))
+            .find(|dir| T::is_kept(dir, id)))
     }
 
     /// Starts one, which `make` makes with its new id. When [`Kind::most_at_hand`] are at
@@ -283,8 +349,8 @@ impl<T: Shelved> Shelves<T> {
         let _lock = self.lock()?;
         self.purge(now_ms)?;
         let archived = self.make_room(&busy, now_ms)?;
-        let item = make(self.unused_id()?);
-        self.write_in(Shelf::Hand, &item)?;
+        let mut item = make(self.unused_id()?);
+        self.write_in(Shelf::Hand, &mut item)?;
         Ok((item, archived))
     }
 
@@ -300,12 +366,10 @@ impl<T: Shelved> Shelves<T> {
 
     /// Whether `id` is kept on any shelf.
     fn exists(&self, id: &str) -> Result<bool> {
-        for shelf in [Shelf::Hand, Shelf::Archive, Shelf::Deleted] {
-            if self.path_in(shelf, id)?.exists() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.check_id(id)?;
+        Ok([Shelf::Hand, Shelf::Archive, Shelf::Deleted]
+            .into_iter()
+            .any(|shelf| T::is_kept(&self.shelf_dir(shelf), id)))
     }
 
     /// Whether one could be started now, as [`Shelves::start`] would make room for it;
@@ -334,11 +398,7 @@ impl<T: Shelved> Shelves<T> {
         }
         let oldest = ids
             .iter()
-            .filter_map(|id| {
-                Self::read(&self.path_in(Shelf::Hand, id).ok()?)
-                    .ok()
-                    .flatten()
-            })
+            .filter_map(|id| self.load(Shelf::Hand, id).ok().flatten())
             .filter(|item| !item.pinned() && item.held().is_none() && !busy(item.id()))
             .min_by(|a, b| (a.last_activity_ms(), a.id()).cmp(&(b.last_activity_ms(), b.id())));
         match oldest {
@@ -360,7 +420,7 @@ impl<T: Shelved> Shelves<T> {
             return Ok(None);
         };
         oldest.set_archived_ms(Some(now_ms));
-        self.shelve(Shelf::Hand, Shelf::Archive, &oldest)?;
+        self.shelve(Shelf::Hand, Shelf::Archive, &mut oldest)?;
         self.tell(oldest.id(), Moved::ArchivedForRoom);
         Ok(Some(oldest.id().to_owned()))
     }
@@ -371,8 +431,8 @@ impl<T: Shelved> Shelves<T> {
     fn purge(&self, now_ms: u64) -> Result<Option<u64>> {
         let mut next: Option<u64> = None;
         for id in self.ids_in(Shelf::Deleted)? {
-            let path = self.path_in(Shelf::Deleted, &id)?;
-            let deleted = Self::read(&path)
+            let deleted = self
+                .load(Shelf::Deleted, &id)
                 .ok()
                 .flatten()
                 .and_then(|s| s.deleted_ms());
@@ -383,7 +443,7 @@ impl<T: Shelved> Shelves<T> {
                 _ => {
                     // Its images first: should that fail, it is still there to purge.
                     self.images(&id)?.remove_all()?;
-                    if Self::remove(&path)? {
+                    if self.remove(Shelf::Deleted, &id)? {
                         self.tell(&id, Moved::Purged);
                     }
                 }
@@ -410,9 +470,9 @@ impl<T: Shelved> Shelves<T> {
         let _lock = self.lock()?;
         self.purge(now_ms)?;
         for shelf in [Shelf::Hand, Shelf::Archive] {
-            if let Some(mut item) = Self::read(&self.path_in(shelf, id)?)? {
+            if let Some(mut item) = self.load(shelf, id)? {
                 item.set_deleted_ms(Some(now_ms));
-                self.shelve(shelf, Shelf::Deleted, &item)?;
+                self.shelve(shelf, Shelf::Deleted, &mut item)?;
                 return Ok(true);
             }
         }
@@ -429,7 +489,7 @@ impl<T: Shelved> Shelves<T> {
             for mut item in self.read_all(shelf)? {
                 if due(&item) {
                     item.set_deleted_ms(Some(now_ms));
-                    self.shelve(shelf, Shelf::Deleted, &item)?;
+                    self.shelve(shelf, Shelf::Deleted, &mut item)?;
                     deleted.push(item.id().to_owned());
                 }
             }
@@ -462,7 +522,7 @@ impl<T: Shelved> Shelves<T> {
         self.check_id(id)?;
         let _lock = self.lock()?;
         self.purge(now_ms)?;
-        let Some(mut item) = Self::read(&self.path_in(Shelf::Deleted, id)?)? else {
+        let Some(mut item) = self.load(Shelf::Deleted, id)? else {
             return Ok(None);
         };
         item.set_deleted_ms(None);
@@ -473,7 +533,7 @@ impl<T: Shelved> Shelves<T> {
         } else {
             (Shelf::Hand, self.make_room(&busy, now_ms)?)
         };
-        self.shelve(Shelf::Deleted, shelf, &item)?;
+        self.shelve(Shelf::Deleted, shelf, &mut item)?;
         Ok(Some((item, archived)))
     }
 
@@ -494,8 +554,8 @@ impl<T: Shelved> Shelves<T> {
         } else {
             (Shelf::Archive, Shelf::Hand)
         };
-        let Some(mut item) = Self::read(&self.path_in(from, id)?)? else {
-            if Self::read(&self.path_in(to, id)?)?.is_some() {
+        let Some(mut item) = self.load(from, id)? else {
+            if self.load(to, id)?.is_some() {
                 bail!(
                     "this {} {} archived",
                     self.kind.one,
@@ -519,7 +579,7 @@ impl<T: Shelved> Shelves<T> {
             item.restored(now_ms);
             self.make_room(&busy, now_ms)?
         };
-        self.shelve(from, to, &item)?;
+        self.shelve(from, to, &mut item)?;
         Ok(Some((item, other)))
     }
 
@@ -559,13 +619,13 @@ impl<T: Shelved> Shelves<T> {
         id: &str,
         change: impl FnOnce(&mut T) -> Result<V>,
     ) -> Result<Option<(T, V)>> {
-        let path = self.path_in(Shelf::Hand, id)?;
+        self.check_id(id)?;
         let _lock = self.lock()?;
-        let Some(mut item) = Self::read(&path)? else {
+        let Some(mut item) = self.load(Shelf::Hand, id)? else {
             return Ok(None);
         };
         let value = change(&mut item)?;
-        self.write_in(Shelf::Hand, &item)?;
+        self.write_in(Shelf::Hand, &mut item)?;
         Ok(Some((item, value)))
     }
 
@@ -578,24 +638,96 @@ impl<T: Shelved> Shelves<T> {
         self.check_id(id)?;
         let _lock = self.lock()?;
         for shelf in [Shelf::Hand, Shelf::Archive] {
-            if let Some(mut item) = Self::read(&self.path_in(shelf, id)?)? {
+            if let Some(mut item) = self.load(shelf, id)? {
                 let value = change(&mut item)?;
-                self.write_in(shelf, &item)?;
+                self.write_in(shelf, &mut item)?;
                 return Ok(Some((item, value)));
             }
         }
         Ok(None)
     }
 
+    /// Changes `id`, at hand, with `change` under the lock, and saves it unless `change` fails,
+    /// as [`Shelves::update`] does; but when it is `full`, `change` goes to the one it goes on
+    /// in ([`Shelved::continued_in`]) when that is at hand and not full, and so on, else to a
+    /// new one `make` makes from the last of them, which then goes on in it (making room for it
+    /// as [`Shelves::start`] does). Returns the one changed, what `change` returned, and the id
+    /// of another one archived to make room; none if there is no such one at hand.
+    pub fn update_or_continue<V>(
+        &self,
+        id: &str,
+        full: impl Fn(&T) -> bool,
+        make: impl FnOnce(String, &T) -> T,
+        change: impl FnOnce(&mut T) -> Result<V>,
+        now_ms: u64,
+        busy: impl Fn(&str) -> bool,
+    ) -> Result<Option<(T, V, Option<String>)>> {
+        self.check_id(id)?;
+        let _lock = self.lock()?;
+        let Some(mut item) = self.load(Shelf::Hand, id)? else {
+            return Ok(None);
+        };
+        for _ in 0..MOST_GONE_ON {
+            if !full(&item) {
+                break;
+            }
+            let Some(next) = item.continued_in().filter(|next| is_id(next)) else {
+                break;
+            };
+            match self.load(Shelf::Hand, next)? {
+                Some(next) => item = next,
+                None => break,
+            }
+        }
+        if !full(&item) {
+            let value = change(&mut item)?;
+            self.write_in(Shelf::Hand, &mut item)?;
+            return Ok(Some((item, value, None)));
+        }
+        self.purge(now_ms)?;
+        let from = item.id().to_owned();
+        let gone_on = self.go_on(&from, |id| make(id, &item), change, now_ms, &busy)?;
+        Ok(Some(gone_on))
+    }
+
+    /// Under the lock: a new one at hand, which `make` makes with its new id and `change`
+    /// changes, goes on from `from`, which then goes on in it, wherever it is now (making room
+    /// may have archived it). Returns it, what `change` returned, and the id of another one
+    /// archived to make room.
+    fn go_on<V>(
+        &self,
+        from: &str,
+        make: impl FnOnce(String) -> T,
+        change: impl FnOnce(&mut T) -> Result<V>,
+        now_ms: u64,
+        busy: &dyn Fn(&str) -> bool,
+    ) -> Result<(T, V, Option<String>)> {
+        let archived = self.make_room(busy, now_ms)?;
+        let mut item = make(self.unused_id()?);
+        let value = change(&mut item)?;
+        self.write_in(Shelf::Hand, &mut item)?;
+        for shelf in [Shelf::Hand, Shelf::Archive] {
+            if let Some(mut old) = self.load(shelf, from)? {
+                old.continue_in(item.id());
+                self.write_in(shelf, &mut old)?;
+                break;
+            }
+        }
+        Ok((item, value, archived))
+    }
+
     /// Under the lock: changes with `change` the latest active of those at hand that
     /// `matches`, else of those archived, else a new one `make` makes (making room for it as
     /// [`Shelves::start`] does), and saves it unless `change` fails. One found archived comes
     /// back at hand when room can be made for it, and stays archived, changed, when it can't.
-    /// Returns it, what `change` returned, and the id of another one archived to make room.
+    /// One found `full` isn't changed: a new one `make` makes from it goes on from it, as
+    /// [`Shelves::update_or_continue`] has it. Returns the one changed, what `change` returned,
+    /// and the id of another one archived to make room.
     pub fn change_or_start<V>(
         &self,
         matches: impl Fn(&T) -> bool,
-        make: impl FnOnce(String) -> T,
+        full: impl Fn(&T) -> bool,
+        make: impl FnOnce(String, Option<&T>) -> T,
         change: impl FnOnce(&mut T) -> Result<V>,
         now_ms: u64,
         busy: impl Fn(&str) -> bool,
@@ -611,27 +743,31 @@ impl<T: Shelved> Shelves<T> {
             let Some(mut item) = found else {
                 continue;
             };
+            if full(&item) {
+                let from = item.id().to_owned();
+                return self.go_on(&from, |id| make(id, Some(&item)), change, now_ms, &busy);
+            }
             let value = change(&mut item)?;
             if shelf == Shelf::Hand {
-                self.write_in(Shelf::Hand, &item)?;
+                self.write_in(Shelf::Hand, &mut item)?;
                 return Ok((item, value, None));
             }
             return match self.make_room(&busy, now_ms) {
                 Ok(archived) => {
                     item.set_archived_ms(None);
-                    self.shelve(Shelf::Archive, Shelf::Hand, &item)?;
+                    self.shelve(Shelf::Archive, Shelf::Hand, &mut item)?;
                     Ok((item, value, archived))
                 }
                 Err(_) => {
-                    self.write_in(Shelf::Archive, &item)?;
+                    self.write_in(Shelf::Archive, &mut item)?;
                     Ok((item, value, None))
                 }
             };
         }
         let archived = self.make_room(&busy, now_ms)?;
-        let mut item = make(self.unused_id()?);
+        let mut item = make(self.unused_id()?, None);
         let value = change(&mut item)?;
-        self.write_in(Shelf::Hand, &item)?;
+        self.write_in(Shelf::Hand, &mut item)?;
         Ok((item, value, archived))
     }
 }

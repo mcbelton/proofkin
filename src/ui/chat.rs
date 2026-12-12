@@ -22,11 +22,13 @@ use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 
 use super::chats::Ask;
 use super::{
-    ApiError, AppState, Shared, TaskBody, TaskControl, bad_request, now_ms, page_keep_alive,
-    page_stream, standalone_task, start_task_with,
+    ApiError, AppState, Shared, TaskBody, TaskControl, bad_request, internal, now_ms,
+    page_keep_alive, page_stream, standalone_task, start_task_with,
 };
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
 use crate::chat_context;
+use crate::chats::context::{Budget, Extras, Pack, Responder};
+use crate::chats::receipts::Receipt;
 use crate::llm::Provider;
 use crate::workiq::client::{Progress as WorkIqProgress, ProgressSink};
 use crate::workiq::content::Source;
@@ -243,6 +245,10 @@ pub(super) struct AskBody {
     attachments: crate::attachments::Attachments,
     /// The task of the question this one asks again, from **Ask again** in Tasks (#1808).
     repeats: Option<u64>,
+    /// The question's id, a ULID the page makes (see [`crate::chats::check_message_id`]): a
+    /// retry or a second tab sending it again doesn't ask it twice. One is made when it is left
+    /// out.
+    question_id: Option<String>,
 }
 
 /// What a question sent through Chat asked, as its task keeps it, so Tasks can ask it again
@@ -353,11 +359,12 @@ enum Going {
 }
 
 /// Direct Microsoft 365 responders bypass the model, peer dispatch and context lookup.
-/// Model responders never get the conversation it is asked in: this agent's gets the question
-/// alone, and a peer's agent the question with only the turns that peer answered there, unless
-/// the owner turned that off for it on the allowlist (#2061, see
-/// [`crate::chats::Conversation::follow_up`]). A worker may grant its owner Work IQ tools on the
-/// serving side, not from anything in the request.
+/// Model responders never get the conversation it is asked in whole: the context engine gives
+/// this agent's model the turns its label policy allows, and a peer's agent only the turns that
+/// peer answered there, unless the owner turned that off for it on the allowlist (#2061), the
+/// latest of them within the responder's token budget (see [`crate::chats::context`]). A
+/// worker may grant its owner Work IQ tools on the serving side, not from anything in the
+/// request.
 /// The question and its answer are kept in their conversation (see [`super::chats`]), which
 /// the reply names (`conversation`, and `archived_conversation` when another was archived to
 /// make room for a new one).
@@ -387,15 +394,9 @@ pub(super) async fn ask(
         }
         Some(Going::Kept(id)) => Some(super::chats::open(&app, id)?),
     };
+    let question_id = super::chats::question_id(body.question_id.as_deref())?;
+    let claim = super::chats::claim(&app, &question_id, going_on.as_ref())?;
     let responder = chat_responder(&body.target)?;
-    // A follow-up to a peer's agent carries the turns that peer answered in the conversation,
-    // and says what was withheld (#2061), unless the owner turned that off for it.
-    let earlier = match (&going_on, responder) {
-        (Some(conversation), Some(peer)) if app.agent.follow_ups_carry_turns(&peer) => {
-            Some(conversation.follow_up(&body.target))
-        }
-        _ => None,
-    };
     let provider = body
         .provider
         .ok_or_else(|| bad_request("Choose a model responder."))?;
@@ -422,6 +423,48 @@ pub(super) async fn ask(
     }
     // Read here before anything is sent: only the responder's runner gets them (#1840).
     let attached = super::tasks::gather(&app, std::mem::take(&mut body.attachments)).await?;
+    // What a question asked in a conversation carries of it, as the context engine decides
+    // (#2064): this agent's model, the turns its label policy allows; a peer's agent, the
+    // turns it answered, unless the owner turned that off for it (#2061). Its attachments go
+    // in the same prompt, so the context leaves them their room. Every ask's pack is kept as
+    // its answer's receipt; only a follow-up's goes as its prompt.
+    let window = match responder {
+        None => crate::chats::context::window(
+            &app.agent.models(),
+            &app.agent.listed(),
+            provider,
+            body.model.as_deref(),
+        ),
+        Some(peer) => app
+            .agent
+            .peers()
+            .into_iter()
+            .find(|p| p.id == peer)
+            .and_then(|p| {
+                let model = body.model.as_deref();
+                crate::chats::context::window(&p.models, &p.offers, provider, model)
+            }),
+    };
+    let budget = context_budget(window, context_cap(&app)?, &attached);
+    let labels = crate::workiq::content::Audience::Local;
+    let to = match responder {
+        None => Responder::Model { labels: &labels },
+        Some(_) => Responder::Peer { key: &body.target },
+    };
+    let carries = responder.is_none_or(|peer| app.agent.follow_ups_carry_turns(&peer));
+    let pack = match &going_on {
+        Some(conversation) if carries => context_of(conversation, &to, &body.prompt, budget),
+        Some(conversation) => conversation.pack_without_turns(&to, body.prompt.trim(), budget),
+        None => crate::chats::context::pack(
+            &Default::default(),
+            to.voice(),
+            Some(body.prompt.trim()),
+            budget,
+            &Extras::default(),
+        ),
+    };
+    let receipt = Receipt::of(&pack, &body.prompt, &attached);
+    let earlier = (going_on.is_some() && carries).then_some(pack);
     let target = body.target.clone();
     let images = body.images.clone();
     let kept = attached.clone();
@@ -451,10 +494,12 @@ pub(super) async fn ask(
     // so may any responder given an attachment that holds some (#1840).
     let m365 = responder.is_some_and(|peer| app.agent.chat_workiq_peers().contains(&peer))
         || !crate::attachments::labels(&kept).is_empty();
+    let answer = crate::chats::new_message_id(u64::try_from(now_ms()).unwrap_or(u64::MAX));
     let (conversation, archived) = super::chats::keep_question(
         &app,
         going_on.as_ref(),
         Ask {
+            id: claim.id(),
             target: &target,
             name: task.target.clone(),
             question: &task.prompt,
@@ -462,8 +507,11 @@ pub(super) async fn ask(
             images: &images,
             attached: &kept,
             m365,
+            answer: &answer,
+            receipt,
         },
     );
+    claim.kept(conversation.as_deref(), task.id);
     let hits = if lookup {
         app.agent
             .lookup_chat_context(&task.prompt, responder, previewed.as_deref())
@@ -501,6 +549,35 @@ pub(super) struct WorkIqAnswer {
     pub(super) withheld: usize,
 }
 
+/// The owner's limit on a question's context, in tokens (see
+/// [`crate::chats::Settings::context_cap`]).
+fn context_cap(app: &AppState) -> Result<u32, ApiError> {
+    let store = crate::chats::Conversations::of(&app.info.profile);
+    Ok(store.settings().map_err(internal)?.context_cap())
+}
+
+/// The budget of the context of a question with `attached` to a responder whose model window
+/// is `window` (none: not known), within the owner's limit `cap`: what is left beside its
+/// attachments, which go in the same prompt (see [`crate::attachments::with_prompt`]).
+fn context_budget(
+    window: Option<u64>,
+    cap: u32,
+    attached: &[crate::attachments::AttachedText],
+) -> Budget {
+    Budget::of(window, cap).beside(&crate::attachments::with_prompt("", attached))
+}
+
+/// What `responder` gets for `question` asked in `conversation`: the context engine's pack,
+/// within `budget` (see [`context_budget`]).
+fn context_of(
+    conversation: &crate::chats::Conversation,
+    responder: &Responder<'_>,
+    question: &str,
+    budget: Budget,
+) -> Pack {
+    conversation.pack(responder, question.trim(), budget, &Extras::default())
+}
+
 /// How long a new ask waits for the one before it to end, as when it was just stopped.
 const ASK_LOCK_WAIT: Duration = Duration::from_secs(2);
 
@@ -514,7 +591,8 @@ pub(super) fn workiq_stopped(shared: &Shared, by: &str) -> String {
 /// while it answers updates the task over the page's live stream; `DELETE /api/tasks/{id}`
 /// stops it. The question and how it ended are kept in its conversation, and only the turns
 /// that responder answered there for the same Work IQ account go back to Work IQ as context
-/// (see [`crate::chats::Conversation::workiq_turns`]), however long ago they were asked.
+/// (see [`crate::chats::context`]), the latest of them within its token budget, however long
+/// ago they were asked.
 async fn ask_workiq(
     app: &AppState,
     body: AskBody,
@@ -559,12 +637,21 @@ async fn ask_workiq(
              conversation.",
         ));
     }
-    let earlier = going_on
+    let question_id = super::chats::question_id(body.question_id.as_deref())?;
+    let claim = super::chats::claim(app, &question_id, going_on.as_ref())?;
+    let budget = Budget::of(None, context_cap(app)?);
+    let responder = Responder::WorkIq {
+        target: &body.target,
+        account: &key,
+    };
+    let seen = going_on
         .as_ref()
-        .map(|c| c.workiq_turns(&body.target, &key))
+        .map(|c| c.seen_by(&responder))
         .unwrap_or_default();
     let mut thread =
-        Conversation::resume(&holder, account, agent.as_deref(), earlier).map_err(failed)?;
+        Conversation::resume(&holder, account, agent.as_deref(), &seen, budget).map_err(failed)?;
+    let receipt = Receipt::of(&thread.pack(), &prompt, &[]);
+    let answer_id = crate::chats::new_message_id(u64::try_from(now_ms()).unwrap_or(u64::MAX));
     if going_on.is_none() {
         super::chats::check_room(app)?;
     }
@@ -584,6 +671,7 @@ async fn ask_workiq(
         app,
         going_on.as_ref(),
         Ask {
+            id: claim.id(),
             target: &target,
             name,
             question: &prompt,
@@ -591,8 +679,11 @@ async fn ask_workiq(
             images: &[],
             attached: &[],
             m365: true,
+            answer: &answer_id,
+            receipt,
         },
     );
+    claim.kept(conversation.as_deref(), id);
 
     let shared = app.clone();
     let kept_in = conversation.clone();
@@ -617,7 +708,7 @@ async fn ask_workiq(
                     at,
                 ),
             };
-            super::chats::keep_answer(&shared, conversation, kept);
+            super::chats::keep_answer(&shared, conversation, kept.with_id(&answer_id));
         }
         drop(asking);
         shared.running.lock().unwrap().remove(&id);
@@ -728,6 +819,48 @@ mod tests {
         }
     }
 
+    /// #2064: a question's attachments go in the same prompt as its context, after it, so the
+    /// context's budget leaves them their room: the prompt its responder gets, attachments and
+    /// all, stays within the model window less the room for its answer and instructions.
+    /// Without attachments, the context has the whole budget.
+    #[test]
+    fn a_questions_context_leaves_its_attachments_their_room_in_the_window() {
+        use crate::attachments::{AttachedText, Source};
+        use crate::chats::{Conversations, Message, With, context};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Conversations::in_dir(dir.path().join("chats"), dir.path().join("audit.jsonl"));
+        let peer = "7".repeat(64);
+        let with = || With::Ask {
+            target: peer.clone(),
+            name: "a peer".to_owned(),
+        };
+        let (mut kept, _) = store.start(with(), 1, |_| false).unwrap();
+        let id = kept.id.clone();
+        for task in 1..=40 {
+            let question = Message::question(&format!("q-{task}?"), task, task);
+            store.ask(&id, with(), question, &[]).unwrap().unwrap();
+            let answer = Message::answer(&peer, &"x".repeat(2_000), task, task);
+            kept = store.answered(&id, answer).unwrap().unwrap().0;
+        }
+        let (window, cap) = (Some(32_000), context::DEFAULT_CAP);
+        let whole = Budget::of(window, cap);
+        assert_eq!(context_budget(window, cap, &[]), whole);
+
+        let attached = [AttachedText::new(
+            Source::Document,
+            "plan.md",
+            &"The plan holds 500 photos. ".repeat(1_100),
+        )];
+        let budget = context_budget(window, cap, &attached);
+        assert!(budget.tokens + 7_000 <= whole.tokens, "{budget:?}");
+        let pack = context_of(&kept, &Responder::Peer { key: &peer }, "Next?", budget);
+        assert_eq!(pack.rung, context::Rung::LeftOut);
+        let prompt = crate::attachments::with_prompt(&pack.prompt, &attached);
+        let tokens = (prompt.chars().count() as u64).div_ceil(4);
+        assert!(tokens <= whole.tokens, "{tokens} > {}", whole.tokens);
+    }
+
     /// The private chat's live stream tells a page too slow to keep up to read the history
     /// again, goes on, and ends once its channel closes rather than trying it again (#855),
     /// with the `reopen` that tells the page to open it again (#1080).
@@ -828,9 +961,22 @@ mod tests {
 
     /// Asks `prompt` of this agent through Chat: the reply, or the refusal's status and body.
     async fn ask_here(app: &AppState, prompt: &str) -> Result<Value, (u16, Value)> {
-        let body = json!({
+        ask_in(app, prompt, None).await
+    }
+
+    /// Asks `prompt` of this agent through Chat, going on in conversation `conversation` when
+    /// given: the reply, or the refusal's status and body.
+    async fn ask_in(
+        app: &AppState,
+        prompt: &str,
+        conversation: Option<&str>,
+    ) -> Result<Value, (u16, Value)> {
+        let mut body = json!({
             "target": "local", "provider": "copilot", "prompt": prompt, "lookup_context": false,
         });
+        if let Some(conversation) = conversation {
+            body["conversation"] = json!(conversation);
+        }
         let body = serde_json::from_value(body).unwrap();
         match ask(State(app.clone()), Ok(Json(body))).await {
             Ok(reply) => {
@@ -861,24 +1007,25 @@ mod tests {
         (task.status, task.output.clone())
     }
 
-    /// An agent with the web UI that its sign-in service runs, answering chat questions itself
-    /// with `answers` (#1800), its page's state and its profile. It is answering [`HELD`], task
-    /// `id`, when `proofkin --upgrade` asks it to restart, and the restart waits for it, as its
-    /// status says.
-    async fn restart_waiting_on_a_question(
+    /// An agent with the web UI, answering chat questions itself with `answers` (#1800), its
+    /// page's state and its profile; when `service`, its sign-in service runs it.
+    async fn answering_agent(
         root: &std::path::Path,
         answers: Arc<Answers>,
-    ) -> (crate::agent::Agent, AppState, crate::profile::Profile, u64) {
+        service: bool,
+    ) -> (crate::agent::Agent, AppState, crate::profile::Profile) {
         use crate::agent::{Agent, AgentConfig, Network};
         let profile = crate::profile::Profile::open_in(root, "boss").unwrap();
         profile.save().unwrap();
-        let service = json!({ "args": [], "working_dir": root });
-        std::fs::write(profile.dir.join("service.json"), service.to_string()).unwrap();
         let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        if service {
+            let service = json!({ "args": [], "working_dir": root });
+            std::fs::write(profile.dir.join("service.json"), service.to_string()).unwrap();
+            config.upgrade_profile = Some(profile.clone());
+            config.service = true;
+        }
         config.network = Network::Local;
         config.bind = Some("127.0.0.1:0".parse().unwrap());
-        config.upgrade_profile = Some(profile.clone());
-        config.service = true;
         let (agent, events) = Agent::bind(config).await.unwrap();
         let info = super::super::UiInfo {
             profile: profile.clone(),
@@ -894,12 +1041,23 @@ mod tests {
             agent.clone(),
             events,
             info,
-            Some(answers.clone()),
+            Some(answers),
             "127.0.0.1:0".parse().unwrap(),
         )
         .await
         .unwrap();
-        let app = server.shared.clone();
+        (agent, server.shared.clone(), profile)
+    }
+
+    /// An agent with the web UI that its sign-in service runs, answering chat questions itself
+    /// with `answers` (#1800), its page's state and its profile. It is answering [`HELD`], task
+    /// `id`, when `proofkin --upgrade` asks it to restart, and the restart waits for it, as its
+    /// status says.
+    async fn restart_waiting_on_a_question(
+        root: &std::path::Path,
+        answers: Arc<Answers>,
+    ) -> (crate::agent::Agent, AppState, crate::profile::Profile, u64) {
+        let (agent, app, profile) = answering_agent(root, answers.clone(), true).await;
         let asked = ask_here(&app, HELD).await.expect("the question is asked");
         let id = asked["id"].as_u64().unwrap();
         until("the question is being answered", || {
@@ -997,6 +1155,190 @@ mod tests {
             answers.stopped.lock().unwrap().is_empty(),
             "nothing cut short"
         );
+        agent.shutdown().await;
+    }
+
+    /// The body of `response`, as JSON.
+    async fn body_of(response: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// #2064, part 3: each ask appends one receipt to its conversation's `receipts.jsonl`,
+    /// naming its answer and question by their ids, with what the context engine used and
+    /// withheld, and why, the tokens of each part and the budget, and none of the messages'
+    /// text. The page gets each answer's receipt with its history page, and by the answer's id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_ask_keeps_one_receipt_of_what_its_context_used_and_withheld_without_text() {
+        use crate::chats::context::{BudgetFrom, Part, Rung, Why};
+        use crate::chats::{Conversations, Role};
+
+        let root = tempfile::tempdir().unwrap();
+        let answers = Arc::new(Answers::default());
+        let (agent, app, profile) = answering_agent(root.path(), answers, false).await;
+        let store = Conversations::of(&profile);
+        store
+            .change_settings(json!({ "context_tokens": crate::chats::context::MIN_CAP }))
+            .unwrap();
+        // The first turn alone takes more than the context's limit.
+        let long = format!("Describe the Osprey plan {}", "in detail ".repeat(500));
+        let asks = [
+            long.as_str(),
+            "Who leads Osprey?",
+            "When does Osprey launch?",
+        ];
+        let mut conversation: Option<String> = None;
+        for (at, prompt) in asks.iter().enumerate() {
+            let asked = ask_in(&app, prompt, conversation.as_deref()).await.unwrap();
+            let id = asked["conversation"].as_str().unwrap().to_owned();
+            until("the answer is kept", || {
+                store.get(&id).unwrap().unwrap().messages.len() == 2 * (at + 1)
+            })
+            .await;
+            conversation = Some(id);
+        }
+        let id = conversation.unwrap();
+        let kept = store.get(&id).unwrap().unwrap();
+        let ids = |at: usize| {
+            vec![
+                kept.messages[at].id.clone(),
+                kept.messages[at + 1].id.clone(),
+            ]
+        };
+        assert!(
+            kept.messages
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .all(|m| m.role == Role::Answer)
+        );
+
+        let receipts = store.receipts(&id).unwrap();
+        assert_eq!(receipts.len(), asks.len(), "one receipt for each ask");
+        for (at, receipt) in receipts.iter().enumerate() {
+            assert_eq!(receipt.question, kept.messages[2 * at].id);
+            assert_eq!(receipt.answer, kept.messages[2 * at + 1].id);
+            assert_eq!(Some(receipt.task), kept.messages[2 * at].task);
+            assert_eq!(
+                receipt.budget.tokens,
+                u64::from(crate::chats::context::MIN_CAP)
+            );
+            assert_eq!(receipt.budget.from, BudgetFrom::Cap);
+            assert!(receipt.tokens.question > 0, "{receipt:?}");
+        }
+        // A new conversation's first question has no context.
+        assert_eq!(receipts[0].rung, Rung::Whole);
+        assert!(receipts[0].used.is_empty() && receipts[0].withheld.is_empty());
+        assert_eq!(receipts[0].tokens.context, 0);
+        // The long first turn doesn't fit: the second question goes alone.
+        assert_eq!(receipts[1].rung, Rung::QuestionOnly);
+        assert!(receipts[1].used.is_empty());
+        let room = |receipt: &Receipt| -> Vec<(Vec<String>, Why)> {
+            receipt
+                .withheld
+                .iter()
+                .map(|left| (left.ids.clone(), left.why.clone()))
+                .collect()
+        };
+        assert_eq!(room(&receipts[1]), [(ids(0), Why::Room)]);
+        // The third carries the second turn whole and leaves the first out for room.
+        assert_eq!(receipts[2].rung, Rung::LeftOut);
+        let used: Vec<_> = receipts[2]
+            .used
+            .iter()
+            .map(|u| (u.part, u.ids.clone()))
+            .collect();
+        assert_eq!(used, [(Part::Turn, ids(2))]);
+        assert!(receipts[2].used[0].tokens > 0);
+        assert!(receipts[2].tokens.context > 0);
+        assert_eq!(room(&receipts[2]), [(ids(0), Why::Room)]);
+
+        let file =
+            std::fs::read_to_string(profile.dir.join("chats").join(&id).join("receipts.jsonl"))
+                .unwrap();
+        assert_eq!(file.lines().count(), asks.len());
+        for text in ["Osprey", "in detail", "echo"] {
+            assert!(!file.contains(text), "{text:?} is in a receipt: {file}");
+        }
+
+        // With the history page: each answer with its receipt; questions without one.
+        let page = super::super::chats::get(
+            State(app.clone()),
+            axum::extract::Path(id.clone()),
+            axum::extract::Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let page = body_of(page).await;
+        let messages = page["messages"].as_array().unwrap();
+        for (at, receipt) in receipts.iter().enumerate() {
+            assert_eq!(messages[2 * at + 1]["receipt"], json!(receipt));
+            assert!(messages[2 * at].get("receipt").is_none());
+        }
+
+        // By the answer's id.
+        let by_id = |answer: String| {
+            super::super::chats::receipt(
+                State(app.clone()),
+                axum::extract::Path((id.clone(), answer)),
+            )
+        };
+        let served = by_id(receipts[2].answer.clone()).await.unwrap();
+        assert_eq!(body_of(served).await, json!(receipts[2]));
+        let (status, _) = by_id(receipts[2].question.clone()).await.unwrap_err();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::NOT_FOUND,
+            "a question has none"
+        );
+        agent.shutdown().await;
+    }
+
+    /// #2064, part 3: a question the agent stopped before it was answered is kept, when the
+    /// agent starts again, as stopped with the answer id its receipt names, so the receipt
+    /// still finds its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_kept_after_a_restart_has_the_id_its_receipt_names() {
+        use crate::chats::receipts::Tokens;
+        use crate::chats::{Conversations, Ended, Message, With, context};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let store = Conversations::of(&profile);
+        let with = With::Ask {
+            target: "local".to_owned(),
+            name: "this agent".to_owned(),
+        };
+        let (conversation, _) = store.start(with.clone(), 1, |_| false).unwrap();
+        let id = conversation.id;
+        let question = Message::question("When does Osprey launch?", 999_999, 1);
+        let asked = store.ask(&id, with, question, &[]).unwrap().unwrap();
+        let answer = crate::chats::new_message_id(2);
+        let receipt = Receipt {
+            answer: answer.clone(),
+            question: asked.messages[0].id.clone(),
+            task: 999_999,
+            at_ms: 1,
+            budget: Budget::of(None, context::DEFAULT_CAP),
+            tokens: Tokens::default(),
+            rung: context::Rung::Whole,
+            used: Vec::new(),
+            withheld: Vec::new(),
+        };
+        assert!(store.keep_receipt(&id, &receipt).unwrap());
+
+        let answers = Arc::new(Answers::default());
+        let (agent, _app, _) = answering_agent(root.path(), answers, false).await;
+        until("the stopped question's ending is kept", || {
+            store.get(&id).unwrap().unwrap().messages.len() == 2
+        })
+        .await;
+        let ended = store.get(&id).unwrap().unwrap().messages[1].clone();
+        assert_eq!(ended.ended, Some(Ended::Cancelled));
+        assert_eq!(ended.id, answer);
         agent.shutdown().await;
     }
 }

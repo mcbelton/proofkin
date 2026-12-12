@@ -1,0 +1,51 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-LOG-1",
+      "area": "chat conversations",
+      "claim": "Each conversation is kept in chats/<id>/ (#2064): its title, responder and state in meta.json, written atomically and only when they change, and its messages in an append-only turns.jsonl, one line each holding its id (a ULID), seq, role, by, account, task, at_ms, redacted text, labels, m365 and tokens (estimated once, when the line is written), with the SHA-256 of the line last. Adding a message appends its line and rewrites no file: the log's earlier bytes and meta.json stay as they were. A last line whose checksum fails (torn by a crash) is dropped on read and cut off before the next append; a whole last line without its newline is kept; any other line that fails makes the conversation unreadable rather than wrong.",
+      "tests": [
+        "lib::chats::the_turn_log_checksums_each_line_and_drops_a_torn_last_line_before_the_next_append",
+        "lib::chats::adding_a_message_appends_its_line_and_leaves_the_earlier_bytes_and_meta_unchanged",
+        "lib::chats::a_conversation_survives_a_restart_and_goes_on_from_its_earlier_turns"
+      ]
+    },
+    {
+      "id": "CHAT-LOG-2",
+      "area": "chat conversations",
+      "claim": "A conversation kept before #2064 as one chats/<id>.json file is read as before, with the same message ids at each read, and stays one file (moving between shelves as one) while only its title or state change. Its first new message splits it into chats/<id>/meta.json and turns.jsonl, removing the old file last, its messages keeping the ids they were read with and their places, by which its images are kept.",
+      "tests": [
+        "lib::chats::a_conversation_kept_as_one_file_is_read_as_before_and_split_on_its_first_new_message"
+      ]
+    },
+    {
+      "id": "CHAT-LOG-3",
+      "area": "chat conversations",
+      "claim": "POST /api/chat/ask takes the question's ULID (question_id, either case), refusing one that isn't a ULID (400), and makes one when none is sent.       A question whose id was sent already is neither added nor asked again, even when two sends race: the store adds it once under the folder's lock, and the ask route refuses the other send (409), naming the conversation and task once it was kept, before any task starts. After a restart too, a question sent again to a conversation past its soft limit is found in the one that continues it and refused there, with no task started.",
+      "tests": [
+        "lib::chats::a_question_asked_twice_with_its_id_is_kept_once_even_when_two_asks_race",
+              "lib::chats::a_question_that_went_on_in_the_continuation_is_found_there_by_its_id",
+        "ui::a_question_sent_twice_with_its_id_is_asked_and_kept_once_even_when_the_sends_race"
+      ]
+    },
+    {
+      "id": "CHAT-LOG-4",
+      "area": "chat conversations",
+      "claim": "No conversation is full and nothing is refused: past its soft limit (5,000 messages or 20 MB of turn log), a new question or private message goes on in a new conversation whose continued_from names the old one, as the old one's continued_in names it, without writing the old one's turn log; a question asked in the old one again goes on in the new one, and the answer to a question asked before the limit stays with its question.",
+      "tests": [
+        "lib::chats::past_its_soft_limit_a_question_goes_on_in_a_new_conversation_that_continues_it",
+        "lib::chats::private_messages_are_kept_in_their_members_conversation"
+      ]
+    },
+    {
+      "id": "CHAT-LOG-5",
+      "area": "chat conversations",
+      "claim": "GET /api/chat/conversations/{id} serves a conversation's history in pages: its meta with the latest 50 messages, message_count and whether older ones are left (more), and with ?before=<seq> the 50 before that message, oldest first. The page shows the latest page and reads the older ones as the conversation is scrolled up (see CHAT-WEB-2); a rename, pin, archive or undo, which answers with the latest page alone, keeps the older pages an open conversation read rather than cutting it, and the list counts all its messages (message_count).",
+      "tests": [
+        "lib::chats::history_is_served_in_pages_of_the_latest_50_then_those_before_a_message",
+        "ui::a_question_sent_twice_with_its_id_is_asked_and_kept_once_even_when_the_sends_race",
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    }
+  ]
+}

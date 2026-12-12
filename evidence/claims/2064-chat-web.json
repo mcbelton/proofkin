@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-WEB-1",
+      "area": "ui",
+      "claim": "Under each answer in Ask an agent with a receipt (#2064, part 3), and under word of why none came, a Context chip (a button with aria-expanded and aria-controls) says how many parts its context used and withheld, and opens its receipt: the budget and what set it, the tokens of the context, the question and the attachments, how far down the ladder it went, each part used with its tokens and whether it was cut, and each part withheld with why (labels named), by the messages' ids, naming the question a turn starts with where the page has it. An answer asked before receipts were kept has no chip. An open receipt stays open as the conversation is drawn again, and Escape closes it, the focus back on its chip.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    },
+    {
+      "id": "CHAT-WEB-2",
+      "area": "ui",
+      "claim": "A kept conversation opens at its latest page of messages, read once (#2064). Scrolled up near its top, or with Show earlier messages (N more) above them, from the keyboard too, the page reads the page before (?before=<seq>) and shows it above, saying while it reads; a read that fails says why in the agent's words and keeps the button, and once the start is read the focus goes to the conversation. A rename (as a pin, an archive or an undo) or word that it changed keeps the older pages read, even one read while the latest page was read again. Private chats read their older messages the same way. At its start, a conversation continued from another past its soft limit says Continued from its title, a link that opens it.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    },
+    {
+      "id": "CHAT-WEB-3",
+      "area": "ui",
+      "claim": "The page sends each question to POST /api/chat/ask with its own ULID (question_id), for model responders and Microsoft 365 alike (#2064); Try again asks with a new one, even when the same words to the same responder just failed to send. Sent again to the same responder after a send failed, the same question goes with the same id; to another responder, with a new one. When the agent answers that it was sent already (409 naming its conversation and task), the box clears, no error shows, and the conversation is read again, showing the question once. A question shown while it is sent is drawn once when its conversation comes back holding its id.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows"
+      ]
+    },
+    {
+      "id": "CHAT-WEB-4",
+      "area": "ui",
+      "claim": "Settings › Data and retention has Chat context limit (Now: 32,000 tokens (the default)): a tokens field with its label above and hint below, Cancel and Save limit. It refuses what isn't a whole number from 1,000 to 1,000,000 under the field, keeping it; Save limit says Saving… while it posts context_tokens to POST /api/chat/settings, then the form shows the limit saved; the agent's refusal shows in its words, keeping what was typed, and Cancel shows the limit saved again.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    }
+  ]
+}

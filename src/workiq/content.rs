@@ -90,6 +90,19 @@ impl Audience {
             CitationLabel::Named(name) => self.allows(Some(name)),
         }
     }
+
+    /// Whether content with `label`, as a list of labels names it (a label's name,
+    /// [`UNLABELED`] or [`UNKNOWN`]), may go to the audience.
+    pub fn allows_named(&self, label: &str) -> bool {
+        let label = label.trim();
+        if label.eq_ignore_ascii_case(UNKNOWN) {
+            self.allows_label(&CitationLabel::Unknown)
+        } else if label.eq_ignore_ascii_case(UNLABELED) {
+            self.allows_label(&CitationLabel::Unlabeled)
+        } else {
+            self.allows(Some(label))
+        }
+    }
 }
 
 /// How many results were withheld, and why.

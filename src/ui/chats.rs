@@ -13,7 +13,7 @@
 //! conversation is removed from the disk when its undo time ends, and the retention runs
 //! hourly, whether the page is opened again or not (see [`watch`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -29,17 +29,22 @@ use tokio::sync::Notify;
 use super::chat::no_store;
 use super::{ApiError, AppState, Shared, TaskView, bad_request, internal, now_ms};
 use crate::agent::PrivateChat;
-use crate::chats::{self, Conversation, Conversations, Ended, Message, Settings, With};
+use crate::chats::receipts::Receipt;
+use crate::chats::{self, Conversation, Conversations, Ended, Message, Role, With};
 use crate::images::NewImage;
 
 /// How often the retention runs while the owner has one.
 const RETENTION_EVERY_MS: u64 = 60 * 60 * 1000;
+/// The most questions [`Sent`] remembers.
+const MOST_SENT: usize = 1_000;
 
 /// The asks whose answer is coming, and what wakes the [`watch`].
 #[derive(Default)]
 pub(super) struct Chats {
     /// The asks whose answer is coming, by their task's id.
     asking: Mutex<HashMap<u64, Asking>>,
+    /// The questions sent since the agent started.
+    sent: Mutex<Sent>,
     /// Told when a conversation is deleted or the retention changes.
     changed: Arc<Notify>,
     /// The next steps being proposed and the actions being made (see [`super::chat_actions`]).
@@ -55,11 +60,146 @@ struct Asking {
     target: String,
     /// Its answer may hold Microsoft 365 content.
     m365: bool,
+    /// The id its answer is kept with, which its receipt names (see [`Ask::answer`]).
+    answer: String,
+}
+
+/// The questions sent through Ask an agent since the agent started, by their ids (see
+/// [`question_id`]): what stops a retry or a second tab asking one twice (see [`claim`]).
+#[derive(Default)]
+struct Sent {
+    /// Where each was kept; none while it is being sent.
+    by_id: HashMap<String, Option<SentTo>>,
+    /// Their ids, the oldest first: past [`MOST_SENT`], the oldest kept ones are forgotten.
+    order: VecDeque<String>,
+}
+
+/// Where a question sent was kept: its conversation (none when it couldn't be kept), and the
+/// task it was asked as.
+#[derive(Clone)]
+struct SentTo {
+    conversation: Option<String>,
+    task: u64,
+}
+
+/// A question being sent, by its id, claimed until it is kept (see [`claim`]). Let go of
+/// before it is kept, as when its ask is refused, it may be sent again.
+pub(super) struct Claim<'a> {
+    chats: &'a Chats,
+    id: String,
+    kept: bool,
+}
+
+impl Claim<'_> {
+    /// The question's id.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The question was kept in `conversation` (none when it couldn't be) and asked as task
+    /// `task`: sent again, it is refused as sent.
+    pub(super) fn kept(mut self, conversation: Option<&str>, task: u64) {
+        let mut sent = self.chats.sent();
+        sent.by_id.insert(
+            self.id.clone(),
+            Some(SentTo {
+                conversation: conversation.map(str::to_owned),
+                task,
+            }),
+        );
+        while sent.order.len() > MOST_SENT {
+            let Some(at) = sent
+                .order
+                .iter()
+                .position(|id| sent.by_id.get(id).is_some_and(Option::is_some))
+            else {
+                break;
+            };
+            if let Some(id) = sent.order.remove(at) {
+                sent.by_id.remove(&id);
+            }
+        }
+        self.kept = true;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        let mut sent = self.chats.sent();
+        sent.by_id.remove(&self.id);
+        sent.order.retain(|id| *id != self.id);
+    }
+}
+
+/// The id of a question the page sends (`id`, a ULID: see [`chats::check_message_id`]), else a
+/// new one; refused when it isn't a ULID.
+pub(super) fn question_id(id: Option<&str>) -> Result<String, ApiError> {
+    match id {
+        Some(id) => chats::check_message_id(id).map_err(refused),
+        None => Ok(chats::new_message_id(now())),
+    }
+}
+
+/// Refused as sent already (409), saying where it was kept.
+fn sent_already(conversation: Option<&str>, task: Option<u64>) -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "This question was sent already: its answer shows in its conversation.",
+            "conversation": conversation,
+            "task": task,
+        })),
+    )
+}
+
+/// Claims question `id` for an ask that goes on in `going_on` (none: a new conversation), until
+/// it is kept (see [`Claim::kept`]). Refused (409) while it is being sent, and as sent already
+/// when it was sent since the agent started or `going_on` has it, or a conversation that goes on
+/// from it past its soft limit (where the store would keep it, see
+/// [`Conversations::find_message`]): a retry or a second tab, after a restart too, never asks it
+/// twice.
+pub(super) fn claim<'a>(
+    s: &'a Shared,
+    id: &str,
+    going_on: Option<&Conversation>,
+) -> Result<Claim<'a>, ApiError> {
+    let mut sent = s.chats.sent();
+    match sent.by_id.get(id) {
+        Some(Some(to)) => return Err(sent_already(to.conversation.as_deref(), Some(to.task))),
+        Some(None) => {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "This question is being sent already: wait for it." })),
+            ));
+        }
+        None => {}
+    }
+    if let Some(conversation) = going_on
+        && let Some((kept_in, task)) = Conversations::of(&s.info.profile)
+            .find_message(conversation, id)
+            .map_err(internal)?
+    {
+        return Err(sent_already(Some(&kept_in), task));
+    }
+    sent.by_id.insert(id.to_owned(), None);
+    sent.order.push_back(id.to_owned());
+    Ok(Claim {
+        chats: &s.chats,
+        id: id.to_owned(),
+        kept: false,
+    })
 }
 
 impl Chats {
     fn asking(&self) -> MutexGuard<'_, HashMap<u64, Asking>> {
         self.asking.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sent(&self) -> MutexGuard<'_, Sent> {
+        self.sent.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The conversations an answer is coming in, or an action is being made in: they aren't
@@ -105,8 +245,9 @@ fn find(s: &Shared, id: &str) -> Result<Conversation, ApiError> {
         .ok_or_else(not_found)
 }
 
-/// Conversation `id`, which an ask goes on in: an Ask an agent conversation at hand, with
-/// room for a question and its answer.
+/// Conversation `id`, which an ask goes on in: an Ask an agent conversation at hand. Past its
+/// soft limit, the question goes on in the conversation that continues it (see
+/// [`Conversations::ask_with`]).
 pub(super) fn open(s: &Shared, id: &str) -> Result<Conversation, ApiError> {
     let conversation = find(s, id)?;
     if conversation.archived_ms.is_some() {
@@ -119,7 +260,6 @@ pub(super) fn open(s: &Shared, id: &str) -> Result<Conversation, ApiError> {
             "this is a private chat: send its members a private message to go on",
         ));
     }
-    conversation.check_room().map_err(refused)?;
     Ok(conversation)
 }
 
@@ -141,7 +281,6 @@ pub(super) fn with_turn(
                 "This Microsoft 365 conversation is no longer available. Start a new conversation.",
             )
         })?;
-    conversation.check_room().map_err(refused)?;
     Ok(conversation)
 }
 
@@ -156,6 +295,8 @@ pub(super) fn check_room(s: &Shared) -> Result<(), ApiError> {
 
 /// An ask, as its conversation keeps it.
 pub(super) struct Ask<'a> {
+    /// The question's id (see [`question_id`]).
+    pub(super) id: &'a str,
     /// The responder, as `POST /api/chat/ask` names it, and its name.
     pub(super) target: &'a str,
     pub(super) name: String,
@@ -168,12 +309,20 @@ pub(super) struct Ask<'a> {
     pub(super) attached: &'a [crate::attachments::AttachedText],
     /// Its answer may hold Microsoft 365 content.
     pub(super) m365: bool,
+    /// The id its answer is kept with (see [`chats::new_message_id`]), made as it is asked so
+    /// its receipt can name it.
+    pub(super) answer: &'a str,
+    /// What its context used and withheld (see [`Receipt::of`]): kept as its answer's receipt
+    /// once the question is kept, with its ids, task and time.
+    pub(super) receipt: Receipt,
 }
 
-/// Keeps `ask`'s question in the conversation it goes on in (`going_on`, see [`open`]) or a
-/// new one, and follows its task until it ends to keep its answer (see [`follow`]). Returns
-/// the conversation's id and the id of another one archived to make room for it; none when
-/// the question couldn't be kept, which the feed says, never with what was asked.
+/// Keeps `ask`'s question in the conversation it goes on in (`going_on`, see [`open`]), or the
+/// one that continues it past its soft limit, or a new one, with its receipt (see
+/// [`Conversations::keep_receipt`]), and follows its task until it ends to keep its answer (see
+/// [`follow`]). Returns the id of the conversation it was kept in and the id of another one
+/// archived to make room for it; none when the question couldn't be kept, which the feed says,
+/// never with what was asked.
 pub(super) fn keep_question(
     s: &AppState,
     going_on: Option<&Conversation>,
@@ -185,25 +334,47 @@ pub(super) fn keep_question(
         name: ask.name,
     };
     let at = now();
-    let kept = (|| -> anyhow::Result<(String, Option<String>)> {
-        let (id, archived) = match going_on {
+    let kept = (|| -> anyhow::Result<(String, bool, Option<String>)> {
+        let answering = s.chats.answering();
+        let busy = |id: &str| answering.contains(id);
+        let (id, started) = match going_on {
             Some(conversation) => (conversation.id.clone(), None),
             None => {
-                let answering = s.chats.answering();
-                let (conversation, archived) =
-                    store.start(with.clone(), at, |id| answering.contains(id))?;
+                let (conversation, archived) = store.start(with.clone(), at, busy)?;
                 (conversation.id, archived)
             }
         };
-        let question = Message::question(ask.question, ask.task, at);
-        store
-            .ask_with(&id, with, question, ask.images, ask.attached)?
+        let question = Message::question(ask.question, ask.task, at).with_id(ask.id);
+        let asked = store
+            .ask_with(&id, with, question, ask.images, ask.attached, busy)?
             .context("the conversation is no longer at hand")?;
-        Ok((id, archived))
+        Ok((
+            asked.conversation.id,
+            asked.added,
+            started.or(asked.archived),
+        ))
     })();
     match kept {
-        Ok((id, archived)) => {
-            follow(s, &id, ask.task, ask.target, ask.m365);
+        Ok((id, added, archived)) => {
+            if added {
+                let receipt = Receipt {
+                    answer: ask.answer.to_owned(),
+                    question: ask.id.to_owned(),
+                    task: ask.task,
+                    at_ms: at,
+                    ..ask.receipt
+                };
+                if let Err(e) = store.keep_receipt(&id, &receipt) {
+                    s.system(
+                        "warn",
+                        format!(
+                            "A question's receipt couldn't be kept in its conversation: {e:#}. \
+                             Its answer won't say what its context held."
+                        ),
+                    );
+                }
+            }
+            follow(s, &id, ask.task, ask.target, ask.m365, ask.answer);
             told(s, &id);
             if let Some(other) = &archived {
                 told(s, other);
@@ -224,15 +395,16 @@ pub(super) fn keep_question(
 }
 
 /// Follows ask `task` in conversation `conversation` until its task ends, then keeps there
-/// how it ended (see [`keep_ending`]), unless it is kept already. The conversation is
-/// answering meanwhile: it isn't archived.
-fn follow(s: &AppState, conversation: &str, task: u64, target: &str, m365: bool) {
+/// how it ended (see [`keep_ending`]) as answer `answer` (its id), unless it is kept already.
+/// The conversation is answering meanwhile: it isn't archived.
+fn follow(s: &AppState, conversation: &str, task: u64, target: &str, m365: bool, answer: &str) {
     s.chats.asking().insert(
         task,
         Asking {
             conversation: conversation.to_owned(),
             target: target.to_owned(),
             m365,
+            answer: answer.to_owned(),
         },
     );
     let s = s.clone();
@@ -266,17 +438,21 @@ fn follow(s: &AppState, conversation: &str, task: u64, target: &str, m365: bool)
     });
 }
 
-/// Keeps how ask `task` ended, as its task `view` says, in its conversation (see [`ending`]).
+/// Keeps how ask `task` ended, as its task `view` says, in its conversation (see [`ending`]),
+/// with the id its receipt names.
 fn keep_ending(s: &AppState, task: u64, view: &TaskView) {
-    let Some((conversation, target, m365)) = s
-        .chats
-        .asking()
-        .get(&task)
-        .map(|a| (a.conversation.clone(), a.target.clone(), a.m365))
-    else {
+    let Some((conversation, target, m365, answer)) = s.chats.asking().get(&task).map(|a| {
+        (
+            a.conversation.clone(),
+            a.target.clone(),
+            a.m365,
+            a.answer.clone(),
+        )
+    }) else {
         return;
     };
-    keep_answer(s, &conversation, ending(&target, task, view, m365, now()));
+    let ended = ending(&target, task, view, m365, now()).with_id(&answer);
+    keep_answer(s, &conversation, ended);
 }
 
 /// How ask `task` to responder `target` ended at `at`, as its task `view` says: its answer,
@@ -339,7 +515,23 @@ fn settle(s: &AppState) {
             continue;
         };
         let active = conversation.last_activity_ms();
-        for task in conversation.unanswered() {
+        let unanswered = conversation.unanswered();
+        let receipts = if unanswered.is_empty() {
+            Vec::new()
+        } else {
+            store.receipts(&conversation.id).unwrap_or_else(|e| {
+                s.system(
+                    "warn",
+                    format!(
+                        "A conversation's receipts couldn't be read to keep how the questions \
+                         the agent stopped before answering ended: {e:#}. Those answers won't \
+                         say what their context held."
+                    ),
+                );
+                Vec::new()
+            })
+        };
+        for task in unanswered {
             if s.chats.asking().contains_key(&task) {
                 continue;
             }
@@ -361,6 +553,17 @@ fn settle(s: &AppState) {
                     ending(asked, task, &view, false, ended.unwrap_or(active))
                 }
                 None => Message::ended(target, Ended::Cancelled, super::STOPPED, task, active),
+            };
+            // The id its receipt names, made when it was asked.
+            let asked = conversation
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Owner && m.task == Some(task));
+            let receipt = asked.and_then(|q| receipts.iter().rev().find(|r| r.question == q.id));
+            let message = match receipt {
+                Some(receipt) => message.with_id(&receipt.answer),
+                None => message,
             };
             keep_answer(s, &conversation.id, message);
         }
@@ -427,38 +630,91 @@ fn listed(conversation: &Conversation, answering: &HashSet<String>) -> Value {
     listed
 }
 
-/// A conversation with all its messages, as the page shows it: when it was last active,
-/// whether an answer is coming in it, the images sent with its questions, each with the
-/// link that serves it, the next steps its answers offer (`actions`, see
+/// A conversation as the page shows it, with a page of its messages (see
+/// [`Conversation::page`]): the latest [`chats::PAGE`], else those before message `before`, and
+/// whether older ones are left (`more`), with how many it has (`message_count`); when it was
+/// last active, whether an answer is coming in it, the images sent with its questions, each with
+/// the link that serves it, each answer's receipt (`receipt`, for its Context chip: see
+/// [`chats::receipts`]), the next steps its answers offer (`actions`, see
 /// [`super::chat_actions`]) and the answers (by their tasks) whose next steps are being proposed
 /// (`proposing`).
 fn view(s: &Shared, conversation: &Conversation) -> Value {
-    let mut view = serde_json::to_value(conversation).unwrap_or_else(|_| json!({}));
+    view_page(s, conversation, None)
+}
+
+fn view_page(s: &Shared, conversation: &Conversation, before: Option<u64>) -> Value {
+    let (page, more) = conversation.page(before);
+    let mut view = serde_json::to_value(conversation.holding(page)).unwrap_or_else(|_| json!({}));
     view["last_activity_ms"] = json!(conversation.last_activity_ms());
+    view["message_count"] = json!(conversation.messages.len());
+    view["more"] = json!(more);
     view["answering"] = json!(s.chats.answering().contains(&conversation.id));
     view["actions"] = super::chat_actions::shown(s, conversation);
     view["proposing"] = json!(s.chats.actions.proposing_in(&conversation.id));
+    let receipts = receipts_of(s, conversation, page);
     if let Some(messages) = view["messages"].as_array_mut() {
-        for (at, (message, kept)) in messages.iter_mut().zip(&conversation.messages).enumerate() {
+        for (message, kept) in messages.iter_mut().zip(page) {
             if !kept.images.is_empty() {
                 let base = format!(
-                    "/api/chat/conversations/{}/messages/{at}/images",
-                    conversation.id
+                    "/api/chat/conversations/{}/messages/{}/images",
+                    conversation.id, kept.seq
                 );
                 message["images"] = json!(crate::images::shown(&kept.images, &base));
+            }
+            if let Some(receipt) = receipts.get(kept.id.as_str()) {
+                message["receipt"] = json!(receipt);
             }
         }
     }
     view
 }
 
+/// The receipts of the answers among `page`, messages of `conversation`, by their answers' ids.
+/// When they can't be read, the feed says so and the page shows its answers without them.
+fn receipts_of(
+    s: &Shared,
+    conversation: &Conversation,
+    page: &[Message],
+) -> HashMap<String, Receipt> {
+    let answers: HashSet<&str> = page
+        .iter()
+        .filter(|m| m.role == Role::Answer)
+        .map(|m| m.id.as_str())
+        .collect();
+    if answers.is_empty() {
+        return HashMap::new();
+    }
+    match Conversations::of(&s.info.profile).receipts(&conversation.id) {
+        Ok(receipts) => receipts
+            .into_iter()
+            .filter(|receipt| answers.contains(receipt.answer.as_str()))
+            .map(|receipt| (receipt.answer.clone(), receipt))
+            .collect(),
+        Err(e) => {
+            s.system(
+                "warn",
+                format!(
+                    "A conversation's receipts couldn't be read: {e:#}. Its answers show without \
+                     what their context held."
+                ),
+            );
+            HashMap::new()
+        }
+    }
+}
+
 fn limits() -> Value {
     json!({
         "at_hand": chats::MAX_AT_HAND,
         "archived": chats::MAX_ARCHIVED,
-        "messages": chats::MAX_MESSAGES,
+        "soft_messages": chats::SOFT_MESSAGES,
+        "soft_bytes": chats::SOFT_BYTES,
+        "page": chats::PAGE,
         "message_chars": chats::MAX_MESSAGE_CHARS,
         "retention_days": chats::MAX_RETENTION_DAYS,
+        "context_tokens": chats::context::MAX_CAP,
+        "context_tokens_min": chats::context::MIN_CAP,
+        "context_tokens_default": chats::context::DEFAULT_CAP,
     })
 }
 
@@ -503,14 +759,23 @@ pub(super) async fn list_archived(State(s): State<AppState>) -> Result<Response,
     .into_response())
 }
 
-/// `GET /api/chat/conversations/{id}`: a conversation, at hand or archived, with all its
-/// messages.
+#[derive(Deserialize)]
+pub(super) struct PageQuery {
+    /// The page before this message (by its `seq`); the latest page when left out.
+    #[serde(default)]
+    before: Option<u64>,
+}
+
+/// `GET /api/chat/conversations/{id}[?before=SEQ]`: a conversation, at hand or archived, with
+/// a page of its messages: the latest [`chats::PAGE`], or those before message `SEQ`; `more`
+/// says whether older ones are left.
 pub(super) async fn get(
     State(s): State<AppState>,
     Path(id): Path<String>,
+    Query(page): Query<PageQuery>,
 ) -> Result<Response, ApiError> {
     let conversation = find(&s, &id)?;
-    Ok(no_store(Json(view(&s, &conversation))).into_response())
+    Ok(no_store(Json(view_page(&s, &conversation, page.before))).into_response())
 }
 
 /// `DELETE /api/chat/conversations/{id}`: stops the answers coming in it, deletes it (at hand
@@ -728,15 +993,18 @@ pub(super) async fn settings(
     ))
 }
 
-/// `POST /api/chat/settings`: changes the owner's settings, refused when the retention is out
-/// of its range; the retention runs at once. Answers with the ids of the conversations it
-/// deleted (`deleted`), which can be brought back for [`chats::UNDO_MS`].
+/// `POST /api/chat/settings`: changes the owner's settings the body names, keeping the others
+/// (`retention_days`, and `context_tokens`: the most tokens a question's context may take),
+/// refused when one is out of its range; the retention runs at once. Answers with the ids of
+/// the conversations it deleted (`deleted`), which can be brought back for
+/// [`chats::UNDO_MS`].
 pub(super) async fn set_settings(
     State(s): State<AppState>,
-    Json(body): Json<Settings>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|_| bad_request("Send the settings to change as JSON."))?;
     let store = Conversations::of(&s.info.profile);
-    let settings = store.set_settings(body).map_err(refused)?;
+    let settings = store.change_settings(body).map_err(refused)?;
     let answering = s.chats.answering();
     let deleted = store
         .sweep(now(), |id| answering.contains(id))
@@ -764,6 +1032,36 @@ pub(super) async fn image(
         .images(&id)
         .map_err(|_| super::images::no_image())?;
     super::images::serve(store.read(&message.to_string(), at))
+}
+
+/// `GET /api/chat/conversations/{id}/receipts/{answer}`: the receipt of answer `answer` (its
+/// id) of a conversation at hand or archived, for its Context chip: what the context of the
+/// question it answers used and withheld, by the messages' ids, with why, the tokens of each
+/// part and the budget (see [`chats::receipts`]). 404 when it has no such answer, or the answer
+/// has no receipt, as one asked before receipts were kept.
+pub(super) async fn receipt(
+    State(s): State<AppState>,
+    Path((id, answer)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let conversation = find(&s, &id)?;
+    let gone = |error: &str| (StatusCode::NOT_FOUND, Json(json!({ "error": error })));
+    if !conversation
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Answer && !answer.is_empty() && m.id == answer)
+    {
+        return Err(gone("this conversation has no such answer"));
+    }
+    let receipt = Conversations::of(&s.info.profile)
+        .receipts(&id)
+        .map_err(internal)?
+        .into_iter()
+        .rev()
+        .find(|receipt| receipt.answer == answer)
+        .ok_or_else(|| {
+            gone("this answer has no receipt: it was asked before receipts were kept")
+        })?;
+    Ok(no_store(Json(receipt)).into_response())
 }
 
 /// Conversation `id` was deleted: its private messages leave the page's live list, and the

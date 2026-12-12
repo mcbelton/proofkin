@@ -294,7 +294,7 @@ const inputBinding = slice('$("#chat-input").addEventListener("input",', '$("#ch
 const { renderChatAsk, showChatContext, submitComposer } = vm.runInContext(
   [code, renderer, submitter, inputBinding, ";({ renderChatAsk, showChatContext, submitComposer })"].join(String.fromCharCode(10)),
   Object.assign(loadApp({}), {
-    state: fakeState, chat: fakeChat, workiq: null, AbortController,
+    state: fakeState, chat: fakeChat, workiq: null, AbortController, crypto: require("node:crypto").webcrypto,
     // The conversation a question shows in (#1744), drawn on these fake elements.
     document: { activeElement: null },
     setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
@@ -390,7 +390,12 @@ async function checkChatSubmit() {
   assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Revised question" }]);
   await replyWithPreview(["revised"], ["source-peer", "new-source"]);
   await submitComposer();
-  assert.deepStrictEqual(posted.pop(), ["/api/chat/ask", {
+  // Each question goes with its own id, a ULID (#2064).
+  const withId = ([route, { question_id: id, ...body }]) => {
+    assert.match(id, /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+    return [route, body];
+  };
+  assert.deepStrictEqual(withId(posted.pop()), ["/api/chat/ask", {
     target: "named-peer", provider: "copilot", prompt: "Revised question", model: "small", effort: "high",
     lookup_context: true, context_peers: ["source-peer", "new-source"],
   }]);
@@ -420,7 +425,7 @@ async function checkChatSubmit() {
   renderChatAsk();
   assert.strictEqual(fields["chat-lookup-preview"].textContent, "No peer will receive a context lookup.");
   await submitComposer();
-  assert.deepStrictEqual(posted.splice(0), [["/api/chat/ask", {
+  assert.deepStrictEqual(posted.splice(0).map(withId), [["/api/chat/ask", {
     target: "named-peer", provider: "copilot", prompt: "Without context", model: "small", effort: "high",
     lookup_context: false,
   }]]);

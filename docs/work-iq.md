@@ -710,18 +710,27 @@ editor, an import in Knowledge, and the sources a step used in its run.
 ([#1744](https://github.com/mcbelton/proofkin/issues/1744); the README's
 [Chat conversations](../README.md#chat-conversations) has the list, its controls and the
 API): each **Ask an agent** conversation, with Microsoft 365 Copilot or a Work IQ agent as
-with this agent or a peer's agent, and each private chat with peers. Each is one owner-only
-JSON file in `<profile>/chats` (0600, in a 0700 folder on Unix), written atomically under
-the folder's lock (`src/chats.rs`, on `src/shelves.rs`, the store lead sessions use). The
-terminal's `/ask-m365` conversation is still kept only while the agent runs.
+with this agent or a peer's agent, and each private chat with peers. Each is an owner-only
+folder in `<profile>/chats` (0600 files, in 0700 folders on Unix), under the folder's lock
+(`src/chats.rs` and `src/chats/`, on `src/shelves.rs`, the store lead sessions use): its
+title, responder and state in `meta.json`, written atomically; its messages in the
+append-only turn log `turns.jsonl`, a line each with its SHA-256; and its asks' receipts in
+the append-only `receipts.jsonl` ([#2064](https://github.com/mcbelton/proofkin/issues/2064)).
+A conversation kept before as one JSON file moves to its folder with its first new message.
+The terminal's `/ask-m365` conversation is still kept only while the agent runs.
 
-- **Going on, after a restart too.** Opening a conversation shows all of it, and the next
-  question goes on in it (`POST /api/chat/ask` with `conversation`, its id). For a Work IQ
+- **Going on, after a restart too.** Opening a conversation shows its latest 50 messages,
+  older ones a page at a time, and the next question goes on in it (`POST /api/chat/ask` with
+  `conversation`, its id). For a Work IQ
   question, the agent builds the context from what the conversation keeps
-  (`Conversation::resume` in `src/workiq/conversation.rs`): the turns that responder
-  answered there for the same Work IQ account, each question with the answer the owner was
-  shown (after the content policy, never the raw reply). Work IQ gets the latest 6 of them
-  within 16,000 characters, in the external-content envelope, as it did while the agent ran.
+  (`Conversation::seen_by` in `src/chats/context.rs`, then `Conversation::resume` in
+  `src/workiq/conversation.rs`): the turns that responder answered there for the same Work IQ
+  account, each question with the answer the owner was shown (after the content policy, never
+  the raw reply). Work IQ gets the latest of them within its token budget (its window isn't
+  known: 8,000 tokens, at most the owner's limit), in the external-content envelope, as it did
+  while the agent ran, with notes on the turns left out or withheld
+  ([#2064](https://github.com/mcbelton/proofkin/issues/2064), see
+  [What a question carries of its conversation](chat-context.md)).
   Questions that failed or were stopped, other responders' turns (Copilot's for an agent, an
   agent's for Copilot, a model's or a peer's) and turns for another account never go. An
   answer names its account by a key, the first 16 hexadecimal digits of the SHA-256 of the
@@ -736,20 +745,29 @@ terminal's `/ask-m365` conversation is still kept only while the agent runs.
 - **Never to a peer or GitHub.** A conversation is marked `m365` once Microsoft 365 Copilot,
   a Work IQ agent, or a peer's agent that offers Work IQ for the owner's questions (a digital
   worker marked **uses Microsoft 365 (Work IQ)**) has answered in it. No conversation is sent
-  anywhere: a question goes to the responder asked with only the turns that same responder
-  answered there, and a private message only to its members. Work IQ's are above; a peer's
-  agent gets the owner's earlier questions to it and its own answers, the latest 6 within
-  16,000 characters, chosen as Work IQ's are (`Conversation::follow_up` in `src/chats.rs`,
+  anywhere: a question goes to the responder asked with only the turns it may see there,
+  decided per message, and a private message only to its members. Work IQ's are above; a
+  peer's agent gets the owner's earlier questions to it and its own answers, the latest within
+  its token budget, chosen as Work IQ's are (`src/chats/context.rs`,
   [#2061](https://github.com/mcbelton/proofkin/issues/2061)), unless the owner turned that off
-  for it on the allowlist; this agent's model gets the question alone. An answer from a
+  for it on the allowlist; this agent's model gets the turns its label policy allows, every
+  label on the owner's own agent. An answer from a
   responder on the owner's agent goes, with its question, to this agent's model, which
   proposes its next steps (see [Actions from chat](#actions-from-chat)). Asked in an `m365`
   conversation, a peer's agent never gets another responder's turns, Microsoft 365's among
   them: its question says they were withheld, and the web UI says what goes. Nothing of a
   conversation goes to the activity feed, the shared-notes lookup, a run's evidence or GitHub.
 - **Redacted.** Secrets are redacted (`redact`) from each message, the title, and the
-  citations' titles and links before the file is written; a message is cut at 40,000
-  characters.
+  citations' titles and links before they are written, as before the turn log: each message
+  once, before its line is appended, so the turns Work IQ, a peer or a model gets are the
+  redacted ones. A message is cut at 40,000 characters.
+- **Receipts without text.** Each ask keeps its answer's receipt in the conversation's folder:
+  the ids of its answer, question and task, and of the messages its context used or withheld,
+  with why (`responder`, `m365`, `account`, `labels` with the labels' names, `summarized`,
+  `room` or `follow_ups_off`), the
+  budget's and each part's tokens, and how far down the context-full ladder it went; never a
+  message's text. It goes with its conversation, and only the owner's web UI session reads it
+  (see [Receipts](chat-context.md#receipts)).
 - **Only for the owner.** Only the owner's web UI session lists, reads, searches or changes
   conversations (`/api/chat/conversations`, `/api/chat/archive`, `/api/chat/search`,
   `/api/chat/settings`): without it they answer 401, to an agent connected over MCP or A2A
@@ -762,8 +780,9 @@ terminal's `/ask-m365` conversation is still kept only while the agent runs.
   `why` when the owner didn't ask for it (`room`: archived to make room, or `retention`),
   never its title or messages. A change made from an answer's card is audited without its
   words too (see [Actions from chat](#actions-from-chat)).
-- **Kept, then gone.** At most 50 conversations at hand, of at most 200 messages each; past
-  that, the least recently active one that isn't pinned or answering is archived (at most
+- **Kept, then gone.** At most 50 conversations at hand, none of them full: past 5,000
+  messages or 20 MB, a conversation goes on in a new one that names it; past 50 at hand,
+  the least recently active one that isn't pinned or answering is archived (at most
   1,000), not dropped. A deleted one can be brought back for ten minutes, then is purged
   with the images sent with its questions. The owner's retention (`retention_days` in
   `chats/settings.json`, 1 to 3,650 days) is off by default. Set, it deletes the

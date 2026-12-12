@@ -584,6 +584,24 @@ textarea { resize: vertical; }
 .ask-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
 .ask-step { margin: 4px 0; }
 .workiq-citations ul { margin-block: 4px; padding-inline-start: 1.5rem; }
+/* An answer's Context chip (#2064, ui/app/21-chat-context.js): it opens its receipt under it, an
+   inset of what went with the question, by the messages' ids. */
+.ask-context { margin: 8px 0 4px; }
+.ask-context-chip { font: inherit; font-size: 12.5px; min-height: 24px; text-align: start; }
+.ask-context-chip[aria-expanded="true"] { color: var(--text); border-color: var(--accent); }
+.ask-receipt { margin-top: 6px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow-wrap: anywhere; }
+.ask-receipt[hidden] { display: none; }
+.ask-receipt p { margin: 0 0 4px; }
+.ask-receipt-head { font-weight: 600; }
+.ask-receipt ul { margin: 0 0 6px; padding-inline-start: 1.5rem; }
+.ask-receipt li { margin-bottom: 4px; }
+.ask-receipt-ids code { font-size: 12px; color: var(--muted); }
+/* Above a conversation's messages: Show earlier messages while older ones are left, else the
+   conversation it continues. */
+.chat-older { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 0; flex: none; }
+.chat-older .form-error:empty { display: none; }
+.chat-continued { margin: 8px 0; text-align: center; flex: none; }
+.chat-continued .btn.link { padding: 0; font-size: inherit; text-align: start; }
 /* The next steps in Microsoft 365 under an answer (#1745, ui/app/22-chat-actions.js): a card each,
    its kind and state on top, what it acts on and does, exactly its change on an inset, then its
    buttons, the one that signs the change off on the right. Its state shows in words, and in the
@@ -859,11 +877,11 @@ textarea { resize: vertical; }
   .chat-list { width: auto; max-height: 40%; padding: 10px 18px; border-inline-end: 0; border-bottom: 1px solid var(--border); }
 }
 /* Settings › Data and retention: how long chat conversations are kept. */
-.chat-retention { display: flex; flex-direction: column; gap: 8px; }
+.chat-retention, .chat-context-limit { display: flex; flex-direction: column; gap: 8px; }
 .chat-retention-choice { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .chat-retention-choice legend { padding: 0; margin-bottom: 2px; font-size: 13px; font-weight: 600; }
 .chat-retention-choice .check { min-height: 24px; align-items: center; font-weight: 400; }
-#chat-retention-due:empty, #chat-retention-error:empty { display: none; }
+#chat-retention-due:empty, #chat-retention-error:empty, #chat-context-error:empty { display: none; }
 .develop-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
 .develop-field > label { font-size: 13px; font-weight: 600; }
 .develop-field select { max-width: 100%; text-overflow: ellipsis; }

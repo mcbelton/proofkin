@@ -105,7 +105,7 @@ const timers = [];
 const toasts = [];
 const tasks = [];
 const sandbox = {
-  document, Node, HTMLElement: Element, console, btoa,
+  document, Node, HTMLElement: Element, console, btoa, crypto: require("node:crypto").webcrypto,
   signIn: Promise.resolve(), authLost: false, token: "token", composerBusy: false, tracker: null,
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
@@ -191,6 +191,7 @@ sandbox.chat = P.chat;
 
 mount(index, "main", 'class="main" id="main"');
 mount(index, "section", 'class="card setting" aria-labelledby="setting-chat-retention-h"');
+mount(index, "section", 'class="card setting" aria-labelledby="setting-chat-context-h"');
 mount(index, "dialog", 'id="confirm-dialog"');
 sandbox.initChatList();
 // app.js's own wiring of the conversation picker and the responder (checked against init below).
@@ -216,6 +217,8 @@ const focusKey = () => document.activeElement.getAttribute("data-focus");
 const askFeed = () => $("#ask-feed").textContent;
 const audience = () => $("#chat-audience").textContent;
 const asked = () => requests.filter((r) => r.path === "/api/chat/ask").map((r) => r.body);
+// A question's id, as the agent takes it: a ULID (#2064).
+const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 
 // ---------- the cases ----------
 function layoutCases() {
@@ -328,7 +331,7 @@ async function askCases() {
   assert.equal(image.getAttribute("src"), `data:image/png;base64,${PNG.toString("base64")}`);
   assert.equal($("#chat-responder").value, `${BUILDER}:copilot`);
   // builder-one answered here: a follow-up to it carries its turns (#2061).
-  assert.equal(audience(), "Follow-ups include your last 6 turns with builder-one. Its answer shows here and under Tasks.");
+  assert.equal(audience(), "Follow-ups include your latest turns with builder-one that fit its context. Its answer shows here and under Tasks.");
   assert.equal($("#chat-conversation").value, "ask");
 
   // It goes on from there: the next question names the conversation, and shows at once with
@@ -344,7 +347,9 @@ async function askCases() {
   $("#chat-input").value = "What about CRLF?";
   await sandbox.submitComposer();
   await tick();
-  assert.deepEqual(asked().at(-1), {
+  const { question_id: questionId, ...sent } = asked().at(-1);
+  assert.match(questionId, ULID, "each question goes with its own id (#2064)");
+  assert.deepEqual(sent, {
     target: BUILDER, provider: "copilot", prompt: "What about CRLF?", model: null, effort: null,
     lookup_context: false, conversation: "c1",
   });
@@ -384,10 +389,11 @@ async function m365Cases() {
   assert.equal(audience(), "builder-one gets only your question: the earlier turns came from Microsoft 365. To bring an answer along, use Quote in question under it.");
   assert.deepEqual($("#chat-audience").querySelectorAll(".whole-word").map((w) => w.textContent), ["builder-one"]);
   assert.equal($("#send-btn").disabled, false);
-  // This agent's own model isn't a peer: it gets the question alone too, as any responder does.
+  // This agent's own model isn't a peer: its label policy allows every label on the owner's
+  // agent, so it gets the latest turns that fit, Microsoft 365's among them (#2064).
   $("#chat-responder").value = "local:copilot";
   await fire($("#chat-responder"), "change");
-  assert.equal(audience(), "Send only your question to This agent. Its answer shows here and under Tasks.");
+  assert.equal(audience(), "Follow-ups to This agent include this conversation's latest turns that fit its context, whoever answered them. Its answer shows here and under Tasks.");
   // A refusal shows in the agent's words, keeping what was typed.
   routes = {
     "POST /api/chat/ask": () => ({ status: 400, body: { error: "This conversation's Microsoft 365 answers came for another account. Start a new conversation." } }),
@@ -418,6 +424,10 @@ async function newCases() {
   assert.equal(document.activeElement, $("#chat-input"));
   assert.equal(askFeed(), "Ask a question to start a new conversation. It is kept with its answers, in the list of conversations.");
   assert.ok(row("c3") && row("c1"), "the others stay in the list");
+  // With no earlier turns, this agent's model gets the question alone.
+  $("#chat-responder").value = "local:copilot";
+  sandbox.updateChatAudience();
+  assert.equal(audience(), "Send only your question to This agent. Its answer shows here and under Tasks.");
   $("#chat-responder").value = `${BUILDER}:copilot`;
   sandbox.updateChatAudience();
   routes = {
@@ -616,7 +626,7 @@ async function archiveCases() {
   await tick();
   assert.equal(toasts.at(-1), "Conversation restored; “Can you review the docs?” was archived to make room");
   assert.ok(titles().includes("Old release notes"));
-  assert.equal(audience(), "Follow-ups include your last 6 turns with builder-one. Its answer shows here and under Tasks.");
+  assert.equal(audience(), "Follow-ups include your latest turns with builder-one that fit its context. Its answer shows here and under Tasks.");
   assert.equal($("#send-btn").disabled, false, "restored, it goes on");
   assert.equal(focusKey(), "c4:archive");
   await fire($("#chat-archived"), "click");
@@ -866,7 +876,7 @@ async function followUpCases() {
   assert.equal(P.chat.thread.id, "c7");
   assert.equal($("#chat-responder").value, `${BUILDER}:copilot`);
   assert.equal(audience(),
-    "Follow-ups include your last 6 turns with builder-one, not the turns from Microsoft 365. To bring an answer along, use Quote in question under it.");
+    "Follow-ups include your latest turns with builder-one that fit its context, not the turns from Microsoft 365. To bring an answer along, use Quote in question under it.");
   // Turned off on the allowlist, it gets only the question.
   const builder = sandbox.state.trusted.find((t) => t.id === BUILDER);
   builder.follow_ups = false;
@@ -874,10 +884,10 @@ async function followUpCases() {
   assert.equal(audience(),
     "builder-one gets only your question: on the allowlist, its follow-ups don't carry this conversation's turns. To bring an answer along, use Quote in question under it.");
   delete builder.follow_ups;
-  // This agent's model gets the question alone.
+  // This agent's model gets every turn its label policy allows, whoever answered it (#2064).
   $("#chat-responder").value = "local:copilot";
   await fire($("#chat-responder"), "change");
-  assert.equal(audience(), "Send only your question to This agent. Its answer shows here and under Tasks.");
+  assert.equal(audience(), "Follow-ups to This agent include this conversation's latest turns that fit its context, whoever answered them. Its answer shows here and under Tasks.");
 
   // Quote in question copies an answer into the box as a quote, after what is typed there, and
   // leaves the caret in the box.
@@ -903,6 +913,375 @@ async function followUpCases() {
     "builder-one gets only your question: other responders answered the earlier turns. To bring an answer along, use Quote in question under it.");
 }
 
+// ---------- #2064, part 3: receipts, question ids, history pages and the context limit ----------
+/** Message `n`'s id, a ULID as the agent gives them. */
+const mid = (n) => `01JZ${String(n).padStart(22, "0")}`;
+
+async function pagingCases() {
+  // A conversation opens at its latest page, read once: what it has in all says how many older
+  // messages are left, above them.
+  const turns = Array.from({ length: 120 }, (_, seq) => ({
+    id: mid(seq), seq, role: seq % 2 ? "answer" : "owner", text: `m${seq}`, at_ms: 3000 + seq,
+    task: 900 + Math.floor(seq / 2), ...(seq % 2 ? { by: "local" } : {}),
+  }));
+  const path = "/api/chat/conversations/c9";
+  const page = (end, title = "A long one") => {
+    const start = Math.max(0, end - 50);
+    return {
+      body: {
+        ...conversation("c9", title, ask("local", "this agent"), turns.slice(start, end), { continued_from: "c8" }),
+        more: start > 0, message_count: 120,
+      },
+    };
+  };
+  routes = {
+    [`GET ${path}`]: () => page(120),
+    [`GET ${path}?before=70`]: () => page(70),
+    [`GET ${path}?before=20`]: () => page(20),
+  };
+  let since = requests.length;
+  await sandbox.chatOpenAsk("c9");
+  await tick();
+  assert.deepEqual(requests.slice(since).map((r) => r.path), [path], "the latest page alone");
+  assert.equal(P.chat.thread.turns.length, 25);
+  const feed = $("#ask-feed");
+  const older = () => $("#ask-older");
+  assert.equal(feed.children[0].className, "chat-older", "it heads the conversation");
+  assert.equal(older().textContent, "Show earlier messages (70 more)");
+  assert.equal($("#ask-continued"), null, "the start isn't read yet");
+
+  // Scrolled up near its top, the page before it is read, above it.
+  feed.scrollTop = 900;
+  await fire(feed, "scroll");
+  assert.deepEqual(requests.slice(since).map((r) => r.path), [path], "not while far from the top");
+  feed.scrollTop = 40;
+  await fire(feed, "scroll");
+  await tick();
+  assert.deepEqual(requests.slice(since).map((r) => r.path), [path, `${path}?before=70`]);
+  assert.equal(P.chat.thread.turns.length, 50);
+  assert.equal(feed.querySelectorAll(".ask-question")[0].textContent, "m20");
+  assert.equal(older().textContent, "Show earlier messages (20 more)");
+
+  // From the keyboard: Show earlier messages says while it reads, and a failure says why in the
+  // agent's words, keeping the button.
+  routes[`GET ${path}?before=20`] = () => ({ status: 503, body: { error: "The agent is busy: try again." } });
+  older().focus();
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  const reading = fire(older(), "click");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(older().textContent, "Loading earlier messages…");
+  assert.ok(older().disabled);
+  open();
+  await reading;
+  gate = Promise.resolve();
+  await tick();
+  assert.equal(feed.querySelector(".chat-older .form-error").textContent, "The agent is busy: try again.");
+  assert.equal(feed.querySelector(".chat-older .form-error").getAttribute("role"), "alert");
+  assert.equal(document.activeElement, older(), "the focus stays on it");
+  // Read at last: its start shows the conversation it continues, and the focus goes to the
+  // conversation, the button gone.
+  routes[`GET ${path}?before=20`] = () => page(20);
+  await fire(older(), "click");
+  await tick();
+  assert.equal(P.chat.thread.turns.length, 60);
+  assert.equal(older(), null);
+  assert.equal(document.activeElement, feed);
+  assert.equal(feed.querySelectorAll(".ask-question")[0].textContent, "m0");
+  assert.equal(feed.querySelector(".chat-continued").textContent,
+    "Continued from “Summarize our week”, which reached its size limit.");
+
+  // Renamed (as pinned, archived or brought back), the agent answers with the latest page: the
+  // older ones read stay, and nothing is read again. Told it changed, it reads the latest page
+  // alone, the older ones kept.
+  since = requests.length;
+  sandbox.chatChanged(page(120, "Renamed").body);
+  assert.equal(P.chat.thread.turns.length, 60, "no older turn dropped");
+  assert.equal(P.chat.thread.conversation.title, "Renamed");
+  assert.equal(P.chatList.conversations.find((c) => c.id === "c9").messages, 120, "the list counts all of it");
+  sandbox.onChatsEvent({ type: "chats", conversation: "c9" });
+  await tick();
+  assert.deepEqual(requests.slice(since).map((r) => r.path).filter((p) => p.startsWith(path)), [path]);
+  assert.equal(P.chat.thread.turns.length, 60);
+  assert.equal(P.chat.thread.conversation.more, false);
+
+  // The link opens the conversation it continues.
+  await fire($("#ask-continued"), "click");
+  await tick();
+  assert.equal(P.chat.thread.id, "c8");
+  assert.match(askFeed(), /Summarize our week/);
+
+  // Read again (told it changed) while an older page is read, it keeps that page once both are
+  // read, though the latest page came after it.
+  await sandbox.chatOpenAsk("c9");
+  await tick();
+  assert.equal(P.chat.thread.turns.length, 25);
+  let release;
+  gate = new Promise((resolve) => { release = resolve; });
+  const earlier = sandbox.chatLoadOlder(P.chat.thread);
+  const again = sandbox.chatReloadThread();
+  release();
+  await Promise.all([earlier, again]);
+  gate = Promise.resolve();
+  await tick();
+  assert.equal(P.chat.thread.turns.length, 50, "the older page read meanwhile stays");
+  assert.equal(older().textContent, "Show earlier messages (20 more)");
+
+  // A private chat reads its older messages the same way.
+  const alice = Array.from({ length: 60 }, (_, seq) => ({
+    id: mid(500 + seq), seq, role: seq % 2 ? "peer" : "owner", text: `p${seq}`, at_ms: 4000 + seq, ...(seq % 2 ? { by: ALICE } : {}),
+  }));
+  const privatePath = "/api/chat/conversations/c10";
+  const privatePage = (end) => ({
+    body: { ...conversation("c10", "Lunch, again", privately(ALICE), alice.slice(Math.max(0, end - 50), end)), more: end > 50, message_count: 60 },
+  });
+  routes = { [`GET ${privatePath}`]: () => privatePage(60), [`GET ${privatePath}?before=10`]: () => privatePage(10) };
+  sandbox.chatReopen(privatePage(60).body);
+  await tick();
+  const shown = () => $("#private-feed").querySelectorAll(".md").map((m) => m.textContent);
+  assert.equal(shown().length, 50);
+  assert.equal($("#private-older").textContent, "Show earlier messages (10 more)");
+  await fire($("#private-older"), "click");
+  await tick();
+  assert.deepEqual(shown(), alice.map((m) => m.text));
+  assert.equal($("#private-older"), null);
+  routes = {};
+  sandbox.chooseChat("ask");
+  sandbox.resetAskConversation();
+}
+
+async function receiptCases() {
+  // Under each answer, its Context chip: what went with its question, by the messages' ids, with
+  // why, the tokens of each part and the budget; none under one asked before receipts were kept.
+  const ids = Array.from({ length: 8 }, (_, n) => mid(700 + n));
+  const receipt = (answer, question, task, more) => ({
+    answer, question, task, at_ms: 5000, tokens: { context: 0, question: 6, attachments: 0 },
+    budget: { tokens: 8000, from: "fallback" }, rung: "whole", used: [], withheld: [], ...more,
+  });
+  server.atHand.push(conversation("c11", "Why does the build fail?", ask("local", "this agent"), [
+    { id: ids[0], seq: 0, role: "owner", text: "Before receipts", at_ms: 5000, task: 60 },
+    { id: ids[1], seq: 1, role: "answer", text: "An old answer.", at_ms: 5001, task: 60, by: "local" },
+    { id: ids[2], seq: 2, role: "owner", text: "Why does the build fail?", at_ms: 5002, task: 61 },
+    { id: ids[3], seq: 3, role: "answer", text: "A missing feature flag.", at_ms: 5003, task: 61, by: "local",
+      receipt: receipt(ids[3], ids[2], 61, { withheld: [{ part: "turn", ids: ids.slice(0, 2), why: "labels", labels: ["Confidential"] }] }) },
+    { id: ids[4], seq: 4, role: "owner", text: "And on Windows?", at_ms: 5004, task: 62 },
+    { id: ids[5], seq: 5, role: "answer", text: "The path separator.", at_ms: 5005, task: 62, by: "local",
+      receipt: receipt(ids[5], ids[4], 62, {
+        budget: { tokens: 20000, window: 128000, from: "cap" }, tokens: { context: 1234, question: 4, attachments: 120 },
+        rung: "left_out", used: [{ part: "turn", ids: ids.slice(2, 4), tokens: 1234 }],
+        withheld: [{ part: "turn", ids: ids.slice(0, 2), why: "room" }],
+      }) },
+    { id: ids[6], seq: 6, role: "owner", text: "And on macOS?", at_ms: 5006, task: 63 },
+    { id: ids[7], seq: 7, role: "answer", text: "This question couldn't be answered.", at_ms: 5007, task: 63, by: "local", ended: "failed",
+      receipt: receipt(ids[7], ids[6], 63, {
+        budget: { tokens: 20000, window: 32000, from: "window" }, rung: "cut",
+        used: [{ part: "turn", ids: ids.slice(4, 6), tokens: 900, cut: true }],
+        withheld: [{ part: "turn", ids: ids.slice(2, 4), why: "follow_ups_off" }],
+      }) },
+  ]));
+  await sandbox.chatOpenAsk("c11");
+  await tick();
+  const turns = $("#ask-feed").querySelectorAll(".ask-turn");
+  assert.equal(turns[0].querySelector(".ask-context"), null, "asked before receipts were kept");
+  const chip = (answer) => $(`#ask-context-${answer}`);
+  const panel = (answer) => $(`#ask-receipt-${answer}`);
+  assert.equal(chip(ids[3]).textContent, "Context: 1 withheld");
+  assert.equal(chip(ids[5]).textContent, "Context: 1 used, 1 withheld");
+  assert.equal(chip(ids[7]).textContent, "Context: 1 used, 1 withheld", "a question that got no answer has one too");
+  assert.match(chip(ids[5]).className, /(^| )chip( |$)/, "the page's chip");
+  assert.equal(chip(ids[5]).localName, "button");
+  assert.equal(chip(ids[5]).getAttribute("aria-expanded"), "false");
+  assert.equal(chip(ids[5]).getAttribute("aria-controls"), `ask-receipt-${ids[5]}`);
+  assert.ok(panel(ids[5]).hidden);
+
+  // Opened, it lists the receipt; the questions it names are the ones read here.
+  await fire(chip(ids[5]), "click");
+  assert.equal(chip(ids[5]).getAttribute("aria-expanded"), "true");
+  assert.ok(!panel(ids[5]).hidden);
+  const lines = (answer) => panel(answer).children.filter((n) => n.localName === "p").map((p) => p.textContent);
+  assert.deepEqual(lines(ids[5]), [
+    "What went with the question",
+    "Budget: 20,000 tokens, your limit (the model window is 128,000 tokens).",
+    "Tokens: context 1,234, question 4, attachments 120.",
+    "Older turns were left out for room; the latest that fit went whole.",
+    "Used", "Withheld",
+    "Message ids only: a receipt keeps no message's text.",
+  ]);
+  const items = (answer) => panel(answer).querySelectorAll("li").map((li) => [
+    li.children[0].textContent, li.querySelectorAll("code").map((c) => c.textContent),
+  ]);
+  assert.deepEqual(items(ids[5]), [
+    ["Turn · 1,234 tokens: “Why does the build fail?”", ids.slice(2, 4)],
+    ["Turn · no room was left for it: “Before receipts”", ids.slice(0, 2)],
+  ]);
+  await fire(chip(ids[3]), "click");
+  assert.deepEqual(lines(ids[3]).slice(1, 4), [
+    "Budget: 8,000 tokens: the model window isn't known.", "Tokens: context 0, question 6.", "No earlier turn went with the question.",
+  ]);
+  assert.deepEqual(items(ids[3]), [["Turn · its sensitivity labels aren't allowed: Confidential: “Before receipts”", ids.slice(0, 2)]]);
+  await fire(chip(ids[7]), "click");
+  assert.deepEqual(lines(ids[7]).slice(1, 4), [
+    "Budget: 20,000 tokens: the model window of 32,000 tokens, less room for the answer and instructions.",
+    "Tokens: context 0, question 6.", "Not even the latest turn fit whole: its answer was cut to fit.",
+  ]);
+  assert.deepEqual(items(ids[7]), [
+    ["Turn · 900 tokens · cut to fit: “And on Windows?”", ids.slice(4, 6)],
+    ["Turn · you turned off carrying this peer's turns to its follow-ups: “Why does the build fail?”", ids.slice(2, 4)],
+  ]);
+
+  // Open stays open as the conversation is drawn again; Escape closes it, the focus on its chip.
+  sandbox.renderAskConversation();
+  assert.ok(!panel(ids[5]).hidden);
+  assert.equal(chip(ids[5]).getAttribute("aria-expanded"), "true");
+  await fire(panel(ids[5]).querySelector("code"), "keydown", { key: "Escape" });
+  assert.ok(panel(ids[5]).hidden);
+  assert.equal(chip(ids[5]).getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, chip(ids[5]));
+  await fire(chip(ids[3]), "click");
+  await fire(chip(ids[7]), "click");
+}
+
+async function questionIdCases() {
+  // Each question gets a ULID when it is written. Sent again after a failure (which may have
+  // reached the agent), it goes with the same id; the agent, which kept it, answers that it was
+  // sent already, and it shows once, the box cleared.
+  $("#chat-lookup").checked = false;
+  $("#chat-responder").value = "local:copilot";
+  await fire($("#chat-responder"), "change");
+  const input = $("#chat-input");
+  const text = "Does it fail on Linux?";
+  routes = { "POST /api/chat/ask": () => ({ status: 502, body: { error: "The agent can't be reached" } }) };
+  input.value = text;
+  await sandbox.submitComposer();
+  assert.equal($("#chat-error").textContent, "The agent can't be reached");
+  assert.equal(input.value, text, "what was typed stays");
+  const first = asked().at(-1).question_id;
+  assert.match(first, ULID);
+  // It reached the agent after all, which kept it in the conversation.
+  server.find("c11").messages.push({ id: first, seq: 8, role: "owner", text, at_ms: 5008, task: 64 });
+  routes = {
+    "POST /api/chat/ask": () => ({
+      status: 409, body: { error: "This question was sent already: its answer shows in its conversation.", conversation: "c11", task: 64 },
+    }),
+  };
+  const before = requests.length;
+  await sandbox.submitComposer();
+  await tick();
+  assert.equal(asked().at(-1).question_id, first, "a retry sends the same id");
+  assert.equal(asked().at(-1).conversation, "c11");
+  assert.ok(requests.slice(before).some((r) => r.path === "/api/chat/conversations/c11"), "the conversation is read again");
+  assert.equal($("#chat-error").textContent, "");
+  assert.equal(input.value, "");
+  assert.deepEqual($("#ask-feed").querySelectorAll(".ask-question").filter((q) => q.textContent === text).length, 1);
+
+  // Another question gets another id.
+  routes = { "POST /api/chat/ask": () => ({ status: 400, body: { error: "Refused." } }) };
+  input.value = "And on BSD?";
+  await sandbox.submitComposer();
+  const next = asked().at(-1).question_id;
+  assert.match(next, ULID);
+  assert.notEqual(next, first);
+  // The same words to another responder are another question, with another id.
+  $("#chat-responder").value = `${BUILDER}:copilot`;
+  await fire($("#chat-responder"), "change");
+  await sandbox.submitComposer();
+  const other = asked().at(-1);
+  assert.equal(other.target, BUILDER);
+  assert.match(other.question_id, ULID);
+  assert.notEqual(other.question_id, next, "asked of another responder");
+  $("#chat-responder").value = "local:copilot";
+  await fire($("#chat-responder"), "change");
+  input.value = "";
+  $("#chat-error").textContent = "";
+
+  // Try again asks once more with a new id, even when the same words to the same responder just
+  // failed to send: their id may be kept already, and the agent would refuse it as sent.
+  const m365 = { target: "workiq", name: "Microsoft 365 Copilot" };
+  await sandbox.askWorkiq(m365, "And on BSD?");
+  const failed = asked().at(-1).question_id;
+  sandbox.retryWorkiqAsk({ ...m365, task: { prompt: "And on BSD?" } });
+  await tick();
+  const retried = asked().at(-1);
+  assert.equal(retried.prompt, "And on BSD?");
+  assert.match(retried.question_id, ULID);
+  assert.notEqual(retried.question_id, failed, "Try again isn't a resend");
+  $("#chat-error").textContent = "";
+
+  // A question shown while it is sent (as Microsoft 365's), which the conversation brings back
+  // kept before the send answers (as after another tab asked it), shows once.
+  const thread = P.chat.thread;
+  thread.turns.push({ task: { id: null, prompt: "Who moved it?", status: "running", started_ms: 1, workiq: true }, name: "Microsoft 365 Copilot", target: "workiq", question: mid(800) });
+  const kept = structuredClone(server.find("c11"));
+  kept.messages.push({ id: mid(800), seq: 9, role: "owner", text: "Who moved it?", at_ms: 5009, task: 65 });
+  sandbox.askThreadFrom(thread, kept);
+  assert.equal(thread.turns.filter((t) => t.task.prompt === "Who moved it?").length, 1);
+  routes = {};
+  sandbox.resetAskConversation();
+}
+
+async function contextLimitCases() {
+  // Settings › Data and retention sets the context's limit: 32,000 tokens unless set.
+  await sandbox.loadChatSettings();
+  const [field, save, cancel] = ["tokens", "save", "cancel"].map((k) => $(`#chat-context-${k}`));
+  assert.equal(field.value, "32000");
+  assert.ok(!field.disabled && save.disabled && cancel.disabled);
+  assert.equal($('label[for="chat-context-tokens"]').textContent, "Most tokens of earlier turns");
+  assert.deepEqual(field.getAttribute("aria-describedby").split(" "), ["chat-context-hint", "chat-context-error"]);
+  const form = $("#chat-context-form");
+  assert.deepEqual(form.querySelector(".form-actions").children.map((b) => b.textContent), ["Cancel", "Save limit"]);
+  const posts = () => requests.filter((r) => r.method === "POST" && r.path === "/api/chat/settings").map((r) => r.body);
+  const saved = posts().length;
+
+  // Out of range: refused under the field, which keeps it.
+  field.value = "500";
+  await fire(field, "input");
+  assert.ok(!save.disabled && !cancel.disabled);
+  await fire(form, "submit");
+  assert.equal($("#chat-context-error").textContent, "Enter a whole number of tokens from 1,000 to 1,000,000.");
+  assert.equal(field.getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, field);
+  assert.equal(field.value, "500");
+  assert.equal(posts().length, saved);
+
+  // Saved: while it saves its button says so; then the form shows the limit saved.
+  field.value = "50000";
+  await fire(field, "input");
+  assert.equal($("#chat-context-error").textContent, "");
+  assert.equal(field.getAttribute("aria-invalid"), null);
+  routes = {
+    "POST /api/chat/settings": (r) => {
+      server.settings = { ...server.settings, ...r.body };
+      return { body: { settings: server.settings, limits: server.limits, deleted: [] } };
+    },
+  };
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  const saving = fire(form, "submit");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(save.textContent, "Saving…");
+  assert.ok(save.disabled && field.disabled);
+  open();
+  await saving;
+  gate = Promise.resolve();
+  assert.deepEqual(posts().slice(saved), [{ context_tokens: 50000 }]);
+  assert.equal(toasts.at(-1), "Context limit saved: 50,000 tokens");
+  assert.equal(field.value, "50000");
+  assert.ok(save.disabled && cancel.disabled);
+
+  // The agent's refusal shows in its words, keeping what was typed; Cancel shows what is saved.
+  routes = { "POST /api/chat/settings": () => ({ status: 400, body: { error: "the context limit must be from 1000 to 1000000 tokens, not 2000" } }) };
+  field.value = "2000";
+  await fire(field, "input");
+  await fire(form, "submit");
+  assert.equal($("#chat-context-error").textContent, "the context limit must be from 1000 to 1000000 tokens, not 2000");
+  assert.equal(field.value, "2000");
+  await fire(cancel, "click");
+  assert.equal(field.value, "50000");
+  assert.equal($("#chat-context-error").textContent, "");
+  assert.ok(save.disabled);
+  routes = {};
+}
+
 (async () => {
   layoutCases();
   await listCases();
@@ -918,7 +1297,11 @@ async function followUpCases() {
   await liveCases();
   await retentionCases();
   await followUpCases();
-  console.log("ok: the chat's kept conversations are listed beside it latest activity first, open whole and go on, start anew, rename, pin, archive and restore, delete with an undo, search, say what a follow-up to a peer's agent carries, quote an answer in the question, and keep their retention");
+  await pagingCases();
+  await receiptCases();
+  await questionIdCases();
+  await contextLimitCases();
+  console.log("ok: the chat's kept conversations are listed beside it latest activity first, open at their latest page (older ones as they are scrolled up, and the conversation they continue) and go on, start anew, rename, pin, archive and restore, delete with an undo, search, say what a follow-up to a peer's agent carries, quote an answer in the question, show each answer's receipt under a Context chip, send each question once with its id, and keep their retention and context limit");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

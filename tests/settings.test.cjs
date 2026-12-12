@@ -440,6 +440,7 @@ async function sectionsCases() {
     "fix-main-first": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
+    "chat-context": "32,000 tokens (the default)",
   };
   for (const [id, value] of Object.entries(expected)) assert.equal(nowValue(id), value, id);
   assert.match(nowValue("data-folder"), /^Profile boss · data in C:\/data · your tasks in C:\/work$/);

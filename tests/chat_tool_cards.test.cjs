@@ -191,6 +191,7 @@ sandbox.chat = P.chat;
 
 mount(index, "main", 'class="main" id="main"');
 mount(index, "section", 'class="card setting" aria-labelledby="setting-chat-retention-h"');
+mount(index, "section", 'class="card setting" aria-labelledby="setting-chat-context-h"');
 sandbox.initChatList();
 sandbox.updateComposer();
 

@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-CONTEXT-1",
+      "area": "chat conversations",
+      "claim": "What a question asked in a kept conversation carries of it is decided per message for its responder (#2064): Work IQ gets the turns it answered there for the same Work IQ account; a peer's agent the turns it answered, its own Microsoft 365 answers among them, never another responder's turn and never another responder's Microsoft 365 turn, whether or not the conversation as a whole holds Microsoft 365 content; this agent's model every turn whose sensitivity labels its label policy allows (all of them on the owner's own agent), whoever answered it. A turn that got no answer goes to none of them. Each answer goes as external content naming who gave it, and the context says which turns were withheld and why.",
+      "tests": [
+        "lib::chats::context::a_peer_gets_its_own_turns_but_never_another_responders_microsoft_365_turn",
+        "lib::chats::context::work_iq_gets_its_own_turns_for_its_account",
+        "lib::chats::context::this_agents_model_gets_the_turns_its_label_policy_allows",
+        "lib::chats::a_follow_up_to_a_peer_carries_only_the_turns_it_answered_and_names_those_withheld",
+        "ui::a_conversation_survives_a_restart_and_goes_on",
+        "ui::an_answer_kept_after_a_restart_goes_back_only_to_the_responder_that_gave_it"
+      ]
+    },
+    {
+      "id": "CHAT-CONTEXT-2",
+      "area": "chat conversations",
+      "claim": "A question's context, its question included, takes at most its responder's token budget (#2064): the model window its models list gives for the model the question runs on (its smallest, normal window), less 8,000 tokens for the answer and 4,000 for the runner's instructions; 8,000 tokens when the window isn't known, as Work IQ's isn't; and never more than the owner's limit, 32,000 tokens unless context_tokens (1,000 to 1,000,000) is set in chats/settings.json, less what the question's attachments take, as they go in the same prompt. POST /api/chat/settings changes only the settings its body names, so saving the retention keeps the limit; one out of its range or unknown is refused. Each turn counts as its messages' stored tokens, and the latest turns that fit go, however many.",
+      "tests": [
+        "lib::chats::context::the_budget_is_the_model_window_less_the_room_for_output_and_instructions_within_its_cap",
+        "lib::ui::chat::a_questions_context_leaves_its_attachments_their_room_in_the_window",
+        "lib::chats::a_follow_up_to_a_peer_carries_its_latest_turns_within_its_token_budget",
+        "lib::workiq::conversation::ask_context_keeps_the_latest_turns_within_its_token_budget",
+        "lib::workiq::conversation::a_resumed_conversation_gives_work_iq_its_latest_turns_within_the_limits",
+        "ui::deleted_conversations_leave_the_disk_and_the_retention_runs_with_no_page_opened"
+      ]
+    },
+    {
+      "id": "CHAT-CONTEXT-3",
+      "area": "chat conversations",
+      "claim": "A question's context is packed in stable-prefix order: the rule for external content, pinned items, the summary of earlier turns, excerpts, the latest turns (numbered from 1 among those the responder may see), then the question. When it is full it goes down a ladder (#2064): every turn whole; older turns a summary covers (it covers a turn when it covers its answer) go as the summary; older turns are left out for room; when not even the latest turn fits whole its answer is cut, ending with …; when nothing fits the question goes alone. Notes in the context say which turns were summarized, left out, cut or withheld, and to ask for them by their number. Each pack says what it used and withheld, by the messages' ids and why (another responder, Microsoft 365 content, another account, labels, summarized, room), for its receipt.",
+      "tests": [
+        "lib::chats::context::each_rung_of_the_context_full_ladder_says_in_its_notes_what_was_left_out",
+        "lib::chats::context::a_summary_covers_only_the_turns_whose_answers_it_covers",
+        "lib::chats::a_follow_up_to_a_peer_carries_its_latest_turns_within_its_token_budget"
+      ]
+    },
+    {
+      "id": "CHAT-CONTEXT-4",
+      "area": "chat conversations",
+      "claim": "The context of a 1,000-message conversation is built, who sees what and then the pack, in under 50 ms at the 95th percentile in a test build, for this agent's model and a peer's agent alike (#2064).",
+      "tests": [
+        "lib::chats::context::the_context_of_a_1000_message_conversation_is_built_in_under_50_ms_at_p95"
+      ]
+    }
+  ]
+}
