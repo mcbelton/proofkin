@@ -162,9 +162,9 @@ and the model follows it.
 Each member runs at most its owner's [hourly limit](../README.md#hourly-limit) of the boss's
 tasks in any hour: by default 60 when the member's owner allowed the boss as one of their own
 peers (`proofkin peers allow <boss> --delegate --own`), 5 when the boss is another person's
-peer, and 20 otherwise. A pull request step's CI-fix, review and conflict rounds count once,
-as the step's task. The member's owner changes the limit with `--tasks-per-hour N`, and a
-running agent applies it from the boss's next task
+peer, and 20 otherwise. A pull request step's CI-fix, review and conflict rounds on its branch
+count once, as the step's task. The member's owner changes the limit with
+`--tasks-per-hour N`, and a running agent applies it from the boss's next task
 ([while the agent runs](../README.md#hourly-limit)).
 
 The boss keeps where each member's limit stands, from the member's reports and the tasks it

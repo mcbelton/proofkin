@@ -584,7 +584,8 @@ pub(crate) fn check_resume_members(
 }
 
 /// Picks from connected peers, except those that handed this work down or already tried it. A
-/// squad step isn't started on a member about to be away, if another can take it (#1943).
+/// squad step isn't started on a member about to be away, if another can take it (#1943). A
+/// pull request step follows `branch`, where a member counts its rounds once (#2205).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_peer(
     agent: &Agent,
@@ -596,6 +597,7 @@ pub(super) fn pick_peer(
     history: &CheckHistory,
     heavy: &[HeavyWork],
     holder: Option<&str>,
+    branch: Option<&str>,
     gate_folders: bool,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
@@ -651,19 +653,19 @@ pub(super) fn pick_peer(
         })
         .collect();
     // A pull request step's rounds count once toward a member's hourly quota (#2205): a round
-    // of one counted there already isn't held back by it.
-    let peers: Vec<PeerInfo> = if step.pr {
-        peers
+    // of one counted there already, on its branch, isn't held back by it.
+    let peers: Vec<PeerInfo> = match branch.filter(|_| step.pr) {
+        Some(branch) => peers
             .into_iter()
             .map(|mut peer| {
                 if let Some(load) = &mut peer.load {
-                    load.quota = agent.pull_step_quota(&peer.id, ctx.run_id.as_deref(), &step.id);
+                    load.quota =
+                        agent.pull_step_quota(&peer.id, ctx.run_id.as_deref(), &step.id, branch);
                 }
                 peer
             })
-            .collect()
-    } else {
-        peers
+            .collect(),
+        None => peers,
     };
     // A plan step goes only where its folder can start it now (#1286).
     let folders = gate_folders.then(|| folder_uses(agent, step, ctx, &peers));
@@ -822,6 +824,7 @@ pub fn squad_choice_with(
         None,
         &history,
         &[],
+        None,
         None,
         false,
         takes_images,

@@ -645,12 +645,15 @@ pub struct TaskQuota {
 }
 
 /// A pull request step a [`TaskQuota`] counted already: its run and its name on its
-/// requester's side, as its task's [`Origin`] says them.
+/// requester's side, as its task's [`Origin`] says them, and the branch its pull request is on.
+/// A task of the step on another branch is a new task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CountedStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
     pub step: String,
+    #[serde(default)]
+    pub branch: String,
 }
 
 impl TaskQuota {

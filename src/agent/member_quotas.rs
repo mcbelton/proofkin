@@ -306,15 +306,17 @@ impl Inner {
 
 impl Agent {
     /// Where `peer`'s hourly quota for this agent stands now for a task of pull request step
-    /// `step` of run `run` (#2205): none while it doesn't hold the step back, as for a round of
-    /// a step this agent sent it in the last hour, which counts once.
+    /// `step` of run `run` on branch `branch` (#2205): none while it doesn't hold the step back,
+    /// as for a round of a step this agent sent it on that branch in the last hour, which counts
+    /// once.
     pub(crate) fn pull_step_quota(
         &self,
         peer: &EndpointId,
         run: Option<&str>,
         step: &str,
+        branch: &str,
     ) -> Option<QuotaStand> {
-        let key = StepKey::new(run.map(str::to_owned), step.to_owned());
+        let key = StepKey::new(run.map(str::to_owned), step.to_owned(), branch.to_owned());
         let now = crate::check_history::now_ms();
         self.inner
             .member_quotas
@@ -342,8 +344,10 @@ mod tests {
         }
     }
 
+    const BRANCH: &str = "p2p/boss/1-1796000000";
+
     fn ship(run: &str) -> StepKey {
-        StepKey::new(Some(run.into()), "ship".into())
+        StepKey::new(Some(run.into()), "ship".into(), BRANCH.into())
     }
 
     /// #2205: the boss counts the tasks it sends a member between its reports, and a member at
@@ -362,11 +366,18 @@ mod tests {
         assert_eq!(stand.used, 2);
         assert!(stand.reached());
         assert_eq!(stand.frees_at, Some((start + 600_000) / 1000));
-        // Its round, sent again, isn't held back; a new step's task is.
+        // Its round, sent again, isn't held back; a new step's task is, as is the step on
+        // another branch, which the member counts as a new task.
         assert_eq!(quotas.stand(&peer, Some(&ship("r1")), start + MINUTE), None);
         assert!(
             quotas
                 .stand(&peer, Some(&ship("r2")), start + MINUTE)
+                .is_some()
+        );
+        let elsewhere = StepKey::new(Some("r1".into()), "ship".into(), "p2p/boss/2-1".into());
+        assert!(
+            quotas
+                .stand(&peer, Some(&elsewhere), start + MINUTE)
                 .is_some()
         );
         // The member's next report has it; the round sent again doesn't count again.
@@ -456,6 +467,7 @@ mod tests {
             steps: vec![crate::protocol::CountedStep {
                 run: Some("r1".into()),
                 step: "ship".into(),
+                branch: BRANCH.into(),
             }],
             ..quota(2, 2, Some(1800))
         };

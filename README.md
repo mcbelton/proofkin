@@ -1190,9 +1190,9 @@ Allowlist), it gets:
 | Neither | 20 |
 
 - **A pull request step counts once.** Its CI-fix, review and conflict rounds count as the
-  step's one task: a round of a step your agent admitted in the last hour neither counts
-  again nor is refused at the limit. A new step's task counts, as does the same step in
-  another run.
+  step's one task: a round of a step your agent admitted in the last hour, on the step's
+  branch, neither counts again nor is refused at the limit. A new step's task counts, as does
+  the same step in another run or on another branch, which is another pull request.
 - **The peer knows where it stands.** With its load and in its answer to each task, admitted
   or refused, your agent tells the peer its limit, how many of its tasks it admitted in the
   last hour, when the next one leaves the hour and which of them were pull request steps. A
@@ -1217,6 +1217,8 @@ Allowlist), it gets:
 the defaults and the one-time raise (claim HOURLY-QUOTA-OWN-DEFAULT),
 `lib::agent::quota::a_pull_request_steps_rounds_count_once_in_the_hourly_window` that a
 step's rounds count once (claim HOURLY-QUOTA-ROUNDS-ONCE),
+`lib::agent::quota::a_pull_request_task_on_another_branch_counts_as_a_new_task` that a task
+of the step on another branch counts (claim HOURLY-QUOTA-ROUNDS-BRANCH),
 `lib::agent::quota::answers_report_the_hourly_quota_and_mark_a_refusal_for_it` what the peer
 is told (claim HOURLY-QUOTA-REPORT), and
 `lib::agent::quota::a_running_agent_takes_a_changed_quota_from_the_saved_allowlist` that a

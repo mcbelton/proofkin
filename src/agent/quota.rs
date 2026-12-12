@@ -1,9 +1,9 @@
 //! A requester's hourly task quota on this agent (#2205, `proofkin peers allow
 //! --tasks-per-hour`): the tasks it admitted from the requester in the last hour, against the
-//! limit its allowlist entry sets. A pull request step's rounds count once, as the step's task.
-//! The requester learns where its quota stands with this agent's load and with each answer
-//! to its tasks, and a refusal for the quota is marked apart from other refusals (see
-//! [`TaskQuota`]).
+//! limit its allowlist entry sets. A pull request step's rounds on its branch count once, as the
+//! step's task. The requester learns where its quota stands with this agent's load and with
+//! each answer to its tasks, and a refusal for the quota is marked apart from other refusals
+//! (see [`TaskQuota`]).
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -16,39 +16,45 @@ use crate::llm::LlmTask;
 use crate::protocol::{CountedStep, Message, Origin, TaskQuota};
 use crate::trust::TrustStore;
 
-/// A pull request step, by its run and its name on its requester's side: its review, CI-fix
-/// and conflict rounds count once toward its requester's quota, as the step's task.
+/// A pull request step, by its run and its name on its requester's side and the branch its pull
+/// request is on: its review, CI-fix and conflict rounds count once toward its requester's
+/// quota, as the step's task. The requester names the run and the step, so a task on another
+/// branch, another pull request, counts as a new task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StepKey {
     run: Option<String>,
     step: String,
+    branch: String,
 }
 
 impl StepKey {
-    /// Pull request step `step` of run `run`.
-    pub(super) fn new(run: Option<String>, step: String) -> Self {
-        Self { run, step }
+    /// Pull request step `step` of run `run`, on branch `branch`.
+    pub(super) fn new(run: Option<String>, step: String, branch: String) -> Self {
+        Self { run, step, branch }
     }
 
-    /// The pull request step `task` is, as `origin` names it; none for any other task.
+    /// The pull request step `task` is, as `origin` names it, on the branch `task` follows;
+    /// none for any other task.
     pub(super) fn of(task: &LlmTask, origin: Option<&Origin>) -> Option<Self> {
-        task.pull_request.as_ref()?;
+        let pull = task.pull_request.as_ref()?;
         let origin = origin?;
         Some(Self {
             run: origin.run.clone(),
             step: origin.step.clone()?,
+            branch: pull.branch.clone(),
         })
     }
 
     /// The step a quota report names as counted already.
     pub(super) fn reported(step: &CountedStep) -> Self {
-        Self::new(step.run.clone(), step.step.clone())
+        Self::new(step.run.clone(), step.step.clone(), step.branch.clone())
     }
 
     fn counted(&self) -> CountedStep {
         CountedStep {
             run: self.run.clone(),
             step: self.step.clone(),
+            branch: self.branch.clone(),
         }
     }
 }
@@ -200,16 +206,23 @@ mod tests {
     use crate::llm::Provider;
     use crate::shares::{DATA_SHARE, ShareStore};
 
-    fn pull_task() -> LlmTask {
+    /// A pull request step's task, on `branch`.
+    fn pull_task_on(branch: &str) -> LlmTask {
         let mut task = LlmTask::new(Provider::Copilot, "follow the pull request");
         task.pull_request = Some(Box::new(
             serde_json::from_value(serde_json::json!({
-                "branch": "p2p/boss/1-1796000000", "commit": "c0ffee", "title": "Ship it",
+                "branch": branch, "commit": "c0ffee", "title": "Ship it",
             }))
             .unwrap(),
         ));
         task
     }
+
+    fn pull_task() -> LlmTask {
+        pull_task_on(SHIP_BRANCH)
+    }
+
+    const SHIP_BRANCH: &str = "p2p/boss/1-1796000000";
 
     fn step_of(run: &str, step: &str) -> Origin {
         Origin {
@@ -313,6 +326,7 @@ mod tests {
                 steps: vec![CountedStep {
                     run: Some("r1".into()),
                     step: "ship".into(),
+                    branch: SHIP_BRANCH.into(),
                 }],
             }
         );
@@ -406,6 +420,30 @@ mod tests {
             panic!("{answer:?}")
         };
         assert!(!answered.refused);
+    }
+
+    /// #2205: the requester names a pull request step's run and step, so only a task on the
+    /// step's branch is one of its rounds. Another person's peer (5 tasks an hour) that sends
+    /// pull request tasks named as the same step, each on a new branch, is refused at the sixth,
+    /// while a round of the step on a branch counted already still isn't counted.
+    #[tokio::test]
+    async fn a_pull_request_task_on_another_branch_counts_as_a_new_task() {
+        let per_hour = crate::trust::OTHER_PERSON_TASKS_PER_HOUR;
+        let (worker, boss, _sent, _events, _data) = worker_allowing(per_hour).await;
+        let inner = &worker.inner;
+        let ship = step_of("r1", "ship");
+        let admit = |branch: &str| {
+            let task = pull_task_on(branch);
+            inner.admit_task(&boss, &task, &mut run(StepKey::of(&task, Some(&ship))))
+        };
+        for n in 1..=per_hour {
+            admit(&format!("p2p/boss/{n}-1796000000")).unwrap();
+        }
+        let error = admit("p2p/boss/6-1796000000").unwrap_err();
+        assert!(QuotaReached::is_in(&error), "{error:#}");
+        admit(SHIP_BRANCH).unwrap();
+        let quota = inner.answer_quota(&boss, None).unwrap();
+        assert_eq!((quota.per_hour, quota.used), (per_hour, per_hour));
     }
 
     /// #2205: a running agent takes an allowlist entry `proofkin peers allow` changed: its

@@ -32,7 +32,7 @@ use super::placement::{
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
-    PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask,
+    PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask, pr_branch,
     pr_branch_sources, pr_sources, reviewers_for, signoff_steps,
 };
 use super::remakes;
@@ -994,6 +994,7 @@ pub(crate) async fn run_plan_reporting(
             history,
             &heavy,
             branch_holder(&pr_routes, pull, step, states),
+            pr_branch(plan, pull, step, states),
             true,
             |peer| {
                 let refusal = if let Some(pull) = pull {
