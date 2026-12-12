@@ -28,7 +28,10 @@
 // score against the bar Who and limits sets, offers Go live once it meets it with Teams replies
 // on, and says why a run sent it back to practice; Waiting for you lists what it would have
 // answered there, graded through /api/standin/queue/{id}/grade; and Try it shows the runs of
-// each place's eval cases (/api/standin/evals). It also sets your
+// each place's eval cases (/api/standin/evals). Where it listens also learns from a place
+// (#1844, /api/standin/learn): it starts a run on a chat, team or channel listed, shows its
+// progress with Stop and why it ended, and approves, edits or rejects the FAQ entries it
+// drafted, the approved ones joining the topic picked. It also sets your
 // name in Settings › This agent › Your name, through /api/profile/name. Uses app.js helpers:
 // $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel, wholeWords,
 // attachLimits, imageBase64 and openKbImport.
@@ -64,6 +67,10 @@ const standinState = {
   // The runs of the places' eval cases, newest first, as /api/standin/evals last answered
   // (null until read, or when reading them failed), and that request.
   evals: null, evalsLoading: null,
+  // Learn from this place (#1844): what GET /api/standin/learn last answered (null until
+  // read), that request, the timer that reads it again while a run goes, the draft being
+  // edited ({ id, question, answer } as typed), and the topic picked for approved entries.
+  learn: null, learnLoading: null, learnTimer: null, learnEditing: null, learnTopic: null,
 };
 
 // The control (or group) each field the server names in an error belongs to.
@@ -354,9 +361,17 @@ async function openStandin(tab, opener) {
   renderStandinRead();
   // Adding a place is a section of its own, open while no place is listed.
   $("#standin-find-section").open = !STANDIN_LISTED_KINDS.some((kind) => standinState.listening[kind].length);
+  standinClearErrors($("#standin-learn-section"));
+  $("#standin-learn-experts").value = "";
+  standinCheck("standin-learn-days", "30");
+  standinState.learn = null;
+  standinState.learnEditing = null;
+  standinFillLearnTopics();
+  renderStandinLearn();
   standinShowUnsaved();
   selectStandinTab(tab);
   $("#standin-dialog").showModal();
+  standinState.learnLoading = standinLoadLearn();
   // Whether the model that answers for the stand-in takes images, as it is set now.
   standinTryImages()?.ask("standin=true", true);
   if (tab === "try") $("#standin-try-asker").focus();
@@ -916,6 +931,9 @@ function standinTopicFacts(topic) {
 function renderStandinTopics() {
   const topics = standinState.info.topics;
   const list = $("#standin-topic-list");
+  // Approved entries join one of them (Learn from this place).
+  standinFillLearnTopics();
+  if (standinState.learn) renderStandinLearnDrafts();
   if (!topics.length) {
     list.replaceChildren(el("li", { class: "empty", text: "No topics yet: add one below, and it answers questions on it." }));
     return;
@@ -1171,7 +1189,7 @@ async function standinRemoveTopic(name) {
 // ---------- a topic's sources ----------
 
 // A source's kind, in words.
-const STANDIN_SOURCE_KINDS = { file: "File", link: "Link", search: "Microsoft 365 search" };
+const STANDIN_SOURCE_KINDS = { file: "File", link: "Link", search: "Microsoft 365 search", learned: "FAQ learned from a place" };
 
 // The add-source controls each field the server names in a refusal belongs to; the others
 // (the file, the topic, the limit) show under them.
@@ -1188,18 +1206,20 @@ function standinChars(n) {
   return `${Number(n).toLocaleString("en-US")} ${n === 1 ? "character" : "characters"}`;
 }
 
-/// Where `source` comes from, in a few words: its file's name, its link, or its search's
-/// query and where it looks.
+/// Where `source` comes from, in a few words: its file's name, its link, its search's query
+/// and where it looks, or the place its FAQ was learned from.
 function standinSourceName(source) {
   const origin = source.origin;
   if (origin.kind === "file") return origin.name;
   if (origin.kind === "link") return origin.url;
+  if (origin.kind === "learned") return origin.place;
   return origin.from ? `"${origin.query}" in ${origin.from}` : `"${origin.query}"`;
 }
 
 /// When `source` is read again, in words.
 function standinSourceRefresh(source) {
   if (source.next_refresh_ms != null) return `Each week, next after ${stamp(source.next_refresh_ms)}`;
+  if (source.origin.kind === "learned") return "Never: it grows as you approve the entries Learn from this place drafts there";
   return source.reads_again ? "When you refresh it" : "When you give the file again";
 }
 
@@ -1235,6 +1255,8 @@ function standinSourceItem(topic, source) {
   const id = `standin-source-${source.id}`;
   const name = standinSourceName(source);
   const search = source.origin.kind === "search";
+  // An FAQ learned from a place grows as you approve entries: it is never read again.
+  const learned = source.origin.kind === "learned";
   const facts = [
     ["Size", standinChars(source.chars)],
     ["Labels", source.labels?.length ? source.labels.join(", ") : search ? "None" : "None: not from Microsoft 365"],
@@ -1247,7 +1269,7 @@ function standinSourceItem(topic, source) {
     el("p", { class: "small warn-text", id: `${id}-failed` }, ...wholeWords(`Its last refresh failed ${stamp(source.failed.at_ms)}: ${source.failed.why}`)),
     el("p", { class: "muted small" }, ...wholeWords(`It keeps the copy read ${stamp(source.read_ms)}, of ${standinChars(source.chars)}.`)),
   ] : [];
-  const file = source.reads_again ? null : el("input", {
+  const file = source.reads_again || learned ? null : el("input", {
     type: "file", id: `${id}-file`, accept: attachLimits().accept, hidden: true, tabindex: "-1",
     onchange: async (e) => {
       const [picked] = [...(e.target.files ?? [])];
@@ -1255,7 +1277,7 @@ function standinSourceItem(topic, source) {
       if (picked) await standinRefreshSource(topic.name, source, picked);
     },
   });
-  const refresh = el("button", {
+  const refresh = learned ? null : el("button", {
     type: "button", class: "btn small", id: `${id}-refresh`, "aria-label": `Refresh ${name}`,
     "aria-describedby": source.failed ? `${id}-failed` : null,
     onclick: () => (file ? file.click() : standinRefreshSource(topic.name, source, null)),
@@ -1642,6 +1664,7 @@ function standinFillListening() {
     standinState.listening[kind].map((place, i) => [place, listening[kind][i].removed_topics ?? []])));
   renderStandinListened();
   standinFillTryPlaces();
+  standinFillLearnPlaces();
 }
 
 /// Mention names as chips (#1849): each name the tab has, saved or added since, with the
@@ -2060,6 +2083,7 @@ function standinListenedEntry(kind, place, index) {
       el("label", { class: "field" }, el("span", { text: "Mode" }), mode),
       el("label", { class: "field" }, el("span", { text: "When it answers" }), when),
       status.control,
+      standinLearnButton(kind, place, name),
       remove),
     status.notes,
     kind === "channels" ? standinReadersNote(place) : null,
@@ -2247,6 +2271,393 @@ function renderStandinRead() {
       el("span", { class: "standin-grow" }, ...wholeWords(place.name)),
       el("span", { class: "muted small", text: `read ${stamp(place.at_ms)}` })))
     : [el("li", { class: "empty muted small", text: "No chat read yet: each chat and channel the polls read shows here, with when." })]));
+}
+
+// ---------- Learn from this place (#1844) ----------
+
+// How often the section asks where a run is while it goes, in milliseconds.
+const STANDIN_LEARN_POLL_MS = 3000;
+
+// The control each field the server names in a refusal to start belongs to; others (the
+// model) show under the form.
+const STANDIN_LEARN_FIELDS = {
+  place: "standin-learn-place",
+  "place.chat": "standin-learn-place",
+  "place.team": "standin-learn-place",
+  "place.channel": "standin-learn-place",
+  days: "standin-learn-days",
+  experts: "standin-learn-experts",
+};
+
+// Who or what stopped a run, as its badge says.
+const STANDIN_LEARN_STOPPED = {
+  owner: ["Stopped by you", "badge neutral"],
+  budget: ["Out of budget", "badge warn"],
+  "work-iq": ["Stopped by Work IQ", "badge warn"],
+};
+
+/// The listed `place` of `kind` as POST /api/standin/learn takes it, by its IDs; none for a
+/// channel not looked up yet.
+function standinLearnPlace(kind, place) {
+  if (kind === "chats") return { chat: place.id };
+  if (kind === "teams") return { team: place.id };
+  return place.team_id && place.channel_id ? { team: place.team_id, channel: place.channel_id } : null;
+}
+
+/// The Place picker: each chat, team and channel listed as saved (a channel not looked up yet
+/// can't be picked), after "Choose a place…". What was picked stays picked while it is offered.
+function standinFillLearnPlaces() {
+  const select = $("#standin-learn-place");
+  const kept = select.value;
+  const listening = standinState.info.listening;
+  const kinds = { chats: (chat) => (chat.kind === "meeting" ? "meeting chat" : "group chat"), teams: () => "team", channels: () => "channel" };
+  const options = [el("option", { value: "", text: "Choose a place…" })];
+  for (const kind of STANDIN_LISTED_KINDS) {
+    for (const place of listening[kind]) {
+      const asked = standinLearnPlace(kind, place);
+      const what = asked ? kinds[kind](place) : "channel, not looked up yet";
+      options.push(el("option", { value: asked ? JSON.stringify(asked) : "", disabled: !asked, text: `${standinPlaceName(kind, place)} (${what})` }));
+    }
+  }
+  select.replaceChildren(...options);
+  select.value = options.some((o) => o.value === kept && !o.disabled) ? kept : "";
+}
+
+/// Picks the saved place `saved` of `kind` to learn from, from its row in Places: its window
+/// is next.
+function standinLearnFrom(kind, saved) {
+  standinClearErrors($("#standin-learn-form"));
+  $("#standin-learn-place").value = JSON.stringify(standinLearnPlace(kind, saved));
+  $("#standin-learn-section").scrollIntoView?.({ block: "nearest" });
+  document.querySelector('input[name="standin-learn-days"]:checked')?.focus();
+}
+
+/// The button in a saved place's row that picks it to learn from; none for a place not saved
+/// yet, or a channel not looked up.
+function standinLearnButton(kind, place, name) {
+  const saved = standinSavedPlace(kind, place);
+  if (!saved || !standinLearnPlace(kind, saved)) return null;
+  return el("button", {
+    "data-icon": "book", type: "button", class: "btn small standin-learn-open", "aria-label": `Learn FAQ entries from ${name}`,
+    onclick: () => standinLearnFrom(kind, saved),
+  }, "Learn FAQ entries");
+}
+
+/// Topic approved entries join: the stand-in's topics, keeping the one picked; none while it
+/// has no topic, which keeps Approve off.
+function standinFillLearnTopics() {
+  const select = $("#standin-learn-topic");
+  if (!select) return;
+  const topics = standinState.info.topics.map((t) => t.name);
+  const kept = standinState.learnTopic ?? select.value;
+  select.replaceChildren(...(topics.length
+    ? topics.map((name) => el("option", { value: name, text: name }))
+    : [el("option", { value: "", text: "No topic yet" })]));
+  select.disabled = !topics.length;
+  select.value = topics.includes(kept) ? kept : topics[0] ?? "";
+  standinWords($("#standin-learn-topic-hint"), topics.length
+    ? "Each entry you approve joins it as an FAQ of the place it was learned from, a source of the topic labeled with the place's sensitivity label (see Topics › Its sources)."
+    : "No topic yet: add one in Topics, then approve the drafts into it.");
+}
+
+/// The run as the section says it: its badge (where it is, or why it ended: done, stopped by
+/// you, out of budget, stopped by Work IQ or failed) and the server's words.
+function standinLearnRunShown(run) {
+  if (!run) return [null, "It hasn't learned from a place yet: pick a place above and start."];
+  const text = `${standinCap(run.shown)}.`;
+  if (run.going) {
+    if (run.stop) return [["Stopping", "badge warn"], `${text} You stopped it: it stops before its next read or draft.`];
+    return [[run.state === "drafting" ? "Drafting" : "Reading", "badge"], text];
+  }
+  if (run.state === "reading" || run.state === "drafting") {
+    return [["Ended", "badge neutral"], `${text} It stopped saying where it is: its process ended.`];
+  }
+  if (run.state === "done") return [["Done", "badge ok"], text];
+  if (run.state === "failed") return [["Failed", "badge danger"], text];
+  return [STANDIN_LEARN_STOPPED[run.stopped_by] ?? ["Stopped", "badge neutral"], text];
+}
+
+/// The run's progress, or why it ended, with Stop while it goes; Start is off then.
+function renderStandinLearnRun() {
+  const run = standinState.learn?.run ?? null;
+  const [badge, text] = standinLearnRunShown(run);
+  const status = $("#standin-learn-status");
+  const now = el("span", {}, badge ? el("span", { class: badge[1], text: badge[0] }) : null, badge ? " " : null, ...wholeWords(text));
+  // A live region: it changes only when what it says does.
+  if (status.textContent !== now.textContent) status.replaceChildren(...now.childNodes);
+  const when = [];
+  if (run) {
+    when.push(run.going ? `Started ${stamp(run.started_ms)}; last update ${stamp(run.updated_ms)}.` : `Started ${stamp(run.started_ms)}; ended ${stamp(run.updated_ms)}.`);
+    if (run.experts?.length) when.push(`Answers that count: yours and ${standinJoin(run.experts)}'s.`);
+  }
+  standinWords($("#standin-learn-when"), when.join(" "));
+  const going = Boolean(run?.going);
+  $("#standin-learn-stop").hidden = !going || Boolean(run.stop);
+  $("#standin-learn-submit").disabled = going;
+}
+
+/// A draft's ID prefix for its controls.
+function standinLearnDraftId(draft) {
+  return `standin-learn-draft-${draft.id}`;
+}
+
+/// A draft waiting for review: its question, its answer, who answered and when, the place and
+/// its sensitivity label, a link to the message; then Approve, Edit and Reject; or, while it is
+/// edited, its question and answer as fields, with Cancel and Save changes.
+function standinLearnDraftItem(draft) {
+  const id = standinLearnDraftId(draft);
+  const editing = standinState.learnEditing?.id === draft.id ? standinState.learnEditing : null;
+  const error = el("p", { class: "form-error field-error", id: `${id}-error`, role: "alert" });
+  if (editing) {
+    const question = el("input", {
+      id: `${id}-question`, type: "text", autocomplete: "off", class: "standin-learn-question",
+      "aria-describedby": `${id}-question-error`,
+      oninput: (e) => { editing.question = e.target.value; },
+    });
+    question.value = editing.question;
+    const answer = el("textarea", {
+      id: `${id}-answer`, rows: "4", spellcheck: "true", class: "standin-learn-answer-field",
+      "aria-describedby": `${id}-answer-error`,
+      oninput: (e) => { editing.answer = e.target.value; },
+    });
+    answer.value = editing.answer;
+    return el("li", { class: "standin-entry standin-learn-draft", "data-id": String(draft.id) },
+      standinPlaceField(question, "Question"),
+      standinPlaceField(answer, "Answer"),
+      error,
+      el("div", { class: "dialog-actions" },
+        el("button", { type: "button", class: "btn small", id: `${id}-cancel`, onclick: () => standinLearnCancelEdit(draft) }, "Cancel"),
+        el("button", { "data-icon": "save", type: "button", class: "btn small primary", id: `${id}-save`, onclick: (e) => standinLearnSaveEdit(draft, e.currentTarget) }, "Save changes")));
+  }
+  const label = draft.label === "unlabeled" ? "None (unlabeled)" : draft.label;
+  const facts = [
+    ["Answered by", `${draft.by}, ${stamp(draft.answered_ms)}`],
+    ["From", draft.name],
+    ["Label", label],
+  ];
+  const link = /^https:[/][/]/i.test(draft.link ?? "")
+    ? externalLink(draft.link, "Open the message in Teams", `Open the message in Teams, answering "${draft.question}"`,
+      { rel: "noopener noreferrer", referrerpolicy: "no-referrer" })
+    : null;
+  const noTopic = !standinState.info.topics.length;
+  return el("li", { class: "standin-entry standin-learn-draft", "data-id": String(draft.id) },
+    el("div", { class: "standin-entry-head" }, ...wholeWords(draft.question)),
+    el("p", { class: "standin-learn-answer" }, ...wholeWords(draft.answer)),
+    draft.edited ? el("p", { class: "muted small", text: "You edited it." }) : null,
+    el("dl", { class: "facts" },
+      ...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", {}, ...wholeWords(value))])),
+    link ? el("p", { class: "small" }, link) : el("p", { class: "muted small", text: "Work IQ gave no link to the message." }),
+    error,
+    el("div", { class: "standin-entry-actions" },
+      el("button", {
+        "data-icon": "approve", type: "button", class: "btn small", id: `${id}-approve`, disabled: noTopic,
+        "aria-label": `Approve "${draft.question}"`, "aria-describedby": "standin-learn-topic-hint",
+        onclick: (e) => standinLearnApprove(draft, e.currentTarget),
+      }, "Approve"),
+      el("button", {
+        "data-icon": "edit", type: "button", class: "btn small", id: `${id}-edit`, "aria-label": `Edit "${draft.question}"`,
+        onclick: () => standinLearnEdit(draft),
+      }, "Edit"),
+      el("button", {
+        "data-icon": "reject", type: "button", class: "btn small danger", id: `${id}-reject`, "aria-label": `Reject "${draft.question}"`,
+        onclick: (e) => standinLearnReject(draft, e.currentTarget),
+      }, "Reject")));
+}
+
+/// The drafts waiting for review, oldest first; focus stays on the control it was on.
+function renderStandinLearnDrafts() {
+  const list = $("#standin-learn-drafts");
+  const active = document.activeElement;
+  const refocus = active && list.contains(active) && active.id ? active.id : null;
+  const learn = standinState.learn;
+  const drafts = learn?.drafts ?? [];
+  const none = !learn ? "Reading the drafts…" : learn.run?.going
+    ? "None yet: each draft shows here as it is made."
+    : "No drafts wait for review.";
+  list.replaceChildren(...(drafts.length ? drafts.map(standinLearnDraftItem) : [el("li", { class: "empty muted small", text: none })]));
+  if (refocus) document.getElementById(refocus)?.focus();
+}
+
+function renderStandinLearn(drafts = true) {
+  renderStandinLearnRun();
+  if (drafts) renderStandinLearnDrafts();
+}
+
+/// Reads what Learn from this place keeps, shows it, and reads it again a moment later while a
+/// run goes and the dialog is open.
+async function standinLoadLearn() {
+  clearTimeout(standinState.learnTimer);
+  standinState.learnTimer = null;
+  let learn;
+  try {
+    learn = await api("/api/standin/learn");
+  } catch (err) {
+    $("#standin-learn-run-error").textContent = `Couldn't read Learn from this place: ${err.message}`;
+    return;
+  }
+  $("#standin-learn-run-error").textContent = "";
+  // The drafts show again when they changed, or when the run stopped going (the empty list
+  // says so); otherwise they stay as they are, with what is typed and focused in them.
+  const before = standinState.learn;
+  const changed = !before || JSON.stringify(learn.drafts) !== JSON.stringify(before.drafts)
+    || Boolean(learn.run?.going) !== Boolean(before.run?.going);
+  standinState.learn = learn;
+  renderStandinLearn(changed);
+  standinLearnPoll();
+}
+
+/// Reads again in a moment while a run goes and the dialog is open.
+function standinLearnPoll() {
+  clearTimeout(standinState.learnTimer);
+  standinState.learnTimer = null;
+  if (!standinState.learn?.run?.going || !$("#standin-dialog").open) return;
+  standinState.learnTimer = setTimeout(() => {
+    standinState.learnTimer = null;
+    if ($("#standin-dialog").open) standinState.learnLoading = standinLoadLearn();
+  }, STANDIN_LEARN_POLL_MS);
+}
+
+/// Takes `answer` (what Learn from this place keeps, as a route answered) as the section's.
+function standinLearnShow(answer) {
+  standinState.learn = answer;
+  renderStandinLearn();
+  standinLearnPoll();
+}
+
+/// Starts learning from the place picked, over the window picked, counting the answers of the
+/// people named; a refusal shows next to its field in the server's words, and nothing starts.
+async function standinLearnStart() {
+  const form = $("#standin-learn-form");
+  standinClearErrors(form);
+  const place = $("#standin-learn-place").value;
+  const body = {
+    place: place ? JSON.parse(place) : null,
+    days: Number(standinChecked("standin-learn-days") ?? 30),
+    experts: standinSplit($("#standin-learn-experts").value),
+  };
+  let answer;
+  try {
+    answer = await standinBusy($("#standin-learn-submit"), "Starting…", () =>
+      api("/api/standin/learn", { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    standinShowError(form, err, "#standin-learn-error", STANDIN_LEARN_FIELDS);
+    return;
+  }
+  standinLearnShow(answer);
+  toast(`Learning from ${answer.run?.name ?? "the place"}`);
+}
+
+/// Stops the run going: it stops before its next read or draft, keeping the drafts it made.
+async function standinLearnStop() {
+  $("#standin-learn-run-error").textContent = "";
+  let answer;
+  try {
+    answer = await standinBusy($("#standin-learn-stop"), "Stopping…", () =>
+      api("/api/standin/learn/stop", { method: "POST" }));
+  } catch (err) {
+    $("#standin-learn-run-error").textContent = err.message;
+    return;
+  }
+  standinLearnShow(answer);
+  $("#standin-learn-run").focus();
+  toast("Stopping: it stops before its next read or draft");
+}
+
+/// Shows `err`, about the draft `draft`, next to the field it names (the topic, or the edited
+/// question or answer), else under the draft.
+function standinLearnError(draft, err) {
+  const id = standinLearnDraftId(draft);
+  standinShowError($("#standin-learn-section"), err, `#${id}-error`,
+    { topic: "standin-learn-topic", question: `${id}-question`, answer: `${id}-answer` });
+}
+
+/// After a draft left the list, focus goes to the next one's Approve, or to the list.
+function standinLearnFocusAfter(at) {
+  const left = [...document.querySelectorAll("#standin-learn-drafts .standin-learn-draft")];
+  const next = left[Math.min(at, left.length - 1)];
+  (next?.querySelector("button") ?? $("#standin-learn-drafts")).focus();
+}
+
+/// Approves `draft` into the topic picked: its entry joins the topic's FAQ of the place.
+async function standinLearnApprove(draft, button) {
+  standinClearErrors($("#standin-learn-section"));
+  const topic = $("#standin-learn-topic").value;
+  const at = (standinState.learn?.drafts ?? []).findIndex((d) => d.id === draft.id);
+  let answer;
+  try {
+    answer = await standinBusy(button, "Approving…", () =>
+      api(`/api/standin/learn/drafts/${draft.id}/approve`, { method: "POST", body: JSON.stringify({ topic: topic || null }) }));
+  } catch (err) {
+    standinLearnError(draft, err);
+    return;
+  }
+  // The topic's sources as Topics shows them: the place's FAQ, added or grown.
+  const named = standinState.info.topics.find((t) => t.name === topic);
+  if (named && answer.source) {
+    const sources = (named.sources ?? []).filter((s) => s.id !== answer.source.id);
+    named.sources = [...sources, answer.source].sort((a, b) => a.id - b.id);
+  }
+  standinLearnShow(answer);
+  standinLearnFocusAfter(at);
+  toast(`Approved: the entry joins ${topic}`);
+}
+
+function standinLearnEdit(draft) {
+  standinState.learnEditing = { id: draft.id, question: draft.question, answer: draft.answer };
+  renderStandinLearnDrafts();
+  $(`#${standinLearnDraftId(draft)}-question`).focus();
+}
+
+function standinLearnCancelEdit(draft) {
+  standinState.learnEditing = null;
+  renderStandinLearnDrafts();
+  $(`#${standinLearnDraftId(draft)}-edit`)?.focus();
+}
+
+/// Saves the edited question and answer of `draft`; a refusal shows next to its field, keeping
+/// what was typed.
+async function standinLearnSaveEdit(draft, button) {
+  standinClearErrors($("#standin-learn-section"));
+  const editing = standinState.learnEditing;
+  let answer;
+  try {
+    answer = await standinBusy(button, "Saving…", () =>
+      api(`/api/standin/learn/drafts/${draft.id}`, {
+        method: "PUT", body: JSON.stringify({ question: editing.question, answer: editing.answer }),
+      }));
+  } catch (err) {
+    standinLearnError(draft, err);
+    return;
+  }
+  standinState.learnEditing = null;
+  standinLearnShow(answer);
+  $(`#${standinLearnDraftId(draft)}-edit`)?.focus();
+  toast("Draft saved");
+}
+
+/// Rejects `draft`, after asking: it is deleted, and nothing of it is kept.
+async function standinLearnReject(draft, button) {
+  const ok = await confirmDialog({
+    title: "Reject this draft?",
+    body: `"${draft.question}" is deleted and nothing of it is kept, so a later run may draft it again.`,
+    confirm: "Reject draft",
+    danger: true,
+  });
+  if (!ok) return;
+  standinClearErrors($("#standin-learn-section"));
+  const at = (standinState.learn?.drafts ?? []).findIndex((d) => d.id === draft.id);
+  let answer;
+  try {
+    answer = await standinBusy(button, "Rejecting…", () =>
+      api(`/api/standin/learn/drafts/${draft.id}`, { method: "DELETE" }));
+  } catch (err) {
+    standinLearnError(draft, err);
+    return;
+  }
+  if (standinState.learnEditing?.id === draft.id) standinState.learnEditing = null;
+  standinLearnShow(answer);
+  standinLearnFocusAfter(at);
+  toast("Draft rejected");
 }
 
 // ---------- Try it ----------
@@ -3623,6 +4034,8 @@ async function standinToggle() {
     });
   }
   dialog.addEventListener("close", () => {
+    clearTimeout(standinState.learnTimer);
+    standinState.learnTimer = null;
     document.getElementById(standinState.opener)?.focus();
   });
   const tablist = $("#standin-tabs");
@@ -3660,6 +4073,11 @@ async function standinToggle() {
   submit("#standin-try-form", standinTry);
   submit("#standin-listening-form", standinSaveListening);
   submit("#standin-find-form", standinFind);
+  submit("#standin-learn-form", standinLearnStart);
+  $("#standin-learn-stop").addEventListener("click", standinLearnStop);
+  $("#standin-learn-topic").addEventListener("change", (e) => {
+    standinState.learnTopic = e.target.value;
+  });
   $("#standin-log-kind").addEventListener("change", () => {
     standinState.logShown = STANDIN_LOG_PAGE;
     renderStandinLog();

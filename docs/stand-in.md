@@ -803,6 +803,10 @@ Topics tab (see [The Topics tab's sources](#the-topics-tabs-sources)):
 - **A Microsoft 365 search**: what to look for and where (`all`, or a list of `email`,
   `meetings`, `files`, `teams`, `people` and `connectors`, as a step's `workiq=` takes it),
   run as `proofkin kb import workiq` runs one, with the owner's Work IQ sign-in.
+- **An FAQ learned from a place**: the entries the owner approved from what
+  [Learn from this place](#learn-from-this-place) drafted in a chat, team or channel they
+  listed, one source a place in each topic. It grows as they approve more, and is never read
+  again.
 
 Each source is kept as a knowledge base topic of its own, named after the stand-in topic and
 the source's number (`payments-release-source-2`), which the topic answers from. It is a
@@ -1166,6 +1170,12 @@ Each command below follows `proofkin standin`:
 | `source refresh <topic> <id> [--file <path>]` | Reads a source again and replaces its text: a link or a search as it was added, a file from `--file`, which a file source needs and no other takes. A refresh that fails keeps the last copy, notes when and why on the source, prints it, and fails saying why. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
 | `source weekly <topic> <id> on\|off` | Turns a link's or a search's weekly refresh on or off: while the stand-in is on, the agent reads it again a week after it was last read (a day after a failed weekly refresh), on the stand-in's own Work IQ budget. It refuses a file. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
 | `source remove <topic> <id>` | Removes a source, and its knowledge base topic unless another of the stand-in's topics answers from it. It refuses when the topic would be left with nothing to answer from. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
+| `learn start --chat <chat>\|--team <team> [--channel <channel>] [--days 7\|30\|90] [--expert <person>]...` | Learns from a group or meeting chat, team or watched channel the owner listed, by its name in any case or its ID: reads its last 30 days (or `--days`) on the stand-in's Work IQ budget and drafts an FAQ entry from each question there the owner, or a person `--expert` names (an email address or a Teams user ID, at most 20), answered. It waits for the run and prints how it ended. It refuses, before reading a message, a place people outside the organization can read, or may, and one whose sensitivity label the stand-in doesn't allow. See [Learn from this place](#learn-from-this-place). | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
+| `learn stop` | Stops the run going before its next fetch or draft, keeping the drafts it made. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
+| `learn show [--json]` | Shows what the last run did and why it ended, then each draft waiting for review: its number, question, answer, who answered and when, the place, its label and its link. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
+| `learn edit <id> [--question "<question>"] [--answer "<answer>"]` | Changes a draft's question (one line, at most 300 characters) or answer (at most 4,000 characters) before it is approved. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
+| `learn approve <id> --topic <topic>` | Adds the draft's FAQ entry to the topic's source for its place, made at the first entry approved there, and the draft no longer waits. It refuses, keeping the draft, a topic the stand-in doesn't have, one with 20 sources already, and a label the stand-in doesn't allow. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
+| `learn reject <id>` | Deletes the draft, keeping nothing of it. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
 | `labels <list>` | Sets the sensitivity labels of the Microsoft 365 content askers may get, which a topic's knowledge may hold (`General,Public` by default), widening or narrowing them. It refuses `unknown`, `off`, `*` and `all`. Narrowing keeps the topics, and says which only take messages now, also those whose knowledge can't be read. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `ask --as "Name <email>" "<question>" [--json]` | Judges a question from that asker as if the stand-in were on and the owner away, says so, and shows the decision (as JSON with `--json`): with the model, the topic, the answer, its sources and the reasons, and for an answer, its confidence score with how each signal counted, the thresholds that applied (the topic's or the defaults: `ask` asks anywhere not listed) and a draft it would hold for the owner (`confidence`, `thresholds` and `draft` in the JSON). It keeps nothing and counts toward no limit. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829), [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
@@ -1230,7 +1240,8 @@ and its fields, two to a row where the dialog is wide:
 - **Where it listens**: **Chats you haven't listed**, **Mention names** (as chips), **Places**
   (each a compact row, with its **Status** and score) and **Add a chat, team or channel**, a
   section of its own that folds (see [The Where it listens tab](#the-where-it-listens-tab));
-  then **Last poll**.
+  then **Learn from this place** (see [Learn from this place](#learn-from-this-place)) and
+  **Last poll**.
 - **Who and limits**: **Never answers** (the subjects as chips, each with a button that removes
   it, after asking, and the field that adds one); **Who it answers** (with the people it answers
   or never replies to); **What it may share** (the sensitivity labels); **Urgent issues** (the
@@ -1444,6 +1455,9 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
   `take_messages_only` in `GET /api/standin/teams/{team}/channels`), and keeps it on its entry
   once added, while the dialog stays open. A channel already saved shows the note only once its
   team's channels are listed in the open dialog. Saving sends nothing more.
+- **Learn from this place**, a section of its own (see
+  [Learn from this place](#learn-from-this-place)); each saved place's row has **Learn FAQ
+  entries**, which picks it there.
 - **Last poll** (on the card too): when the agent last polled, and the chats and channels the
   polls read, last first, each with when, named as `proofkin standin show` names them (see
   [What `proofkin standin show` says](#what-proofkin-standin-show-says)).
@@ -1486,6 +1500,136 @@ commands write the same settings:
   Neither changes the other listening settings.
 - The tab adds a channel already looked up, by the IDs Work IQ gave. A channel written by hand
   with names only shows as not looked up yet, and is read once `channel add` looks it up.
+
+#### Learn from this place
+
+Learn from this place ([#1844](https://github.com/mcbelton/proofkin/issues/1844)) turns what
+was already answered in a place into FAQ entries: it reads a group chat, meeting chat, team or
+channel the owner listed and drafts an FAQ entry from each question there that the owner, or a
+person they name, answered. The owner reviews each draft, and only the ones they approve join a
+topic the stand-in answers from. It runs from the **Learn from this place** section of the
+Where it listens tab (below) or with `proofkin standin learn` (see [Commands](#commands)).
+
+**Where it learns.** Only a place the owner listed where the stand-in listens (see
+[Where it listens](#where-it-listens)), whatever its mode, even *Off*: a group or meeting
+chat, a team, which means each of its channels, or a watched channel that `channel add` looked
+up. A 1:1 chat is never listed, so it never learns from one. It asks Work IQ only for that
+place's messages: a chat's, or a channel's threads and their replies. It never asks about other
+chats, the owner's mail or files, and drops unread anything Work IQ gives from another chat or
+channel (the run counts them). A team's channel whose messages Work IQ doesn't give is left
+out, and the run says so.
+
+**Where it refuses.** Before it reads a message, it checks who can read the place, as the
+stand-in does before answering there (see [Who can read the reply](#who-can-read-the-reply)): a
+chat's members, a channel's readers, and each channel of a team. A place people outside the
+organization can read, or may (a guest or someone from another organization among its members,
+a channel shared with another organization, or members Work IQ doesn't give), is refused,
+saying why without naming anyone: it learns only where everyone who can read is in the
+organization. It also refuses a place whose sensitivity label the stand-in's askers may not get
+(`proofkin standin labels`, `General,Public` by default), or whose label it can't read: a team's
+label, the first of its group's, is its channels' too, and a chat has none in Microsoft Graph,
+so its entries are `unlabeled`. With the default labels, that refuses every chat, and every team
+without a label, until the owner allows `unlabeled` too (`proofkin standin labels
+General,Public,unlabeled`). And it refuses a place not listed, a second run while one goes,
+a start while 200 drafts wait, no model, and an owner whose organization Proofkin doesn't know
+(sign in to Work IQ again). Nothing is read or recorded when it refuses.
+
+**The window.** The last 7, 30 (the default) or 90 days, read newest first until the window's
+start, at most 20 fetches of each list (a chat's messages, a channel's threads, a thread's
+replies). A thread whose replies weren't all read is counted in the run's note.
+
+**Whose answers count.** The owner's, and those of up to 20 people they name, each an email
+address, which Work IQ must know in the organization, or a Teams user ID. A question is a
+message that asks something, from anyone else, and not a stand-in's reply. Its answer is the
+first later message in its chat or thread from the owner or a person named, and not a
+stand-in's reply, that quotes it, or else that comes before the next question. Each pair goes to
+the stand-in's model (`proofkin standin model`), as data in envelopes of its own, never as
+instructions; the model writes the question in general words, without people's names, and keeps
+the answer as given, or says it isn't one for an FAQ: it doesn't answer the question, is about
+one person's own matters, or only makes sense in its conversation (the run counts those as
+skipped). A run drafts at most 50 entries, from the latest questions it found, and doesn't draft
+again an answer whose draft still waits.
+
+**The budget and Stop.** Each Work IQ call counts toward the stand-in's own daily budget (600
+calls by default, `proofkin standin budget`), the one polling uses: a long run can spend what
+polling needs that day (see
+[Polling and the Work IQ budget](#polling-and-the-work-iq-budget)). When the budget is used up,
+the run stops reading and drafts from what it read (*Out of budget*); throttling, a sign-in or
+a policy stops it the same way (*Stopped by Work IQ*). **Stop** (or `proofkin standin learn
+stop`) stops it before its next fetch or draft, keeping the drafts it made; stopped while it
+reads, it drafts nothing. One run goes at a time. A run that hasn't said where it is for 15
+minutes counts as ended: its process stopped.
+
+**The drafts.** Each draft keeps the question in general words (one line, at most 300
+characters), the answer, who answered and when, the place, a link to the answer's message in
+Teams (when Work IQ gave one) and the place's sensitivity label. Drafts wait for review, at
+most 200, until the owner approves or rejects them:
+
+- **Approve** adds the entry to the topic the owner picks, the FAQ topic of that place: the
+  topic's source for the place, one source a place in each topic, made at the first entry
+  approved and grown by each later one. Like any [source](#a-topics-sources), it is a knowledge
+  base topic of its own, private, marked with the place's label, that the topic answers from;
+  it lists as *FAQ learned from* the place, and is never read again or refreshed. The entry is
+  `## FAQ: <question>`, the answer, "Answered by *Name* on *day*." and "Learned from
+  *place*", with the link. Approving is refused, keeping the draft, for a topic the stand-in
+  doesn't have, one with 20 sources already, or a label its askers may no longer get.
+- **Edit** changes the question (one line, at most 300 characters), the answer (at most 4,000
+  characters) or both, before approving.
+- **Reject** deletes the draft, and nothing of it is kept; a later run over the same messages
+  may draft it again.
+
+**What is kept.** Only the last run (the place, the window, the people named, its counts, who
+or what stopped it and why) and the drafts waiting for review, in `standin-learning.json`,
+readable by the owner only; then what the owner approved, in the topic's source. The messages
+read are held in the agent's memory during the run only: no file, log or knowledge keeps them,
+and nothing is kept of a rejected draft.
+
+```text
+> proofkin standin learn start --team Payments --channel Releases --days 90 --expert megan@contoso.com --profile alice
+> proofkin standin learn show --profile alice
+> proofkin standin learn edit 3 --answer "It ships on the 14th." --profile alice
+> proofkin standin learn approve 3 --topic payments-release --profile alice
+> proofkin standin learn reject 4 --profile alice
+```
+
+`learn start` waits for the run and prints how it ended; the web UI runs it in the background on
+the agent. The section sits in **Where it listens**, after **Add a chat, team or channel**:
+
+- **Place**: a chat, team or channel listed and saved (a channel not looked up yet can't be
+  picked). **Learn FAQ entries** in a saved place's row picks it here, and focus goes to the
+  window. **How far back it reads**: the last 7, 30 (the default) or 90 days. **People whose
+  answers count** (optional): besides the owner, email addresses or Teams user IDs, separated
+  by commas, at most 20. **Start learning** sends `POST /api/standin/learn` (`{"place",
+  "days", "experts"}`, the place as `{"chat": id}`, `{"team": id}` or `{"team": id,
+  "channel": id}`).
+- A refusal (see **Where it refuses** above, or a window it doesn't offer, or a person who
+  isn't one or that Work IQ doesn't know) shows next to its field (`place`, `days`, `experts`;
+  another, like `model`, under the form), in the server's words, keeping what was typed, and
+  nothing starts.
+- The last run shows under the form, in the server's words, with a badge saying where it is
+  (*Reading*, *Drafting*, *Stopping*) or why it ended: *Done*, *Stopped by you*, *Out of
+  budget* (the stand-in's daily Work IQ budget was used up: it drafted from what it had read),
+  *Stopped by Work IQ* (throttling, a sign-in, a policy), *Failed*, or *Ended* when it stopped
+  saying where it is (its process ended); then when it started and last said where it is, and
+  the people whose answers count. While it goes, the section reads it again every few seconds
+  while the dialog is open, **Start learning** is off, and **Stop** (`POST
+  /api/standin/learn/stop`) stops it before its next read or draft, keeping the drafts it made.
+- **Drafts to review**, oldest first, each with its question, its answer, who answered and
+  when, the place, its sensitivity label and **Open the message in Teams** (when Work IQ gave
+  a link), then **Approve**, **Edit** and **Reject**. **Topic approved entries join**, above
+  them, picks the topic (Approve is off while the stand-in has none). **Approve** (`POST
+  /api/standin/learn/drafts/{id}/approve`, `{"topic"}`) adds the entry to the topic's source
+  for that place: **Its sources** lists it as *FAQ learned from a place*, with **Remove** only.
+  **Edit** turns the question and the answer into fields, with **Cancel** and **Save changes**
+  (`PUT /api/standin/learn/drafts/{id}`, `{"question", "answer"}`). **Reject** asks first,
+  then deletes the draft (`DELETE /api/standin/learn/drafts/{id}`), keeping nothing of it. A
+  refusal shows next to the topic, the question or the answer, else under the draft.
+
+`GET /api/standin/learn` gives `{run, drafts, windows, default_days, max_experts,
+max_drafts, max_waiting, max_question_chars, shown}`; the run has the fields
+`standin-learning.json` keeps, `stopped_by` (`owner`, `budget` or `work-iq`) among them, with
+`going`, `started_ms`, `updated_ms` and `shown`; each draft has `answered_ms`, `entry` (the
+FAQ entry it adds) and `shown`. A refusal is `{"error", "field"}`.
 
 #### The Try it tab
 
@@ -2647,6 +2791,7 @@ Kept, on the owner's machine only:
 | A checkpoint per chat and channel: IDs and times only, and each watched channel's delta link; when polling started, when the away period started and when the owner came back | Finding new questions, and never reading in an away-only chat what was sent while the owner was back | The owner's profile | While the stand-in is on; deleted when it is turned off, or when the owner is back and it answers nowhere always | The owner |
 | The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, the chats and channels the polls read (IDs and kinds, never names) and when, and when the agent wasn't running when polls were due | Saying in `show`, the web UI and the digest when the stand-in last ran, where it read, and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the chats and channels read (at most 50) and the times it wasn't running (at most 100) for the log's retention period, also after the stand-in is turned off | The owner |
 | The digest's times (`standin-digest.json`): when the away period in progress started, the last one's start and end, when the last daily digest went, and the last digest's period and where it went (or the kind of failure); never a digest's text, which is built again from the log | Sending the digest once, and showing the last one | Owner-only file in the owner's profile | Until the next digest replaces it | The owner |
+| Learn from this place (`standin-learning.json`): the last run (the place, its window, the people named, its counts, who or what stopped it and why) and the drafts waiting for review, each with its question, answer, who answered and when, the place, its label, the answer's message ID and link; never a message read | Showing the run, and the drafts the owner approves, edits or rejects ([#1844](https://github.com/mcbelton/proofkin/issues/1844); see [Learn from this place](#learn-from-this-place)) | Owner-only file in the owner's profile | The run until the next replaces it; a draft until the owner approves it (its entry then in the topic's source) or rejects it (then nothing of it) | The owner |
 | Who can read a reply in each group chat, meeting chat and channel with a question: whether people outside the organization can, or may, and why (guests, another organization, shared, or not known), and when it was read, by the chat's or channel's ID; never the members | Deciding rule 6 without reading the members again for every question ([#1785](https://github.com/mcbelton/proofkin/issues/1785)) | The agent's memory only, never a file | At most 15 minutes; forgotten sooner when the stand-in is turned off, the owner is back and it answers nowhere always, or the owner's tenant changes | The agent |
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history
@@ -2657,14 +2802,16 @@ thread, in the agent's memory only, while it is decided; see
 the owner something (except their checkpoint), and anything from `proofkin standin ask`,
 `proofkin standin calibrate` or the try-it box (except the eval runs that go through it, as
 above), including the [images](../README.md#attachments-in-a-message) attached to a try-it
-question, which go to the stand-in's model only.
+question, which go to the stand-in's model only, and the messages Learn from this place reads,
+which the agent holds in memory during the run only.
 
 Nothing leaves the owner's machine except:
 
 - the model calls: the question, the messages before it in its chat or thread (at most 10, and
   4,000 characters) and the chosen topic's knowledge, as for any Proofkin task (and, for topic
   routing, what each topic covers); for the grounding check, only the answer and its sources'
-  titles, the excerpts it cites and what the place's topics cover;
+  titles, the excerpts it cites and what the place's topics cover; for Learn from this place,
+  each question and the answer found to it, with who answered and the place's name;
 - the reply posted to Teams (and the status message, when it is on), and a draft the owner
   sends, posted as the stand-in's reply;
 - the digest, when it goes by mail or Teams.
@@ -3561,6 +3708,8 @@ turned on outside tests.
 
 - [#842](https://github.com/mcbelton/proofkin/issues/842) Answer queued questions and save
   answers to topics
+- [#1844](https://github.com/mcbelton/proofkin/issues/1844) Learn from this place: FAQ drafts
+  from what was answered in a listed chat, team or channel, reviewed by the owner
 
 ### Phase 4, Teams agent
 

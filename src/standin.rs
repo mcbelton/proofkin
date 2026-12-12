@@ -47,7 +47,10 @@
 //! [`conversations`]). Try it says what is missing for the stand-in to answer a question it
 //! takes a message for, and where to add it (see [`Missing`]). A topic's sources, files, links
 //! and Microsoft 365 searches the owner adds to it, are each kept as knowledge it answers from,
-//! read again when the owner asks or each week (see [`sources`]).
+//! read again when the owner asks or each week (see [`sources`]). Learn from this place drafts
+//! FAQ entries from the questions people asked in a chat, team or channel the owner listed that
+//! they or people they named answered, and those the owner approves join a topic (see
+//! [`learning`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -81,6 +84,7 @@ pub mod digest;
 pub mod drafts;
 pub mod going_live;
 mod judging;
+pub mod learning;
 pub mod listening;
 pub mod log;
 mod missing;

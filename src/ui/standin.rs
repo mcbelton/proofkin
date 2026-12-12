@@ -968,7 +968,7 @@ pub(super) async fn remove_never(
 /// The place the owner listed that `value`, Try it's field `place`, names: `{"chat": id}`, a
 /// group or meeting chat; `{"team": id}`, a team's channels but those listed on their own; or
 /// `{"team": id, "channel": id}`, a channel listed on its own.
-fn listed_of(value: &Value) -> Result<Listed, ApiError> {
+pub(super) fn listed_of(value: &Value) -> Result<Listed, ApiError> {
     let place = object("place", value)?;
     only("place", place, &["chat", "team", "channel"])?;
     let id = |key: &str| -> Result<Option<String>, ApiError> {

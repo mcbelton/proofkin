@@ -30516,6 +30516,180 @@ async fn the_standin_try_it_shows_the_runs_of_each_places_eval_cases() {
     agent.shutdown().await;
 }
 
+/// Alice's web UI with the stand-in's two topics, listing the group chat Design review and the
+/// channel Platform / General, signed in to the fake Work IQ CLI in its teams mode (where a
+/// guest is among that channel's members), Learn from this place keeping `learning`. Her
+/// profile, agent, port, token and the fake CLI's folders.
+async fn standin_learning_ui(
+    home: &std::path::Path,
+    learning: Value,
+) -> (
+    Profile,
+    Agent,
+    u16,
+    String,
+    (tempfile::TempDir, tempfile::TempDir),
+) {
+    let (profile, agent, port, token) = standin_ui(home, Arc::new(StandinModel::default())).await;
+    let cli = standin_workiq_in_mode(&profile, "teams");
+    standin_two_topics(port, &token).await;
+    let places = json!({
+        "chats": [{ "id": "19:design@thread.v2", "name": "Design review", "kind": "group" }],
+        "channels": [{
+            "team": "Platform", "team_id": "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9",
+            "channel": "General", "channel_id": "19:platgeneral@thread.tacv2"
+        }]
+    });
+    let listening = "/api/standin/listening";
+    standin_call(port, &token, "PUT", listening, places, 200).await;
+    let path = proofkin::standin::learning::path(&profile);
+    std::fs::write(&path, learning.to_string()).unwrap();
+    (profile, agent, port, token, cli)
+}
+
+/// The run Learn from this place keeps, on Design review over `days` days, in `state`.
+fn standin_learning_run(state: &str, days: u32, started: i64, updated: i64) -> Value {
+    json!({
+        "place": { "chat": "19:design@thread.v2" },
+        "name": "the group chat \"Design review\"",
+        "days": days,
+        "label": "General",
+        "started_at": started,
+        "updated_at": updated,
+        "state": state,
+    })
+}
+
+/// Where it listens learns from a place (tests/standin.test.cjs `learning`, #1844): the last
+/// run says why it ended, out of the stand-in's Work IQ budget, in the server's words; each
+/// saved place's row picks it to learn from; Start sends the place, the window (30 days by
+/// default) and the people whose answers count, and a missing place, a person who isn't one
+/// and a place people outside the organization can read (a guest among a channel's members)
+/// are refused next to their fields, nothing starting. Each draft shows its question, answer,
+/// who answered and when, the place, its label and a link to the message; Edit saves a new
+/// question (a refused one shown next to it), Approve adds the entry to the topic picked, whose
+/// sources then list the place's FAQ, and Reject, after asking, deletes the draft, keeping
+/// nothing of it.
+#[tokio::test]
+async fn the_standin_dialog_learns_from_a_listed_place_and_reviews_its_drafts() {
+    use proofkin::standin::StandIn;
+    use proofkin::standin::sources::Origin;
+
+    let home = tempfile::tempdir().unwrap();
+    let now = Utc::now().timestamp();
+    let link = "https://teams.microsoft.com/l/message/19:design@thread.v2/1764900000000";
+    let draft = |id: u32, question: &str, answer: &str, by: &str, link: Option<&str>| {
+        let mut draft = json!({
+            "id": id, "place": { "chat": "19:design@thread.v2" },
+            "name": "the group chat \"Design review\"", "question": question, "answer": answer,
+            "by": by, "answered_at": now - 86_400 * i64::from(id), "label": "General",
+            "message": format!("m{id}"),
+        });
+        if let Some(link) = link {
+            draft["link"] = json!(link);
+        }
+        draft
+    };
+    let mut run = standin_learning_run("stopped", 30, now - 600, now - 300);
+    run["read"] = json!(3);
+    run["found"] = json!(3);
+    run["drafted"] = json!(3);
+    run["why"] = json!("the stand-in's daily Work IQ budget is used up");
+    run["stopped_by"] = json!("budget");
+    let rejected = "Megan signs the release off on Thursdays.";
+    let learning = json!({
+        "run": run,
+        "drafts": [
+            draft(
+                1,
+                "When does the payments release ship?",
+                "It ships on 4 June, after the security review.",
+                "Alice Smith",
+                Some(link),
+            ),
+            draft(2, "Who signs off the release?", rejected, "Megan Bowen", None),
+            draft(
+                3,
+                "Where is the release checklist?",
+                "In the team wiki, under Releases.",
+                "Alice Smith",
+                Some(link),
+            ),
+        ],
+        "next_id": 3
+    });
+    let (profile, agent, port, token, _cli) = standin_learning_ui(home.path(), learning).await;
+
+    standin_page("learning", port, &token).await;
+
+    let kept = std::fs::read_to_string(proofkin::standin::learning::path(&profile)).unwrap();
+    assert!(!kept.contains(rejected), "{kept}");
+    let standin = StandIn::load(&profile.standin_path()).unwrap();
+    let topic = standin
+        .topics
+        .iter()
+        .find(|topic| topic.name == "payments-release")
+        .unwrap();
+    assert_eq!(topic.sources.len(), 1, "{:?}", topic.sources);
+    let source = &topic.sources[0];
+    assert!(
+        matches!(&source.origin, Origin::Learned { place, .. } if place == "the group chat \"Design review\""),
+        "{:?}",
+        source.origin
+    );
+    let faq = profile.knowledge().read(&source.knowledge).unwrap();
+    assert!(
+        faq.contains("When does the next payments release ship?"),
+        "{faq}"
+    );
+    assert!(!faq.contains(rejected), "{faq}");
+    agent.shutdown().await;
+}
+
+/// While Learn from this place reads a place (tests/standin.test.cjs `learning-stop`), the
+/// section shows its progress in the server's words, with the people whose answers count, and
+/// Stop, Start off; Stop asks it to stop before its next read or draft, and the section reads
+/// it again until it ended, then says you stopped it. Closing the dialog stops reading again.
+#[tokio::test]
+async fn the_standin_dialog_shows_a_learning_runs_progress_and_stops_it() {
+    use proofkin::standin::learning::{Learning, State, StoppedBy};
+
+    let home = tempfile::tempdir().unwrap();
+    let now = Utc::now().timestamp();
+    let mut run = standin_learning_run("reading", 7, now - 60, now);
+    run["experts"] = json!(["megan@contoso.com"]);
+    run["read"] = json!(12);
+    let learning = json!({ "run": run, "next_id": 0 });
+    let (profile, agent, port, token, _cli) = standin_learning_ui(home.path(), learning).await;
+    // The run, as its own task would end it once Alice asks it to stop.
+    let ending = profile.clone();
+    let ended = tokio::spawn(async move {
+        for _ in 0..600 {
+            let stopped = Learning::update(&ending, |learning| {
+                let Some(run) = learning.run.as_mut().filter(|run| run.stop) else {
+                    return Ok(false);
+                };
+                run.state = State::Stopped;
+                run.stopped_by = Some(StoppedBy::Owner);
+                run.why = Some("you stopped it".into());
+                run.updated_at = Utc::now().timestamp();
+                Ok(true)
+            })
+            .unwrap();
+            if stopped {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    });
+
+    standin_page("learning-stop", port, &token).await;
+
+    assert!(ended.await.unwrap(), "the page asked the run to stop");
+    agent.shutdown().await;
+}
+
 /// A page of agent "boss" and a worker sharing `folder` as "app" with `checks`, connected to
 /// it (#1038).
 async fn check_run_page(
