@@ -3114,6 +3114,7 @@ pub(crate) mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            quota_refused: false,
         };
         let mut run = crate::runs::RunRecord::for_task(
             "boss",

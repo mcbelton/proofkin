@@ -1170,11 +1170,59 @@ Agents connect with [iroh](https://iroh.computer):
   the [key exchange](#rotating-and-revoking-keys) can move an entry to the key its old key
   names, or drop it.
 - **Delegation rights:** a peer may make your agent run LLM tasks (on your accounts) only if
-  you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20, or 5 for
-  [another person's peer](#another-persons-peers)) per hour, within the
-  [caps](#peer-usage) you set it per day and per month.
+  you allowed it with `--delegate`, and at most `--tasks-per-hour` in any hour
+  ([the hourly limit](#hourly-limit): by default 60 for [one of your own
+  peers](#your-own-peers), 5 for [another person's peer](#another-persons-peers)), within
+  the [caps](#peer-usage) you set it per day and per month.
 - **Discovery:** connected agents share each other's addresses; an agent auto-dials every
   allowlisted peer at startup and every 30 seconds, so the mesh reforms after restarts.
+
+<a id="hourly-limit"></a>**The hourly limit.** Your agent runs at most `--tasks-per-hour` of
+a peer's tasks in any hour: it counts the tasks it admitted from the peer in the last hour,
+and each frees its place an hour after it was admitted. Unless you name the limit when you
+allow the peer (`peers allow ... --tasks-per-hour N`, or **Change…** in the web UI's
+Allowlist), it gets:
+
+| Peer | Tasks an hour |
+| --- | --- |
+| Marked as [one of your own](#your-own-peers) (`peers allow ... --own`), and the entries `proofkin join` and [digital workers](#digital-workers) make | 60 |
+| [Another person's](#another-persons-peers) (`--other-person`) | 5 |
+| Neither | 20 |
+
+- **A pull request step counts once.** Its CI-fix, review and conflict rounds count as the
+  step's one task: a round of a step your agent admitted in the last hour, on the step's
+  branch, neither counts again nor is refused at the limit. A new step's task counts, as does
+  the same step in another run or on another branch, which is another pull request.
+- **The peer knows where it stands.** With its load and in its answer to each task, admitted
+  or refused, your agent tells the peer its limit, how many of its tasks it admitted in the
+  last hour, when the next one leaves the hour and which of them were pull request steps. A
+  refusal for the limit
+  (`w1 refused the task: boss reached its limit of 20 tasks per hour`) is marked apart from
+  other refusals. A boss uses this to [send no plan step a member would
+  refuse](#plan-hourly-limit).
+- **A change applies while the agent runs.** When the profile's agent is running,
+  `peers allow` asks it to take the peer's new entry. It applies the new limit and grants
+  from the peer's next task (the tasks it admitted in the last hour still count), tells a
+  connected peer its new limit at once, and the command says *The running agent applies it
+  from bob's next task, and tells bob its hourly limit now.* An agent that can't take it,
+  such as one on an older release, leaves the change for its restart, and the command says
+  *The running agent couldn't take it now (…): the change waits for the agent's restart.*
+  Restart the agent to apply it then. A change in the web UI applies at once.
+- **After the upgrade.** Once, when the agent first loads its allowlist, each peer marked as
+  your own whose limit was the old default of 20 gets 60. Another limit you chose stays. If
+  you had chosen 20 for one of your own peers, set it again with
+  `peers allow ... --tasks-per-hour 20`.
+
+`lib::trust::own_peers_get_sixty_tasks_an_hour_by_default_and_a_chosen_limit_stays` checks
+the defaults and the one-time raise (claim HOURLY-QUOTA-OWN-DEFAULT),
+`lib::agent::quota::a_pull_request_steps_rounds_count_once_in_the_hourly_window` that a
+step's rounds count once (claim HOURLY-QUOTA-ROUNDS-ONCE),
+`lib::agent::quota::a_pull_request_task_on_another_branch_counts_as_a_new_task` that a task
+of the step on another branch counts (claim HOURLY-QUOTA-ROUNDS-BRANCH),
+`lib::agent::quota::answers_report_the_hourly_quota_and_mark_a_refusal_for_it` what the peer
+is told (claim HOURLY-QUOTA-REPORT), and
+`lib::agent::quota::a_running_agent_takes_a_changed_quota_from_the_saved_allowlist` that a
+running agent takes a changed limit (claim HOURLY-QUOTA-LIVE-ALLOWLIST).
 
 <a id="peer-usage"></a>**What peers' tasks use of your accounts.** A peer that may delegate
 runs its tasks on your model accounts. Your agent records, per peer and day (this machine's
@@ -1480,7 +1528,7 @@ with `/ticket`.
 | Peers command | Description |
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
-| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the login its owner says it has: it is shown, and flagged when it disagrees with the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask the proven account to review. Without it a login set before is kept |
+| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--own\|--not-own] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--own` marks it as [one of your own](#your-own-peers), `--not-own` takes that mark back. `--tasks-per-hour` is its [hourly limit](#hourly-limit): 60 by default for one marked as your own, 5 for another person's, 20 otherwise. A running agent takes the change from the peer's next task, or the command says it waits for the agent's restart. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the login its owner says it has: it is shown, and flagged when it disagrees with the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask the proven account to review. Without it a login set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share checks <name> --detect [--try] [--yes]`, `share checks <name> --try`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), the checks their pull requests' CI also runs, the checks their files propose, and trying checks once on the default branch ([Proposed checks](#proposed-checks-and-try-checks)) |
 | `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
 | `proofkin share approve-auto [allowed\|forbidden] --profile P` | Allow or forbid this profile's automatic approvals (`--approve auto`), or show whether they are allowed and what forbids them. `forbidden` turns every `auto` into `ask`. An enterprise forbids them with `PROOFKIN_APPROVE_AUTO=forbidden` or a managed settings file ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
@@ -1788,12 +1836,12 @@ Mark a peer that is another person's machine, not one of yours, with `--other-pe
 (`proofkin peers allow <ticket> --profile P --delegate --other-person`), or tick **This is
 another person's machine** when you add or change it in the web UI's Allowlist. A new entry
 for another person's peer starts with least privilege. Your own peers keep the defaults
-they always had:
+they always had, but for a higher [hourly limit](#hourly-limit):
 
 | | Your own peer | Another person's peer |
 | --- | --- | --- |
 | Access of its tasks (`--access`) | `read-only` | `workspace-write`: may edit files, not run shell commands |
-| Tasks an hour (`--tasks-per-hour`) | 20 | 5 |
+| Tasks an hour (`--tasks-per-hour`) | 60 when marked as yours (`--own`), else 20 | 5 |
 | Upgrades (`peers upgrades`) | off | off |
 | Availability and limits (`peers control`) | off | off |
 | This machine's readings (`peers machine-readings`) | sent | not sent: only free task slots and whether there's room |
@@ -2525,7 +2573,44 @@ report after api,tests @helper Write a one-paragraph status report
   refuse it (*any is built in: every peer on your allowlist*). A squad named `any` in a
   `squads.json` from before keeps working as written; the plan check warns that it hides
   the built-in one, so remove it (`proofkin squad remove any`) to use `#any`.
-- If a squad member turns a step down (it is over your hourly limit, or stopping) or goes
+- <a id="plan-hourly-limit"></a>**Members' hourly limits.** A member runs at most its
+  [hourly limit](#hourly-limit) of the boss's tasks in any hour. The boss keeps each
+  member's limit, and how many of its tasks the member admitted in the last hour, from the
+  member's reports, and between reports counts the tasks it sends there that the member
+  doesn't refuse, a pull request step's CI-fix, review and conflict rounds once, as the
+  member does. It sends no member a step the member would refuse for its limit:
+  - A squad step (`#any` included) goes to a member with room, as it skips one with no free
+    slot, and its card names the member it skipped and when that member frees a task (*on
+    w2: w1 skipped: it reached its hourly limit (20 tasks): it frees one at 23:41*). While
+    every member that could run it is at its limit, it waits at the boss (*waiting for an
+    hourly limit on #devboxes: w1's hourly limit (20 tasks): it frees one at 23:41; w2's
+    hourly limit (5 tasks): it frees one at 23:50*).
+  - A step pinned to a peer, or a pull request step that needs the member holding its
+    branch, waits at the boss for that member, its card saying when the member frees a task
+    (*waiting for w1's hourly limit (20 tasks): it frees one at 23:41*). It starts once a task
+    leaves the member's hour, and steps waiting this way start in the same order as when a
+    slot frees. A pinned step with `or #squad` still moves to its squad after its
+    `move-after=` minutes. A round of a pull request step the member counted already isn't
+    held back, even after the boss restarted, as the member's reports name those steps. A
+    member that restarted counts none of the boss's tasks from before, and the boss counts as
+    it reports.
+  - A refusal for the limit that still comes, say because its owner lowered it, or from a
+    member on an older release that doesn't report it, is handled the same way: the step
+    neither fails nor uses an attempt, and goes back to placement, which now knows the limit
+    from the refusal.
+
+  `lib::plan::placement::a_squad_step_skips_a_member_at_its_hourly_limit_and_a_pinned_step_waits_for_it`,
+  `lib::plan::placement::a_pull_request_step_waits_for_its_branch_holders_hourly_limit` and
+  `lib::plan::running::a_step_pinned_to_a_member_at_its_hourly_limit_waits_and_runs_when_it_frees`
+  check the placement (claim HOURLY-QUOTA-PLACEMENT),
+  `lib::agent::member_quotas::the_boss_counts_its_tasks_between_reports_and_a_counted_rounds_step_isnt_held_back`
+  and `lib::agent::member_quotas::a_restarted_member_or_boss_holds_back_no_step_the_member_would_take`
+  the counting (claim HOURLY-QUOTA-BOSS-KNOWS), and
+  `lib::plan::running::a_quota_refusal_makes_a_step_wait_instead_of_failing` and
+  `lib::agent::member_quotas::a_quota_refusal_gives_the_boss_the_quota_even_from_an_older_member`
+  a refusal (claim HOURLY-QUOTA-REFUSAL-WAITS).
+- If a squad member turns a step down (your tasks reached a [cap](#peer-usage) there, or it
+  is stopping) or goes
   away for good, the step moves to another member that can take it, and its task says
   **moved here** and why. A step on a named `@peer` fails instead. When a member went away
   on purpose and no other can take the step, it waits at the boss for one
@@ -4227,7 +4312,9 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   A plan step pinned to a peer whose queue is full doesn't fail: it waits at the boss
   ("waiting: worker's queue is full, 10 of 10") and goes when the queue has room. A squad
   step never goes to a member whose queue is full ("on w2: w1 skipped: its queue is full,
-  10 of 10"), and waits at the boss while every member's is.
+  10 of 10"), and waits at the boss while every member's is. The same goes for a member at
+  its [hourly limit](#plan-hourly-limit) for the boss ("waiting for w1's hourly limit (20
+  tasks): it frees one at 23:41").
 - **Working**: "the model is working", "attempt 2 of 3: the model is working, told what
   failed (fmt)", "attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed",
   "attempt 2 of 3: the model is working, going on from where its last run stopped",
@@ -5706,7 +5793,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)), or the time its member runs its checks after its model, which keep their own limits ([check time and timeouts](docs/check-time.md)). A timeout while it merges, or while it runs its checks, runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
-| `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
+| `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot, its [hourly limit](#plan-hourly-limit) or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
 | `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
 
 <a id="checks-that-fail-without-the-change"></a>
@@ -13177,7 +13264,7 @@ table covers install, sign-in and connection errors.
 | A button stays busy and then says **The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.** | The browser keeps 6 connections to the agent for all its tabs, and held the request back for a free one ([#2020](https://github.com/mcbelton/proofkin/issues/2020)). Each shown Proofkin tab holds one for its live updates (a hidden tab holds none), as do other pages open on the same address. Close tabs you don't need, then try again. |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
-| `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
+| `reached its limit of N tasks per hour` | Your agent sent the worker more tasks in the last hour than its owner allows you ([the hourly limit](#hourly-limit)). Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. A plan step refused this way doesn't fail: it waits for the worker's hour, or goes to a member with room ([members' hourly limits](#plan-hourly-limit)). |
 | `reached its cap of N tasks a day on <worker>'s accounts` | The worker's owner capped what your tasks may use of its accounts (tasks, tokens or premium requests, per day or month). Wait until the day or month the message names, or ask the owner to raise the cap (`proofkin peers caps <you> ...`). |
 | `GitHub's rate limit for <user>'s token is low` (or `ran out`) | The agent checks pull requests less often until the limit resets, then as before; nothing needs doing. If it happens often, fewer plans with pull requests at once, or another account for some of them, lower the calls ([GitHub's rate limits](#github-rate-limits)). |
 | `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |

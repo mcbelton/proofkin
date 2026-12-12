@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 use super::approvals::{ApprovalAsk, CHANGES_ASKED};
 use super::pull_rounds::{CheckBaseline, checks_to_run};
+use super::quota::{QuotaReached, StepKey};
 use super::slots::WaitKind;
 use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspace};
 use crate::audit::{AuditEntry, Outcome, QuestionFailure};
@@ -245,18 +246,14 @@ impl Inner {
         }
         let now = Instant::now();
         let mut log = self.task_log.lock().unwrap();
-        let recent = log.entry(entry_id).or_default();
-        while recent
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > HOUR)
-        {
-            recent.pop_front();
-        }
-        if recent.len() >= per_hour as usize {
-            bail!(
+        let window = log.entry(entry_id).or_default();
+        // A pull request step's rounds count once, as the step's task (#2205).
+        let counts = window.counts(run.step.as_ref(), now);
+        if counts && window.report(per_hour, now).reached() {
+            return Err(anyhow::Error::new(QuotaReached(format!(
                 "{} refused the task: {name} reached its limit of {per_hour} tasks per hour",
                 self.name
-            );
+            ))));
         }
         // The caps its owner set on what `id` may use of its accounts (#1212).
         let counted = match &self.peer_usage {
@@ -305,10 +302,16 @@ impl Inner {
                         .context(format!("{} refused the task", self.name))
                 })?;
         }
-        recent.push_back(now);
+        if counts {
+            window.admit(run.step.clone(), now);
+        }
         run.counted = counted;
         drop(log);
-        self.watch_delegation(entry_id, &name, access, per_hour);
+        if counts {
+            // Its requester learns where its quota stands now.
+            self.announce_load_to(&self.slots.lock().unwrap(), id);
+            self.watch_delegation(entry_id, &name, access, per_hour);
+        }
         let mut ctx = TaskContext::new(access, share.path.clone());
         ctx.mcp = mcp;
         Ok((ctx, share))
@@ -338,6 +341,7 @@ impl Inner {
             leftovers: workspace::Leftovers::new(),
             counted: None,
             sessions: self.task_sessions(id, task_id),
+            step: StepKey::of(&task, origin.as_ref()),
         };
         let mut stop = None;
         let mut machine_stop = None;

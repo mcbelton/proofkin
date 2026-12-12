@@ -476,6 +476,9 @@ impl Agent {
             )?;
         }
         self.name_pull_retry_profile(&mut task);
+        // It counts toward `peer`'s hourly quota for this agent, a pull request step's rounds
+        // once (#2205).
+        let step = super::quota::StepKey::of(&task, origin.as_ref());
         let request = Message::TaskRequest {
             task_id,
             task: Box::new(task),
@@ -502,6 +505,7 @@ impl Agent {
             self.inner.lead.end(task_id);
             return Err(PeerGone(format!("connection to {} closed", handle.name)).into());
         }
+        self.inner.quota_sent(peer, task_id, step);
         Ok(Delegation {
             guard: CancelOnDrop {
                 inner: self.inner.clone(),

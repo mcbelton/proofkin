@@ -349,6 +349,28 @@ pub(super) fn committed_branch<'p, 's>(
     pr_commit(state, peer).map(|_| (peer.as_str(), source.id.as_str()))
 }
 
+/// The branch pull request step `step` follows, as `states` says (#2205): that of the open pull
+/// request it takes over (`pull`), else that of the committed work it opens one from. A member
+/// counts the step's rounds once on that branch only.
+pub(super) fn pr_branch<'a>(
+    plan: &Plan,
+    pull: Option<&'a crate::resume::ContinuedPull>,
+    step: &Step,
+    states: &'a BTreeMap<String, StepState>,
+) -> Option<&'a str> {
+    if !step.pr {
+        return None;
+    }
+    let git = match pull {
+        Some(pull) => pull.request.signed.git.as_ref(),
+        None => {
+            let (peer, source) = committed_branch(plan, step, states)?;
+            pr_commit(states.get(source), peer)
+        }
+    };
+    git.map(|git| git.branch.as_str())
+}
+
 fn pr_commit<'a>(
     state: Option<&'a StepState>,
     peer: &str,

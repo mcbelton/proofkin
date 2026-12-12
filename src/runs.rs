@@ -2048,6 +2048,7 @@ mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            quota_refused: false,
         };
         assert!(RunRecord::worth_keeping(&task, &delivered));
         let mut run = RunRecord::for_task(
@@ -2104,6 +2105,7 @@ mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            quota_refused: false,
         };
         assert!(!RunRecord::worth_keeping(&question, &answer));
         // Without checks, a run's title is its task.

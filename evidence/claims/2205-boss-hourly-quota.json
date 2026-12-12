@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "HOURLY-QUOTA-BOSS-KNOWS",
+      "area": "plans",
+      "claim": "The boss keeps each member's hourly task quota for it from the member's reports and, between reports, counts the tasks it sends there that the member doesn't refuse, a pull request step's rounds once (#2205). A refusal for the quota gives it the quota, even from a member too old to report it, by the limit its words name. A member that restarted counts as it reports, and a boss that restarted learns from the member's report which pull request steps it counted, so neither holds back a step the member would take.",
+      "tests": [
+        "lib::agent::member_quotas::the_boss_counts_its_tasks_between_reports_and_a_counted_rounds_step_isnt_held_back",
+        "lib::agent::member_quotas::a_quota_refusal_gives_the_boss_the_quota_even_from_an_older_member",
+        "lib::agent::member_quotas::a_restarted_member_or_boss_holds_back_no_step_the_member_would_take"
+      ]
+    },
+    {
+      "id": "HOURLY-QUOTA-PLACEMENT",
+      "area": "plans",
+      "claim": "The boss doesn't send a plan step to a member that would refuse it for its hourly quota (#2205): a squad step goes to a member with room, its card naming the member it skipped and when that member frees a task, and with none it waits at the boss. A step pinned to the member, or a pull request step that needs the member holding its branch, waits at the boss, its card saying \"waiting for w1's hourly limit (20 tasks): it frees one at 23:41\", and goes once a task leaves the member's hour. A round of a pull request step counted there already isn't held back.",
+      "tests": [
+        "lib::plan::placement::a_squad_step_skips_a_member_at_its_hourly_limit_and_a_pinned_step_waits_for_it",
+        "lib::plan::placement::a_pull_request_step_waits_for_its_branch_holders_hourly_limit",
+        "lib::plan::running::a_step_pinned_to_a_member_at_its_hourly_limit_waits_and_runs_when_it_frees",
+        "lib::agent::member_quotas::the_boss_counts_its_tasks_between_reports_and_a_counted_rounds_step_isnt_held_back"
+      ]
+    },
+    {
+      "id": "HOURLY-QUOTA-REFUSAL-WAITS",
+      "area": "plans",
+      "claim": "A plan step a member refused for its hourly quota neither fails nor uses one of its attempts (#2205): placement takes the quota from the refusal, so a squad step goes to a member with room and any other step waits at the boss for a task to leave the member's hour, even when the member is too old to report its quota.",
+      "tests": [
+        "lib::plan::running::a_quota_refusal_makes_a_step_wait_instead_of_failing",
+        "lib::agent::member_quotas::a_quota_refusal_gives_the_boss_the_quota_even_from_an_older_member"
+      ]
+    }
+  ]
+}

@@ -2669,6 +2669,7 @@ mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            quota_refused: false,
         };
         let StepState::Failed { error, .. } =
             StepState::from_delivered("w".into(), &step, delivered(false))

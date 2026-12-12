@@ -198,6 +198,9 @@ pub(super) async fn allow_peer(
                 if body.delegate && needs_shell_consent(access, other) && !body.allow_shell {
                     return Err(ShellConsentNeeded.into());
                 }
+                let own = body
+                    .own
+                    .unwrap_or_else(|| trust.own_of(&ticket.addr.id, &name));
                 let peer = TrustedPeer {
                     name: name.clone(),
                     id: ticket.addr.id,
@@ -206,7 +209,9 @@ pub(super) async fn allow_peer(
                     can_upgrade: trust.get(&ticket.addr.id).is_some_and(|p| p.can_upgrade),
                     can_control: trust.get(&ticket.addr.id).is_some_and(|p| p.can_control),
                     paused: false,
-                    tasks_per_hour: body.tasks_per_hour.unwrap_or(defaults.tasks_per_hour),
+                    tasks_per_hour: body
+                        .tasks_per_hour
+                        .unwrap_or(DefaultGrant::for_entry(other, own).tasks_per_hour),
                     access: if body.delegate {
                         access
                     } else {
@@ -214,9 +219,7 @@ pub(super) async fn allow_peer(
                     },
                     shares,
                     m365: m365.unwrap_or_else(|| trust.m365_of(&ticket.addr.id, &name)),
-                    own: body
-                        .own
-                        .unwrap_or_else(|| trust.own_of(&ticket.addr.id, &name)),
+                    own,
                     github: github.unwrap_or_else(|| trust.github_of(&ticket.addr.id, &name)),
                     agents: trust.agents_of(&ticket.addr.id, &name),
                 };
@@ -537,7 +540,7 @@ pub(super) async fn change_peer(
                 peer.can_delegate = body.delegate;
                 peer.tasks_per_hour = body
                     .tasks_per_hour
-                    .unwrap_or(DefaultGrant::for_peer(other).tasks_per_hour);
+                    .unwrap_or(DefaultGrant::for_entry(other, peer.own).tasks_per_hour);
                 peer.access = if body.delegate {
                     body.access
                 } else {

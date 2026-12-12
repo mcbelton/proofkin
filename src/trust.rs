@@ -22,6 +22,11 @@ pub const DEFAULT_TASKS_PER_HOUR: u32 = 20;
 /// The tasks an hour a new allowlist entry for another person's peer may delegate (#1211).
 pub const OTHER_PERSON_TASKS_PER_HOUR: u32 = 5;
 
+/// The tasks an hour one of the owner's own peers (`proofkin peers allow --own`) may delegate
+/// unless its owner sets a limit of its own (#2205): enough for a boss's plans' model steps
+/// and pull request steps in an hour.
+pub const OWN_TASKS_PER_HOUR: u32 = 60;
+
 fn default_tasks_per_hour() -> u32 {
     DEFAULT_TASKS_PER_HOUR
 }
@@ -54,6 +59,17 @@ impl DefaultGrant {
                 can_control: false,
             }
         }
+    }
+
+    /// [`Self::for_peer`] for an entry the owner marked as their own (`own`, `proofkin peers
+    /// allow --own`) or not: one of the owner's own delegates up to [`OWN_TASKS_PER_HOUR`]
+    /// tasks an hour (#2205). Another person's peer keeps least privilege.
+    pub fn for_entry(other_person: bool, own: bool) -> Self {
+        let mut grant = Self::for_peer(other_person);
+        if own && !other_person {
+            grant.tasks_per_hour = OWN_TASKS_PER_HOUR;
+        }
+        grant
     }
 }
 
@@ -552,6 +568,11 @@ pub struct TrustStore {
     /// entry until its grace period ends (see [`Self::apply_successors`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retiring: BTreeMap<String, Retiring>,
+    /// Distinguishes allowlists saved before the owner's own peers delegated up to
+    /// [`OWN_TASKS_PER_HOUR`] tasks an hour by default (#2205) from new stores. `None` is such
+    /// a store: [`TrustStore::load`] raises its own peers' limits that were the old default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_limits_raised: Option<bool>,
     /// Where the one-time migration of the marks of the owner's own stands (see
     /// [`Self::upgrade_own_marks`]).
     #[serde(flatten)]
@@ -605,6 +626,7 @@ impl Default for TrustStore {
             recovery: BTreeMap::new(),
             os: BTreeMap::new(),
             retiring: BTreeMap::new(),
+            own_limits_raised: Some(true),
             own_marks: OwnMarks::default(),
         }
     }
@@ -625,7 +647,8 @@ fn default_github_host() -> String {
 impl TrustStore {
     /// Reads the allowlist at `path` (empty when there is none). Peers v0.55.1's `proofkin
     /// join` recorded as the owner's own in a list of their own get the one mark
-    /// [`TrustedPeer::own`] (see [`OwnMarks`]).
+    /// [`TrustedPeer::own`] (see [`OwnMarks`]), and the owner's own peers of an allowlist saved
+    /// before #2205 that had the old default limit get [`OWN_TASKS_PER_HOUR`].
     pub fn load(path: &Path) -> Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -635,7 +658,25 @@ impl TrustStore {
         let mut trust: Self =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         trust.move_joined();
+        trust.raise_own_limits();
         Ok(trust)
+    }
+
+    /// Once, for an allowlist saved before #2205: the owner's own peers whose hourly limit is
+    /// the old default, which no owner chose, delegate up to [`OWN_TASKS_PER_HOUR`] tasks an
+    /// hour. A limit of their own stays.
+    fn raise_own_limits(&mut self) {
+        if self.own_limits_raised.replace(true) == Some(true) {
+            return;
+        }
+        for peer in &mut self.peers {
+            if peer.own
+                && !self.others.contains(&peer.id)
+                && peer.tasks_per_hour == DEFAULT_TASKS_PER_HOUR
+            {
+                peer.tasks_per_hour = OWN_TASKS_PER_HOUR;
+            }
+        }
     }
 
     /// Marks each peer v0.55.1's `proofkin join` recorded as the owner's own, unless the
@@ -1097,6 +1138,31 @@ impl TrustStore {
         self.peers.push(peer);
         self.peers.sort_by(|a, b| a.name.cmp(&b.name));
         self.prune();
+    }
+
+    /// Takes peer `id`'s entry as `saved` has it, which another process saved (`proofkin peers
+    /// allow` while an agent runs, #2205): its grants and hourly limit, its hold, and whether it
+    /// is another person's and gets this machine's readings. An entry of another peer with its
+    /// name goes, as [`Self::allow`] replaces it. Gives its name; none when `saved` doesn't
+    /// have it.
+    pub fn take_saved(&mut self, saved: &TrustStore, id: &EndpointId) -> Option<String> {
+        let entry = saved.peers.iter().find(|p| &p.id == id)?.clone();
+        let name = entry.name.clone();
+        let key = id.to_string();
+        match saved.held.get(&key) {
+            Some(hold) => self.held.insert(key.clone(), hold.clone()),
+            None => self.held.remove(&key),
+        };
+        self.ignored.remove(id);
+        self.retiring.remove(&key);
+        self.set_other_person(*id, saved.others.contains(id));
+        self.set_machine_readings(*id, saved.machine_readings.contains(id));
+        self.set_follow_ups_carry_turns(*id, saved.follow_ups_carry_turns(id));
+        self.peers.retain(|p| &p.id != id && p.name != name);
+        self.peers.push(entry);
+        self.peers.sort_by(|a, b| a.name.cmp(&b.name));
+        self.prune();
+        Some(name)
     }
 
     /// Once, for an allowlist saved before accountless peers failed closed: keeps peers with
@@ -2189,6 +2255,74 @@ mod tests {
         ] {
             assert!(GithubAccount::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// #2205: one of the owner's own peers (`peers allow --own`) delegates up to 60 tasks an
+    /// hour by default; another person's keeps 5 and an unmarked one 20. An allowlist saved
+    /// before raises its own peers that had the old default, once, and keeps a limit of their
+    /// own and other peers' limits.
+    #[test]
+    fn own_peers_get_sixty_tasks_an_hour_by_default_and_a_chosen_limit_stays() {
+        assert_eq!(DefaultGrant::for_entry(false, true).tasks_per_hour, 60);
+        assert_eq!(DefaultGrant::for_entry(true, true).tasks_per_hour, 5);
+        assert_eq!(DefaultGrant::for_entry(true, false).tasks_per_hour, 5);
+        assert_eq!(DefaultGrant::for_entry(false, false).tasks_per_hour, 20);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let entry = |name: &str, own: bool, tasks_per_hour: u32| TrustedPeer {
+            own,
+            tasks_per_hour,
+            ..peer(name)
+        };
+        let mut store = TrustStore::default();
+        for p in [
+            entry("office", true, DEFAULT_TASKS_PER_HOUR),
+            entry("laptop", true, 7),
+            entry("shared", false, DEFAULT_TASKS_PER_HOUR),
+            entry("marked", true, DEFAULT_TASKS_PER_HOUR),
+        ] {
+            store.allow(p);
+        }
+        let marked = store.get_by_name("marked").unwrap().id;
+        store.set_other_person(marked, true);
+        let mut legacy = serde_json::to_value(&store).unwrap();
+        legacy.as_object_mut().unwrap().remove("own_limits_raised");
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let limits = |store: &TrustStore| -> Vec<(String, u32)> {
+            store
+                .peers
+                .iter()
+                .map(|p| (p.name.clone(), p.tasks_per_hour))
+                .collect()
+        };
+        let raised = TrustStore::load(&path).unwrap();
+        assert_eq!(
+            limits(&raised),
+            [
+                ("laptop".to_owned(), 7),
+                ("marked".to_owned(), 20),
+                ("office".to_owned(), 60),
+                ("shared".to_owned(), 20),
+            ]
+        );
+        assert_eq!(raised.own_limits_raised, Some(true));
+
+        // Once saved, a limit of 20 chosen afterwards stays.
+        TrustStore::update(&path, |trust| {
+            trust
+                .peers
+                .iter_mut()
+                .find(|p| p.name == "office")
+                .unwrap()
+                .tasks_per_hour = 20;
+            Ok(())
+        })
+        .unwrap();
+        let office = TrustStore::load(&path).unwrap();
+        assert_eq!(office.get_by_name("office").unwrap().tasks_per_hour, 20);
+        // A new allowlist is raised already.
+        assert_eq!(TrustStore::default().own_limits_raised, Some(true));
     }
 
     #[test]
