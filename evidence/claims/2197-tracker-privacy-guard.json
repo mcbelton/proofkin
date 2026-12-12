@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-GUARD-HOST",
+      "area": "tracker",
+      "claim": "A run in a repository on a GHE.com host isn't tracked in the profile's public tracker on github.com: its start makes nothing and reads nothing there, and the plan check shows an error with its fixes (track it in its own issues with proofkin tracker link own --repo, map it to a tracker, or the Don't track this run fix that adds track: off). A plan's tracker: naming the github.com tracker maps nothing: the check shows the error and the run is refused when it starts. Mapping the repository to own, or track: off, clears the error.",
+      "tests": [
+        "lib::tracker::guard::a_ghe_repositorys_run_isnt_tracked_in_the_public_github_com_tracker_and_the_check_says_how_to_track_it"
+      ]
+    },
+    {
+      "id": "TRACKER-GUARD-PRIVATE",
+      "area": "tracker",
+      "claim": "A private repository's kind: feature run with a public tracker is refused at the plan check (an error, with its fixes), when it starts (the start every run goes through: the web UI's, the scheduler's, a lead session's), when it resumes a stopped run, and when it goes on after a restart. An issue a step names in a public repository is held to the guard too, even with a private tracker.",
+      "tests": [
+        "lib::tracker::guard::a_private_repositorys_feature_run_with_a_public_tracker_is_refused_at_the_check_its_start_and_its_resume"
+      ]
+    },
+    {
+      "id": "TRACKER-GUARD-INTERNAL",
+      "area": "tracker",
+      "claim": "An internal repository's run with a public tracker is refused when it starts, and a private repository's run with an internal tracker at the plan check, while a private tracker passes. Azure Boards alike: a run in an internal Azure Repos repository is refused for a public project's Azure Boards when it starts and when it resumes.",
+      "tests": [
+        "lib::tracker::guard::an_internal_repositorys_run_with_a_public_tracker_is_refused_on_github_and_azure_boards"
+      ]
+    },
+    {
+      "id": "TRACKER-GUARD-REREAD",
+      "area": "tracker",
+      "claim": "Who can read the tracker and the repository is read again when a run starts: a tracker that was private at the plan check and was made public after it is refused when the run starts.",
+      "tests": [
+        "lib::tracker::guard::a_tracker_made_public_after_the_plan_check_is_refused_when_the_run_starts"
+      ]
+    }
+  ]
+}

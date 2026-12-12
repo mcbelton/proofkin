@@ -84,17 +84,28 @@ impl Slot {
         profile: &Profile,
         plan: &Plan,
     ) -> Result<Option<(OpenRuns, TrackerConfig)>> {
+        Self::for_run(profile, plan, None)
+    }
+
+    /// The GitHub tracker of `plan`'s run, which works in repository `work` (none: in no one
+    /// repository): the repository its `tracker:` or `track:` names (on the host `tracker:`
+    /// names, else the profile's), else its project's tracker, else the tracker `work` maps to
+    /// (see [`super::mapping`]), else the linked tracker, for a run that works in no repository
+    /// or in one on that tracker's host. None when Azure Boards track it, or nothing does.
+    pub(super) fn for_run(
+        profile: &Profile,
+        plan: &Plan,
+        work: Option<&crate::repo_account::RepoRef>,
+    ) -> Result<Option<(OpenRuns, TrackerConfig)>> {
         if plan.track == Some(Track::Off) || plan.boards_tracker().is_some() {
             return Ok(None);
         }
         if let Some(repo) = plan.tracking_repo() {
-            return Self::for_repo(
-                profile,
-                repo,
-                &github_host(profile)?,
-                Self::preferred(plan.kind),
-            )
-            .map(Some);
+            let host = match plan.tracking_host() {
+                Some(host) => host.to_ascii_lowercase(),
+                None => github_host(profile)?,
+            };
+            return Self::for_repo(profile, repo, &host, Self::preferred(plan.kind)).map(Some);
         }
         if let Some(project) = crate::project::of_plan(profile, plan)? {
             return Self::for_repo(
@@ -105,7 +116,28 @@ impl Slot {
             )
             .map(Some);
         }
+        if let Some(work) = work {
+            match super::mapping::of_repo(profile, work)? {
+                Some(super::mapping::Mapped::Github {
+                    host,
+                    repo,
+                    project,
+                }) => {
+                    let (store, mut config) =
+                        Self::for_repo(profile, &repo, &host, Self::preferred(plan.kind))?;
+                    if project.is_some() {
+                        config.project = project;
+                    }
+                    return Ok(Some((store, config)));
+                }
+                Some(_) => return Ok(None),
+                None => {}
+            }
+        }
         Ok(Self::default_for_plan(profile, plan)?
+            .filter(|(_, config)| {
+                work.is_none_or(|work| work.host.eq_ignore_ascii_case(&config.host))
+            })
             .map(|(path, config)| (OpenRuns::Linked(path), config)))
     }
 
@@ -283,21 +315,18 @@ impl TrackerConfig {
         self.host == other.host && self.repo.eq_ignore_ascii_case(&other.repo)
     }
 
-    pub(super) fn api(&self, profile: &Profile) -> Result<Arc<GhApi>> {
-        let creds = profile.github()?;
-        if creds.host != self.host {
-            bail!(
-                "the tracker is on {}, but profile '{}' is signed in to {}",
-                self.host,
-                profile.name,
-                creds.host
-            );
-        }
+    /// GitHub's API on its host with the account it acts with (see
+    /// [`super::mapping::tracker_account`]): the one mapped to its repository there, else the
+    /// profile's GitHub account when it is on that host.
+    pub(super) async fn api(&self, profile: &Profile) -> Result<Arc<GhApi>> {
+        let creds = self
+            .credentials(profile, &crate::repo_account::Cli::gh())
+            .await?;
         Ok(Arc::new(GhApi::new(creds)))
     }
 
     pub async fn connect(self, profile: &Profile) -> Result<Tracker> {
-        Tracker::connect(self.api(profile)?, self).await
+        Tracker::connect(self.api(profile).await?, self).await
     }
 
     /// `owner/repo#n`.

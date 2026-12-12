@@ -37,7 +37,7 @@
 //! hosts.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1932,6 +1932,12 @@ fn linked_on(worker: &Profile, repo: &RepoRef) -> Result<Option<Repo>> {
         .find(|r| {
             r.host.eq_ignore_ascii_case(&repo.host) && r.slug.eq_ignore_ascii_case(&repo.slug)
         }))
+}
+
+/// Where `owner`'s reading copies (see [`Connector::reading_copy`]) are linked, each as the
+/// folder its own peers were asked to clone it as.
+pub(crate) fn reading_copies(owner: &Profile) -> Result<PathBuf> {
+    Ok(Profile::open_in(&owner.dir.join(READING_DIR), READING_PROFILE)?.repos_path())
 }
 
 fn on_workers(linked: &[(Profile, Repo)]) -> Vec<OnWorker> {

@@ -222,7 +222,11 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
         &profile.skills(),
         &recipients,
     );
-    problems.extend(tracker::check(&profile, &plan).await);
+    let repos = tracker::work_repositories(&profile, &plan, &peers, &squads);
+    problems.extend(tracker::check(&profile, &plan, &repos).await);
+    // The privacy guard's errors: where its run would be tracked against who can read the
+    // repositories it works in, and their hosts (#2197).
+    problems.extend(tracker::guard_problems(&profile, &plan, &peers, &squads).await);
     problems.extend(tracker::work_repo_warning(&profile, &plan, &peers, &squads));
     // Where a project's plan works, and whether its pull requests merge in its order (#1158).
     if let Ok(Some(project)) = crate::project::of_plan(&profile, &plan) {

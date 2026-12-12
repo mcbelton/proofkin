@@ -29,7 +29,8 @@ pub(super) enum TrackerCommand {
     /// Track the profile's plan runs as issues of a repository and, with --project, on
     /// a GitHub Project's board (with the profile's GitHub account); or, with
     /// ado:<organization>/<project>, as work items of an Azure DevOps project's Azure Boards
-    /// (with the account of a repository connected in that project).
+    /// (with the account of a repository connected in that project). With --repo, map one
+    /// repository to a tracker instead: own, a shared one on any host, Azure Boards, or off.
     #[command(after_help = "\
 examples:
   proofkin github login --gh-user alice --profile boss
@@ -42,11 +43,29 @@ on issue 15. The board needs the account's project scope:
 Then every plan run gets a work item of the project's backlog type (or --work-item-type)
 and each step a Task under it, with the account of a repository of acme/shop that
 proofkin repo connect connected; it needs Work Items (Read & write) there. In plan text,
-track: ado:acme/shop#42 puts the Tasks under work item 42 instead.")]
+track: ado:acme/shop#42 puts the Tasks under work item 42 instead.
+
+With --repo, it maps one repository to a tracker instead, which its runs use when their
+plan names none: own (its own issues, on its host, with its account), a repository's
+issues on any host you have an account on (shared by the repositories you map to it),
+ado:<organization>/<project>, or off:
+  proofkin tracker link own --repo corp.ghe.com/acme/app --profile boss
+  proofkin tracker link corp.ghe.com/acme/tracking --project acme/3 --account bob --repo app --profile boss
+  proofkin tracker link off --repo acme/scratch --profile boss
+A repository on another host than the profile's tracker, with no mapping, isn't tracked.")]
     Link {
         /// owner/repo (or its URL) the issues go to, or ado:<organization>/<project> for an
-        /// Azure DevOps project's Azure Boards.
+        /// Azure DevOps project's Azure Boards. With --repo, also host/owner/repo, own or off.
         repo: String,
+        /// Map this repository to the tracker instead of linking the profile's: a linked
+        /// repository's folder, or host/owner/repo.
+        #[arg(long = "repo", value_name = "REPOSITORY")]
+        map: Option<String>,
+        /// With --repo: the gh auth login on the tracker's host that its repository's issues
+        /// are made with, checked and kept as that repository's account. Without it, the
+        /// account connected to that repository, or on the profile's host, its GitHub account.
+        #[arg(long, requires = "map")]
+        account: Option<String>,
         /// The GitHub Project's URL (or owner/number).
         #[arg(long)]
         project: Option<String>,
@@ -66,6 +85,12 @@ track: ado:acme/shop#42 puts the Tasks under work item 42 instead.")]
     Status {
         #[command(flatten)]
         tracker: TrackerArgs,
+    },
+    /// List each tracker with the repositories mapped to it, and each repository's tracker
+    /// and account.
+    List {
+        #[command(flatten)]
+        profile: ProfileArg,
     },
     /// The board's items (without a board, the repository's open issues).
     Items {
@@ -232,12 +257,41 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
     match command {
         TrackerCommand::Link {
             repo,
+            map,
+            account,
             project,
             work_item_type,
             plan_details,
             tracker,
         } => {
             let (profile, slot) = tracker.open()?;
+            if let Some(map) = map {
+                if slot != Slot::Main || work_item_type.is_some() || plan_details.is_some() {
+                    bail!(
+                        "--repo maps one repository to a tracker: --for, --work-item-type and \
+                         --plan-details are for the profile's tracker link"
+                    );
+                }
+                let linked = tracker::link_repo(
+                    &profile,
+                    &repo,
+                    &map,
+                    project.as_deref(),
+                    account.as_deref(),
+                )
+                .await?;
+                println!(
+                    "profile '{}' tracks the runs of {} in: {}",
+                    profile.name, linked.repo, linked.tracker
+                );
+                if let Some(github) = &linked.github {
+                    print_tracker(&github.info(), &[]);
+                }
+                if let Some(boards) = &linked.boards {
+                    print_boards(&boards.info, None);
+                }
+                return Ok(());
+            }
             let plan_details = plan_details.map(|switch| switch == Switch::On);
             let what = if slot == Slot::Tasks {
                 "task plans"
@@ -304,6 +358,57 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
                     }
                     print_waiting_in(&repo.runs.waiting, &repo.repo);
                 }
+            }
+        }
+        TrackerCommand::List { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let listed = tracker::list(&profile)?;
+            if listed.trackers.is_empty() {
+                println!(
+                    "profile '{}' has no tracker; link one with: proofkin tracker link \
+                     <owner/repo> --profile {}",
+                    profile.name, profile.name
+                );
+            }
+            for t in &listed.trackers {
+                let mut extra = Vec::new();
+                if let Some(link) = t.link {
+                    extra.push(format!("the profile's {link}"));
+                }
+                if let Some(board) = &t.board {
+                    extra.push(format!("board {board}"));
+                }
+                if let Some(account) = &t.account {
+                    extra.push(format!("as {account}"));
+                }
+                println!(
+                    "{}{}",
+                    t.tracker,
+                    if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extra.join(", "))
+                    }
+                );
+                for repo in &t.repos {
+                    println!("  {repo}");
+                }
+            }
+            if !listed.repos.is_empty() {
+                println!("repositories:");
+            }
+            for r in &listed.repos {
+                println!(
+                    "  {}: tracker {}{}, account {}",
+                    r.repo,
+                    r.tracker,
+                    if r.mapped {
+                        ""
+                    } else {
+                        " (no mapping of its own)"
+                    },
+                    r.account.as_deref().unwrap_or("none")
+                );
             }
         }
         TrackerCommand::Items { tracker } => {

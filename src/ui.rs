@@ -84,6 +84,7 @@ mod releases;
 mod repo_connect;
 mod repo_lessons;
 mod repo_links;
+mod repo_settings;
 mod repo_skill;
 mod retro;
 mod running_ui;
@@ -206,6 +207,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/50-health.js"),
     include_str!("../ui/app/52-sharing.js"),
     include_str!("../ui/app/55-github.js"),
+    include_str!("../ui/app/56-repo-accounts.js"),
     include_str!("../ui/app/60-workiq.js"),
     include_str!("../ui/app/62-images.js"),
     include_str!("../ui/app/63-attach.js"),
@@ -2367,6 +2369,15 @@ async fn start_inner(
         )
         .route("/api/repo-connect/member", post(repo_connect::member))
         .route("/api/repo-connect/{stage}", post(repo_connect::stage))
+        .route("/api/repo-accounts", get(repo_settings::repo_accounts))
+        .route(
+            "/api/repo-accounts/account",
+            post(repo_settings::change_account),
+        )
+        .route(
+            "/api/repo-accounts/tracker",
+            post(repo_settings::change_tracker),
+        )
         .route("/api/start", get(start::state))
         .route("/api/start/machine", put(start::machine))
         .route("/api/start/repos", get(start::repos))

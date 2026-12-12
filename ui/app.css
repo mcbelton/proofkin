@@ -1833,6 +1833,24 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .skills-box li .muted { margin-top: 2px; }
 .repo { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; margin-top: 8px; background: var(--surface); }
 .repo-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+/* Settings › Repository accounts and Repository trackers (#2197): a host's accounts, or the
+   trackers, side by side; each repository's row with its Change. */
+.repo-host { margin-top: 4px; }
+#repo-accounts h4, #repo-trackers h4 { margin: 8px 0 6px; font-size: 13px; overflow-wrap: anywhere; }
+#repo-accounts > p, #repo-trackers > p { margin: 0; overflow-wrap: anywhere; }
+.repo-account-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 8px; }
+.repo-account { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.repo-account p { margin: 0; overflow-wrap: anywhere; }
+.repo-account-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.repo-account-repos { margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
+.repo-settings-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.repo-settings-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.repo-settings-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.repo-settings-now { flex: 1 1 16em; min-width: 0; overflow-wrap: anywhere; }
+.repo-settings-row .btn { margin-left: auto; }
+.repo-tracker-fixes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+.plan-check-fixes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.plan-check-fixes .btn { color: var(--text); }
 .branch-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .branch { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .branch .btn { margin-left: auto; }

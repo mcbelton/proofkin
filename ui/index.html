@@ -1088,6 +1088,11 @@
             <div class="setting-about"></div>
             <div id="github"></div>
           </section>
+          <section class="card setting" aria-labelledby="repo-accounts-h" data-setting="repo-accounts">
+            <div class="card-head"><h3 id="repo-accounts-h" tabindex="-1">Repository accounts</h3></div>
+            <div class="setting-about"></div>
+            <div id="repo-accounts"><p class="muted small">Loading…</p></div>
+          </section>
           <section class="card" aria-labelledby="tracker-h" data-setting="tracker">
             <div class="card-head">
               <h3 id="tracker-h">Tracker</h3>
@@ -1095,6 +1100,11 @@
             </div>
             <div class="setting-about"></div>
             <div id="tracker"></div>
+          </section>
+          <section class="card setting" aria-labelledby="repo-trackers-h" data-setting="repo-trackers">
+            <div class="card-head"><h3 id="repo-trackers-h" tabindex="-1">Repository trackers</h3></div>
+            <div class="setting-about"></div>
+            <div id="repo-trackers"><p class="muted small">Loading…</p></div>
           </section>
           <section class="card" aria-labelledby="projects-h" data-setting="projects">
             <div class="card-head">
@@ -3489,6 +3499,67 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="tracker-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="tracker-submit" data-icon="link">Link</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="repo-account-dialog" aria-labelledby="repo-account-h" aria-describedby="repo-account-desc">
+    <form method="dialog" id="repo-account-form" novalidate>
+      <h2 id="repo-account-h">Change the account</h2>
+      <p class="small" id="repo-account-desc"></p>
+      <fieldset class="field">
+        <legend>Account</legend>
+        <div id="repo-account-choices" class="share-checks"></div>
+      </fieldset>
+      <div class="field" id="repo-account-token-field" hidden>
+        <label for="repo-account-token" id="repo-account-token-label">Token</label>
+        <input id="repo-account-token" type="password" spellcheck="false" autocomplete="off" aria-describedby="repo-account-token-hint">
+        <span class="muted small" id="repo-account-token-hint"></span>
+      </div>
+      <p class="muted small">Proofkin checks that the account reaches the repository, as Connect a repository does, before it keeps it. If it can't, nothing changes, and you see why.</p>
+      <p class="form-error" id="repo-account-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-account-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="repo-account-submit">Change account</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="repo-tracker-dialog" aria-labelledby="repo-tracker-h" aria-describedby="repo-tracker-desc">
+    <form method="dialog" id="repo-tracker-form" novalidate>
+      <h2 id="repo-tracker-h">Change the tracker</h2>
+      <p class="small" id="repo-tracker-desc"></p>
+      <fieldset class="field">
+        <legend>Track its runs in</legend>
+        <div id="repo-tracker-choices" class="share-checks">
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="own"><span id="repo-tracker-own-label">Its own issues</span></label>
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="github"><span>A GitHub repository's issues, such as a tracker other repositories share</span></label>
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="boards"><span>An Azure DevOps project's Azure Boards</span></label>
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="off"><span>Nowhere: don't track its runs</span></label>
+        </div>
+      </fieldset>
+      <div class="field" id="repo-tracker-github-field" hidden>
+        <label for="repo-tracker-github">GitHub repository</label>
+        <input id="repo-tracker-github" type="text" list="repo-tracker-github-known" placeholder="owner/repo or host/owner/repo" spellcheck="false" autocomplete="off" aria-describedby="repo-tracker-github-hint">
+        <datalist id="repo-tracker-github-known"></datalist>
+        <span class="muted small" id="repo-tracker-github-hint">Pick one of your trackers, or type a repository: owner/repo is on the profile's GitHub host.</span>
+      </div>
+      <div class="field" id="repo-tracker-boards-field" hidden>
+        <label for="repo-tracker-boards">Azure DevOps project</label>
+        <input id="repo-tracker-boards" type="text" list="repo-tracker-boards-known" placeholder="organization/project" spellcheck="false" autocomplete="off" aria-describedby="repo-tracker-boards-hint">
+        <datalist id="repo-tracker-boards-known"></datalist>
+        <span class="muted small" id="repo-tracker-boards-hint">Its Azure Boards get a work item per run, reached with the account of a repository you connected in that project.</span>
+      </div>
+      <p class="muted small">Proofkin refuses a tracker that more people can read than the repository, such as a public tracker for a private repository, or one whose visibility it can't read.</p>
+      <p class="form-error" id="repo-tracker-error" role="alert"></p>
+      <div class="repo-tracker-fixes" id="repo-tracker-fixes" hidden>
+        <span class="small">Or:</span>
+        <button type="button" class="btn small" id="repo-tracker-own-fix">Track it in its own issues</button>
+        <button type="button" class="btn small" id="repo-tracker-off-fix">Don't track its runs</button>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-tracker-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="repo-tracker-submit">Change tracker</button>
       </div>
     </form>
   </dialog>

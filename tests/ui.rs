@@ -33435,3 +33435,48 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
     assert_eq!(audited, [by("off"), by("on")]);
     page.agent.shutdown().await;
 }
+
+/// Runs one part of tests/repo_settings.test.cjs (#2197) in node: Settings' Repository accounts
+/// and Repository trackers, and the plan check's privacy guard error.
+fn repo_settings_case(part: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repo_settings.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the Settings repository tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {part}"));
+}
+
+/// Issue #2197: Settings › Repository accounts shows the profile's GitHub account as the default
+/// for new repositories on its host, not every repository's; each host's accounts side by side,
+/// two on one GHE.com host each with its own repository; and each repository's one account with
+/// Change, which offers its host's accounts and a token, says "Checking access…", shows a
+/// refusal inline in the agent's words and changes nothing, and sends Azure Repos by its URL.
+#[test]
+fn settings_shows_each_hosts_accounts_with_their_repositories_and_change_refuses_one_without_access()
+ {
+    repo_settings_case("accounts");
+}
+
+/// Issue #2197: Settings › Repository trackers shows each tracker with the repositories mapped to
+/// it, the profile's link as the tracker of those on its host without their own, and each
+/// repository's tracker with Change; the privacy guard's refusal shows its reason and its fixes
+/// (its own issues, off), which change it in one click.
+#[test]
+fn settings_shows_each_trackers_repositories_and_a_privacy_refusal_with_its_fixes() {
+    repo_settings_case("trackers");
+}
+
+/// Issue #2197: the plan check's privacy guard error shows with its fix and a button that opens
+/// Settings › Repository trackers, in the composer, the plan editor and the Develop screen.
+#[test]
+fn the_plan_checks_tracker_error_shows_its_fixes_and_the_way_to_settings() {
+    repo_settings_case("plan-check");
+}

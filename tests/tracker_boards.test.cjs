@@ -215,6 +215,9 @@ async function settingsCases() {
     "Each run gets a User Story (the process's backlog type), and each step a Task under it.",
     "They are made with az login account ada@example.com, the account of a repository connected in the project. "
       + "It needs Work Items (Read & write) there.",
+    // The profile's link tracks the repositories on its host with no tracker of their own (#2197).
+    "It tracks the runs of the repositories on Azure Repos that have no tracker of their own. "
+      + "Repository trackers, below, maps a repository to another one.",
   ]);
   const boards = card.querySelector("a");
   assert.deepEqual(["href", "target", "aria-label"].map((k) => boards.getAttribute(k)),
@@ -242,7 +245,7 @@ async function settingsCases() {
   };
   answer = () => ({ body: trackerState({ main: boardsInfo(), tasks }) });
   await T.loadTracker();
-  assert.deepEqual(card.querySelectorAll("p").slice(3).map((p) => squash(p.textContent)), [
+  assert.deepEqual(card.querySelectorAll("p").slice(4).map((p) => squash(p.textContent)), [
     "Tasks: work items in acme/private's Azure Boards",
     "Each run gets a Feature, and each step a Task under it.",
     "They are made with the account of a repository connected in the project, which needs Work Items (Read & write) there.",

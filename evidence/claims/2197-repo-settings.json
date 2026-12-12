@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "REPO-SETTINGS-SHARED-ACCOUNT",
+      "area": "repositories",
+      "claim": "Settings shows the owner's accounts per host, each with the repositories mapped to it: one gh auth account mapped to two repositories lists both, and each repository shows that account as Change takes it. The profile's GitHub account is shown as the default for new repositories on its host, with no repositories of its own; a repository connected to no account is marked as reached with the default.",
+      "tests": [
+        "lib::repo_settings::one_account_mapped_to_two_repositories_shows_both_under_it_and_the_default_only_for_new_ones"
+      ]
+    },
+    {
+      "id": "REPO-SETTINGS-TWO-ACCOUNTS",
+      "area": "repositories",
+      "claim": "Two accounts on one GHE.com host each show their own repositories in Settings, and each repository mapped to its own issues has its tracker act with that repository's account (its gh token on that host).",
+      "tests": [
+        "lib::tracker::mapping::two_accounts_on_one_host_each_have_their_own_repositories_and_each_tracker_acts_with_its_own"
+      ]
+    },
+    {
+      "id": "REPO-SETTINGS-CHANGE-ACCOUNT",
+      "area": "repositories",
+      "claim": "Settings' Change of a repository's account checks the account reaches the repository again, as Connect does: an account whose token GitHub refuses, one gh hasn't signed in, or one that can't see the repository is refused saying why, and the repository keeps the account it had.",
+      "tests": [
+        "lib::repo_settings::change_is_refused_for_an_account_without_access_and_keeps_the_one_it_had"
+      ]
+    },
+    {
+      "id": "REPO-SETTINGS-CHANGE-TRACKER",
+      "area": "tracker",
+      "claim": "Mapping a repository to a tracker (Settings' Change, and proofkin tracker link --repo) goes through the privacy guard: a private repository's tracker changed to a public GitHub repository, an internal one, or a public project's Azure Boards is refused, as is one whose visibility can't be read, and the repository keeps its tracker; a private tracker passes, and off needs no check.",
+      "tests": [
+        "lib::tracker::mapping::a_private_repositorys_tracker_changed_to_a_public_one_is_refused"
+      ]
+    }
+  ]
+}

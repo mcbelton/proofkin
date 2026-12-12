@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "REPO-SETTINGS-UI-ACCOUNTS",
+      "area": "repositories",
+      "claim": "Settings › Repository accounts presents the profile's GitHub account as the default for linking new repositories on its host, not as every repository's account, and shows the owner's accounts per host side by side, two accounts on one GHE.com host each with its own repositories. Each repository shows its one account with Change, which offers only its host's accounts and a token, says it is checking access meanwhile, shows a refusal inline in the agent's words with what was picked kept and nothing changed, and sends a repository on Azure Repos by its URL.",
+      "tests": [
+        "ui::settings_shows_each_hosts_accounts_with_their_repositories_and_change_refuses_one_without_access"
+      ]
+    },
+    {
+      "id": "REPO-SETTINGS-UI-TRACKERS",
+      "area": "tracker",
+      "claim": "Settings › Repository trackers shows each tracker with the repositories mapped to it, the profile's tracker link as the tracker of the repositories on its host that have no mapping of their own, and each repository's tracker (its own issues, a shared tracker, Azure Boards, off) with Change. When the privacy guard refuses a change, the dialog shows its reason and its fixes, its own issues or off, which change it in one click.",
+      "tests": [
+        "ui::settings_shows_each_trackers_repositories_and_a_privacy_refusal_with_its_fixes"
+      ]
+    },
+    {
+      "id": "REPO-SETTINGS-UI-PLAN-CHECK",
+      "area": "tracker",
+      "claim": "The plan check's privacy guard error shows where plan-check errors show, with its fix (Don't track this run) and a button that opens Settings › Repository trackers, on the composer and on the Develop screen; other errors get no such button.",
+      "tests": [
+        "ui::the_plan_checks_tracker_error_shows_its_fixes_and_the_way_to_settings"
+      ]
+    }
+  ]
+}

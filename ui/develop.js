@@ -1758,7 +1758,9 @@ async function developCheckNode(id, plan, box) {
           ? el("p", { class: checked.ok ? "warn" : "bad", text: checked.ok ? "Its check found warnings:" : "Its check found errors: it can't run as it is." })
           : el("p", { class: "ok", text: "✓ Its check found no problems." }),
         el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
-          el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message)),
+          el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message,
+          // Its plan is edited elsewhere: only the way to Settings for a tracker error.
+          planCheckFixes(p, () => null))),
         ...notes.map(planCheckInfo)));
     }
   };

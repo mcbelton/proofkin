@@ -548,7 +548,9 @@ the default profiles.
 
 A connected repository uses a gh auth account, or a token kept only in the OS credential
 store, and its account must reach the repository before it is kept or used; see
-[Repository accounts](docs/repository-accounts.md). A repository on Azure Repos uses an
+[Repository accounts](docs/repository-accounts.md). **Settings › GitHub and the tracker ›
+Repository accounts** and **Repository trackers** show each repository's account and tracker,
+and change them. A repository on Azure Repos uses an
 `az login` account or an Azure DevOps token, and its pull request steps, review rounds and the
 boss's merges go through the Azure CLI; the boss merges only once the pull request's blocking
 branch policies pass, and its build validations are its CI. See
@@ -5735,7 +5737,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 
 | Plan option (before claims and steps) | What it does |
 | --- | --- |
-| `tracker: owner/repo` or `tracker: ado:organization/project` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link, or the Azure DevOps project whose [Azure Boards](docs/azure-devops.md#azure-boards) track it. |
+| `tracker: owner/repo`, `tracker: host/owner/repo` or `tracker: ado:organization/project` | Sets the run's [tracking repository](#tracked-work), on the profile's GitHub host or on the host it names (such as a GHE.com one), even without a tracker link, or the Azure DevOps project whose [Azure Boards](docs/azure-devops.md#azure-boards) track it. It maps nothing: the [privacy guard](#the-trackers-privacy-guard) still checks it. |
 | `track: #N`, `track: owner/repo#N`, `track: ado:organization/project#N`, `track: title` or `track: off` | Works on an existing issue, or an existing [Azure Boards work item](docs/azure-devops.md#a-work-item-you-name) (its Tasks go under it), creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `project: name` | Puts the plan in a [project of several repositories](#projects-an-app-of-several-repositories): its run is tracked in the project's tracker unless `tracker:`, `track: owner/repo#N` or `track: ado:organization/project#N` names another, and its pull requests merge in the project's order. |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
@@ -7120,11 +7122,159 @@ request's record is published; other records in the clone stay local.
 
 <a id="tracked-work"></a>
 
-**Tracked work: issues and a GitHub Project.** A run can be tracked in any repository on
-your profile's GitHub host. Set `tracker: owner/repo` in the plan, or use
+**Tracked work: issues and a GitHub Project.** A run can be tracked in a GitHub repository's
+issues on any host you have an account on, such as github.com or a GHE.com host. Set
+`tracker: owner/repo` in the plan (`tracker: host/owner/repo` for a repository on another host
+than your profile's GitHub host, such as `tracker: corp.ghe.com/acme/tracking`), or use
 `track: owner/repo#N` to work on an issue in that repository. You don't need a dedicated
 tracker repository or a tracker link. Link a tracker if you want its repository to be
-used by default. With no link and no repository named for the run, it stays untracked.
+used by default, and map your repositories to trackers of their own (below). A run nothing
+tracks stays untracked.
+
+<a id="trackers-mapped-to-repositories"></a>
+
+**Trackers mapped to repositories (#2197).** A tracker is defined once: a GitHub repository's
+issues on any host you have an account on, with a GitHub Project's board there if you give one,
+or an Azure DevOps project's Azure Boards. Each repository you linked or connected maps to
+exactly one tracker, with `proofkin tracker link <tracker> --repo <repository>`:
+
+- `own` (one to one): its own issues, on its host, with its account. A repository on Azure
+  Repos: its project's Azure Boards;
+- a shared tracker (one to many): a GitHub repository's issues that several repositories map
+  to, such as one repository and board on a GHE.com host for all your work repositories there;
+- `ado:<organization>/<project>`: that Azure DevOps project's Azure Boards;
+- `off`: its runs aren't tracked.
+
+```powershell
+proofkin tracker link own --repo corp.ghe.com/acme/app --profile boss
+proofkin tracker link corp.ghe.com/acme/tracking --project acme/3 --account bob --repo app --profile boss
+proofkin tracker link ado:acme/shop --repo https://dev.azure.com/acme/shop/_git/web --profile boss
+proofkin tracker link off --repo acme/scratch --profile boss
+proofkin tracker list --profile boss
+```
+
+`--repo` takes a linked repository's folder (`app`), `host/owner/repo` (`owner/repo` is on the
+profile's GitHub host) or an Azure Repos URL. The tracker is `own`, `off`, `owner/repo`,
+`host/owner/repo` (or its URL) or `ado:<organization>/<project>`. `--project` gives a GitHub
+tracker its board, for every repository mapped to it. `--account <login>` first connects the
+tracker's repository to that gh auth login on its host, checked as
+[Connect](docs/connect-repository.md) checks it. `--for`, `--work-item-type` and
+`--plan-details` are for the profile's tracker link only. The mappings are kept in the
+profile's `trackers.json`, which holds no secrets; a tracker no repository maps to any more is
+forgotten. `proofkin tracker list` prints each tracker, the profile's links among them, with
+its board, the account it acts as and the repositories mapped to it, then each repository with
+its tracker (`none` when nothing tracks its runs, *no mapping of its own* when the profile's
+link tracks them) and its account. **Settings › GitHub and the tracker** shows and changes the
+same (below).
+
+**Which tracker tracks a run.** The first of these that applies, in order:
+
+1. The tracker the plan names: `tracker:` (`owner/repo`, `host/owner/repo` or
+   `ado:<organization>/<project>`), or `track: owner/repo#N` or
+   `track: ado:<organization>/<project>#N`. `track: off` tracks nothing.
+2. Its project's tracker, for a plan with `project:`.
+3. The tracker the repository the run works in maps to: its own issues, a shared tracker,
+   Azure Boards, or nothing for `off`. The run works in a repository when all its work folders
+   that report one report the same; a run whose folders report several works in no one
+   repository and goes on to rule 4. A folder whose members are all offline reports the
+   repository the profile recorded for it, if any (see
+   [the privacy guard](#the-trackers-privacy-guard)).
+4. The profile's tracker link (the tasks tracker first for `kind: task`), for a run that works
+   in no one repository, or in one on the link's host that has no mapping of its own. A link to
+   Azure Boards tracks runs in repositories on Azure Repos.
+
+So a repository on another host than the linked tracker's, with no mapping of its own, isn't
+tracked: map it (`own`, for one) to track its runs. The existing tracker link keeps tracking
+what it tracked before: the runs of the repositories on its host with no mapping of their own,
+such as every repository on github.com for a link there, and the runs that work in no one
+repository.
+
+**Who a tracker acts as.** Each GitHub tracker acts with the account mapped to its repository
+on its host: the account that repository was connected to (`proofkin repo connect`, Settings'
+**Change**, or `tracker link --account`), else, on the profile's GitHub host, the profile's
+GitHub account. With two accounts on one host, each repository's tracker uses its own. A
+tracker on another host whose repository has no account there isn't used: the run goes on
+untracked, and the error says to connect its repository or map it with `--account`. The run's
+issue and its step issues are made by that account and assigned to it, and it posts their
+comments. Azure Boards act with the account of a repository you connected in that project.
+
+<a id="the-trackers-privacy-guard"></a>
+
+**The privacy guard.** A run is never tracked where more people can read it than can read each
+repository it works in, nor on another host than a repository's unless you mapped that
+repository to that tracker. Who can read is GitHub's visibility of the tracker's repository and
+of each repository (for Azure Boards, the Azure DevOps project's: *organization* counts as
+internal): a public tracker is read by more people than an internal one, an internal one by
+more than a private one. So a public tracker is refused for a private or internal repository,
+and an internal one for a private repository; a private tracker, or the repository's own
+issues, pass. A plan's `tracker:`, `project:` or `track:` maps nothing, and the profile's
+tracker link has no exception. It holds for every plan kind, and for all a run writes: its
+issue, its step issues and their comments, its plan record, and the issues its plan names for
+its steps (`issue=owner/repo#N`). So do the [performance fixes](#performance-tests-perf) you
+file from a run once it ended: they go where the run is tracked, and the guard reads who can
+read again first, refusing them with the error and fixes it would refuse the run with.
+
+- **The plan check** says each problem as an error, with its fixes: track the repository in its
+  own issues (`proofkin tracker link own --repo <repository>`), map it to a tracker
+  (`proofkin tracker link <tracker> --repo <repository>`), or **Don't track this run**, which
+  adds `track: off`. In the web UI's composer, plan editor and Develop, the error also offers
+  **Change its tracker in Settings**, which opens **Repository trackers**. For example, for a
+  plan whose `tracker: alice/tracker` names the profile's host for a repository on a GHE.com
+  host:
+
+  ```text
+  corp.ghe.com/acme/app is on corp.ghe.com, but this run would be tracked in github.com/alice/tracker on github.com, which the repository isn't mapped to. Track it in its own issues (proofkin tracker link own --repo corp.ghe.com/acme/app), map it to a tracker (proofkin tracker link <tracker> --repo corp.ghe.com/acme/app), or add track: off
+  ```
+
+  A plan that names no tracker, for that repository with no mapping of its own, isn't tracked,
+  and the check says so with the same fixes:
+
+  ```text
+  corp.ghe.com/acme/app is on corp.ghe.com, and the profile's tracker github.com/alice/tracker is on github.com, which tracks only the repositories on its host that have no tracker of their own: this run isn't tracked. Track it in its own issues (proofkin tracker link own --repo corp.ghe.com/acme/app), map it to a tracker (proofkin tracker link <tracker> --repo corp.ghe.com/acme/app), or add track: off
+  ```
+
+- **When the run starts**, resumes a stopped run, or goes on after a restart, the guard reads
+  who can read the tracker and the repositories again, so a tracker made public after the
+  check is refused then. A run it refuses doesn't run: its steps are cancelled by *the
+  tracker's privacy guard*, and the feed says *The run was refused: …*. This holds however the
+  run starts: from the web UI, the command line, a schedule or a lead session. When who can
+  read the tracker can't be read then, the run goes on untracked and says why; when who can
+  read a repository can't be read, a tracker that isn't private is refused.
+- **A folder whose members are offline.** The repository a work folder is in is the one the
+  members that hold it report. When none of them is online (at night, say, or as a run goes on
+  after a restart), the guard checks the repository the profile recorded for that folder name:
+  among its linked repositories, its digital workers' (which
+  [Connect](docs/connect-repository.md) clones a repository on) and the copy Connect reads when
+  only your own peers have it. When none of those has it either, the folder's repository is
+  unknown, and the run is tracked only in a private tracker: anywhere else it goes on
+  untracked, as it starts, resumes or goes on after a restart, and the plan check says so as an
+  error, with **Don't track this run**; bringing a member that holds the folder online clears
+  it too. A folder an online member shares with no repository is in none, as before.
+- **Mapping** a repository to a tracker (`tracker link --repo`, or Settings' **Change**) is
+  refused when more people can read the tracker than the repository, when who can read the
+  tracker can't be read, or when who can read the repository can't be read and the tracker
+  isn't private. `own` and `off` need no check.
+- A run that works in no repository keeps the plan check's warning when a task's issues would
+  be public (see [A tracker for tasks](#a-tracker-for-tasks)).
+
+**In Settings.** **Settings › GitHub and the tracker** has a card for each part:
+
+- **GitHub**: the profile's GitHub account, the default for linking new repositories on its
+  host. A repository connected to no account is reached with it; each repository's own account
+  is under Repository accounts.
+- **Repository accounts**: your accounts per host (the GitHub CLI's logins, the tokens kept for
+  repositories, and the Azure CLI's account), side by side when one host has several, each with
+  the repositories mapped to it. Under them, each repository's one account with **Change**,
+  which checks the account reaches the repository again, as Connect does, and says why it
+  refuses one.
+- **Tracker**: the profile's tracker link, which tracks the runs of the repositories on its
+  host that have no tracker of their own.
+- **Repository trackers**: each tracker with the repositories mapped to it, and each
+  repository's tracker with **Change**: its own issues, a shared tracker, Azure Boards or off.
+  When the privacy guard refuses a change, the dialog says why, with **Track it in its own
+  issues** and **Don't track its runs**.
+
+See [Repository accounts](docs/repository-accounts.md#in-settings) for the cards and their API.
 
 **Tracked work in Azure Boards.** A run can be tracked in an Azure DevOps project's Azure
 Boards instead (#1891): set `tracker: ado:organization/project` in the plan, or use
@@ -7160,7 +7310,8 @@ external content
 
 If all work folders that report a repository name the same one on your GitHub host and
 it's different from the tracking repository, the plan check warns and offers to add
-`tracker: owner/repo`. Sign-offs, `@workiq` and team steps, and steps with no named folder
+`tracker: owner/repo`. A repository on another host, which the linked tracker doesn't track,
+gets the [privacy guard](#the-trackers-privacy-guard)'s error instead. Sign-offs, `@workiq` and team steps, and steps with no named folder
 are ignored. The check doesn't suggest a move for `track: off`, a plan that names its
 repository (`tracker:`, or `track: owner/repo#N`), or `kind: task`, which may belong in a
 private tracker. The fix preserves any existing
@@ -7170,8 +7321,9 @@ that repository before accepting the fix, because the issues will contain the pl
 
 When a run is tracked:
 
-- the run gets an **issue**, and each step a **sub-issue** of it, assigned to your GitHub
-  account. A step's issue is *blocked by* the issues of the steps it runs after;
+- the run gets an **issue**, and each step a **sub-issue** of it, assigned to the account the
+  tracker acts as (your GitHub account, or the account of the tracker's repository on its
+  host). A step's issue is *blocked by* the issues of the steps it runs after;
 - the plan's `about:` text is the run issue's **About** section (redacted, at most 6,000
   characters), before *What it must prove* and *Steps*, and its first line titles the
   issue unless `track:` gives a title. With `track: #N`, the text reaches that issue in the
@@ -7232,8 +7384,9 @@ When a run is tracked:
   issues have no label `task`: …*). Issues that were there already keep their own type
   and labels: one you name with `track:` or `issue=`, and a step's sub-issue an earlier
   run left. Without `kind:`, the issues get no label or type, and without `about:` the run's issue has no About section;
-- a run in a linked tracker repository uses that tracker's **board**, if set. A run in
-  another repository uses the main tracker's board if set, and no board otherwise.
+- a run in a linked tracker repository uses that tracker's **board**, if set, and a run in a
+  shared tracker mapped with `--project` that board. A run in another repository uses the main
+  tracker's board if set on the same host, and no board otherwise.
   On the board, each item says which agent does it (an `Agent` text field,
   added if the board has none), and its **Status** follows the run: *In progress* while the
   step runs, *In review* while its commit waits for a pull request (or a sign-off waits for
@@ -7282,6 +7435,8 @@ proofkin tracker add --open --closed --profile boss   # put the repository's exi
 proofkin tracker sync --profile boss     # close run issues whose pull requests have all merged
 ```
 
+<a id="a-tracker-for-tasks"></a>
+
 **A tracker for tasks.** To keep personal or business work out of a code repository,
 link a separate, private repository for `kind: task` plans:
 
@@ -7298,8 +7453,11 @@ check settle both trackers.
 
 Unless the plan names a repository, a `kind: task` plan uses the tasks tracker when
 linked, otherwise the main tracker. Other plans default to the main tracker. The plan
-check warns but doesn't stop a task plan tracked in a public repository. Name a private
-repository with `tracker: owner/repo`, link one for tasks, or add `track: off`.
+check warns but doesn't stop a task plan that works in no repository and is tracked in a
+public repository. Name a private
+repository with `tracker: owner/repo`, link one for tasks, or add `track: off`. A plan that
+works in a repository is held to the [privacy guard](#the-trackers-privacy-guard) instead,
+whatever its kind.
 A restarted or resumed run keeps the issues in its original repository even if that
 repository isn't linked.
 
@@ -8514,9 +8672,14 @@ proofkin playbook show perf --set peer=alice --set folder=shop --set service="th
 - what missed, and the model's analysis.
 
 Tick the analysis's fixes and choose **File issues**: each becomes an enhancement labeled
-`performance` on the profile's tracker. It says what is slow, the cause, where and the fix,
-and names the run, branch and commit it came from. A fix already filed links to its issue
-instead. The charts are SVG
+`performance` in the tracker the run is tracked in: the one its repository maps to, else the
+profile's tracker for a repository on its host. The
+[privacy guard](#the-trackers-privacy-guard) holds them as it holds the run: fixes from a
+private repository aren't filed in a public tracker, nor from a repository on another host
+than the tracker's unless you mapped it there, and the error says why, with its fixes. Nothing
+is filed about a run that isn't tracked, or is tracked in Azure Boards. Each issue says what
+is slow, the cause, where and the fix, and names the run, branch and commit it came from. A
+fix already filed links to its issue instead. The charts are SVG
 images with a text alternative and a title for each bar, so the table and the charts say
 the same thing. The section can be reached with the keyboard, follows the page's theme
 and keeps WCAG AA contrast in both. `GET /api/runs/{id}/perf` returns the reports, and
@@ -8559,7 +8722,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -8794,8 +8957,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   folders with edit or full access) to set or remove the folder's
   [team plan](#team-steps-handing-work-down-a-level), or have its model write one for each
   team step, approved by you first if you like.
-- **GitHub**: **Sign in to GitHub** with a GitHub CLI account; once signed in, **Change
-  account** next to "Signed in as …" switches to another one (the account in use is
+- **GitHub**: **Sign in to GitHub** with a GitHub CLI account; once signed in, the card shows it
+  as the **default account for new repositories** on its host (a repository connected to no
+  account is reached with it too; each repository's own account is under **Repository
+  accounts**, see [Trackers mapped to repositories](#trackers-mapped-to-repositories)), and
+  **Change account** next to it switches to another one (the account in use is
   preselected), or **Sign in another account** with a code entered on GitHub. The card
   says what each scope of the account's token is for, with **Grant access** when the
   tracker's board needs the `project` scope, and names the GitHub CLI's active account
@@ -8830,7 +8996,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   that on. (API: `GET` and `DELETE /api/workiq`, `POST /api/workiq/sign-in` with
   `{"account", "cli_path"}`, `POST /api/workiq/doctor`, and `PUT /api/workiq/budget` with
   `{"per_day", "per_run"}`.)
-- **Tracker**: link the repository (and project board) your plan runs are tracked on, see
+- **Tracker**: link the repository (and project board) your plan runs are tracked on, by
+  default for the repositories on its host that have no tracker of their own (**Repository
+  trackers**, beside it, maps a repository to another; see
+  [Trackers mapped to repositories](#trackers-mapped-to-repositories)), see
   the board's statuses or why it isn't updated (a missing scope with **Grant access**, and
   the commands to run in a terminal instead; anything else with the command that fixes
   it, to copy),

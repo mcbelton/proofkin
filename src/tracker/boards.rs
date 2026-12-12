@@ -147,7 +147,7 @@ impl BoardsProject {
     }
 
     /// Whether connected repository `repo` is one of its repositories.
-    fn holds(&self, repo: &RepoRef) -> bool {
+    pub(super) fn holds(&self, repo: &RepoRef) -> bool {
         let mut parts = repo.slug.split('/');
         repo.host_kind() == RepoHost::AzureRepos
             && parts
@@ -356,6 +356,17 @@ pub async fn boards_status(
 /// names a GitHub repository (`tracker: owner/repo`, `track: owner/repo#N`) or a project of
 /// several repositories (`project:`), or that a GitHub tracker link tracks.
 pub(super) fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<BoardsLink>> {
+    for_run(profile, plan, None)
+}
+
+/// [`for_plan`] for a run that works in repository `work` (none: in no one repository): when the
+/// plan names no tracker, the Azure Boards `work` maps to (see [`super::mapping`]), else the
+/// linked slot's, for a run that works in no repository or in one on Azure Repos.
+pub(super) fn for_run(
+    profile: &Profile,
+    plan: &Plan,
+    work: Option<&RepoRef>,
+) -> Result<Option<BoardsLink>> {
     if plan.track == Some(Track::Off) {
         return Ok(None);
     }
@@ -364,6 +375,16 @@ pub(super) fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<BoardsLi
     }
     if plan.tracking_repo().is_some() || plan.project.is_some() {
         return Ok(None);
+    }
+    if let Some(work) = work {
+        match super::mapping::of_repo(profile, work)? {
+            Some(super::mapping::Mapped::Boards(project)) => {
+                return named_link(profile, project, plan.kind).map(Some);
+            }
+            Some(_) => return Ok(None),
+            None if work.host_kind() != RepoHost::AzureRepos => return Ok(None),
+            None => {}
+        }
     }
     for slot in Slot::defaults(plan.kind) {
         if let Some(link) = boards_link(profile, *slot)? {
@@ -374,6 +395,36 @@ pub(super) fn for_plan(profile: &Profile, plan: &Plan) -> Result<Option<BoardsLi
         }
     }
     Ok(None)
+}
+
+/// Who can read Azure DevOps project `project` (its visibility, as `az devops project show`
+/// says it), with the account of a repository connected in it: the privacy guard compares it
+/// with the repositories a run works in (see [`super::guard`]).
+pub(super) async fn readers_of(
+    profile: &Profile,
+    project: &BoardsProject,
+) -> Result<super::guard::Readers> {
+    let boards = Boards::connect(profile, project).await?;
+    let name = format!("--project={}", project.project);
+    let shown = boards
+        .az(&[
+            "devops",
+            "project",
+            "show",
+            &name,
+            &boards.organization(),
+            "--output",
+            "json",
+        ])
+        .await
+        .map_err(|e| boards.refused(Need::Read, e))?;
+    let visibility = shown["visibility"].as_str().unwrap_or_default();
+    super::guard::Readers::of_azure(visibility).with_context(|| {
+        format!(
+            "Azure DevOps didn't say who can read project {} (visibility {visibility:?})",
+            project.name()
+        )
+    })
 }
 
 /// The link of a plan of `kind` that names `project`: the profile's link to it if it has one

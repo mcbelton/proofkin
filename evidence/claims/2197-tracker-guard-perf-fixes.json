@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-GUARD-PERF-FIXES",
+      "area": "tracker",
+      "claim": "A run's performance fixes are filed where the run is tracked, held to the privacy guard as the run is: those of a perf check's run in a private repository, with the profile's public tracker, are refused with the guard's error and its fixes before any issue is made, and so are those of a run in a repository on another host that isn't mapped to the tracker. Once the repository is mapped to its own issues, its fix is filed there.",
+      "tests": [
+        "lib::tracker::guard::a_private_repositorys_perf_fixes_are_refused_for_the_public_profile_tracker_and_create_no_issue"
+      ]
+    }
+  ]
+}
