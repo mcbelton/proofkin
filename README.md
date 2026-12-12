@@ -1421,15 +1421,17 @@ rather than **cancelled by boss**, which means the requester actually sent a can
 For a **plan step**, the requester waits up to 15 minutes (900 s) of its own awake time for
 the worker to reconnect before failing the step. Its card says **lost the connection to
 worker; waiting up to 900 s for it to come back**. The 15 minutes count the worker's time
-away over all its drops while the step waits (#2260): the worker coming back ends the wait,
-but not what it used of the 15 minutes, so a worker that keeps dropping and coming back
-doesn't hold the step forever. A later drop waits only for what is left, and the card says
-so: **lost the connection to worker again; waiting up to 420 s more for it to come back,
-900 s in all**. Once the worker was away 900 s in all, the step fails with **peer
-disconnected before returning a result**, which after two or more drops says how many
-(**…: its connection dropped 3 times while the step waited, 900 s away in all**). Only the
-time away counts toward the 15 minutes; the step's `timeout=`, if it has one, counts as
-usual.
+away over its drops while the step waits (#2260): the worker coming back ends the wait, but
+not what it used of the 15 minutes, so a worker that keeps dropping and coming back doesn't
+hold the step forever. A drop less than 15 minutes (of awake time) after the worker came
+back waits only for what is left, and the card says so: **lost the connection to worker
+again; waiting up to 420 s more for it to come back, 900 s in all**. A worker that stayed
+connected 15 minutes or longer after coming back gets the whole 15 minutes again for its
+next drop, as for its first, so a long step isn't failed for drops hours apart. Once the
+worker was away 900 s in all, the step fails with **peer disconnected before returning a
+result**, which after two or more drops that added up says how many (**…: its connection
+dropped 3 times while the step waited, 900 s away in all**). Only the time away counts
+toward the 15 minutes; the step's `timeout=`, if it has one, counts as usual.
 
 When the worker comes back, it says which of the requester's tasks it holds: running,
 queued, or done with the result kept. A step it still has goes on there. One it came back
@@ -2545,12 +2547,12 @@ report after api,tests @helper Write a one-paragraph status report
   even one that can't start it now (*moved here: worker3: its connection dropped before the
   step started there*); while none can, it waits for its member as before. A step whose
   model has started stays, as before: the boss waits up to 900 s (15 minutes of awake time,
-  counted over all its member's drops) for its member to come back. A member back without
-  the step (its agent restarted) gets it again once, or, if it can't take it any more, the
-  step moves to another member at once ([more](#plan-step-reconnect)). Steps on a named
-  `@peer` (but see [a pinned step follows its squad](#plan-move)), pull request steps and
-  **Move to…** keep working as before, though a pull request step moves for a round its
-  peer can't start (below).
+  added up over its member's drops until the member stays back that long) for its member to
+  come back. A member back without the step (its agent restarted) gets it again once, or, if
+  it can't take it any more, the step moves to another member at once
+  ([more](#plan-step-reconnect)). Steps on a named `@peer` (but see [a pinned step follows
+  its squad](#plan-move)), pull request steps and **Move to…** keep working as before,
+  though a pull request step moves for a round its peer can't start (below).
 - **A long step isn't started just before a member's usual absence.** The boss learns when
   each peer is usually away from when it saw it connect and go away (a drop shorter than the
   disconnect grace doesn't count, and an allowlisted peer that hasn't connected 2 minutes
@@ -3400,14 +3402,14 @@ While the boss runs, it resumes a plan that stopped because a peer stopped or co
 not be reached, the worker reported a stopped model run or check (such as a timeout or
 an out-of-memory error), or GitHub still refused a pull request push after its retries.
 A dropped connection alone doesn't stop a step: the boss gives the worker up to 15 minutes
-(900 s) of awake time away, counted over all its drops while the step waits, to reconnect
-before failing the step, and a step whose model has started keeps that wait. A worker that
-comes back without the step (its agent restarted) gets it again once, if it can still take
-it ([more](#plan-step-reconnect)). A squad step queued on a worker whose model hasn't
-started doesn't wait: it moves at once to another connected member that can run it
-([squads and plans](#squads-and-plans)). The boss waits five minutes before
-the first resume and twenty before the second. A squad step goes to another able member,
-using the least loaded machine first, from the squad as it is then. A step a model runs,
+(900 s) of awake time away, added up over its drops while the step waits until it stays back
+that long, to reconnect before failing the step, and a step whose model has started keeps
+that wait. A worker that comes back without the step (its agent restarted) gets it again
+once, if it can still take it ([more](#plan-step-reconnect)). A squad step queued on a
+worker whose model hasn't started doesn't wait: it moves at once to another connected
+member that can run it ([squads and plans](#squads-and-plans)). The boss waits five minutes
+before the first resume and twenty before the second. A squad step goes to another able
+member, using the least loaded machine first, from the squad as it is then. A step a model runs,
 pinned to a peer that is offline, on standby or asleep, doesn't stop its plan: it waits its
 grace period (`move-after=`, 10 minutes by default), then moves to a squad it can run in,
 its card saying where and why ([a pinned step follows its squad](#plan-move)). With

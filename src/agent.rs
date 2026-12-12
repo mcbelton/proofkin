@@ -912,18 +912,23 @@ struct PendingTask {
     outages: Outages,
 }
 
-/// A plan step's waits for its peer's lost connections (#2260): its peer's time away counts
-/// over all of them toward the step's grace ([`AgentConfig::step_task_grace`]), so a peer that
-/// drops and comes back over and over doesn't hold the step forever; and a peer that comes
-/// back without the step is sent it again once.
+/// A plan step's waits for its peer's lost connections (#2260): its peer's time away adds up
+/// toward the step's grace ([`AgentConfig::step_task_grace`]) over the drops that come close
+/// together, so a peer that drops and comes back over and over doesn't hold the step forever,
+/// while one that comes back and stays the whole grace gets it whole again for its next drop;
+/// and a peer that comes back without the step is sent it again once.
 #[derive(Debug, Default)]
 struct Outages {
     /// Its peer's connection dropped while it waited, and its peer hasn't come back since.
     lost: bool,
-    /// How many times its peer's connection dropped while it waited.
+    /// How many times its peer's connection dropped while it waited, since its grace was last
+    /// whole.
     count: u32,
     /// The awake time its peer was away in all, over those times.
     away: Duration,
+    /// The connection its peer came back on with it, while its peer hasn't dropped since: once
+    /// its peer stays back the whole grace, the grace is whole again.
+    back_on: Option<u64>,
     /// Its peer came back without it once, and it was sent to its peer again.
     resent: bool,
 }

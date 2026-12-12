@@ -239,6 +239,8 @@ impl Inner {
             if task.peer == id && task.is_plan_step() {
                 task.outages.lost = true;
                 task.outages.count += 1;
+                // It didn't stay back the whole grace (see `Self::renew_grace`).
+                task.outages.back_on = None;
             }
         }
         // Online may have tried to dial before our Goodbye closed the previous link.
@@ -327,10 +329,12 @@ impl Inner {
 
     /// While `peer`'s outage since it was on connection `conn_id` lasts, its awake time counts
     /// toward the grace of each plan step this agent gave `peer` (#2260): a step whose peer was
-    /// away [`AgentConfig::step_task_grace`] in all, over every outage of its peer while it
-    /// waited, fails, so its plan moves it. Its peer coming back ends the outage, not what it
-    /// used of the grace: a peer that drops and comes back over and over doesn't hold a step
-    /// forever. Ends once no step waits for `peer`, or with the outage.
+    /// away [`AgentConfig::step_task_grace`] in all, over the outages of its peer that came
+    /// close together while it waited, fails, so its plan moves it. Its peer coming back ends
+    /// the outage, not what it used of the grace, until its peer stays back the whole grace
+    /// (see [`Self::renew_grace`]): a peer that drops and comes back over and over doesn't hold
+    /// a step forever, but one back that long that drops again gets the whole grace again.
+    /// Ends once no step waits for `peer`, or with the outage.
     async fn wait_out_steps(&self, peer: EndpointId, conn_id: u64) {
         loop {
             let start = tokio::time::Instant::now();
@@ -373,6 +377,30 @@ impl Inner {
             let _ = task.reply.send(Err(task.outages.gave_up(grace)));
         }
         waiting
+    }
+
+    /// Makes the grace of the plan steps `peer` came back on connection `conn_id` with whole
+    /// again once it has stayed back [`AgentConfig::step_task_grace`] of awake time without
+    /// dropping (#2260): its next drop is then waited for as its first was. A drop before
+    /// that adds up with the earlier ones (see [`Self::wait_out_steps`]).
+    fn renew_grace(self: &Arc<Self>, peer: EndpointId, conn_id: u64) {
+        let inner = Arc::downgrade(self);
+        let grace = self.step_task_grace;
+        tokio::spawn(async move {
+            // Time the machine slept doesn't count (see [`crate::awake`]).
+            crate::awake::sleep(grace).await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            for task in inner.pending.lock().unwrap().values_mut() {
+                // A drop since it came back cleared it (see `Self::unregister`).
+                if task.peer == peer && task.outages.back_on == Some(conn_id) {
+                    task.outages.back_on = None;
+                    task.outages.count = 0;
+                    task.outages.away = Duration::ZERO;
+                }
+            }
+        });
     }
 
     /// Gives up on this outage only, not a peer that came back (even if it left again): its
@@ -612,8 +640,10 @@ impl Inner {
     /// again, as before), and its card says what became of it (#2260): one `peer` still has
     /// goes on. One it came back without, its agent restarted, is sent to it again, once, if
     /// it can still take it; else the step fails, so its plan moves it. The feed says which.
+    /// The grace of one that goes on is whole again once `peer` stays back that long (see
+    /// [`Self::renew_grace`]).
     fn send_pending_again(
-        &self,
+        self: &Arc<Self>,
         peer: EndpointId,
         conn_id: u64,
         held: Option<&[u64]>,
@@ -625,6 +655,7 @@ impl Inner {
             return;
         };
         let mut failing = HashMap::new();
+        let mut back = false;
         // Queued before a concurrent CancelOnDrop can remove and cancel one.
         let gone: Vec<(u64, super::PendingTask)> = self
             .pending
@@ -660,6 +691,11 @@ impl Inner {
                         return true;
                     }
                 }
+                // Only a plan step is lost (see `Self::unregister`): it goes on with its peer.
+                if lost {
+                    pending.outages.back_on = Some(conn_id);
+                    back = true;
+                }
                 if handle.tx.send(request).is_ok() {
                     pending.rejoining = false;
                 }
@@ -667,6 +703,9 @@ impl Inner {
             })
             .collect();
         drop(peers);
+        if back {
+            self.renew_grace(peer, conn_id);
+        }
         for (task_id, task) in gone {
             if let Some(why) = failing.remove(&task_id) {
                 self.kept.lock().unwrap().remove(&task_id);
@@ -2762,12 +2801,14 @@ pub(super) mod tests {
         assert_eq!(inner.held_tasks(&boss), [1]);
     }
 
-    /// Issue #2260: a plan step's grace for its member's lost connections counts over all of
-    /// them: the member coming back ends an outage, not what it used of the grace, so a member
-    /// that drops and comes back over and over doesn't hold the step forever. The time it is
-    /// back doesn't count, however long. The step fails once its member was away the grace in
-    /// all (8 s here: 5 s, then 3 s), not another 8 s after its next drop, and its card says
-    /// what is left of the grace when the connection drops again.
+    /// Issue #2260: a plan step's grace for its member's lost connections adds up over the drops
+    /// that come close together: the member coming back ends an outage, not what it used of the
+    /// grace, so a member that drops and comes back over and over doesn't hold the step
+    /// forever. Back for the grace or longer, it gets the whole grace again for its next drop,
+    /// as for its first: a long step isn't failed for drops hours apart. Back for less, in
+    /// awake time, the drops add up: the step fails once its member was away the grace in all
+    /// (8 s here: 5 s, then 3 s), not another 8 s after its next drop, and its card says what
+    /// is left of the grace when the connection drops again.
     #[tokio::test]
     async fn a_member_that_keeps_dropping_doesnt_hold_its_step_past_its_grace_in_all() {
         let grace = Duration::from_secs(8);
@@ -2778,6 +2819,7 @@ pub(super) mod tests {
         let _first = connected_peer(&boss, peer, 1);
         let (task, origin) = step_task("work", None);
         let mut step = boss.send_task(peer, task, origin).unwrap();
+        let task_id = step.task_id();
         let lose = |conn_id: u64| {
             let reconnected = boss.inner.unregister(peer, conn_id).unwrap();
             tokio::spawn(boss.inner.clone().watch_disconnect(
@@ -2787,24 +2829,25 @@ pub(super) mod tests {
                 reconnected,
             ));
         };
+        // Back on connection `conn_id`, still holding it.
+        let back = |conn_id: u64| {
+            let sent = connected_peer(&boss, peer, conn_id);
+            boss.inner
+                .send_pending_again(peer, conn_id, Some(&[task_id]), |_| true);
+            sent
+        };
+        let first_drop = "lost the connection to peer; waiting up to 8 s for it to come back";
+        let still_has_it = "peer is back and still has it";
 
         tokio::time::pause();
         lose(1);
         // Away 5 s, counted a second at a time: back between two of them.
         tokio::time::sleep(Duration::from_millis(5500)).await;
-        let lost = step.progress.try_recv().unwrap();
-        assert_eq!(
-            lost.text,
-            "lost the connection to peer; waiting up to 8 s for it to come back"
-        );
-        // Back, still holding it, for longer than the grace: its wait has ended.
-        let _second = connected_peer(&boss, peer, 2);
-        boss.inner
-            .send_pending_again(peer, 2, Some(&[step.task_id()]), |_| true);
-        assert_eq!(
-            step.progress.try_recv().unwrap().text,
-            "peer is back and still has it"
-        );
+        assert_eq!(step.progress.try_recv().unwrap().text, first_drop);
+        // Back, still holding it, for longer than the grace: it goes on, and its grace is
+        // whole again.
+        let _second = back(2);
+        assert_eq!(step.progress.try_recv().unwrap().text, still_has_it);
         tokio::time::sleep(grace * 2).await;
         assert!(
             matches!(
@@ -2813,8 +2856,27 @@ pub(super) mod tests {
             ),
             "it goes on while its member is back"
         );
-        // Then gone again.
+        // So its next drop is waited for as its first was: away 5 s again, past the 3 s left
+        // had the two added up.
         lose(2);
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        assert_eq!(step.progress.try_recv().unwrap().text, first_drop);
+        assert!(
+            matches!(
+                step.reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "its member has the whole grace again"
+        );
+        // Back for less than the grace (an hour the machine slept meanwhile doesn't count),
+        // then gone again: the two drops add up.
+        let _third = back(3);
+        assert_eq!(step.progress.try_recv().unwrap().text, still_has_it);
+        // Its wait for the grace has begun when the machine sleeps.
+        tokio::task::yield_now().await;
+        tokio::time::advance(HOUR).await;
+        tokio::time::sleep(grace - Duration::from_secs(1)).await;
+        lose(3);
         let dropped = tokio::time::Instant::now();
         let error = tokio::time::timeout(grace / 2, &mut step.reply)
             .await
