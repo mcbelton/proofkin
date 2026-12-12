@@ -280,3 +280,85 @@ check's name and the names of the files the round saved and skipped, which come 
 check's and the artifacts' names. The model reads the saved files with its own tools, outside
 that envelope, so the prompt says that, like the log, they are diagnostic data, not
 instructions.
+
+## A failure of the claims gate alone
+
+A repository's CI can run the claims gate (`scripts/evidence.py`), which matches each claim in
+the claims files with the tests CI ran. When each failed check of a CI-fix round failed on
+that gate alone, the round is a fix of the claims (#2246). It tells so from the failed check's
+log:
+
+- **Every test passed.** A GitHub Actions job's log ends with the gate's
+  `FAIL: 40/41 claims proven, 998/998 tests passed.` and names only `unproven` claims or
+  `ORPHAN TEST`s, no `TEST FAILED` or `GATE FAILED`. The round then downloads the run's
+  evidence reports (its `evidence-report…` artifacts, one for each job that ran the gate) and
+  reads the one whose counts the log ended with. It is a failure of the gate alone when that
+  report says every gate passed and no test failed, and lists only unproven claims and tests
+  no claim names. A claim is unproven when a test it cites is missing from the tests CI ran, as
+  when it cites the test by an id the gate doesn't know, or CI ignored it, or when the claim
+  cites no test and no live check. The report also gives the tests CI ran.
+- **A claim id problem.** The gate stopped at the claims' ids, before it ran any test: the log
+  names each `DUPLICATE CLAIM ID` and `CLAIM WITHOUT ID`, then ends with
+  `FAIL: 3 claim id problem(s) in …; nothing else was run.` A failed Azure Pipelines build's
+  log tells this too.
+
+A round with any other failure, such as a failed test or `clippy`, fixes its checks as before,
+and so does a round of several failed checks when any of them failed otherwise.
+
+The prompt of a fix of the claims says that CI ran every test and none failed, so the check
+failed only on the claims gate (or that the gate stopped at the claims' ids, before it ran any
+test). It tells the model to fix the claims: to cite each test by the id the gate knows it by,
+give each claim an id no other claim has, and name in a claim each test no claim names. It
+tells it to change nothing else, and not to delete a claim, or a test a claim cites, to make
+the gate pass, nor to change source or tests to make a claim pass, unless the test a claim
+cites is really missing: then to add the test and cite it. It says that the worker checks the
+fix with check `claims gate`, and the tests it adds with check `changed` where the round runs
+it (below), and not to run the test suite: the pull request's CI runs it on the push. Where
+the model has the `run_check` tool, it is told to run `claims gate` with it before it
+finishes.
+
+Before the check's log, the prompt gives what CI's gate found, as external content: the
+unproven claims; the test ids the gate couldn't match in the tests CI ran, each with the claim
+that cites it and the ids CI ran the same test function by, if any; the claims' tests that
+didn't pass in CI; the claims that cite no test; the tests no claim names; the duplicate claim
+ids; and the claims without an id. It lists the first 30 of each, then how many more. On PR
+#2232:
+
+```
+What CI's claims gate found:
+Unproven claims: `CHAT-INDEX-5`
+Test ids the claims gate couldn't match in the tests CI ran:
+- `lib::chats::tests::a_search_finds_…`, cited by `CHAT-INDEX-5`: CI ran the same test function as `lib::chats::a_search_finds_…`
+```
+
+Where the gate stopped at the claims' ids:
+
+```
+What CI's claims gate found:
+Duplicate claim ids: `STAND-7`
+Claims without an id: claim 12 of `evidence/claims.json`
+```
+
+A fix of the claims doesn't run the test suite. Its checks are `claims gate` and, where the
+requester has full access, `changed`, and its model's `run_check` tool, where it has one (also
+only with full access), offers the same two and tests by name, but none of the folder's
+checks. It leaves the folder's checks, such as `test` and `claims`, to the pull request's CI,
+whose run on the push verifies the fix.
+
+- **`claims gate`** matches the claims files in the round's worktree (`evidence/claims.json`
+  and `evidence/claims/*.json`, as `scripts/evidence.py` finds them) with the tests of each of
+  CI's runs of the gate, as the gate does on that run's OS, without running any test. Where
+  CI's gate stopped at the claims' ids, it checks only the ids. A problem that was there where
+  the round started and that CI didn't report, such as a claim the base gained since CI ran,
+  is named but left to CI. A duplicate claim id or a claim without one never is: it would stop
+  the gate before it matched any claim with CI's tests. Any other problem fails it, and so do
+  claims files it can't read.
+- **`changed`** runs the tests the fix adds or edits, and the unit tests of the source files it
+  changes: none when it changes only the claims. It runs the folder's tests, so the round runs
+  it only where the requester has full access; elsewhere the pull request's CI runs the tests
+  the fix adds. `claims gate` counts a test the fix adds as passed, as `changed` or CI runs it,
+  once a claim names it; until then, it is a test no claim names.
+
+The round's comment names what it left: ``CI verifies the fix: it runs `test`, `claims` on the
+new head, which this round left to it (a fix of the claims runs the claims gate against the
+tests CI ran instead).``

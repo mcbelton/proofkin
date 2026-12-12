@@ -829,6 +829,7 @@ mod tests {
             whole: None,
             artifacts: Artifacts::default(),
             kept: None,
+            claims: None,
         };
         report.read_artifacts(&job, &repo, &creds).await;
         assert!(report.artifacts.skipped().is_empty() && report.artifacts.downloaded.is_empty());

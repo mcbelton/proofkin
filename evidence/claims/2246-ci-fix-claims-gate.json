@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "CI-FIX-CLAIMS-1",
+      "area": "pull-requests",
+      "claim": "A CI fix whose failed check failed on CI's claims gate alone is a fix of the claims (#2246): when CI's evidence report says every test passed and the gate found only unproven claims or tests no claim names, as on PR #2232 (`unproven CHAT-INDEX-5`, which cites `lib::chats::tests::a_search_…` where the gate names `lib::chats::a_search_…`), its prompt names the unproven claim, the test id the gate couldn't match and the id CI ran the same test function by, says to fix the claims and not to change source or tests unless a claim's test is really missing, and says its check is the claims gate against the tests CI ran, without running any test. A run with a failing test or another failed gate isn't one. A duplicate claim id, which stops the gate before it runs any test, is one, and its prompt names the id; where the round doesn't run check `changed`, its prompt doesn't say that check runs the tests the fix adds.",
+      "tests": [
+        "lib::pulls::ci::evidence::a_report_like_pr_2232s_makes_a_fix_of_the_claims_naming_the_id_ci_ran",
+        "lib::pulls::ci::evidence::a_report_with_a_failing_test_is_no_fix_of_the_claims",
+        "lib::pulls::ci::evidence::a_duplicate_claim_id_makes_a_fix_of_the_claims_naming_the_id"
+      ]
+    },
+    {
+      "id": "CI-FIX-CLAIMS-2",
+      "area": "pull-requests",
+      "claim": "The claims gate of a CI fix of the claims matches the claims files with the tests CI ran, as scripts/evidence.py does on CI's OS, without running any test (#2246): it names the id CI ran a test function by, leaves to CI a problem that was there where the fix started and that CI didn't report, but never a duplicate claim id, which would stop its matching, counts a test the fix adds as passed once a claim names it (check `changed` runs it), and stops at a duplicate id. The round's `run_check` tool offers it as check `claims gate`, and no check it wasn't given, such as the folder's whole `test`. The round runs it and check `changed`, leaves the folder's checks to the pull request's CI, and its fix changes only the claims.",
+      "tests": [
+        "lib::pulls::claims::the_claims_gate_matches_the_claims_with_the_tests_ci_ran_without_running_any",
+        "lib::checks_mcp::a_fix_of_the_claims_runs_the_claims_gate_against_the_tests_ci_ran_through_the_tool",
+        "lib::agent::pull_rounds::a_fix_of_the_claims_is_checked_with_the_claims_gate_not_the_folders_checks"
+      ]
+    },
+    {
+      "id": "CI-FIX-WHOLE-SUITE-1",
+      "area": "pull-requests",
+      "claim": "Where the pull request's CI runs the checks (`checks: ci`), a CI fix doesn't run the folder's checks that run the whole suite (`test`, the claims gate's `claims`), nor the folder's checks named like failed CI jobs whose own logs name failing tests it runs by name instead (`test`, `test-windows`), so its `run_check` tool doesn't offer them: CI verifies the fix on the new head (#2246). A check named like a failed job whose log names no test, such as a lint job, still runs, even beside a failed test job whose log does, and under `checks: local` the round runs what it ran. A fix of the claims runs check `changed`, which runs the folder's tests, only with full access, and leaves the folder's checks to CI.",
+      "tests": [
+        "lib::agent::pull_rounds::where_ci_runs_the_checks_a_ci_fix_runs_the_failing_tests_by_name_not_the_whole_suite"
+      ]
+    },
+    {
+      "id": "CI-FIX-TIMED-OUT-1",
+      "area": "pull-requests",
+      "claim": "A CI fix whose check that runs the whole suite timed out on the worker is tried again without that check (#2246): the try stops for the machine, and its next try leaves the check to the pull request's CI, which verifies the fix, and its comment says why (\"`test` timed out on this worker in the round's last try\"). A timed-out check that doesn't run the whole suite, which CI may not run, is tried again as before.",
+      "tests": [
+        "lib::agent::pull_rounds::a_ci_fix_whose_check_timed_out_tries_again_leaving_that_check_to_ci"
+      ]
+    }
+  ]
+}

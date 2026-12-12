@@ -22,7 +22,10 @@ use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::tracker::{Api, GhApi};
 
 mod artifacts;
+mod evidence;
 mod excerpt;
+
+pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
 
 const CHECKS: &str = "(
     $owner: String!, $name: String!, $number: Int!, $after: String
@@ -862,6 +865,10 @@ pub struct CiLog {
     artifacts: artifacts::Artifacts,
     /// What it read when the check has no log it can read, but what GitHub keeps of it (#1892).
     kept: Option<KeptRead>,
+    /// What CI's claims gate reported, when the check failed on it alone (#2246): its run's
+    /// evidence report said every test passed, or its log said the gate stopped at the claims'
+    /// ids (see [`ClaimsFix`]).
+    pub(crate) claims: Option<ClaimsFailure>,
 }
 
 /// What a CI-fix round read of a failed check that has no log it can read: what GitHub keeps
@@ -903,6 +910,7 @@ impl CiLog {
             format!("read {what} on the {} try", ordinal(attempt))
         };
         let excerpt::Excerpt { text, holds, log } = excerpt::excerpt(log);
+        let claims = ClaimsFailure::from_log(&log);
         Self {
             text,
             holds,
@@ -910,6 +918,7 @@ impl CiLog {
             whole: Some(log),
             artifacts: artifacts::Artifacts::default(),
             kept: None,
+            claims,
         }
     }
 
@@ -942,6 +951,7 @@ impl CiLog {
                 status,
                 names_failure,
             }),
+            claims: None,
         }
     }
 
@@ -1369,11 +1379,17 @@ impl FailedCheck {
             if !out.status.success() || out.stdout.is_empty() {
                 continue;
             }
-            return Ok(CiLog::read(
+            let mut read = CiLog::read(
                 &String::from_utf8_lossy(&out.stdout),
                 "the failed job's log",
                 attempt,
-            ));
+            );
+            // A failure of CI's claims gate alone: the run's evidence report says what the gate
+            // found, and which tests CI ran (#2246).
+            if let Some(closing) = read.whole.as_deref().and_then(evidence::report_wanted) {
+                read.claims = self.claims_report(creds, &target, &run, closing).await;
+            }
+            return Ok(read);
         }
         if let Some(text) = self.evidence_report(creds, &target, &run).await {
             return Ok(CiLog {
@@ -1384,6 +1400,7 @@ impl FailedCheck {
                 whole: None,
                 artifacts: artifacts::Artifacts::default(),
                 kept: None,
+                claims: None,
             });
         }
         if completed {
@@ -1507,6 +1524,44 @@ impl FailedCheck {
         };
         let _ = tokio::fs::remove_dir_all(&dir).await;
         evidence_failed_tests(&serde_json::from_slice(&report?).ok()?)
+    }
+
+    /// What CI's claims gate found in run `run` of repository `target`, read with `creds`, when
+    /// it alone failed (#2246): the run's evidence report whose counts the job's log closed with
+    /// (`closing`), of its `evidence-report…` artifacts, one for each job that ran the gate.
+    async fn claims_report(
+        &self,
+        creds: &GithubCredentials,
+        target: &str,
+        run: &str,
+        closing: evidence::Closing,
+    ) -> Option<ClaimsFailure> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "proofkin-claims-{run}-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = dir.to_string_lossy().into_owned();
+        let args = [
+            "run",
+            "download",
+            run,
+            "--repo",
+            target,
+            "--pattern",
+            "evidence-report*",
+            "--dir",
+            &path,
+        ];
+        let out = gh_output(creds, &args, "the evidence reports download").await;
+        let found = match out {
+            Ok(out) if out.status.success() => evidence::read_reports(&dir, closing).await,
+            _ => None,
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        found
     }
 
     /// The CI fix's prompt for the failed job's (or Azure Pipelines build's) `log`, with the
@@ -1678,6 +1733,50 @@ pub(crate) fn fix_prompt(
     failed: &[(&FailedCheck, &CiLog, &[SavedFile])],
     guidance: &str,
 ) -> String {
+    let (title, fix) = match failed.len() {
+        1 => (
+            "Fix a failing pull request check".to_owned(),
+            "Fix the cause of the failed check in this worktree.".to_owned(),
+        ),
+        count => (
+            "Fix the failing pull request checks".to_owned(),
+            format!("Fix the causes of the {count} failed checks below in this worktree."),
+        ),
+    };
+    let Shown {
+        host,
+        cli,
+        read,
+        content,
+    } = shown_checks(failed);
+    crate::boundary::guard(&format!(
+        "## {title}
+
+{fix} Change nothing else.
+Fix a failing test; do not skip, weaken, or delete it.
+{guidance}
+Do not commit, push, or reply on {host} yourself.
+`{cli}` and {host} credentials aren't available to you: {read}
+End your answer with one line: Reason: <what failed and what you changed, in one sentence>
+
+{content}"
+    ))
+}
+
+/// What a CI fix's prompt says of its failed checks (see [`shown_checks`]).
+struct Shown {
+    /// Where the checks ran, and the CLI that reaches it: the first check's.
+    host: &'static str,
+    cli: &'static str,
+    /// What the round read of them, as the prompt says it after "aren't available to you: ".
+    read: String,
+    /// Each one's data, numbered when there are several.
+    content: String,
+}
+
+/// What a CI fix's prompt says of its failed checks `failed`, each with its log and the files
+/// the round saved of it (see [`fix_prompt`]).
+fn shown_checks(failed: &[(&FailedCheck, &CiLog, &[SavedFile])]) -> Shown {
     let shown: Vec<ShownCheck> = failed
         .iter()
         .map(|(check, log, saved)| check.shown(log, saved))
@@ -1685,13 +1784,8 @@ pub(crate) fn fix_prompt(
     let (host, cli) = shown
         .first()
         .map_or(("GitHub", "gh"), |first| (first.host, first.cli));
-    let (title, fix, read, content) = match shown.as_slice() {
-        [one] => (
-            "Fix a failing pull request check".to_owned(),
-            "Fix the cause of the failed check in this worktree.".to_owned(),
-            one.read.clone(),
-            one.content.clone(),
-        ),
+    let (read, content) = match shown.as_slice() {
+        [one] => (one.read.clone(), one.content.clone()),
         _ => {
             let count = shown.len();
             let mut read = "what Proofkin read from CI of each failed check is below.".to_owned();
@@ -1704,23 +1798,83 @@ pub(crate) fn fix_prompt(
                     check.content
                 ));
             }
-            (
-                "Fix the failing pull request checks".to_owned(),
-                format!("Fix the causes of the {count} failed checks below in this worktree."),
-                read,
-                content.join("\n\n"),
-            )
+            (read, content.join("\n\n"))
         }
     };
-    crate::boundary::guard(&format!(
-        "## {title}
+    Shown {
+        host,
+        cli,
+        read,
+        content,
+    }
+}
 
-{fix} Change nothing else.
-Fix a failing test; do not skip, weaken, or delete it.
+/// The CI fix's prompt when each of its failed checks `failed` failed on CI's claims gate alone
+/// (#2246, `fix`), with the worker's check `guidance`: to fix the claims as what CI's gate found
+/// says (given as data: the unproven claims, the test ids it couldn't match with the ids CI ran
+/// the same test functions by, the tests no claim names and the duplicate claim ids), and not
+/// the source or tests, unless a claim's test is really missing. Its check is the claims gate
+/// against the tests CI ran, without running any test, which its model runs through the
+/// `run_check` tool when it is `offered`, and check `changed` where the round runs it
+/// (`changed`); CI runs the test suite. Then each check as [`fix_prompt`] gives it.
+pub(crate) fn claims_fix_prompt(
+    failed: &[(&FailedCheck, &CiLog, &[SavedFile])],
+    fix: &ClaimsFix,
+    guidance: &str,
+    offered: bool,
+    changed: bool,
+) -> String {
+    use crate::pulls::claims::CLAIMS_GATE;
+    let ran = if fix.runs.is_empty() {
+        "CI's claims gate stopped at the claims' ids, before it ran any test: each claim needs an \
+         id no other claim has."
+    } else {
+        "CI ran every test, and none failed: the failed check failed only on the claims gate, \
+         which matches the claims in the claims files (evidence/claims.json and \
+         evidence/claims/*.json) with the tests CI ran."
+    };
+    let added = if changed {
+        "; check `changed` runs the tests you add"
+    } else {
+        ""
+    };
+    let run = if offered {
+        format!(
+            " Run the `{CLAIMS_GATE}` check with the `{}` tool before you finish.",
+            crate::checks_mcp::TOOL
+        )
+    } else {
+        String::new()
+    };
+    let Shown {
+        host,
+        cli,
+        read,
+        content,
+    } = shown_checks(failed);
+    let findings = crate::boundary::wrap(
+        "CI claims gate",
+        &format!("What CI's claims gate found:\n{}", fix.findings()),
+    );
+    crate::boundary::guard(&format!(
+        "## Fix the claims of a failing pull request check
+
+{ran}
+Fix the claims in this worktree, as what CI's claims gate found below says: cite each test by \
+the id the gate knows it by, give each claim an id no other claim has, and name in a claim each \
+test no claim names. Change nothing else, and don't delete a claim, or a test a claim cites, to \
+make the gate pass.
+Don't change source or tests to make a claim pass, unless the test a claim cites is really \
+missing: then add the test and cite it.
 {guidance}
+After you finish, the worker checks your fix with the `{CLAIMS_GATE}` check: the claims gate on \
+the claims files, against the tests CI ran, without running any test{added}.{run} Don't run the \
+test suite: the pull request's CI runs it on your push.
 Do not commit, push, or reply on {host} yourself.
 `{cli}` and {host} credentials aren't available to you: {read}
 End your answer with one line: Reason: <what failed and what you changed, in one sentence>
+
+{findings}
 
 {content}"
     ))
@@ -1957,6 +2111,7 @@ mod tests {
             whole: None,
             artifacts: artifacts::Artifacts::default(),
             kept: None,
+            claims: None,
         };
         assert!(
             report
@@ -2233,6 +2388,7 @@ mod tests {
             whole: None,
             artifacts: artifacts::Artifacts::default(),
             kept: None,
+            claims: None,
         };
         for kept in [
             None,
