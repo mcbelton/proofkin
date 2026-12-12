@@ -69,8 +69,11 @@ impl Decider {
     /// While Teams replies are on, its reply is logged first, so it counts toward the limits,
     /// then posted once with `poster` (see [`post_reply`]), as Teams HTML when the writing
     /// step wrote it, never retried, and the result logged: a reply that wasn't posted waits
-    /// in the queue. With replies off, it is logged as a dry run. Last, for a question that
-    /// mentions the owner, the reaction its place asks for (see [`Decider::react`]).
+    /// in the queue. With replies off, it is logged as a dry run. Where the place practices
+    /// (see [`PlaceStatus`]), nothing is posted whatever Teams replies say: it is logged as
+    /// practice, and an answer waits for the owner to grade (see [`log::record_practice`]).
+    /// Last, for a question that mentions the owner, the reaction its place asks for (see
+    /// [`Decider::react`]).
     async fn one(
         &self,
         profile: &Profile,
@@ -165,6 +168,18 @@ impl Decider {
         };
         // The settings as they are now, after the model: the owner may have changed them.
         let standin = StandIn::load(&profile.standin_path())?;
+        // Where the owner set the place to practice, it posts nothing, whether Teams replies
+        // are on or off: an answer it would have posted waits for the owner to grade.
+        let place = place_of(&standin, asked);
+        if place.status == PlaceStatus::Practice {
+            let listed = place.listed.as_ref();
+            let entry = log::record_practice(profile, &question, thread, &judged, listed)?;
+            let entry = self
+                .react(profile, &standin, asked, &judged, entry, poster)
+                .await?;
+            (self.log)(&decided(&entry, asked));
+            return Ok(());
+        }
         let Some(reply) = judged.reply.as_ref().filter(|_| standin.teams_replies) else {
             let entry = log::record_dry_run(profile, &question, thread, &judged)?;
             let entry = self
@@ -275,6 +290,9 @@ impl Decider {
                 Some(Posting::DryRun) | None => Reacted::NotAdded {
                     why: "Teams replies are off: a dry run adds no reaction".to_owned(),
                 },
+                Some(Posting::Practice) => Reacted::NotAdded {
+                    why: "the stand-in practices there: it posts nothing, nor reacts".to_owned(),
+                },
             },
         };
         let reaction = Reaction {
@@ -360,11 +378,11 @@ fn place_of(standin: &StandIn, asked: &Asked) -> Place {
 }
 
 /// Why the stand-in holds a reply to the question `asked` instead of posting it at `now`, if
-/// it does: it was turned off, or turned off where the question was asked, the owner is back
-/// and it answers there only while they are away, or a rule for posting holds it. A reply to
-/// an asker outside the owner's organization, or where people outside it can read it (see
-/// [`Asked::outsiders`]), is posted only while Outlook automatic replies are confirmed to go
-/// to everyone outside it.
+/// it does: it was turned off, or turned off or paused where the question was asked, the owner
+/// is back and it answers there only while they are away, or a rule for posting holds it. A
+/// reply to an asker outside the owner's organization, or where people outside it can read it
+/// (see [`Asked::outsiders`]), is posted only while Outlook automatic replies are confirmed to
+/// go to everyone outside it.
 fn held(
     profile: &Profile,
     standin: &StandIn,
@@ -375,6 +393,12 @@ fn held(
 ) -> Option<String> {
     if !standin.enabled {
         return Some("the stand-in was turned off before the reply was posted".to_owned());
+    }
+    if place_of(standin, asked).status == PlaceStatus::Paused {
+        return Some(
+            "you paused the stand-in where the question was asked before the reply was posted"
+                .to_owned(),
+        );
     }
     let listen = listening_of(standin, asked);
     if listen.mode == Mode::Off {
@@ -629,6 +653,10 @@ fn decided(entry: &Entry, asked: &Asked) -> String {
         Some(posting @ Posting::Failed { .. }) => {
             format!("{}; it waits in your queue", posting.describe())
         }
+        Some(posting @ Posting::Practice) if entry.practice.is_some() => format!(
+            "{}; its answer waits in your queue for you to grade",
+            posting.describe()
+        ),
         Some(posting) => posting.describe(),
         None => "no reply".to_owned(),
     };
@@ -658,13 +686,13 @@ mod tests {
     use serde_json::json;
 
     use super::super::tests::{
-        ADELE, Alice, GROUP, MEGAN, NoWait, ONE, OWNER, PRIVATE, QUESTION, adele, busy, chat,
-        colleagues, iso, list, megan, message, ms, ok, refused, user, utc,
+        ADELE, Alice, GROUP, MEETING, MEGAN, NoWait, ONE, OWNER, PRIVATE, QUESTION, adele, busy,
+        chat, colleagues, iso, list, megan, message, ms, ok, refused, user, utc,
     };
     use super::*;
     use crate::standin::Tone;
     use crate::standin::answers::{self, Answer};
-    use crate::standin::listening::ListenedChat;
+    use crate::standin::listening::{ChatType, ListenedChat};
     use crate::workiq::audit::Audit;
     use crate::workiq::changes::ACTION_TOOL as ACTION;
     use crate::workiq::client::FixedToken;
@@ -2267,5 +2295,125 @@ mod tests {
         let now = utc("2026-12-15 09:42") as u64;
         let waiting = log::suggested(&alice.profile, now, standin.retention_secs()).unwrap();
         assert_eq!(question_ids(&waiting), ["group-2", "group-3"]);
+    }
+
+    /// A chat listed now starts in practice: the stand-in reads and decides there as it would
+    /// live, but posts nothing, whether Teams replies are on, and its answer waits in the
+    /// queue as "Would have answered", with its sources and the place. A chat listed before
+    /// statuses came, without one in standin.json, is live: its question is answered and
+    /// posted as before, as is a 1:1 chat's, while the other chat practices.
+    #[tokio::test]
+    async fn a_new_place_practices_and_queues_what_it_would_have_answered_while_an_old_one_posts() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.change(|standin| {
+            let before: ListenedChat =
+                serde_json::from_value(json!({ "id": GROUP, "name": "Release" }))?;
+            standin.chats.push(before);
+            let standup = ListenedChat {
+                id: MEETING.to_owned(),
+                name: "Standup".to_owned(),
+                kind: ChatType::Meeting,
+                ..ListenedChat::default()
+            };
+            let chats = [standin.chats.clone(), vec![standup]].concat();
+            standin.set_listened_chats(chats)
+        });
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(alice.profile.standin_path()).unwrap())
+                .unwrap();
+        assert_eq!(saved["chats"][0].get("status"), None, "{saved}");
+        assert_eq!(saved["chats"][1]["status"], "practice", "{saved}");
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        let quoted: Vec<Value> = alice
+            .posts()
+            .iter()
+            .map(|post| post["jsonBody"]["messageIds"].clone())
+            .collect();
+        assert_eq!(quoted, [json!(["one-2"]), json!(["group-1"])]);
+        let entries = alice.entries();
+        let posted = |id: &str| {
+            let entry = entries
+                .iter()
+                .find(|e| e.question_id.as_deref() == Some(id));
+            entry.unwrap().posting.clone()
+        };
+        assert!(matches!(posted("group-1"), Some(Posting::Posted { .. })));
+        let practiced = entries
+            .iter()
+            .find(|e| e.question_id.as_deref() == Some("meeting-2"))
+            .unwrap();
+        assert_eq!(practiced.decision, Decision::Answer);
+        assert_eq!(practiced.posting, Some(Posting::Practice));
+        let practice = practiced.practice.as_ref().unwrap();
+        assert_eq!(practice.topic, "payments-release");
+        assert!(practice.answer.contains("4 June"), "{practice:?}");
+        assert!(!practice.sources.is_empty(), "{practice:?}");
+        let place = crate::standin::listening::Listed::Chat(MEETING.to_owned());
+        assert_eq!(practice.place, Some(place));
+        assert_eq!(practice.graded, None);
+
+        let now = utc("2026-12-15 09:02") as u64;
+        let queue = log::queue(&alice.profile, now).unwrap();
+        assert_eq!(question_ids(&queue), ["meeting-2"]);
+        let shown = log::describe_queue("alice", &queue);
+        assert!(shown.contains("would have answered"), "{shown}");
+        let decided = alice.decided();
+        let would = "answer (rule 8); practice: would reply, nothing was posted where it \
+                     practices; its answer waits in your queue for you to grade";
+        assert!(
+            decided.iter().any(|line| line.contains(would)),
+            "{decided:?}"
+        );
+    }
+
+    /// A paused place is never read: Work IQ is never asked for its messages, nothing is
+    /// decided or posted there, while the other chats are read and answered. Set live again,
+    /// it is read from the next poll.
+    #[tokio::test]
+    async fn a_paused_place_reads_nothing_and_posts_nothing() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.change(|standin| {
+            standin.chats.push(ListenedChat {
+                id: GROUP.to_owned(),
+                name: "Release".to_owned(),
+                status: Some(PlaceStatus::Paused),
+                ..ListenedChat::default()
+            });
+            Ok(())
+        });
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        let read = |alice: &Alice<FixedOffset>| alice.batches().concat().contains(&messages(GROUP));
+        assert!(!read(&alice), "{:?}", alice.batches());
+        let entries = alice.entries();
+        assert!(
+            entries.iter().all(|entry| entry.chat != GROUP),
+            "{entries:?}"
+        );
+        let quoted: Vec<Value> = alice
+            .posts()
+            .iter()
+            .map(|post| post["jsonBody"]["messageIds"].clone())
+            .collect();
+        assert!(!quoted.contains(&json!(["group-1"])), "{quoted:?}");
+        assert!(quoted.contains(&json!(["one-2"])), "{quoted:?}");
+
+        let live = crate::standin::listening::WritesChange {
+            status: Some(PlaceStatus::Live),
+            ..Default::default()
+        };
+        alice.change(|standin| {
+            let named = crate::standin::listening::Named::Chat("release".to_owned());
+            standin.set_place_writes(&named, &live).map(|_| ())
+        });
+        alice.at("2026-12-15 09:04").await;
+        assert!(read(&alice), "{:?}", alice.batches());
     }
 }

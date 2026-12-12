@@ -99,7 +99,7 @@ impl Draft {
             Some(Posting::Failed { at, error }) => {
                 text.push_str(&format!("\nnot sent {}: {error}", log::time(*at)));
             }
-            Some(Posting::DryRun) | None => {}
+            Some(Posting::DryRun | Posting::Practice) | None => {}
         }
         if let Some(at) = self.discarded {
             text.push_str(&format!(

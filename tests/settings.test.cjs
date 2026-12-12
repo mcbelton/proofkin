@@ -98,7 +98,7 @@ mount(index, "header", 'class="topbar"');
 mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page"');
 const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog",
-  "standin-answer-dialog", "standin-draft-dialog", "confirm-dialog"];
+  "standin-answer-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
@@ -187,10 +187,11 @@ const standinInfo = {
   confidence: { label: true, post_at: 80, draft_at: 50, fresh_days: 180, max_fresh_days: 3650, shown: "label on" },
   audience: { everyone: true, allow: [], deny: [] }, labels: { labels: [] },
   escalation: null, limits: { per_asker_per_day: 5, chat_cooldown: "10m" },
+  go_live: { least_graded: 10, share_passed: 80, least_graded_default: true, share_passed_default: true },
   offer: { knowledge: [], skills: [], mcp: [] },
   listening: {
     unlisted_chats: "one-on-one-and-mentions", mention_names: [], display_name: "boss",
-    chats: [], teams: [], channels: [],
+    chats: [], teams: [], channels: [], teams_replies: { on: false, shown: "off: a dry run" },
   },
 };
 const workiqInfo = {
@@ -234,6 +235,7 @@ answer("PUT /api/workiq/budget", (body) => {
   return body;
 });
 answer("GET /api/standin", () => standinInfo);
+answer("GET /api/standin/evals", { runs: [] });
 answer("PUT /api/standin", (body) => {
   if (body.retention) standinInfo.retention = { days: parseInt(body.retention, 10) };
   if ("enabled" in body) standinInfo.enabled = body.enabled;

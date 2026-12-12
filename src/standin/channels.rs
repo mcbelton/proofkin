@@ -40,7 +40,8 @@ use super::chats::{
     str_of, thread_before, time_of, values,
 };
 use super::listening::{
-    Listen, Mode, OffSubject, PlaceTopics, When, answers_shown, is_default, still_removed,
+    Listen, Mode, OffSubject, PlaceStatus, PlaceTopics, When, answers_shown, is_default,
+    listening_now, status_kept, still_removed,
 };
 use super::log::Awaited;
 use super::{Said, StandIn, cut, invisible, one_line};
@@ -587,6 +588,10 @@ pub struct Channel {
     /// listed, else off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<super::reactions::Reactions>,
+    /// Whether it practices, is live or is paused there (see [`PlaceStatus`]), whatever its
+    /// team's; none, as in a channel watched before statuses came: live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<PlaceStatus>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -604,6 +609,16 @@ impl Channel {
             mode: self.mode,
             when: self.when,
         }
+    }
+
+    /// How the stand-in listens in the channel now: not at all while it is paused there.
+    pub fn listening(&self) -> Listen {
+        listening_now(self.listen(), self.status)
+    }
+
+    /// Whether it practices, is live or is paused in the channel.
+    pub fn status(&self) -> PlaceStatus {
+        self.status.unwrap_or_default()
     }
 
     /// How the stand-in listens in the channel, in words, unless it is the default (when the
@@ -701,9 +716,10 @@ impl StandIn {
     /// Watches `channel`, or replaces the channel with its IDs or its names (whatever their
     /// case), keeping its place, the fields this version doesn't know, how the stand-in
     /// listens there (when the owner is mentioned, if it was off), how it writes its replies
-    /// and reacts there, and, unless `channel` gives its own, its topics, what it does off
-    /// them and its brief, with which of the topics removed from the stand-in left it.
-    /// Returns whether it replaced one.
+    /// and reacts there, its status, and, unless `channel` gives its own, its topics, what it
+    /// does off them and its brief, with which of the topics removed from the stand-in left
+    /// it. A channel watched anew starts in practice, unless `channel` gives its status (see
+    /// [`PlaceStatus`]). Returns whether it replaced one.
     pub fn add_channel(&mut self, mut channel: Channel) -> bool {
         let same: Vec<usize> = self
             .channels
@@ -713,6 +729,7 @@ impl StandIn {
             .map(|(index, _)| index)
             .collect();
         let Some((&first, rest)) = same.split_first() else {
+            channel.status = status_kept(channel.status, None);
             self.channels.push(channel);
             return false;
         };
@@ -738,6 +755,7 @@ impl StandIn {
             channel.style = std::mem::take(&mut old.style);
         }
         channel.reactions = channel.reactions.or(old.reactions);
+        channel.status = status_kept(channel.status, Some(old.status));
         channel.removed_topics = still_removed(&old.removed_topics, channel.topics.as_ref());
         *old = channel;
         true
@@ -1224,7 +1242,14 @@ mod tests {
         .unwrap();
         let saved = StandIn::load(&alice.profile.standin_path()).unwrap();
         assert_eq!(saved.channels.len(), 2);
-        assert_eq!(saved.channels[0], expected);
+        let practicing = Channel {
+            status: Some(PlaceStatus::Practice),
+            ..expected
+        };
+        assert_eq!(
+            saved.channels[0], practicing,
+            "a channel added starts in practice"
+        );
         let audited = alice.audited();
         assert_eq!(audited.len(), 9, "{audited:?}");
         let files = alice.files();
@@ -1394,10 +1419,16 @@ mod tests {
         assert!(standin.add_channel(releases.clone()));
         let renamed = resolved("Payments team", PAYMENTS, "Releases", RELEASES);
         assert!(standin.add_channel(renamed.clone()));
-        by_hand = renamed;
+        // Each starts in practice, and keeps it when looked up again.
+        let practicing = |channel: Channel| Channel {
+            status: Some(PlaceStatus::Practice),
+            ..channel
+        };
+        by_hand = practicing(renamed);
         by_hand
             .other
             .insert("note".into(), json!("for the March release"));
+        let general = practicing(general);
         assert_eq!(standin.channels, [by_hand.clone(), general.clone()]);
         assert_eq!(
             standin.describe_channel_list(&profile),

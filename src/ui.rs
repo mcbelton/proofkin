@@ -2513,6 +2513,7 @@ async fn start_inner(
             "/api/standin/queue/{id}/discard",
             post(standin::draft_discard),
         )
+        .route("/api/standin/queue/{id}/grade", post(standin::queue_grade))
         .route("/api/standin/log", get(standin::log_list))
         .route("/api/standin/log/{id}/mark", post(standin::log_mark))
         .route(
@@ -2525,6 +2526,7 @@ async fn start_inner(
             get(standin_listening::get).put(standin_listening::put),
         )
         .route("/api/standin/chats", get(standin_listening::chats))
+        .route("/api/standin/evals", get(standin_listening::evals))
         .route("/api/standin/teams", get(standin_listening::teams))
         .route(
             "/api/standin/teams/{team}/channels",

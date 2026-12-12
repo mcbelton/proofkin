@@ -2194,6 +2194,26 @@
               </div>
             </div>
           </section>
+          <section class="form-section" aria-labelledby="standin-go-live-h">
+            <div class="form-section-head">
+              <h3 id="standin-go-live-h">Going live</h3>
+              <p class="form-section-about muted small">A place you add starts in practice: it posts nothing there, and you grade each answer it would have given under Waiting for you. Go live is offered once a place meets both.</p>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-least-graded">Least graded answers</label>
+                <input id="standin-least-graded" type="number" min="1" step="1" aria-describedby="standin-least-graded-hint standin-least-graded-error">
+                <span class="muted small" id="standin-least-graded-hint">How many of a place's answers you grade before it may go live. 10 by default.</span>
+                <p class="form-error field-error" id="standin-least-graded-error" role="alert"></p>
+              </div>
+              <div class="field">
+                <label for="standin-share-passed">Share passed, in percent</label>
+                <input id="standin-share-passed" type="number" min="1" max="100" step="1" aria-describedby="standin-share-passed-hint standin-share-passed-error">
+                <span class="muted small" id="standin-share-passed-hint">Of those, how many you graded good or small edits. 80 by default. A live place whose answers fall under it after a topic changes goes back to practice.</span>
+                <p class="form-error field-error" id="standin-share-passed-error" role="alert"></p>
+              </div>
+            </div>
+          </section>
           <div class="form-footer">
             <p class="form-error field-error" id="standin-rules-error" role="alert"></p>
             <p class="form-footer-note" id="standin-rules-unsaved" role="status"></p>
@@ -2244,6 +2264,15 @@
               <p class="form-section-about muted small">The decision, why, and what the asker would see.</p>
             </div>
             <div class="standin-result" id="standin-try-result" role="status" aria-live="polite"></div>
+          </section>
+          <section class="form-section" aria-labelledby="standin-evals-h">
+            <div class="form-section-head">
+              <h3 id="standin-evals-h">Eval runs</h3>
+              <p class="form-section-about muted small">When a topic changes, each place that uses it asks its graded questions again, as a batch, keeping nothing. A live place that passes fewer than the share it needs goes back to practice.</p>
+            </div>
+            <p class="muted small" id="standin-evals-for" role="status" aria-live="polite"></p>
+            <ul class="list standin-entries" id="standin-evals" role="list" aria-labelledby="standin-evals-h"></ul>
+            <p class="form-error field-error" id="standin-evals-error" role="alert"></p>
           </section>
         </div>
       </section>
@@ -2308,6 +2337,54 @@
         <button type="button" class="btn" id="standin-draft-cancel">Cancel</button>
         <button type="button" class="btn" id="standin-draft-save" data-icon="save">Save draft</button>
         <button type="submit" class="btn primary" id="standin-draft-submit" data-icon="send">Send</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="standin-grade-dialog" aria-labelledby="standin-grade-h" aria-describedby="standin-grade-intro">
+    <form id="standin-grade-form" class="tool-form standin-form" novalidate>
+      <h2 id="standin-grade-h">Grade the stand-in's answer</h2>
+      <p class="muted small" id="standin-grade-intro">It practices where this was asked, so it posted nothing. Your grade counts toward the place's score to go live, and the question becomes one of the place's eval cases. Grading marks it done.</p>
+      <p class="muted small" id="standin-grade-asked"></p>
+      <blockquote class="standin-quote" id="standin-grade-question"></blockquote>
+      <p class="muted small" id="standin-grade-from"></p>
+      <p class="standin-reply" id="standin-grade-answer"></p>
+      <fieldset class="field" id="standin-grade-grade" aria-describedby="standin-grade-grade-hint standin-grade-grade-error">
+        <legend>Its answer was</legend>
+        <label class="check"><input type="radio" name="standin-grade" value="good"><span>Good: right as it was</span></label>
+        <label class="check"><input type="radio" name="standin-grade" value="small-edits"><span>Small edits: right once I edit it</span></label>
+        <label class="check"><input type="radio" name="standin-grade" value="wrong"><span>Wrong: it shouldn't have answered</span></label>
+        <span class="muted small" id="standin-grade-grade-hint">Good and small edits count as passed.</span>
+        <p class="form-error field-error" id="standin-grade-grade-error" role="alert"></p>
+      </fieldset>
+      <div class="field" id="standin-grade-text-field" hidden>
+        <label for="standin-grade-text">The answer as you edit it</label>
+        <textarea id="standin-grade-text" rows="5" maxlength="4000" aria-describedby="standin-grade-text-hint standin-grade-text-error"></textarea>
+        <span class="muted small" id="standin-grade-text-hint">At most 4000 characters. Its sources stay as they are.</span>
+        <p class="form-error field-error" id="standin-grade-text-error" role="alert"></p>
+      </div>
+      <div class="field" id="standin-grade-note-field" hidden>
+        <label for="standin-grade-note">Note <span class="muted">(optional)</span></label>
+        <textarea id="standin-grade-note" rows="3" maxlength="1000" aria-describedby="standin-grade-note-hint standin-grade-note-error"></textarea>
+        <span class="muted small" id="standin-grade-note-hint">What was wrong with it, at most 1000 characters. The eval case keeps it.</span>
+        <p class="form-error field-error" id="standin-grade-note-error" role="alert"></p>
+      </div>
+      <div class="field" id="standin-grade-save-field">
+        <label class="check">
+          <input id="standin-grade-save" type="checkbox" aria-describedby="standin-grade-save-hint">
+          <span>Save to topic</span>
+        </label>
+        <span class="muted small" id="standin-grade-save-hint">Adds the question and the answer, as you edited it, to the topic's knowledge as an FAQ entry.</span>
+      </div>
+      <div class="field" id="standin-grade-topic-field" hidden>
+        <label for="standin-grade-topic">Topic</label>
+        <select id="standin-grade-topic" aria-describedby="standin-grade-topic-error"></select>
+        <p class="form-error field-error" id="standin-grade-topic-error" role="alert"></p>
+      </div>
+      <p class="form-error field-error" id="standin-grade-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="standin-grade-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="standin-grade-submit" data-icon="save">Save grade</button>
       </div>
     </form>
   </dialog>

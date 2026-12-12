@@ -29,6 +29,7 @@ use crate::standin::away::{self, Absence, Replies};
 use crate::standin::listening::{Listed, Place};
 use crate::standin::log::{self, Entry, Mark};
 use crate::standin::polls::{self, Polls};
+use crate::standin::practice::{self, Grade, Grading};
 use crate::standin::{
     Away, Emoji, Inactive, MAX_AWAY_MESSAGE_CHARS, MAX_STYLE_CHARS, Reactions, StandIn, Tone,
     Topic, TopicMode, UNTIL_UNKNOWN, hosting_warning, owner_name, parse_asker, parse_cooldown,
@@ -144,6 +145,7 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
             "chat_cooldown_secs": limits.cooldown_secs(),
             "shown": limits.describe(),
         },
+        "go_live": super::standin_listening::go_live_of(&standin.go_live),
         "labels": {
             "labels": labels,
             "default": standin.labels.is_none(),
@@ -433,6 +435,8 @@ enum Change {
     Escalation(Option<(String, Option<String>)>),
     PerAskerPerDay(u32),
     ChatCooldown(u64),
+    LeastGraded(u32),
+    SharePassed(u8),
     Labels(Vec<String>),
     Model(String),
     Agent(String),
@@ -459,6 +463,8 @@ impl Change {
             }
             Self::PerAskerPerDay(n) => standin.limits.set(Some(n), None)?,
             Self::ChatCooldown(secs) => standin.limits.set(None, Some(secs))?,
+            Self::LeastGraded(n) => standin.go_live.set(Some(n), None)?,
+            Self::SharePassed(share) => standin.go_live.set(None, Some(share))?,
             Self::Labels(labels) => standin.set_labels(&labels)?,
             Self::Model(model) => standin.set_model(&model)?,
             Self::Agent(name) => {
@@ -530,7 +536,7 @@ struct Changes {
 /// The changes `body` asks for (see [`Changes`]). Refused, naming the field, when a value
 /// isn't one the setting takes.
 fn changes_in(body: &Value) -> Result<Changes, ApiError> {
-    const SETTINGS: [&str; 15] = [
+    const SETTINGS: [&str; 16] = [
         "enabled",
         "away",
         "label",
@@ -539,6 +545,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "audience",
         "escalation",
         "limits",
+        "go_live",
         "labels",
         "model",
         "agent",
@@ -641,6 +648,44 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
             let field = "limits.chat_cooldown";
             let secs = parse_cooldown(&text(field, value)?).map_err(|e| refused(field, e))?;
             add(field, Change::ChatCooldown(secs));
+        }
+    }
+    if let Some(value) = body.get("go_live") {
+        let bar = object("go_live", value)?;
+        only("go_live", bar, &["least_graded", "share_passed"])?;
+        let least = bar.get("least_graded");
+        let share = bar.get("share_passed");
+        if least.is_none() && share.is_none() {
+            return Err(refused(
+                "go_live",
+                "give least_graded, share_passed or both",
+            ));
+        }
+        if let Some(value) = least {
+            let field = "go_live.least_graded";
+            let n = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    refused(
+                        field,
+                        "the least number of graded answers is a whole number",
+                    )
+                })?;
+            add(field, Change::LeastGraded(n));
+        }
+        if let Some(value) = share {
+            let field = "go_live.share_passed";
+            let share = value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| {
+                    refused(
+                        field,
+                        "the share passed is a whole number of percent, 1 to 100",
+                    )
+                })?;
+            add(field, Change::SharePassed(share));
         }
     }
     if let Some(value) = body.get("labels") {
@@ -1283,6 +1328,52 @@ pub(super) async fn draft_discard(
     let entry = drafts::discard(&profile, &id, now).map_err(refusal_of)?;
     Ok(Json(json!({
         "draft": entry_of(&entry, now),
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
+/// Grades the answer the stand-in would have given to the question `id` where it practices,
+/// waiting in the queue as "Would have answered", with `{"grade", "text", "note", "topic"}`,
+/// as `proofkin standin queue grade <id>` does: `grade` is `good`, `small-edits` (with `text`,
+/// the answer as edited) or `wrong` (with an optional `note`), and `topic` (a stand-in topic's
+/// name, or null) saves a good or edited answer, as edited, there as an FAQ entry. The
+/// question becomes an eval case of the place's topics and is done. Refuses what can't be
+/// done as asked, in its words, naming the field (`id`, `grade`, `text`, `note` or `topic`),
+/// changing nothing. Answers the entry as changed (`graded`) and the queue now.
+pub(super) async fn queue_grade(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("grade", &body)?;
+    only("grade", body, &["grade", "text", "note", "topic"])?;
+    let given = match body.get("grade") {
+        Some(given) => self::text("grade", given)?,
+        None => return Err(refused("grade", "grade is good, small-edits or wrong")),
+    };
+    let grade = Grade::from_str(given.trim(), true).map_err(|_| {
+        refused(
+            "grade",
+            format!("grade is good, small-edits or wrong, not {given:?}"),
+        )
+    })?;
+    let optional = |field: &str| -> Result<Option<String>, ApiError> {
+        match body.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(given) => Ok(Some(self::text(field, given)?)),
+        }
+    };
+    let grading = Grading {
+        grade,
+        text: optional("text")?,
+        note: optional("note")?,
+        save_to: optional("topic")?,
+    };
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entry = practice::grade(&profile, &id, &grading, now).map_err(refusal_of)?;
+    Ok(Json(json!({
+        "graded": entry_of(&entry, now),
         "queue": queue_of(&profile, now)?,
     })))
 }

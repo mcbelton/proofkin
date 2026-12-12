@@ -149,6 +149,27 @@ once every 10 minutes.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Set the bar a place's practice must meet before the stand-in goes live there (a setting
+    /// you leave out is kept): the least number of its answers you graded, and the share of
+    /// them that passed (graded good or with small edits).
+    #[command(after_help = "\
+examples:
+  proofkin standin go-live --least-graded 20 --profile alice
+  proofkin standin go-live --share-passed 90 --profile alice
+Without them set, a place goes live once at least 10 of its answers are graded, 80% of them
+passed; going live also needs Teams replies on. When a topic changes, the eval cases of each
+place that uses it run again, and a live place whose cases pass under the share goes back to
+practice (proofkin standin place evals shows the runs).")]
+    GoLive {
+        /// The least number of graded answers: 1 to 1000.
+        #[arg(long, value_name = "N")]
+        least_graded: Option<u32>,
+        /// The least share of them that passed, in percent: 1 to 100.
+        #[arg(long, value_name = "PERCENT")]
+        share_passed: Option<u8>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Set the sensitivity labels of the Microsoft 365 content the stand-in's askers may get,
     /// widening or narrowing them; General and Public by default. A topic's knowledge may only
     /// hold Microsoft 365 content with these labels.
@@ -243,7 +264,11 @@ and a profile signed in to no provider take a message instead, saying why."#)]
     /// as a draft for you (its confidence score was from the topic's draft-at up to its
     /// post-at), queue send <ID> posts it as the stand-in's answer, quoting the question (with
     /// --text, edited first), queue edit <ID> --text TEXT changes it, and queue discard <ID>
-    /// drops it, keeping the message taken. After them, it lists the reactions the stand-in
+    /// drops it, keeping the message taken. Where the stand-in practices, the answers it would
+    /// have given wait as "Would have answered": queue grade <ID> good, small-edits (with
+    /// --text, the answer as you edited it) or wrong (with --note, if you like) grades one, and
+    /// makes it an eval case of the place's topics; --save-to TOPIC also saves a good or edited
+    /// one as an FAQ entry. After them, it lists the reactions the stand-in
     /// suggested for questions that mention you; queue dismiss <ID> dismisses one.
     #[command(after_help = "\
 examples:
@@ -254,6 +279,9 @@ examples:
   proofkin standin queue send 3f2a9c1e --profile alice
   proofkin standin queue edit 3f2a9c1e --text \"It ships on Friday.\" --profile alice
   proofkin standin queue discard 3f2a9c1e --profile alice
+  proofkin standin queue grade 5b6c7d8e good --save-to payments --profile alice
+  proofkin standin queue grade 5b6c7d8e small-edits --text \"It ships on Friday.\" --profile alice
+  proofkin standin queue grade 5b6c7d8e wrong --note \"Dana approves it.\" --profile alice
   proofkin standin queue dismiss 7c1d2e3f --profile alice
   proofkin standin queue --json --profile alice
 A taken message stays in the queue until you mark it done, even past the log's retention
@@ -264,24 +292,31 @@ nothing and leaves the question in the queue.")]
     Queue {
         /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
         /// --save-to or both); send, edit or discard, for the stand-in's draft answer to it;
-        /// dismiss, for the reaction it suggested.
+        /// grade, for the answer it would have given where it practices; dismiss, for the
+        /// reaction it suggested.
         #[arg(value_enum, requires = "id")]
         action: Option<QueueAction>,
         /// The question's ID, as the queue lists it.
         #[arg(requires = "action")]
         id: Option<String>,
+        /// With grade: good, small-edits or wrong.
+        #[arg(value_enum, requires = "id")]
+        grade: Option<proofkin::standin::practice::Grade>,
         /// With answer: your answer; with send or edit: the draft's answer as you change it;
-        /// at most 4000 characters.
+        /// with grade small-edits: the answer as you edited it; at most 4000 characters.
         #[arg(long, value_name = "TEXT", requires = "id")]
         text: Option<String>,
         /// With answer: post your answer as you where they asked: in their Teams chat,
         /// quoting their question, or in a watched channel's thread.
         #[arg(long, requires = "text")]
         send: bool,
-        /// With answer: add the question and your answer to the knowledge of this stand-in
-        /// topic, as an FAQ entry the stand-in answers from.
-        #[arg(long, value_name = "TOPIC", requires = "text")]
+        /// With answer or grade: add the question and the answer to the knowledge of this
+        /// stand-in topic, as an FAQ entry the stand-in answers from.
+        #[arg(long, value_name = "TOPIC", requires = "id")]
         save_to: Option<String>,
+        /// With grade wrong: why it was wrong, at most 1000 characters.
+        #[arg(long, value_name = "NOTE", requires = "grade")]
+        note: Option<String>,
         /// Print the questions, or the question marked done or answered, as JSON.
         #[arg(long)]
         json: bool,
@@ -428,7 +463,7 @@ examples:
     #[command(subcommand)]
     Channel(StandinChannelCommand),
     /// List the chats, teams and channels you listed where the stand-in listens, or set how
-    /// it writes its replies in one of them and reacts there.
+    /// it writes its replies in one of them, reacts there, and whether it practices there.
     #[command(subcommand)]
     Place(StandinPlaceCommand),
 }
@@ -491,26 +526,33 @@ impl ReactionsArg {
 pub(super) enum StandinPlaceCommand {
     /// List the chats, teams and channels you listed where the stand-in listens, each with
     /// how it listens there, what it answers from, its tone and its reactions, unless as by
-    /// default.
+    /// default, and whether it practices, is live or is paused there.
     List {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Set how the stand-in writes its replies in a chat, team or channel you listed, and
-    /// what it does with the reaction it picks for a question there that mentions you: what
-    /// you give changes, the rest stays. Chats and teams are listed in the web UI (Stand-in,
-    /// Where it listens); channels with proofkin standin channel add.
+    /// Set how the stand-in writes its replies in a chat, team or channel you listed, what it
+    /// does with the reaction it picks for a question there that mentions you, and whether it
+    /// practices, is live or is paused there: what you give changes, the rest stays. Chats and
+    /// teams are listed in the web UI (Stand-in, Where it listens); channels with proofkin
+    /// standin channel add.
     #[command(after_help = r#"examples:
   proofkin standin place set --chat "Design review" --tone friendly --profile alice
   proofkin standin place set --team Payments --reactions suggest --profile alice
   proofkin standin place set --team Payments --channel Releases --reactions react \
       --style "Name the release by its date" --profile alice
   proofkin standin place set --chat "Design review" --tone default --style "" --profile alice
+  proofkin standin place set --chat "Design review" --status live --profile alice
 A place's tone wins over a topic's (proofkin standin topic set --tone); a channel without its own
 takes its team's. Reactions go only to questions that mention you, and are one of 👀 (seen and
 looking), 👍 (acknowledged), ✅ (answered or done), 🙏 (thanks) or 🎉 (congratulations), never a
 negative one. react adds it in Teams once the reply is posted (never in a dry run); if Work IQ
-refuses one, the stand-in says so and only suggests them until you set a place to react again."#)]
+refuses one, the stand-in says so and only suggests them until you set a place to react again.
+A place you list starts in practice: the stand-in reads and decides there as it would live, but
+posts nothing, and each answer it would have posted waits in proofkin standin queue for you to
+grade. Places listed before statuses came are live. A paused place is never read. --status live
+needs Teams replies on and the place's score to meet the bar (proofkin standin go-live); place
+list shows each place's score."#)]
     Set {
         /// A group or meeting chat you listed, by its name (its case doesn't matter) or its
         /// ID.
@@ -534,6 +576,22 @@ refuses one, the stand-in says so and only suggests them until you set a place t
         /// suggest, react, or default for none of its own.
         #[arg(long, value_enum)]
         reactions: Option<ReactionsArg>,
+        /// Whether the stand-in practices there (it reads and decides, posts nothing, and its
+        /// answers wait for you to grade), is live (it posts) or is paused (it reads nothing).
+        /// Going live needs Teams replies on and the place's score to meet the bar (proofkin
+        /// standin go-live).
+        #[arg(long, value_enum)]
+        status: Option<proofkin::standin::listening::PlaceStatus>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Show the runs of the places' eval cases, newest first: when a topic changes, the eval
+    /// cases your grades made of each place that uses it run again, and a live place whose
+    /// cases pass under the bar goes back to practice.
+    Evals {
+        /// Print the runs as JSON.
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -560,6 +618,9 @@ pub(super) enum QueueAction {
     Edit,
     /// Discard the stand-in's draft answer: the message stays taken.
     Discard,
+    /// Grade the answer the stand-in would have given where it practices: good, small-edits
+    /// (with --text) or wrong (with --note, if you like).
+    Grade,
     /// Dismiss the reaction the stand-in suggested for the question: it stays in the log.
     Dismiss,
 }
@@ -1040,6 +1101,23 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
                 ),
             }
         }
+        StandinCommand::GoLive {
+            least_graded,
+            share_passed,
+            profile,
+        } => {
+            if least_graded.is_none() && share_passed.is_none() {
+                bail!("give --least-graded N, --share-passed PERCENT or both");
+            }
+            let (profile, standin) = change_standin(&profile, |standin| {
+                standin.go_live.set(least_graded, share_passed)
+            })?;
+            println!(
+                "profile '{}': going live in a place needs {}, and Teams replies on",
+                profile.name,
+                standin.go_live.describe()
+            );
+        }
         StandinCommand::Limits {
             per_asker_per_day,
             chat_cooldown,
@@ -1145,12 +1223,30 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
         StandinCommand::Queue {
             action,
             id,
+            grade,
             text,
             send,
             save_to,
+            note,
             json,
             profile,
         } => {
+            if let Some(QueueAction::Grade) = action {
+                run_standin_grade(id, grade, text, note, save_to, send, json, &profile)?;
+                return Ok(());
+            }
+            if grade.is_some() || note.is_some() {
+                bail!(
+                    "a grade and --note go with grade: proofkin standin queue grade <id> good, \
+                     small-edits --text TEXT or wrong [--note NOTE]"
+                );
+            }
+            if save_to.is_some() && text.is_none() {
+                bail!(
+                    "give your answer with --text: --save-to goes with answer --text TEXT, or \
+                     with grade"
+                );
+            }
             let draft_text = text.clone();
             let answer = text.map(|text| proofkin::standin::answers::Answer {
                 text,
@@ -1258,6 +1354,10 @@ fn run_standin_place(command: StandinPlaceCommand) -> Result<()> {
             let profile = Profile::open(&profile.name)?;
             let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
             print!("{}", standin.describe_places(&profile.name));
+            print!(
+                "{}",
+                proofkin::standin::going_live::describe_scores(&profile, &standin)?
+            );
         }
         StandinPlaceCommand::Set {
             chat,
@@ -1266,6 +1366,7 @@ fn run_standin_place(command: StandinPlaceCommand) -> Result<()> {
             tone,
             style,
             reactions,
+            status,
             profile,
         } => {
             let named = match (chat, team, channel) {
@@ -1278,16 +1379,42 @@ fn run_standin_place(command: StandinPlaceCommand) -> Result<()> {
                 tone: tone.map(ToneArg::tone),
                 style,
                 reactions: reactions.map(ReactionsArg::reactions),
+                status,
             };
             if change.is_empty() {
-                bail!("give --tone TONE, --style NOTE, --reactions SETTING or more of them");
+                bail!(
+                    "give --tone TONE, --style NOTE, --reactions SETTING, --status STATUS or \
+                     more of them"
+                );
             }
+            let opened = Profile::open(&profile.name)?;
             let mut shown = String::new();
             let (profile, _) = change_standin(&profile, |standin| {
+                let before = standin.clone();
                 shown = standin.set_place_writes(&named, &change)?;
-                Ok(())
+                // Setting a place live that wasn't is Go live: it needs Teams replies on and
+                // the place's score to meet the bar.
+                proofkin::standin::going_live::check_going_live(&opened, &before, standin)
             })?;
             println!("profile '{}': {shown}", profile.name);
+        }
+        StandinPlaceCommand::Evals { json, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let runs = proofkin::standin::going_live::runs(&profile)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&runs)?);
+            } else if runs.is_empty() {
+                println!(
+                    "profile '{}': no eval runs yet: the eval cases of a place run again when a \
+                     topic it uses changes",
+                    profile.name
+                );
+            } else {
+                println!("profile '{}': eval runs, newest first", profile.name);
+                for run in runs.iter().rev() {
+                    print!("{}", run.describe());
+                }
+            }
         }
     }
     Ok(())
@@ -1318,8 +1445,11 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
             );
             let outside = places::outsiders(&client, &profile, &team_id, &channel_id).await;
             let (replaced, shown) = StandIn::update_channels(&profile.standin_path(), |standin| {
+                let before = standin.clone();
                 found.topics = picked_topics(standin, pick)?;
                 let replaced = standin.add_channel(found.clone());
+                // A channel set live before it was looked up goes live only as Go live allows.
+                proofkin::standin::going_live::check_going_live(&profile, &before, standin)?;
                 let saved = standin.channels.iter().find(|saved| saved.same(&found));
                 let shown = saved.unwrap_or(&found).describe(&profile.name);
                 Ok((replaced, shown))
@@ -1544,14 +1674,58 @@ async fn run_standin_draft(
         (QueueAction::Discard, Some(_)) => {
             bail!("--text goes with send or edit, not discard: proofkin standin queue discard <id>")
         }
-        (QueueAction::Done | QueueAction::Answer | QueueAction::Dismiss, _) => {
-            bail!("done, answer and dismiss don't change the stand-in's draft")
+        (
+            QueueAction::Done | QueueAction::Answer | QueueAction::Grade | QueueAction::Dismiss,
+            _,
+        ) => {
+            bail!("done, answer, grade and dismiss don't change the stand-in's draft")
         }
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&entry)?);
     } else {
         print!("{}", drafts::describe_done(&entry));
+    }
+    Ok(())
+}
+
+/// Grades (`grade`) the answer the stand-in would have given where it practices to the
+/// question `id` in the queue of the profile `profile` names: small-edits with `text`, the
+/// answer as edited; wrong with `note`, if given; good or small-edits saved to the topic
+/// `save_to`, if given.
+#[allow(clippy::too_many_arguments)]
+fn run_standin_grade(
+    id: Option<String>,
+    grade: Option<proofkin::standin::practice::Grade>,
+    text: Option<String>,
+    note: Option<String>,
+    save_to: Option<String>,
+    send: bool,
+    json: bool,
+    profile: &ProfileArg,
+) -> Result<()> {
+    use proofkin::standin::practice::{self, Grading};
+    let usage = "proofkin standin queue grade <id> good, small-edits --text TEXT or wrong \
+                 [--note NOTE]";
+    let (Some(id), Some(grade)) = (id, grade) else {
+        bail!("give the question's ID and its grade: {usage}");
+    };
+    if send {
+        bail!("--send goes with answer: a grade posts nothing; {usage}");
+    }
+    let profile = Profile::open(&profile.name)?;
+    let now = proofkin::runs::unix_now();
+    let grading = Grading {
+        grade,
+        text,
+        note,
+        save_to,
+    };
+    let entry = practice::grade(&profile, &id, &grading, now)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entry)?);
+    } else {
+        print!("{}", practice::describe_graded(&entry));
     }
     Ok(())
 }

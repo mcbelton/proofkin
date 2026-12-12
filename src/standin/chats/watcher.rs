@@ -539,9 +539,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
         if hours_due || audience_due {
             queue.push(Page::Mailbox);
         }
-        // The chat list only while a chat listens now: one set to off is never read.
+        // The chat list only while a chat listens now: one set to off, or paused, is never read.
         let chats_listen = (away && standin.unlisted_chats != UnlistedChats::Off)
-            || standin.chats.iter().any(|chat| chat.listen().now(away));
+            || standin.chats.iter().any(|chat| chat.listening().now(away));
         if chats_listen {
             let chats = if self.chat_members {
                 CHATS
@@ -805,9 +805,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// The channels the stand-in listens in now, with the owner `away` or not: each watched
     /// channel `channel add` looked up, and each channel of a listed team (see
     /// [`Watcher::channels_of_team`]), unless listed itself, as each listens (see
-    /// [`StandIn::listening_in_channel`]); never one set to off, nor one set to answer while
-    /// the owner is away while they aren't. A team whose channels Work IQ doesn't give is
-    /// counted in `polled`.
+    /// [`StandIn::listening_in_channel`]); never one set to off or paused, nor one set to
+    /// answer while the owner is away while they aren't. A team whose channels Work IQ doesn't
+    /// give is counted in `polled`.
     async fn channels(
         &mut self,
         client: &Client,
@@ -832,7 +832,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
         };
         for channel in &standin.channels {
             if let (Some(team), Some(id)) = (&channel.team_id, &channel.channel_id) {
-                let listen = channel.listen();
+                let listen = channel.listening();
                 add(
                     team.as_str(),
                     id.as_str(),
@@ -842,7 +842,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             }
         }
         for team in &standin.teams {
-            if !team.listen().now(away) {
+            if !team.listening().now(away) {
                 continue;
             }
             let Some(ids) = self.channels_of_team(client, &team.id, now).await? else {

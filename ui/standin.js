@@ -23,7 +23,12 @@
 // place set the tone the model writes replies in, with a style note, and each place what the
 // stand-in does with the reaction it picks for a question that mentions you (#2038); Try it
 // and the log show the written reply as it posts, and Waiting for you the suggested reactions,
-// each dismissed through /api/standin/log/{id}/reaction/dismiss. It also sets your
+// each dismissed through /api/standin/log/{id}/reaction/dismiss. Each place practices before
+// it goes live (#1845): Where it listens sets its status (practice, live or paused), shows its
+// score against the bar Who and limits sets, offers Go live once it meets it with Teams replies
+// on, and says why a run sent it back to practice; Waiting for you lists what it would have
+// answered there, graded through /api/standin/queue/{id}/grade; and Try it shows the runs of
+// each place's eval cases (/api/standin/evals). It also sets your
 // name in Settings › This agent › Your name, through /api/profile/name. Uses app.js helpers:
 // $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel, wholeWords,
 // attachLimits, imageBase64 and openKbImport.
@@ -56,6 +61,9 @@ const standinState = {
   // Your name as /api/profile/name (or /api/standin's `name`) last answered it, null until
   // read, and whether Settings › This agent › Your name is saving it.
   name: null, nameSaving: false,
+  // The runs of the places' eval cases, newest first, as /api/standin/evals last answered
+  // (null until read, or when reading them failed), and that request.
+  evals: null, evalsLoading: null,
 };
 
 // The control (or group) each field the server names in an error belongs to.
@@ -80,6 +88,9 @@ const STANDIN_FIELDS = {
   limits: "standin-per-day",
   "limits.per_asker_per_day": "standin-per-day",
   "limits.chat_cooldown": "standin-cooldown",
+  go_live: "standin-least-graded",
+  "go_live.least_graded": "standin-least-graded",
+  "go_live.share_passed": "standin-share-passed",
   name: "standin-topic-name",
   about: "standin-topic-about",
   knowledge: "standin-topic-knowledge",
@@ -327,6 +338,7 @@ async function openStandin(tab, opener) {
   renderStandin();
   for (const form of document.querySelectorAll("#standin-dialog form")) standinClearErrors(form);
   standinLoadChoices();
+  standinState.evalsLoading = standinLoadEvals();
   standinFillGeneral();
   standinFillRules();
   standinFillTopic(null);
@@ -719,6 +731,8 @@ function standinFillRules() {
   $("#standin-esc-user").value = info.escalation?.teams_user ?? "";
   $("#standin-per-day").value = String(info.limits.per_asker_per_day);
   $("#standin-cooldown").value = info.limits.chat_cooldown;
+  $("#standin-least-graded").value = String(info.go_live.least_graded);
+  $("#standin-share-passed").value = String(info.go_live.share_passed);
 }
 
 /// The settings of the rules form that differ from the saved ones, as the endpoint takes them.
@@ -752,6 +766,14 @@ function standinRulesChanges() {
   const cooldown = $("#standin-cooldown").value.trim();
   if (cooldown !== info.limits.chat_cooldown) limits.chat_cooldown = cooldown;
   if (Object.keys(limits).length) body.limits = limits;
+  // The bar a place's practice meets to go live: a whole number as typed, else the text, which
+  // the server refuses in its words.
+  const bar = {};
+  for (const [key, id] of [["least_graded", "#standin-least-graded"], ["share_passed", "#standin-share-passed"]]) {
+    const typed = $(id).value.trim();
+    if (typed !== String(info.go_live[key])) bar[key] = /^\d+$/.test(typed) ? Number(typed) : typed;
+  }
+  if (Object.keys(bar).length) body.go_live = bar;
   return body;
 }
 
@@ -771,6 +793,8 @@ async function standinSaveRules() {
   }
   renderStandin();
   standinFillRules();
+  // A new bar changes which places Go live is offered for; edits to them stay as they are.
+  if (body.go_live && standinState.listening) renderStandinListened();
   standinShowUnsaved();
   toast("Stand-in settings saved");
 }
@@ -1473,12 +1497,12 @@ function standinTopicsOf(topics) {
 
 /// The listed chats, teams and channels of `listening` (as /api/standin/listening answers it),
 /// each with only the fields saving sends, in the order it sends them: its thresholds, tone,
-/// style note and reactions too, so saving keeps those `proofkin standin` set.
+/// style note, reactions and status too, so saving keeps those `proofkin standin` set.
 function standinListenedOf(listening) {
-  const answers = ({ topics, off_subject, brief, post_at, draft_at, tone, style, reactions }) => ({
+  const answers = ({ topics, off_subject, brief, post_at, draft_at, tone, style, reactions, status }) => ({
     topics: standinTopicsOf(topics), off_subject: off_subject ?? null, brief: brief ?? "",
     post_at: post_at ?? null, draft_at: draft_at ?? null,
-    tone: tone ?? null, style: style ?? "", reactions: reactions ?? null,
+    tone: tone ?? null, style: style ?? "", reactions: reactions ?? null, status: status ?? null,
   });
   return {
     chats: listening.chats.map((c) => ({ id: c.id, name: c.name, kind: c.kind, mode: c.mode, when: c.when, ...answers(c) })),
@@ -1510,6 +1534,7 @@ function standinListeningFields() {
       fields[`${kind}[${i}].tone`] = `${id}-tone`;
       fields[`${kind}[${i}].style`] = `${id}-style`;
       fields[`${kind}[${i}].reactions`] = `${id}-reactions`;
+      fields[`${kind}[${i}].status`] = `${id}-status`;
     });
   }
   return fields;
@@ -1693,17 +1718,127 @@ function standinReadersNote(place) {
   return why ? el("p", { class: "small warn-text standin-readers" }, ...wholeWords(why)) : null;
 }
 
-/// Whether a place of `kind` like `place` is in the list: the same ID (a channel's and its
-/// team's), or a channel not looked up by its names, whatever their case.
+/// Whether `a` and `b`, places of `kind`, are the same: the same ID (a channel's and its
+/// team's), or channels not looked up by their names, whatever their case.
+function standinSamePlace(kind, a, b) {
+  const same = (x, y) => (x ?? "").toLowerCase() === (y ?? "").toLowerCase();
+  if (kind !== "channels") return same(a.id, b.id);
+  if (a.channel_id && b.channel_id) return same(a.channel_id, b.channel_id) && same(a.team_id, b.team_id);
+  return same(a.team, b.team) && same(a.channel, b.channel);
+}
+
+/// Whether a place of `kind` like `place` is in the list.
 function standinListed(kind, place) {
-  const same = (a, b) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
-  return standinState.listening[kind].some((listed) => {
-    if (kind !== "channels") return same(listed.id, place.id);
-    if (listed.channel_id && place.channel_id) {
-      return same(listed.channel_id, place.channel_id) && same(listed.team_id, place.team_id);
+  return standinState.listening[kind].some((listed) => standinSamePlace(kind, listed, place));
+}
+
+/// The place of `kind` that `place`, as the tab edits it, is as saved, with its status, its
+/// score and why a run sent it back to practice (see /api/standin/listening); none for one
+/// added since the tab was filled.
+function standinSavedPlace(kind, place) {
+  return standinState.info.listening[kind].find((saved) => standinSamePlace(kind, saved, place)) ?? null;
+}
+
+// A place's status, as its Status offers it; Go live in place of Live while it isn't live.
+const STANDIN_PLACE_STATUS = {
+  practice: "Practice",
+  live: "Live",
+  paused: "Paused",
+};
+
+/// Whether the saved place `saved` may be set live: it is, or it meets the bar to go live and
+/// Teams replies are on.
+function standinGoLiveOffered(saved) {
+  if (!saved) return false;
+  if (saved.status === "live") return true;
+  return Boolean(saved.score?.meets_bar) && Boolean(standinState.info.listening.teams_replies?.on);
+}
+
+/// What the Status of the place saved as `saved` says under it: a new place starts in
+/// practice; else its score, then that it is live, that Go live is offered, or what it needs
+/// to go live, in the server's words, Teams replies on among them.
+function standinStatusHint(saved) {
+  if (!saved) {
+    return "New: once you save changes, it practices here, posting nothing, and what it would have answered waits for you to grade under Waiting for you.";
+  }
+  if (!saved.score) return "Its score shows once proofkin standin channel add looks the channel up.";
+  const teams = standinState.info.listening.teams_replies;
+  const parts = [`Score: ${saved.score.shown}.`];
+  if (saved.status === "live") {
+    parts.push("Live: it posts its replies here.");
+  } else {
+    if (saved.status === "paused") parts.push("Paused: it reads nothing here.");
+    if (standinGoLiveOffered(saved)) {
+      parts.push("It meets the bar: pick Go live, then save changes.");
+    } else {
+      const missing = [...saved.score.missing];
+      if (!teams?.on) missing.push("Teams replies on");
+      parts.push(`To go live, it needs ${missing.join("; and ")}.`);
     }
-    return same(listed.team, place.team) && same(listed.channel, place.channel);
+  }
+  if (teams && !teams.on) parts.push(`Teams replies are ${teams.shown}.`);
+  return parts.join(" ");
+}
+
+/// The topics a run of eval cases names, in words: "the topic a", "the topics a and b".
+function standinTopicsChanged(topics) {
+  return topics.length === 1 ? `the topic ${topics[0]}` : `the topics ${standinJoin(topics)}`;
+}
+
+// What an eval case expects the stand-in to decide, and what a run decided, in words.
+const STANDIN_EVAL_EXPECTED = { answer: "answer it", "take-message": "take a message" };
+const STANDIN_EVAL_GOT = {
+  answer: "answered",
+  clarify: "asked a clarifying question",
+  "take-message": "took a message",
+  skip: "skipped it",
+  "answer-candidate": "left it to the model",
+};
+
+/// An eval case as a run ran it, in words: the question, what it should decide, and what it
+/// decided.
+function standinEvalCase(c) {
+  const expected = STANDIN_EVAL_EXPECTED[c.expected] ?? c.expected;
+  return `"${c.question}": it should ${expected}, and it ${STANDIN_EVAL_GOT[c.got] ?? c.got}.`;
+}
+
+/// Why a run of its eval cases sent the place `name` back to practice (`sent`, as
+/// /api/standin/listening gives it): when, after a change to which topics, its share passed
+/// against the bar, and each case that failed.
+function standinSentBack(sent, name) {
+  const share = sent.total ? Math.floor((sent.passed * 100) / sent.total) : 0;
+  return el("div", { class: "standin-sent-back small" },
+    el("p", { class: "warn-text" }, ...wholeWords(`Back in practice since ${stamp(sent.at_ms)}: after a change to ${standinTopicsChanged(sent.topics)}, run ${sent.run} of its eval cases passed ${sent.passed} of ${sent.total} (${share}%), under the ${sent.bar}% it needs to stay live.`)),
+    sent.failed.length ? el("ul", { class: "plain-list", "aria-label": `Eval cases that failed in ${name}` },
+      ...sent.failed.map((failed) => el("li", {}, ...wholeWords(`Failed: ${standinEvalCase(failed)}`)))) : null);
+}
+
+/// A listed place's Status (practice, live or paused), changed in the list until it is saved:
+/// Go live is offered only once the place meets the bar and Teams replies are on; under it,
+/// the score, what is missing to go live, and why a run sent it back to practice, if one did.
+/// Its `control` goes in the place's row, its `notes` under it.
+function standinPlaceStatus(kind, place, index, name) {
+  const id = standinPlaceId(kind, index);
+  const saved = standinSavedPlace(kind, place);
+  const offered = standinGoLiveOffered(saved);
+  const status = el("select", {
+    id: `${id}-status`, class: "standin-place-status", "aria-label": `Status in ${name}`,
+    "aria-describedby": `${id}-status-hint ${id}-status-error`,
+  }, ...standinState.info.listening.options.status.map((o) => el("option", {
+    value: o.id, disabled: o.id === "live" && !offered,
+    text: o.id === "live" && saved?.status !== "live" ? "Go live" : STANDIN_PLACE_STATUS[o.id] ?? standinCap(o.shown),
+  })));
+  status.value = place.status ?? "practice";
+  status.addEventListener("change", () => {
+    place.status = status.value;
   });
+  return {
+    control: el("label", { class: "field" }, el("span", { text: "Status" }), status),
+    notes: el("div", { class: "standin-place-practice" },
+      el("p", { class: "muted small", id: `${id}-status-hint` }, ...wholeWords(standinStatusHint(saved))),
+      el("p", { class: "form-error field-error", id: `${id}-status-error`, role: "alert" }),
+      saved?.sent_back ? standinSentBack(saved.sent_back, name) : null),
+  };
 }
 
 /// The list's item for the listed `place` of `kind`, once it shows.
@@ -1906,6 +2041,7 @@ function standinListenedEntry(kind, place, index) {
   when.value = place.when;
   when.disabled = place.mode === "off";
   const answers = standinPlaceAnswers(kind, place, index, name);
+  const status = standinPlaceStatus(kind, place, index, name);
   mode.addEventListener("change", () => {
     place.mode = mode.value;
     when.disabled = place.mode === "off";
@@ -1923,7 +2059,9 @@ function standinListenedEntry(kind, place, index) {
         el("p", { class: "muted small" }, ...wholeWords(standinPlaceKind(kind, place)))),
       el("label", { class: "field" }, el("span", { text: "Mode" }), mode),
       el("label", { class: "field" }, el("span", { text: "When it answers" }), when),
+      status.control,
       remove),
+    status.notes,
     kind === "channels" ? standinReadersNote(place) : null,
     el("div", { class: "form-grid standin-place-answers" }, ...answers.nodes));
 }
@@ -1993,9 +2131,10 @@ function standinAddButton(kind, place, name, text = "Add") {
 
 /// What a place added from a search answers from until it is set: none of its own topics (all
 /// of them, or for a channel, its team's), the default for its mode off them, no brief, and no
-/// thresholds, tone, style note or reactions of its own.
+/// thresholds, tone, style note or reactions of its own; and it practices there first.
 const STANDIN_NEW_ANSWERS = Object.freeze({
   topics: null, off_subject: null, brief: "", post_at: null, draft_at: null, tone: null, style: "", reactions: null,
+  status: "practice",
 });
 
 /// A chat the search found, with Add.
@@ -2132,6 +2271,7 @@ function standinFillTryPlaces() {
   ];
   select.replaceChildren(...options);
   select.value = options.some((o) => o.value === kept && !o.disabled) ? kept : "";
+  renderStandinEvals();
 }
 
 /// Where a trial was asked as if, in words: the place, what it answers from there and what it
@@ -2324,6 +2464,88 @@ async function standinTry() {
   renderStandinTry(trial);
 }
 
+// ---------- Try it's eval runs ----------
+
+/// The key of a listed place by its IDs, whatever their case, as an eval run names it
+/// (`{chat}`, `{team}` or `{channel: {team, channel}}`) or Where it's asked does (`{chat}`,
+/// `{team}` or `{team, channel}`).
+function standinPlaceKey(place) {
+  const low = (id) => String(id ?? "").toLowerCase();
+  if (place.chat) return `chat ${low(place.chat)}`;
+  if (place.channel) {
+    const { team, channel } = typeof place.channel === "object" ? place.channel : place;
+    return `channel ${low(team)} ${low(channel)}`;
+  }
+  return `team ${low(place.team)}`;
+}
+
+/// Reads the runs of the places' eval cases, then shows them; a failure shows in the section.
+async function standinLoadEvals() {
+  let answer;
+  try {
+    answer = await api("/api/standin/evals");
+  } catch (err) {
+    standinState.evals = null;
+    $("#standin-evals-error").textContent = `Couldn't read the eval runs: ${err.message}`;
+    renderStandinEvals();
+    return;
+  }
+  $("#standin-evals-error").textContent = "";
+  standinState.evals = answer.runs;
+  renderStandinEvals();
+}
+
+// A place's status when a run ran, in words.
+const STANDIN_RAN_WHILE = { practice: "in practice", live: "live", paused: "paused" };
+
+/// A run of a place's eval cases: the place, when it ran, after a change to which topics and
+/// while it was in practice or live; its share passed against the bar to stay live, whether
+/// it sent the place back to practice, and each case, folded, with whether it passed.
+function standinEvalRun(run) {
+  const share = run.total ? Math.floor((run.passed * 100) / run.total) : 0;
+  const cases = run.results.map((c) => el("li", {},
+    el("span", { class: c.passed ? "badge ok" : "badge", text: c.passed ? "Passed" : "Failed" }), " ",
+    ...wholeWords(standinEvalCase(c)),
+    c.reason ? el("span", { class: "muted" }, " Why: ", ...wholeWords(c.reason)) : null));
+  const total = `${run.total} ${run.total === 1 ? "case" : "cases"}`;
+  return el("li", { class: "standin-entry", "data-id": run.id },
+    el("div", { class: "standin-entry-head" }, ...wholeWords(run.name)),
+    el("p", { class: "muted small" }, ...wholeWords(`Run ${run.id}, ${stamp(run.at_ms)}, after a change to ${standinTopicsChanged(run.topics)}, while it was ${STANDIN_RAN_WHILE[run.status] ?? run.status}.`)),
+    el("p", { text: `${run.passed} of ${run.total} passed (${share}%): it needs ${run.bar}% to stay live.` }),
+    run.sent_back ? el("p", { class: "small warn-text", text: "It was live and fell under that, so it went back to practice." }) : null,
+    el("details", { class: "small standin-eval-cases" },
+      el("summary", { text: `Each of its ${total}` }),
+      el("ul", { class: "plain-list" }, ...cases)));
+}
+
+/// Try it's Eval runs: those of the place picked in Where it's asked, or of every place,
+/// newest first, each with its cases; or that none ran yet.
+function renderStandinEvals() {
+  const list = $("#standin-evals");
+  const runs = standinState.evals;
+  if (!list) return;
+  if (!runs) {
+    list.replaceChildren();
+    $("#standin-evals-for").textContent = "";
+    return;
+  }
+  const select = $("#standin-try-place");
+  const picked = select?.value ?? "";
+  const place = picked ? JSON.parse(picked) : null;
+  const shown = place ? runs.filter((run) => standinPlaceKey(run.place) === standinPlaceKey(place)) : runs;
+  const name = place ? [...select.querySelectorAll("option")].find((o) => o.value === picked)?.textContent ?? "" : "";
+  let about;
+  if (shown.length) {
+    about = place ? `The runs of ${name}, newest first.` : "The runs of every place, newest first. Pick where it's asked to see only that place's.";
+  } else {
+    about = place
+      ? `No run of ${name} yet: its graded questions run again once a topic it answers from changes.`
+      : "No run yet: a place's graded questions run again once a topic it answers from changes.";
+  }
+  standinWords($("#standin-evals-for"), about);
+  list.replaceChildren(...shown.map(standinEvalRun));
+}
+
 // ---------- the queue and the log ----------
 
 // How the log names each decision, and its badge.
@@ -2346,7 +2568,7 @@ const STANDIN_LOG_NONE = {
 const STANDIN_LOG_PAGE = 20;
 
 // The buttons of a question in the queue, which keep focus when the queue shows again.
-const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-draft-send", ".standin-draft-edit", ".standin-draft-discard"];
+const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-draft-send", ".standin-draft-edit", ".standin-draft-discard", ".standin-grade"];
 
 /// Reads the queue, the digest and the log, and shows them where they changed. A Done button
 /// (or the filter) that had focus keeps it.
@@ -2415,12 +2637,15 @@ function renderStandinQueue() {
     const asked = stamp(entry.at_ms);
     const who = entry.asker.name || entry.asker.id;
     const held = standinHeld(entry);
-    const actions = held ? standinDraftActions(entry, who, asked) : standinQueueActions(entry, who, asked);
-    const goes = held ? standinDraftSendTo(entry) : standinSendTo(entry);
+    const practice = standinToGrade(entry);
+    const actions = practice ? standinPracticeActions(entry, who, asked)
+      : held ? standinDraftActions(entry, who, asked) : standinQueueActions(entry, who, asked);
+    const goes = practice ? null : held ? standinDraftSendTo(entry) : standinSendTo(entry);
     return el("li", { class: "standin-entry", "data-id": entry.id },
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
       el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
       el("p", { text: entry.question }),
+      practice ? standinPractice(entry) : null,
       held ? standinDraft(entry) : null,
       held && entry.confidence ? standinScoreDetails(`queue ${entry.id}`, entry.confidence, entry.thresholds) : null,
       goes ? el("p", { class: "muted small standin-send-to", text: goes }) : null,
@@ -2432,7 +2657,7 @@ function renderStandinQueue() {
   });
   $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
     class: "empty muted small",
-    text: "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, or a reply fails to post, the question shows here until you answer it or mark it done.",
+    text: "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, a reply fails to post, or it would have answered where it practices, the question shows here until you deal with it.",
   })]));
   renderStandinCount();
 }
@@ -2452,6 +2677,140 @@ function standinQueueActions(entry, who, asked) {
   });
   done.addEventListener("click", () => standinDone(entry, done));
   return [answer, done];
+}
+
+// ---------- grading what it would have answered where it practices (#1845) ----------
+
+// A grade in words.
+const STANDIN_GRADES = { good: "good", "small-edits": "small edits", wrong: "wrong" };
+
+// The control each field the server names in a grade's error belongs to.
+const STANDIN_GRADE_FIELDS = {
+  grade: "standin-grade-grade",
+  text: "standin-grade-text",
+  note: "standin-grade-note",
+  topic: "standin-grade-topic",
+};
+
+// The question the grade dialog grades, the Grade… button that opened it, and where focus
+// goes once the dialog closes after grading.
+const standinGrading = { entry: null, opener: null, after: null };
+
+/// Whether `entry` is an answer the stand-in would have given where it practices, waiting
+/// for the owner's grade.
+function standinToGrade(entry) {
+  return Boolean(entry.practice) && !entry.practice.graded;
+}
+
+/// The owner's grade on an answer the stand-in would have given where it practices, in
+/// words: the grade and when, the answer as edited, the note and the topic it was saved to.
+function standinGradedWords(graded) {
+  const notes = [`Graded ${STANDIN_GRADES[graded.grade] ?? graded.grade} by you ${stamp(graded.at * 1000)}`];
+  if (graded.answer) notes.push(`as you edited it: ${graded.answer}`);
+  if (graded.note) notes.push(`your note: ${graded.note}`);
+  if (graded.saved) notes.push(`saved to the topic ${graded.saved.topic} as an FAQ entry`);
+  return notes.join("; ");
+}
+
+/// What the stand-in would have answered to `entry` where it practices, posting nothing:
+/// the answer, from its topic, with its sources and who it would name for the rest.
+function standinPractice(entry) {
+  const practice = entry.practice;
+  const sources = practice.sources ?? [];
+  return el("div", { class: "standin-draft standin-practice small" },
+    el("p", {},
+      el("span", { class: "badge neutral", text: "Would have answered" }),
+      el("span", { class: "muted" }, ...wholeWords(` It practices there, so it posted nothing. From the topic ${practice.topic}:`))),
+    el("p", { class: "standin-reply", text: practice.answer }),
+    sources.length ? el("ul", { class: "plain-list" }, ...sources.map(standinSource)) : null,
+    practice.ask_for_rest ? el("p", { class: "muted", text: `For the rest of the question, it would name ${practice.ask_for_rest}.` }) : null);
+}
+
+/// The Grade… of an answer the stand-in would have given where it practices.
+function standinPracticeActions(entry, who, asked) {
+  const grade = el("button", {
+    type: "button", class: "btn small standin-grade",
+    "aria-label": `Grade the stand-in's answer to ${who}'s question, asked ${asked}`,
+    text: "Grade…",
+  });
+  grade.addEventListener("click", () => openStandinGrade(entry, grade));
+  return [grade];
+}
+
+/// Opens the grade dialog for `entry`, from `opener`: the question quoted, the answer the
+/// stand-in would have given, no grade picked, and the topics to save to, its own first.
+function openStandinGrade(entry, opener) {
+  standinGrading.entry = entry;
+  standinGrading.opener = opener;
+  standinGrading.after = null;
+  const practice = entry.practice;
+  standinClearErrors($("#standin-grade-form"));
+  $("#standin-grade-error").textContent = "";
+  $("#standin-grade-h").textContent = `Grade the answer to ${entry.asker.name || entry.asker.id}`;
+  $("#standin-grade-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${entry.where}:`;
+  $("#standin-grade-question").textContent = entry.question;
+  $("#standin-grade-from").textContent = `The stand-in would have answered, from the topic ${practice.topic}:`;
+  $("#standin-grade-answer").textContent = practice.answer;
+  standinCheck("standin-grade", null);
+  $("#standin-grade-text").value = practice.answer;
+  $("#standin-grade-note").value = "";
+  const topics = (standinState.info?.topics ?? []).map((t) => t.name);
+  const save = $("#standin-grade-save");
+  save.checked = false;
+  save.disabled = !topics.length;
+  $("#standin-grade-save-hint").textContent = topics.length
+    ? "Adds the question and the answer, as you edited it, to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time."
+    : "The stand-in has no topics yet: add one in Set up…, under Topics, to save answers to it.";
+  $("#standin-grade-topic").replaceChildren(...topics.map((name) => el("option", { value: name, text: name })));
+  const first = topics.includes(practice.topic) ? practice.topic : topics[0];
+  if (first) $("#standin-grade-topic").value = first;
+  standinGradeShow();
+  $("#standin-grade-dialog").showModal();
+  document.querySelector('input[name="standin-grade"]').focus();
+}
+
+/// Shows the fields the grade picked takes: the answer to edit with small edits, the note with
+/// wrong, and Save to topic but with wrong, its topic once ticked.
+function standinGradeShow() {
+  const grade = standinChecked("standin-grade");
+  $("#standin-grade-text-field").hidden = grade !== "small-edits";
+  $("#standin-grade-note-field").hidden = grade !== "wrong";
+  $("#standin-grade-save-field").hidden = grade === "wrong";
+  $("#standin-grade-topic-field").hidden = grade === "wrong" || !$("#standin-grade-save").checked;
+}
+
+/// Saves the grade picked, with what it takes: the answer as edited (small edits), the note
+/// (wrong), and the topic to save it to, when ticked. Errors show by the field the server
+/// names, keeping what was typed. The question leaves the queue, and focus goes to the next.
+async function standinGrade() {
+  const entry = standinGrading.entry;
+  if (!entry) return;
+  const form = $("#standin-grade-form");
+  standinClearErrors(form);
+  $("#standin-grade-error").textContent = "";
+  const grade = standinChecked("standin-grade");
+  const body = {};
+  if (grade) body.grade = grade;
+  if (grade === "small-edits") body.text = $("#standin-grade-text").value;
+  if (grade === "wrong") body.note = $("#standin-grade-note").value;
+  else if ($("#standin-grade-save").checked) body.topic = $("#standin-grade-topic").value;
+  const at = standinQueueAt(entry.id);
+  let answer;
+  try {
+    answer = await standinBusy($("#standin-grade-submit"), "Saving…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/grade`, { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    standinShowError(form, err, "#standin-grade-error", STANDIN_GRADE_FIELDS);
+    return;
+  }
+  standinState.queue = answer.queue;
+  standinLogReplace(answer.graded);
+  renderStandinQueue();
+  renderStandinLog();
+  standinGrading.after = standinQueueNext(at);
+  $("#standin-grade-dialog").close();
+  const saved = body.topic ? ` and saved it to the topic ${body.topic}` : "";
+  toast(`Graded the answer to ${entry.asker.name || entry.asker.id}'s question ${STANDIN_GRADES[grade]}${saved}`);
 }
 
 // The reactions the stand-in may pick (src/standin/reactions.rs), by their IDs: the emoji and
@@ -2641,6 +3000,7 @@ function standinDigestItem(item, note, marking = false) {
   const meta = [`Asked ${stamp(item.at)}`];
   if (item.topic) meta.push(`topic ${item.topic}`);
   if (item.dry_run) meta.push("not posted: a dry run");
+  if (item.practice) meta.push("not posted: it practices there");
   const sources = item.sources ?? [];
   return el("li", { class: "standin-entry", "data-id": item.id },
     el("div", { class: "standin-entry-head", text: standinAsker(item) }),
@@ -2648,7 +3008,7 @@ function standinDigestItem(item, note, marking = false) {
     el("p", { text: item.gist }),
     sources.length ? el("ul", { class: "plain-list small" }, ...sources.map(standinSource)) : null,
     item.confidence ? standinScoreDetails(`digest ${item.id}`, item.confidence, null) : null,
-    marking ? standinMarkActions("digest", item, item.mark) : null,
+    marking && !item.practice ? standinMarkActions("digest", item, item.mark) : null,
     !marking && item.mark ? el("p", { class: "muted small", text: `You marked it ${item.mark}.` }) : null,
     item.draft_held ? el("p", { class: "muted small", text: "The stand-in's draft answer waits for you under Waiting for you." }) : null,
     note ? el("p", { class: "muted small", text: note }) : null);
@@ -2740,13 +3100,17 @@ function standinStatus(entry, data) {
     else notes.push(`Left the queue after ${data.queue_days} days`);
   }
   if (entry.posting?.result === "dry-run") notes.push("Dry run: the stand-in would reply, but nothing was posted");
+  if (entry.posting?.result === "practice") notes.push("Practice: the stand-in would reply, but posted nothing where it practices");
+  if (entry.practice?.graded) notes.push(standinGradedWords(entry.practice.graded));
+  else if (entry.practice) notes.push(entry.waits ? "Waits for you to grade it" : `Left the queue after ${data.queue_days} days, not graded`);
   if (entry.posting?.result === "posted") notes.push(`Reply posted ${stamp(entry.posting.at * 1000)}`);
   if (entry.posting?.result === "failed") notes.push(`Posting the reply failed ${stamp(entry.posting.at * 1000)}: ${entry.posting.error}`);
   return notes.length ? el("p", { class: "muted small", text: notes.join(". ") }) : null;
 }
 
 function standinLogItem(entry, data) {
-  const [word, cls] = STANDIN_LOGGED[entry.decision] ?? [entry.decision, "badge neutral"];
+  const [word, cls] = entry.practice ? ["Would have answered", "badge neutral"]
+    : STANDIN_LOGGED[entry.decision] ?? [entry.decision, "badge neutral"];
   const sources = entry.sources ?? [];
   const reasons = entry.reasons?.length > 1 ? entry.reasons : [entry.reason];
   const meta = [`Asked ${stamp(entry.at_ms)} in ${entry.where}`, `rule ${entry.rule}`];
@@ -2842,8 +3206,9 @@ function standinLogReplace(changed) {
 // ---------- marking answers right or wrong ----------
 
 /// Whether the owner can mark `entry` right or wrong: an answer the stand-in gave, or its
-/// draft the owner sent.
+/// draft the owner sent; not one it would have given where it practices, which is graded.
 function standinMarkable(entry) {
+  if (entry.practice) return false;
   return entry.decision === "answer" || entry.draft?.sent?.result === "posted";
 }
 
@@ -3324,4 +3689,20 @@ async function standinToggle() {
     standinDrafting.opener = null;
     standinDrafting.after = null;
   });
+  const grading = $("#standin-grade-dialog");
+  $("#standin-grade-cancel").addEventListener("click", () => grading.close());
+  for (const radio of document.querySelectorAll('input[name="standin-grade"]')) {
+    radio.addEventListener("change", standinGradeShow);
+  }
+  $("#standin-grade-save").addEventListener("change", standinGradeShow);
+  submit("#standin-grade-form", standinGrade);
+  grading.addEventListener("close", () => {
+    const { entry, opener, after } = standinGrading;
+    const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-grade") : null;
+    (after ?? back ?? $("#standin-queue")).focus();
+    standinGrading.entry = null;
+    standinGrading.opener = null;
+    standinGrading.after = null;
+  });
+  $("#standin-try-place").addEventListener("change", renderStandinEvals);
 })();

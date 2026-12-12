@@ -1,5 +1,5 @@
 //! When the owner counts as away, who the stand-in answers, who it points askers to for
-//! urgent matters, and its limits.
+//! urgent matters, its limits, and the bar a place's practice must meet to go live.
 
 use super::*;
 
@@ -239,6 +239,78 @@ impl Limits {
             "{n} {} a day per asker, and at least {} between two replies in a chat",
             if n == 1 { "reply" } else { "replies" },
             timeout_text(self.cooldown_secs())
+        )
+    }
+}
+
+/// The bar a place's practice must meet before the stand-in goes live there (see
+/// [`super::going_live`]): the least number of its answers the owner graded, and the share of
+/// them that passed (graded good or small edits). A live place whose eval cases, run again
+/// after a topic changed, pass under the share goes back to practice. A setting that is not
+/// set has its default; one out of range (in a file changed by hand) counts as the nearest it
+/// may be.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoLive {
+    /// The least number of graded answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least_graded: Option<u32>,
+    /// The least share of them that passed, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_passed: Option<u8>,
+    /// Fields this version doesn't know, kept as they are.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+impl GoLive {
+    /// The least number of graded answers: 1 to [`MAX_LEAST_GRADED`], by default
+    /// [`DEFAULT_LEAST_GRADED`].
+    pub fn least_graded(&self) -> u32 {
+        self.least_graded
+            .unwrap_or(DEFAULT_LEAST_GRADED)
+            .clamp(1, MAX_LEAST_GRADED)
+    }
+
+    /// The least share passed, in percent: 1 to 100, by default [`DEFAULT_SHARE_PASSED`].
+    pub fn share_passed(&self) -> u8 {
+        self.share_passed
+            .unwrap_or(DEFAULT_SHARE_PASSED)
+            .clamp(1, 100)
+    }
+
+    pub(super) fn is_unset(&self) -> bool {
+        self.least_graded.is_none() && self.share_passed.is_none() && self.other.is_empty()
+    }
+
+    /// Sets the settings given and keeps the others: the least number graded 1 to
+    /// [`MAX_LEAST_GRADED`], the share passed 1 to 100 percent. A refused change changes
+    /// nothing.
+    pub fn set(&mut self, least_graded: Option<u32>, share_passed: Option<u8>) -> Result<()> {
+        if let Some(n) = least_graded {
+            ensure!(
+                (1..=MAX_LEAST_GRADED).contains(&n),
+                "the least number of graded answers is 1 to {MAX_LEAST_GRADED}, not {n}"
+            );
+        }
+        if let Some(share) = share_passed {
+            ensure!(
+                (1..=100).contains(&share),
+                "the share passed is 1 to 100 percent, not {share}"
+            );
+        }
+        self.least_graded = least_graded.or(self.least_graded);
+        self.share_passed = share_passed.or(self.share_passed);
+        Ok(())
+    }
+
+    /// The bar in words: "at least 10 graded answers, 80% of them passed (good or small
+    /// edits)".
+    pub fn describe(&self) -> String {
+        let n = self.least_graded();
+        format!(
+            "at least {n} graded {}, {}% of them passed (good or small edits)",
+            if n == 1 { "answer" } else { "answers" },
+            self.share_passed()
         )
     }
 }

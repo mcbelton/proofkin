@@ -398,6 +398,14 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     // The stand-in topics' links and Microsoft 365 searches the owner turned weekly refresh on
     // for are read again each week while the stand-in is on, on its own Work IQ budget.
     proofkin::standin::sources::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
+    // When a stand-in topic changes, the eval cases of the places that use it run again, and a
+    // live place whose cases pass under the bar goes back to practice.
+    proofkin::standin::going_live::spawn(
+        &profile,
+        executor.clone().map(|e| e as Arc<dyn Executor>),
+        args.bridge.path(),
+        Arc::new(|line: &str| println!("{line}")),
+    );
     // The Teams chat watcher's dry run: it decides on each question it finds and logs it in
     // the stand-in's log, posting nothing; the agent's log never shows a question's text.
     let standin_log: proofkin::standin::away::Log = Arc::new(|line: &str| println!("{line}"));
