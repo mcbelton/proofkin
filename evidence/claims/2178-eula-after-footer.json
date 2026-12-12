@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "WIQ-2178-EULA-AFTER-FOOTER",
+      "area": "work-iq",
+      "claim": "A Work IQ tool error that says the CLI's EULA must be accepted is the EULA error wherever that sentence sits, after or before the CLI's EULA footer (a --- rule, **Important:** and the sentence 'Continued usage of this tool constitutes acceptance of the End User License Agreement (EULA) found at <url>'), as in the reply the Work IQ CLI 1.0.1 gives every tool while its EULA isn't accepted (#2178): its message is 'the Work IQ CLI says its EULA is not accepted: You must accept the EULA before using this tool.' and its fix, for you, 'run `workiq accept-eula` yourself; Proofkin never accepts it for you', never 'give the ids to support'. Only the footer itself is left out, so the footer alone never makes an unrelated error the EULA error or hides its text: Forbidden by tenant policy after or before the footer is still a policy denial with its own words. proofkin workiq doctor's retrieve check, as the terminal prints it and the web UI gets it, and chat answers, which show the error as it displays, say the EULA message and that fix.",
+      "tests": [
+        "lib::workiq::client::error::the_clis_eula_reply_after_its_footer_is_the_eula_error_with_its_fix",
+        "lib::workiq::client::error::the_eula_sentence_before_the_footer_is_the_eula_error_too",
+        "lib::workiq::client::error::an_error_after_the_eula_footer_keeps_its_class_and_text",
+        "lib::workiq::client::error::an_error_before_the_clis_eula_footer_keeps_its_class_and_text",
+        "lib::workiq::client::error::an_eula_footer_does_not_hide_a_tool_policy_denial",
+        "lib::workiq::doctor::the_retrieve_check_says_to_accept_the_clis_eula_yourself"
+      ]
+    },
+    {
+      "id": "STAND-2178-EULA-LOG",
+      "area": "stand-in",
+      "claim": "When a stand-in's Work IQ call fails because the Work IQ CLI says its EULA is not accepted (#2178), as a read of the owner's Outlook automatic replies does with the reply the CLI 1.0.1 gives every tool then, the stand-in's log and proofkin standin show say why in Proofkin's words only, never what Work IQ said: 'the Work IQ CLI says its EULA is not accepted, so run `workiq accept-eula` yourself; Proofkin never accepts it for you'. The away state keeps that failure as the EULA's.",
+      "tests": [
+        "lib::standin::away::a_read_the_clis_eula_refuses_says_to_accept_it_yourself"
+      ]
+    }
+  ]
+}

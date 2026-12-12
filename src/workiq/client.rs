@@ -27,6 +27,7 @@ mod reported;
 mod transport;
 
 pub use calls::{Client, Tool, ToolResult};
+pub(crate) use error::{ACCEPT_EULA, EULA_MESSAGE};
 pub use error::{Class, Fix, RequestIds, Who, WorkIqError, WorkIqErrorKind};
 use error::{Payload, classify, one_line, without_eula_footer};
 pub(crate) use reported::reported_text;
@@ -105,6 +106,15 @@ impl TokenSource for FixedToken {
         Ok(self.0.clone())
     }
 }
+
+/// What the Work IQ CLI (`workiq mcp`, 1.0.1) answers every tool with, as an error, while its
+/// EULA isn't accepted (#2178): its EULA footer first, then the sentence that says so.
+#[cfg(test)]
+pub(crate) const EULA_REPLY: &str = concat!(
+    "---\n\n**Important:** Continued usage of this tool constitutes acceptance of the End ",
+    "User License Agreement (EULA) found at https://github.com/microsoft/work-iq\n\nYou must ",
+    "accept the EULA before using this tool. Please use the accept_eula tool to continue.",
+);
 
 #[cfg(test)]
 mod tests {

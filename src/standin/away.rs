@@ -27,7 +27,9 @@ use crate::knowledge::KnowledgeBase;
 use crate::llm::Executor;
 use crate::profile::Profile;
 use crate::workiq::audit::{Audit, CallContext, Clock, Purpose, SystemClock};
-use crate::workiq::client::{Class, Client, ToolResult, WorkIqError, WorkIqErrorKind};
+use crate::workiq::client::{
+    ACCEPT_EULA, Class, Client, EULA_MESSAGE, ToolResult, WorkIqError, WorkIqErrorKind,
+};
 use crate::workiq::document::number;
 
 /// The file in the profile's folder that keeps what was last read of the automatic replies,
@@ -108,6 +110,8 @@ pub enum Failure {
     Connect,
     /// Work IQ needs the owner to sign in again.
     SignIn,
+    /// The Work IQ CLI says its EULA is not accepted, which only the owner can accept.
+    Eula,
     /// Work IQ needs an admin's consent.
     Consent,
     /// A policy denies the call.
@@ -131,11 +135,15 @@ pub enum Failure {
 }
 
 impl Failure {
-    /// The failure of `error`, from its class and kind only.
+    /// The failure of `error`: the EULA the Work IQ CLI says is not accepted, else from its
+    /// class and kind only.
     pub(super) fn of(error: &anyhow::Error) -> Self {
         let Some(failure) = error.downcast_ref::<WorkIqError>() else {
             return Self::Failed;
         };
+        if failure.eula_not_accepted() {
+            return Self::Eula;
+        }
         match (&failure.class, &failure.kind) {
             (Class::SignInAgain, _) => Self::SignIn,
             (Class::Consent, _) => Self::Consent,
@@ -158,6 +166,7 @@ impl Failure {
                 "Proofkin can't use Work IQ for this profile; proofkin workiq doctor says why"
             }
             Self::SignIn => "Work IQ needs you to sign in again",
+            Self::Eula => return format!("{EULA_MESSAGE}, so {ACCEPT_EULA}"),
             Self::Consent => "Work IQ needs an admin's consent",
             Self::Policy => "a policy denies the call",
             Self::Billing => "Work IQ's billing stops the call",
@@ -788,7 +797,9 @@ mod tests {
     use crate::llm::{Executor, LlmTask, Provider, Ran, TaskContext};
     use crate::profile::{WorkIqAccount, WorkIqConnection};
     use crate::standin::{Asking, INSTRUCTIONS, MODEL_TIMEOUT, Topic, TopicMode, parse_asker};
-    use crate::workiq::client::{FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport};
+    use crate::workiq::client::{
+        EULA_REPLY, FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport,
+    };
 
     /// The automatic replies' texts, which Work IQ sends with their status: nothing may keep
     /// or log them.
@@ -1524,6 +1535,34 @@ mod tests {
                 "stand-in: your Outlook automatic replies are on, so you are away",
             ]
         );
+    }
+
+    /// #2178: a read the Work IQ CLI refuses because its EULA isn't accepted says so in the log
+    /// and in `proofkin standin show`, with the fix the owner makes, never support's.
+    #[tokio::test]
+    async fn a_read_the_clis_eula_refuses_says_to_accept_it_yourself() {
+        let refused = json!({
+            "content": [{ "type": "text", "text": EULA_REPLY }],
+            "isError": true,
+        });
+        let mut alice = Alice::new(Away::Auto, Ok(refused));
+        let absence = alice.at("2026-12-14 08:00").await;
+        let why = "the Work IQ CLI says its EULA is not accepted, so run `workiq accept-eula` \
+                   yourself; Proofkin never accepts it for you";
+        assert_eq!(
+            alice.logged(),
+            [format!(
+                "stand-in: couldn't read your Outlook automatic replies since Mon 2026-12-14 \
+                 09:00 ({why}), and no read succeeded in the last hour, so you count as not away"
+            )]
+        );
+        assert!(
+            absence.shown.contains(&format!("({why})")),
+            "{}",
+            absence.shown
+        );
+        let failing = State::load(&path(&alice.profile)).unwrap().failing;
+        assert_eq!(failing.map(|failing| failing.why), Some(Failure::Eula));
     }
 
     #[test]

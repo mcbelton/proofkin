@@ -52,7 +52,7 @@ pub(super) fn check_tool_result(tool: &str, result: &Value, ids: &RequestIds) ->
         message.push_str(&format!(" (recovery action: {})", redacted_line(action)));
     }
     // Classified by all the tool said, before it is redacted and cut.
-    let class = classify(without_eula_footer(&one_line(&source)), &payload);
+    let class = classify(&without_eula_footer(&source), &payload);
     let mut failure =
         WorkIqError::with_source(WorkIqErrorKind::Tool, class, message, &source, ids.clone());
     failure.tool_text = Some(error_snippet(&text));

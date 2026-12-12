@@ -138,8 +138,9 @@ with one of two connections:
   `proofkin auth login workiq --cli [--account <email>] [--cli-path <path>]`. The sign-in
   finds the CLI (on the PATH, else in npm's global folder, which a Node version manager keeps
   off the PATH) and saves where it is, so agents start the same one; `--account` is passed
-  to `workiq mcp --account`. Proofkin never accepts the CLI's EULA for the owner; it tells
-  them to run `workiq accept-eula`.
+  to `workiq mcp --account`. Proofkin never accepts the CLI's EULA for the owner; when the
+  CLI says it must be accepted, before or after its usual EULA footer, Proofkin tells them to
+  run `workiq accept-eula`. The footer alone doesn't mean that.
 
 `proofkin auth status` shows the account (user, tenant, connection, token expiry) and
 `proofkin auth logout workiq` deletes its token. A digital worker gets its owner's Work IQ

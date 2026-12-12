@@ -182,8 +182,11 @@ the stand-in is on ([#835](https://github.com/mcbelton/proofkin/issues/835)), an
 change of state. After a failed read, the last state read holds for up to an hour after that
 read, then counts as not away. `proofkin standin show` says whether the owner counts as away,
 why (the automatic replies, or `away on` or `off`) and until when, and, while reads fail, since
-when and why. The end of a schedule fills "out until *date*" in the take-a-message reply, in
-the owner's time zone. `away on` and `off` override the automatic replies.
+when and why. When the Work IQ CLI says its EULA isn't accepted, that why, like the stand-in's
+other log lines about a Work IQ call that failed for it, says to run `workiq accept-eula`
+yourself: Proofkin never accepts it for you. The end of a schedule fills "out until *date*" in
+the take-a-message reply, in the owner's time zone. `away on` and `off` override the automatic
+replies.
 
 Optionally (`status-message on`; off by default), it sets the owner's Teams status message
 while away ([#836](https://github.com/mcbelton/proofkin/issues/836)):

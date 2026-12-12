@@ -640,7 +640,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::workiq::client::{Incoming, Outgoing, RequestIds, Transport};
+    use crate::workiq::client::{EULA_REPLY, Incoming, Outgoing, RequestIds, Transport};
     use crate::workiq::stdio::NoToken;
 
     struct FakeCli {
@@ -692,7 +692,21 @@ mod tests {
     ) -> (Check, Client, Arc<FakeCli>) {
         let dir = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(dir.path(), "alice").unwrap();
-        let signed_in = SignedIn {
+        let signed_in = cli_signed_in(&profile);
+        let fake = Arc::new(FakeCli {
+            local_lists,
+            remote_tools,
+            started: Instant::now(),
+            listings: Mutex::default(),
+        });
+        let client = Client::with_transport(fake.clone(), Arc::new(NoToken));
+        let check = Doctor::new(&profile).tools(&client, &signed_in).await;
+        (check, client, fake)
+    }
+
+    /// `profile`'s owner, signed in to Work IQ through the CLI.
+    fn cli_signed_in(profile: &Profile) -> SignedIn {
+        SignedIn {
             holder: profile.clone(),
             account: WorkIqAccount {
                 connection: WorkIqConnection::Cli {
@@ -705,16 +719,7 @@ mod tests {
                 added: 0,
             },
             tokens: None,
-        };
-        let fake = Arc::new(FakeCli {
-            local_lists,
-            remote_tools,
-            started: Instant::now(),
-            listings: Mutex::default(),
-        });
-        let client = Client::with_transport(fake.clone(), Arc::new(NoToken));
-        let check = Doctor::new(&profile).tools(&client, &signed_in).await;
-        (check, client, fake)
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -763,6 +768,64 @@ mod tests {
         assert_eq!(
             *fake.listings.lock().unwrap(),
             [0, 2].map(Duration::from_secs)
+        );
+    }
+
+    /// A Work IQ CLI that offers retrieve and answers every call with its text, as an error
+    /// (`isError`).
+    struct Refusing(&'static str);
+
+    #[async_trait]
+    impl Transport for Refusing {
+        fn is_cli(&self) -> bool {
+            true
+        }
+
+        async fn send(&self, outgoing: Outgoing) -> Result<Incoming, WorkIqError> {
+            let result = match outgoing.message["method"].as_str().unwrap() {
+                "initialize" | "notifications/initialized" => json!({}),
+                "tools/list" => json!({ "tools": [{ "name": "retrieve" }] }),
+                "tools/call" => {
+                    json!({ "content": [{ "type": "text", "text": self.0 }], "isError": true })
+                }
+                other => panic!("unexpected method {other}"),
+            };
+            Ok(Incoming {
+                body: outgoing
+                    .expect_id
+                    .map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                session_id: None,
+                ids: RequestIds::default(),
+            })
+        }
+    }
+
+    /// #2178: the CLI's answer while its EULA isn't accepted fails the retrieve check with the
+    /// EULA's message and its fix, which the owner makes, in the terminal and the web UI.
+    #[tokio::test]
+    async fn the_retrieve_check_says_to_accept_the_clis_eula_yourself() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        let client = Client::with_transport(Arc::new(Refusing(EULA_REPLY)), Arc::new(NoToken));
+        let doctor = Doctor::new(&profile);
+        let context = CallContext::local(Purpose::Doctor);
+        let check = doctor
+            .retrieve(&client, &context, &cli_signed_in(&profile))
+            .await;
+        assert_eq!(check.outcome, Outcome::Failed);
+        assert_eq!(
+            check.detail,
+            "the Work IQ CLI says its EULA is not accepted: You must accept the EULA before \
+             using this tool."
+        );
+        let fix = "run `workiq accept-eula` yourself; Proofkin never accepts it for you";
+        let report = doctor.report(vec![check]);
+        let shown = report.describe();
+        assert!(shown.contains(&format!("fix (you): {fix}\n")), "{shown}");
+        assert!(!shown.contains("give the ids to support"), "{shown}");
+        assert_eq!(
+            report.to_json()["checks"][0]["fix"],
+            json!({ "who": "user", "action": fix })
         );
     }
 }
