@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "NET-RECONNECT-2260-1",
+      "area": "network",
+      "claim": "Removing a member from the allowlist while its connection is lost fails the plan steps the boss gave it at once, saying '<name> was removed from the allowlist', whether the loss was reported yet or not, rather than after its 900 s grace, so their plan moves them (issue #2260). A connection back to it still in its handshake as it was removed isn't let in: it isn't back until it is allowed again.",
+      "tests": [
+        "lib::agent::connections::a_member_removed_while_away_fails_its_step_at_once_and_isnt_let_back_in"
+      ]
+    },
+    {
+      "id": "NET-RECONNECT-2260-2",
+      "area": "network",
+      "claim": "A worker says in its hello which of its requester's tasks it holds: it runs them, has them queued, or keeps their results, and never another requester's (issue #2260); an older worker doesn't say. Back from a lost connection, a plan step it still has goes on there: its card says at once '<worker> is back and still has it', then what the worker says of it, and it runs once. One it came back without, its agent restarted, is sent to it again at once as new work, with no restart of the boss: its card says 'sent again to <worker>, which came back without it' and the feed 'Plan run <run>: step <step> sent again to <worker>, which came back without it'. One it can no longer take (it doesn't serve the step's provider, or share its folder) isn't sent again: it fails with '<worker> came back without it and can't take it again: <why>', so it moves to another member of its squad, and the feed warns why. A step is sent again so once: back without it a second time, it fails the same way. A worker too old to say what it holds is sent its steps again, as before.",
+      "tests": [
+        "agents::a_member_back_without_its_step_after_a_restart_gets_it_again",
+        "agents::a_step_whose_member_comes_back_without_it_unable_to_take_it_moves_to_its_squad",
+        "agents::a_member_back_with_its_step_keeps_it_and_the_step_goes_on",
+        "lib::agent::connections::a_step_its_member_comes_back_without_is_sent_again_once",
+        "lib::agent::connections::a_hello_names_the_tasks_the_worker_holds_for_that_requester_only",
+        "lib::protocol::hello_with_addresses_round_trips"
+      ]
+    },
+    {
+      "id": "NET-RECONNECT-2260-3",
+      "area": "network",
+      "claim": "A plan step's 900 s grace for its worker's lost connections counts the awake time the worker was away over its outages that come close together while the step waits (issue #2260): the worker coming back ends an outage, but what the outage used of the grace stays used while the worker is back for less than the grace, so a worker that drops and comes back over and over doesn't hold the step forever. A worker back for the grace (900 s of awake time: time the boss's machine slept doesn't count) or longer gets the whole grace again for its next drop, its card and failure as for a first drop, so a long step isn't failed for drops hours apart. Once away the grace in all, the step fails ('peer disconnected before returning a result', saying how many times its connection dropped), so its plan moves it. A later outage's card says what is left: 'lost the connection to <worker> again; waiting up to N s more for it to come back, 900 s in all'. A single outage's grace and card are as before.",
+      "tests": [
+        "lib::agent::connections::a_member_that_keeps_dropping_doesnt_hold_its_step_past_its_grace_in_all",
+        "lib::agent::connections::only_plan_steps_get_the_longer_awake_reconnect_grace"
+      ]
+    }
+  ]
+}

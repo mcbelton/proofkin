@@ -518,6 +518,7 @@ impl Agent {
                 progress: Some(progress_tx),
                 rejoining: false,
                 queued: false,
+                outages: Default::default(),
             },
         );
         if handle.tx.send(request).is_err() {
@@ -628,6 +629,7 @@ impl Agent {
                 progress: Some(progress_tx),
                 rejoining,
                 queued: false,
+                outages: Default::default(),
             },
         );
         if let Some(handle) = handle {

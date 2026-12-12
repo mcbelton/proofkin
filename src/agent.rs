@@ -559,6 +559,13 @@ pub enum Event {
     PullRequestNotice {
         text: String,
     },
+    /// A plan step this agent gave a peer that came back from a lost connection without it, its
+    /// agent restarted (#2260): sent to it again, or not and why, in words for the feed. `warn`
+    /// when it wasn't: its plan moves it.
+    LostStep {
+        warn: bool,
+        text: String,
+    },
     /// What a peer publishes to this agent changed (see [`Agent::catalogs`]).
     Catalog {
         name: String,
@@ -901,12 +908,57 @@ struct PendingTask {
     /// say where, this agent's tasks queued there are taken in the order they were sent
     /// (#1839).
     queued: bool,
+    /// What its peer's lost connections did to it, for a plan step (#2260).
+    outages: Outages,
+}
+
+/// A plan step's waits for its peer's lost connections (#2260): its peer's time away adds up
+/// toward the step's grace ([`AgentConfig::step_task_grace`]) over the drops that come close
+/// together, so a peer that drops and comes back over and over doesn't hold the step forever,
+/// while one that comes back and stays the whole grace gets it whole again for its next drop;
+/// and a peer that comes back without the step is sent it again once.
+#[derive(Debug, Default)]
+struct Outages {
+    /// Its peer's connection dropped while it waited, and its peer hasn't come back since.
+    lost: bool,
+    /// How many times its peer's connection dropped while it waited, since its grace was last
+    /// whole.
+    count: u32,
+    /// The awake time its peer was away in all, over those times.
+    away: Duration,
+    /// The connection its peer came back on with it, while its peer hasn't dropped since: once
+    /// its peer stays back the whole grace, the grace is whole again.
+    back_on: Option<u64>,
+    /// Its peer came back without it once, and it was sent to its peer again.
+    resent: bool,
+}
+
+impl Outages {
+    /// Why its plan step fails once its peer was away `grace` in all (#2260).
+    fn gave_up(&self, grace: Duration) -> String {
+        let gone = "peer disconnected before returning a result";
+        if self.count < 2 {
+            return gone.to_owned();
+        }
+        format!(
+            "{gone}: its connection dropped {} times while the step waited, {} s away in all",
+            self.count,
+            grace.as_secs()
+        )
+    }
 }
 
 impl PendingTask {
     fn is_plan_step(&self) -> bool {
         matches!(&self.request, Some(Message::TaskRequest { origin, .. })
             if is_plan_step(origin.as_ref()))
+    }
+
+    /// Tells its delegation `progress`, as its peer would.
+    fn tell(&self, progress: Progress) {
+        if let Some(tx) = &self.progress {
+            let _ = tx.send(progress);
+        }
     }
 }
 
