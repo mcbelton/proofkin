@@ -15008,6 +15008,289 @@ async fn a_queued_squad_step_moves_when_its_member_disconnects_while_a_running_o
     let _ = w2;
 }
 
+/// Runs every task at once, answering with its prompt (#2260).
+struct Echo;
+
+#[async_trait]
+impl Executor for Echo {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        Ok(Ran::new(task.prompt.clone(), None))
+    }
+}
+
+/// Holds each task it runs until `release`, counting its runs (#2260).
+#[derive(Default)]
+struct HeldRuns {
+    runs: AtomicUsize,
+    release: Notify,
+}
+
+#[async_trait]
+impl Executor for HeldRuns {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.release.notified().await;
+        Ok(Ran::new(task.prompt.clone(), None))
+    }
+}
+
+/// Runs `plan` on `boss` with `squads` in the background, telling `cards` each step's state.
+fn run_in_background(
+    boss: &Agent,
+    squads: SquadStore,
+    plan: &str,
+) -> (
+    tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
+    UnboundedReceiver<StepState>,
+) {
+    let (said, cards) = mpsc::unbounded_channel();
+    let (boss, plan) = (boss.clone(), Plan::parse(plan).unwrap());
+    let run = tokio::spawn(async move {
+        run_plan(&boss, &squads, &plan, |_, state| {
+            let _ = said.send(state.clone());
+        })
+        .await
+    });
+    (run, cards)
+}
+
+/// Waits for a running step's card in `cards` that `seen` takes (its peer and what it says),
+/// and gives what it says.
+async fn card_until(
+    cards: &mut UnboundedReceiver<StepState>,
+    mut seen: impl FnMut(&str, &Progress) -> bool,
+) -> Progress {
+    timeout(wait(), async {
+        loop {
+            if let StepState::Running {
+                peer,
+                progress: Some(progress),
+            } = cards.recv().await.expect("the run goes on")
+                && seen(&peer, &progress)
+            {
+                return progress;
+            }
+        }
+    })
+    .await
+    .expect("the card in time")
+}
+
+/// What the running step's cards still in `cards` said: its peer, phase and text.
+fn cards_shown(cards: &mut UnboundedReceiver<StepState>) -> Vec<(String, Phase, String)> {
+    std::iter::from_fn(|| cards.try_recv().ok())
+        .filter_map(|state| match state {
+            StepState::Running {
+                peer,
+                progress: Some(progress),
+            } => Some((peer, progress.phase, progress.text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the feed was told so far of plan steps sent again to members that came back without
+/// them (#2260): whether as a warning, and the words.
+fn resent_notes(events: &mut UnboundedReceiver<Event>) -> Vec<(bool, String)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::LostStep { warn, text } => Some((warn, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #2260: a member whose agent restarted while its connection was lost comes back
+/// without the plan step it ran. The boss sends the step to it again at once, as new work,
+/// rather than wait on a card that no longer changes: the step's card and the feed say so, and
+/// the step is done there, with no restart of the boss.
+#[tokio::test]
+async fn a_member_back_without_its_step_after_a_restart_gets_it_again() {
+    let identity = SecretKey::generate();
+    let mut w1 = Node {
+        key: identity.clone(),
+        ..Node::new("w1")
+    }
+    .serving(vec![Provider::Copilot]);
+    let mut restarted = Node {
+        key: identity,
+        ..Node::new("w1")
+    };
+    restarted.executor = Some(Arc::new(Echo));
+    let mut boss = Node::new("boss");
+    mutual(&mut w1, &mut boss);
+    restarted.trusts(&boss, Some(100));
+    let (w1, _w1_events) = w1.start().await;
+    let (boss, mut boss_events) = boss.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let (run, mut cards) = run_in_background(&boss, SquadStore::default(), "work @w1 hang");
+    card_until(&mut cards, |peer, p| {
+        peer == "w1" && p.phase == Phase::Running
+    })
+    .await;
+
+    // Its connection drops, and its agent restarts meanwhile: the step's task goes with it.
+    assert!(boss.disconnect(w1.id()));
+    card_until(&mut cards, |_, p| {
+        p.text.starts_with("lost the connection to w1;")
+    })
+    .await;
+    w1.shutdown().await;
+    let (w1, _w1_events) = restarted.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "w1"),
+        "{states:?}"
+    );
+    assert!(done_output(&states, "work").contains("hang"));
+    let again = "sent again to w1, which came back without it";
+    let shown = cards_shown(&mut cards);
+    assert!(
+        shown.contains(&("w1".into(), Phase::Queued, again.into())),
+        "{shown:?}"
+    );
+    assert_eq!(
+        resent_notes(&mut boss_events),
+        [(false, format!("Step work {again}"))]
+    );
+}
+
+/// Issue #2260: a member whose agent restarted while its connection was lost comes back without
+/// the squad step it ran, and can no longer take it (it no longer serves Copilot). The step
+/// isn't sent to it again: it goes to another member of its squad at once, its card and the
+/// feed saying why, and is done there.
+#[tokio::test]
+async fn a_step_whose_member_comes_back_without_it_unable_to_take_it_moves_to_its_squad() {
+    let identity = SecretKey::generate();
+    let mut w1 = Node {
+        key: identity.clone(),
+        ..Node::new("w1")
+    }
+    .serving(vec![Provider::Copilot]);
+    let mut restarted = Node {
+        key: identity,
+        ..Node::new("w1")
+    }
+    .serving(vec![Provider::Claude]);
+    let mut w2 = Node::new("w2");
+    w2.executor = Some(Arc::new(Echo));
+    let mut boss = Node::new("boss");
+    mutual(&mut w1, &mut boss);
+    mutual(&mut w2, &mut boss);
+    restarted.trusts(&boss, Some(100));
+    let (w1, _w1_events) = w1.start().await;
+    let (w2, _w2_events) = w2.start().await;
+    let (boss, mut boss_events) = boss.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let mut squads = SquadStore::default();
+    squads.set("devs", vec!["w1".into(), "w2".into()]).unwrap();
+    let (run, mut cards) = run_in_background(&boss, squads, "work #devs hang");
+    card_until(&mut cards, |peer, p| {
+        peer == "w1" && p.phase == Phase::Running
+    })
+    .await;
+    boss.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+
+    assert!(boss.disconnect(w1.id()));
+    card_until(&mut cards, |_, p| {
+        p.text.starts_with("lost the connection to w1;")
+    })
+    .await;
+    w1.shutdown().await;
+    let (w1, _w1_events) = restarted.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "w2"),
+        "{states:?}"
+    );
+    let why = format!("w1 doesn't serve {}", Provider::Copilot);
+    let moved = format!("moved here: w1: w1 came back without it and can't take it again: {why}");
+    let shown = cards_shown(&mut cards);
+    assert!(
+        shown
+            .iter()
+            .any(|(peer, _, text)| peer == "w2" && text.starts_with(&moved)),
+        "{shown:?}"
+    );
+    assert_eq!(
+        resent_notes(&mut boss_events),
+        [(
+            true,
+            format!("Step work not sent again to w1, which came back without it: {why}")
+        )]
+    );
+    let _ = w1;
+}
+
+/// Issue #2260: a member back from a lost connection with the plan step it runs keeps it: the
+/// step goes on there, its card saying at once that the member is back with it, then what the
+/// member says of it, and it is done there, run once.
+#[tokio::test]
+async fn a_member_back_with_its_step_keeps_it_and_the_step_goes_on() {
+    let model = Arc::new(HeldRuns::default());
+    let mut w1 = Node::new("w1");
+    w1.executor = Some(model.clone());
+    let mut boss = Node::new("boss");
+    mutual(&mut w1, &mut boss);
+    let (w1, _w1_events) = w1.start().await;
+    let (boss, mut boss_events) = boss.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let (run, mut cards) = run_in_background(&boss, SquadStore::default(), "work @w1 do it");
+    card_until(&mut cards, |peer, p| {
+        peer == "w1" && p.phase == Phase::Running
+    })
+    .await;
+
+    assert!(boss.disconnect(w1.id()));
+    card_until(&mut cards, |_, p| {
+        p.text.starts_with("lost the connection to w1;")
+    })
+    .await;
+    boss.connect(w1.addr()).await.unwrap();
+    // A refresh of the card it had while away, such as its timeout's, says nothing new.
+    let mut back = Vec::new();
+    card_until(&mut cards, |peer, p| {
+        if !p.text.starts_with("lost the connection to w1;") {
+            back.push((peer.to_owned(), p.phase, p.text.clone()));
+        }
+        p.phase == Phase::Running
+    })
+    .await;
+    assert_eq!(
+        back.first(),
+        Some(&(
+            "w1".into(),
+            Phase::Reconnecting,
+            "w1 is back and still has it".into()
+        )),
+        "{back:?}"
+    );
+    model.release.notify_one();
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "w1"),
+        "{states:?}"
+    );
+    assert_eq!(model.runs.load(Ordering::SeqCst), 1, "it ran once");
+    assert!(resent_notes(&mut boss_events).is_empty());
+}
+
 #[tokio::test]
 async fn queued_chat_questions_reject_withdrawn_models_and_efforts_without_running_them() {
     use proofkin::agent::MAX_CONCURRENT_TASKS;

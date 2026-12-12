@@ -31,9 +31,11 @@ member isn't back in time, the step fails:
   [resumes by itself](../README.md#what-the-boss-does-by-itself). Resumed, it waits for that
   member again: only a step on a squad ships from the kept work.
 
-A member that comes back ends the wait; if it goes away again, the step gets 15 minutes
-anew. A step that follows an open pull request again isn't one of these: another member can
-take its pull request over.
+A member that comes back ends the wait; if it goes away again before it has the step, the
+step gets 15 minutes anew. Once the member has the step, the step waits for it as any step a
+member runs does: up to 15 minutes in all over its later drops, a clock of its own
+([more](../README.md#plan-step-reconnect)). A step that follows an open pull request again
+isn't one of these: another member can take its pull request over.
 
 A member removed from the allowlist doesn't come back, so the step doesn't wait for it: it
 fails at once, even if it was already waiting for it. On a squad, it says so:

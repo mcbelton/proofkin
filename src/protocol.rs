@@ -119,6 +119,13 @@ pub enum Message {
         /// `display_name` message. Absent when unset, and on older peers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_name: Option<String>,
+        /// The receiver's tasks the sender holds, by id: it runs them or has them queued, or
+        /// keeps their results for the receiver to ask again (#2260). A requester back from a
+        /// lost connection sends a plan step again to a sender that no longer has it (its agent
+        /// restarted), or moves it, rather than wait for it. Absent on older peers: their
+        /// requesters send every task again, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tasks: Option<Vec<u64>>,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -1612,7 +1619,8 @@ pub enum Phase {
     Team,
     /// The folder's agent opened the task's pull request and waits for it to be merged.
     PullRequest,
-    /// The connection to the worker dropped; waiting for it to come back.
+    /// The connection to the worker dropped; waiting for it to come back, or, back and still
+    /// holding the task, for what it says of it (#2260).
     Reconnecting,
     /// The task has not been sent: its peer is paused.
     PeerPaused,
@@ -2935,6 +2943,7 @@ mod tests {
             recovery: None,
             os: Some("linux".into()),
             display_name: Some("Belton Albert".into()),
+            tasks: Some(vec![12, 40]),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
@@ -2959,6 +2968,7 @@ mod tests {
             .replace(r#","ranks":true"#, "")
             .replace(r#","os":"linux""#, "")
             .replace(r#","display_name":"Belton Albert""#, "")
+            .replace(r#","tasks":[12,40]"#, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -2982,6 +2992,7 @@ mod tests {
             version,
             os,
             display_name,
+            tasks,
             ..
         } = serde_json::from_str(&older).unwrap()
         else {
@@ -3005,6 +3016,7 @@ mod tests {
                 && version.is_none()
                 && os.is_none()
                 && display_name.is_none()
+                && tasks.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.
         let no_effort = json.replace(r#","effort":"max","efforts":["high","max"]"#, "");

@@ -1410,15 +1410,52 @@ step has taken it (#2111, [When the member holding a pull request's branch is
 away](docs/pull-request-branch-holder.md)).
 
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
-reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
-sleep doesn't use up a peer's grace. If the peer stays away, the ordinary tasks you gave
-it fail and the ordinary tasks it gave you stop. The worker's activity and the stopped
-task's result say **stopped: boss was gone for 60 s**, rather than **cancelled by boss**,
-which means the requester actually sent a cancellation.
+reconnect ends the outage; a later drop gets its own grace (a plan step's drops share one,
+below). Only awake time counts, so sleep doesn't use up a peer's grace. If the peer stays
+away, the ordinary tasks you gave it fail and the ordinary tasks it gave you stop. The
+worker's activity and the stopped task's result say **stopped: boss was gone for 60 s**,
+rather than **cancelled by boss**, which means the requester actually sent a cancellation.
 
-For a **plan step**, the requester waits up to 15 minutes of its own awake time for the
-worker to reconnect before failing the step. If the requester drops instead, the worker
-keeps running the step within its own limits for up to 24 hours without the requester.
+<a id="plan-step-reconnect"></a>
+
+For a **plan step**, the requester waits up to 15 minutes (900 s) of its own awake time for
+the worker to reconnect before failing the step. Its card says **lost the connection to
+worker; waiting up to 900 s for it to come back**. The 15 minutes count the worker's time
+away over all its drops while the step waits (#2260): the worker coming back ends the wait,
+but not what it used of the 15 minutes, so a worker that keeps dropping and coming back
+doesn't hold the step forever. A later drop waits only for what is left, and the card says
+so: **lost the connection to worker again; waiting up to 420 s more for it to come back,
+900 s in all**. Once the worker was away 900 s in all, the step fails with **peer
+disconnected before returning a result**, which after two or more drops says how many
+(**…: its connection dropped 3 times while the step waited, 900 s away in all**). Only the
+time away counts toward the 15 minutes; the step's `timeout=`, if it has one, counts as
+usual.
+
+When the worker comes back, it says which of the requester's tasks it holds: running,
+queued, or done with the result kept. A step it still has goes on there. One it came back
+without (its agent restarted meanwhile, say) doesn't wait on a card that no longer changes:
+it is sent to the worker again at once, as new work, if the worker can still take it, and
+only once. The step's card in **Tasks** and on [the plan graph](#the-plan-graph) says what
+became of it, and so does the feed (`Plan run <run>: step <step> ...`):
+
+| What became of it | Its card | The feed |
+| --- | --- | --- |
+| The worker still has it, and it goes on there | *worker is back and still has it*, then what the worker says of it | Nothing |
+| The worker came back without it, and it is sent there again | *sent again to worker, which came back without it* | `sent again to worker, which came back without it` |
+| The worker came back without it and can't take it any more: it no longer serves the step's provider, or no longer shares its folder | The step fails: *worker came back without it and can't take it again: worker doesn't serve copilot*, or *…: worker shares no folder 'app' with you* | A warning: `not sent again to worker, which came back without it: worker doesn't serve copilot` |
+| The worker came back without it a second time | The step fails: *worker came back without it a second time* | A warning: `not sent again to worker, which came back without it a second time` |
+
+A step that fails this way moves as one whose worker stayed away does: on a squad, it goes
+to another member at once, its card saying **moved here** and why (*moved here: worker:
+worker came back without it and can't take it again: …*). A worker on an older release
+doesn't say which tasks it holds: its steps are sent to it again, as before.
+
+A worker you remove from the allowlist isn't waited for, even while its connection is lost
+and the requester waits for it to come back: its steps move at once, as [a gone peer's
+steps](#plan-gone-peer) do (**worker was removed from the allowlist**).
+
+If a plan step's requester drops instead, the worker keeps running the step within its own
+limits for up to 24 hours without the requester.
 The worker keeps the step's result for 24 hours after it finishes. When the requester
 reconnects and sends the same request, the worker sends the latest progress or the
 kept result without starting over. If the requester reconnects but doesn't ask again
@@ -2507,9 +2544,11 @@ report after api,tests @helper Write a one-paragraph status report
   before its model starts, it moves at once to another connected member that can run it,
   even one that can't start it now (*moved here: worker3: its connection dropped before the
   step started there*); while none can, it waits for its member as before. A step whose
-  model has started stays, and the boss waits up to 900 s (15 minutes of awake time) for
-  its member to come back, as before. Steps on a named `@peer` (but see
-  [a pinned step follows its squad](#plan-move)), pull request steps and
+  model has started stays, as before: the boss waits up to 900 s (15 minutes of awake time,
+  counted over all its member's drops) for its member to come back. A member back without
+  the step (its agent restarted) gets it again once, or, if it can't take it any more, the
+  step moves to another member at once ([more](#plan-step-reconnect)). Steps on a named
+  `@peer` (but see [a pinned step follows its squad](#plan-move)), pull request steps and
   **Move to…** keep working as before, though a pull request step moves for a round its
   peer can't start (below).
 - **A long step isn't started just before a member's usual absence.** The boss learns when
@@ -3250,6 +3289,10 @@ finished the task*).
 
 - Removing a peer tells it to stop the steps it runs for you (their models and checks), and
   they end at once. A peer that stops ends them itself.
+- Removing a peer whose connection is lost, before or after it shows as disconnected, ends
+  its steps at once too (*w1 was removed from the allowlist*): they don't wait out the rest
+  of its 15 minutes. A connection back from it still in its handshake as you remove it isn't
+  let in: it is back only once you allow it again (#2260).
 - A step a model runs that was on a squad, or pinned to that peer with a
   [fallback](#plan-move) squad, goes to another member of its squad at once, as a turned-down
   step does. No step goes to the gone peer while its connection closes.
@@ -3357,9 +3400,11 @@ While the boss runs, it resumes a plan that stopped because a peer stopped or co
 not be reached, the worker reported a stopped model run or check (such as a timeout or
 an out-of-memory error), or GitHub still refused a pull request push after its retries.
 A dropped connection alone doesn't stop a step: the boss gives the worker up to 15 minutes
-(900 s) of awake time to reconnect before failing the step, and a step whose model has
-started keeps that wait. A squad step queued on a worker whose model hasn't started doesn't
-wait: it moves at once to another connected member that can run it
+(900 s) of awake time away, counted over all its drops while the step waits, to reconnect
+before failing the step, and a step whose model has started keeps that wait. A worker that
+comes back without the step (its agent restarted) gets it again once, if it can still take
+it ([more](#plan-step-reconnect)). A squad step queued on a worker whose model hasn't
+started doesn't wait: it moves at once to another connected member that can run it
 ([squads and plans](#squads-and-plans)). The boss waits five minutes before
 the first resume and twenty before the second. A squad step goes to another able member,
 using the least loaded machine first, from the squad as it is then. A step a model runs,

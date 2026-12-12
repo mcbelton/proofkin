@@ -783,6 +783,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 | Event::PullRequestNotice { text } => {
                     println!("! {text}")
                 }
+                Event::LostStep { warn, text } => {
+                    println!("{}{text}", if warn { "! " } else { "  " })
+                }
                 Event::NoticeFailed { title, error } => println!(
                     "! the Microsoft 365 notice of the sign-off \"{title}\" wasn't sent (it isn't sent again; the sign-off still waits): {error}"
                 ),

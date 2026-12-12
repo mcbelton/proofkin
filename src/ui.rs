@@ -2043,6 +2043,9 @@ async fn start_inner(
                 | Event::PullRequestNotice { text } => {
                     pump.system("warn", text);
                 }
+                Event::LostStep { warn, text } => {
+                    pump.system(if warn { "warn" } else { "info" }, text);
+                }
                 Event::UsageSummary { text } => pump.system("info", text),
                 Event::UnusualDelegation { text, .. } => {
                     pump.system("warn", format!("Unusual delegation: {text}"));
