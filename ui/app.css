@@ -1420,7 +1420,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-tallies ul { margin: 0; padding-left: 18px; font-size: 13px; overflow-wrap: anywhere; }
 .inbox-tallies li.empty { list-style: none; margin-left: -18px; }
 /* A connected repository's Inbox settings on its row of the GitHub card, and the rows of those
-   with no folder here; the dialog's work items fields under their choice. */
+   with no folder here; the dialog's work items fields under their choice, and its channels'
+   rows, Remove level with the fields beside it rather than with their captions. */
 .repo-inbox { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; }
 .repo-inbox > p { flex: 1 1 16rem; min-width: 0; margin: 0; overflow-wrap: anywhere; }
 .repo-inbox > .btn { flex: none; }
@@ -1429,8 +1430,9 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-other-repos > p { margin: 0; }
 .inbox-other-repos .form-error:empty { display: none; }
 .inbox-repo-fields { display: flex; flex-direction: column; gap: 8px; margin-left: 28px; }
-.inbox-channel { align-items: end; }
+.pair-row.inbox-channel { align-items: end; }
 .inbox-channel .field { min-width: 0; }
+.inbox-channel .btn { align-self: end; }
 .idea-where, .repo-new-choices { display: flex; flex-direction: column; gap: 4px; }
 .idea-more summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 .idea-more[open] { display: flex; flex-direction: column; gap: 10px; }
