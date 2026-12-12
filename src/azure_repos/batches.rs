@@ -97,9 +97,15 @@ impl AzureRepos {
         head: &str,
     ) -> Result<BatchCi> {
         batch_branch(branch)?;
-        let configs = branch_policies(&self.cli, &self.azure, &self.account, &self.token, base)
-            .await
-            .with_context(|| format!("reading the branch policies of {base}"))?;
+        let (_, configs) = policies_of_branch(
+            &self.cli,
+            &self.azure,
+            &self.account,
+            &self.token,
+            Some(base),
+        )
+        .await
+        .with_context(|| format!("reading the branch policies of {base}"))?;
         let pipelines = build_validations(&configs)?;
         if pipelines.is_empty() {
             return Ok(BatchCi::Missing(no_build_validation(base)));

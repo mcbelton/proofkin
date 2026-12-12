@@ -403,6 +403,12 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
                     add_ci: Some(offer),
                     ..
                 } => println!("{}:\n{}", offer.path, offer.workflow),
+                Detail::Ci {
+                    starter: Some(starter),
+                    ..
+                } if starter.may => {
+                    println!("{}:\n{}", starter.pipeline.path, starter.pipeline.yaml)
+                }
                 Detail::Plan {
                     text: Some(text), ..
                 } => println!("\n{text}"),
@@ -420,7 +426,7 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
                     }
                     Answer {
                         checks: Some(kept),
-                        text: None,
+                        ..Answer::default()
                     }
                 }
                 _ => {
@@ -434,7 +440,14 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
                         println!("  Left as it is");
                         continue;
                     }
-                    Answer::default()
+                    match &found.detail {
+                        // Added only as it was printed above.
+                        Detail::Ci {
+                            starter: Some(starter),
+                            ..
+                        } => Answer::starter(starter),
+                        _ => Answer::default(),
+                    }
                 }
             };
             match connector.apply(stage, &request, &answer).await {

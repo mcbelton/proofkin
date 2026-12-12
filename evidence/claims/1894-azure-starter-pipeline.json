@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-CONNECT-STARTER-PIPELINE",
+      "area": "azure repos",
+      "claim": "On Azure Repos, Connect a repository's CI stage offers a repository whose default branch has no build validation a starter Azure Pipelines pipeline (.azure-pipelines/proofkin-checks.yml) that runs the folder's checks, a job each, and tells the web UI whether the repository's account may add it (detail.starter.may, with why_not). It asks Azure DevOps' security API whether the account has Contribute and Edit policies on the repository and Edit build pipeline in the project, and asks the owner only when it has them all and the branch has no required policy that takes changes only through pull requests. Once the owner agrees, it commits the YAML to the branch at its tip (Git's pushes API), creates the pipeline without running it (az pipelines create) and makes it the branch's blocking build validation (az repos policy build create), with the repository's account; then nothing more is offered.       When the account may not, nothing is offered and adding it is refused; when the owner declines, nothing is added. Whether the YAML is on the branch is read from Azure Repos (its items API at the branch's tip), not the worker's clone, so after an add that failed part way the stage asks only for what is left and the OK finishes it without committing the file or making the pipeline again. Tested against a fake az.",
+      "tests": [
+        "lib::repo_connect::on_azure_repos_the_ci_stage_adds_a_starter_pipeline_and_its_build_validation_once_the_owner_agrees",
+        "lib::repo_connect::on_azure_repos_a_starter_pipeline_the_account_may_not_add_is_not_offered",
+              "lib::repo_connect::on_azure_repos_declining_the_starter_pipeline_adds_nothing",
+              "lib::repo_connect::on_azure_repos_adding_the_starter_pipeline_again_after_a_failure_adds_only_what_is_left"
+      ]
+    },
+    {
+      "id": "AZURE-CONNECT-STARTER-PIPELINE-UI",
+      "area": "azure repos",
+      "claim": "In the web UI's Connect a repository dialog, the CI stage of an Azure Repos repository whose account may add the starter pipeline shows the pipeline's YAML to read and asks before adding it: its OK says Add the pipeline (Adding… while it runs) and sends the CI stage's confirm, after which the step links to the new pipeline; Skip adds nothing. When the account may not, the stage says why in a note, offers no YAML and nothing to OK, and sends nothing that changes anything.",
+      "tests": [
+        "ui::connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for"
+      ]
+    }
+  ]
+}
