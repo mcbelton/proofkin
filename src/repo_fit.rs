@@ -777,10 +777,8 @@ fn host_row(seen: &Seen, on: &Host) -> Row {
             Area::Host,
             Status::WorksPartly,
             format!(
-                "Azure Repos{with}: pull requests, CI-fix and review rounds and the boss's merge \
-                 work; merge-queue batches, Copilot reviews, the boss's fallbacks and pull \
-                 request labels are GitHub's only, and merged pull requests' evidence doesn't \
-                 record their builds"
+                "Azure Repos{with}: pull requests, CI-fix and review rounds, merge-queue batches, \
+                 the boss's merge and its fallbacks work; Copilot doesn't review its pull requests"
             ),
             fix(
                 "See what doesn't work on Azure Repos yet",
@@ -1430,7 +1428,10 @@ mod tests {
         let row = row_of(&azure(), Area::Host);
         assert_eq!(row.status, Status::WorksPartly);
         assert!(
-            row.why.contains("merge-queue batches, Copilot reviews"),
+            row.why.contains(
+                "merge-queue batches, the boss's merge and its fallbacks work; \
+                 Copilot doesn't review its pull requests"
+            ),
             "{row:?}"
         );
         assert_eq!(
