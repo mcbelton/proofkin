@@ -26,7 +26,8 @@ fn gate_with(files: &[(&str, &str)], args: &[&str]) -> Option<Output> {
 
 /// A stand-in for cargo, run through PROOFKIN_CARGO: it logs its arguments to cargo-args.log,
 /// has nextest only when FAKE_NEXTEST is `installed`, writes junit.xml where nextest writes its
-/// JUnit file, and prints cargo-test.log for `cargo test`.
+/// JUnit file (and fails, as nextest does, when a test in it failed), and prints cargo-test.log
+/// for `cargo test`.
 const FAKE_CARGO: &str = r#"import os, shutil, sys
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
@@ -42,7 +43,10 @@ if args[:1] == ["nextest"]:
     junit = os.path.join(os.environ.get("CARGO_TARGET_DIR") or "target", "nextest", "evidence")
     os.makedirs(junit, exist_ok=True)
     shutil.copy(os.path.join(here, "junit.xml"), os.path.join(junit, "junit.xml"))
-    print("Summary [  40.000s] 4 tests run: 4 passed")
+    with open(os.path.join(here, "junit.xml")) as saved:
+        failed = "<failure" in saved.read()
+    print("Summary [  40.000s] 1 test failed" if failed else "Summary [  40.000s] all passed")
+    sys.exit(100 if failed else 0)
 elif args[:1] == ["test"]:
     with open(os.path.join(here, "cargo-test.log")) as out:
         sys.stdout.write(out.read())
@@ -280,6 +284,264 @@ fn the_gate_runs_nextest_where_installed_and_falls_back_to_cargo_test() {
     assert_eq!(cargo_args(repo.path()), [cargo_test], "{text}");
     assert!(
         text.contains("PASS: 1/1 claims proven, 4/4 tests passed"),
+        "{text}"
+    );
+}
+
+/// The four tests of [`NEXTEST_JUNIT`] in the JUnit files of two halves of them, as nextest's
+/// `--partition count:1/2` and `count:2/2` write them: the library's test and one of agents'
+/// in the first, the binary's and the other in the second.
+const FIRST_HALF_JUNIT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="2" failures="0" errors="0" time="1.2">
+  <testsuite name="proofkin" tests="1" disabled="0" errors="0" failures="0">
+    <testcase name="shares::tests::a_share_is_listed" classname="proofkin" time="0.120"/>
+  </testsuite>
+  <testsuite name="proofkin::agents" tests="1" disabled="0" errors="0" failures="0">
+    <testcase name="a_quick_one" classname="proofkin::agents" time="0.250"/>
+  </testsuite>
+</testsuites>
+"#;
+
+const SECOND_HALF_JUNIT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="2" failures="0" errors="0" time="38.6">
+  <testsuite name="proofkin::bin/proofkin" tests="1" disabled="0" errors="0" failures="0">
+    <testcase name="tests::parses_args" classname="proofkin::bin/proofkin" time="0.010"/>
+  </testsuite>
+  <testsuite name="proofkin::agents" tests="1" disabled="0" errors="0" failures="0">
+    <testcase name="a_slow_one" classname="proofkin::agents" time="38.500"/>
+  </testsuite>
+</testsuites>
+"#;
+
+/// `junit` with its test `name` failed, panicking as `thread '<name>' panicked`.
+fn failed_in(junit: &str, name: &str) -> String {
+    let start = junit
+        .find(&format!("<testcase name=\"{name}\""))
+        .unwrap_or_else(|| panic!("{name} in {junit}"));
+    let end = start + junit[start..].find("/>").unwrap();
+    format!(
+        "{}><failure type=\"test failure\">thread '{name}' panicked</failure></testcase>{}",
+        &junit[..end],
+        &junit[end + 2..]
+    )
+}
+
+/// The gates report.json lists, with whether each passed.
+fn gates(report: &serde_json::Value) -> Vec<(String, bool)> {
+    report["gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gate| {
+            let name = gate["gate"].as_str().unwrap().to_owned();
+            (name, gate["ok"].as_bool().unwrap())
+        })
+        .collect()
+}
+
+/// Issue #2059: as windows.yml's test-windows runs it, the gate matches the claims on both
+/// halves' JUnit files (`--test-output` once for each) as on one file with all the tests, and
+/// reports fmt and clippy, which ran in a job of their own, as its gates (`--gate`). A test
+/// that failed in the first half, or in the second, fails it with the test's id and output.
+#[test]
+fn the_claims_are_checked_on_both_halves_results_and_a_test_failed_in_either_half_fails_them() {
+    let args = [
+        "--no-gates",
+        "--gate",
+        "fmt=success",
+        "--gate",
+        "clippy=success",
+        "--test-output",
+        "half-1.xml",
+        "--test-output",
+        "half-2.xml",
+    ];
+    let halves = |first: &str, second: &str| {
+        vec![
+            ("evidence/claims.json", FOUR_TESTS_CLAIM.to_owned()),
+            ("half-1.xml", first.to_owned()),
+            ("half-2.xml", second.to_owned()),
+        ]
+    };
+    let run = |files: &[(&str, String)], args: &[&str]| {
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
+        gate_in(&files, args, None)
+    };
+    let Some((out, repo)) = run(&halves(FIRST_HALF_JUNIT, SECOND_HALF_JUNIT), &args) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("PASS: 1/1 claims proven, 4/4 tests passed"),
+        "{text}"
+    );
+    assert!(!text.contains("ORPHAN"), "{text}");
+    let passed = report(repo.path());
+    assert_eq!(
+        passed["meta"]["test_runner"],
+        "cargo-nextest (2 saved JUnit files)"
+    );
+    let all_passed = [("fmt", true), ("clippy", true), ("tests", true)];
+    assert_eq!(gates(&passed), all_passed.map(|(g, ok)| (g.to_owned(), ok)));
+    // The slowest tests of both halves.
+    assert_eq!(passed["slowest_tests"][0]["id"], "agents::a_slow_one");
+    assert_eq!(passed["slowest_tests"].as_array().unwrap().len(), 4);
+
+    for (first, second, failed, id) in [
+        (
+            failed_in(FIRST_HALF_JUNIT, "a_quick_one"),
+            SECOND_HALF_JUNIT.to_owned(),
+            "a_quick_one",
+            "agents::a_quick_one",
+        ),
+        (
+            FIRST_HALF_JUNIT.to_owned(),
+            failed_in(SECOND_HALF_JUNIT, "tests::parses_args"),
+            "tests::parses_args",
+            "bin::parses_args",
+        ),
+    ] {
+        let (out, repo) = run(&halves(&first, &second), &args).unwrap();
+        let text = stdout(&out);
+        assert!(!out.status.success(), "{text}");
+        assert!(
+            text.contains(&format!("TEST FAILED            {id}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("thread '{failed}' panicked")),
+            "{text}"
+        );
+        assert!(text.contains("3/4 tests passed"), "{text}");
+        let report = report(repo.path());
+        let failed_ids: Vec<&str> = report["failed_tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|test| test["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(failed_ids, [id]);
+        assert_eq!(gates(&report)[2], ("tests".to_owned(), false));
+    }
+
+    // clippy failed in its job: the gate fails, naming it.
+    let mut failing = args;
+    failing[4] = "clippy=failure";
+    let (out, repo) = run(&halves(FIRST_HALF_JUNIT, SECOND_HALF_JUNIT), &failing).unwrap();
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("GATE FAILED            clippy (it ran elsewhere: failure)"),
+        "{text}"
+    );
+    assert_eq!(gates(&report(repo.path()))[1], ("clippy".to_owned(), false));
+}
+
+/// Issue #2059: when a half of the tests left no results, as when its tests didn't build, or
+/// left a JUnit file cut short, the gate fails and names the file, in its output and in the
+/// report and summary, and still matches the claims on the other half's results.
+#[test]
+fn a_half_that_left_no_results_fails_the_claims_check_naming_its_file() {
+    let cut = &SECOND_HALF_JUNIT[..SECOND_HALF_JUNIT.len() / 2];
+    for second in [None, Some(cut)] {
+        let mut files = vec![
+            ("evidence/claims.json", FOUR_TESTS_CLAIM),
+            ("half-1.xml", FIRST_HALF_JUNIT),
+        ];
+        files.extend(second.map(|junit| ("half-2.xml", junit)));
+        let args = [
+            "--no-gates",
+            "--test-output",
+            "half-1.xml",
+            "--test-output",
+            "half-2.xml",
+        ];
+        let Some((out, repo)) = gate_in(&files, &args, None) else {
+            return;
+        };
+        let text = stdout(&out);
+        assert!(!out.status.success(), "{text}");
+        assert!(
+            text.contains("NO TEST RESULTS        half-2.xml: "),
+            "{text}"
+        );
+        // The first half's two tests passed; the claim lacks the other two.
+        assert!(
+            text.contains("FAIL: 0/1 claims proven, 2/2 tests passed"),
+            "{text}"
+        );
+        let report = report(repo.path());
+        assert_eq!(report["unread_test_outputs"][0]["file"], "half-2.xml");
+        assert_eq!(gates(&report), [("tests".to_owned(), false)]);
+        let summary = std::fs::read_to_string(repo.path().join("target/evidence/summary.md"))
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(
+            summary.contains("## Test results not read\n\n- `half-2.xml`: "),
+            "{summary}"
+        );
+    }
+}
+
+/// Issue #2059: `--partition` runs that part of the tests with nextest (its `--partition`),
+/// with the gate's profile, and matches no claims: it passes when that part's tests passed,
+/// and fails with the id of one that failed. Without nextest it runs nothing.
+#[test]
+fn the_gate_runs_one_part_of_the_tests_with_nextest_and_leaves_the_claims_to_every_parts_results() {
+    let args = ["--no-gates", "--partition", "count:1/2"];
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", FIRST_HALF_JUNIT),
+    ];
+    let Some((out, repo)) = gate_in(&files, &args, Some(true)) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(
+        cargo_args(repo.path()),
+        [
+            "nextest --version",
+            "nextest run --locked --no-fail-fast --profile evidence --color never \
+             --partition count:1/2",
+        ],
+        "{text}"
+    );
+    // The claim names two tests of the other half: no claim is matched on one half.
+    assert!(
+        text.contains("PASS: 2/2 tests passed in part count:1/2"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("claims proven") && !text.contains("ORPHAN"),
+        "{text}"
+    );
+    assert!(!repo.path().join("target/evidence/report.json").exists());
+
+    let failed = failed_in(FIRST_HALF_JUNIT, "a_quick_one");
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", failed.as_str()),
+    ];
+    let (out, _repo) = gate_in(&files, &args, Some(true)).unwrap();
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("TEST FAILED            agents::a_quick_one"),
+        "{text}"
+    );
+    assert!(
+        text.contains("FAIL: 1/2 tests passed in part count:1/2"),
+        "{text}"
+    );
+
+    let (out, repo) = gate_in(&files, &args, Some(false)).unwrap();
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    assert_eq!(cargo_args(repo.path()), ["nextest --version"], "{text}");
+    assert!(
+        text.contains("cargo-nextest, which isn't installed"),
         "{text}"
     );
 }

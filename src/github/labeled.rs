@@ -14,11 +14,17 @@
 //! jobs of other workflows that call it (`uses: ./.github/workflows/windows.yml`), which GitHub
 //! names `<job> / <its job>`: a later push runs it that way, as ci.yml runs windows.yml for a
 //! pull request labeled `windows`.
+//!
+//! GitHub adds the check run of a job that needs others only once they finished, as
+//! windows.yml's `test-windows` needs its two halves of the Windows tests (#2059). So a run of
+//! such a workflow, or of one that calls it, that hasn't finished holds the merge for a while
+//! after its check runs did: such a job may yet start (see [`LabeledState::settling`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::GithubCredentials;
@@ -153,6 +159,8 @@ pub(crate) struct LabeledRuns<'a> {
     workflows: &'a [LabeledWorkflow],
     /// The workflow file of each workflow run on the head, by the run's ID.
     runs: HashMap<u64, String>,
+    /// The workflow runs on the head that haven't finished, by their IDs.
+    unfinished: HashSet<u64>,
     host: &'a str,
     slug: &'a str,
 }
@@ -165,7 +173,7 @@ pub(crate) struct LabeledState<'a> {
     /// A cancelled one that no other run of its job on the head replaced (#1717): its name, as
     /// plain text. It neither passed nor failed: it gets no CI-fix round, and holds the merge.
     pub(crate) cancelled: Option<String>,
-    /// One hasn't finished.
+    /// One hasn't finished, or a job of theirs may yet start (see `settling`).
     pub(crate) pending: bool,
     /// The GitHub Actions jobs of those that haven't finished, where GitHub says when they
     /// started.
@@ -173,6 +181,12 @@ pub(crate) struct LabeledState<'a> {
     /// The workflows without a check run on the head that ran: none, or only skipped ones, as
     /// a workflow's jobs are for another label.
     pub(crate) missing: Vec<&'a LabeledWorkflow>,
+    /// A run of theirs on the head, or of a workflow that calls one, hasn't finished, though
+    /// each of its check runs that counts for them did, the last one at most
+    /// [`LABELED_CHECKS_WAIT`] ago (#2059): a job that needs those may yet start, and GitHub
+    /// adds its check run only then. It keeps them pending, and the boss waits for it as for a
+    /// check run that runs.
+    pub(crate) settling: bool,
 }
 
 impl<'a> LabeledRuns<'a> {
@@ -187,18 +201,24 @@ impl<'a> LabeledRuns<'a> {
         Self {
             workflows,
             runs: jobs::run_files(runs),
+            unfinished: unfinished_runs(runs),
             host,
             slug,
         }
     }
 
-    /// The workflow file of the workflow run on the head that check run `check` is a job of.
-    fn run_file(&self, check: &Value) -> Option<&String> {
+    /// The ID of the workflow run on the head that check run `check` is a job of.
+    fn run_of(&self, check: &Value) -> Option<u64> {
         if check["checkSuite"]["app"]["slug"] != "github-actions" {
             return None;
         }
         let (run, _) = actions_job(self.host, self.slug, check["detailsUrl"].as_str()?)?;
-        self.runs.get(&run.get())
+        Some(run.get())
+    }
+
+    /// The workflow file of the workflow run on the head that check run `check` is a job of.
+    fn run_file(&self, check: &Value) -> Option<&String> {
+        self.runs.get(&self.run_of(check)?)
     }
 
     /// The workflow that check run `check` (a node of the head's rollup) is a job of, if it is
@@ -242,14 +262,23 @@ impl<'a> LabeledRuns<'a> {
     /// What `checks`, the head's rollup nodes, say of them. A cancelled check run that another
     /// run of its job on the head replaced counts for nothing: that run counts instead (#1717).
     pub(crate) fn state(&self, checks: &[Value]) -> LabeledState<'a> {
+        self.state_at(checks, Utc::now())
+    }
+
+    /// [`Self::state`] as of `now`.
+    fn state_at(&self, checks: &[Value], now: DateTime<Utc>) -> LabeledState<'a> {
         let (mut failed, mut cancelled, mut pending, mut running) = (None, None, false, Vec::new());
         let mut ran = BTreeSet::new();
+        // Of each run that hasn't finished: whether one of its check runs that count still runs,
+        // and when the last of them finished.
+        let mut unfinished: HashMap<u64, (bool, Option<DateTime<Utc>>)> = HashMap::new();
         let replaced = jobs::replaced(checks, |check| self.job_of(check));
         for (check, replaced) in checks.iter().zip(replaced) {
             let Some(workflow) = self.workflow_of(check) else {
                 continue;
             };
-            match check_run_conclusion(check).as_deref() {
+            let conclusion = check_run_conclusion(check);
+            match conclusion.as_deref() {
                 // Its job didn't run for this event, as for another label.
                 Some("SKIPPED") => continue,
                 Some("SUCCESS" | "NEUTRAL") => {}
@@ -267,7 +296,24 @@ impl<'a> LabeledRuns<'a> {
                 }
             }
             ran.insert(workflow.path.as_str());
+            if let Some(run) = self
+                .run_of(check)
+                .filter(|run| self.unfinished.contains(run))
+            {
+                let (runs, last) = unfinished.entry(run).or_default();
+                if conclusion.is_none() {
+                    *runs = true;
+                } else {
+                    *last = (*last).max(completed_at(check));
+                }
+            }
         }
+        let settling = unfinished.values().any(|(runs, last)| {
+            !runs
+                && last.is_some_and(|last| {
+                    (now - last).to_std().unwrap_or_default() <= LABELED_CHECKS_WAIT
+                })
+        });
         let missing = self
             .workflows
             .iter()
@@ -276,11 +322,38 @@ impl<'a> LabeledRuns<'a> {
         LabeledState {
             failed,
             cancelled,
-            pending,
+            pending: pending || settling,
             running,
             missing,
+            settling,
         }
     }
+}
+
+/// The IDs of the workflow runs GitHub Actions lists in `runs` (its REST API's answer) that
+/// haven't finished: GitHub gives each a status other than `completed`.
+fn unfinished_runs(runs: &Value) -> HashSet<u64> {
+    runs["workflow_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|run| {
+            run["status"]
+                .as_str()
+                .is_some_and(|status| status != "completed")
+        })
+        .filter_map(|run| run["id"].as_u64())
+        .collect()
+}
+
+/// When check run `check` finished, as GitHub says (GraphQL's `completedAt`, REST's
+/// `completed_at`).
+fn completed_at(check: &Value) -> Option<DateTime<Utc>> {
+    let at = check["completedAt"]
+        .as_str()
+        .or_else(|| check["completed_at"].as_str())?;
+    let at = DateTime::parse_from_rfc3339(at).ok()?;
+    Some(at.with_timezone(&Utc))
 }
 
 impl LabeledState<'_> {
@@ -621,5 +694,78 @@ mod tests {
             failed.verdict(ChecksVerdict::Passed),
             ChecksVerdict::Failed("test-windows".into())
         );
+    }
+
+    /// Issue #2059: GitHub adds the check run of a job that needs others only once they
+    /// finished, as windows.yml's `test-windows` needs its two halves of the Windows tests. So
+    /// while a run of a workflow the labels start, or of a workflow that calls it, hasn't
+    /// finished, though its check runs that count did, they are pending and settling, for up to
+    /// LABELED_CHECKS_WAIT after the last one finished; then they pass. Once that job's check
+    /// run is there, it runs as any other. A finished run, and one whose check runs were all
+    /// skipped (as for another label), hold nothing.
+    #[test]
+    fn a_labeled_run_that_hasnt_finished_holds_its_passed_checks_while_a_job_needing_them_may_start()
+     {
+        let workflows = labeled_workflows(&labels(&["windows"]), &windows_workflows());
+        // Run 1 of ci.yml, run 3 of windows.yml for the label, run 5 of it for another label.
+        let listed = |status: &str| {
+            json!({ "workflow_runs": [
+                { "id": 1, "path": CI, "status": status },
+                { "id": 3, "path": WINDOWS, "status": status },
+                { "id": 5, "path": WINDOWS, "status": "in_progress" },
+            ] })
+        };
+        let finished = "2026-12-08T22:00:00Z";
+        let half = |name: &str, run: u64| {
+            let mut half = check(name, run, Some("SUCCESS"));
+            half["completedAt"] = json!(finished);
+            half
+        };
+        let at = |minutes: i64| {
+            DateTime::parse_from_rfc3339(finished)
+                .unwrap()
+                .with_timezone(&Utc)
+                + chrono::TimeDelta::minutes(minutes)
+        };
+        let test = check("test", 1, Some("SUCCESS"));
+        let own = vec![
+            test.clone(),
+            half("test-windows (half 1)", 3),
+            half("test-windows (half 2)", 3),
+        ];
+        let called = vec![
+            test.clone(),
+            half("windows / test-windows (half 1)", 1),
+            half("windows / test-windows (half 2)", 1),
+        ];
+        let running = listed("in_progress");
+        let runs = LabeledRuns::new(&workflows, &running, "github.com", "acme/app");
+        for checks in [&own, &called] {
+            let found = runs.state_at(checks, at(1));
+            assert!(found.settling && found.pending, "{checks:?}");
+            assert!(found.running.is_empty() && found.missing.is_empty());
+            assert_eq!(found.verdict(ChecksVerdict::Passed), ChecksVerdict::Pending);
+            // No job of theirs started in LABELED_CHECKS_WAIT: they pass.
+            let late = runs.state_at(checks, at(6));
+            assert!(!late.settling && !late.pending, "{checks:?}");
+            assert_eq!(late.verdict(ChecksVerdict::Passed), ChecksVerdict::Passed);
+        }
+        // test-windows started: it runs, as any other check run.
+        let mut started = own.clone();
+        started.push(check("test-windows", 3, None));
+        let found = runs.state_at(&started, at(1));
+        assert!(found.pending && !found.settling);
+        assert_eq!(found.running.len(), 1);
+        // Their runs finished; run 5, for another label, holds nothing with its skipped ones.
+        let done = listed("completed");
+        let runs = LabeledRuns::new(&workflows, &done, "github.com", "acme/app");
+        let found = runs.state_at(&own, at(1));
+        assert!(!found.settling && !found.pending);
+        assert_eq!(found.verdict(ChecksVerdict::Passed), ChecksVerdict::Passed);
+        let mut skipped = check("test-windows (half 1)", 5, Some("SKIPPED"));
+        skipped["completedAt"] = json!(finished);
+        let found = runs.state_at(&[test, skipped], at(1));
+        assert!(!found.settling && !found.pending);
+        assert_eq!(found.missing, [&workflows[0]]);
     }
 }

@@ -12,7 +12,7 @@
     {
       "id": "CI-SPEED-1120-2",
       "area": "evidence",
-      "claim": "Every CI job that installs Rust (ci.yml's test, windows.yml's test-windows) restores the dependency cache (Swatinem/rust-cache, keyed by Cargo.lock and the toolchain), saved only from main, and installs cargo-nextest before it runs the claims gate; the gate's nextest profile writes the JUnit file it reads (issue #1120).",
+      "claim": "Every CI job that installs Rust (ci.yml's test, windows.yml's fmt-clippy and its two halves of the tests, test-windows-half) restores the dependency cache (Swatinem/rust-cache, keyed by Cargo.lock and the toolchain) before it builds, saved only from main; the jobs that run the tests (ci.yml's test and windows.yml's halves) install cargo-nextest before they run them through the claims gate, and the gate's nextest profile writes the JUnit file it reads (issues #1120, #2059).",
       "tests": [
         "build_profiles::every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest"
       ]

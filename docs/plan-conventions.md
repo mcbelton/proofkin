@@ -257,8 +257,12 @@ the boss then waits for a check run from each workflow the labels start to pass 
 ready head before it merges it. It waits up to 5 minutes for one to appear. If none does,
 the step's card says so, for example *no check run from `windows.yml` (label `windows`)
 appeared on `abc1234` in 5 minutes: the boss merges without it*, and the boss merges once
-the other checks passed. A failed one gets a CI-fix round with its job's log, like any
-failed check ([Labels](../README.md#pull-request-labels) and
+the other checks passed. While a run of such a workflow hasn't finished, the boss waits for
+another check run of it to appear, for up to 5 minutes after its last one finished, as GitHub
+adds the check run of a job that needs others only once they finished: for `windows`, it
+waits for both halves of the Windows tests and then for `test-windows`, which checks the
+claims on their results (#2059). A check run from them that failed gets a CI-fix round with
+its job's log, like any failed check ([Labels](../README.md#pull-request-labels) and
 [the checks a label starts](../README.md#labeled-checks)).
 
 The line names at most 10 labels, each at most 50 characters, with no comma. On Azure Repos,

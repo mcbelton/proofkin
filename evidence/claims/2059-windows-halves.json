@@ -1,0 +1,56 @@
+{
+  "claims": [
+    {
+      "id": "WINDOWS-HALVES-2059-1",
+      "area": "evidence",
+      "claim": "windows.yml runs the Windows tests in two halves at once, wherever its one test job ran them (pushes to main, the nightly run, by hand, the `windows` label and ci.yml's call): a matrix job, test-windows (half 1) and test-windows (half 2), runs `scripts/evidence.py --no-gates --partition count:1/2` and `count:2/2` on Windows, with the gate's nextest profile and as many tests at once as before, runs both halves to the end though one fails, and uploads each half's nextest JUnit file as windows-tests-1 and windows-tests-2. fmt and clippy run once, in fmt-clippy, with the gate's commands, clippy though fmt failed. Each job asks only to read the repository, and has a concurrency group of its own, by the pull request (or commit, or for another label the run), so the jobs of one run never cancel each other (issue #2059).",
+      "tests": [
+        "build_profiles::the_windows_tests_run_in_two_halves_each_uploading_its_junit_and_fmt_and_clippy_run_once",
+        "build_profiles::a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci"
+      ]
+    },
+    {
+      "id": "WINDOWS-HALVES-2059-2",
+      "area": "evidence",
+      "claim": "windows.yml's test-windows, named as the one job that ran every Windows test, needs both halves and fmt-clippy and runs once they ran, passed or failed, but not when one was cancelled (as a later run for the pull request cancels them) or didn't run. On Windows, without building, it downloads both halves' JUnit files and runs the claims gate on them (`--test-output` once for each), with fmt and clippy's outcomes as its gates (`--gate`); it fails when a job it needs failed, keeps the one job's report, step summary (cut at 1000 KB) and evidence-report-windows artifact, which report-failure reads, and report-failure and close-failure-issue follow it (issue #2059).",
+      "tests": [
+        "build_profiles::test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran",
+        "build_profiles::a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do"
+      ]
+    },
+    {
+      "id": "WINDOWS-HALVES-2059-3",
+      "area": "evidence",
+      "claim": "The claims gate (scripts/evidence.py) takes `--test-output` more than once, for each part's saved results: it matches the claims on all of them as on one file with every test, with the slowest tests of all, and a test that failed in any part, the first or the second, fails it with a `TEST FAILED <id>` line, its output and report.json's failed_tests. `--gate NAME=RESULT` reports a gate that ran elsewhere, as fmt and clippy in a CI job of their own, which fails it unless RESULT is success. A part's file that is missing or cut short fails the gate's tests with a `NO TEST RESULTS <file>` line, report.json's unread_test_outputs, and a `Test results not read` section in report.md and summary.md, and the claims are matched on the other parts' results (issue #2059).",
+      "tests": [
+        "evidence::the_claims_are_checked_on_both_halves_results_and_a_test_failed_in_either_half_fails_them",
+        "evidence::a_half_that_left_no_results_fails_the_claims_check_naming_its_file"
+      ]
+    },
+    {
+      "id": "WINDOWS-HALVES-2059-4",
+      "area": "evidence",
+      "claim": "`scripts/evidence.py --partition SPEC` runs only that part of the tests, with `cargo nextest run --locked --no-fail-fast --profile evidence --color never --partition SPEC`, and matches no claims, as no part's results prove them all: it passes when that part's tests passed and fails naming a test that failed, writing no report. Without cargo-nextest it runs no tests and fails, saying so (issue #2059).",
+      "tests": [
+        "evidence::the_gate_runs_one_part_of_the_tests_with_nextest_and_leaves_the_claims_to_every_parts_results"
+      ]
+    },
+    {
+      "id": "WINDOWS-HALVES-2059-5",
+      "area": "pull-requests",
+      "claim": "GitHub adds the check run of a job that needs others only once they finished, as windows.yml's test-windows needs its two halves. So while a run of a workflow a pull request step's labels start, or of a workflow whose job calls it, hasn't finished, though its check runs that count did, the boss's check of the ready head holds them pending and waits, even past its wait for checks, for up to 5 minutes after the last one finished; once that job's check run appears it is waited for as any other, and after 5 minutes they pass. A finished run, and a run whose check runs were all skipped (as for another label), hold nothing (issue #2059).",
+      "tests": [
+        "lib::github::labeled::a_labeled_run_that_hasnt_finished_holds_its_passed_checks_while_a_job_needing_them_may_start"
+      ]
+    },
+    {
+      "id": "WINDOWS-HALVES-2059-6",
+      "area": "evidence",
+      "claim": "GitHub adds test-windows's check run only once both halves finished, so between the two every check on a pull request's head would have finished. On a pull request labeled `windows` (windows.yml's own run for the label, or ci.yml's call), windows.yml's wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub lists test-windows on the run, by its check run's name (test-windows, or `<calling job> / test-windows`), queued, running or finished: so a boss on a release before #2059, and a merge that reads only the head's checks (a merge-queue batch, or one without the step's peer), wait for test-windows too. It only lists the run's jobs (actions: read, which ci.yml's call grants), on Linux without the repository, with a concurrency group of its own; it needs nothing and nothing needs it, so on main, where it doesn't run, the failure issue's jobs still do; and it never fails: past 110 minutes, under its 120-minute limit, or when GitHub doesn't list the run's jobs within 60 s 10 times in a row, it ends with a warning (issue #2059).",
+      "tests": [
+        "build_profiles::a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run",
+        "build_profiles::a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci"
+      ]
+    }
+  ]
+}

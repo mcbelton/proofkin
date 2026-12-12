@@ -500,8 +500,20 @@ opened with the label gets them from windows.yml's own run for the label alone: 
 them as it opens, so the two runs don't cancel each other and leave a cancelled check.
 [.github/workflows/windows.yml](.github/workflows/windows.yml) runs them on its own on pushes
 to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
-a pull request (runs named **Windows tests: …**). Failures on `main` or in the nightly run
-open or update the issue **Windows CI is failing on main**, and the next pass on `main`
+a pull request (runs named **Windows tests: …**). Wherever the Windows tests run, `ci`'s call
+too, they run in two halves at once (#2059): `test-windows (half 1)` and
+`test-windows (half 2)` each run half of every test binary's tests (nextest's
+`--partition count:1/2` and `count:2/2`), and fmt and clippy run once, in `fmt-clippy`. Then
+the `test-windows` job checks the claims on both halves' JUnit results, with the same report,
+step summary and `evidence-report-windows` artifact as the one job that ran them all before,
+so a check named `test-windows` still stands for all of them. GitHub adds its check run only
+once both halves finished, so on a pull request `wait-for-test-windows` keeps a check of the
+run in progress until `test-windows` is on it: a boss on an earlier release, or a merge that
+reads only the head's checks, never finds them all passed in between. The boss waits for both
+halves and then for `test-windows` before it merges a pull request its step labeled `windows`
+([the checks a label starts](#labeled-checks)). windows.yml's `report-failure` and
+`close-failure-issue` jobs follow `test-windows`: a failure on `main` or in the nightly run
+opens or updates the issue **Windows CI is failing on main**, and the next pass on `main`
 closes it with a comment linking that run and its commit. In the same way, a failure of
 `ci`'s tests or image on `main` opens or updates **CI is failing on main**, with the failing
 tests, and the next pass closes it. Each of these issues, and the UX check's ([The UX
@@ -4824,8 +4836,19 @@ ship after ok pr @alice:shop
     as windows.yml's own `test-windows` replaces `ci`'s cancelled `windows / test-windows`;
     until one does, it holds the merge, and the step re-runs its job once
     ([cancelled checks](docs/cancelled-checks.md)).
+  - **Until its run finishes** (#2059). GitHub adds the check run of a job that needs others
+    only once they finished, as windows.yml's `test-windows` needs `fmt-clippy` and the two
+    halves of the Windows tests, `test-windows (half 1)` and `test-windows (half 2)`. So
+    while a run of such a workflow, or of the workflow that calls it, hasn't finished, the
+    boss waits for another check run to appear, for up to 5 minutes after its last one
+    finished, and then for it to finish, as for any other: for `windows`, it waits for both
+    halves and then for `test-windows` before it merges. windows.yml also keeps a check
+    running until `test-windows` starts (`wait-for-test-windows`), so a boss on an earlier
+    release waits for it too.
   - A pull request the boss merges in a merge-queue batch, or without its peer, isn't held
-    for a check run that hasn't appeared yet; one in progress or failed still holds it.
+    for a check run that hasn't appeared yet, nor while its run hasn't finished; one in
+    progress or failed still holds it, as `wait-for-test-windows` does until `test-windows`
+    starts.
 - The step then waits until the pull request is merged (done) or closed without being
   merged (failed), asking GitHub every minute. Its card links the pull request while it
   waits, and on a tracked run its issue is **In review**. Branch protection still
@@ -13404,7 +13427,13 @@ and git merges without a conflict) fail it with a `DUPLICATE CLAIM ID` line for 
 the id, its file and the start of the claim, and a claim with a missing or empty id fails it
 with `CLAIM WITHOUT ID`; renumber one and run it again. `python scripts/evidence.py --ids-only`
 runs only that check, and `--test-output FILE` matches the claims against a saved
-`cargo test` output, or a JUnit file of cargo-nextest, instead of running the tests. Where
+`cargo test` output, or a JUnit file of cargo-nextest, instead of running the tests. Given
+once for each part of the tests' results, it matches the claims on all of them: a test that
+failed in any part failed, and a file it can't read (missing, or a JUnit file cut short) fails
+the tests with a `NO TEST RESULTS` line naming it (`unread_test_outputs` in `report.json`).
+`--partition count:1/2` runs only that part of the tests, with nextest's `--partition`, and
+matches no claims, as no part's results prove them all; `--gate NAME=RESULT` reports a gate
+that ran elsewhere, which passed only if `RESULT` is `success` (#2059). Where
 [cargo-nextest](https://nexte.st/) is installed, as in CI, the harness runs the tests with it
 (each test in a process of its own, the test files in parallel; a test still running after 5
 minutes is ended and fails) and reads its results under
@@ -13413,12 +13442,14 @@ the 10 slowest tests (**Slowest tests**; `slowest_tests` in `report.json`) when 
 timed them. When
 a test fails, the output also lists each failed test as `TEST FAILED` with its id and
 the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
-log), and `report.json` (`failed_tests`) and `report.md` list them too. The Linux and Windows CI
-workflows keep the whole report as the `evidence-report` or `evidence-report-windows`
-artifact, respectively, and put `summary.md` on the run's summary page: the gates, the claims
-counted by status with only the unproven ones in full, the failed and 10 slowest tests and
-how many tests prove no claim. The whole report no longer fits GitHub's 1024 KB limit for a
-step summary, so the workflows cut `summary.md` at 1000 KB too, with a note saying so.
+log), and `report.json` (`failed_tests`) and `report.md` list them too. CI keeps the whole
+report as an artifact and puts `summary.md` on the run's summary page: ci.yml's `test` job as
+`evidence-report`, and windows.yml's `test-windows` job as `evidence-report-windows`, made
+from both halves of the Windows tests' JUnit files (`--test-output` once for each) with
+`fmt-clippy`'s results as its fmt and clippy gates (`--gate`). The summary has the gates, the
+claims counted by status with only the unproven ones in full, the failed and 10 slowest tests
+and how many tests prove no claim. The whole report no longer fits GitHub's 1024 KB limit for
+a step summary, so the workflows cut `summary.md` at 1000 KB too, with a note saying so.
 
 Workflow for a change:
 
