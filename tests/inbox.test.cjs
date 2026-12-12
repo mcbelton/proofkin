@@ -1,0 +1,499 @@
+// Cases for the Inbox in the web UI (ui/inbox.js, #2192), run by tests/ui.rs. The Tasks pane's
+// Inbox panel, the GitHub card and the Inbox settings dialog load from ui/index.html on the small
+// fake page of tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an API
+// that records each request and answers as the agent's GET /api/inbox, POST
+// /api/inbox/requests/{id}/{ignore,retriage,grade}, GET and PUT /api/inbox/repos would.
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { Element, Node, document, body, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp, statement } = require("./app-loader.cjs");
+
+const ui = path.join(__dirname, "..", "ui");
+const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
+const index = read("index.html");
+
+mount(index, "section", 'id="inbox-panel"');
+mount(index, "section", 'class="card" aria-labelledby="github-h"');
+mount(index, "dialog", 'id="inbox-repo-dialog"');
+
+// ---------- the API ----------
+const requests = [];
+let answer = () => assert.fail("no request was expected");
+async function api(p, options = {}) {
+  const method = options.method ?? "GET";
+  requests.push(`${method} ${p}${options.body ? ` ${options.body}` : ""}`);
+  const { status = 200, body: answered } = await answer(`${method} ${p}`, options.body ? JSON.parse(options.body) : null);
+  if (status >= 400) throw Object.assign(new Error(answered.error), { status, body: answered });
+  return JSON.parse(JSON.stringify(answered));
+}
+
+const toasts = [];
+const sandbox = Object.assign(loadApp({}, statement("let github =")), {
+  document, Node, HTMLElement: Element, console, api,
+  toast: (text, kind) => toasts.push({ text, kind }),
+  stamp: (ms) => `at ${ms}`,
+  repoSkillLabel: () => "Learn this repository",
+});
+vm.runInContext(read("inbox.js"), sandbox, { filename: "inbox.js" });
+vm.runInContext('initInbox(); guardDialog($("#inbox-repo-dialog"));', sandbox);
+const S = vm.runInContext("({ loadInbox, loadGithub, inboxState })", sandbox);
+
+// ---------- helpers ----------
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const words = (node) => node.textContent.replace(/\s+/g, " ").trim();
+const panel = $("#inbox-panel");
+const rows = () => $("#inbox-list").querySelectorAll("li.inbox-request");
+const ignoredRows = () => $("#inbox-ignored-list").querySelectorAll("li.inbox-request");
+const rowOf = (id) => panel.querySelector(`[data-request="${id}"]`);
+const title = (li) => words(li.querySelector(".task-title"));
+const chip = (li) => words(li.querySelector(".status"));
+const lines = (li) => li.querySelectorAll("p").filter((p) => p.textContent).map(words);
+const actions = (li) => li.querySelector(".task-actions").children.map(words);
+const control = (li, key) => li.querySelector(`[data-inbox-focus="${key}"]`);
+const deferred = () => {
+  let release;
+  const answered = new Promise((resolve) => { release = resolve; });
+  answer = () => answered;
+  return (value) => release(value);
+};
+
+const triage = (more) => ({
+  verdict: "act", kind: null, repo: "github.com/acme/app", missing: [], confidence: 80, summary: "", why: "",
+  at_ms: 5000, model: null, by: "rules", current: true, ...more,
+});
+const place = (more) => ({ source: "github", source_name: "GitHub", where: "github.com/acme/app", link: null, at_ms: 4000, ...more });
+const review = {
+  id: "a1b2c3d4", state: "waiting", revision: 2, asked_ms: 9000,
+  headline: "Review the passkey sign-in <b>before</b> Friday", from: "Bob Example", item_count: 2,
+  places: [
+    place({ source: "mail", source_name: "mail", where: "Inbox", at_ms: 8000 }),
+    place({ link: "https://github.com/acme/app/pull/12", at_ms: 9000 }),
+  ],
+  link: "https://github.com/acme/app/pull/12", refs: ["github.com/acme/app#12"], account: "github.com/acme/app",
+  triage: triage({ why: "Bob asks you to review pull request 12.", missing: ["which branch"], by: "model", model: "copilot gpt-5" }),
+  graded: null, grades: [],
+};
+const question = {
+  id: "b2c3d4e5", state: "waiting", revision: 1, asked_ms: 7000,
+  headline: "Can the login page ship this week?", from: "Ana Example", item_count: 1,
+  places: [place({ source: "teams", source_name: "Teams", where: "19:design@thread.v2", link: "javascript:alert(1)", at_ms: 7000 })],
+  link: null, refs: [], account: null, triage: triage({ repo: null, confidence: 60, why: "A question about a date." }),
+  graded: null, grades: [],
+};
+const notice = {
+  id: "c3d4e5f6", state: "triaged", revision: 1, asked_ms: 6000,
+  headline: "The release notes are out", from: "Cy Example", item_count: 1,
+  places: [place({ source: "mail", source_name: "mail", where: "Inbox", at_ms: 6000 })],
+  link: null, refs: [], account: null, triage: triage({ verdict: "fyi", repo: null, confidence: 90, why: "For your information only." }),
+  graded: { at_ms: 6500, revision: 1, verdict: "fyi", kind: null, repo: null, kind_right: true, repo_right: false },
+  grades: [],
+};
+const fresh = {
+  id: "d4e5f6a7", state: "new", revision: 1, asked_ms: 8500, headline: "", from: null, item_count: 1,
+  places: [place({ at_ms: 8500 })], link: null, refs: [], account: null, triage: null, graded: null, grades: [],
+};
+const newsletter = {
+  id: "e5f6a7b8", state: "ignored", revision: 1, asked_ms: 9500, headline: "Weekly digest", from: "News", item_count: 1,
+  places: [place({ source: "mail", source_name: "mail", where: "Inbox", at_ms: 9500 })], link: null, refs: [], account: null,
+  triage: triage({ verdict: "none", repo: null, why: "A newsletter." }), graded: null, grades: [],
+};
+const tallies = { fyi: { graded: 1, kind_right: 1, repo_right: 0, right: 0 } };
+const inbox = (more = {}) => ({
+  on: true, requests: [review, question, notice, fresh, newsletter],
+  counts: { waiting: 2, new: 1, triaged: 1, ignored: 1 }, tallies, ...more,
+});
+const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies });
+
+const linked = {
+  name: "app", slug: "acme/app", host: "github.com", branch: "main", branches: [], skill: null, skill_draft: null, no_ci: false,
+};
+const github = { account: { user: "ada", host: "github.com" }, accounts: [], repos: [linked], serving: true, copilot_review: false, flow: null };
+const appSettings = {
+  host: "github.com", slug: "acme/app", name: "github.com/acme/app", connected: true, on: true, work: true,
+  description: "The web app: sign-in and accounts", work_items: null, uses: { kind: "github", repo: "acme/app" },
+  channels: [{ team: "Platform", team_id: "t-1", channel: "General", channel_id: "c-1" }], keywords: ["passkey", "login"],
+};
+const webSettings = {
+  host: "dev.azure.com", slug: "acme-org/Web/web", name: "dev.azure.com/acme-org/Web/web", connected: true, on: false, work: false,
+  description: "", work_items: { kind: "azure-boards", organization: "acme-org", project: "Web", area_paths: ["Web\\Sign-in"] },
+  uses: { kind: "azure-boards", organization: "acme-org", project: "Web", area_paths: ["Web\\Sign-in"] }, channels: [], keywords: [],
+};
+const goneSettings = {
+  host: "github.com", slug: "acme/old", name: "github.com/acme/old", connected: false, on: true, work: false,
+  description: "", work_items: null, uses: { kind: "github", repo: "acme/old" }, channels: [], keywords: [],
+};
+
+(async () => {
+  // Before it loads, and with no Inbox, the panel is hidden.
+  assert.equal(panel.hidden, true);
+
+  // ---------- the panel ----------
+  answer = () => ({ body: inbox() });
+  await S.loadInbox();
+  assert.deepEqual(requests.splice(0), ["GET /api/inbox"]);
+  assert.equal(panel.hidden, false);
+  assert.equal(words($("#inbox-h")), "Inbox");
+  assert.equal(words($("#inbox-count")), "2 waiting");
+  assert.equal($("#inbox-off").hidden, true);
+  assert.equal($("#inbox-empty").hidden, true);
+  assert.equal($("#inbox-error").getAttribute("role"), "alert");
+  assert.match(words(panel.querySelector("p.muted")), /Nothing here acts on a request: you can ignore it, have it triaged again, open it where it was asked, or grade its triage\./);
+
+  // Those waiting first, then the one not triaged yet, then the rest, each asked last first;
+  // the ignored ones folded apart, saying how many.
+  assert.deepEqual(rows().map((li) => li.dataset.request), ["a1b2c3d4", "b2c3d4e5", "d4e5f6a7", "c3d4e5f6"]);
+  assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8"]);
+  assert.equal($("#inbox-ignored").hidden, false);
+  assert.equal($("#inbox-ignored").open, false);
+  assert.equal(words($("#inbox-ignored-summary")), "Ignored (1)");
+  assert.deepEqual(rows().map(chip), ["Waits for you", "Waits for you", "Not triaged yet", "Triaged"]);
+  assert.equal(rows()[0].querySelector(".status").getAttribute("data-wait"), "person");
+
+  // A request: what it is about, as plain text; who asked, where and when; its triage and why,
+  // what is missing, and the owner's grade.
+  const [first, second, third, fourth] = rows();
+  assert.equal(title(first), "Review the passkey sign-in <b>before</b> Friday");
+  assert.deepEqual(panel.querySelectorAll("b"), [], "no markup from what people wrote");
+  assert.equal(first.getAttribute("aria-labelledby"), "inbox-a1b2c3d4-title");
+  assert.deepEqual(lines(first), [
+    "From Bob Example · GitHub in github.com/acme/app · at 9000 · 2 messages",
+    "Triage: needs action in github.com/acme/app. 80% sure, by copilot gpt-5, at 5000.",
+    "Why: Bob asks you to review pull request 12.",
+    "Missing: which branch",
+    "Not graded yet.",
+  ]);
+  // Asked in two places, each with when, and a link to it where it has one.
+  const places = first.querySelector("details.inbox-places");
+  assert.equal(words(places.querySelector("summary")), "Asked in 2 places");
+  assert.deepEqual(places.querySelectorAll("li").map(words), [
+    "mail in Inbox, at 8000",
+    "GitHub in github.com/acme/app, at 9000 Open",
+  ]);
+  // Open goes to its source in a new tab, and says so.
+  const open = control(first, "open");
+  assert.equal(open.localName, "a");
+  assert.equal(open.getAttribute("href"), "https://github.com/acme/app/pull/12");
+  assert.equal(open.getAttribute("target"), "_blank");
+  assert.equal(open.getAttribute("rel"), "noopener");
+  assert.equal(open.getAttribute("aria-label"), "Open it in GitHub (opens a new tab)");
+  // Nothing acts: Open, Ignore, Triage again and Grade… are all a request offers.
+  assert.deepEqual(actions(first), ["Open", "Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(actions(second), ["Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(actions(third), ["Ignore", "Triage again"], "no grade before a triage");
+  assert.deepEqual(actions(ignoredRows()[0]), ["Triage again", "Grade…"]);
+  for (const li of [...rows(), ...ignoredRows()]) {
+    for (const button of li.querySelectorAll("button")) assert.equal(button.getAttribute("aria-describedby"), `${li.getAttribute("aria-labelledby")}`);
+  }
+  // A link that isn't https isn't one.
+  assert.deepEqual($("#inbox-list").querySelectorAll("a").map((a) => a.getAttribute("href")),
+    ["https://github.com/acme/app/pull/12", "https://github.com/acme/app/pull/12"]);
+  assert.deepEqual(lines(second), [
+    "From Ana Example · Teams in 19:design@thread.v2 · at 7000",
+    "Triage: needs action. 60% sure, by Proofkin's rules, at 5000.",
+    "Why: A question about a date.",
+    "Not graded yet.",
+  ]);
+  assert.equal(title(third), "No subject");
+  assert.deepEqual(lines(third), ["GitHub in github.com/acme/app · at 8500", "Not triaged yet: the agent triages it at its next look."]);
+  assert.deepEqual(lines(fourth).slice(1), [
+    "Triage: for your information. 90% sure, by Proofkin's rules, at 5000.",
+    "Why: For your information only.",
+    "Your grade: kind right, repository wrong.",
+  ]);
+  // How often triage was right, per kind.
+  assert.deepEqual($("#inbox-tallies").children.map(words), [
+    "For your information: right 0% of the time, 0 of 1 (kind 1 of 1, repository 0 of 1)",
+  ]);
+
+  // A refresh that changes nothing draws nothing: focus and the rows stay.
+  const before = rows()[0];
+  await S.loadInbox();
+  requests.length = 0;
+  assert.equal(rows()[0], before);
+
+  // ---------- ignore ----------
+  // Ignore says so while it waits, disabled, then the request goes with the ignored ones;
+  // focus, on a row the fold now hides, goes to the panel's heading.
+  control(second, "ignore").focus();
+  let release = deferred();
+  let clicked = fire(control(second, "ignore"), "click");
+  await tick();
+  assert.deepEqual(requests.splice(0), ["POST /api/inbox/requests/b2c3d4e5/ignore"]);
+  assert.equal(words(control(rowOf("b2c3d4e5"), "ignore")), "Ignoring…");
+  assert.equal(control(rowOf("b2c3d4e5"), "ignore").disabled, true);
+  release({ body: changed(question, { state: "ignored" }) });
+  await clicked;
+  assert.deepEqual(rows().map((li) => li.dataset.request), ["a1b2c3d4", "d4e5f6a7", "c3d4e5f6"]);
+  assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8", "b2c3d4e5"]);
+  assert.equal(words($("#inbox-ignored-summary")), "Ignored (2)");
+  assert.equal(words($("#inbox-count")), "1 waiting");
+  assert.equal(document.activeElement, $("#inbox-h"));
+
+  // A refusal shows on its row, in the agent's words.
+  answer = () => ({ status: 404, body: { error: "there is no request \"a1b2c3d4\" in the Inbox", field: "id" } });
+  await fire(control(rowOf("a1b2c3d4"), "ignore"), "click");
+  requests.length = 0;
+  assert.equal(words($("#inbox-a1b2c3d4-error")), "there is no request \"a1b2c3d4\" in the Inbox");
+  assert.equal(rowOf("a1b2c3d4").dataset.request, "a1b2c3d4");
+  assert.equal(words(control(rowOf("a1b2c3d4"), "ignore")), "Ignore");
+
+  // ---------- triage again ----------
+  // An ignored request, shown, is triaged again: it leaves the ignored ones, and focus, which
+  // left its button while it was disabled, goes back to it.
+  $("#inbox-ignored").open = true;
+  await fire($("#inbox-ignored"), "toggle");
+  control(rowOf("b2c3d4e5"), "retriage").focus();
+  release = deferred();
+  clicked = fire(control(rowOf("b2c3d4e5"), "retriage"), "click");
+  await tick();
+  assert.deepEqual(requests.splice(0), ["POST /api/inbox/requests/b2c3d4e5/retriage"]);
+  assert.equal(words(control(rowOf("b2c3d4e5"), "retriage")), "Asking…");
+  release({ body: changed(question, { state: "new" }) });
+  await clicked;
+  assert.equal(chip(rowOf("b2c3d4e5")), "To triage again");
+  assert.ok($("#inbox-list").contains(rowOf("b2c3d4e5")));
+  assert.equal(document.activeElement, control(rowOf("b2c3d4e5"), "retriage"));
+  assert.equal($("#inbox-ignored").open, true, "the fold stays as the owner left it");
+
+  // ---------- grade ----------
+  // Grade… opens its form under the request: was its kind right, and its repository?
+  const grade = () => control(rowOf("a1b2c3d4"), "grade");
+  await fire(grade(), "click");
+  const form = $("#inbox-a1b2c3d4-grade");
+  assert.ok(rowOf("a1b2c3d4").contains(form));
+  assert.equal(grade().getAttribute("aria-expanded"), "true");
+  assert.equal(grade().getAttribute("aria-controls"), "inbox-a1b2c3d4-grade");
+  assert.deepEqual(form.querySelectorAll("legend").map(words), ["Its kind: needs action", "Its repository: github.com/acme/app"]);
+  assert.deepEqual(form.querySelectorAll("label").map(words), ["Right", "Wrong", "Right", "Wrong"]);
+  assert.equal(document.activeElement, $("#inbox-a1b2c3d4-kind-right"));
+  assert.deepEqual(form.querySelector(".form-actions").children.map(words), ["Cancel", "Save grade"]);
+  assert.match(form.querySelector('button[type="submit"]').className, /\bprimary\b/);
+  // Both are asked for: one missing is said inline, and nothing is sent.
+  $("#inbox-a1b2c3d4-kind-right").checked = true;
+  await fire($("#inbox-a1b2c3d4-kind-right"), "change");
+  await fire($("#inbox-a1b2c3d4-grade"), "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-a1b2c3d4-grade-error")), "Say whether its repository was right.");
+  assert.equal(document.activeElement, $("#inbox-a1b2c3d4-repo-right"));
+  assert.equal($("#inbox-a1b2c3d4-kind-right").checked, true, "what was picked stays");
+  // Saved: it says so meanwhile; a refusal shows in the form, keeping the choices.
+  $("#inbox-a1b2c3d4-repo-wrong").checked = true;
+  await fire($("#inbox-a1b2c3d4-repo-wrong"), "change");
+  release = deferred();
+  let submitted = fire($("#inbox-a1b2c3d4-grade"), "submit");
+  await tick();
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/requests/a1b2c3d4/grade {"kind_right":true,"repo_right":false}']);
+  const saving = $("#inbox-a1b2c3d4-grade").querySelector('button[type="submit"]');
+  assert.equal(words(saving), "Saving…");
+  assert.equal(saving.disabled, true);
+  release({ status: 400, body: { error: "request \"a1b2c3d4\" has no triage to grade", field: "id" } });
+  await submitted;
+  assert.equal(words($("#inbox-a1b2c3d4-grade-error")), "request \"a1b2c3d4\" has no triage to grade");
+  assert.equal($("#inbox-a1b2c3d4-kind-right").checked, true);
+  assert.equal($("#inbox-a1b2c3d4-repo-wrong").checked, true);
+  assert.equal(words($("#inbox-a1b2c3d4-grade").querySelector('button[type="submit"]')), "Save grade");
+  // Saved, the form closes, the grade shows, and so does how often triage was right.
+  const graded = { at_ms: 9900, revision: 2, verdict: "act", kind: null, repo: "github.com/acme/app", kind_right: true, repo_right: false };
+  answer = () => ({ body: { ...changed(review, { graded }), tallies: { ...tallies, act: { graded: 1, kind_right: 1, repo_right: 0, right: 0 } } } });
+  await fire($("#inbox-a1b2c3d4-grade"), "submit");
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/requests/a1b2c3d4/grade {"kind_right":true,"repo_right":false}']);
+  assert.equal($("#inbox-a1b2c3d4-grade"), null);
+  assert.ok(lines(rowOf("a1b2c3d4")).includes("Your grade: kind right, repository wrong."));
+  assert.equal(grade().getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, grade());
+  assert.deepEqual($("#inbox-tallies").children.map(words), [
+    "Needs action, no kind named: right 0% of the time, 0 of 1 (kind 1 of 1, repository 0 of 1)",
+    "For your information: right 0% of the time, 0 of 1 (kind 1 of 1, repository 0 of 1)",
+  ]);
+  // Grade… again opens the form with that grade; Cancel closes it, sending nothing.
+  await fire(grade(), "click");
+  assert.equal($("#inbox-a1b2c3d4-kind-right").checked, true);
+  assert.equal($("#inbox-a1b2c3d4-repo-wrong").checked, true);
+  await fire($("#inbox-a1b2c3d4-grade").querySelector(".form-actions").children[0], "click");
+  assert.equal($("#inbox-a1b2c3d4-grade"), null);
+  assert.equal(document.activeElement, grade());
+  assert.deepEqual(requests, []);
+
+  // ---------- its states ----------
+  // Off, with requests: it says nothing new comes in, and where to turn it on.
+  answer = () => ({ body: inbox({ on: false }) });
+  await S.loadInbox();
+  assert.equal(panel.hidden, false);
+  assert.equal($("#inbox-off").hidden, false);
+  assert.equal($("#inbox-off").querySelector("a").getAttribute("href"), "#settings/github");
+  // On, and empty: it says what fills it.
+  answer = () => ({ body: inbox({ requests: [], counts: {}, tallies: {} }) });
+  await S.loadInbox();
+  assert.equal(panel.hidden, false);
+  assert.equal($("#inbox-empty").hidden, false);
+  assert.equal($("#inbox-ignored").hidden, true);
+  assert.equal(words($("#inbox-tallies")), "No grades yet. Grade a request's triage to see how often it is right, per kind.");
+  // Off and empty: hidden.
+  answer = () => ({ body: inbox({ on: false, requests: [], counts: {}, tallies: {} }) });
+  await S.loadInbox();
+  assert.equal(panel.hidden, true);
+  // A load that fails shows why, in the agent's words.
+  answer = () => ({ status: 500, body: { error: "parsing inbox/requests.json: expected value" } });
+  await S.loadInbox();
+  assert.equal(panel.hidden, false);
+  assert.equal(words($("#inbox-error")), "The Inbox can't be read: parsing inbox/requests.json: expected value");
+  // A digital worker has no Inbox: hidden, saying nothing.
+  answer = () => ({ status: 403, body: { error: "'helper' is a digital worker of 'ada': the Inbox is its owner's alone" } });
+  await S.loadInbox();
+  assert.equal(panel.hidden, true);
+  requests.length = 0;
+  assert.deepEqual(toasts, []);
+
+  // ---------- each connected repository's row ----------
+  answer = (call) => (call === "GET /api/github" ? { body: github } : { body: { repos: [appSettings, webSettings, goneSettings] } });
+  await S.loadGithub();
+  await tick();
+  assert.deepEqual(requests.splice(0), ["GET /api/github", "GET /api/inbox/repos"]);
+  const row = $("#github .repo");
+  const part = row.querySelector(".repo-inbox");
+  assert.equal(part.hidden, false);
+  assert.equal(words(part.querySelector("p")),
+    "Inbox: on · a work repository · “The web app: sign-in and accounts” · work items: issues of acme/app (its own) · Teams channels: Platform/General · keywords: passkey, login");
+  const settings = () => $('#github [data-inbox-settings="github.com/acme/app"]');
+  assert.equal(words(settings()), "Inbox settings");
+  assert.equal(settings().getAttribute("aria-label"), "Inbox settings of github.com/acme/app");
+  // Connected repositories without a folder here get rows of their own; one no longer connected
+  // shows what it kept, and can't change.
+  const others = $("#inbox-other-repos").querySelectorAll("[data-inbox-row]");
+  assert.deepEqual(others.map((r) => r.dataset.inboxRow), ["dev.azure.com/acme-org/Web/web", "github.com/acme/old"]);
+  assert.equal(words(others[0].querySelector(".repo-inbox p")),
+    "Inbox: off · work items: Azure Boards acme-org/Web, area paths Web\\Sign-in");
+  assert.equal(words(others[1].querySelector(".repo-inbox p")),
+    "Inbox: on · not connected any more, so it isn't the Inbox's · work items: issues of acme/old (its own)");
+  assert.equal(words(others[1].querySelector(".badge")), "Not connected");
+  assert.equal(others[1].querySelector("button"), null);
+
+  // ---------- the settings dialog ----------
+  const dialog = $("#inbox-repo-dialog");
+  await fire(settings(), "click");
+  assert.ok(dialog.open);
+  assert.equal(words($("#inbox-repo-h")), "Inbox settings of github.com/acme/app");
+  assert.equal(document.activeElement, $("#inbox-repo-on"));
+  assert.equal($("#inbox-repo-on").checked, true);
+  assert.equal($("#inbox-repo-work").checked, true);
+  assert.equal($("#inbox-repo-description").value, "The web app: sign-in and accounts");
+  assert.equal($("#inbox-repo-keywords").value, "passkey, login");
+  assert.equal($("#inbox-repo-items-own").checked, true);
+  assert.equal(words($("#inbox-repo-items-own-text")), "Its own: issues of acme/app");
+  assert.equal($("#inbox-repo-azure-fields").hidden, true);
+  assert.equal($("#inbox-repo-github-fields").hidden, true);
+  const channels = () => $("#inbox-repo-channels").children;
+  assert.deepEqual(channels().map((c) => c.querySelectorAll("input").map((i) => i.value)), [["Platform", "General"]]);
+  assert.equal($("#inbox-repo-error").getAttribute("role"), "alert");
+  assert.deepEqual(dialog.querySelector(".dialog-actions").children.map(words), ["Cancel", "Save changes"]);
+  // Escape closes it, back to the button.
+  await fire(dialog, "keydown", { key: "Escape" });
+  assert.equal(dialog.open, false);
+  assert.equal(document.activeElement, settings());
+
+  // Azure Boards: its organization and project are asked for, said inline.
+  await fire(settings(), "click");
+  $("#inbox-repo-items-own").checked = false;
+  $("#inbox-repo-items-azure").checked = true;
+  await fire($("#inbox-repo-items-azure"), "change");
+  assert.equal($("#inbox-repo-azure-fields").hidden, false);
+  $("#inbox-repo-organization").value = "acme-org";
+  $("#inbox-repo-project").value = " ";
+  await fire($("#inbox-repo-form"), "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-repo-error")), "Name the Azure Boards project of its work items.");
+  assert.equal($("#inbox-repo-project").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, $("#inbox-repo-project"));
+  // A GitHub repository is owner/repo.
+  $("#inbox-repo-items-azure").checked = false;
+  $("#inbox-repo-items-github").checked = true;
+  await fire($("#inbox-repo-items-github"), "change");
+  assert.equal($("#inbox-repo-azure-fields").hidden, true);
+  assert.equal($("#inbox-repo-github-fields").hidden, false);
+  $("#inbox-repo-github").value = "acme";
+  await fire($("#inbox-repo-form"), "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-repo-error")), "Name the GitHub repository of its issues as owner/repo.");
+  $("#inbox-repo-github").value = "acme/tracker";
+  // A channel added needs its name; one kept keeps its IDs while unchanged, an empty row goes.
+  await fire($("#inbox-repo-add-channel"), "click");
+  assert.equal(channels().length, 2);
+  assert.equal(document.activeElement, channels()[1].querySelector("input"));
+  channels()[1].querySelectorAll("input")[0].value = "Support";
+  await fire($("#inbox-repo-form"), "submit");
+  assert.equal(words($("#inbox-repo-error")), "Name the channel, or remove its row.");
+  assert.equal(document.activeElement, channels()[1].querySelectorAll("input")[1]);
+  channels()[1].querySelectorAll("input")[1].value = "Sign-in";
+  await fire($("#inbox-repo-add-channel"), "click");
+  // Remove takes a row off, focus to Add a channel.
+  await fire($("#inbox-repo-add-channel"), "click");
+  await fire(channels()[3].querySelector("button"), "click");
+  assert.equal(channels().length, 3);
+  assert.equal(document.activeElement, $("#inbox-repo-add-channel"));
+  $("#inbox-repo-on").checked = false;
+  $("#inbox-repo-description").value = "  The web app  ";
+  $("#inbox-repo-keywords").value = "passkey, , sign-in ";
+  // Saving says so meanwhile; a refusal shows inline in the agent's words, keeping what was typed.
+  release = deferred();
+  submitted = fire($("#inbox-repo-form"), "submit");
+  await tick();
+  const sent = {
+    repo: "github.com/acme/app", on: false, work: true, description: "The web app",
+    work_items: { kind: "github", repo: "acme/tracker" },
+    channels: [{ team: "Platform", channel: "General", team_id: "t-1", channel_id: "c-1" }, { team: "Support", channel: "Sign-in" }],
+    keywords: ["passkey", "sign-in"],
+  };
+  assert.deepEqual(requests.splice(0), [`PUT /api/inbox/repos ${JSON.stringify(sent)}`]);
+  assert.equal(words($("#inbox-repo-save")), "Saving…");
+  assert.equal($("#inbox-repo-save").disabled, true);
+  release({ status: 400, body: { error: "\"acme/tracker\" isn't reachable with this account", field: "repo" } });
+  await submitted;
+  assert.equal(words($("#inbox-repo-error")), "\"acme/tracker\" isn't reachable with this account");
+  assert.equal(dialog.open, true);
+  assert.equal($("#inbox-repo-github").value, "acme/tracker");
+  assert.equal(words($("#inbox-repo-save")), "Save changes");
+  assert.equal($("#inbox-repo-save").disabled, false);
+  // Saved: the dialog closes, back to the button, the row shows the settings, and the panel
+  // loads again (its Inbox may have turned on or off).
+  const saved = { ...appSettings, on: false, description: "The web app", work_items: sent.work_items, uses: sent.work_items, channels: sent.channels, keywords: sent.keywords };
+  answer = (call) => (call.startsWith("PUT") ? { body: { repo: saved.name, line: "", repos: [saved, webSettings, goneSettings] } } : { body: inbox() });
+  await fire($("#inbox-repo-form"), "submit");
+  await tick();
+  assert.deepEqual(requests.splice(0).map((r) => r.split(" ").slice(0, 2).join(" ")), ["PUT /api/inbox/repos", "GET /api/inbox"]);
+  assert.equal(dialog.open, false);
+  assert.equal(document.activeElement, settings());
+  assert.deepEqual(toasts.splice(0), [{ text: "Saved the Inbox settings of github.com/acme/app", kind: undefined }]);
+  assert.equal(words(part.querySelector("p")),
+    "Inbox: off · a work repository · “The web app” · work items: issues of acme/tracker · Teams channels: Platform/General, Support/Sign-in · keywords: passkey, sign-in");
+  assert.equal(panel.hidden, false);
+
+  // An Azure Boards repository's dialog shows its project and area paths.
+  await fire(others[0].querySelector("button"), "click");
+  assert.equal($("#inbox-repo-items-azure").checked, true);
+  assert.equal($("#inbox-repo-azure-fields").hidden, false);
+  assert.equal($("#inbox-repo-organization").value, "acme-org");
+  assert.equal($("#inbox-repo-project").value, "Web");
+  assert.equal($("#inbox-repo-area-paths").value, "Web\\Sign-in");
+  assert.equal(words($("#inbox-repo-items-own-text")), "Its own: its project's Azure Boards on Azure Repos, its issues on GitHub");
+  // Cancel closes it, sending nothing.
+  await fire($("#inbox-repo-cancel"), "click");
+  assert.equal(dialog.open, false);
+  assert.deepEqual(requests, []);
+
+  // A digital worker's agent refuses the settings: no row shows any.
+  answer = (call) => (call === "GET /api/github" ? { body: github } : { status: 403, body: { error: "a digital worker" } });
+  await S.loadGithub();
+  await tick();
+  requests.length = 0;
+  assert.equal($("#github .repo-inbox").hidden, true);
+  assert.equal($("#inbox-other-repos"), null);
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: the Inbox panel lists each request with where it was asked, its triage and why, and its state, offers only Open, Ignore, Triage again and Grade…, shows how often triage was right per kind, and each connected repository's row shows and changes its Inbox settings");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

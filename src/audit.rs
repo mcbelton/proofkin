@@ -566,6 +566,7 @@ pub enum AuditRecord {
     ChatToolAction(Box<ChatToolActionRecord>),
     PeerName(Box<PeerNameRecord>),
     FixMain(FixMainRecord),
+    InboxCall(Box<InboxCallRecord>),
 }
 
 /// That this agent's owner changed the name its web UI shows a peer by (#1890, see
@@ -702,6 +703,57 @@ impl FixMainRecord {
                  main is failing"
             ),
         }
+    }
+}
+
+/// A call the Inbox made to GitHub or Azure DevOps to look for what people ask the owner for
+/// (#2192, see [`crate::inbox::sources`]): which source, what it called, where, with which
+/// account (as Proofkin names it, never its token), how it ended, and how many items it gave
+/// the Inbox. Never what it read, which stays in the owner's Inbox. Its Work IQ calls are in the
+/// Work IQ audit log, with purpose `inbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxCallRecord {
+    pub ts_ms: u64,
+    /// The source: `github` or `azure-boards`.
+    pub inbox_call: crate::inbox::Source,
+    /// What it called: `gh api notifications`, `az boards query` or `az repos pr list`.
+    pub call: String,
+    /// Where: a GitHub host, an Azure DevOps project or repository.
+    pub target: String,
+    /// The account it called as.
+    pub account: String,
+    pub outcome: InboxCallOutcome,
+    /// The items it gave the Inbox.
+    pub items: usize,
+}
+
+/// How a call of the Inbox ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxCallOutcome {
+    Ok,
+    /// Nothing changed since the last look (HTTP 304): GitHub counts no rate limit for it.
+    NotModified,
+    Failed,
+}
+
+impl InboxCallRecord {
+    /// In words: "Inbox: gh api notifications on github.com as gh auth account ada on
+    /// github.com: not modified".
+    pub fn describe(&self) -> String {
+        let outcome = match self.outcome {
+            InboxCallOutcome::Ok => format!(
+                "{} item{}",
+                self.items,
+                if self.items == 1 { "" } else { "s" }
+            ),
+            InboxCallOutcome::NotModified => "not modified".to_owned(),
+            InboxCallOutcome::Failed => "failed".to_owned(),
+        };
+        format!(
+            "Inbox: {} on {} as {}: {outcome}",
+            self.call, self.target, self.account
+        )
     }
 }
 
@@ -1265,6 +1317,15 @@ impl AuditLog {
 
     /// Notes what the boss did of its own with a `P0` issue (see [`FixMainRecord`]).
     pub fn record_fix_main(&self, mut record: FixMainRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a call the Inbox made to GitHub or Azure DevOps, without what it read (see
+    /// [`InboxCallRecord`]).
+    pub fn record_inbox_call(&self, mut record: InboxCallRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

@@ -44,6 +44,7 @@ pub mod github_policy;
 pub mod housekeeping;
 pub mod idea;
 pub mod images;
+pub mod inbox;
 pub mod invite;
 pub mod join;
 pub mod keep_awake;

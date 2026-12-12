@@ -15,7 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { seed, verify } from "./seed.mjs";
+import { inboxFiles, seed, verify } from "./seed.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
@@ -164,6 +164,11 @@ export async function startAgent({ quiet = true, seeded = true } = {}) {
   writeJson(path.join(profileDir, "tracker.json"), {
     repo: "acme/app", host: "github.com", project: { owner: "alice", number: 4 },
   });
+  // The Inbox (#2192): its requests and acme/app's settings, off, so no source looks.
+  const inbox = inboxFiles(Math.floor(Date.now() / 1000));
+  writeJson(path.join(profileDir, "repo-accounts.json"), inbox.accounts);
+  writeJson(path.join(profileDir, "inbox", "repos.json"), inbox.repos);
+  writeJson(path.join(profileDir, "inbox", "requests.json"), inbox.requests);
 
   const out = [];
   const child = spawn(binary(), ["--name", "boss", "--network", "local", "--listen", "127.0.0.1:0", "--ui", "--ui-port", "0", "--no-open"], {

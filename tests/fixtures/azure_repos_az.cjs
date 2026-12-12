@@ -75,6 +75,11 @@
 // person removes a pull request's links once, the first time its policies are listed while it
 // has one.
 //
+// The Inbox (#2192) lists the active pull requests with the signed-in user among their
+// `reviewers` (`az repos pr list --reviewer me --status active`), and queries Azure Boards for
+// the work items assigned to them (`az boards query`, its WIQL read from a file): each work
+// item's `assignedTo`, and when it `changed` and by whom (`changedBy`).
+//
 // Calls run one at a time, as Azure DevOps applies each request on its own (#1878), though a
 // boss's and a worker's agent call it at the same time: a call is recorded in calls.jsonl, then
 // holds state.lock (which holds its process ID) from before it reads state.json until it exits.
@@ -926,8 +931,16 @@ if (command.startsWith("account show")) {
   console.log(JSON.stringify(state.branchPolicies || []));
 } else if (command === "repos pr list") {
   inRepository();
-  const source = `refs/heads/${flag("source-branch")}`;
-  console.log(JSON.stringify(state.prs.filter((pr) => pr.sourceRefName === source).map(follow)));
+  if (flag("reviewer") !== undefined) {
+    // The Inbox's (#2192): the active pull requests with the signed-in user (`me`) among their
+    // `reviewers`, as they are.
+    if (flag("reviewer") !== "me" || flag("status") !== "active") fail("unexpected pull request list", 2);
+    const reviewing = (pr) => (pr.reviewers || []).some((r) => r.uniqueName === state.user);
+    console.log(JSON.stringify(state.prs.filter((pr) => pr.status === "active" && reviewing(pr))));
+  } else {
+    const source = `refs/heads/${flag("source-branch")}`;
+    console.log(JSON.stringify(state.prs.filter((pr) => pr.sourceRefName === source).map(follow)));
+  }
 } else if (command === "repos ref list") {
   // The branches whose names start with the filter, as Azure DevOps lists them.
   inRepository();
@@ -1193,6 +1206,25 @@ if (command.startsWith("account show")) {
   inOrganization();
   mayWorkItems("read");
   console.log(JSON.stringify(shown(workItem(flag("id")))));
+} else if (command === "boards query") {
+  // The Inbox's (#2192): the work items of project app assigned to the signed-in user
+  // (`assignedTo`) that changed (`changed`, by `changedBy`) on or after the day the WIQL query
+  // names, newest first, as az lists them; reading them needs the account's Work Items (Read).
+  inProject();
+  mayWorkItems("read");
+  const wiql = flag("wiql") || "";
+  const day = (wiql.match(/\[System\.ChangedDate\] >= '(\d{4}-\d{2}-\d{2})'/) || [])[1];
+  if (!wiql.includes("[System.AssignedTo] = @Me") || !day) fail("unexpected query", 2);
+  const listed = boards()
+    .items.filter((item) => item.assignedTo === state.user && (item.changed || "") >= day)
+    .sort((a, b) => b.changed.localeCompare(a.changed))
+    .map((item) => {
+      const listedItem = shown(item);
+      listedItem.fields["System.ChangedDate"] = item.changed;
+      listedItem.fields["System.ChangedBy"] = { displayName: item.changedBy, uniqueName: item.changedBy };
+      return listedItem;
+    });
+  console.log(JSON.stringify(listed));
 } else {
   fail(`unexpected call: ${args.join(" ")}`, 2);
 }

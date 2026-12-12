@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-CLI",
+      "area": "inbox",
+      "claim": "proofkin inbox (#2192, src/main/inbox.rs) shows the owner's Inbox: list puts the requests waiting for her first, then those not triaged yet, then the rest, each with its ID, state, what triage said, where it was last asked and what it is about, without a control character; show adds each place with its https link (a script link is none), the triage's why, what's missing and her grade, and the messages; ignore hides a request from list but not from list --all or --state ignored, and retriage has it triaged again; digest shows the digest as it would go now and where it goes, and --daily off turns it off; repo set changes a connected repository's Inbox settings, which repo list shows, and refuses a repository not connected. A digital worker has no Inbox: each command refuses it. None of them acts on a request.",
+      "tests": [
+        "inbox::the_inbox_commands_list_show_ignore_retriage_the_digest_and_repository_settings"
+      ]
+    },
+    {
+      "id": "INBOX-API-OWNER-ONLY",
+      "area": "inbox",
+      "claim": "The web UI's Inbox API (#2192, src/ui/inbox.rs) answers only the owner's own session: without a token, or with the integration token of agents connected over MCP or A2A, every Inbox route is refused (401) and says nothing of a request, and nothing changes; on a digital worker's agent every Inbox route is forbidden (403). The owner gets her requests, those waiting first, each with where it was asked, its https link (a script link is null), its triage and why, and the counts per state; one request in full with its messages; she grades a triage, which counts in how often triage was right per kind, and can't grade one not triaged yet or with a body not true or false; she ignores a request and has it triaged again; she changes a connected repository's Inbox settings, refused for one not connected, for a description of two lines or an unknown field; and she turns the daily digest off.",
+      "tests": [
+        "inbox::the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox"
+      ]
+    },
+    {
+      "id": "INBOX-DIGEST",
+      "area": "inbox",
+      "claim": "The Inbox's daily digest (#2192, src/inbox/digest.rs) goes once a day from 08:00 in the owner's time zone while a connected repository is on for the Inbox, through her sign-off notices, in one Work IQ call audited with purpose inbox: by mail to her own address in full (each request waiting for her with what triage said, where it was asked and its https link, never a script link or a control character, and the counts of what came, what is for her information and what isn't triaged yet), and in a Teams chat with only the counts. A later look that day sends nothing. No digest goes on a day when nothing waits and nothing came; without sign-off notices it is noted for the web UI only; with the digest turned off, or no repository on for the Inbox, nothing is made.",
+      "tests": [
+        "lib::inbox::digest::the_daily_digest_goes_once_each_morning_in_full_by_mail_and_only_counts_to_teams",
+        "lib::inbox::digest::no_digest_goes_when_nothing_waits_without_notices_when_off_or_with_the_inbox_off"
+      ]
+    }
+  ]
+}

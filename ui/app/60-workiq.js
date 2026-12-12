@@ -1329,6 +1329,14 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: the Inbox looked at GitHub or Azure DevOps with the owner's account (#2192),
+    // never saying what it read.
+    if (e.inbox_call) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.inbox_call_text ?? `Inbox: ${e.call} on ${e.target}: ${e.outcome}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")

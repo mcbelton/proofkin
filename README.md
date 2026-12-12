@@ -2228,7 +2228,8 @@ Every call to [Work IQ](docs/work-iq.md) (Microsoft 365 work context), whether i
 failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool, purpose (a
 step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
 chat question (`chat-ask`), a chat answer's card (`chat-action`: the read of its item, or its
-change), a sign-off's `notice`, with its run and step when it has them, or the `stand-in`),
+change), a sign-off's `notice`, with its run and step when it has them, the `stand-in`, or
+the [Inbox](docs/inbox.md)'s `inbox`),
 audience (`local` or the peer's name), the query's SHA-256 and length (never its text; for a
 change, its path's), outcome (`ok`, `refused`, or the error's class), the counts of results
 and withheld results and the sensitivity labels seen when known, the request and correlation
@@ -2240,8 +2241,8 @@ A write error only warns.
 Calls are limited to 200 a day (the local date) and 25 per run. A call over a budget is not
 sent: it fails saying which budget is used up and how to raise it, and is recorded as
 `refused` (refused calls don't count). Use comes from the log. The stand-in's calls (purpose
-`stand-in`, like its reads of your automatic replies) have their own budget of 600 a day
-instead, and `workiq usage` leaves them out.
+`stand-in`, like its reads of your automatic replies) and the Inbox's (purpose `inbox`) have
+their own budget of 600 a day instead, and `workiq usage` leaves them out.
 
 ```text
 > proofkin workiq usage --profile alice
@@ -9942,7 +9943,9 @@ issue on the board, a one-row plan, a lead session, three
 [chat conversations](#chat-conversations): a question to a stand-in peer whose answer is still
 coming, a private chat, and an archived private chat; and the
 [stand-in](docs/stand-in.md)'s topic (its knowledge added before the agent starts), two mention
-names and three places it listens in.
+names and three places it listens in. Before it starts, it gets the
+Inbox's requests (two waiting, one graded and one ignored, all triaged) and the made-up
+repository connected with its Inbox settings, off, so nothing looks for more.
 
 It opens these screens and dialogs:
 
@@ -9954,7 +9957,9 @@ It opens these screens and dialogs:
   being edited in its card. The test agent has no Work IQ to propose or make them, so the
   page gets that conversation from routes of the check's own
   ([e2e/ux/chat-actions.mjs](e2e/ux/chat-actions.mjs)), in the shape the agent's API gives;
-- Tasks, the running plan's graph and table, and the one-row plan's graph;
+- Tasks, the Inbox panel (its ignored requests shown and a grade form open) and the
+  repository's Inbox settings, the running plan's graph and table, and the one-row plan's
+  graph;
 - Board items, every Settings section, and each tab of the Stand-in dialog: Where it listens
   with its Add a chat, team or channel section open, and Try it with a question's result, which
   a route of the check's own gives ([e2e/ux/standin.mjs](e2e/ux/standin.mjs)), as the test
@@ -12126,6 +12131,23 @@ nothing of the log goes to peers.
   the fields this version doesn't know (inside `topics`, `audience`, `escalation`, `limits`
   and `channels` too), so a later version's settings survive.
 
+## Inbox
+
+Preview ([#2192](https://github.com/mcbelton/proofkin/issues/2192)). The Inbox gathers what
+people ask you for in Teams, your mail, GitHub notifications and Azure Boards into requests.
+It triages each request, with Proofkin's rules first and then your stand-in's model, and lists
+them in the web UI's **Tasks** pane and with `proofkin inbox list`, those that need action
+first. **Nothing acts on a request yet**
+([#2188](https://github.com/mcbelton/proofkin/issues/2188) adds that): you can ignore it, have
+it triaged again, open it where it was asked, and grade its triage. It looks only while a
+connected repository is on for it (`proofkin inbox repo set <repo> --on`, or **Inbox
+settings** on the repository's row under **Settings › GitHub and the tracker**). When you set
+sign-off notices, it sends you a daily digest through them. Its requests stay on your machine,
+for you alone,
+no longer than the stand-in log's retention period. See [docs/inbox.md](docs/inbox.md) for
+its sources and budget, a repository's Inbox settings, triage and its grading, the commands,
+and its data table.
+
 ## Security model
 
 - The web UI link token expires when the agent stops. A tab exchanges it for its own
@@ -13345,6 +13367,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/standin/sources.rs](src/standin/sources.rs), [src/knowledge/link_source.rs](src/knowledge/link_source.rs) and [src/ui/standin_sources.rs](src/ui/standin_sources.rs): a stand-in topic's sources (files, links and Microsoft 365 searches, each kept as a private knowledge base topic), their limits, refreshes and weekly refresh; fetching a link under its address, redirect, size and time rules; and their web UI API (`/api/standin/topics/{name}/sources`)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
+- [src/inbox.rs](src/inbox.rs) and [src/inbox/](src/inbox): the [Inbox](docs/inbox.md): its items and requests (`inbox/requests.json`, owner-only), each connected repository's Inbox settings, its sources with their checkpoints and budgets, triage and its grades, how requests show, and the daily digest; [src/main/inbox.rs](src/main/inbox.rs): `proofkin inbox`; [src/ui/inbox.rs](src/ui/inbox.rs) and [ui/inbox.js](ui/inbox.js): its API and the Inbox panel
 - [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

@@ -218,6 +218,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::PeerName(_) => Asker::Owner,
         // The boss acted for the owner, whose Fix main first setting is on (#1879).
         AuditRecord::FixMain(_) => Asker::Owner,
+        // The owner's Inbox looked at GitHub or Azure DevOps with their accounts (#2192).
+        AuditRecord::InboxCall(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

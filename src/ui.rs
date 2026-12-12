@@ -62,6 +62,7 @@ mod idea_check;
 mod idea_preview;
 mod ideas;
 mod images;
+mod inbox;
 mod invites;
 mod kept_tasks;
 mod knowledge_shares;
@@ -242,6 +243,8 @@ const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
 const STANDIN_JS: &str = include_str!("../ui/standin.js");
+/// The Inbox's panel and each connected repository's Inbox settings (#2192).
+const INBOX_JS: &str = include_str!("../ui/inbox.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
@@ -2554,6 +2557,19 @@ async fn start_inner(
             "/api/standin/teams/{team}/channels",
             get(standin_listening::channels),
         )
+        .route("/api/inbox", get(inbox::list_requests))
+        .route("/api/inbox/requests/{id}", get(inbox::get_request))
+        .route("/api/inbox/requests/{id}/ignore", post(inbox::ignore))
+        .route("/api/inbox/requests/{id}/retriage", post(inbox::retriage))
+        .route("/api/inbox/requests/{id}/grade", post(inbox::grade))
+        .route(
+            "/api/inbox/repos",
+            get(inbox::list_repos).put(inbox::set_repo),
+        )
+        .route(
+            "/api/inbox/digest",
+            get(inbox::get_digest).put(inbox::set_digest),
+        )
         .route(
             "/api/connect",
             get(connect::state)
@@ -2847,6 +2863,10 @@ async fn start_inner(
         .route(
             "/standin.js",
             get(|| async { asset("text/javascript; charset=utf-8", STANDIN_JS) }),
+        )
+        .route(
+            "/inbox.js",
+            get(|| async { asset("text/javascript; charset=utf-8", INBOX_JS) }),
         )
         .route(
             "/develop.js",
