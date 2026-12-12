@@ -18,7 +18,13 @@
 // `triggerInfo`, with its ID added). The pipelines that build acme/app/app
 // are `definitions` (`az pipelines list`, `az pipelines show`), each with its ID, name and the
 // YAML file it runs (`yamlFilename`; none for a classic pipeline). The policies of its branches
-// are `branchPolicies` (`az repos policy list`, by the repository's ID `app-id`). Each call adds
+// are `branchPolicies` (`az repos policy list`, by the repository's ID `app-id`). Connect a
+// repository's starter pipeline (#1894) asks the security API whether the account has a
+// permission, which it has unless `deniedPermissions` names it; reads whether its YAML is on the
+// branch (the items API), commits it there through Git's pushes API (a commit in the local
+// repository), makes a pipeline of it (`az pipelines create`) and makes that a build validation
+// (`az repos policy build create`), each adding a line to added.jsonl. The commands `failing`
+// names fail, as on a server error. Each call adds
 // a line to calls.jsonl (its arguments, with the
 // files az would read for `=@<file>` read as az reads them); each pull request opened, one to
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
@@ -618,6 +624,88 @@ function invokeStatuses(method, route, body) {
   fail(`unexpected REST call: ${method} statuses`, 2);
 }
 
+// The security namespaces of Git repositories' and Azure Pipelines' build permissions.
+const GIT_NAMESPACE = "2e9eb7ed-3c0a-47d4-87c1-0ffdcd83602d";
+const BUILD_NAMESPACE = "33344d9c-fc72-4d6f-aba5-fa317101a7e9";
+
+// Whether the account lacks permission `bit` of security `namespace`: `deniedPermissions` lists
+// those it lacks, each `<namespace>:<bit>`.
+function denied(namespace, bit) {
+  return (state.deniedPermissions || []).includes(`${namespace}:${bit}`);
+}
+
+// A REST call of Azure DevOps' security API through `az devops invoke`: whether the account has a
+// permission, on each token it names (Git's `repoV2/project-id/app-id`, a project's builds by
+// `project-id`).
+function invokeSecurity(route, query) {
+  const resource = flag("resource");
+  const method = flag("http-method");
+  record("invoked.jsonl", { area: "security", resource, method, route, query, body: null });
+  if (resource !== "permissions" || method !== "GET") fail(`unexpected security REST call: ${method} ${resource}`, 2);
+  const tokens = String(query.tokens || "").split(",");
+  const known = { [GIT_NAMESPACE]: "repoV2/project-id/app-id", [BUILD_NAMESPACE]: "project-id" };
+  if (!known[route.securityNamespaceId]) fail(`unexpected security namespace ${route.securityNamespaceId}`, 2);
+  if (tokens.some((token) => token !== known[route.securityNamespaceId])) fail(`unexpected token ${query.tokens}`, 2);
+  const value = tokens.map(() => !denied(route.securityNamespaceId, Number(route.permissions)));
+  return { count: value.length, value };
+}
+
+// A REST call of Git's pushes API: a commit on a branch, from its tip only, as the account may
+// with Contribute. Azure DevOps refuses a push to a branch whose required policies take changes
+// only through pull requests, and an add of a file that is there already. The commit is made in
+// the local repository, so the branch has the files it adds. Each push adds a line to
+// added.jsonl.
+function invokePushes(body) {
+  const [update] = body.refUpdates || [];
+  const [commit] = body.commits || [];
+  if (!update || !update.name.startsWith("refs/heads/") || !commit) fail("unexpected push", 2);
+  if (denied(GIT_NAMESPACE, 4)) fail("TF401027: You need the Git 'GenericContribute' permission to perform this action.");
+  if ((state.branchPolicies || []).some((p) => p.isBlocking !== false && p.isEnabled !== false)) {
+    fail("TF402455: Pushes to this branch are not permitted; you must use a pull request to update this branch.");
+  }
+  const tip = tipOf(update.name.slice("refs/heads/".length));
+  if (update.oldObjectId !== tip) {
+    fail(`TF401028: The reference '${update.name}' has already been updated by another client.`);
+  }
+  const index = path.join(dir, `push-${process.pid}.index`);
+  const indexed = (gitArgs, input) =>
+    execFileSync("git", ["--git-dir", state.origin, ...gitArgs], {
+      encoding: "utf8",
+      input,
+      env: { ...process.env, GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: state.user, GIT_AUTHOR_EMAIL: state.user,
+        GIT_COMMITTER_NAME: state.user, GIT_COMMITTER_EMAIL: state.user },
+    }).trim();
+  let newObjectId;
+  const exists = (file) => {
+    try {
+      execFileSync("git", ["--git-dir", state.origin, "cat-file", "-e", `${tip}:${file}`], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const change of commit.changes || []) {
+    if (change.changeType !== "add" || change.newContent?.contentType !== "rawtext") fail("unexpected change", 2);
+    if (exists(change.item.path.replace(/^\//, ""))) {
+      fail(`TF401028: The path '${change.item.path}' specified in the add operation already exists. Please specify a new path.`);
+    }
+  }
+  try {
+    indexed(["read-tree", tip]);
+    for (const change of commit.changes) {
+      const blob = indexed(["hash-object", "-w", "--stdin"], change.newContent.content);
+      indexed(["update-index", "--add", "--cacheinfo", `100644,${blob},${change.item.path.replace(/^\//, "")}`]);
+    }
+    const tree = indexed(["write-tree"]);
+    newObjectId = indexed(["commit-tree", tree, "-p", tip, "-m", commit.comment]);
+    indexed(["update-ref", update.name, newObjectId, tip]);
+  } finally {
+    fs.rmSync(index, { force: true });
+  }
+  record("added.jsonl", { push: body });
+  return { pushId: 1, refUpdates: [{ ...update, newObjectId }], commits: body.commits };
+}
+
 // A REST call of Azure DevOps' Git API through `az devops invoke`.
 function invoke() {
   inOrganization();
@@ -628,6 +716,7 @@ function invoke() {
   const version = labels ? "7.1-preview.1" : merges ? "7.1-preview" : "7.1";
   if (flag("api-version") !== version) fail("unexpected API version");
   if (flag("area") === "build") return invokeBuild(routeParameters());
+  if (flag("area") === "security") return invokeSecurity(routeParameters(), queryParameters());
   if (flag("area") !== "git") fail("unexpected API area");
   const route = routeParameters();
   const query = queryParameters();
@@ -640,6 +729,7 @@ function invoke() {
   if (merges) return invokeMerges(method, route, body);
   if (route.repositoryId !== "app") fail("TF401019: no such repository");
   if (resource === "refs" && method === "POST") return invokeRefs(body);
+  if (resource === "pushes" && method === "POST") return invokePushes(body);
   if (resource === "diffs" && method === "GET") return invokeDiffs(query);
   if (resource === "items" && method === "GET") return invokeItems(query);
   if (resource === "statuses") return invokeStatuses(method, route, body);
@@ -719,6 +809,8 @@ function invoke() {
 
 const leading = args.findIndex((arg) => arg.startsWith("-"));
 const command = (leading < 0 ? args : args.slice(0, leading)).join(" ");
+// The commands Azure DevOps fails for now (`failing`), as it does on a server error.
+if ((state.failing || []).includes(command)) fail("TF400898: An Internal Error Occurred.");
 
 if (command.startsWith("account show")) {
   if (!state.user) fail("Please run 'az login' to setup account.");
@@ -728,7 +820,37 @@ if (command.startsWith("account show")) {
   console.log(JSON.stringify({ accessToken: "fake-aad-token", tokenType: "Bearer" }));
 } else if (command === "repos show") {
   inRepository();
-  console.log(JSON.stringify({ id: "app-id", name: "app", project: { name: "app", visibility: "private" } }));
+  console.log(
+    JSON.stringify({ id: "app-id", name: "app", project: { id: "project-id", name: "app", visibility: "private" } }),
+  );
+} else if (command === "repos policy build create") {
+  // Makes a pipeline (`definitions`) a build validation of a branch (`branchPolicies`), as the
+  // account may with Edit policies.
+  inOrganization();
+  if (flag("project") !== "app" || flag("repository-id") !== "app-id") {
+    fail("TF401019: The Git repository with name or identifier x does not exist or you do not have permissions");
+  }
+  if (denied(GIT_NAMESPACE, 2048)) fail("TF401027: You need the Git 'Edit policies' permission to perform this action.");
+  const definition = (state.definitions || []).find((d) => String(d.id) === flag("build-definition-id"));
+  if (!definition) fail(`Pipeline definition with id ${flag("build-definition-id")} does not exist.`);
+  const policy = {
+    id: (state.branchPolicies || []).length + 1,
+    isBlocking: flag("blocking") === "true",
+    isEnabled: flag("enabled") === "true",
+    type: { id: "0609b952-1397-4640-95ec-e00a01b2c241", displayName: "Build" },
+    settings: {
+      buildDefinitionId: definition.id,
+      displayName: flag("display-name"),
+      manualQueueOnly: flag("manual-queue-only") === "true",
+      queueOnSourceUpdateOnly: flag("queue-on-source-update-only") === "true",
+      validDuration: Number(flag("valid-duration")),
+      scope: [{ refName: flag("branch"), matchKind: "Exact", repositoryId: "app-id" }],
+    },
+  };
+  state.branchPolicies = [...(state.branchPolicies || []), policy];
+  save();
+  record("added.jsonl", { policy });
+  console.log(JSON.stringify(policy));
 } else if (command === "repos policy list") {
   // The branch policies of acme/app/app (`branchPolicies`), by its ID and a branch.
   inOrganization();
@@ -873,6 +995,25 @@ if (command.startsWith("account show")) {
   save();
   record("queued.jsonl", { id: flag("id"), evaluationId: id });
   console.log(JSON.stringify(evaluation));
+} else if (command === "pipelines create") {
+  // Creates a YAML pipeline (`definitions`) of acme/app/app, as the account may with Edit build
+  // pipeline; `--skip-first-run` keeps it from running.
+  inRepository();
+  if ((flag("repository-type") || "").toLowerCase() !== "tfsgit") fail("unexpected repository type");
+  if (denied(BUILD_NAMESPACE, 2048)) fail("TF215106: Access denied. The user needs Edit build pipeline permissions.");
+  if (flag("skip-first-run") !== "true") fail("unexpected first run", 2);
+  const definitions = state.definitions || [];
+  if (definitions.some((d) => d.name === flag("name"))) fail(`A pipeline named ${flag("name")} already exists.`);
+  const definition = {
+    id: definitions.reduce((max, d) => Math.max(max, d.id), 0) + 1,
+    name: flag("name"),
+    yamlFilename: flag("yml-path"),
+    branch: flag("branch"),
+  };
+  state.definitions = [...definitions, definition];
+  save();
+  record("added.jsonl", { pipeline: definition });
+  console.log(JSON.stringify({ id: definition.id, name: definition.name, process: { type: 2, yamlFilename: definition.yamlFilename } }));
 } else if (command === "pipelines list") {
   // The Azure Pipelines pipelines (`definitions`) that build a repository on Azure Repos.
   inRepository();

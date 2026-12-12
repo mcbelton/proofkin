@@ -15,9 +15,11 @@
 //!    (see [`crate::add_ci`]) when it has none. On Azure Repos, its Azure Pipelines: the
 //!    pipeline YAML files in it and the pipelines az lists for it (see
 //!    [`crate::azure_repos::pipelines`]), and its base branch's policies (see
-//!    [`crate::azure_repos::branch_policies`]); there is nothing to add there: a pull request's
-//!    build validations are its CI. What it found is kept for the fit report (see
-//!    [`crate::repo_fit`]).
+//!    [`crate::azure_repos::branch_policies`]). When the branch has no build validation, it
+//!    offers a [`Starter`] pipeline that runs the folder's checks, and that pipeline as the
+//!    branch's blocking build validation, and asks to add them only when the repository's
+//!    account may (see [`crate::azure_repos::add_starter_pipeline`]). What it found is kept for
+//!    the fit report (see [`crate::repo_fit`]).
 //! 5. [`Stage::Plan`]: a first plan, the `discover` playbook on the first worker's folder,
 //!    saved as one of the owner's playbooks.
 //!
@@ -260,6 +262,10 @@ pub enum Detail {
         other: Vec<String>,
         /// Add CI's offer, when it has no workflow.
         add_ci: Option<Box<crate::add_ci::Offer>>,
+        /// On Azure Repos whose base branch has no build validation, the starter pipeline it
+        /// can add, with whether the repository's account may.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        starter: Option<Box<Starter>>,
     },
     Plan {
         /// The playbook it is saved as.
@@ -286,6 +292,27 @@ pub struct Workflow {
     /// It runs on pull requests.
     pub pull_requests: bool,
 }
+
+/// The starter pipeline the CI stage can add to a repository on Azure Repos whose base branch
+/// has no build validation (#1894): its YAML, the pipeline that runs it, and that pipeline as
+/// the branch's blocking build validation (see [`crate::azure_repos::add_starter_pipeline`]).
+/// The owner is asked first, and only when the repository's account may add them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Starter {
+    #[serde(flatten)]
+    pub pipeline: crate::azure_repos::StarterPipeline,
+    /// The Microsoft-hosted agent image its jobs run on.
+    pub vm_image: String,
+    /// The checks it runs, a job each: name and command.
+    pub checks: BTreeMap<String, String>,
+    /// Whether the repository's account may add them.
+    pub may: bool,
+    /// Why it may not, when it may not.
+    pub why_not: Option<String>,
+}
+
+/// The name of the starter pipeline, and of its build validation.
+const STARTER_NAME: &str = "Proofkin checks";
 
 /// What the owner's OK goes with: the checks they kept or edited for the checks stage, or the
 /// skill or plan as they edited it.
@@ -996,15 +1023,16 @@ impl<'a> Connector<'a> {
         let (first, clone) = &linked[0];
         match repo.host_kind() {
             RepoHost::Github => self.find_ci_github(repo, first, clone),
-            RepoHost::AzureRepos => self.find_pipelines(repo, clone).await,
+            RepoHost::AzureRepos => self.find_pipelines(repo, first, clone).await,
         }
     }
 
-    /// The Azure Pipelines of `repo`, on Azure Repos: the pipeline YAML files in its `clone`,
-    /// and the pipelines az lists for it, with the YAML each runs, and its base branch's
-    /// policies. GitHub Actions don't run there, and Add CI writes their workflows, so there is
-    /// nothing to add.
-    async fn find_pipelines(&self, repo: RepoRef, clone: &Repo) -> Result<Found> {
+    /// The Azure Pipelines of `repo`, on Azure Repos: the pipeline YAML files in its `clone`
+    /// (on worker `first`), and the pipelines az lists for it, with the YAML each runs, and its
+    /// base branch's policies. GitHub Actions don't run there, and Add CI writes their
+    /// workflows. When the branch has no build validation, it offers the [`Starter`] pipeline,
+    /// and asks to add it when the repository's account may.
+    async fn find_pipelines(&self, repo: RepoRef, first: &Profile, clone: &Repo) -> Result<Found> {
         let mut yaml = pipeline_yaml(&clone.path);
         let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
         let kept =
@@ -1015,12 +1043,28 @@ impl<'a> Connector<'a> {
             }
             Err(e) => Err(anyhow!("{e:#}")),
         };
-        let policies = match &kept {
+        let ids = match &kept {
             Ok((account, token)) => {
-                crate::azure_repos::branch_policies(self.cli, &azure, account, token, &clone.branch)
-                    .await
-                    .and_then(|configs| crate::repo_fit::azure_rules(&configs, &clone.branch))
+                crate::azure_repos::repository_ids(self.cli, &azure, account, token).await
             }
+            Err(e) => Err(anyhow!("{e:#}")),
+        };
+        let configs = match (&kept, &ids) {
+            (Ok((account, token)), Ok(ids)) => {
+                crate::azure_repos::branch_policies(
+                    self.cli,
+                    &azure,
+                    account,
+                    token,
+                    &ids.repository,
+                    &clone.branch,
+                )
+                .await
+            }
+            (Err(e), _) | (_, Err(e)) => Err(anyhow!("{e:#}")),
+        };
+        let policies = match &configs {
+            Ok(configs) => crate::repo_fit::azure_rules(configs, &clone.branch),
             Err(e) => Err(anyhow!("{e:#}")),
         };
         let mut lines = Vec::new();
@@ -1115,6 +1159,30 @@ impl<'a> Connector<'a> {
              to, on the checks the folder's agent ran, once its branch policies pass"
                 .into(),
         );
+        let starter = match (&kept, &ids, &configs) {
+            (Ok((account, token)), Ok(ids), Ok(configs))
+                if pipelines_error.is_none() && !has_build_validation(configs) =>
+            {
+                let checks = first
+                    .shares()?
+                    .get(&clone.name)
+                    .map(|s| s.checks.clone())
+                    .unwrap_or_default();
+                let account = (account, token.as_str());
+                self.starter(
+                    &repo, &azure, account, ids, configs, clone, &checks, &pipelines,
+                )
+                .await
+            }
+            _ => None,
+        };
+        let ask = match &starter {
+            Some(starter) => {
+                lines.push(starter_line(starter));
+                starter.may.then(|| starter_ask(starter, &repo))
+            }
+            None => None,
+        };
         let seen = crate::repo_fit::CiSeen {
             at_ms: crate::check_history::now_ms(),
             workflows: Vec::new(),
@@ -1128,14 +1196,108 @@ impl<'a> Connector<'a> {
             stage: Stage::Ci,
             repo,
             lines,
-            ask: None,
+            ask,
             detail: Detail::Ci {
                 workflows: Vec::new(),
                 pipelines,
                 yaml,
                 other: Vec::new(),
                 add_ci: None,
+                starter: starter.map(Box::new),
             },
+        })
+    }
+
+    /// The [`Starter`] pipeline for `repo` on Azure Repos (`azure`, whose IDs are `ids`), whose
+    /// `clone`'s branch has the policy `configs` and no build validation, running `checks`,
+    /// with whether `account` may add it; `None` when there is no check for it to run.
+    /// `pipelines` are those az lists for the repository: one that runs its file already isn't
+    /// made again.
+    #[allow(clippy::too_many_arguments)]
+    async fn starter(
+        &self,
+        repo: &RepoRef,
+        azure: &AzureRepo,
+        (account, token): (&RepoAccount, &str),
+        ids: &crate::azure_repos::RepositoryIds,
+        configs: &Value,
+        clone: &Repo,
+        checks: &BTreeMap<String, String>,
+        pipelines: &[crate::azure_repos::Pipeline],
+    ) -> Option<Starter> {
+        let offer = crate::add_ci::azure_pipeline(&clone.path, &clone.branch, checks).ok()?;
+        // Whether its file is on the branch is Azure Repos' to say: the clone doesn't get the
+        // commit adding it makes, so an add a later step failed at must not commit it again.
+        let on_branch =
+            match crate::azure_repos::branch_tip(self.cli, azure, account, token, &clone.branch)
+                .await
+            {
+                Ok(tip) => {
+                    crate::azure_repos::file_at(self.cli, azure, account, token, &tip, &offer.path)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+        let (committed, yaml, unread) = match on_branch {
+            Ok(Some(text)) => (true, text, None),
+            Ok(None) => (false, offer.yaml, None),
+            Err(e) => (
+                false,
+                offer.yaml,
+                Some(format!(
+                    "couldn't read whether {} is on the {} branch: {e:#}",
+                    offer.path, clone.branch
+                )),
+            ),
+        };
+        let pipeline = crate::azure_repos::StarterPipeline {
+            pipeline: pipelines
+                .iter()
+                .find(|p| p.yaml.as_deref() == Some(offer.path.as_str()))
+                .map(|p| p.id),
+            path: offer.path,
+            yaml,
+            name: STARTER_NAME.to_owned(),
+            branch: clone.branch.clone(),
+            committed,
+        };
+        let required = configs
+            .as_array()
+            .is_some_and(|configs| configs.iter().any(crate::azure_repos::blocking));
+        let why_not = if unread.is_some() {
+            unread
+        } else if !committed && required {
+            Some(format!(
+                "the {} branch's required policies take changes only through pull requests, and \
+                 Proofkin doesn't bypass them",
+                clone.branch
+            ))
+        } else {
+            let lacking = crate::azure_repos::starter_permissions_lacking(
+                self.cli, azure, account, token, ids, &pipeline,
+            )
+            .await;
+            let who = describe(account, repo);
+            match lacking {
+                Ok(lacking) if lacking.is_empty() => None,
+                Ok(lacking) => Some(format!(
+                    "{who} lacks {}: {}",
+                    if lacking.len() == 1 {
+                        "the permission"
+                    } else {
+                        "the permissions"
+                    },
+                    lacking.join("; ")
+                )),
+                Err(e) => Some(format!("couldn't read what {who} may do: {e:#}")),
+            }
+        };
+        Some(Starter {
+            pipeline,
+            vm_image: offer.vm_image,
+            checks: offer.checks,
+            may: why_not.is_none(),
+            why_not,
         })
     }
 
@@ -1204,6 +1366,7 @@ impl<'a> Connector<'a> {
                 yaml,
                 other,
                 add_ci,
+                starter: None,
             },
         })
     }
@@ -1227,10 +1390,7 @@ impl<'a> Connector<'a> {
 
     async fn apply_ci(&self, repo: RepoRef, request: &Request) -> Result<(String, String)> {
         if repo.host_kind() == RepoHost::AzureRepos {
-            bail!(
-                "Add CI writes GitHub Actions workflows, which don't run on Azure Repos: there, a \
-                 pull request's build validations are its CI"
-            );
+            return self.apply_starter(repo, request).await;
         }
         let found = self.find_ci(repo.clone(), request).await?;
         if !matches!(
@@ -1254,6 +1414,44 @@ impl<'a> Connector<'a> {
                 offer.path
             ),
             url,
+        ))
+    }
+
+    /// Adds the [`Starter`] pipeline the CI stage offered `repo` on Azure Repos, which the owner
+    /// OKed, once it finds again that its branch has no build validation and the repository's
+    /// account may add it. What it did, and the pipeline's web URL.
+    async fn apply_starter(&self, repo: RepoRef, request: &Request) -> Result<(String, String)> {
+        let found = self.find_ci(repo.clone(), request).await?;
+        let Detail::Ci {
+            starter: Some(starter),
+            ..
+        } = found.detail
+        else {
+            bail!(
+                "{repo}'s default branch has a build validation already, or Proofkin couldn't \
+                 tell (see what the stage found): there is nothing to add"
+            );
+        };
+        if let Some(why) = &starter.why_not {
+            bail!("Proofkin can't add a starter pipeline to {repo}: {why}");
+        }
+        let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
+        let (account, token) =
+            crate::repo_account::kept_account(&self.owner.dir, &repo, self.store, self.cli).await?;
+        let ids = crate::azure_repos::repository_ids(self.cli, &azure, &account, &token).await?;
+        let starter = &starter.pipeline;
+        let id = crate::azure_repos::add_starter_pipeline(
+            self.cli, &azure, &account, &token, &ids, starter,
+        )
+        .await?;
+        Ok((
+            format!(
+                "Added pipeline {} (#{id}), which runs {}, as a blocking build validation of \
+                 {repo}'s {} branch: the boss merges a plan's pull request there once it passes \
+                 on its head",
+                starter.name, starter.path, starter.branch
+            ),
+            azure.pipeline_url(id),
         ))
     }
 
@@ -1500,6 +1698,67 @@ fn in_clone(root: &Path, file: &str) -> bool {
     path.components()
         .all(|c| matches!(c, std::path::Component::Normal(_)))
         && root.join(path).is_file()
+}
+
+/// Whether a branch's policy `configs` (as `az repos policy list` lists them) have a build
+/// validation that is on: required or optional.
+fn has_build_validation(configs: &Value) -> bool {
+    configs.as_array().into_iter().flatten().any(|config| {
+        crate::azure_repos::is_build_policy(config)
+            && config["isEnabled"].as_bool() != Some(false)
+            && config["isDeleted"].as_bool() != Some(true)
+    })
+}
+
+/// What the CI stage says of the [`Starter`] pipeline: what it adds, or why it can't.
+fn starter_line(starter: &Starter) -> String {
+    let branch = &starter.pipeline.branch;
+    match &starter.why_not {
+        None => format!(
+            "Azure Pipelines: the {branch} branch has no build validation. Proofkin can add a \
+             starter pipeline, {} ({}), that runs the checks {} on {}, a job each, and make it \
+             the branch's blocking build validation, with the repository's account",
+            starter.pipeline.name,
+            starter.pipeline.path,
+            starter
+                .checks
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            starter.vm_image,
+        ),
+        Some(why) => format!(
+            "Azure Pipelines: the {branch} branch has no build validation, and Proofkin can't \
+             add a starter pipeline: {why}"
+        ),
+    }
+}
+
+/// The question the owner OKs before the [`Starter`] pipeline is added to `repo`.
+fn starter_ask(starter: &Starter, repo: &RepoRef) -> String {
+    let pipeline = &starter.pipeline;
+    let mut steps = Vec::new();
+    if !pipeline.committed {
+        steps.push(format!(
+            "commit {} to its {} branch",
+            pipeline.path, pipeline.branch
+        ));
+    }
+    if pipeline.pipeline.is_none() {
+        steps.push(format!(
+            "create the pipeline {} that runs it",
+            pipeline.name
+        ));
+    }
+    steps.push(format!(
+        "make that pipeline a blocking build validation of the {} branch",
+        pipeline.branch
+    ));
+    format!(
+        "Add a starter pipeline to {repo}, with its account: {}?",
+        steps.join(", then ")
+    )
 }
 
 /// What the checks stage's model task found: the checks it proposes, with why, its findings,
@@ -2105,6 +2364,12 @@ mod tests {
         git(&repo_dir, &["commit", "-q", "-m", "pipeline"]);
         let az_dir = tmp.path().join("az");
         let az = fake_az(&az_dir);
+        // Azure Repos has the branches of the repository the workers clone.
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(az_dir.join("state.json")).unwrap())
+                .unwrap();
+        state["origin"] = repo_dir.join(".git").display().to_string().into();
+        std::fs::write(az_dir.join("state.json"), state.to_string()).unwrap();
         let mut connector =
             Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
         connector.clone_from = Some(repo_dir.display().to_string());
@@ -2253,7 +2518,14 @@ mod tests {
                 .starts_with("Azure Pipelines: azure-pipelines.yml is in the repository, but no"),
             "{found:?}"
         );
-        assert!(found.ask.is_none());
+        // Its main branch has no build validation: it asks to add a starter pipeline.
+        assert!(
+            found
+                .ask
+                .as_deref()
+                .is_some_and(|ask| ask.starts_with("Add a starter pipeline")),
+            "{found:?}"
+        );
 
         // A first plan, as for a GitHub repository.
         let found = connector
@@ -2448,5 +2720,493 @@ mod tests {
         // Nothing changed: the clone and its link are as they were.
         assert_eq!(linked_on(&worker, &repo).unwrap(), Some(linked));
         assert!(worker.shares().unwrap().get("app").is_none());
+    }
+
+    const AZURE_URL: &str = "https://dev.azure.com/acme/app/_git/app";
+
+    /// A repository on Azure Repos whose main branch has no policy, connected to az's own
+    /// sign-in and linked on worker builder as the clone stage links it: its clone has a
+    /// Makefile with test and lint targets, and is the fake az's origin, so the branch's tip on
+    /// Azure Repos is the clone's. `change` changes the fake's state first. The owner, the fake
+    /// az and its folder.
+    async fn starter_setup(
+        tmp: &Path,
+        change: impl FnOnce(&mut Value),
+    ) -> (Profile, Cli, std::path::PathBuf) {
+        let owner = Profile::open_in(&tmp.join("profiles"), "boss").unwrap();
+        owner.save().unwrap();
+        let worker = owner.create_digital_worker("builder", None).unwrap();
+        let clone = tmp.join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        origin(&clone);
+        let az_dir = tmp.join("az");
+        let az = fake_az(&az_dir);
+        let state_path = az_dir.join("state.json");
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        state["origin"] = clone.join(".git").display().to_string().into();
+        change(&mut state);
+        std::fs::write(&state_path, state.to_string()).unwrap();
+        let account = RepoAccount::AzLogin {
+            user: AZ_USER.into(),
+        };
+        let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        let (repo, _) = connector
+            .connect_account(AZURE_URL, account, None)
+            .await
+            .unwrap();
+        RepoStore {
+            repos: vec![Repo {
+                name: "app".into(),
+                slug: repo.slug.clone(),
+                host: repo.host.clone(),
+                path: clone,
+                branch: "main".into(),
+            }],
+        }
+        .save(&worker.repos_path())
+        .unwrap();
+        (owner, az, az_dir)
+    }
+
+    fn starter_request() -> Request {
+        Request {
+            url: AZURE_URL.into(),
+            workers: vec!["builder".into()],
+            ..Request::default()
+        }
+    }
+
+    /// The lines of `name` in the fake az's folder, each as JSON; none when it has none.
+    fn az_lines(az_dir: &Path, name: &str) -> Vec<Value> {
+        std::fs::read_to_string(az_dir.join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The az commands of each call the fake got, without their options.
+    fn az_commands(az_dir: &Path) -> Vec<String> {
+        az_lines(az_dir, "calls.jsonl")
+            .iter()
+            .map(|call| {
+                let args = call["args"].as_array().unwrap().iter();
+                let words: Vec<&str> = args
+                    .map(|a| a.as_str().unwrap())
+                    .take_while(|a| !a.starts_with('-'))
+                    .collect();
+                let invoked = call["args"]
+                    .as_array()
+                    .unwrap()
+                    .windows(2)
+                    .find(|pair| pair[0] == "--resource")
+                    .map(|pair| format!(" {}", pair[1].as_str().unwrap()))
+                    .unwrap_or_default();
+                format!("{}{invoked}", words.join(" "))
+            })
+            .collect()
+    }
+
+    /// What adds a starter pipeline: a push, a pipeline or a build validation policy.
+    const ADDING: [&str; 3] = [
+        "devops invoke pushes",
+        "pipelines create",
+        "repos policy build create",
+    ];
+
+    /// Issue #1894: on Azure Repos, a repository whose main branch has no build validation is
+    /// offered a starter pipeline that runs the folder's checks. When the repository's account
+    /// may add it (as Azure DevOps' security API says), the CI stage asks, and once the owner
+    /// agrees, it commits the pipeline's YAML to the branch at its tip, creates the pipeline
+    /// without running it, and makes it the branch's blocking build validation. Then the
+    /// branch's build validation is the repository's CI, and nothing more is offered.
+    #[tokio::test]
+    async fn on_azure_repos_the_ci_stage_adds_a_starter_pipeline_and_its_build_validation_once_the_owner_agrees()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let (owner, az, az_dir) = starter_setup(tmp.path(), |_| {}).await;
+        let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        let request = starter_request();
+
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert_eq!(
+            found.ask.as_deref(),
+            Some(
+                "Add a starter pipeline to dev.azure.com/acme/app/app, with its account: commit \
+                 .azure-pipelines/proofkin-checks.yml to its main branch, then create the \
+                 pipeline Proofkin checks that runs it, then make that pipeline a blocking build \
+                 validation of the main branch?"
+            )
+        );
+        assert!(
+            found.lines.contains(
+                &"Azure Pipelines: the main branch has no build validation. Proofkin can add a \
+                  starter pipeline, Proofkin checks (.azure-pipelines/proofkin-checks.yml), that \
+                  runs the checks lint, test on ubuntu-latest, a job each, and make it the \
+                  branch's blocking build validation, with the repository's account"
+                    .to_owned()
+            ),
+            "{:#?}",
+            found.lines
+        );
+        let Detail::Ci {
+            starter: Some(starter),
+            ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
+        assert!(starter.may && starter.why_not.is_none(), "{starter:?}");
+        let yaml = "# Added by Proofkin: a starter pipeline that runs the folder's checks, a job \
+                    each.\n# The branch's build validation runs it on each pull request.\n\
+                    trigger:\n  branches:\n    include:\n      - \"main\"\n\n\
+                    pool:\n  vmImage: ubuntu-latest\n\njobs:\n  \
+                    - job: lint\n    displayName: \"lint\"\n    steps:\n      - checkout: self\n      \
+                    - script: |\n          make lint\n        displayName: \"lint\"\n  \
+                    - job: test\n    displayName: \"test\"\n    steps:\n      - checkout: self\n      \
+                    - script: |\n          make test\n        displayName: \"test\"\n";
+        assert_eq!(starter.pipeline.yaml, yaml);
+        // The UI hears whether the account may, with what it would add.
+        let detail = serde_json::to_value(&found.detail).unwrap();
+        assert_eq!(detail["starter"]["may"], true);
+        assert_eq!(
+            detail["starter"]["path"],
+            ".azure-pipelines/proofkin-checks.yml"
+        );
+        // It asked Azure DevOps what the account may do: push to the repository, create a
+        // pipeline in the project, and edit the repository's policies. It added nothing yet.
+        let asked: Vec<(String, String, String)> = az_lines(&az_dir, "invoked.jsonl")
+            .iter()
+            .filter(|call| call["area"] == "security")
+            .map(|call| {
+                let text = |v: &Value| v.as_str().unwrap().to_owned();
+                (
+                    text(&call["route"]["securityNamespaceId"]),
+                    text(&call["route"]["permissions"]),
+                    text(&call["query"]["tokens"]),
+                )
+            })
+            .collect();
+        let git = "2e9eb7ed-3c0a-47d4-87c1-0ffdcd83602d";
+        let build = "33344d9c-fc72-4d6f-aba5-fa317101a7e9";
+        let owned = |(a, b, c): (&str, &str, &str)| (a.to_owned(), b.to_owned(), c.to_owned());
+        assert_eq!(
+            asked,
+            [
+                owned((git, "4", "repoV2/project-id/app-id")),
+                owned((build, "2048", "project-id")),
+                owned((git, "2048", "repoV2/project-id/app-id")),
+            ]
+        );
+        assert!(az_lines(&az_dir, "added.jsonl").is_empty());
+        let tip = Command::new("git")
+            .arg("-C")
+            .arg(tmp.path().join("clone"))
+            .args(["rev-parse", "main"])
+            .output()
+            .unwrap();
+        let tip = String::from_utf8(tip.stdout).unwrap().trim().to_owned();
+
+        // The owner agrees: it is added, with az's own sign-in.
+        let done = connector
+            .apply(Stage::Ci, &request, &Answer::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            done.lines,
+            ["Added pipeline Proofkin checks (#1), which runs \
+              .azure-pipelines/proofkin-checks.yml, as a blocking build validation of \
+              dev.azure.com/acme/app/app's main branch: the boss merges a plan's pull request \
+              there once it passes on its head"]
+        );
+        assert_eq!(
+            done.url.as_deref(),
+            Some("https://dev.azure.com/acme/app/_build?definitionId=1")
+        );
+        let added = az_lines(&az_dir, "added.jsonl");
+        assert_eq!(added.len(), 3, "{added:#?}");
+        let push = &added[0]["push"];
+        assert_eq!(
+            push["refUpdates"],
+            serde_json::json!([{ "name": "refs/heads/main", "oldObjectId": tip }])
+        );
+        let change = &push["commits"][0]["changes"][0];
+        assert_eq!(change["changeType"], "add");
+        assert_eq!(
+            change["item"]["path"],
+            "/.azure-pipelines/proofkin-checks.yml"
+        );
+        assert_eq!(change["newContent"]["content"], yaml);
+        let on_main = Command::new("git")
+            .arg("-C")
+            .arg(tmp.path().join("clone"))
+            .args(["show", "main:.azure-pipelines/proofkin-checks.yml"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(on_main.stdout).unwrap(), yaml);
+        assert_eq!(
+            added[1]["pipeline"],
+            serde_json::json!({
+                "id": 1,
+                "name": "Proofkin checks",
+                "yamlFilename": ".azure-pipelines/proofkin-checks.yml",
+                "branch": "main",
+            })
+        );
+        let policy = &added[2]["policy"];
+        assert_eq!(
+            (&policy["isBlocking"], &policy["isEnabled"]),
+            (&Value::Bool(true), &Value::Bool(true))
+        );
+        assert_eq!(policy["settings"]["buildDefinitionId"], 1);
+        assert_eq!(policy["settings"]["displayName"], "Proofkin checks");
+        assert_eq!(policy["settings"]["manualQueueOnly"], false);
+        assert_eq!(policy["settings"]["scope"][0]["refName"], "refs/heads/main");
+        let calls = az_lines(&az_dir, "calls.jsonl");
+        assert!(calls.iter().all(|call| call["pat"].is_null()), "{calls:?}");
+
+        // Now the branch's build validation is its CI: nothing more is offered.
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert!(found.ask.is_none(), "{found:?}");
+        assert!(
+            matches!(&found.detail, Detail::Ci { starter: None, .. }),
+            "{found:?}"
+        );
+        assert!(
+            found.lines.contains(
+                &"Azure Repos: the main branch's build validations: Build (Proofkin checks)"
+                    .to_owned()
+            ),
+            "{:#?}",
+            found.lines
+        );
+        let fit = crate::repo_fit::fit(&owner, "app").unwrap();
+        assert_eq!(
+            fit.rows[2].status,
+            crate::repo_fit::Status::WorksFully,
+            "{fit:#?}"
+        );
+    }
+
+    /// Issue #1894: when the repository's account may not add the starter pipeline (Azure
+    /// DevOps says it lacks a permission, or the branch's required policies take changes only
+    /// through pull requests, which Proofkin doesn't bypass), the CI stage says why, tells the
+    /// UI it may not, and asks nothing; adding it anyway is refused, and nothing is added.
+    #[tokio::test]
+    async fn on_azure_repos_a_starter_pipeline_the_account_may_not_add_is_not_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (owner, az, az_dir) = starter_setup(tmp.path(), |state| {
+            state["deniedPermissions"] =
+                serde_json::json!(["2e9eb7ed-3c0a-47d4-87c1-0ffdcd83602d:2048"]);
+        })
+        .await;
+        let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        let request = starter_request();
+
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert!(found.ask.is_none(), "{found:?}");
+        let why = "az login account worker@example.com lacks the permission: Edit policies, on \
+                   the repository";
+        let Detail::Ci {
+            starter: Some(starter),
+            ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
+        assert!(!starter.may, "{starter:?}");
+        assert_eq!(starter.why_not.as_deref(), Some(why));
+        let detail = serde_json::to_value(&found.detail).unwrap();
+        assert_eq!(detail["starter"]["may"], false);
+        assert!(
+            found.lines.contains(&format!(
+                "Azure Pipelines: the main branch has no build validation, and Proofkin can't \
+                 add a starter pipeline: {why}"
+            )),
+            "{:#?}",
+            found.lines
+        );
+        let refused = connector
+            .apply(Stage::Ci, &request, &Answer::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!("Proofkin can't add a starter pipeline to dev.azure.com/acme/app/app: {why}")
+        );
+
+        // With every permission, but a required reviewers policy on the branch: the YAML can't
+        // be committed to it without a pull request.
+        let state_path = az_dir.join("state.json");
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        state["deniedPermissions"] = serde_json::json!([]);
+        state["branchPolicies"] = serde_json::json!([{
+            "isBlocking": true,
+            "isEnabled": true,
+            "type": { "displayName": "Minimum number of reviewers" },
+            "settings": { "minimumApproverCount": 1 },
+        }]);
+        std::fs::write(&state_path, state.to_string()).unwrap();
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert!(found.ask.is_none(), "{found:?}");
+        let Detail::Ci {
+            starter: Some(starter),
+            ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
+        assert!(!starter.may, "{starter:?}");
+        assert_eq!(
+            starter.why_not.as_deref(),
+            Some(
+                "the main branch's required policies take changes only through pull requests, \
+                 and Proofkin doesn't bypass them"
+            )
+        );
+        assert!(
+            connector
+                .apply(Stage::Ci, &request, &Answer::default())
+                .await
+                .is_err()
+        );
+
+        let commands = az_commands(&az_dir);
+        assert!(
+            !commands.iter().any(|c| ADDING.contains(&c.as_str())),
+            "{commands:#?}"
+        );
+        assert!(az_lines(&az_dir, "added.jsonl").is_empty());
+    }
+
+    /// Issue #1894: the starter pipeline is offered, but the owner declines (Skip: change
+    /// nothing in the web UI, no at the terminal): only its OK adds it, so nothing is added and
+    /// the repository still has no CI.
+    #[tokio::test]
+    async fn on_azure_repos_declining_the_starter_pipeline_adds_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (owner, az, az_dir) = starter_setup(tmp.path(), |_| {}).await;
+        let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        let request = starter_request();
+
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert!(found.ask.is_some(), "{found:?}");
+
+        let commands = az_commands(&az_dir);
+        assert!(
+            commands.iter().any(|c| c == "devops invoke permissions"),
+            "{commands:#?}"
+        );
+        assert!(
+            !commands.iter().any(|c| ADDING.contains(&c.as_str())),
+            "{commands:#?}"
+        );
+        assert!(az_lines(&az_dir, "added.jsonl").is_empty());
+        let state: Value =
+            serde_json::from_str(&std::fs::read_to_string(az_dir.join("state.json")).unwrap())
+                .unwrap();
+        assert!(state["definitions"].is_null() && state["branchPolicies"].is_null());
+        let fit = crate::repo_fit::fit(&owner, "app").unwrap();
+        assert_eq!(
+            fit.rows[2].status,
+            crate::repo_fit::Status::Missing,
+            "{fit:#?}"
+        );
+    }
+
+    /// Issue #1894: when adding the starter pipeline fails part way (here Azure DevOps fails to
+    /// make the build validation, once the YAML is committed and the pipeline made), the CI
+    /// stage finds what is on Azure Repos, not in the worker's clone, which doesn't get that
+    /// commit: it asks only for what is left, and the owner's OK finishes it without committing
+    /// the file or making the pipeline again.
+    #[tokio::test]
+    async fn on_azure_repos_adding_the_starter_pipeline_again_after_a_failure_adds_only_what_is_left()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let (owner, az, az_dir) = starter_setup(tmp.path(), |state| {
+            state["failing"] = serde_json::json!(["repos policy build create"]);
+        })
+        .await;
+        let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        let request = starter_request();
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert!(found.ask.is_some(), "{found:?}");
+        let failed = connector
+            .apply(Stage::Ci, &request, &Answer::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{failed:#}").starts_with(
+                "making pipeline 1 a build validation of the main branch (the pipeline is made)"
+            ),
+            "{failed:#}"
+        );
+        let added = az_lines(&az_dir, "added.jsonl");
+        assert_eq!(added.len(), 2, "{added:#?}");
+        let yaml = added[0]["push"]["commits"][0]["changes"][0]["newContent"]["content"].clone();
+        assert!(
+            !tmp.path()
+                .join("clone/.azure-pipelines/proofkin-checks.yml")
+                .exists()
+        );
+
+        // Azure DevOps works again: only the build validation is left to add.
+        let state_path = az_dir.join("state.json");
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        state["failing"] = serde_json::json!([]);
+        std::fs::write(&state_path, state.to_string()).unwrap();
+        let found = connector
+            .find(Stage::Ci, &request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert_eq!(
+            found.ask.as_deref(),
+            Some(
+                "Add a starter pipeline to dev.azure.com/acme/app/app, with its account: make \
+                 that pipeline a blocking build validation of the main branch?"
+            )
+        );
+        let Detail::Ci {
+            starter: Some(starter),
+            ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
+        assert!(starter.pipeline.committed, "{starter:?}");
+        assert_eq!(starter.pipeline.pipeline, Some(1));
+        assert_eq!(Value::from(starter.pipeline.yaml.clone()), yaml);
+        let done = connector
+            .apply(Stage::Ci, &request, &Answer::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            done.url.as_deref(),
+            Some("https://dev.azure.com/acme/app/_build?definitionId=1")
+        );
+        let added = az_lines(&az_dir, "added.jsonl");
+        assert_eq!(added.len(), 3, "{added:#?}");
+        assert_eq!(added[2]["policy"]["settings"]["buildDefinitionId"], 1);
     }
 }

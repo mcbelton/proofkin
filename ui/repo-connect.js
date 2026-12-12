@@ -1,7 +1,9 @@
 // Connect a repository (#1396): an existing repository, the account it uses and the digital
 // workers or squad that work on it, then each stage (clone, checks, skill, CI, first plan) over
 // /api/repo-connect. A stage first says what it found and changes nothing; only its owner's OK
-// makes its change. The last stage shows how well Proofkin fits the repository
+// makes its change. On Azure Repos, the CI stage offers the starter pipeline and its build
+// validation (#1894) only when the repository's account may, and adds them only on the OK; when
+// it may not, it says why and offers nothing. The last stage shows how well Proofkin fits the repository
 // (GET /api/repos/{folder}/fit, #1893) and changes nothing. The accounts offered are the ones the
 // agent offers for the URL's host, so a new host's accounts need no change here. Uses app.js's
 // $, el, api, externalLink and checksDetectRow, and the workers (workerState) and squads
@@ -51,6 +53,9 @@ const REPO_CONNECT_OK = {
   ci: ["Open the pull request", "Opening…"],
   plan: ["Save the plan", "Saving…"],
 };
+
+/** The CI stage's OK on Azure Repos, when it offers the starter pipeline (#1894). */
+const REPO_CONNECT_STARTER_OK = ["Add the pipeline", "Adding…"];
 
 /** What each stage says while it looks. */
 const REPO_CONNECT_FINDING = {
@@ -259,7 +264,7 @@ async function submitRepoConnect(e) {
 /** The stages' view, on the first stage. */
 async function startRepoConnectStages(request, offered) {
   repoConnect.request = request;
-  repoConnect.stages = offered.stages.map((s) => ({ ...s, state: "waiting", lines: [] }));
+  repoConnect.stages = offered.stages.map((s) => ({ ...s, state: "waiting", lines: [], link: null }));
   repoConnect.at = 0;
   repoConnect.finished = false;
   repoConnect.folder = null;
@@ -316,7 +321,11 @@ function renderRepoConnectFound(found) {
   const proposals = detail.kind === "checks" ? detail.proposals ?? [] : [];
   // The checks proposed show as rows to keep, edit or drop, not again as lines.
   const asRows = new Set(proposals.map((p) => `${p.name}: ${p.command} (from ${p.source})`));
-  $("#repo-connect-lines").replaceChildren(...found.lines.filter((l) => !asRows.has(l)).map((l) => el("li", { text: l })));
+  // Why the starter pipeline isn't offered shows in its note, not again as a line.
+  const starter = detail.kind === "ci" ? detail.starter ?? null : null;
+  const notOffered = starter && !starter.may && starter.why_not ? `starter pipeline: ${starter.why_not}` : null;
+  const shown = (l) => !asRows.has(l) && !(notOffered && l.endsWith(notOffered));
+  $("#repo-connect-lines").replaceChildren(...found.lines.filter(shown).map((l) => el("li", { text: l })));
   const parts = [];
   if (detail.kind === "checks") {
     const existing = Object.entries(detail.existing ?? {});
@@ -335,10 +344,31 @@ function renderRepoConnectFound(found) {
   } else if (detail.kind === "plan" && detail.text && found.ask) {
     parts.push(repoConnectText("Plan", detail.text,
       `Saved as your playbook ${detail.playbook}, to start from Plan mode. Edit it before you save it.`));
+  } else if (starter) {
+    parts.push(repoConnectStarter(starter));
   }
   $("#repo-connect-detail").replaceChildren(...parts);
   $("#repo-connect-ask").textContent = found.ask ?? "";
   (repoConnect.rows[0]?.keep ?? $("#repo-connect-text") ?? $("#repo-connect-ok")).focus();
+}
+
+/** The starter pipeline the CI stage offers on Azure Repos (#1894). When the repository's
+ * account may add it: its YAML to read before the OK adds it (Skip adds nothing). When it may
+ * not: why, and that nothing is offered. */
+function repoConnectStarter(starter) {
+  if (!starter.may) {
+    return el("p", {
+      class: "note", id: "repo-connect-starter",
+      text: `Proofkin offers no starter pipeline: ${starter.why_not ?? "the repository's account may not add it"}. Nothing is added.`,
+    });
+  }
+  const hint = starter.committed
+    ? `${starter.path} is on the ${starter.branch} branch already: it isn't committed again.`
+    : `Committed as it is to the ${starter.branch} branch: change it there later like any file. Skip adds nothing.`;
+  return el("div", { id: "repo-connect-starter" },
+    el("details", {}, el("summary", { text: `The starter pipeline's YAML (${starter.path})` }),
+      el("pre", { class: "mono small repo-connect-findings", text: starter.yaml })),
+    el("p", { class: "muted small", text: hint }));
 }
 
 /** A box for the text a stage saves (the skill, the plan), with its label above and hint below. */
@@ -409,6 +439,9 @@ async function okRepoConnectStage() {
   if (seq !== repoConnect.seq) return;
   stage.state = "done";
   stage.lines = done.lines ?? [];
+  // The starter pipeline's URL isn't in its line: the step links to it.
+  const href = /^https?:\/\//i.test(done.url ?? "") && !stage.lines.some((l) => l.includes(done.url)) ? done.url : null;
+  stage.link = href ? { href, text: stage.id === "ci" ? "Open the pipeline" : "Open it" } : null;
   await nextRepoConnectStage();
 }
 
@@ -500,7 +533,8 @@ function renderRepoConnectSteps() {
   },
   el("span", { class: "repo-connect-step-title", text: s.title }),
   el("span", { class: "muted small", text: REPO_CONNECT_STATES[s.state] ?? s.state }),
-  s.lines.length ? el("ul", { class: "muted small" }, ...s.lines.map((l) => el("li", { text: l }))) : null));
+  s.lines.length ? el("ul", { class: "muted small" }, ...s.lines.map((l) => el("li", { text: l }))) : null,
+  s.link ? el("span", { class: "small repo-connect-step-link" }, externalLink(s.link.href, s.link.text, `${s.link.text}: ${s.title}`)) : null));
   if (repoConnect.stages.length) {
     steps.push(el("li", {
       class: `repo-connect-step ${repoConnect.fit}`,
@@ -527,7 +561,9 @@ function syncRepoConnectButtons() {
   const stage = repoConnectStage();
   if (!stage) return;
   const last = repoConnect.at === repoConnect.stages.length - 1;
-  const [label, busy] = REPO_CONNECT_OK[stage.id] ?? ["OK", "Saving…"];
+  const [label, busy] = stage.id === "ci" && repoConnect.found?.detail?.starter?.may
+    ? REPO_CONNECT_STARTER_OK
+    : REPO_CONNECT_OK[stage.id] ?? ["OK", "Saving…"];
   ok.textContent = {
     asks: repoConnect.busy ? busy : label,
     nothing: last ? "Finish" : "Next",

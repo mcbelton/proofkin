@@ -361,6 +361,107 @@ function agent(r) {
   await fire($("#repo-connect-close"), "click");
   assert.deepEqual(requests, []);
 
+  // Its CI stage (#1894): the base branch has no build validation, so the agent says whether the
+  // repository's account may add the starter pipeline and its build validation policy.
+  const starterPipeline = (more = {}) => ({
+    path: ".azure-pipelines/proofkin-checks.yml", yaml: "# Added by Proofkin\ntrigger: none\n",
+    name: "Proofkin checks", branch: "main", pipeline: null, committed: false,
+    vm_image: "ubuntu-latest", checks: { test: "make test" }, may: true, why_not: null, ...more,
+  });
+  const starterAsk = "Add a starter pipeline to dev.azure.com/acme/app/app, with its account: commit "
+    + ".azure-pipelines/proofkin-checks.yml to its main branch, then create the pipeline Proofkin checks "
+    + "that runs it, then make that pipeline a blocking build validation of the main branch?";
+  const pipelineUrl = "https://dev.azure.com/acme/app/_build?definitionId=7";
+  const azureCi = (starter) => ({
+    stage: "ci", repo: azure, ask: starter.may ? starterAsk : null,
+    lines: [
+      "No Azure Pipelines: the repository has no pipeline YAML, and az lists no pipeline that builds it",
+      starter.may
+        ? "Azure Pipelines: the main branch has no build validation. Proofkin can add a starter pipeline, Proofkin checks (.azure-pipelines/proofkin-checks.yml), that runs the checks test on ubuntu-latest, a job each, and make it the branch's blocking build validation, with the repository's account"
+        : `Azure Pipelines: the main branch has no build validation, and Proofkin can't add a starter pipeline: ${starter.why_not}`,
+    ],
+    detail: { kind: "ci", workflows: [], pipelines: [], yaml: [], other: [], add_ci: null, starter },
+  });
+  /** Opens Connect on the Azure repository and skips to its CI stage, which finds `starter`. */
+  async function toAzureCi(starter) {
+    answer = (r) => {
+      if (r.at.endsWith("/accounts")) {
+        return { body: offered({ repo: azure, service: "Azure DevOps", choices: [
+          { kind: "az-login", label: "The account the Azure CLI signed in", hint: "az keeps its sign-in",
+            fields: [{ name: "user", label: "Azure DevOps user name", secret: false, options: ["ada@example.com"] }] },
+        ] }) };
+      }
+      if (r.at.endsWith("/account")) return { body: { repo: azure, reach: { permission: "write", private: true } } };
+      const stage = r.at.slice("POST /api/repo-connect/".length);
+      if (stage === "ci") return r.body.confirm ? { body: { done: { stage, lines: ["Added pipeline Proofkin checks (#7)"], url: pipelineUrl } } } : { body: { found: azureCi(starter) } };
+      return r.body?.confirm ? agent(r) : { body: { found: { ...found[stage], repo: azure } } };
+    };
+    await fire(opener, "click");
+    await typeUrl(azureUrl);
+    $("#repo-connect-workers").querySelector("input[value=builder]").checked = true;
+    await fire(form, "submit");
+    for (let i = 0; i < 3; i++) await fire(skip, "click");
+    assert.equal(steps()[3], `ci: ${starter.may ? "Waits for your OK" : "Nothing to change"} (shown)`);
+    requests.splice(0);
+    log.splice(0);
+  }
+
+  // The account may: it asks first, with the pipeline's YAML to read, and adds them on the OK.
+  await toAzureCi(starterPipeline());
+  assert.equal($("#repo-connect-ask").textContent, starterAsk);
+  assert.equal($("#repo-connect-detail").querySelector("summary").textContent,
+    "The starter pipeline's YAML (.azure-pipelines/proofkin-checks.yml)");
+  assert.equal($("#repo-connect-detail").querySelector("pre").textContent, "# Added by Proofkin\ntrigger: none\n");
+  assert.equal($("#repo-connect-detail").querySelector(".note"), null);
+  assert.equal(ok.textContent, "Add the pipeline");
+  assert.equal(skip.hidden, false);
+  assert.deepEqual(confirmed(), [], "nothing is added before the OK");
+  let added;
+  const agree = answer;
+  answer = (r) => (r.body?.confirm ? new Promise((resolve) => { added = () => resolve(agree(r)); }) : agree(r));
+  const adding = fire(ok, "click");
+  await tick();
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["POST /api/repo-connect/ci", { ...azureRequest, confirm: true }]]);
+  assert.equal(ok.textContent, "Adding…");
+  assert.equal(ok.disabled, true);
+  assert.equal(skip.disabled, true);
+  added();
+  await adding;
+  assert.equal(steps()[3], "ci: Done");
+  const link = $("#repo-connect-steps").querySelector("li[data-stage=ci] a");
+  assert.equal(link.getAttribute("href"), pipelineUrl);
+  assert.equal(link.textContent, "Open the pipeline");
+  assert.equal(link.getAttribute("target"), "_blank");
+  assert.deepEqual(confirmed(), ["POST /api/repo-connect/ci"]);
+  await fire($("#repo-connect-close"), "click");
+
+  // The person declines: Skip adds nothing.
+  await toAzureCi(starterPipeline());
+  assert.equal(ok.textContent, "Add the pipeline");
+  await fire(skip, "click");
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["POST /api/repo-connect/plan", azureRequest]]);
+  assert.equal(steps()[3], "ci: Skipped: nothing changed");
+  assert.equal($("#repo-connect-steps").querySelector("li[data-stage=ci] a"), null);
+  assert.deepEqual(confirmed(), [], "declined: nothing was added");
+  await fire($("#repo-connect-close"), "click");
+
+  // The account may not: it says why, once, and offers nothing to OK.
+  const why = "ada@example.com lacks the permission: Edit policies on the project";
+  await toAzureCi(starterPipeline({ may: false, why_not: why }));
+  assert.equal($("#repo-connect-ask").textContent, "");
+  const note = $("#repo-connect-detail").querySelector(".note");
+  assert.equal(note.textContent, `Proofkin offers no starter pipeline: ${why}. Nothing is added.`);
+  assert.equal(lines().filter((l) => l.includes(why)).length, 0, "why is said in the note, not again as a line");
+  assert.equal(lines().length, 1);
+  assert.equal($("#repo-connect-detail").querySelector("pre"), null, "no YAML is offered");
+  assert.equal(ok.textContent, "Next");
+  assert.equal(skip.hidden, true);
+  await fire(ok, "click");
+  assert.deepEqual(requests.splice(0).map((r) => r.at), ["POST /api/repo-connect/plan"]);
+  assert.equal(steps()[3], "ci: Nothing to change");
+  assert.deepEqual(confirmed(), [], "nothing was added");
+  await fire($("#repo-connect-close"), "click");
+  requests.splice(0);
   // No markup from strings, and no style attributes (the page's CSP blocks them).
   assert.doesNotMatch(read("repo-connect.js"), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.confirm|style:/);
   console.log("ok: Connect a repository offers the accounts its host takes, then takes each stage through what it found to its owner's OK, saving only the checks kept and changing nothing a stage isn't confirmed for");

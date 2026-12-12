@@ -31901,7 +31901,9 @@ fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_an
 /// first plan) says what it found and waits for the OK: the checks' OK saves just the checks
 /// kept, as edited, a refusal keeps them, a skipped or unconfirmed stage sends nothing that
 /// changes anything, and a failed stage can be tried again. An Azure DevOps URL offers the
-/// Azure CLI's signed-in account or a token, and connects with the one picked
+/// Azure CLI's signed-in account or a token, and connects with the one picked. Its CI stage
+/// (#1894) asks before adding the starter pipeline the account may add, shows its YAML, and links
+/// to it once added; Skip adds nothing; when the account may not, it says why and offers nothing
 /// (tests/repo_connect.test.cjs, run in node).
 #[test]
 fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for()

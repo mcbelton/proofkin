@@ -27,7 +27,9 @@
 //! validation that didn't run on the head is reported and queued again
 //! (`az repos pr policy queue`), as an empty commit starts GitHub Actions again (#1367). A pull
 //! request no build validation applies to has no CI, and the folder's checks decide (#1153).
-//! Connect a repository's CI stage names the pipelines that build it ([`pipelines`]).
+//! Connect a repository's CI stage names the pipelines that build it ([`pipelines`]) and, on a
+//! default branch without a build validation, adds a starter pipeline and its build validation
+//! once the owner agrees and the account may ([`add_starter_pipeline`]).
 //!
 //! The boss's fallbacks go through it as on GitHub (#1894), with the account its owner
 //! connected the repository to. When the folder's agent doesn't bring a queued pull request up
@@ -301,42 +303,7 @@ impl AzureRepos {
 
     /// Calls Azure DevOps' REST API as `rest` says (`az devops invoke`), its body in a file.
     async fn call(&self, rest: Rest<'_>) -> Result<Value> {
-        let files = AzFiles::new()?;
-        let mut args: Vec<String> = [
-            "devops",
-            "invoke",
-            "--area",
-            rest.area,
-            "--resource",
-            rest.resource,
-            "--api-version",
-            rest.version,
-            "--http-method",
-            rest.method,
-            "--output",
-            "json",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        args.push(self.organization());
-        args.push("--route-parameters".to_owned());
-        args.push(format!("project={}", self.azure.project));
-        args.extend(
-            rest.route
-                .iter()
-                .map(|(name, value)| format!("{name}={value}")),
-        );
-        if !rest.query.is_empty() {
-            args.push("--query-parameters".to_owned());
-            args.extend(rest.query);
-        }
-        if let Some(body) = rest.body {
-            let path = files.write("body.json", &body.to_string())?;
-            args.push("--in-file".to_owned());
-            args.push(path.display().to_string());
-        }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.az(&args).await
+        call_rest(&self.cli, &self.azure, &self.account, &self.token, rest).await
     }
 
     /// Calls Azure DevOps' Git REST API on `resource` at `route` (the project and repository
@@ -1893,6 +1860,53 @@ pub(crate) async fn az_json(
         .with_context(|| format!("reading the answer of az {}", what.join(" ")))
 }
 
+/// Calls Azure DevOps' REST API in `azure`'s organization and project as `rest` says
+/// (`az devops invoke`), as `account` with `token`, its body in a file.
+async fn call_rest(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    rest: Rest<'_>,
+) -> Result<Value> {
+    let files = AzFiles::new()?;
+    let mut args: Vec<String> = [
+        "devops",
+        "invoke",
+        "--area",
+        rest.area,
+        "--resource",
+        rest.resource,
+        "--api-version",
+        rest.version,
+        "--http-method",
+        rest.method,
+        "--output",
+        "json",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    args.push(format!("--organization={}", azure.organization_url()));
+    args.push("--route-parameters".to_owned());
+    args.push(format!("project={}", azure.project));
+    args.extend(
+        rest.route
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    if !rest.query.is_empty() {
+        args.push("--query-parameters".to_owned());
+        args.extend(rest.query);
+    }
+    if let Some(body) = rest.body {
+        let path = files.write("body.json", &body.to_string())?;
+        args.push("--in-file".to_owned());
+        args.push(path.display().to_string());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    az_json(cli, account, token, &args).await
+}
+
 /// The most pipelines of a repository [`pipelines`] reads, each with an az call of its own.
 pub const MAX_PIPELINES: usize = 20;
 
@@ -1976,16 +1990,21 @@ pub async fn pipelines(
     Ok((found, listed.len()))
 }
 
-/// The policies of branch `branch` of `azure`'s repository, as `account` with `token` sees
-/// them: the repository's ID (`az repos show`), then the branch's policy configurations
-/// (`az repos policy list`), as az answers them. Changes nothing.
-pub async fn branch_policies(
+/// The IDs Azure DevOps knows a repository and its project by, as `az repos show` answers them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryIds {
+    pub repository: String,
+    pub project: String,
+}
+
+/// The IDs of `azure`'s repository and its project, as `account` with `token` sees them
+/// (`az repos show`). Changes nothing.
+pub async fn repository_ids(
     cli: &Cli,
     azure: &AzureRepo,
     account: &RepoAccount,
     token: &str,
-    branch: &str,
-) -> Result<Value> {
+) -> Result<RepositoryIds> {
     let organization = format!("--organization={}", azure.organization_url());
     let project = format!("--project={}", azure.project);
     let repository = format!("--repository={}", azure.repository);
@@ -2004,11 +2023,35 @@ pub async fn branch_policies(
         ],
     )
     .await?;
-    let id = shown["id"]
-        .as_str()
-        .filter(|id| !id.is_empty() && !id.starts_with('-'))
-        .context("az repos show didn't answer the repository's ID")?;
-    let id = format!("--repository-id={id}");
+    let id = |value: &Value, what: &str| {
+        value
+            .as_str()
+            .filter(|id| {
+                !id.is_empty() && !id.starts_with('-') && !id.contains(char::is_whitespace)
+            })
+            .map(str::to_owned)
+            .with_context(|| format!("az repos show didn't answer the {what}'s ID"))
+    };
+    Ok(RepositoryIds {
+        repository: id(&shown["id"], "repository")?,
+        project: id(&shown["project"]["id"], "project")?,
+    })
+}
+
+/// The policies of branch `branch` of `azure`'s repository, whose ID is `repository_id` (see
+/// [`repository_ids`]), as `account` with `token` sees them: the branch's policy
+/// configurations (`az repos policy list`), as az answers them. Changes nothing.
+pub async fn branch_policies(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    repository_id: &str,
+    branch: &str,
+) -> Result<Value> {
+    let organization = format!("--organization={}", azure.organization_url());
+    let project = format!("--project={}", azure.project);
+    let id = format!("--repository-id={repository_id}");
     let branch = format!("--branch=refs/heads/{branch}");
     az_json(
         cli,
@@ -2027,6 +2070,330 @@ pub async fn branch_policies(
         ],
     )
     .await
+}
+
+/// The security namespace of Git repositories' permissions.
+const GIT_NAMESPACE: &str = "2e9eb7ed-3c0a-47d4-87c1-0ffdcd83602d";
+/// The security namespace of Azure Pipelines' build permissions.
+const BUILD_NAMESPACE: &str = "33344d9c-fc72-4d6f-aba5-fa317101a7e9";
+/// Git repositories' Contribute permission: pushing to a branch.
+const GIT_CONTRIBUTE: u32 = 4;
+/// Git repositories' Edit policies permission.
+const GIT_EDIT_POLICIES: u32 = 2048;
+/// Azure Pipelines' Edit build pipeline permission, which creating one needs.
+const BUILD_EDIT_DEFINITION: u32 = 2048;
+
+/// A starter pipeline Connect a repository adds to a repository on Azure Repos whose default
+/// branch has no build validation (#1894): its YAML file, committed to the branch, the pipeline
+/// that runs it, and that pipeline as a blocking build validation of the branch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StarterPipeline {
+    /// Its YAML file, from the repository's root.
+    pub path: String,
+    pub yaml: String,
+    /// The pipeline's name, and its build validation's.
+    pub name: String,
+    /// The branch it goes on, and validates.
+    pub branch: String,
+    /// The pipeline that runs `path` already, which isn't made again.
+    pub pipeline: Option<u64>,
+    /// `path` is on the branch already: it isn't committed again.
+    pub committed: bool,
+}
+
+impl StarterPipeline {
+    /// What adding it needs the account to may do: each permission's namespace, bit, the token
+    /// it is checked on, and its name in words.
+    fn needs(&self, ids: &RepositoryIds) -> Vec<(&'static str, u32, String, &'static str)> {
+        let repository = format!("repoV2/{}/{}", ids.project, ids.repository);
+        let mut needs = Vec::new();
+        if !self.committed {
+            needs.push((
+                GIT_NAMESPACE,
+                GIT_CONTRIBUTE,
+                repository.clone(),
+                "Contribute, on the repository",
+            ));
+        }
+        if self.pipeline.is_none() {
+            needs.push((
+                BUILD_NAMESPACE,
+                BUILD_EDIT_DEFINITION,
+                ids.project.clone(),
+                "Edit build pipeline, on the project's pipelines",
+            ));
+        }
+        needs.push((
+            GIT_NAMESPACE,
+            GIT_EDIT_POLICIES,
+            repository,
+            "Edit policies, on the repository",
+        ));
+        needs
+    }
+}
+
+/// The permissions adding `starter` to `azure`'s repository (see [`add_starter_pipeline`])
+/// needs that `account` with `token` lacks, in words, as Azure DevOps evaluates them for it
+/// (its security API, through `az devops invoke`); empty: it may add it. Changes nothing.
+pub async fn starter_permissions_lacking(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    ids: &RepositoryIds,
+    starter: &StarterPipeline,
+) -> Result<Vec<&'static str>> {
+    let mut lacking = Vec::new();
+    for (namespace, bit, on, words) in starter.needs(ids) {
+        let answer = call_rest(
+            cli,
+            azure,
+            account,
+            token,
+            Rest {
+                area: "security",
+                resource: "permissions",
+                route: vec![
+                    ("securityNamespaceId", namespace.to_owned()),
+                    ("permissions", bit.to_string()),
+                ],
+                query: vec![format!("tokens={on}")],
+                method: "GET",
+                body: None,
+                version: API_VERSION,
+            },
+        )
+        .await
+        .with_context(|| format!("reading whether the account has {words}"))?;
+        let has = answer["value"][0]
+            .as_bool()
+            .with_context(|| format!("Azure DevOps didn't say whether the account has {words}"))?;
+        if !has {
+            lacking.push(words);
+        }
+    }
+    Ok(lacking)
+}
+
+/// The commit branch `branch` of `azure`'s repository is at, as `account` with `token` sees it
+/// (`az repos ref list`). Changes nothing.
+pub async fn branch_tip(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    branch: &str,
+) -> Result<String> {
+    let organization = format!("--organization={}", azure.organization_url());
+    let project = format!("--project={}", azure.project);
+    let repository = format!("--repository={}", azure.repository);
+    let filter = format!("--filter=heads/{branch}");
+    let refs = az_json(
+        cli,
+        account,
+        token,
+        &[
+            "repos",
+            "ref",
+            "list",
+            &organization,
+            &project,
+            &repository,
+            &filter,
+            "--output",
+            "json",
+        ],
+    )
+    .await?;
+    let name = format!("refs/heads/{branch}");
+    refs.as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["name"].as_str() == Some(name.as_str()))
+        .and_then(|r| r["objectId"].as_str())
+        .filter(|id| !id.is_empty() && !id.starts_with('-'))
+        .map(str::to_owned)
+        .with_context(|| format!("Azure DevOps has no branch {branch} in {}", azure.slug()))
+}
+
+/// Azure DevOps' error for an item a commit doesn't have.
+const ITEM_NOT_FOUND: &str = "TF401174";
+
+/// The text of file `path`, from the repository's root, at `commit` of `azure`'s repository, as
+/// `account` with `token` reads it (Git's items API); `None` when the commit has no such file.
+/// Changes nothing.
+pub async fn file_at(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    commit: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    let files = AzFiles::new()?;
+    let named = files.write("path.txt", &format!("/{path}"))?;
+    let item = call_rest(
+        cli,
+        azure,
+        account,
+        token,
+        Rest {
+            area: "git",
+            resource: "items",
+            route: vec![("repositoryId", azure.repository.clone())],
+            query: vec![
+                format!("path=@{}", named.display()),
+                format!("versionDescriptor.version={commit}"),
+                "versionDescriptor.versionType=commit".to_owned(),
+                "includeContent=true".to_owned(),
+            ],
+            method: "GET",
+            body: None,
+            version: API_VERSION,
+        },
+    )
+    .await;
+    match item {
+        Ok(item) => item["content"]
+            .as_str()
+            .map(|text| Some(text.to_owned()))
+            .with_context(|| format!("Azure DevOps didn't give the text of {}", plain(path))),
+        Err(e) if format!("{e:#}").contains(ITEM_NOT_FOUND) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", plain(path))),
+    }
+}
+
+/// Adds `starter` to `azure`'s repository, whose IDs are `ids`, as `account` with `token`:
+/// commits its YAML file to its branch at the branch's tip, unless it is there already (Git's
+/// pushes API, which refuses a branch that moved, or whose policies take changes only through
+/// pull requests), creates the pipeline that runs it without running it
+/// (`az pipelines create`), unless there is one, and makes that pipeline a blocking build
+/// validation of the branch (`az repos policy build create`). Its pipeline's ID.
+pub async fn add_starter_pipeline(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    ids: &RepositoryIds,
+    starter: &StarterPipeline,
+) -> Result<u64> {
+    let organization = format!("--organization={}", azure.organization_url());
+    let project = format!("--project={}", azure.project);
+    let repository = format!("--repository={}", azure.repository);
+    let branch = &starter.branch;
+    if !starter.committed {
+        let name = format!("refs/heads/{branch}");
+        let tip = branch_tip(cli, azure, account, token, branch).await?;
+        let push = json!({
+            "refUpdates": [{ "name": name, "oldObjectId": tip }],
+            "commits": [{
+                "comment": format!("Add {}: a starter pipeline that runs the checks", starter.path),
+                "changes": [{
+                    "changeType": "add",
+                    "item": { "path": format!("/{}", starter.path) },
+                    "newContent": { "content": starter.yaml, "contentType": "rawtext" },
+                }],
+            }],
+        });
+        call_rest(
+            cli,
+            azure,
+            account,
+            token,
+            Rest {
+                area: "git",
+                resource: "pushes",
+                route: vec![("repositoryId", azure.repository.clone())],
+                query: Vec::new(),
+                method: "POST",
+                body: Some(&push),
+                version: API_VERSION,
+            },
+        )
+        .await
+        .with_context(|| format!("committing {} to the {branch} branch", starter.path))?;
+    }
+    let files = AzFiles::new()?;
+    let name = files.write("name.txt", &starter.name)?;
+    let pipeline = match starter.pipeline {
+        Some(id) => id,
+        None => {
+            let name_arg = format!("--name=@{}", name.display());
+            let branch_arg = format!("--branch={branch}");
+            let yml = format!("--yml-path={}", starter.path);
+            let created = az_json(
+                cli,
+                account,
+                token,
+                &[
+                    "pipelines",
+                    "create",
+                    &name_arg,
+                    &organization,
+                    &project,
+                    &repository,
+                    "--repository-type=tfsgit",
+                    &branch_arg,
+                    &yml,
+                    "--skip-first-run=true",
+                    "--output",
+                    "json",
+                ],
+            )
+            .await
+            .with_context(|| {
+                let committed = if starter.committed {
+                    String::new()
+                } else {
+                    format!(" ({} is committed to the {branch} branch)", starter.path)
+                };
+                format!(
+                    "creating the pipeline that runs {}{committed}",
+                    starter.path
+                )
+            })?;
+            created["id"]
+                .as_u64()
+                .context("az pipelines create didn't answer the pipeline's ID")?
+        }
+    };
+    let display = format!("--display-name=@{}", name.display());
+    let definition = format!("--build-definition-id={pipeline}");
+    let repository_id = format!("--repository-id={}", ids.repository);
+    let branch_ref = format!("--branch=refs/heads/{branch}");
+    az_json(
+        cli,
+        account,
+        token,
+        &[
+            "repos",
+            "policy",
+            "build",
+            "create",
+            &organization,
+            &project,
+            &repository_id,
+            &branch_ref,
+            &definition,
+            &display,
+            "--blocking=true",
+            "--enabled=true",
+            "--manual-queue-only=false",
+            "--queue-on-source-update-only=false",
+            "--valid-duration=720",
+            "--output",
+            "json",
+        ],
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "making pipeline {pipeline} a build validation of the {branch} branch (the pipeline \
+             is made)"
+        )
+    })?;
+    Ok(pipeline)
 }
 
 /// `text` as Azure DevOps gave it, on one line and without control characters.

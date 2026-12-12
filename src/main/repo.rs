@@ -403,6 +403,12 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
                     add_ci: Some(offer),
                     ..
                 } => println!("{}:\n{}", offer.path, offer.workflow),
+                Detail::Ci {
+                    starter: Some(starter),
+                    ..
+                } if starter.may => {
+                    println!("{}:\n{}", starter.pipeline.path, starter.pipeline.yaml)
+                }
                 Detail::Plan {
                     text: Some(text), ..
                 } => println!("\n{text}"),

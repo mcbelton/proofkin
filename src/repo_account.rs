@@ -223,6 +223,15 @@ impl AzureRepo {
         format!("{}/pullrequest/{number}", self.web_url())
     }
 
+    /// The web URL of its project's Azure Pipelines pipeline `id`.
+    pub fn pipeline_url(&self, id: u64) -> String {
+        format!(
+            "{}/{}/_build?definitionId={id}",
+            self.organization_url(),
+            percent_encode(&self.project)
+        )
+    }
+
     pub fn repo_ref(&self) -> RepoRef {
         RepoRef {
             host: AZURE_HOST.to_owned(),

@@ -397,6 +397,97 @@ fn job_id(name: &str, taken: &[String]) -> String {
     id
 }
 
+/// The starter Azure Pipelines pipeline Connect a repository adds on Azure Repos (#1894).
+pub const AZURE_PIPELINE: &str = ".azure-pipelines/proofkin-checks.yml";
+
+/// The starter Azure Pipelines pipeline for a folder on Azure Repos (see [`azure_pipeline`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AzurePipeline {
+    /// Where it goes in the repository ([`AZURE_PIPELINE`]).
+    pub path: String,
+    pub yaml: String,
+    /// The Microsoft-hosted agent image its jobs run on: `ubuntu-latest`, or `windows-latest`
+    /// when a check runs something only Windows has.
+    pub vm_image: String,
+    /// The checks it runs, a job each: name and command.
+    pub checks: BTreeMap<String, String>,
+}
+
+/// The starter Azure Pipelines pipeline for the folder at `folder`, whose default branch is
+/// `branch`, running its `checks` (see [`checks_for`]) a job each, on a Microsoft-hosted agent,
+/// whose image has the usual toolchains. Pushes to `branch` run it; a pull request runs it as
+/// its branch's build validation, as Azure Repos ignores a YAML pipeline's `pr` trigger. An
+/// error when it has no check to run.
+pub fn azure_pipeline(
+    folder: &Path,
+    branch: &str,
+    checks: &BTreeMap<String, String>,
+) -> Result<AzurePipeline> {
+    let checks = checks_for(folder, checks);
+    if checks.is_empty() {
+        bail!(
+            "the folder has no checks for a pipeline to run: add some first (proofkin share \
+             checks <folder> --detect)"
+        );
+    }
+    let windows = checks.values().any(|command| windows_only(command));
+    let vm_image = if windows {
+        "windows-latest"
+    } else {
+        "ubuntu-latest"
+    };
+    let mut yaml = String::from(
+        "# Added by Proofkin: a starter pipeline that runs the folder's checks, a job each.\n",
+    );
+    yaml += "# The branch's build validation runs it on each pull request.\n";
+    yaml += &format!(
+        "trigger:\n  branches:\n    include:\n      - {}\n",
+        quoted(branch)
+    );
+    yaml += &format!("\npool:\n  vmImage: {vm_image}\n\njobs:\n");
+    let mut ids: Vec<String> = Vec::new();
+    for (name, command) in &checks {
+        let id = azure_job_id(name, &ids);
+        yaml += &format!("  - job: {id}\n    displayName: {}\n", quoted(name));
+        yaml += "    steps:\n      - checkout: self\n";
+        yaml += "      - script: |\n";
+        for line in command.trim().lines().map(str::trim_end) {
+            if line.trim().is_empty() {
+                yaml += "\n";
+            } else {
+                yaml += &format!("          {line}\n");
+            }
+        }
+        yaml += &format!("        displayName: {}\n", quoted(name));
+        ids.push(id);
+    }
+    Ok(AzurePipeline {
+        path: AZURE_PIPELINE.to_owned(),
+        yaml,
+        vm_image: vm_image.to_owned(),
+        checks,
+    })
+}
+
+/// An Azure Pipelines job name for check `name`, unlike those `taken`: letters, digits and
+/// `_`, not starting with a digit.
+fn azure_job_id(name: &str, taken: &[String]) -> String {
+    let mut id: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if !id.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        id = format!("check_{id}");
+    }
+    let base = id.clone();
+    let mut n = 2;
+    while taken.contains(&id) {
+        id = format!("{base}_{n}");
+        n += 1;
+    }
+    id
+}
+
 /// Linked repository `name` of `profile`, and its folder's checks.
 fn linked(profile: &Profile, name: &str) -> Result<(Repo, BTreeMap<String, String>)> {
     let repo = RepoStore::load(&profile.repos_path())?.get(name)?.clone();
