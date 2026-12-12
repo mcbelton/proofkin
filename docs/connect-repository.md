@@ -50,7 +50,7 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
    requests. A repository without one is offered [Add CI](../README.md#repositories-without-ci)'s
    pull request, opened with the repository's account. An `azure-pipelines.yml` is named. On
    Azure Repos, GitHub Actions don't run and Add CI has nothing to offer: the stage finds its
-   Azure Pipelines and changes nothing. It reads the pipeline YAML in the repository
+   Azure Pipelines. It reads the pipeline YAML in the repository
    (`azure-pipelines.yml` or `.yaml`, and the YAML files in `.azure-pipelines/`), and the
    pipelines that build it (`az pipelines list`, then `az pipelines show` for the YAML file each
    runs, for up to 20 pipelines), with the repository's account. It names each pipeline and the
@@ -58,7 +58,12 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
    YAML), and a YAML file no pipeline runs. When az can't list them, it says why and names the
    YAML files. There a pull request's build validations are its CI; the boss merges one no
    build validation applies to on the checks the folder's agent ran, once its branch policies
-   pass (see [Azure Repos](azure-repos.md#azure-pipelines)).
+   pass (see [Azure Repos](azure-repos.md#azure-pipelines)). When the default branch has no
+   build validation and the repository's account may add one, the stage offers a starter
+   pipeline that runs the folder's checks, `.azure-pipelines/proofkin-checks.yml`, and shows its
+   YAML: **Add the pipeline** commits it to the branch, creates its pipeline and makes that the
+   branch's blocking build validation. When the account may not, the stage says why and offers
+   nothing ([A starter pipeline](azure-devops.md#a-starter-pipeline-for-a-branch-without-build-validation)).
 5. **A first plan.** The `discover` playbook on the first worker's folder: it learns the
    repository into the knowledge base, proves its `test` check (or its first check) passes as
    documented, and asks you to confirm. Your OK saves it as your playbook `connect-<folder>`,
@@ -164,10 +169,9 @@ report up to date.
 
 - GitHub (github.com or a GitHub Enterprise Server): **Works fully**. Pull requests, checks,
   CI-fix and review rounds, merge-queue batches and the boss's merge all work.
-- Azure Repos: **Works partly**. Pull requests, CI-fix and review rounds and the boss's merge
-  work; merge-queue batches, Copilot reviews, the boss's fallbacks and pull request labels are
-  GitHub's only, and merged pull requests' evidence doesn't record their builds. The fix links
-  to [what doesn't work on Azure Repos yet](azure-devops.md#not-yet).
+- Azure Repos: **Works partly**. Pull requests, CI-fix and review rounds, merge-queue batches,
+  the boss's merge and its fallbacks work; Copilot doesn't review its pull requests. The fix
+  links to [what doesn't work on Azure Repos yet](azure-devops.md#not-yet).
 - Azure Repos without an Azure DevOps account connected: **Missing**, as its workers can't push
   or open pull requests. Fix: connect its account,
   `proofkin repo connect <url> --worker <worker> --az-user <you> --profile <you>` (or `--token`;
@@ -200,7 +204,9 @@ report up to date.
   validation in the base branch's policies: **Missing**. Fix:
   [Add CI](../README.md#repositories-without-ci) (`proofkin repo add-ci <folder>`), run a
   workflow on `pull_request`, or on Azure Repos add a pipeline to the branch's policies as a
-  build validation (the link opens the project's repository settings); or let the boss merge
+  build validation (the link opens the project's repository settings; Connect's **Find its CI**
+  stage offers a [starter pipeline](azure-devops.md#a-starter-pipeline-for-a-branch-without-build-validation));
+  or let the boss merge
   on the workers' checks, `proofkin share pull-requests <folder> --merge-without-ci`. With
   that on, the row **Works partly**.
 - Connect hasn't looked for its CI yet: **Missing**. Fix: run its **Find its CI** stage
@@ -262,8 +268,11 @@ The web UI uses these endpoints:
   `found`, with its `lines`, the `ask` to confirm (`null` when there is nothing to change) and
   its `detail`. With `"confirm": true` it makes the change and answers `done`. The checks
   stage saves `checks` (each name to its command). The skill and plan stages save `text` when
-  it is given, else what they found. The checks and skill stages' progress comes as
-  `repo-connect` events.
+  it is given, else what they found. On Azure Repos, the CI stage's `detail.starter` is the
+  starter pipeline it offers (its `path`, `yaml`, `branch`, `committed`, and `may`, with
+  `why_not` when the account may not add it); its confirm adds it only with `text`, the YAML
+  shown, and `committed`, whether it was on the branch already, as the stage showed them. The
+  checks and skill stages' progress comes as `repo-connect` events.
 - `GET /api/repos/{folder}/fit` answers the [fit report](#how-well-proofkin-fits-it) of the
   repository linked as `folder` on the agent's profile or one of its digital workers, changing
   nothing: its `folder`, `repo` (`host/slug`, such as `github.com/acme/shop`), `url` and

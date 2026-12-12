@@ -20,8 +20,13 @@ The folder's agent does what it does on GitHub:
   proof), as a draft if the step says so. An earlier try's pull request from the same commit
   (`az repos pr list`) is followed instead of opening another. Azure DevOps keeps 4000
   characters of a description: a longer one is cut, and says so.
-- It asks the step's reviewers (`az repos pr reviewer add`), and follows the pull request
-  (`az repos pr show`) until it completes or is abandoned: GitHub's `MERGED` and `CLOSED`.
+- It asks the step's reviewers (`az repos pr reviewer add`): Azure DevOps users its
+  `reviewers=` names by email, optional ones, or required ones with a `!` after the email, which
+  it then makes required through Azure DevOps' REST API. It tags the pull request with its
+  labels (`labels=`, then the repository's `pr_labels:`), through Azure DevOps' pull request
+  labels API ([Reviewers and tags](azure-devops.md#reviewers-and-tags)). It follows the pull
+  request (`az repos pr show`) until it completes or is abandoned: GitHub's `MERGED` and
+  `CLOSED`.
 - Of a run tracked in Azure Boards, it links the pull request to the step's Task, or to the
   run's work item (`az repos pr work-item add`), so a branch policy that checks for linked work
   items passes, and again if the link goes missing: it checks the link
@@ -41,8 +46,9 @@ A review round works as it does on GitHub. It reads the pull request's comment t
 (`az devops invoke`, Azure DevOps' `pullRequestThreads`): an active thread with a person's
 comment is a review thread, on the file and line it was left on; Azure DevOps' own threads,
 such as votes and pushes, aren't. Like on GitHub, a round acts only on the threads of the people
-chosen for it; on Azure Repos the folder's owner names them by their Azure DevOps user names
-(`proofkin share pull-requests app --review-from ada@example.com`), and threads with anyone
+chosen for it: on Azure Repos, the Azure DevOps users the step's `reviewers=` names, and those
+the folder's owner names by their Azure DevOps user names
+(`proofkin share pull-requests app --review-from ada@example.com`); threads with anyone
 else's comments wait for a person. It answers each thread in the thread, marked as Proofkin's
 own reply, resolves a thread it fixed (status `fixed`), and leaves one it declined active for a
 person: the next round doesn't answer it again, and the boss doesn't merge while it is open.
@@ -92,6 +98,10 @@ queue, are its CI (issue #1396, part 3), as GitHub's checks are a GitHub pull re
   with its base, when the folder lets it
   (`proofkin share pull-requests <folder> --merge-without-ci`,
   [Repositories without CI](../README.md#repositories-without-ci), #1153).
+- Once the pull request merged, the step reads its blocking build validations' builds
+  (`az repos pr policy list`, then `az pipelines build show` for each) and records them in its
+  signed evidence as the merged head's CI checks
+  ([The builds in a merged pull request's evidence](azure-devops.md#the-builds-in-a-merged-pull-requests-evidence)).
 
 ## The boss's merge
 
@@ -106,16 +116,33 @@ one the folder's checks ran on). It then completes the pull request at that head
 commit, which Azure DevOps refuses if the head moved; it never bypasses a policy. Its merge
 record, and its comment on the pull request, name the Azure DevOps account.
 
+With the same account, the boss also
+([The boss's merge queue and fallbacks](azure-devops.md#the-bosss-merge-queue-and-fallbacks)):
+
+- tests ready pull requests together on a batch branch, `proofkin/queue/<n>`, of merge commits
+  Azure DevOps makes (its merges API, through `az devops invoke`; then its refs API makes the
+  branch), runs the pipeline of each required build validation of the base branch there
+  (`az pipelines build queue`, `az pipelines build show`), and completes them in order once the
+  builds pass;
+- merges the base into a queued pull request's branch when its agent doesn't (a merge commit
+  Azure DevOps makes, the branch moved to it from the ready head only);
+- follows and merges a pull request whose folder's agent is gone, once its policies pass on a
+  head that contains the signed work (Azure DevOps' commit diff, `diffs/commits`);
+- reviews the threads a round declined, with a diff it makes from the files the commit diff
+  names and their text before and after (its items API), compared by `git diff`.
+
+## Connect a repository
+
+[Connect a repository](connect-repository.md) takes Azure DevOps repositories: it connects one
+to an az login account or an Azure DevOps token, clones it on your digital workers and takes it
+through the same stages as a GitHub repository. Its CI stage finds the repository's Azure
+Pipelines: its pipeline YAML, and the pipelines az lists for it. On a default branch without a
+build validation, it offers a starter pipeline that runs the folder's checks, and adds it on
+your OK: Git's pushes API commits its YAML, `az pipelines create` makes the pipeline and
+`az repos policy build create` its build validation
+([A starter pipeline](azure-devops.md#a-starter-pipeline-for-a-branch-without-build-validation)).
+
 ## Not yet
 
-- A merged pull request's evidence doesn't record its Azure Pipelines builds.
-- The boss builds merge-queue batches, follows a pull request whose peer is gone, and reviews
-  declined comments only on GitHub. Copilot reviews only GitHub's pull requests.
-- A step's `reviewers=` takes GitHub logins and peers: name Azure DevOps reviewers whose threads
-  the rounds act on with `--review-from`.
-- A pull request step's labels (`labels=`, and its repository's `pr_labels:`) go only on
-  GitHub's pull requests: on Azure Repos, its result says it didn't add them.
-- [Connect a repository](connect-repository.md) takes Azure DevOps repositories: it connects
-  one to an az login account or an Azure DevOps token, clones it on your digital workers and
-  takes it through the same stages as a GitHub repository. Its CI stage finds the repository's
-  Azure Pipelines: its pipeline YAML, and the pipelines az lists for it.
+- Copilot reviews only GitHub's pull requests.
+- New repository and From an idea's **A new repository** make GitHub repositories only.

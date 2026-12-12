@@ -3394,7 +3394,9 @@ requests that pass at the same time can conflict or break main.
 
   The boss reads the workflows again every 10 minutes, so batches start once that is on
   main. If CI still doesn't start on a batch branch within 10 minutes, the queue goes back
-  to one at a time and says so.
+  to one at a time and says so. On Azure Repos, the boss itself queues the pipeline of each
+  required build validation of main on the batch branch, so batches need one there
+  ([Merge-queue batches](docs/azure-devops.md#merge-queue-batches)).
 - A pull request that takes its turn alone (no other is ready, CI doesn't run on batch
   branches, or a batch split it out) merges only when its passing CI ran on a commit that
   contains the current
@@ -3405,7 +3407,9 @@ requests that pass at the same time can conflict or break main.
   merge fails the step's checks). If the agent can't (it runs a release older than v0.53.0,
   isn't connected, or hasn't pushed within 5 minutes), the boss merges main in itself
   through GitHub's **Update branch** (a merge commit, only while the head is the one it
-  checked). Either way CI runs again, and the pull request keeps its first place while it
+  checked; on Azure Repos, a merge commit Azure DevOps makes,
+  [likewise](docs/azure-devops.md#bringing-a-queued-pull-request-up-to-date)). Either way
+  CI runs again, and the pull request keeps its first place while it
   does, for up to an hour; the others wait. GitHub's **Ready to merge** isn't enough: it
   doesn't know main moved since the pull request's CI ran.
 - If merging main in hits a conflict, only that pull request steps aside: it leaves the
@@ -4664,7 +4668,10 @@ ship after ok pr @alice:shop
   ([Proven GitHub accounts](#proven-github-accounts)); a login typed for it isn't used.
   `reviewers=` names others instead: `me`, a peer on your allowlist, a squad (`#reviewers`,
   its members) or any GitHub login (`reviewers=me,carol,#reviewers,octocat`, at most 10);
-  `reviewers=none` asks no one. The plan check
+  `reviewers=none` asks no one. On Azure Repos it also takes Azure DevOps users by email,
+  optional reviewers, or required ones with a `!` after the email
+  (`reviewers=ada@example.com,bo@example.com!`; see
+  [Reviewers and tags](docs/azure-devops.md#reviewers-and-tags)). The plan check
   warns about each one it can't ask, saying why. The folder's agent
   asks GitHub for each one when it opens the pull request (never again for one it opened
   before); GitHub only asks the repository's collaborators, and never the pull request's
@@ -4679,7 +4686,8 @@ ship after ok pr @alice:shop
   requests of every pull request step in its folders with a `pr_labels:` line, such as
   `pr_labels: windows`: the boss adds them after the step's own when it sends the step,
   each once whatever its case. A pull request an earlier try opened isn't labeled again,
-  and pull requests on Azure Repos aren't labeled. If GitHub refuses the labels, the step
+  and on Azure Repos the labels are the pull request's tags
+  ([Reviewers and tags](docs/azure-devops.md#tags)). If GitHub refuses the labels, the step
   goes on: its result says which labels it added, and which it didn't and why. A peer on a
   release before 0.56.6 opens the pull request without them: the plan check warns about
   such peers for a step with `labels=`, and the step's card says so when the boss sends it
@@ -5427,7 +5435,10 @@ ship after ok pr @alice:shop
   watching both stay in the recorded repository.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
   follows the same pull request.
-- If no peer can take over, the boss watches with its own GitHub account, without pushing
+- If no peer can take over, the boss watches with its own GitHub account (on Azure Repos, the
+  account its owner connected the repository to:
+  [A pull request whose agent is gone](docs/azure-devops.md#a-pull-request-whose-agent-is-gone)),
+  without pushing
   to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
   confirms the pull request is clean, the head is green (at least one check other than
   `proofkin` ran and the checks passed) and there are no open review threads. As for a pull
@@ -5966,8 +5977,10 @@ A run **passes** only if every claim is proven. Runs are saved in the boss's pro
 A plan that relies on pull request CI can leave out `claim:` lines. If its pull request
 is merged by the boss or by a person and the required checks pass (all checks if none are
 required), the worker records the pull request number, merged head and check results in
-its signed step evidence. The feed reports this as info instead of warning about missing
-claims. If the pull request wasn't merged, had no checks, or GitHub can't confirm they
+its signed step evidence (on Azure Repos, its blocking build validations' Azure Pipelines
+builds: [the builds in its evidence](docs/azure-devops.md#the-builds-in-a-merged-pull-requests-evidence)).
+The feed reports this as info instead of warning about missing
+claims. If the pull request wasn't merged, had no checks, or its host can't confirm they
 passed, the missing-claims warning still applies.
 
 A task you run on its own (not in a plan) is saved as a one-step run too when there is

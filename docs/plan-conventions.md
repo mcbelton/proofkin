@@ -230,8 +230,9 @@ the other checks passed. A failed one gets a CI-fix round with its job's log, li
 failed check ([Labels](../README.md#pull-request-labels) and
 [the checks a label starts](../README.md#labeled-checks)).
 
-The line names at most 10 labels, each at most 50 characters, with no comma. Pull requests
-on Azure Repos aren't labeled, and a peer on a release before v0.56.6 opens its pull
+The line names at most 10 labels, each at most 50 characters, with no comma. On Azure Repos,
+they are the pull request's tags, and start no pipeline
+([Reviewers and tags](azure-devops.md#tags)). A peer on a release before v0.56.6 opens its pull
 requests without the labels: the step's card says so when the boss sends it to one.
 
 ## How the plan check warns
