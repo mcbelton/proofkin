@@ -156,8 +156,8 @@ pub use items::{
 };
 pub(crate) use linking::check_issue_destination;
 pub use linking::{
-    Destination, check, check_plan, link, open, open_for, open_repo, plans_repository,
-    prepare_link, unlink, work_repo_warning,
+    Destination, check, check_plan, link, open, open_for, open_for_run, open_repo,
+    plans_repository, prepare_link, unlink, work_repo_warning,
 };
 pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,

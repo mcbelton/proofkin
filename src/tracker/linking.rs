@@ -120,6 +120,24 @@ pub async fn open_for(profile: &Profile, kind: Kind) -> Result<Option<Tracker>> 
     }
 }
 
+/// The tracker the issues filed about `plan`'s run once it ended go to, such as its
+/// performance fixes (see [`crate::perf::file_fixes`]), when it worked in `repos` (see
+/// [`work_repositories`]): the GitHub tracker it is tracked in (see [`Slot::for_run`]), with
+/// who can read it and the repositories read again, as when the run starts. The privacy
+/// guard's refusal (see [`super::refused`]) when more people can read it than can read one of
+/// the repositories, or it is on another host than one's that the owner didn't map there; an
+/// error when the run isn't tracked on GitHub; none when no tracker is linked to track it.
+pub async fn open_for_run(
+    profile: &Profile,
+    plan: &Plan,
+    repos: &WorkRepos,
+) -> Result<Option<Tracker>> {
+    match guard::at_filing(profile, plan, repos, &guard::Live(profile)).await? {
+        Some(config) => config.connect(profile).await.map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Opens a repository on the profile's GitHub host, with the board a run would use.
 pub async fn open_repo(profile: &Profile, repo: &str, preferred: Slot) -> Result<Tracker> {
     if !crate::github::valid_repo_slug(repo) {

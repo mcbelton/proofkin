@@ -548,8 +548,9 @@ pub(super) struct FilePerfIssues {
     fixes: Vec<String>,
 }
 
-/// Files fixes of a performance analysis of run `id` as issues on the profile's tracker:
-/// each an enhancement labeled `performance`. A fix already filed isn't filed again.
+/// Files fixes of a performance analysis of run `id` as issues in the tracker the run is
+/// tracked in, held to the privacy guard as the run is (see [`run_tracker`]): each an
+/// enhancement labeled `performance`. A fix already filed isn't filed again.
 pub(super) async fn file_perf_issues(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -594,10 +595,7 @@ pub(super) async fn file_perf_issues(
     }
     let mut errors = Vec::new();
     if !wanted.is_empty() {
-        let tracker = crate::tracker::open_for(&s.info.profile, crate::plan::Kind::Enhancement)
-            .await
-            .map_err(|e| bad_request(format!("{e:#}")))?
-            .ok_or_else(|| bad_request("this agent has no tracker: link one to file issues"))?;
+        let tracker = run_tracker(&s, &run).await?;
         let mut new = serde_json::Map::new();
         for (fix, result) in crate::perf::file_fixes(&tracker, report, &wanted, &run.id).await {
             match result {
@@ -633,4 +631,36 @@ pub(super) async fn file_perf_issues(
         ));
     }
     Ok(Json(json!({ "issues": issues, "errors": errors })))
+}
+
+/// The tracker the issues filed about `run` go to: the one it is tracked in, from the
+/// repositories its steps worked in, held to the privacy guard as the run is (#2197, see
+/// [`crate::tracker::open_for_run`]). The guard's refusal says why, with its code and fixes.
+async fn run_tracker(s: &AppState, run: &RunRecord) -> Result<crate::tracker::Tracker, ApiError> {
+    let mut plan = crate::plan::Plan::parse(&run.plan_text)
+        .map_err(|e| bad_request(format!("run {}'s plan doesn't parse now: {e:#}", run.id)))?;
+    // As it ran: a step a resume moved worked in the folder it went to.
+    for step in &mut plan.steps {
+        if let Some(ran) = run.steps.iter().find(|s| s.step.id == step.id) {
+            step.target = ran.step.target.clone();
+            step.share = ran.step.share.clone();
+        }
+    }
+    let profile = s.profile_now();
+    let squads = s.squads.lock().unwrap().clone();
+    let repos = crate::tracker::work_repositories(&profile, &plan, &s.agent.peers(), &squads);
+    crate::tracker::open_for_run(&profile, &plan, &repos)
+        .await
+        .map_err(|e| match crate::tracker::refused(&e) {
+            Some(refusal) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": refusal.message,
+                    "code": refusal.code,
+                    "fixes": refusal.fixes,
+                })),
+            ),
+            None => bad_request(format!("{e:#}")),
+        })?
+        .ok_or_else(|| bad_request("this agent has no tracker: link one to file issues"))
 }

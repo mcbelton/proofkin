@@ -7122,7 +7122,9 @@ and an internal one for a private repository; a private tracker, or the reposito
 issues, pass. A plan's `tracker:`, `project:` or `track:` maps nothing, and the profile's
 tracker link has no exception. It holds for every plan kind, and for all a run writes: its
 issue, its step issues and their comments, its plan record, and the issues its plan names for
-its steps (`issue=owner/repo#N`).
+its steps (`issue=owner/repo#N`). So do the [performance fixes](#performance-tests-perf) you
+file from a run once it ended: they go where the run is tracked, and the guard reads who can
+read again first, refusing them with the error and fixes it would refuse the run with.
 
 - **The plan check** says each problem as an error, with its fixes: track the repository in its
   own issues (`proofkin tracker link own --repo <repository>`), map it to a tracker
@@ -8582,9 +8584,14 @@ proofkin playbook show perf --set peer=alice --set folder=shop --set service="th
 - what missed, and the model's analysis.
 
 Tick the analysis's fixes and choose **File issues**: each becomes an enhancement labeled
-`performance` on the profile's tracker. It says what is slow, the cause, where and the fix,
-and names the run, branch and commit it came from. A fix already filed links to its issue
-instead. The charts are SVG
+`performance` in the tracker the run is tracked in: the one its repository maps to, else the
+profile's tracker for a repository on its host. The
+[privacy guard](#the-trackers-privacy-guard) holds them as it holds the run: fixes from a
+private repository aren't filed in a public tracker, nor from a repository on another host
+than the tracker's unless you mapped it there, and the error says why, with its fixes. Nothing
+is filed about a run that isn't tracked, or is tracked in Azure Boards. Each issue says what
+is slow, the cause, where and the fix, and names the run, branch and commit it came from. A
+fix already filed links to its issue instead. The charts are SVG
 images with a text alternative and a title for each bar, so the table and the charts say
 the same thing. The section can be reached with the keyboard, follows the page's theme
 and keeps WCAG AA contrast in both. `GET /api/runs/{id}/perf` returns the reports, and

@@ -7,6 +7,8 @@
 //! Azure DevOps, and of each repository: public is read by more people than internal, internal
 //! by more than private. It holds for every plan kind, and for all a run writes: its issue, its
 //! step issues and their comments, its plan record, and the issues its plan names for its steps.
+//! So do the issues filed about a run once it ended, such as its performance fixes: they go
+//! where it is tracked, and the guard reads who can read again first (see [`at_filing`]).
 //! The plan check says each problem as an error with its fixes (see [`problems`]), and the guard
 //! reads both visibilities again when a run starts, resumes a stopped run, or goes on after a
 //! restart: a run it refuses then doesn't run (see [`refused`]). The profile's tracker link has
@@ -593,6 +595,47 @@ pub(super) async fn at_start(
     Ok(())
 }
 
+/// Where the issues filed about `plan`'s run once it ended go, such as its performance fixes
+/// (see [`super::open_for_run`]), when it worked in `repos`: the GitHub tracker it is tracked
+/// in (see [`Slot::for_run`]), checked as when the run starts (see [`at_start`]), as `seen`
+/// reads who can read them. A run in a repository on another host than the linked tracker's,
+/// with no tracker of its own, is refused as the plan check says it (see [`untracked`]), and
+/// nothing is filed about a run that isn't tracked or is tracked in Azure Boards. None when no
+/// tracker is linked to track it.
+pub(super) async fn at_filing(
+    profile: &Profile,
+    plan: &Plan,
+    repos: &WorkRepos,
+    seen: &dyn Visibility,
+) -> Result<Option<TrackerConfig>> {
+    if plan.track == Some(Track::Off) {
+        bail!("this run isn't tracked (track: off), so no issue is filed about it");
+    }
+    let work = repos.one();
+    let Some((_, config)) = Slot::for_run(profile, plan, work.as_ref())? else {
+        return match (&work, checked_place(profile, plan, work.as_ref())?) {
+            (Some(work), Some(Checked::Untracked(place))) => Err(untracked(work, &place).into()),
+            (_, Some(Checked::Tracked(place))) => {
+                bail!(
+                    "this run is tracked in Azure Boards ({place}), where no issue is filed about it"
+                )
+            }
+            (Some(work), None)
+                if matches!(super::mapping::of_repo(profile, work)?, Some(Mapped::Off)) =>
+            {
+                bail!(
+                    "{work}'s runs aren't tracked, so no issue is filed about this run: map it to \
+                     a tracker (proofkin tracker link <tracker> --repo {})",
+                    repo_arg(work)
+                )
+            }
+            _ => Ok(None),
+        };
+    };
+    at_start(profile, plan, &Place::of_config(&config), repos, seen).await?;
+    Ok(Some(config))
+}
+
 /// Where the stopped or restarted run `tracked` was tracked in Azure Boards.
 pub(super) fn boards_place(tracked: &TrackedRun) -> Result<Place> {
     let project = tracked
@@ -605,7 +648,7 @@ pub(super) fn boards_place(tracked: &TrackedRun) -> Result<Place> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::testing::{Seen, config, known};
+    use crate::tracker::testing::{Fake, Seen, config, known};
     use crate::tracker::tracking::{resume_seen, start_seen, take_up_seen};
 
     const GHE: &str = "corp.ghe.com";
@@ -885,6 +928,98 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(refused(&err).unwrap().code, "tracker_readers", "{err:#}");
+    }
+
+    /// Files fix F1 of a perf check's analysis about a run of `plan` that worked in `repos`, as
+    /// the run dialog's File issues does, through `fake`: where the run is tracked, once the
+    /// guard lets it (see [`at_filing`]). Where it was filed.
+    async fn file_fix(
+        profile: &Profile,
+        plan: &Plan,
+        repos: &WorkRepos,
+        seen: &Seen,
+        fake: &Arc<Fake>,
+    ) -> Result<String> {
+        let report = crate::perf::PerfReport {
+            check: crate::perf::CHECK.into(),
+            analysis: Some(crate::perf::Analysis {
+                slowest: "GET /search".into(),
+                summary: String::new(),
+                fixes: vec![crate::perf::Fix {
+                    id: "F1".into(),
+                    title: "Cache the search index".into(),
+                    cause: "Every search rebuilds the index.".into(),
+                    place: "src/search.rs search()".into(),
+                    fix: "Build it once.".into(),
+                }],
+            }),
+            ..Default::default()
+        };
+        let config = at_filing(profile, plan, repos, seen)
+            .await?
+            .context("no tracker is linked")?;
+        let place = Place::of_config(&config).to_string();
+        let tracker = Tracker::connect(fake.clone(), config).await?;
+        for (_, filed) in crate::perf::file_fixes(&tracker, &report, &["F1".to_owned()], "r1").await
+        {
+            filed?;
+        }
+        Ok(place)
+    }
+
+    #[tokio::test]
+    async fn a_private_repositorys_perf_fixes_are_refused_for_the_public_profile_tracker_and_create_no_issue()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(dir.path());
+        let docs = repo("github.com", "acme/docs");
+        let seen = Seen::new(&[
+            ("github.com/acme/app", Readers::Public),
+            ("github.com/acme/docs", Readers::Private),
+        ]);
+        // A perf check's run in folder docs, its plan as the run keeps it.
+        let plan = Plan::parse(
+            "claim: T-1 perf passes on worker:docs\n\
+             task @worker:docs using copilot verify=perf claims=T-1 Run checks perf in folder docs",
+        )
+        .unwrap();
+        let fake = Fake::with(&[]);
+
+        // Refused with the guard's message and fixes, before any issue is made.
+        let err = file_fix(&profile, &plan, &known(&docs), &seen, &fake)
+            .await
+            .unwrap_err();
+        let refusal = refused(&err).unwrap();
+        assert_eq!(refusal.code, "tracker_readers");
+        assert!(
+            refusal.message.starts_with(
+                "github.com/acme/docs is private, but this run would be tracked in \
+                 github.com/acme/app, which is public"
+            ),
+            "{refusal}"
+        );
+        assert_eq!(refusal.fixes, track_off());
+        assert!(fake.calls("createIssue").is_empty());
+
+        // Nor are a run's in a repository on another host, which isn't mapped to it.
+        let ghe = repo(GHE, "acme/app");
+        let err = file_fix(&profile, &plan, &known(&ghe), &seen, &fake)
+            .await
+            .unwrap_err();
+        assert_eq!(refused(&err).unwrap().code, "tracker_host", "{err:#}");
+        assert!(fake.calls("createIssue").is_empty());
+
+        // Mapped to its own issues, the fix is filed there.
+        RepoTrackers::update(&profile, |trackers| {
+            trackers.map(docs.clone(), TrackerRef::Own, None);
+            Ok(())
+        })
+        .unwrap();
+        let filed = file_fix(&profile, &plan, &known(&docs), &seen, &fake)
+            .await
+            .unwrap();
+        assert_eq!(filed, "github.com/acme/docs");
+        assert_eq!(fake.calls("createIssue").len(), 1);
     }
 
     /// Squad #night, whose one member w1 holds folder app.
