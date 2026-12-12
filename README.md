@@ -10499,7 +10499,12 @@ doctor asks again every 2 seconds for up to 30 seconds. If no data tools appear,
 CLI's sign-in before asking an admin to change anything.
 
 When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacted and at most
-300 characters. The CLI's usual EULA footer does not mean you need to accept the EULA again.
+300 characters. It leaves out the CLI's usual EULA footer (a `---` rule, then `**Important:**
+Continued usage of this tool constitutes acceptance of the End User License Agreement (EULA)
+found at …`), whether it comes before or after what Work IQ said. The footer alone does not
+mean you need to accept the EULA again. A reply that says you must accept it, before or after
+the footer, does: `proofkin workiq doctor`, chat answers and the stand-in's log then say `the
+Work IQ CLI says its EULA is not accepted`, with the fix below.
 
 | Symptom | Fix |
 | --- | --- |

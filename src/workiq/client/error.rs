@@ -1,6 +1,10 @@
 //! Failed Work IQ calls: the ids to give to support, what kind of failure each is, and
 //! what to do about it.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use super::*;
 
 /// The ids Work IQ puts on a response, for audit and support.
@@ -156,9 +160,8 @@ impl WorkIqError {
         source: &str,
         ids: RequestIds,
     ) -> Self {
-        let source_line = one_line(source);
-        let reason = without_eula_footer(&source_line);
-        let (class, message, fix) = if class != Class::UncertainChange && requires_eula(reason) {
+        let reason = without_eula_footer(source);
+        let (class, message, fix) = if class != Class::UncertainChange && requires_eula(&reason) {
             let message = if matches!(kind, WorkIqErrorKind::ToolStatus(_)) {
                 one_line(message.as_ref())
             } else {
@@ -167,8 +170,7 @@ impl WorkIqError {
             };
             let fix = Fix {
                 who: Who::User,
-                action: "run `workiq accept-eula` yourself; Proofkin never accepts it for you"
-                    .to_string(),
+                action: ACCEPT_EULA.to_string(),
             };
             (Class::Tool, message, fix)
         } else {
@@ -189,6 +191,12 @@ impl WorkIqError {
             ids,
             tool_text: None,
         }
+    }
+
+    /// Whether the Work IQ CLI says its EULA is not accepted, which only its owner can fix
+    /// ([`ACCEPT_EULA`]).
+    pub fn eula_not_accepted(&self) -> bool {
+        self.fix.action == ACCEPT_EULA
     }
 
     /// A failure to send the request or read the reply.
@@ -413,15 +421,30 @@ pub(super) fn classify(text: &str, payload: &Payload) -> Class {
     }
 }
 
-const EULA_MESSAGE: &str = "the Work IQ CLI says its EULA is not accepted";
+pub(crate) const EULA_MESSAGE: &str = "the Work IQ CLI says its EULA is not accepted";
+/// The fix for [`EULA_MESSAGE`]. Proofkin never accepts the EULA for its owner: neither with
+/// the CLI's `accept_eula` tool nor with `workiq accept-eula`.
+pub(crate) const ACCEPT_EULA: &str =
+    "run `workiq accept-eula` yourself; Proofkin never accepts it for you";
 
-/// The CLI can append this notice even when the error has nothing to do with the EULA.
-pub(super) fn without_eula_footer(text: &str) -> &str {
-    let end = text
-        .to_ascii_lowercase()
-        .find("continued usage of this tool constitutes acceptance")
-        .unwrap_or(text.len());
-    text.split_at(end).0.trim_end()
+/// The EULA footer the CLI can add to any answer, even to an error that has nothing to do
+/// with the EULA, before or after what it says: a `---` rule and `**Important:**`, then
+/// "Continued usage of this tool constitutes acceptance of the End User License Agreement
+/// (EULA) found at" and the EULA's address. Its sentence ends after that address, at a `.`,
+/// `!` or `?` before a space, or at the end of its line, whichever comes first.
+static FOOTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:(?:^|\s)(?:-{3,}|\*{3,}|_{3,}))?\s*(?:\**important\**:\**\s*)?",
+        r"continued\s+usage\s+of\s+this\s+tool\s+constitutes\s+acceptance",
+        r"[^\r\n]*?(?:https?://\S+|[.!?](?:\s|$)|\r?\n|$)",
+    ))
+    .expect("valid regex")
+});
+
+/// `text` on one line without the CLI's EULA footer ([`FOOTER`]): what comes before and
+/// after it stays.
+pub(super) fn without_eula_footer(text: &str) -> String {
+    one_line(&FOOTER.replace_all(text, " "))
 }
 
 fn requires_eula(text: &str) -> bool {
@@ -637,6 +660,93 @@ mod tests {
         let run = run("retrieve", vec![Canned::failed(&said), Canned::ok()]).await;
         let error = run.error();
         assert_eq!(run.sent(), 1);
+        assert_eq!(error.class, Class::DeniedByPolicy);
+        assert_eq!(error.fix.who, Who::Admin);
+        assert_eq!(
+            error.message,
+            "the retrieve tool reported an error: Forbidden by tenant policy"
+        );
+    }
+
+    /// The CLI's [`EULA_REPLY`] split at the blank line before its last sentence: the footer
+    /// (its `---` rule, `**Important:**` and the "Continued usage …" sentence with the EULA's
+    /// address), and the sentence that says the EULA must be accepted.
+    fn eula_footer_and_sentence() -> (&'static str, &'static str) {
+        EULA_REPLY.rsplit_once("\n\n").unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_clis_eula_reply_after_its_footer_is_the_eula_error_with_its_fix() {
+        let run = run("retrieve", vec![Canned::failed(EULA_REPLY), Canned::ok()]).await;
+        let error = run.error();
+        assert_eq!(run.sent(), 1);
+        assert_eq!(error.class, Class::Tool);
+        assert!(error.eula_not_accepted());
+        assert_eq!(
+            error.message,
+            "the Work IQ CLI says its EULA is not accepted: You must accept the EULA before \
+             using this tool."
+        );
+        assert_eq!(error.fix.who, Who::User);
+        assert_eq!(
+            error.fix.action,
+            "run `workiq accept-eula` yourself; Proofkin never accepts it for you"
+        );
+        // Chat answers and the Work IQ gateway's tool errors show the error as it displays.
+        let shown = error.to_string();
+        assert!(
+            shown.starts_with(
+                "Work IQ: the Work IQ CLI says its EULA is not accepted: You must accept the \
+                 EULA before using this tool. Fix (you): run `workiq accept-eula` yourself; \
+                 Proofkin never accepts it for you ("
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("give the ids to support"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn the_eula_sentence_before_the_footer_is_the_eula_error_too() {
+        let (footer, sentence) = eula_footer_and_sentence();
+        let said = format!("{sentence}\n\n{footer}");
+        let run = run("retrieve", vec![Canned::failed(&said), Canned::ok()]).await;
+        let error = run.error();
+        assert_eq!(run.sent(), 1);
+        assert!(error.eula_not_accepted());
+        assert_eq!(
+            error.message,
+            format!("{EULA_MESSAGE}: You must accept the EULA before using this tool.")
+        );
+        assert_eq!(error.fix.who, Who::User);
+        assert_eq!(error.fix.action, ACCEPT_EULA);
+    }
+
+    #[tokio::test]
+    async fn an_error_after_the_eula_footer_keeps_its_class_and_text() {
+        let (footer, _) = eula_footer_and_sentence();
+        let said = format!("{footer}\n\nForbidden by tenant policy");
+        let run = run("retrieve", vec![Canned::failed(&said), Canned::ok()]).await;
+        let error = run.error();
+        assert_eq!(run.sent(), 1);
+        assert!(!error.eula_not_accepted());
+        assert_eq!(error.class, Class::DeniedByPolicy);
+        assert_eq!(error.fix.who, Who::Admin);
+        assert_eq!(
+            error.message,
+            "the retrieve tool reported an error: Forbidden by tenant policy"
+        );
+    }
+
+    /// The CLI's whole footer after an error, its `---` rule and `**Important:**` included, is
+    /// left out of what the error says.
+    #[tokio::test]
+    async fn an_error_before_the_clis_eula_footer_keeps_its_class_and_text() {
+        let (footer, _) = eula_footer_and_sentence();
+        let said = format!("Forbidden by tenant policy\n\n{footer}");
+        let run = run("retrieve", vec![Canned::failed(&said), Canned::ok()]).await;
+        let error = run.error();
+        assert_eq!(run.sent(), 1);
+        assert!(!error.eula_not_accepted());
         assert_eq!(error.class, Class::DeniedByPolicy);
         assert_eq!(error.fix.who, Who::Admin);
         assert_eq!(
