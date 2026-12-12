@@ -122,6 +122,11 @@ name or number that changes.
 | `` `build` was cancelled on `abc1234` and no other run replaced it: re-run it; the step re-runs only GitHub Actions jobs `` | A check run of another app than GitHub Actions was cancelled, or one of GitHub Actions that isn't a job of the repository's workflows, as one an action made. The step can't re-run it, so its card offers no Retry. | Re-run it where it runs. |
 | ``the boss left the merge to you: `test-windows` was cancelled on `abc1234` and no other run replaced it`` | A run of a check the merge waits for was cancelled after the step called the head ready, and no other run of its job replaced it. | Once a run of the job passed, **Try the merge again** on the card. |
 | `waiting for a free slot on worker (1 task ahead)` | The worker runs 2 tasks at a time; this one is queued (`next in line`, `1 task ahead`, `N tasks ahead`). | Wait, or [move the step](#moving-a-step-to-another-peer) to a less busy peer. See [Slow work](#slow-work-and-overload). |
+| `waiting for a free slot on this machine: 3 of 3 in use (next in line)` | The machine's task budget (`PROOFKIN_MACHINE_TASKS` or `--machine-tasks`) caps the tasks its agents run at once, all together, and they run that many; this one is queued and starts when a task ends on any of them. A squad step moves as soon as a member on another machine can start it now, never to another agent on this machine (the same machine ID), whatever that agent last reported; while none can, it waits here (#2266). | Wait, or raise the machine's budget (`proofkin agent limits --machine-tasks`), or add a member on another machine to the squad. |
+| `CI fix 2 of 3: waiting for a free slot on this machine: 1 of 1 in use (next in line); its CI-fix round waits on office: no other member of #devboxes can start it now: office2 is on office's machine, which has no free slot (1 of 1 in use)` | The pull request step's round waits for its machine's task budget (`--machine-tasks`), which other work fills. No other member of the squad can start the round now: the boss never moves it to another agent on that machine (the same machine ID), whatever that agent last reported, so it sends no task and stops none while the round waits. The round starts on office once a slot there frees up (#2266). | Wait, or raise the machine's budget (`proofkin agent limits --machine-tasks`), or add a member on another machine to the squad. |
+| `…; it moved off w1 1 minute ago and doesn't go back within 5 minutes` | The boss moved the round off w1 less than 5 minutes ago because w1 couldn't start it. The round doesn't go back to w1 within those 5 minutes, so it doesn't go back and forth: it goes to another member that can start it now, or waits where it is for a free slot. It goes back sooner only when w1 is the only member besides the round's peer that isn't paused and can take its pull request over (#2266). | Wait. |
+| `…; w2's machine has no free slot (1 of 1 in use)` | w2's machine runs as many tasks as its budget allows, as w2's own report, or that of another member of the squad on its machine (the same machine ID), last said: one agent's report of their machine can lag behind another's, so w2 may still show a free slot. The boss moves no step or round to any agent on that machine while a member there reports it full (#2266). | Wait. |
+| `on devbox: office skipped: its machine has no free slot (1 of 1 in use)` | office's machine runs as many tasks as its budget allows, so squad placement skipped it, and every other member on that machine, for a member on another machine (#2266). When every member's machine is at its budget, it skips none for this, and the step waits for a free slot where it goes. | Nothing. |
 | `waiting for folder app: another task works there (next in line)` | The folder allows fewer editing tasks at once (`share tasks app 1`) and one is running. | Wait, or raise the folder's limit. |
 | `the review found missing what the workers can't produce where they run: <item> (why: <why>). Sending it back would only repeat the same round.` | A delegated sign-off's review found missing what the steps report they couldn't produce for lack of an OS, a tool or an access no worker has (say, Linux runs on an all-Windows squad). The boss didn't send the work back: the sign-off waits for you, and the audit log records it as `left for the owner`. If the review also found work missing that the workers could redo, the message ends with `It also found this work missing: <item>.` | Answer the sign-off (`/approvals`): approve it, or ask for changes the workers can make. To get the evidence, run that part where it can run, such as on a peer with that OS. |
 | `it was sent back once for this, and the same thing is still missing: <item>. Sending it back again would only repeat the same round.` | The boss's delegated review already sent this step's work back for the same missing item, and the work done again still misses it. The items it sent back for are kept with the run, so a restart of the boss doesn't forget them. | Answer the sign-off (`/approvals`): decide whether the work can do without it, or ask for changes yourself. |
@@ -1059,12 +1064,19 @@ memory shows there as its peak memory.
   ([Performance tests](../README.md#performance-tests-perf)).
 - So two workers on one machine don't double its builds: a squad picks the least loaded
   machine, and `checks_waiting` shows checks held back.
+- A machine's task budget (`PROOFKIN_MACHINE_TASKS` or `--machine-tasks`) caps the tasks of
+  all its agents together. By the last report of any member on a machine, the boss places no
+  squad step on an agent of a machine with no free slot while a member on another machine
+  can take it, and moves none there, nor a pull request step's round
+  ([more](../README.md#squads-and-plans)).
 
 What usually makes a pull request slow:
 
 - CI time: each maintenance push waits for its checks again.
 - A CI fix or conflict update takes a task slot on the folder's agent, then waits for a
-  check slot for its checks. A busy worker queues it.
+  check slot for its checks. A busy worker queues it. On a squad, the step moves to a member
+  that can start the round now; while none can, the round waits there for the first free
+  slot, its card saying why no other member can take it.
 - `main` moving often: each move can mean another conflict update.
 - Waits for people: review threads, sign-offs, or a merge with automatic merges off.
 - A round stopped for the machine or by GitHub's connection, tried again after 10 and then

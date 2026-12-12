@@ -10,8 +10,9 @@ use super::checking::{admits_step, checked_step, checks_held_back, unable};
 use super::controls::{Moves, RunPauses, StepStopped};
 use super::forecast::HeavyWork;
 use super::placement::{
-    Choice, FolderUse, NoFreeSlot, choose_peer_with, folder_use, maker_skipped_text, off_machine,
-    origin_name, own_machine_why, round_folder_use, waits_for_member,
+    Choice, FolderUse, FullMachine, NoFreeSlot, budget_full, choose_peer_with, folder_use,
+    maker_skipped_text, off_machine, origin_name, own_machine_why, round_folder_use,
+    waits_for_member,
 };
 use super::pull_requests::pr_branch_sources;
 use super::step_clock::{StepClock, TimedOut};
@@ -151,6 +152,19 @@ pub(super) fn held_by_machine(progress: &Progress) -> bool {
             || progress.text.contains(crate::check_slots::MACHINE_FULL))
 }
 
+/// Whether a squad step that waited long on the machine `held` (its ID, if known) of its
+/// member, as [`held_by_machine`] says, moves to `next`, the member squad placement picks
+/// besides that one: a member on another machine, which isn't under a floor nor, as the last
+/// report of `next` or of another of `peers` on it says, at its task budget, where the step
+/// would only wait again (#2266).
+pub(super) fn moves_off_machine(held: Option<&str>, next: &PeerInfo, peers: &[PeerInfo]) -> bool {
+    next.machine.as_ref().is_none_or(|machine| {
+        machine.under_floor().is_none()
+            && held != Some(machine.id.as_str())
+            && budget_full(next, peers).is_none()
+    })
+}
+
 /// Whether `peer` can start a step now (#1286): see [`start_refusal`]. Placement already left
 /// out members whose folder is busy.
 pub(super) fn starts_now(peer: &PeerInfo) -> bool {
@@ -211,52 +225,75 @@ pub(super) fn start_refusal(peer: &PeerInfo) -> Option<String> {
 
 /// The members among `members` (the online members of pull request step `step`'s squad),
 /// besides `holder` (the peer the step's round waits on), that can't start that round now,
-/// with why (#1670): see [`start_blocker`].
+/// with why (#1670): see [`start_blocker`]. With `full`, `holder`'s machine, whose task budget
+/// has no free slot as `holder` says, none of its other members can either (#2266).
 pub(super) fn round_blocked<'a>(
     step: &Step,
     members: impl IntoIterator<Item = &'a PeerInfo>,
     holder: &str,
+    full: Option<&FullMachine>,
     own: impl Fn(&PeerInfo, &str) -> Vec<String>,
 ) -> Vec<(String, String)> {
+    let members: Vec<&PeerInfo> = members.into_iter().collect();
     members
-        .into_iter()
+        .iter()
         .filter(|member| member.name != holder)
-        .filter_map(|member| Some((member.name.clone(), start_blocker(step, member, &own)?)))
+        .filter_map(|member| {
+            let why = start_blocker(step, member, full, &members, &own)?;
+            Some((member.name.clone(), why))
+        })
         .collect()
 }
 
 /// Why `member` can't start `step` now, or a round of pull request step `step`, if it can't
-/// (#1670, #1714): see [`start_refusal`], or its folder for the step runs as many tasks as it
-/// may, `own` naming the boss's tasks in a member's folder.
+/// (#1670, #1714): see [`start_refusal`]; it is another member of `full`, the machine whose task
+/// budget has no free slot as the member the work waits on says, or its machine has none as
+/// another of `members` there last reported (#2266, see [`budget_full`]); or its folder for the
+/// step runs as many tasks as it may, `own` naming the boss's tasks in a member's folder.
 fn start_blocker(
     step: &Step,
     member: &PeerInfo,
+    full: Option<&FullMachine>,
+    members: &[&PeerInfo],
     own: impl Fn(&PeerInfo, &str) -> Vec<String>,
 ) -> Option<String> {
-    start_refusal(member).or_else(|| {
-        let folder = step.share.as_deref()?;
-        let own = own(member, folder);
-        let used = folder_use(step, member, &own)
-            .or_else(|| round_folder_use(step, member, &own))
-            .filter(FolderUse::full)?;
-        Some(format!(
-            "{}'s {} folder is busy: {}",
-            member.name,
-            used.folder,
-            used.users()
-        ))
-    })
+    start_refusal(member)
+        .or_else(|| full?.holds(member))
+        .or_else(|| {
+            let (running, budget) = budget_full(member, members.iter().copied())?;
+            Some(format!(
+                "{}'s machine has no free slot ({running} of {budget} in use)",
+                member.name
+            ))
+        })
+        .or_else(|| {
+            let folder = step.share.as_deref()?;
+            let own = own(member, folder);
+            let used = folder_use(step, member, &own)
+                .or_else(|| round_folder_use(step, member, &own))
+                .filter(FolderUse::full)?;
+            Some(format!(
+                "{}'s {} folder is busy: {}",
+                member.name,
+                used.folder,
+                used.users()
+            ))
+        })
 }
 
 /// The members among `members` (the online members of squad step `step`'s squad), besides
 /// `holder` (the member it is queued on), it doesn't move to, with why (#1714): those that can't
-/// start it now, as for a pull request step's round (see [`start_blocker`], #1670), the member
-/// that did the work it checks (`maker`): its check stays independent (#1671), and one whose
-/// tools fail the step's checks while its holder's pass them, as squad placement skips one.
+/// start it now, as for a pull request step's round (see [`start_blocker`], #1670), among them
+/// every other member of `full`, `holder`'s machine when `holder` says the step waits for a free
+/// slot in its task budget, and each member of a machine another of `members` there reports at
+/// its budget (#2266); the member that did the work it checks (`maker`): its check stays
+/// independent (#1671); and one whose tools fail the step's checks while its holder's pass them,
+/// as squad placement skips one.
 pub(super) fn shift_left_out<'a>(
     step: &Step,
     members: &[&'a PeerInfo],
     holder: &str,
+    full: Option<&FullMachine>,
     maker: Option<&str>,
     own: impl Fn(&PeerInfo, &str) -> Vec<String>,
 ) -> Vec<(&'a PeerInfo, String)> {
@@ -269,7 +306,7 @@ pub(super) fn shift_left_out<'a>(
         .copied()
         .filter(|member| member.name != holder)
         .filter_map(|member| {
-            let why = start_blocker(step, member, &own)
+            let why = start_blocker(step, member, full, members, &own)
                 .or_else(|| {
                     (maker == Some(member.name.as_str()))
                         .then(|| maker_skipped_text(step, &member.name))
@@ -860,6 +897,26 @@ mod tests {
         }
         let named = Plan::parse("work @worker do it").unwrap();
         assert!(step_move(&named.steps[0], &stopped, false).is_none());
+    }
+
+    /// Issue #2266: a squad step that waited long on office's machine moves only to a member on
+    /// another machine with a free slot in its task budget: not to office2, on office's machine,
+    /// nor to devbox once devbox2, on devbox's machine, reports that machine at its budget,
+    /// though devbox's own last report says it has a free slot.
+    #[test]
+    fn a_step_held_long_on_its_machine_never_moves_to_a_machine_at_its_task_budget() {
+        use crate::plan::testing::{checked_peers, machine_with};
+        let mut peers = checked_peers(&["office", "office2", "devbox", "devbox2"]);
+        for (peer, id) in peers.iter_mut().zip(["e55d7401", "e55d7401", "far", "far"]) {
+            let mut machine = machine_with(id, (12, 16), (400, 500), 10);
+            machine.task_budget = Some(1);
+            peer.machine = Some(machine);
+        }
+        let held = Some("e55d7401");
+        assert!(moves_off_machine(held, &peers[2], &peers));
+        assert!(!moves_off_machine(held, &peers[1], &peers));
+        peers[3].machine.as_mut().unwrap().tasks_running = 1;
+        assert!(!moves_off_machine(held, &peers[2], &peers));
     }
 
     /// Move to… (#1050): a moved step goes where it was moved, and the pull request step that

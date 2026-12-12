@@ -10,23 +10,31 @@
 //! step its plan pins to a peer (`pr @peer:folder`), or its owner moved to one, stays where it
 //! is, and so does a round that has started, until it ends: a try of it that stopped tries
 //! again on its peer, with what it kept. What the peer a step left said of its round, which
-//! reaches the boss once the step went on, moves it no further.
+//! reaches the boss once the step went on, moves it no further. A round never moves to another
+//! member of the machine its peer says has no free slot in its task budget, and it doesn't move
+//! back to a member it moved off for a few minutes, unless that member is the only other one
+//! that can take it (#2266): with no member that can start it now, it waits on its peer.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use super::placement::{Choice, pause_wait};
-use super::routing::start_refusal;
+use super::checking::unable;
+use super::placement::{Choice, FullMachine, pause_wait};
+use super::routing::{round_blocked, start_refusal};
 use super::running::SHIFT_LOOK;
 use super::{Plan, Step, Target};
-use crate::agent::{PeerGone, PeerLoad};
+use crate::agent::{PeerGone, PeerInfo, PeerLoad};
 use crate::protocol::{Phase, Progress};
 
 /// How a peer's agent says a task waits for one of its task slots, or for its machine's task
 /// budget ("waiting for a free slot on this machine: 3 of 3 in use").
 const SLOT_WAIT: &str = "waiting for a free slot on ";
+
+/// How long a pull request step's round that moved off a member doesn't move back to it
+/// (#2266), unless that member is the only one besides the round's peer that can take it.
+pub(super) const ROUND_RETURN: Duration = Duration::from_secs(5 * 60);
 
 /// A round of a pull request step that its peer queued for a free slot, its machine's task
 /// budget or its resources (#1670): the round, as the peer names it ("CI fix 1 of 3"; older
@@ -157,6 +165,8 @@ pub(super) struct RoundWaits {
     /// (see [`RoundWaits::ended`]).
     taken: u64,
     stale: HashMap<String, u64>,
+    /// By step, the members its rounds moved off within [`ROUND_RETURN`], and when (#2266).
+    left: HashMap<String, Vec<(String, Instant)>>,
 }
 
 impl RoundWaits {
@@ -173,6 +183,7 @@ impl RoundWaits {
             waits: HashMap::new(),
             taken: 0,
             stale: HashMap::new(),
+            left: HashMap::new(),
         }
     }
 
@@ -243,6 +254,28 @@ impl RoundWaits {
         }
         Some(wait.stays.replace(note))
     }
+
+    /// Step `id`'s round moved off `member` at `now` (#2266): it doesn't move back there for
+    /// [`ROUND_RETURN`], unless that member is the only one that can take it.
+    pub(super) fn moved_off(&mut self, id: &str, member: &str, now: Instant) {
+        let left = self.left.entry(id.to_owned()).or_default();
+        left.retain(|(name, at)| {
+            name != member && now.saturating_duration_since(*at) < ROUND_RETURN
+        });
+        left.push((member.to_owned(), now));
+    }
+
+    /// The members step `id`'s rounds moved off within [`ROUND_RETURN`] before `now`, each with
+    /// how long ago (#2266).
+    pub(super) fn left(&self, id: &str, now: Instant) -> Vec<(String, Duration)> {
+        self.left
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|(name, at)| (name.clone(), now.saturating_duration_since(*at)))
+            .filter(|(_, ago)| *ago < ROUND_RETURN)
+            .collect()
+    }
 }
 
 /// The member of squad `squad` the boss moved a step to: a pull request step, for a round its
@@ -284,6 +317,58 @@ pub(super) fn round_squad<'a>(planned: &'a Step, moved: Option<&'a Target>) -> O
     }
 }
 
+/// The members among `members` (the online members of pull request step `step`'s squad),
+/// besides `holder`, the peer its round waits on, that the round doesn't move to now, with why:
+/// those that can't start it now (see [`round_blocked`], #1670), among them every other member
+/// of `full`, `holder`'s machine when `holder` says its task budget has no free slot; and those
+/// it moved off lately (`left`, each with how long ago), unless such a member is the only one
+/// besides `holder` that can take it, `takes` saying whether a member can take its pull request
+/// over (#2266).
+pub(super) fn round_left_out(
+    step: &Step,
+    members: &[&PeerInfo],
+    holder: &str,
+    full: Option<&FullMachine>,
+    left: &[(String, Duration)],
+    takes: impl Fn(&PeerInfo) -> bool,
+    own: impl Fn(&PeerInfo, &str) -> Vec<String>,
+) -> Vec<(String, String)> {
+    let mut out = round_blocked(step, members.iter().copied(), holder, full, own);
+    for (name, ago) in left {
+        let listed = name == holder || out.iter().any(|(out, _)| out == name);
+        let online = members.iter().any(|member| member.name == *name);
+        let others = members.iter().any(|member| {
+            member.name != holder && member.name != *name && can_take(step, member) && takes(member)
+        });
+        if !listed && online && others {
+            let why = format!(
+                "it moved off {name} {} and doesn't go back within {} minutes",
+                ago_text(*ago),
+                ROUND_RETURN.as_secs() / 60
+            );
+            out.push((name.clone(), why));
+        }
+    }
+    out
+}
+
+/// Whether `member` could take pull request step `step`'s round over, however busy it is:
+/// not paused, and able to take the step (see [`unable`]).
+fn can_take(step: &Step, member: &PeerInfo) -> bool {
+    member.pause().is_none()
+        && member.load.is_none_or(|load| !load.paused)
+        && unable(step, member).is_none()
+}
+
+/// How long ago something was, as a card says it: "less than a minute ago", "3 minutes ago".
+fn ago_text(ago: Duration) -> String {
+    match ago.as_secs() / 60 {
+        0 => "less than a minute ago".to_owned(),
+        1 => "1 minute ago".to_owned(),
+        n => format!("{n} minutes ago"),
+    }
+}
+
 /// What becomes of a pull request step whose round waits on its peer (#1670): see
 /// [`round_move`].
 #[derive(Debug, PartialEq, Eq)]
@@ -297,8 +382,9 @@ pub(super) enum RoundMove {
 
 /// What becomes of pull request step's round `queued`, which its peer `holder` can't start
 /// (`held` says why, see [`QueuedRound::held`]), once squad placement picked `next` for it among
-/// the members of `#squad` that can start it now, `blocked` naming the others and why (#1670):
-/// it moves to the member picked, if that one can start it now; else it waits on `holder`.
+/// the members of `#squad` it may move to now, `blocked` naming the others and why (see
+/// [`round_left_out`], #1670): it moves to the member picked, if that one can start it now;
+/// else it waits on `holder`, with no task sent or stopped, until a slot there frees up.
 pub(super) fn round_move(
     squad: &str,
     holder: &str,
@@ -364,7 +450,6 @@ mod tests {
     use crate::agent::{PeerInfo, PeerLoad};
     use crate::check_history::CheckHistory;
     use crate::plan::placement::choose_peer;
-    use crate::plan::routing::round_blocked;
     use crate::plan::testing::{checked_peers, machine_with};
     use crate::plan::{Plan, SquadStore};
     use crate::protocol::{FolderTasks, Waiting};
@@ -418,18 +503,246 @@ mod tests {
     /// can't start it now left out, squad placement picks among the others.
     fn look(step: &Step, peers: &[PeerInfo], squads: &SquadStore, said: &str) -> RoundMove {
         let round = QueuedRound::of(&queued(said)).expect("a round that waits");
-        let holder = &peers[0];
-        let held = round.held(&holder.name, holder.load);
-        let blocked = round_blocked(step, peers, &holder.name, |_, _| Vec::new());
-        let left: Vec<PeerInfo> = peers
+        look_from(step, peers, squads, &peers[0].name, &round, &[])
+    }
+
+    /// Where the step whose round `round` waits on `holder` goes as the run looks, its rounds
+    /// having moved off the members `left` lately, each that long ago: the members it doesn't
+    /// move to now left out (see [`round_left_out`]), squad placement picks among the others.
+    fn look_from(
+        step: &Step,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        holder: &str,
+        round: &QueuedRound,
+        left: &[(String, Duration)],
+    ) -> RoundMove {
+        let at = peers.iter().find(|peer| peer.name == holder).unwrap();
+        let held = round.held(holder, at.load);
+        let full = FullMachine::of(at, &round.wait);
+        let members: Vec<&PeerInfo> = peers.iter().collect();
+        let blocked = round_left_out(
+            step,
+            &members,
+            holder,
+            full.as_ref(),
+            left,
+            takes_over,
+            |_, _| Vec::new(),
+        );
+        let others: Vec<PeerInfo> = peers
             .iter()
-            .filter(|peer| peer.name != holder.name)
+            .filter(|peer| peer.name != holder)
             .filter(|peer| !blocked.iter().any(|(name, _)| *name == peer.name))
             .cloned()
             .collect();
         let history = CheckHistory::default();
-        let next = choose_peer(step, &left, squads, &HashMap::new(), None, &history);
-        round_move("devboxes", &holder.name, &round, &held, &blocked, &next)
+        let next = choose_peer(step, &others, squads, &HashMap::new(), None, &history);
+        round_move("devboxes", holder, round, &held, &blocked, &next)
+    }
+
+    /// Whether `member` can take the pull request of [`ship`] over, as the run asks of a member
+    /// it moves a round to: its folder "app" takes over pull requests another member started.
+    fn takes_over(member: &PeerInfo) -> bool {
+        member
+            .shares
+            .iter()
+            .any(|share| share.name == "app" && share.pull_request_takeover)
+    }
+
+    /// [`devboxes`] w1 to wN with `running` of their 2 task slots in use, each on the machine
+    /// `machines` names, the reports of w1's machine saying it runs `tasks` tasks under its
+    /// `budget`.
+    fn on_machines(
+        running: &[u32],
+        machines: &[&str],
+        tasks: u32,
+        budget: Option<u32>,
+    ) -> (Vec<PeerInfo>, SquadStore) {
+        let (mut peers, squads) = devboxes(running);
+        for (peer, id) in peers.iter_mut().zip(machines) {
+            peer.machine = Some(machine_with(id, (12, 16), (400, 500), 10));
+        }
+        let first = peers[0].machine.clone().unwrap();
+        for machine in peers.iter_mut().filter_map(|peer| peer.machine.as_mut()) {
+            if machine.id == first.id {
+                machine.tasks_running = tasks;
+                machine.task_budget = budget;
+            }
+        }
+        (peers, squads)
+    }
+
+    /// What w1 says of its CI-fix round while its machine, at a task budget of 1, runs another
+    /// plan's step, as in #2266.
+    const BUDGET_WAIT: &str =
+        "CI fix 2 of 3: waiting for a free slot on this machine: 1 of 1 in use (next in line)";
+
+    /// Issue #2266: w1 and w2 run on one machine at its task budget of 1, which another plan's
+    /// step takes, and w1's CI-fix round waits there for a free slot. As the boss looks every
+    /// few seconds for the 9 minutes the round went back and forth in the issue, it never moves
+    /// to w2, so no task is sent and none stopped, though the machine's last report says it has
+    /// a free slot or no budget: w1's word counts for its machine. Its card says it waits there
+    /// for a free slot, and why no other member can take it.
+    #[test]
+    fn a_round_waits_on_a_machine_at_its_task_budget_and_never_moves_to_another_member_of_it() {
+        let step = ship();
+        let none = |_: &str| false;
+        let stays = "its CI-fix round waits on w1: no other member of #devboxes can start it \
+                     now: w2 is on w1's machine, which has no free slot (1 of 1 in use)";
+        for (tasks, budget) in [(0, Some(1)), (1, None)] {
+            let (peers, squads) = on_machines(&[0, 0], &["e55d7401", "e55d7401"], tasks, budget);
+            let mut moves = round_waits();
+            let start = Instant::now();
+            moves.saw("ship", &queued(BUDGET_WAIT));
+            let mut sent = Vec::new();
+            let mut looks = 0;
+            let mut now = start;
+            while now <= start + Duration::from_secs(9 * 60) {
+                for (id, round) in moves.due(now, none) {
+                    looks += 1;
+                    match look_from(&step, &peers, &squads, "w1", &round, &moves.left(&id, now)) {
+                        RoundMove::To { peer, .. } => sent.push(peer),
+                        RoundMove::Stays(note) => {
+                            assert_eq!(note, stays, "{tasks} tasks, budget {budget:?}");
+                            moves.stay(&id, note);
+                        }
+                    }
+                }
+                now += SHIFT_LOOK;
+            }
+            assert!(looks > 100, "it looked every few seconds: {looks}");
+            assert!(sent.is_empty(), "it moved to {sent:?}");
+            assert_eq!(moves.stays("ship"), Some(stays));
+        }
+        assert_eq!(
+            noted(BUDGET_WAIT, None, stays),
+            "CI fix 2 of 3: waiting for a free slot on this machine: 1 of 1 in use (next in \
+             line); its CI-fix round waits on w1: no other member of #devboxes can start it now: \
+             w2 is on w1's machine, which has no free slot (1 of 1 in use)"
+        );
+    }
+
+    /// Issue #2266: w1 and w2 share a machine whose task budget of 1 w1 says has no free slot,
+    /// though the machine's last report says one is free, and w3, on another machine, has room.
+    /// w1's CI-fix round moves to w3, once: not to w2, though w2's machine looks less busy than
+    /// w3's, and not again on what w1 said of it before its task there ended. Had another task
+    /// taken w3's slots first, the round would wait there: it doesn't move back to w1 within 5
+    /// minutes, though w1 has room again, while w2 could take it too; it does once they pass,
+    /// or at once when w1 is the only other member that can take its pull request over.
+    #[test]
+    fn a_round_moves_once_to_a_member_with_room_on_another_machine_and_not_back_for_a_while() {
+        let (mut peers, squads) = on_machines(
+            &[0, 0, 0],
+            &["e55d7401", "e55d7401", "f00dfeed"],
+            0,
+            Some(1),
+        );
+        peers[0].load.as_mut().unwrap().queued = 1;
+        peers[2].machine.as_mut().unwrap().tasks_running = 1;
+        let step = ship();
+        let none = |_: &str| false;
+        let mut moves = round_waits();
+        let start = Instant::now();
+        moves.saw("ship", &queued(BUDGET_WAIT));
+        let mut sent = Vec::new();
+        for (id, round) in moves.due(start, none) {
+            let left = moves.left(&id, start);
+            if let RoundMove::To { peer, why } =
+                look_from(&step, &peers, &squads, "w1", &round, &left)
+            {
+                assert_eq!(
+                    why,
+                    "to w3: w1's machine had no free slot for its CI-fix round (1 of 1 in use)"
+                );
+                sent.push(peer);
+                // The run stops the round's task on w1 to send it to w3, w1's last report of
+                // the round still on its way.
+                moves.moved_off(&id, "w1", start);
+                moves.ended(&id, 1);
+            }
+        }
+        assert_eq!(sent, ["w3"]);
+        moves.saw("ship", &queued(BUDGET_WAIT));
+        let started = Progress {
+            attempt: Some(1),
+            attempts: Some(2),
+            ..Progress::new(
+                Phase::Running,
+                "CI fix 2 of 3 · attempt 1 of 2: the model is fixing failed check `test`",
+            )
+        };
+        moves.saw("ship", &started);
+        let mut now = start + SHIFT_LOOK;
+        while now <= start + Duration::from_secs(9 * 60) {
+            assert!(moves.due(now, none).is_empty(), "it moved again");
+            now += SHIFT_LOOK;
+        }
+
+        // Had another task taken w3's slots first, the round would wait there, while w1's
+        // machine has its slot free and w2's own slots are taken.
+        peers[2].load.as_mut().unwrap().running = 2;
+        peers[1].load.as_mut().unwrap().running = 2;
+        peers[0].load.as_mut().unwrap().queued = 0;
+        let on_w3 = QueuedRound::of(&queued(
+            "CI fix 2 of 3: waiting for a free slot on w3 (next in line)",
+        ))
+        .unwrap();
+        let soon = start + Duration::from_secs(90);
+        let look_at = |peers: &[PeerInfo], at: Instant| {
+            look_from(&step, peers, &squads, "w3", &on_w3, &moves.left("ship", at))
+        };
+        assert_eq!(
+            look_at(&peers, soon),
+            RoundMove::Stays(
+                "its CI-fix round waits on w3: no other member of #devboxes can start it now: \
+                 w2 has no free slot (2 of 2 in use); it moved off w1 1 minute ago and doesn't \
+                 go back within 5 minutes"
+                    .into()
+            )
+        );
+        let back =
+            |decided: RoundMove| matches!(decided, RoundMove::To { peer, .. } if peer == "w1");
+        assert!(back(look_at(&peers, start + ROUND_RETURN)));
+        // w2 takes pull request steps in app, but doesn't take over one another member started:
+        // w1 is the only other member that can take its pull request over. Nor can w2 once it
+        // doesn't share app.
+        for share in &mut peers[1].shares {
+            share.pull_request_takeover = false;
+        }
+        assert!(back(look_at(&peers, soon)));
+        peers[1].shares.retain(|share| share.name != "app");
+        assert!(back(look_at(&peers, soon)));
+    }
+
+    /// Issue #2266: w1 can't start its CI-fix round, and w2 and w3 share another machine with a
+    /// task budget of 1. w3's last report says that machine runs a task, w2's that it has a free
+    /// slot: w2's report lags. The round doesn't move to w2, which would only queue it, but waits
+    /// on w1, its card saying why. Once w3 reports the slot free, it moves to w2.
+    #[test]
+    fn a_round_never_moves_to_a_member_of_a_machine_another_agent_there_reports_at_its_budget() {
+        let (mut peers, squads) =
+            on_machines(&[2, 0, 1], &["e55d7401", "f00dfeed", "f00dfeed"], 0, None);
+        for peer in &mut peers[1..] {
+            peer.machine.as_mut().unwrap().task_budget = Some(1);
+        }
+        peers[2].machine.as_mut().unwrap().tasks_running = 1;
+        let step = ship();
+        let said = "CI fix 2 of 3: waiting for a free slot on w1 (next in line)";
+        assert_eq!(
+            look(&step, &peers, &squads, said),
+            RoundMove::Stays(
+                "its CI-fix round waits on w1: no other member of #devboxes can start it now: \
+                 w2's machine has no free slot (1 of 1 in use); w3's machine has no free slot (1 \
+                 of 1 in use)"
+                    .into()
+            )
+        );
+        peers[2].machine.as_mut().unwrap().tasks_running = 0;
+        let RoundMove::To { peer, .. } = look(&step, &peers, &squads, said) else {
+            panic!("it stays");
+        };
+        assert_eq!(peer, "w2");
     }
 
     /// Issue #1670: a pull request step's CI-fix round queued on w1, whose 2 slots are in use,
