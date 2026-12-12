@@ -137,11 +137,13 @@ impl ReadyRun {
         let started = crate::runs::unix_now();
         let run_id = crate::runs::new_run_id();
         let peers = agent.peers();
+        let repos =
+            crate::tracker::work_repositories(&self.profile, &self.plan, &peers, &self.squads);
         let info = crate::tracker::PlanInfo {
             text: Some(self.text.clone()),
             started: Some(started),
-            work: crate::tracker::work_repository(&self.plan, &peers, &self.squads),
-            repos: crate::tracker::work_repositories(&self.plan, &peers, &self.squads),
+            work: repos.one(),
+            repos,
             ..crate::tracker::PlanInfo::default()
         };
         let cancellation = RunCancellation::default();

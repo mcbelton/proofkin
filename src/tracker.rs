@@ -161,7 +161,7 @@ pub use linking::{
 };
 pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
-    TrackerList, TrackerRef, link_repo, list, parse_repository, work_repositories, work_repository,
+    TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, work_repositories,
 };
 pub use pace::Pacer;
 use pace::{HeldBack, Wait};
@@ -741,13 +741,14 @@ pub struct PlanInfo {
     pub ended: BTreeMap<String, StepState>,
     /// What its owner paused of it (#1035): the record says so while it runs.
     pub paused: crate::plan::Paused,
-    /// The repository the run works in, if it works in one (see [`work_repository`]): when its
+    /// The repository the run works in, if it works in one (see [`WorkRepos::one`]): when its
     /// plan names no tracker, the tracker that repository maps to tracks it.
     pub work: Option<crate::repo_account::RepoRef>,
-    /// Each repository the run works in (see [`work_repositories`]): the privacy guard refuses
+    /// The repositories the run works in (see [`work_repositories`]): the privacy guard refuses
     /// a tracker more people can read than one of them, or on another host than one's that the
-    /// owner didn't map it to (see [`guard`]).
-    pub repos: Vec<crate::repo_account::RepoRef>,
+    /// owner didn't map it to, and tracks it only in a private one when some of its folders'
+    /// repositories are unknown (see [`guard`]).
+    pub repos: WorkRepos,
 }
 
 /// The stopped run a run resumes: its ID, its plan's ID, and the steps it reuses.

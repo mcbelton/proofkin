@@ -7088,7 +7088,9 @@ same (below).
 3. The tracker the repository the run works in maps to: its own issues, a shared tracker,
    Azure Boards, or nothing for `off`. The run works in a repository when all its work folders
    that report one report the same; a run whose folders report several works in no one
-   repository and goes on to rule 4.
+   repository and goes on to rule 4. A folder whose members are all offline reports the
+   repository the profile recorded for it, if any (see
+   [the privacy guard](#the-trackers-privacy-guard)).
 4. The profile's tracker link (the tasks tracker first for `kind: task`), for a run that works
    in no one repository, or in one on the link's host that has no mapping of its own. A link to
    Azure Boards tracks runs in repositories on Azure Repos.
@@ -7148,6 +7150,16 @@ its steps (`issue=owner/repo#N`).
   run starts: from the web UI, the command line, a schedule or a lead session. When who can
   read the tracker can't be read then, the run goes on untracked and says why; when who can
   read a repository can't be read, a tracker that isn't private is refused.
+- **A folder whose members are offline.** The repository a work folder is in is the one the
+  members that hold it report. When none of them is online (at night, say, or as a run goes on
+  after a restart), the guard checks the repository the profile recorded for that folder name:
+  among its linked repositories, its digital workers' (which
+  [Connect](docs/connect-repository.md) clones a repository on) and the copy Connect reads when
+  only your own peers have it. When none of those has it either, the folder's repository is
+  unknown, and the run is tracked only in a private tracker: anywhere else it goes on
+  untracked, as it starts, resumes or goes on after a restart, and the plan check says so as an
+  error, with **Don't track this run**; bringing a member that holds the folder online clears
+  it too. A folder an online member shares with no repository is in none, as before.
 - **Mapping** a repository to a tracker (`tracker link --repo`, or Settings' **Change**) is
   refused when more people can read the tracker than the repository, when who can read the
   tracker can't be read, or when who can read the repository can't be read and the tracker

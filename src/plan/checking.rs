@@ -13,6 +13,7 @@ use super::{ANY_SQUAD, ClaimDef, Plan, Recipients, SquadStore, Step, Target, anc
 use crate::agent::{PauseSource, PeerInfo, PeerPaused};
 use crate::knowledge::{KnowledgeBase, check_topics, union_labels};
 use crate::llm::Provider;
+use crate::shares::ShareInfo;
 use crate::skills::Skills;
 use crate::workiq::content::Audience;
 
@@ -478,8 +479,29 @@ pub(crate) fn work_repos<'a>(
     peers: &'a [PeerInfo],
     squads: &SquadStore,
 ) -> Vec<(&'a str, &'a str)> {
+    work_folders(plan, peers, squads).repos
+}
+
+/// What the plan's work folders report now (see [`work_folders`]).
+#[derive(Debug, Default)]
+pub(crate) struct WorkFolders<'a> {
+    /// Each repository reported for them (see [`work_repos`]).
+    pub(crate) repos: Vec<(&'a str, &'a str)>,
+    /// Each folder that none of the members that may run its step reports, once: none of them
+    /// is online, or able to run it.
+    pub(crate) unreported: Vec<String>,
+}
+
+/// The repositories the plan's work folders report (see [`work_repos`]), and the folders no
+/// member that may run their steps reports now. A folder a member reports with no repository
+/// is in none.
+pub(crate) fn work_folders<'a>(
+    plan: &Plan,
+    peers: &'a [PeerInfo],
+    squads: &SquadStore,
+) -> WorkFolders<'a> {
     let routes = PullRequestRoutes::new(plan, squads);
-    let mut repos: Vec<(&str, &str)> = Vec::new();
+    let mut found = WorkFolders::default();
     for step in &plan.steps {
         let Some(folder) = step.share.as_deref() else {
             continue;
@@ -497,18 +519,25 @@ pub(crate) fn work_repos<'a>(
                 .collect(),
             Target::Workiq => continue,
         };
-        for (host, slug) in candidates
+        let shares: Vec<&ShareInfo> = candidates
             .into_iter()
-            .filter_map(|peer| peer.shares.iter().find(|s| s.name == folder)?.repo_parts())
-        {
-            if !repos.iter().any(|(other_host, other_slug)| {
+            .filter_map(|peer| peer.shares.iter().find(|s| s.name == folder))
+            .collect();
+        if shares.is_empty() {
+            if !found.unreported.iter().any(|f| f == folder) {
+                found.unreported.push(folder.to_owned());
+            }
+            continue;
+        }
+        for (host, slug) in shares.into_iter().filter_map(ShareInfo::repo_parts) {
+            if !found.repos.iter().any(|(other_host, other_slug)| {
                 host.eq_ignore_ascii_case(other_host) && slug.eq_ignore_ascii_case(other_slug)
             }) {
-                repos.push((host, slug));
+                found.repos.push((host, slug));
             }
         }
     }
-    repos
+    found
 }
 
 /// Who `step` goes to, by name: the connected peer it names, or the members of its squad (also

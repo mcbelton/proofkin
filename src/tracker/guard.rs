@@ -13,6 +13,11 @@
 //! no exception. A run that works in no repository keeps the plan check's warning about a task's
 //! public issues (see [`Destination::warning`]). Mapping a repository to a tracker more people
 //! can read than it is refused too, from the command line and from Settings (see [`at_link`]).
+//!
+//! The repository a folder is in is the one the members that hold it report, or, when none of
+//! them is online, the one the profile recorded for it (see [`work_repositories`]). A run some of
+//! whose folders are in repositories still unknown is tracked only in a private tracker: anywhere
+//! else it goes on untracked, and the plan check says so as an error, with `track: off`.
 
 use super::mapping::Mapped;
 use super::*;
@@ -225,7 +230,15 @@ enum Unsafe {
     Refused(PrivacyRefusal),
     /// Who can read the tracker couldn't be read: the run isn't tracked there.
     Unknown(anyhow::Error),
+    /// The repositories of some of the run's folders are unknown (see [`WorkRepos::unknown`]),
+    /// and these readers, not only a private repository's, can read the tracker: the run isn't
+    /// tracked there.
+    Unresolved(Readers),
 }
+
+/// The plan check's code for a run that isn't tracked as the repositories of some of its
+/// folders are unknown.
+const UNRESOLVED: &str = "tracker_repo_unknown";
 
 /// `repo` as `proofkin tracker link --repo` takes it.
 fn repo_arg(repo: &RepoRef) -> String {
@@ -234,6 +247,17 @@ fn repo_arg(repo: &RepoRef) -> String {
             .map_or_else(|_| repo.to_string(), |azure| azure.web_url()),
         RepoHost::Github => repo.to_string(),
     }
+}
+
+/// The plan's fix that adds `track: off`.
+fn dont_track() -> Vec<Fix> {
+    vec![Fix {
+        label: "Don't track this run".to_owned(),
+        edits: vec![Edit::SetHeader {
+            header: "track",
+            value: Some("off".to_owned()),
+        }],
+    }]
 }
 
 /// The ways out, as sentences say them and as the plan's fix.
@@ -245,14 +269,36 @@ fn refusal(code: &'static str, problem: String, repo: &RepoRef) -> PrivacyRefusa
             "{problem}. Track it in its own issues (proofkin tracker link own --repo {arg}), map \
              it to a tracker (proofkin tracker link <tracker> --repo {arg}), or add track: off"
         ),
-        fixes: vec![Fix {
-            label: "Don't track this run".to_owned(),
-            edits: vec![Edit::SetHeader {
-                header: "track",
-                value: Some("off".to_owned()),
-            }],
-        }],
+        fixes: dont_track(),
     }
+}
+
+/// Why a run isn't tracked in `place`, which `readers` can read, when the repositories of its
+/// folders `unknown` are unknown, and the ways out.
+fn unresolved(unknown: &[String], place: &Place, readers: Readers) -> String {
+    let named = unknown
+        .iter()
+        .map(|folder| format!("'{folder}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (which, them, folders) = match unknown {
+        [_] => (
+            format!("the repository of folder {named} is"),
+            "it",
+            "the folder",
+        ),
+        _ => (
+            format!("the repositories of folders {named} are"),
+            "them",
+            "the folders",
+        ),
+    };
+    format!(
+        "{which} unknown: no member that holds {them} is online, and the profile has no record \
+         of {them}. This run would be tracked in {place}, which is {}, so it isn't tracked \
+         there. Bring a member that holds {folders} online, or add track: off",
+        readers.word()
+    )
 }
 
 /// Whether the owner mapped `repo` to `place`.
@@ -260,14 +306,15 @@ fn mapped_to(profile: &Profile, repo: &RepoRef, place: &Place) -> bool {
     matches!(super::mapping::of_repo(profile, repo), Ok(Some(mapped)) if place.is(&mapped))
 }
 
-/// Checks tracking a run that works in `repos` in `place`, as `seen` reads who can read them.
+/// Checks tracking a run that works in `repos` in `place`, as `seen` reads who can read them. A
+/// run some of whose folders' repositories are unknown is tracked only in a private place.
 async fn check_place(
     profile: &Profile,
     place: &Place,
-    repos: &[RepoRef],
+    repos: &WorkRepos,
     seen: &dyn Visibility,
 ) -> Result<(), Unsafe> {
-    for repo in repos {
+    for repo in &repos.known {
         if !place.on_host_of(repo) && !mapped_to(profile, repo, place) {
             let problem = format!(
                 "{repo} is on {}, but this run would be tracked in {place} on {}, which the \
@@ -278,23 +325,32 @@ async fn check_place(
             return Err(Unsafe::Refused(refusal("tracker_host", problem, repo)));
         }
     }
-    let Some((repo, exposed)) = exposed(place, repos, seen).await.map_err(Unsafe::Unknown)? else {
+    if let Some((repo, exposed)) = exposed(place, &repos.known, seen)
+        .await
+        .map_err(Unsafe::Unknown)?
+    {
+        let problem = match exposed {
+            Exposed::More { readers, tracker } => format!(
+                "{repo} is {}, but this run would be tracked in {place}, which is {}: more \
+                 people could read the run there than can read the repository",
+                readers.word(),
+                tracker.word()
+            ),
+            Exposed::Unread { error, tracker } => format!(
+                "couldn't check who can read {repo} ({error:#}), and this run would be tracked \
+                 in {place}, which is {}",
+                tracker.word()
+            ),
+        };
+        return Err(Unsafe::Refused(refusal("tracker_readers", problem, repo)));
+    }
+    if repos.unknown.is_empty() {
         return Ok(());
-    };
-    let problem = match exposed {
-        Exposed::More { readers, tracker } => format!(
-            "{repo} is {}, but this run would be tracked in {place}, which is {}: more people \
-             could read the run there than can read the repository",
-            readers.word(),
-            tracker.word()
-        ),
-        Exposed::Unread { error, tracker } => format!(
-            "couldn't check who can read {repo} ({error:#}), and this run would be tracked in \
-             {place}, which is {}",
-            tracker.word()
-        ),
-    };
-    Err(Unsafe::Refused(refusal("tracker_readers", problem, repo)))
+    }
+    match seen.place(place).await.map_err(Unsafe::Unknown)? {
+        Readers::Private => Ok(()),
+        readers => Err(Unsafe::Unresolved(readers)),
+    }
 }
 
 /// Why runs in a repository can't be tracked in a place, by who can read them.
@@ -452,31 +508,32 @@ fn untracked(repo: &RepoRef, place: &Place) -> PrivacyRefusal {
     refusal("tracker_host", problem, repo)
 }
 
-/// The plan check's errors for `plan`'s run, from the folders its steps work in on `peers`: a
-/// tracker more people can read than one of its repositories, or one on another host than a
-/// repository's that the owner didn't map it to. None for a run that works in no repository.
+/// The plan check's errors for `plan`'s run, from the folders its steps work in (see
+/// [`work_repositories`]): a tracker more people can read than one of its repositories, one on
+/// another host than a repository's that the owner didn't map it to, or one that isn't private
+/// when the repositories of some of its folders are unknown. None for a run that works in no
+/// repository.
 pub async fn problems(
     profile: &Profile,
     plan: &Plan,
     peers: &[PeerInfo],
     squads: &SquadStore,
 ) -> Vec<Problem> {
-    let work = work_repository(plan, peers, squads);
-    let repos = work_repositories(plan, peers, squads);
-    problems_seen(profile, plan, work.as_ref(), &repos, &Live(profile)).await
+    let repos = work_repositories(profile, plan, peers, squads);
+    problems_seen(profile, plan, repos.one().as_ref(), &repos, &Live(profile)).await
 }
 
-/// [`problems`] for a run in `work` (see [`work_repository`]) and `repos`, as `seen` reads who
+/// [`problems`] for a run in `work` (see [`WorkRepos::one`]) and `repos`, as `seen` reads who
 /// can read them. A tracker whose readers can't be read now says nothing: the run's tracking
 /// can't start there either, and says so.
 pub(super) async fn problems_seen(
     profile: &Profile,
     plan: &Plan,
     work: Option<&RepoRef>,
-    repos: &[RepoRef],
+    repos: &WorkRepos,
     seen: &dyn Visibility,
 ) -> Vec<Problem> {
-    if repos.is_empty() || plan.track == Some(Track::Off) {
+    if repos.none() || plan.track == Some(Track::Off) {
         return Vec::new();
     }
     let place = match checked_place(profile, plan, work) {
@@ -491,8 +548,18 @@ pub(super) async fn problems_seen(
     };
     let mut problems = Vec::new();
     for place in written(plan, &place) {
-        if let Err(Unsafe::Refused(refused)) = check_place(profile, &place, repos, seen).await {
-            problems.push(refused.problem());
+        match check_place(profile, &place, repos, seen).await {
+            Err(Unsafe::Refused(refused)) => problems.push(refused.problem()),
+            Err(Unsafe::Unresolved(readers)) => problems.push(Problem {
+                step: None,
+                claim: None,
+                code: Some(UNRESOLVED),
+                error: true,
+                info: false,
+                message: unresolved(&repos.unknown, &place, readers),
+                fixes: dont_track(),
+            }),
+            Ok(()) | Err(Unsafe::Unknown(_)) => {}
         }
     }
     problems
@@ -500,18 +567,22 @@ pub(super) async fn problems_seen(
 
 /// Checks tracking `plan`'s run in `place` as it starts or resumes, when it works in `repos`,
 /// with who can read them read again by `seen`: a refusal (see [`refused`]), or an error when
-/// who can read the tracker couldn't be read, so the run isn't tracked there.
+/// who can read the tracker couldn't be read, or when it isn't private and the repositories of
+/// some of the run's folders are unknown, so the run isn't tracked there.
 pub(super) async fn at_start(
     profile: &Profile,
     plan: &Plan,
     place: &Place,
-    repos: &[RepoRef],
+    repos: &WorkRepos,
     seen: &dyn Visibility,
 ) -> Result<()> {
     for place in written(plan, place) {
         match check_place(profile, &place, repos, seen).await {
             Ok(()) => {}
             Err(Unsafe::Refused(refused)) => return Err(refused.into()),
+            Err(Unsafe::Unresolved(readers)) => {
+                bail!("{}", unresolved(&repos.unknown, &place, readers));
+            }
             Err(Unsafe::Unknown(e)) => {
                 return Err(e.context(format!(
                     "couldn't check who can read {place}, so the run isn't tracked there"
@@ -534,7 +605,7 @@ pub(super) fn boards_place(tracked: &TrackedRun) -> Result<Place> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::testing::{Seen, config};
+    use crate::tracker::testing::{Seen, config, known};
     use crate::tracker::tracking::{resume_seen, start_seen, take_up_seen};
 
     const GHE: &str = "corp.ghe.com";
@@ -561,7 +632,7 @@ mod tests {
     fn working_in(repo: &RepoRef) -> PlanInfo {
         PlanInfo {
             work: Some(repo.clone()),
-            repos: vec![repo.clone()],
+            repos: known(repo),
             ..PlanInfo::default()
         }
     }
@@ -594,14 +665,7 @@ mod tests {
         assert!(started.unwrap().is_none());
         assert_eq!(seen.asked(), 0);
 
-        let problems = problems_seen(
-            &profile,
-            &plan,
-            Some(&app),
-            std::slice::from_ref(&app),
-            &seen,
-        )
-        .await;
+        let problems = problems_seen(&profile, &plan, Some(&app), &known(&app), &seen).await;
         assert_eq!(problems.len(), 1, "{problems:?}");
         let error = &problems[0];
         assert!(error.error);
@@ -619,14 +683,7 @@ mod tests {
 
         // A plan's tracker: maps nothing: it is refused when it starts too.
         let named = Plan::parse("tracker: acme/app\ndo @worker:app Work on it").unwrap();
-        let problems = problems_seen(
-            &profile,
-            &named,
-            Some(&app),
-            std::slice::from_ref(&app),
-            &seen,
-        )
-        .await;
+        let problems = problems_seen(&profile, &named, Some(&app), &known(&app), &seen).await;
         assert_eq!(problems[0].code, Some("tracker_host"));
         assert!(
             problems[0].message.starts_with(
@@ -645,14 +702,7 @@ mod tests {
         // Each fix passes: mapped to its own issues, or track: off.
         let off = Plan::parse("track: off\ndo @worker:app Work on it").unwrap();
         assert_eq!(
-            problems_seen(
-                &profile,
-                &off,
-                Some(&app),
-                std::slice::from_ref(&app),
-                &seen
-            )
-            .await,
+            problems_seen(&profile, &off, Some(&app), &known(&app), &seen).await,
             []
         );
         RepoTrackers::update(&profile, |trackers| {
@@ -661,14 +711,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            problems_seen(
-                &profile,
-                &plan,
-                Some(&app),
-                std::slice::from_ref(&app),
-                &seen
-            )
-            .await,
+            problems_seen(&profile, &plan, Some(&app), &known(&app), &seen).await,
             []
         );
     }
@@ -685,14 +728,7 @@ mod tests {
         ]);
         let plan = Plan::parse("kind: feature\ndo @worker:docs Work on it").unwrap();
 
-        let problems = problems_seen(
-            &profile,
-            &plan,
-            Some(&docs),
-            std::slice::from_ref(&docs),
-            &seen,
-        )
-        .await;
+        let problems = problems_seen(&profile, &plan, Some(&docs), &known(&docs), &seen).await;
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].error);
         assert_eq!(problems[0].code, Some("tracker_readers"));
@@ -743,26 +779,14 @@ mod tests {
             ("github.com/acme/site", Readers::Public),
             ("github.com/acme/docs", Readers::Private),
         ]);
-        at_start(
-            &profile,
-            &plan,
-            &place,
-            std::slice::from_ref(&docs),
-            &private_tracker,
-        )
-        .await
-        .unwrap();
+        at_start(&profile, &plan, &place, &known(&docs), &private_tracker)
+            .await
+            .unwrap();
         let named = Plan::parse("do @worker:docs issue=acme/site#4 Work on it").unwrap();
-        let err = at_start(
-            &profile,
-            &named,
-            &place,
-            std::slice::from_ref(&docs),
-            &private_tracker,
-        )
-        .await
-        .err()
-        .unwrap();
+        let err = at_start(&profile, &named, &place, &known(&docs), &private_tracker)
+            .await
+            .err()
+            .unwrap();
         assert!(
             refused(&err)
                 .unwrap()
@@ -799,27 +823,14 @@ mod tests {
         seen.set("github.com/acme/app", Readers::Internal);
         seen.set("github.com/acme/intranet", Readers::Private);
         assert!(
-            problems_seen(
-                &profile,
-                &plan,
-                Some(&intranet),
-                std::slice::from_ref(&intranet),
-                &seen
-            )
-            .await
-            .iter()
-            .any(|p| p.code == Some("tracker_readers"))
+            problems_seen(&profile, &plan, Some(&intranet), &known(&intranet), &seen)
+                .await
+                .iter()
+                .any(|p| p.code == Some("tracker_readers"))
         );
         seen.set("github.com/acme/app", Readers::Private);
         assert_eq!(
-            problems_seen(
-                &profile,
-                &plan,
-                Some(&intranet),
-                std::slice::from_ref(&intranet),
-                &seen
-            )
-            .await,
+            problems_seen(&profile, &plan, Some(&intranet), &known(&intranet), &seen).await,
             []
         );
 
@@ -865,14 +876,7 @@ mod tests {
         ]);
         let plan = Plan::parse("kind: bug\ndo @worker:docs Fix it").unwrap();
         assert_eq!(
-            problems_seen(
-                &profile,
-                &plan,
-                Some(&docs),
-                std::slice::from_ref(&docs),
-                &seen
-            )
-            .await,
+            problems_seen(&profile, &plan, Some(&docs), &known(&docs), &seen).await,
             []
         );
         seen.set("github.com/acme/app", Readers::Public);
@@ -881,5 +885,197 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(refused(&err).unwrap().code, "tracker_readers", "{err:#}");
+    }
+
+    /// Squad #night, whose one member w1 holds folder app.
+    fn night() -> SquadStore {
+        SquadStore {
+            squads: vec![crate::plan::Squad {
+                name: "night".into(),
+                members: vec!["w1".into()],
+            }],
+        }
+    }
+
+    /// w1 online, sharing folder app in `repo` (none: in no repository).
+    fn w1_online(repo: Option<&str>) -> PeerInfo {
+        PeerInfo {
+            name: "w1".into(),
+            version: None,
+            id: iroh::SecretKey::generate().public(),
+            capabilities: vec![crate::llm::Provider::Copilot],
+            shares: vec![crate::shares::ShareInfo {
+                name: "app".into(),
+                access: crate::llm::Access::WorkspaceWrite,
+                repo: repo.map(str::to_owned),
+                ..Default::default()
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+            refusals: Vec::new(),
+        }
+    }
+
+    /// Folder `name` linked as `host/slug`, as a profile records it.
+    fn linked(name: &str, host: &str, slug: &str) -> crate::github::Repo {
+        crate::github::Repo {
+            name: name.into(),
+            slug: slug.into(),
+            host: host.into(),
+            path: PathBuf::from(name),
+            branch: "main".into(),
+        }
+    }
+
+    /// What a run that works in `repos` tells its tracking.
+    fn info_of(repos: &WorkRepos) -> PlanInfo {
+        PlanInfo {
+            work: repos.one(),
+            repos: repos.clone(),
+            ..PlanInfo::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_offline_members_unrecorded_folder_isnt_tracked_in_a_public_tracker_and_the_check_says_so()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(dir.path());
+        let seen = Seen::new(&[("github.com/acme/app", Readers::Public)]);
+        // w1, the one member that holds folder app (a private repository, or one on another
+        // host), is offline, and the profile has no record of the folder.
+        let plan = Plan::parse("kind: feature\ndo #night:app Work on it").unwrap();
+        let repos = work_repositories(&profile, &plan, &[], &night());
+        assert_eq!(
+            repos,
+            WorkRepos {
+                known: Vec::new(),
+                unknown: vec!["app".into()],
+            }
+        );
+
+        // The check says so, with its fix.
+        let problems = problems_seen(&profile, &plan, None, &repos, &seen).await;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].error);
+        assert_eq!(problems[0].code, Some("tracker_repo_unknown"));
+        assert_eq!(
+            problems[0].message,
+            "the repository of folder 'app' is unknown: no member that holds it is online, and \
+             the profile has no record of it. This run would be tracked in github.com/acme/app, \
+             which is public, so it isn't tracked there. Bring a member that holds the folder \
+             online, or add track: off"
+        );
+        assert_eq!(problems[0].fixes, track_off());
+
+        // It isn't tracked in the public tracker as it starts, resumes a stopped run, or goes on
+        // after a restart on its issues there: it goes on untracked, as nothing refused it.
+        let info = info_of(&repos);
+        let tracked = TrackedRun {
+            repo: Some("acme/app".into()),
+            issue: Some(IssueRef {
+                number: 5,
+                url: "https://github.com/acme/app/issues/5".into(),
+            }),
+            ..TrackedRun::default()
+        };
+        let errors = [
+            start_seen(&profile, &plan, "r1", "boss", &info, &seen)
+                .await
+                .err(),
+            take_up_seen(&profile, &plan, "r2", "boss", &tracked, &info, &seen)
+                .await
+                .err(),
+            resume_seen(&profile, &plan, "r1", "boss", &tracked, &info, &seen)
+                .await
+                .err(),
+        ];
+        for err in errors {
+            let err = err.unwrap();
+            assert!(refused(&err).is_none(), "{err:#}");
+            assert!(
+                format!("{err:#}").starts_with("the repository of folder 'app' is unknown"),
+                "{err:#}"
+            );
+        }
+
+        // A private tracker tracks it, and track: off clears the check.
+        let place = run_place(&profile, &plan, None).unwrap().unwrap();
+        seen.set("github.com/acme/app", Readers::Private);
+        at_start(&profile, &plan, &place, &repos, &seen)
+            .await
+            .unwrap();
+        assert_eq!(
+            problems_seen(&profile, &plan, None, &repos, &seen).await,
+            []
+        );
+        seen.set("github.com/acme/app", Readers::Public);
+        let off = Plan::parse("track: off\ndo #night:app Work on it").unwrap();
+        assert_eq!(problems_seen(&profile, &off, None, &repos, &seen).await, []);
+
+        // Online, w1 says which: a folder it holds in no repository is in none, as before.
+        let online = work_repositories(&profile, &plan, &[w1_online(None)], &night());
+        assert!(online.none(), "{online:?}");
+        let docs = work_repositories(&profile, &plan, &[w1_online(Some("acme/docs"))], &night());
+        assert_eq!(docs, known(&repo("github.com", "acme/docs")));
+    }
+
+    #[tokio::test]
+    async fn an_offline_members_folder_is_checked_as_the_profile_recorded_its_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(dir.path());
+        let docs = repo("github.com", "acme/docs");
+        let seen = Seen::new(&[
+            ("github.com/acme/app", Readers::Public),
+            ("github.com/acme/docs", Readers::Private),
+        ]);
+        let plan = Plan::parse("kind: feature\ndo #night:app Work on it").unwrap();
+
+        // The profile links folder app as private acme/docs: while w1 is offline, the guard
+        // checks that repository, and refuses the public tracker at the check and the start.
+        let mut store = crate::github::RepoStore {
+            repos: vec![linked("app", "github.com", "acme/docs")],
+        };
+        store.save(&profile.repos_path()).unwrap();
+        let repos = work_repositories(&profile, &plan, &[], &night());
+        assert_eq!(repos, known(&docs));
+        let problems = problems_seen(&profile, &plan, Some(&docs), &repos, &seen).await;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].code, Some("tracker_readers"));
+        let err = start_seen(&profile, &plan, "r1", "boss", &info_of(&repos), &seen)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused(&err).unwrap().code, "tracker_readers", "{err:#}");
+
+        // So do w1's own record, as a digital worker Connect a repository cloned it on, and
+        // Connect's reading copy for its own peers: in a repository on another host, the run
+        // isn't tracked in the github.com tracker, and the check says how to track it.
+        std::fs::remove_file(profile.repos_path()).unwrap();
+        let mut w1 = Profile::open_in(dir.path(), "w1").unwrap();
+        w1.config.owner = Some("boss".into());
+        w1.save().unwrap();
+        let ghe = repo(GHE, "acme/app");
+        store.repos = vec![linked("app", GHE, "acme/app")];
+        let reading = crate::repo_connect::reading_copies(&profile).unwrap();
+        for record in [w1.repos_path(), reading] {
+            store.save(&record).unwrap();
+            let repos = work_repositories(&profile, &plan, &[], &night());
+            assert_eq!(repos, known(&ghe), "{}", record.display());
+            let started = start_seen(&profile, &plan, "r2", "boss", &info_of(&repos), &seen).await;
+            assert!(started.unwrap().is_none(), "{}", record.display());
+            let problems = problems_seen(&profile, &plan, Some(&ghe), &repos, &seen).await;
+            assert_eq!(problems[0].code, Some("tracker_host"), "{problems:?}");
+            std::fs::remove_file(&record).unwrap();
+        }
     }
 }

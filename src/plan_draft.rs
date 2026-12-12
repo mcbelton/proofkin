@@ -538,8 +538,16 @@ impl Available {
                 if let Err(err) = tracker::check_issue_destination(&plan, default) {
                     problems.push(error(format!("{err:#}")));
                 }
-                // A run in repositories is held to the privacy guard after it is drafted.
-                if tracker::work_repositories(&plan, &self.peers, &self.squads).is_empty() {
+                // A run in repositories, or in folders whose repositories are unknown, is held
+                // to the privacy guard after it is drafted.
+                let guarded = match &self.profile {
+                    Some(profile) => {
+                        !tracker::work_repositories(profile, &plan, &self.peers, &self.squads)
+                            .none()
+                    }
+                    None => !crate::plan::work_repos(&plan, &self.peers, &self.squads).is_empty(),
+                };
+                if !guarded {
                     problems.extend(self.destination(&plan).and_then(|dest| dest.warning(&plan)));
                 }
                 if let Some(profile) = &self.profile {
@@ -1320,7 +1328,8 @@ pub(crate) async fn write(
         (Ok(plan), Some(profile))
             if plan.tracking_repo().is_some() && available.destination(plan).is_none() =>
         {
-            let repos = tracker::work_repositories(plan, &available.peers, &available.squads);
+            let repos =
+                tracker::work_repositories(profile, plan, &available.peers, &available.squads);
             tracker::check(profile, plan, &repos)
                 .await
                 .into_iter()

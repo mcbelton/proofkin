@@ -250,7 +250,9 @@ impl Kept {
 /// on its host (see [`Slot::for_run`]). A run tracked in Azure Boards gets its work item and
 /// Tasks there instead (see [`boards`]). None if the plan says `track: off` or nothing tracks it.
 /// The privacy guard reads who can read the tracker and the repositories the run works in
-/// (`info.repos`) first, and refuses a run it mustn't track there (see [`super::refused`]).
+/// (`info.repos`) first, and refuses a run it mustn't track there (see [`super::refused`]), or
+/// leaves it untracked when the repositories of some of its folders are unknown and the tracker
+/// isn't private.
 pub async fn start(
     profile: &Profile,
     plan: &Plan,

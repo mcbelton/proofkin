@@ -949,6 +949,7 @@ async fn run_plan_here(
         .as_ref()
         .and_then(|r| RunRecord::load(&runs_dir, &r.run).ok());
     // What its plan record on GitHub says beyond the plan's steps.
+    let repos = crate::tracker::work_repositories(&profile, &plan, &shared.agent.peers(), &squads);
     let info = crate::tracker::PlanInfo {
         plan: Some(plan_id),
         text: Some(text.clone()),
@@ -960,8 +961,8 @@ async fn run_plan_here(
         }),
         ended: progress.finished.clone(),
         paused: pauses.now().pauses_only(),
-        work: crate::tracker::work_repository(&plan, &shared.agent.peers(), &squads),
-        repos: crate::tracker::work_repositories(&plan, &shared.agent.peers(), &squads),
+        work: repos.one(),
+        repos,
     };
     let mut tracking_problem = None;
     // The privacy guard refused it as it started or resumed: none of its steps runs (#2197).

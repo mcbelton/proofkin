@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-GUARD-OFFLINE-UNKNOWN",
+      "area": "tracker",
+      "claim": "A plan whose only member holding its folder is offline, with no record of that folder's repository on the profile, isn't tracked in the profile's public tracker: as it starts, as it resumes a stopped run and as it goes on after a restart, it goes on untracked (nothing refuses it), and the plan check shows an error saying the folder's repository is unknown, with the Don't track this run fix (track: off). A private tracker still tracks it, track: off clears the error, and a folder an online member shares with no repository stays a run in no repository.",
+      "tests": [
+        "lib::tracker::guard::an_offline_members_unrecorded_folder_isnt_tracked_in_a_public_tracker_and_the_check_says_so"
+      ]
+    },
+    {
+      "id": "TRACKER-GUARD-OFFLINE-RECORDED",
+      "area": "tracker",
+      "claim": "While the member holding a plan's folder is offline, the privacy guard checks the repository the profile recorded for that folder name: the profile's own linked repository (a private one is refused for the public tracker at the plan check and at the start), a digital worker's that Connect a repository cloned, or the copy Connect reads for the owner's own peers (one on another host isn't tracked in the github.com tracker, and the plan check says how to track it).",
+      "tests": [
+        "lib::tracker::guard::an_offline_members_folder_is_checked_as_the_profile_recorded_its_repository"
+      ]
+    }
+  ]
+}

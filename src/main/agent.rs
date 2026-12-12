@@ -1048,13 +1048,13 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     }
                     let ready = plan.prepare(&kb, &skills)?;
                     let work = proofkin::plan::work_context(&profile, &plan)?;
-                    let work_repo = proofkin::tracker::work_repository(&plan, &peers, &squads_now);
-                    let repos = proofkin::tracker::work_repositories(&plan, &peers, &squads_now);
-                    Ok((text, plan, ready, work, track_plan, work_repo, repos))
+                    let repos =
+                        proofkin::tracker::work_repositories(&profile, &plan, &peers, &squads_now);
+                    Ok((text, plan, ready, work, track_plan, repos))
                 });
                 match parsed {
                     Err(e) => eprintln!("{e:#}"),
-                    Ok((text, plan, ready, work, track_plan, work_repo, repos)) => {
+                    Ok((text, plan, ready, work, track_plan, repos)) => {
                         let doing_work = match agent.try_work(proofkin::agent::WorkKind::PlanRun) {
                             Ok(guard) => guard,
                             Err(error) => {
@@ -1087,7 +1087,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     let info = proofkin::tracker::PlanInfo {
                                         text: Some(text.clone()),
                                         started: Some(started),
-                                        work: work_repo,
+                                        work: repos.one(),
                                         repos,
                                         ..proofkin::tracker::PlanInfo::default()
                                     };

@@ -306,14 +306,10 @@ pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
 }
 
 /// The plan check's tracker problems of `plan`: its issue references (see [`check_plan`]), and
-/// for a run that works in no repository (`repos` empty), whether a task's issues would be
-/// public. A run that works in repositories gets the privacy guard's errors instead (see
-/// [`super::guard_problems`]).
-pub async fn check(
-    profile: &Profile,
-    plan: &Plan,
-    repos: &[crate::repo_account::RepoRef],
-) -> Option<Problem> {
+/// for a run that works in no repository (see [`WorkRepos::none`]), whether a task's issues
+/// would be public. A run that works in repositories, or in folders whose repositories are
+/// unknown, gets the privacy guard's errors instead (see [`super::guard_problems`]).
+pub async fn check(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<Problem> {
     if let Err(err) = check_plan(profile, plan) {
         return Some(Problem {
             step: None,
@@ -325,7 +321,7 @@ pub async fn check(
             fixes: Vec::new(),
         });
     }
-    if plan.kind != Some(Kind::Task) || plan.track == Some(Track::Off) || !repos.is_empty() {
+    if plan.kind != Some(Kind::Task) || plan.track == Some(Track::Off) || !repos.none() {
         return None;
     }
     match Slot::for_plan(profile, plan) {

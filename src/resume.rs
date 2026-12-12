@@ -1663,6 +1663,12 @@ impl ReadyResume {
             Some(tracked) => {
                 let plan = plan::with_result_labels(&resumed.plan, &resumed.finished);
                 let peers = agent.peers();
+                let repos = crate::tracker::work_repositories(
+                    &self.profile,
+                    &resumed.plan,
+                    &peers,
+                    &self.squads,
+                );
                 let info = crate::tracker::PlanInfo {
                     text: Some(resumed.earlier.plan_text.clone()),
                     started: Some(crate::runs::unix_now()),
@@ -1672,8 +1678,8 @@ impl ReadyResume {
                         reused: resumed.reused.clone(),
                     }),
                     ended: resumed.finished.clone(),
-                    work: crate::tracker::work_repository(&resumed.plan, &peers, &self.squads),
-                    repos: crate::tracker::work_repositories(&resumed.plan, &peers, &self.squads),
+                    work: repos.one(),
+                    repos,
                     ..crate::tracker::PlanInfo::default()
                 };
                 match crate::tracker::take_up(

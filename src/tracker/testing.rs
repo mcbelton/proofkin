@@ -49,6 +49,14 @@ impl Visibility for Seen {
     }
 }
 
+/// The repositories of a run whose folders are all in `repo`.
+pub(super) fn known(repo: &crate::repo_account::RepoRef) -> WorkRepos {
+    WorkRepos {
+        known: vec![repo.clone()],
+        unknown: Vec::new(),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct FakeIssue {
     pub(super) number: u64,

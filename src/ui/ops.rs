@@ -222,7 +222,7 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
         &profile.skills(),
         &recipients,
     );
-    let repos = tracker::work_repositories(&plan, &peers, &squads);
+    let repos = tracker::work_repositories(&profile, &plan, &peers, &squads);
     problems.extend(tracker::check(&profile, &plan, &repos).await);
     // The privacy guard's errors: where its run would be tracked against who can read the
     // repositories it works in, and their hosts (#2197).

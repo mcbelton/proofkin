@@ -230,7 +230,10 @@ the default for linking new repositories on its host.
 The [privacy guard](../README.md#the-trackers-privacy-guard) refuses a tracker more people can
 read than the repository, such as a public tracker for a private repository, and one on
 another host that the repository isn't mapped to: when you map it, at the plan check (an error
-with its fixes, such as `track: off`), and again when a run starts or resumes.
+with its fixes, such as `track: off`), and again when a run starts or resumes. While none of
+the workers that hold the repository's folder is online, it checks the repository Connect
+recorded for that folder: your digital workers' clones, or the copy Connect reads when only
+your own peers have it.
 
 ## How well Proofkin fits it
 

@@ -295,24 +295,90 @@ impl TrackerConfig {
     }
 }
 
-/// The repository a plan's run works in, from the folders its steps work in on `peers` (none
-/// when they are in several repositories, or none).
-pub fn work_repository(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> Option<RepoRef> {
-    crate::plan::work_repo(plan, peers, squads).map(|(host, slug)| RepoRef {
-        host: host.to_ascii_lowercase(),
-        slug: slug.to_owned(),
-    })
+/// The repositories a plan's run works in (see [`work_repositories`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkRepos {
+    /// Each repository its folders are in, once.
+    pub known: Vec<RepoRef>,
+    /// Each folder whose repository is unknown: no member that holds it reports it now, and the
+    /// profile has no record of it. The privacy guard tracks the run only in a private tracker
+    /// then (see [`super::guard`]).
+    pub unknown: Vec<String>,
 }
 
-/// Each repository a plan's run works in, from the folders its steps work in on `peers`: the
-/// privacy guard checks its tracker against each (see [`super::guard`]).
-pub fn work_repositories(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore) -> Vec<RepoRef> {
-    crate::plan::work_repos(plan, peers, squads)
-        .into_iter()
-        .map(|(host, slug)| RepoRef {
-            host: host.to_ascii_lowercase(),
-            slug: slug.to_owned(),
-        })
+impl WorkRepos {
+    /// The repository the run works in, when all its folders that are in one are in the same:
+    /// its tracker is the one that repository maps to (see [`Slot::for_run`]).
+    pub fn one(&self) -> Option<RepoRef> {
+        match self.known.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the run works in no repository: none of its folders is in one, nor in one unknown.
+    pub fn none(&self) -> bool {
+        self.known.is_empty() && self.unknown.is_empty()
+    }
+}
+
+/// Each repository a plan's run works in, from the folders its steps work in: as the members on
+/// `peers` that may run a step report its folder (the connected peer it is pinned to, or its
+/// squad's members that are online and able to), else, when none of them does, as `profile`
+/// recorded that folder by name: among its own linked repositories, its digital workers' (which
+/// Connect a repository clones it on) and Connect's reading copies (for its own peers on other
+/// machines). A folder neither gives is unknown; one a member reports with no repository is in
+/// none. The privacy guard checks the run's tracker against each (see [`super::guard`]).
+pub fn work_repositories(
+    profile: &Profile,
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> WorkRepos {
+    let reported = crate::plan::work_folders(plan, peers, squads);
+    let mut repos = WorkRepos {
+        known: reported
+            .repos
+            .into_iter()
+            .map(|(host, slug)| RepoRef {
+                host: host.to_ascii_lowercase(),
+                slug: slug.to_owned(),
+            })
+            .collect(),
+        unknown: Vec::new(),
+    };
+    if reported.unreported.is_empty() {
+        return repos;
+    }
+    let recorded = recorded_folders(profile);
+    for folder in reported.unreported {
+        let mut named = recorded.iter().filter(|r| r.name == folder).peekable();
+        if named.peek().is_none() {
+            repos.unknown.push(folder);
+            continue;
+        }
+        for linked in named {
+            let repo = RepoRef {
+                host: linked.host.to_ascii_lowercase(),
+                slug: linked.slug.clone(),
+            };
+            if !repos.known.iter().any(|known| same_repo(known, &repo)) {
+                repos.known.push(repo);
+            }
+        }
+    }
+    repos
+}
+
+/// The folders `profile` recorded the repositories of: its own linked repositories, its digital
+/// workers' and Connect's reading copies. A record it can't read gives none.
+fn recorded_folders(profile: &Profile) -> Vec<crate::github::Repo> {
+    let workers = crate::workers::workers_of(profile).unwrap_or_default();
+    std::iter::once(profile.repos_path())
+        .chain(workers.iter().map(Profile::repos_path))
+        .chain(crate::repo_connect::reading_copies(profile).ok())
+        .filter_map(|path| crate::github::RepoStore::load(&path).ok())
+        .flat_map(|store| store.repos)
         .collect()
 }
 
@@ -646,7 +712,7 @@ mod tests {
     use super::*;
     use crate::repo_account::{Connected, RepoAccount};
     use crate::tracker::guard::{at_start, run_place};
-    use crate::tracker::testing::{Fake, Seen, config};
+    use crate::tracker::testing::{Fake, Seen, config, known};
     use crate::tracker::tracking::start_with;
 
     const GHE: &str = "corp.ghe.com";
@@ -908,25 +974,13 @@ mod tests {
             ("github.com/acme/app", Readers::Public),
             ("github.com/mcbelton/proofkin", Readers::Public),
         ]);
-        at_start(
-            &profile,
-            &plan,
-            &place,
-            std::slice::from_ref(&proofkin),
-            &seen,
-        )
-        .await
-        .unwrap();
+        at_start(&profile, &plan, &place, &known(&proofkin), &seen)
+            .await
+            .unwrap();
         seen.set("github.com/mcbelton/proofkin", Readers::Private);
-        let err = at_start(
-            &profile,
-            &plan,
-            &place,
-            std::slice::from_ref(&proofkin),
-            &seen,
-        )
-        .await
-        .unwrap_err();
+        let err = at_start(&profile, &plan, &place, &known(&proofkin), &seen)
+            .await
+            .unwrap_err();
         assert_eq!(
             crate::tracker::refused(&err).unwrap().code,
             "tracker_readers"
