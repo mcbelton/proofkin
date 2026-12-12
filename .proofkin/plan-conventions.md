@@ -16,3 +16,9 @@ pr_labels: windows
 - A change gets steps that each change one area (the Rust code in `src/`, the web UI in
   `ui/`, the docs), then an independent review against its issue's **Done when**, on
   another peer than the one that did the work, then its pull request.
+- A step that only changes docs (Markdown in `docs/`, `README.md` and other `.md` files) runs
+  with `model=claude-sonnet-5.5`. Steps that change code, the web UI or tests, and review steps,
+  keep the default model: each claude-opus-5.5 run costs 15 premium requests.
+- Each step is sized to finish within about an hour of the model's time: one Copilot run stops
+  after an hour and goes on in another attempt, which costs again. Split a large change into
+  steps by area or by part, and give a step that may still run longer `attempts=3`.
