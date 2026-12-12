@@ -303,6 +303,8 @@ async function loadTracker() {
     if (!tracker.signed_in) box.append(el("p", { class: "muted small", text: "To track runs on GitHub, sign in to GitHub first (above)." }));
   } else {
     renderTracker(box, tracker.tracker, tracker);
+    const host = trackerInBoards(tracker.tracker) ? "Azure Repos" : tracker.tracker?.host || "its host";
+    box.append(el("p", { class: "muted small", text: `It tracks the runs of the repositories on ${host} that have no tracker of their own. Repository trackers, below, maps a repository to another one.` }));
   }
   if (tracker.tasks) renderTracker(box, tracker.tasks, tracker.tasks, true);
   const other = tracker.other ?? [];
@@ -312,6 +314,8 @@ async function loadTracker() {
   const waiting = other.flatMap((repo) => repo.waiting.map((run) => ({ ...run, repo: repo.repo })));
   if (waiting.length) box.append(waitingRuns(waiting));
   renderGithubScopes();
+  // The repositories that fall to the profile's tracker follow its link.
+  repoSettingsStale();
 }
 
 function renderTracker(box, t, status, tasks = false) {

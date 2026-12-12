@@ -200,6 +200,38 @@ proofkin repo show shop --profile alice
 proofkin repo show https://dev.azure.com/acme/shop/_git/shop --profile alice
 ```
 
+## Its tracker and its account
+
+Where a connected repository's plan runs are tracked is its own mapping (issue #2197): its own
+issues (`own`; on Azure Repos, its project's Azure Boards), a tracker several repositories
+share on any host you have an account on, an Azure DevOps project's Azure Boards, or `off`.
+Map it with **Change** on **Settings › GitHub and the tracker › Repository trackers**, or:
+
+```powershell
+proofkin tracker link own --repo shop --profile alice
+proofkin tracker link corp.ghe.com/acme/tracking --repo corp.ghe.com/acme/app --profile alice
+proofkin tracker list --profile alice
+```
+
+A repository with no mapping of its own is tracked by the profile's tracker link when it is on
+that link's host; one on another host, such as a GHE.com host when the link is on github.com,
+isn't tracked until you map it. A plan's `tracker:` line may name `owner/repo` on the profile's
+GitHub host, or `host/owner/repo` on another. [Tracked work](../README.md#trackers-mapped-to-repositories)
+gives the four rules that pick a run's tracker, in order.
+
+A GitHub tracker acts with the account mapped to its repository on its host: for `own`, the
+account you connected the repository to here, which then also makes the run's issues and is
+assigned them. **Repository accounts**, on the same Settings page, shows your accounts per host
+with the repositories mapped to each, and each repository's account with **Change**, which
+checks the account reaches the repository again, as Connect does
+([Repository accounts](repository-accounts.md#in-settings)). The profile's GitHub account is
+the default for linking new repositories on its host.
+
+The [privacy guard](../README.md#the-trackers-privacy-guard) refuses a tracker more people can
+read than the repository, such as a public tracker for a private repository, and one on
+another host that the repository isn't mapped to: when you map it, at the plan check (an error
+with its fixes, such as `track: off`), and again when a run starts or resumes.
+
 ## How well Proofkin fits it
 
 The fit report (issue #1893) says how well Proofkin works with the repository: a row each for
@@ -378,3 +410,5 @@ The web UI uses these endpoints:
   GitHub account, as for any linked repository. Only the clone and Add CI's pull request use
   the repository's own account. On Azure Repos, its own account does all of it (see
   [Azure Repos](azure-repos.md)).
+- The fit report's **Tracker** row reads the profile's tracker link only: it doesn't show a
+  repository's own tracker mapping ([Its tracker and its account](#its-tracker-and-its-account)).

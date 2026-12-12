@@ -1662,6 +1662,7 @@ impl ReadyResume {
             None => None,
             Some(tracked) => {
                 let plan = plan::with_result_labels(&resumed.plan, &resumed.finished);
+                let peers = agent.peers();
                 let info = crate::tracker::PlanInfo {
                     text: Some(resumed.earlier.plan_text.clone()),
                     started: Some(crate::runs::unix_now()),
@@ -1671,6 +1672,8 @@ impl ReadyResume {
                         reused: resumed.reused.clone(),
                     }),
                     ended: resumed.finished.clone(),
+                    work: crate::tracker::work_repository(&resumed.plan, &peers, &self.squads),
+                    repos: crate::tracker::work_repositories(&resumed.plan, &peers, &self.squads),
                     ..crate::tracker::PlanInfo::default()
                 };
                 match crate::tracker::take_up(
@@ -1684,6 +1687,12 @@ impl ReadyResume {
                 .await
                 {
                     Ok(tracking) => tracking,
+                    // The privacy guard refused it: none of its steps runs again.
+                    Err(e) if crate::tracker::refused(&e).is_some() => {
+                        eprintln!("the run was refused: {e:#}");
+                        cancellation.request(crate::tracker::REFUSED_BY);
+                        None
+                    }
                     Err(e) => {
                         eprintln!("the run's issues aren't taken up: {e:#}");
                         None

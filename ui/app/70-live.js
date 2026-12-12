@@ -702,7 +702,7 @@ function init() {
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
-    "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
+    "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
@@ -714,6 +714,7 @@ function init() {
   if (typeof initIdeas === "function") initIdeas();
   initRepoSkill();
   initRepoLessons();
+  initRepoAccounts();
   if (typeof initRepoConnect === "function") initRepoConnect();
   $("#result-close").addEventListener("click", () => $("#result-dialog").close());
   $("#image-view-close").addEventListener("click", () => $("#image-view-dialog").close());

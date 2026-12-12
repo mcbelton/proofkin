@@ -82,6 +82,7 @@ pub mod repo_connect;
 pub mod repo_fit;
 pub mod repo_lessons;
 pub mod repo_new;
+pub mod repo_settings;
 pub mod repo_skill;
 pub mod repository_skills;
 pub mod resources;

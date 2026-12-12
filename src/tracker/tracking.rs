@@ -244,9 +244,13 @@ impl Kept {
 }
 
 /// Starts tracking `plan`'s run `run_id` (by agent `agent`) with `profile`'s tracker
-/// and GitHub account: sets up its issues before its steps start, and posts its plan
-/// record (`info`). A run tracked in Azure Boards gets its work item and Tasks there instead
-/// (see [`boards`]). None if the plan says `track: off` or the profile has no tracker.
+/// and its account: sets up its issues before its steps start, and posts its plan
+/// record (`info`). The tracker is the one the plan names, else its project's, else the one
+/// the repository it works in (`info.work`) maps to, else the linked tracker for a repository
+/// on its host (see [`Slot::for_run`]). A run tracked in Azure Boards gets its work item and
+/// Tasks there instead (see [`boards`]). None if the plan says `track: off` or nothing tracks it.
+/// The privacy guard reads who can read the tracker and the repositories the run works in
+/// (`info.repos`) first, and refuses a run it mustn't track there (see [`super::refused`]).
 pub async fn start(
     profile: &Profile,
     plan: &Plan,
@@ -254,17 +258,33 @@ pub async fn start(
     agent: &str,
     info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
+    start_seen(profile, plan, run_id, agent, info, &guard::Live(profile)).await
+}
+
+/// [`start`], with the privacy guard reading who can read through `seen`.
+pub(super) async fn start_seen(
+    profile: &Profile,
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    info: &PlanInfo,
+    seen: &dyn guard::Visibility,
+) -> Result<Option<Tracking>> {
     check_plan(profile, plan)?;
-    if let Some(link) = boards::for_plan(profile, plan)? {
+    let work = info.work.as_ref();
+    if let Some(place) = guard::run_place(profile, plan, work)? {
+        guard::at_start(profile, plan, &place, &info.repos, seen).await?;
+    }
+    if let Some(link) = boards::for_run(profile, plan, work)? {
         return boards::start(profile, &link, plan, run_id, agent, info)
             .await
             .map(Some);
     }
-    let Some((store, config)) = Slot::for_plan(profile, plan)? else {
+    let Some((store, config)) = Slot::for_run(profile, plan, work)? else {
         return Ok(None);
     };
     start_planned(
-        config.api(profile)?,
+        config.api(profile).await?,
         config,
         plan,
         run_id,
@@ -325,7 +345,8 @@ pub(super) async fn start_planned(
 /// step issues it still had to make (see [`TrackedRun::late`]) are made once GitHub's limit
 /// allows it. Its plan record is edited from where it was (or posted, if it had none).
 /// A run tracked in Azure Boards follows its work item and Tasks again (see [`boards`]).
-/// None if the run wasn't tracked.
+/// None if the run wasn't tracked. The privacy guard reads who can read again first, as at
+/// [`start`].
 pub async fn resume(
     profile: &Profile,
     plan: &Plan,
@@ -334,7 +355,31 @@ pub async fn resume(
     tracked: &TrackedRun,
     info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
+    resume_seen(
+        profile,
+        plan,
+        run_id,
+        agent,
+        tracked,
+        info,
+        &guard::Live(profile),
+    )
+    .await
+}
+
+/// [`resume`], with the privacy guard reading who can read through `seen`.
+pub(super) async fn resume_seen(
+    profile: &Profile,
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    tracked: &TrackedRun,
+    info: &PlanInfo,
+    seen: &dyn guard::Visibility,
+) -> Result<Option<Tracking>> {
     if tracked.in_boards() {
+        let place = guard::boards_place(tracked)?;
+        guard::at_start(profile, plan, &place, &info.repos, seen).await?;
         return boards::resume(profile, plan, run_id, agent, tracked, info, false)
             .await
             .map(Some);
@@ -342,8 +387,10 @@ pub async fn resume(
     let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
     };
+    let place = guard::Place::of_config(&config);
+    guard::at_start(profile, plan, &place, &info.repos, seen).await?;
     resume_with(
-        config.api(profile)?,
+        config.api(profile).await?,
         config,
         plan,
         run_id,
@@ -403,7 +450,8 @@ async fn resume_with(
 /// In progress, with a new plan record and a comment saying so, and its steps' sub-issues,
 /// which the steps that run again update as a new run's steps do. Nothing is made or linked
 /// again. A run tracked in Azure Boards takes up its work item and Tasks so (see [`boards`]).
-/// None if that run wasn't tracked.
+/// None if that run wasn't tracked. The privacy guard reads who can read again first, as at
+/// [`start`].
 pub async fn take_up(
     profile: &Profile,
     plan: &Plan,
@@ -412,7 +460,31 @@ pub async fn take_up(
     tracked: &TrackedRun,
     info: &PlanInfo,
 ) -> Result<Option<Tracking>> {
+    take_up_seen(
+        profile,
+        plan,
+        run_id,
+        agent,
+        tracked,
+        info,
+        &guard::Live(profile),
+    )
+    .await
+}
+
+/// [`take_up`], with the privacy guard reading who can read through `seen`.
+pub(super) async fn take_up_seen(
+    profile: &Profile,
+    plan: &Plan,
+    run_id: &str,
+    agent: &str,
+    tracked: &TrackedRun,
+    info: &PlanInfo,
+    seen: &dyn guard::Visibility,
+) -> Result<Option<Tracking>> {
     if tracked.in_boards() {
+        let place = guard::boards_place(tracked)?;
+        guard::at_start(profile, plan, &place, &info.repos, seen).await?;
         return boards::resume(profile, plan, run_id, agent, tracked, info, true)
             .await
             .map(Some);
@@ -420,7 +492,9 @@ pub async fn take_up(
     let Some((store, config)) = resume_config(profile, plan, tracked)? else {
         return Ok(None);
     };
-    let api = config.api(profile)?;
+    let place = guard::Place::of_config(&config);
+    guard::at_start(profile, plan, &place, &info.repos, seen).await?;
+    let api = config.api(profile).await?;
     take_up_with(api, config, plan, run_id, agent, Some(store), tracked, info)
         .await
         .map(Some)

@@ -2,7 +2,14 @@
 //!
 //! A profile links a tracker (`proofkin tracker link`): the repository its issues go
 //! to and, optionally, a GitHub Project. A run with a tracker is tracked
-//! (unless its plan says `track: off`):
+//! (unless its plan says `track: off`). Repositories can also map to trackers of their own
+//! (`proofkin tracker link <tracker> --repo <repository>`, see [`mapping`]): their own issues,
+//! a tracker several share on any host the owner has an account on, Azure Boards, or off. A
+//! run in a repository on another host than the linked tracker's, with no mapping, isn't
+//! tracked. Each tracker acts with the account of its repository on its host. A privacy guard
+//! (see [`guard`]) refuses a run whose tracker more people can read than one of the
+//! repositories it works in, or that is on another host than one's that the owner didn't map
+//! it to: at the plan check, as an error, and again when the run starts or resumes. Then:
 //!
 //! - the run gets an issue (`track: #N` works on an existing one, `track: <title>`
 //!   names a new one), and each step a sub-issue (`issue=#N` uses an existing issue;
@@ -113,9 +120,11 @@ mod cache;
 mod comments;
 mod continuations;
 mod filing;
+mod guard;
 mod issues;
 mod items;
 mod linking;
+mod mapping;
 mod marks;
 mod pace;
 mod record;
@@ -140,6 +149,7 @@ use comments::{
     unmarked, with_model,
 };
 pub use filing::{Filed, IssueToFile};
+pub use guard::{PrivacyRefusal, REFUSED_BY, Readers, problems as guard_problems, refused};
 pub use issues::{BoardInfo, IssueSummary, TrackerInfo};
 pub use items::{
     IssueDetail, Item, ItemState, Items, ItemsRead, Need, SubIssue, SubIssueTree, TREE_DEPTH,
@@ -148,6 +158,10 @@ pub(crate) use linking::check_issue_destination;
 pub use linking::{
     Destination, check, check_plan, link, open, open_for, open_repo, plans_repository,
     prepare_link, unlink, work_repo_warning,
+};
+pub use mapping::{
+    DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
+    TrackerList, TrackerRef, link_repo, list, parse_repository, work_repositories, work_repository,
 };
 pub use pace::Pacer;
 use pace::{HeldBack, Wait};
@@ -727,6 +741,13 @@ pub struct PlanInfo {
     pub ended: BTreeMap<String, StepState>,
     /// What its owner paused of it (#1035): the record says so while it runs.
     pub paused: crate::plan::Paused,
+    /// The repository the run works in, if it works in one (see [`work_repository`]): when its
+    /// plan names no tracker, the tracker that repository maps to tracks it.
+    pub work: Option<crate::repo_account::RepoRef>,
+    /// Each repository the run works in (see [`work_repositories`]): the privacy guard refuses
+    /// a tracker more people can read than one of them, or on another host than one's that the
+    /// owner didn't map it to (see [`guard`]).
+    pub repos: Vec<crate::repo_account::RepoRef>,
 }
 
 /// The stopped run a run resumes: its ID, its plan's ID, and the steps it reuses.

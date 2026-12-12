@@ -13,8 +13,8 @@ use super::checking::{
     copilot_version_note, labels_warning, preflight, same_peer_note, work_item_version_note,
 };
 use super::controls::{
-    MoveAsk, Moves, StepMoved, StepStopped, hand_over_channel, keep_handover, move_after_attempts,
-    moved_takeover, stops_to_move, unless_stopped,
+    MoveAsk, Moves, RunCancellation, StepMoved, StepStopped, hand_over_channel, keep_handover,
+    move_after_attempts, moved_takeover, stops_to_move, unless_stopped,
 };
 use super::conventions::Linked;
 use super::finished_runs::base_patch;
@@ -136,16 +136,26 @@ impl ReadyRun {
         let _awake = agent.plan_in_progress();
         let started = crate::runs::unix_now();
         let run_id = crate::runs::new_run_id();
+        let peers = agent.peers();
         let info = crate::tracker::PlanInfo {
             text: Some(self.text.clone()),
             started: Some(started),
+            work: crate::tracker::work_repository(&self.plan, &peers, &self.squads),
+            repos: crate::tracker::work_repositories(&self.plan, &peers, &self.squads),
             ..crate::tracker::PlanInfo::default()
         };
+        let cancellation = RunCancellation::default();
         let tracking =
             match crate::tracker::start(&self.profile, &self.plan, &run_id, agent.name(), &info)
                 .await
             {
                 Ok(tracking) => tracking,
+                // The privacy guard refused it: none of its steps runs.
+                Err(e) if crate::tracker::refused(&e).is_some() => {
+                    eprintln!("the run was refused: {e:#}");
+                    cancellation.request(crate::tracker::REFUSED_BY);
+                    None
+                }
                 Err(e) => {
                     eprintln!("the run isn't tracked: {e:#}");
                     None
@@ -173,6 +183,7 @@ impl ReadyRun {
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.plan),
             owner_profile: Some(self.profile.clone()),
+            cancellation,
             // Its tasks wait in their members' queues at its priority (#1839).
             order: super::RunOrder::new(
                 None,

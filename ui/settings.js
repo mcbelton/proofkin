@@ -158,21 +158,42 @@ const SETTINGS = [
   },
   {
     id: "github", section: "github", name: "GitHub",
-    what: "The GitHub account agents clone, push and open pull requests with, your linked repositories and their development lessons, and Copilot reviews.",
-    words: "sign in account repository repo link copilot review token scopes development lessons",
+    what: "The profile's GitHub account, the default for linking new repositories on its host; your linked repositories and their development lessons; and Copilot reviews.",
+    words: "sign in account default new repository repo link copilot review token scopes development lessons",
     value: ({ github }) => {
       if (!github) return null;
       const a = github.account ?? {};
-      if (a.user) return `Signed in as ${a.user}@${a.host} · ${settingsCount(github.repos?.length ?? 0, "linked repository", "no linked repositories", "linked repositories")}`;
+      if (a.user) return `Default for new repositories: ${a.user}@${a.host} · ${settingsCount(github.repos?.length ?? 0, "linked repository", "no linked repositories", "linked repositories")}`;
       return a.owner ? `Uses ${a.owner}'s account` : "Not signed in";
     },
   },
   {
+    id: "repo-accounts", section: "github", name: "Repository accounts",
+    what: "Your accounts on each host (the GitHub CLI's, the tokens kept for repositories, and the Azure CLI's), each with the repositories that use it, and the one account each repository uses, with Change.",
+    words: "account accounts gh auth token az login azure devops host repository repositories change access default 2197",
+    value: ({ repoSettings: r }) => {
+      if (!r?.info) return r?.error ? "Couldn't be read" : null;
+      const accounts = r.info.hosts.reduce((n, h) => n + h.accounts.length, 0);
+      if (!accounts) return "No accounts yet";
+      return `${settingsCount(accounts, "account")} on ${settingsCount(r.info.hosts.length, "host")} · ${settingsCount(r.info.repos.length, "repository", null, "repositories")}`;
+    },
+  },
+  {
     id: "tracker", section: "github", name: "Tracker",
-    what: "The GitHub repository whose issues track your plans' runs, with a sub-issue per step, or the Azure DevOps project whose Azure Boards track them, with a work item per run and a Task per step.",
-    words: "issues project board github azure devops boards ado work items tasks",
+    what: "The profile's tracker, which tracks the runs of the repositories on its host that have no tracker of their own: a GitHub repository whose issues track them, with a sub-issue per step, or an Azure DevOps project whose Azure Boards track them, with a work item per run and a Task per step.",
+    words: "issues project board github azure devops boards ado work items tasks default profile",
     value: ({ tracker }) => tracker && (!tracker.linked ? "Not linked"
       : tracker.tracker?.kind === "azure-boards" ? `Work items in ${tracker.tracker.repo}` : `Issues in ${tracker.tracker?.repo}`),
+  },
+  {
+    id: "repo-trackers", section: "github", name: "Repository trackers",
+    what: "Each tracker with the repositories mapped to it, and where each repository's runs are tracked: its own issues, a shared tracker, Azure Boards or off, with Change. A tracker more people can read than the repository is refused.",
+    words: "tracker trackers mapping map repository repositories own off shared azure boards issues privacy public private internal change 2197",
+    value: ({ repoSettings: r }) => {
+      if (!r?.info) return r?.error ? "Couldn't be read" : null;
+      const mapped = r.info.repos.filter((row) => row.tracker_mapped).length;
+      return `${settingsCount(r.info.trackers.length, "tracker", "No trackers")} · ${settingsCount(mapped, "repository mapped", "no repository mapped", "repositories mapped")}`;
+    },
   },
   {
     id: "projects", section: "github", name: "Projects",
@@ -365,6 +386,7 @@ function settingsSnapshot() {
     fixMainFirst: read(() => fixMainFirstSetting.enabled()),
     checks: read(() => checksMode),
     github: read(() => github),
+    repoSettings: read(() => repoSettings),
     tracker: read(() => tracker),
     workiq: read(() => workiq),
     standin: read(() => standinState.info),
@@ -487,6 +509,9 @@ function settingsApply(hash, focus = true) {
     if (before.open && focus && (page.contains(document.activeElement) || document.activeElement === document.body)) opener?.focus();
     return route;
   }
+  // Repository accounts and Repository trackers (#2197) are read as the page opens: only
+  // Settings shows them.
+  if (!before.open && typeof loadRepoAccounts === "function") loadRepoAccounts().then(settingsRefresh, () => {});
   const search = document.getElementById("settings-search");
   if (before.section !== route.section && search.value) search.value = "";
   settingsShow();

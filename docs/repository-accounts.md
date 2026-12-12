@@ -48,7 +48,81 @@ and the boss's merges, which stop if the account changes meanwhile. So one profi
 repositories of several accounts and hosts, such as one on github.com with its own GitHub
 account and one on a GHE.com host with another. A digital worker reaches a repository with the
 account its owner connected it to. A GitHub repository connected to none uses the profile's
-GitHub account (`proofkin github login`), a digital worker's its owner's.
+GitHub account (`proofkin github login`), a digital worker's its owner's. The profile's GitHub
+account is so the default for linking new repositories on its host, not every repository's
+account: a repository on another host, or one you connect to another account, uses its own.
+
+## Trackers and their accounts
+
+A run's tracker (issue #2197) is chosen per repository: each repository maps to one tracker, its
+own issues, a shared tracker, an Azure DevOps project's Azure Boards, or off
+(`proofkin tracker link <tracker> --repo <repository>`; `proofkin tracker list` shows them). A
+plan's `tracker:` line may name `owner/repo`, on the profile's GitHub host, or
+`host/owner/repo` on another, such as `tracker: corp.ghe.com/acme/tracking`. See
+[Tracked work](../README.md#trackers-mapped-to-repositories) for the four rules that pick a
+run's tracker, in order; a repository on another host than the profile's tracker link, with no
+mapping of its own, isn't tracked.
+
+Each GitHub tracker acts with the account mapped to its repository on its host: the account
+that repository was connected to here, else, on the profile's GitHub host, the profile's
+GitHub account. So a repository on a GHE.com host mapped to its own issues has them made by its
+own account there, with that account's gh token for that host, not the profile's account on
+github.com. Its run's issue and step issues are assigned to that account, and its comments are
+that account's. With two accounts on one host, each repository's tracker uses its own. A shared
+tracker acts with the account of its own repository, whichever repository's run it tracks.
+`proofkin tracker link <tracker> --repo <repository> --account <login>` connects the tracker's
+repository to a gh auth login on its host first, checked as [the reach check](#the-reach-check)
+says. A tracker on a host where its repository has no account isn't used: the run goes on
+untracked, and says to connect it. Azure Boards act with the account of a repository connected
+in that project.
+
+The [privacy guard](../README.md#the-trackers-privacy-guard) refuses a tracker more people can
+read than a repository the run works in, or one on another host than the repository's that it
+isn't mapped to: at the plan check, as an error with its fixes, and again, with who can read
+both read again, when the run starts, resumes or goes on after a restart.
+
+## In Settings
+
+**Settings › GitHub and the tracker** has two cards for this. **Repository accounts** shows your
+accounts per host: the GitHub CLI's logins, the tokens kept for repositories, and the Azure CLI's
+account, each with the repositories mapped to it. Several accounts on one host are fine, each
+with its own repositories; they show side by side. An account the GitHub CLI or the Azure CLI
+hasn't signed in on this computer is marked **Not signed in here**. Under them, each repository
+shows its one account. The profile's GitHub account (the **GitHub** card's **Change account**) is
+the default for linking new repositories on its host. It isn't every repository's account: only a
+repository connected to none uses it.
+
+**Repository trackers** shows each tracker with the repositories mapped to it, and where each
+repository's runs are tracked. The profile's tracker link (the **Tracker** card) tracks the runs
+of the repositories on its host that have no tracker of their own.
+
+**Change** on a repository's account sets it. It offers the accounts of the repository's host and
+a token. The account must reach the repository first, as Connect checks it
+([The reach check](#the-reach-check)). If it can't, Change is refused with the reason, and the
+repository keeps its account. **Change** on a repository's tracker sets it: its own issues (on
+Azure Repos, its project's Azure Boards), a GitHub repository's issues such as a tracker other
+repositories share, an Azure DevOps project's Azure Boards, or off, as
+`proofkin tracker link <tracker> --repo <repository>` does. Each tracker acts with its own
+repository's account. A tracker that more people can read than the repository is refused: a
+public tracker for a private or internal repository, or an internal tracker for a private one. A
+tracker whose visibility can't be read is refused too. The dialog then shows why, with its fixes:
+**Track it in its own issues** or **Don't track its runs**, each a click.
+
+When the plan check refuses where a plan's run would be tracked for the same reason, its error
+offers **Don't track this run** and **Change its tracker in Settings**, which opens Repository
+trackers.
+
+The web UI uses these endpoints:
+
+- `GET /api/repo-accounts` returns `hosts` (each host's `accounts`: `kind`, `login`,
+  `signed_in`, `default` and `repos`), `repos` (each repository's `account`, `by_default` and
+  `tracker`), `trackers` and `default`, the profile's GitHub account. It changes nothing.
+- `POST /api/repo-accounts/account` with `{repo, account, token}` takes the account as
+  `/api/repo-connect/account` does (see [Connect a repository](connect-repository.md#the-agent-api)).
+- `POST /api/repo-accounts/tracker` with `{repo, tracker, project, account}` takes what
+  `proofkin tracker link` takes with `--repo`, `--project` and `--account`.
+
+Each refusal answers 400 with `{"error": ...}`.
 
 ## The reach check
 

@@ -2,6 +2,8 @@
 let github = null;
 async function loadGithub() {
   github = await api("/api/github");
+  // The profile's account is the default for new repositories: Repository accounts says so.
+  repoSettingsStale();
   const box = $("#github");
   box.replaceChildren();
   const signedIn = github.account && (github.account.user || github.account.owner);
@@ -14,9 +16,13 @@ async function loadGithub() {
     return;
   }
   box.append(el("p", { class: "small" }, github.account.user
-    ? ["Signed in as ", el("strong", { text: `${github.account.user}@${github.account.host}` }), " ",
+    ? ["Default account for new repositories on ", el("strong", { text: github.account.host }), ": ",
+      el("strong", { text: github.account.user }), " ",
       el("button", { type: "button", class: "btn small", onclick: openGithubLogin }, "Change account")]
     : `Uses ${github.account.owner}'s GitHub account (digital worker)`));
+  if (github.account.user) {
+    box.append(el("p", { class: "muted small", text: "The profile's GitHub account. New repositories on its host are linked with it, and a repository connected to no account is reached with it. Each repository's own account is under Repository accounts, below." }));
+  }
   if (github.account.user) box.append(el("div", { id: "github-scopes" }));
   renderGithubScopes();
   box.append(githubCopilotReview());

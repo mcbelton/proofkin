@@ -507,7 +507,7 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
     problems.length ? el("p", { class: res.ok ? "warn" : "bad", text: res.ok ? "Ready to run, with warnings:" : "Can't run yet:" }) : ready,
     el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
       el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message,
-      p.fixes?.length ? el("span", { class: "fixes" }, ...p.fixes.map((f) => fixButton(f, input, box))) : null)),
+      planCheckFixes(p, (f) => fixButton(f, input, box)))),
       ...notes.map(planCheckInfo)));
   return res.ok;
 }

@@ -1,8 +1,53 @@
 //! Helpers the tests of the tracker's modules share: a fake GitHub, a plan and step states.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::guard::{Place, Readers, Visibility};
 use super::*;
+
+/// Who can read each tracker and repository (by `host/owner/repo`, or `ado:<org>/<project>`
+/// for Azure DevOps), as the privacy guard reads it, and how often it was asked.
+#[derive(Default)]
+pub(super) struct Seen {
+    readers: Mutex<HashMap<String, Readers>>,
+    asked: AtomicUsize,
+}
+
+impl Seen {
+    pub(super) fn new(known: &[(&str, Readers)]) -> Self {
+        let seen = Self::default();
+        for (name, readers) in known {
+            seen.set(name, *readers);
+        }
+        seen
+    }
+
+    /// Changes who can read `name` from now on.
+    pub(super) fn set(&self, name: &str, readers: Readers) {
+        self.readers
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), readers);
+    }
+
+    pub(super) fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Visibility for Seen {
+    async fn place(&self, place: &Place) -> Result<Readers> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.readers
+            .lock()
+            .unwrap()
+            .get(&place.to_string())
+            .copied()
+            .with_context(|| format!("{place} can't be read"))
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct FakeIssue {
@@ -95,6 +140,8 @@ pub(super) struct Fake {
     /// GitHub makes the issues it refuses as their parent is full, without the parent, and
     /// answers each with it beside the refusal (#1774).
     pub(super) full_unlinked: bool,
+    /// The account GitHub answers as, `(id, login)` (none: alice, `U1`).
+    pub(super) viewer: Option<(&'static str, &'static str)>,
 }
 
 /// How GitHub fails a request that creates issues (see [`Fake::create_failures`]): it makes the
@@ -483,7 +530,8 @@ impl Api for Fake {
         let data = match name {
             "Repo" => {
                 let tasks = variables["name"] == "tasks";
-                json!({ "viewer": { "id": "U1", "login": "alice" }, "repository": {
+                let (id, login) = self.viewer.unwrap_or(("U1", "alice"));
+                json!({ "viewer": { "id": id, "login": login }, "repository": {
                     "id": if tasks { "R9" } else { "R1" },
                     "url": if tasks { "https://github.com/acme/tasks" } else { "https://github.com/acme/app" },
                     "visibility": if tasks { "PRIVATE" } else { "PUBLIC" },

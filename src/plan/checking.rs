@@ -464,8 +464,22 @@ pub(crate) fn work_repo<'a>(
     peers: &'a [PeerInfo],
     squads: &SquadStore,
 ) -> Option<(&'a str, &'a str)> {
+    match work_repos(plan, peers, squads).as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// Each repository reported for the plan's work folders (host and slug), once, in the order
+/// its steps name them. A squad may run a step on any of its capable peers, so each of their
+/// folders counts.
+pub(crate) fn work_repos<'a>(
+    plan: &Plan,
+    peers: &'a [PeerInfo],
+    squads: &SquadStore,
+) -> Vec<(&'a str, &'a str)> {
     let routes = PullRequestRoutes::new(plan, squads);
-    let mut repo: Option<(&str, &str)> = None;
+    let mut repos: Vec<(&str, &str)> = Vec::new();
     for step in &plan.steps {
         let Some(folder) = step.share.as_deref() else {
             continue;
@@ -487,16 +501,14 @@ pub(crate) fn work_repo<'a>(
             .into_iter()
             .filter_map(|peer| peer.shares.iter().find(|s| s.name == folder)?.repo_parts())
         {
-            match repo {
-                None => repo = Some((host, slug)),
-                Some((other_host, other_slug))
-                    if host.eq_ignore_ascii_case(other_host)
-                        && slug.eq_ignore_ascii_case(other_slug) => {}
-                Some(_) => return None,
+            if !repos.iter().any(|(other_host, other_slug)| {
+                host.eq_ignore_ascii_case(other_host) && slug.eq_ignore_ascii_case(other_slug)
+            }) {
+                repos.push((host, slug));
             }
         }
     }
-    repo
+    repos
 }
 
 /// Who `step` goes to, by name: the connected peer it names, or the members of its squad (also
