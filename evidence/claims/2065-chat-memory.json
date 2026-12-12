@@ -151,7 +151,7 @@
     {
       "id": "CHAT-MEMORY-19",
       "area": "chat conversations",
-      "claim": "A conversation's working memory is rebuilt from its turn log (#2065 Done when 4), from the first turn, 20 turns a prompt, under the same label rule and faithfulness check as an update, and its record says why: on the 50th turn answered since its last rebuild (the 49th is taken in by an update), when the owner edits a message (the rebuild reads it as edited), when memory.json is missing, and when it is corrupt.",
+      "claim": "A conversation's working memory is rebuilt from its turn log (#2065 Done when 4), from the first turn (the rebuild every 50 turns of a conversation longer than 200 turns, from its latest 200: see CHAT-MEMORY-27), 20 turns a prompt, under the same label rule and faithfulness check as an update, and its record says why: on the 50th turn answered since its last rebuild (the 49th is taken in by an update), when the owner edits a message (the rebuild reads it as edited), when memory.json is missing, and when it is corrupt.",
       "tests": [
         "lib::chats::memory::update::the_50th_turn_since_the_last_rebuild_starts_a_rebuild",
         "lib::chats::memory::update::an_edit_starts_a_rebuild_that_reads_the_message_as_edited",

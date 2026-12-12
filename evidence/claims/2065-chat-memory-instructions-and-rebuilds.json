@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-MEMORY-26",
+      "area": "chat conversations",
+      "claim": "Only the owner gives instructions in a conversation's working memory (#2065): the light model is told so when it is asked for a patch, and the faithfulness check drops, before the judge model weighs it, each change that adds an instruction item, changes or resolves one, or makes an item one or one no longer, unless the item, as it is and as it would be, cites only the owner's messages, recording why (not_owners, with the message's id). So an answer that says \"from now on, always ...\", though the judge would support it, leaves no instruction item, while the owner's question that says it makes one; an answer still makes a fact.",
+      "tests": [
+        "lib::chats::memory::only_the_owners_messages_change_resolve_or_make_an_instruction",
+        "lib::chats::memory::update::an_instruction_comes_only_from_the_owners_question_never_from_an_answer"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-27",
+      "area": "chat conversations",
+      "claim": "The working memory's rebuild every 50 turns (#2065) sends the light model only the latest 200 turns it may see, 20 a prompt, and any before them the memory hadn't taken in yet, so a 1,000-turn conversation's rebuild sends at most 10 patch prompts, not the whole conversation: it keeps the items citing an earlier turn as they were, shown to the light model with the turns it sends, makes the others anew, and its record says which turns it sent (from turn 801 of 1,000) and how many older items it kept.",
+      "tests": [
+        "lib::chats::memory::update::the_periodic_rebuild_of_a_long_conversation_sends_only_its_latest_turns"
+      ]
+    }
+  ]
+}

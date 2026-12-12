@@ -89,7 +89,9 @@ summary come from; [A conversation's working memory](chat-memory.md) has it in f
   per conversation at a time. The memory is rebuilt from the turn log every 50 turns, when you
   edit or delete a message, and when `memory.json` is missing or corrupt, in the same queue.
 - **The faithfulness check**: each item an update adds or changes is weighed against the
-  messages it cites, and dropped when they don't support it.
+  messages it cites, and dropped when they don't support it. Only you give instructions: an
+  instruction item may cite only your own messages, so an answer's "from now on, always …"
+  never becomes one.
 - **Audiences**: an item goes to a responder only if that responder may see every message it
   cites, under [Who sees what](#who-sees-what).
 - **Labels**: the light model is never sent a message its label policy forbids; such messages

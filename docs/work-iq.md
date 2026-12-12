@@ -781,12 +781,13 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   (`memory_model`): never on a peer, never on Work IQ, and not at all with none named. That
   model is never sent a message its label policy forbids: such a message is left out of the
   memory, and no item may cite it. Each item is checked against the messages it cites and
-  dropped when they don't support it. A question's context carries only the items each of
-  whose cited messages its responder may see, so a peer never gets an item drawn from Work
-  IQ's turns or another responder's Microsoft 365 answer. Deleting a message drops each item
-  citing it at once. Each update's lag, time and rejections are recorded in the
-  conversation's folder, by ids, never a message's text, and never sent anywhere (see
-  [A conversation's working memory](chat-memory.md)).
+  dropped when they don't support it. An instruction item may cite only the owner's own
+  messages, so a Work IQ answer, or a mail it quotes, never becomes one. A question's context
+  carries only the items each of whose cited messages its responder may see, so a peer never
+  gets an item drawn from Work IQ's turns or another responder's Microsoft 365 answer.
+  Deleting a message drops each item citing it at once. Each update's lag, time and
+  rejections are recorded in the conversation's folder, by ids, never a message's text, and
+  never sent anywhere (see [A conversation's working memory](chat-memory.md)).
 - **Only for the owner.** Only the owner's web UI session lists, reads, searches or changes
   conversations (`/api/chat/conversations`, `/api/chat/archive`, `/api/chat/search`,
   `/api/chat/settings`): without it they answer 401, to an agent connected over MCP or A2A

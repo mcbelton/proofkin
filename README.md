@@ -9519,14 +9519,15 @@ conversation](docs/chat-context.md) has the details). No responder gets a conver
 - **Working memory** ([#2065](https://github.com/mcbelton/proofkin/issues/2065)):
   each conversation can keep typed items (goals, decisions, facts, open questions and more),
   each citing the messages it comes from, in `chats/<conversation>/memory.json`. An item the
-  messages it cites don't support is dropped. A question's context carries only the items
-  whose cited messages its responder may all see, then the turns the memory doesn't cover yet,
-  word for word. After each answer, a light model on this agent that you name in the chat
-  settings (`memory_model`) updates it in the background, never on a peer and never sent a
-  message its label policy forbids; each update's lag, time and rejections are recorded
-  locally. It stays within its size limit, merging resolved items and dropping the least
-  useful, never a pinned one, and is rebuilt from the turn log every 50 turns, when you edit or
-  delete a message, and when its file is missing or corrupt. Recall
+  messages it cites don't support is dropped, and only your own messages can make an
+  instruction. A question's context carries only the items whose cited messages its responder
+  may all see, then the turns the memory doesn't cover yet, word for word. After each answer,
+  a light model on this agent that you name in the chat settings (`memory_model`) updates it
+  in the background, never on a peer and never sent a message its label policy forbids; each
+  update's lag, time and rejections are recorded locally. It stays within its size limit,
+  merging resolved items and dropping the least useful, never a pinned one, and is rebuilt
+  from the turn log every 50 turns (the latest 200 turns of a longer conversation), when you
+  edit or delete a message, and when its file is missing or corrupt. Recall
   ([#2066](https://github.com/mcbelton/proofkin/issues/2066)) and the memory's panel and evals
   ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) come later. See
   [A conversation's working memory](docs/chat-memory.md).

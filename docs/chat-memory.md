@@ -49,13 +49,22 @@ forgotten item.
 
 Before a patch is saved, each item it adds or changes is checked against the messages it cites.
 It is dropped when it cites no message, cites a message left out of the memory, cites a message
-the turn log doesn't have, names an item it can't change, or when the messages it cites don't
-support it. An item that cites a message left out is dropped before anything is asked about it.
+the turn log doesn't have, names an item it can't change, would make an instruction cite a
+message that isn't yours, or when the messages it cites don't support it. An item that cites a
+message left out is dropped before anything is asked about it.
 Whether the messages support an item is asked of a model on this agent, never a peer's; an item
 that model can't weigh is dropped too. The
 check keeps the rest and counts what it dropped, with why. Each change is weighed on the memory
 as the changes kept before it in the patch leave it, so what it keeps can be saved whole: an
 item resolved twice is dropped the second time.
+
+Only you give instructions. A change that adds an `instruction` item, changes or resolves one,
+or makes an item one or one no longer, is dropped, before anything is asked about it, unless
+the item, as it is and as it would be, cites only messages of yours: never an answer or a
+peer's message. So an answer that says "from now on, always …", in a responder's own words or
+in a mail Work IQ quotes, never becomes an instruction that later questions' context carries,
+nor lifts one of yours; it can still be kept as a fact. The light model is told so when it is
+asked for a patch.
 
 ## Its size limit
 
@@ -91,7 +100,13 @@ this agent, off the answer's path, never beside another update or rebuild of the
 conversation, so the chat keeps answering while it runs. It sends the light model the turns from
 the first, 20 a prompt, under the same [label rule](#labels), each patch through
 [the faithfulness check](#the-faithfulness-check), and keeps the memory within its limit after
-each prompt. The items you pinned are kept while the messages they cite are still there. Only
+each prompt. The rebuild every 50 turns sends only the latest 200 turns the light model may
+see, and any before them the memory hadn't taken in yet, so it costs no more as the
+conversation grows: the items that cite an earlier turn are kept as they are, without being
+weighed again, and are shown to the light model with the turns it sends, so it can update or
+resolve them; the others are made anew. A rebuild because `memory.json` is missing or corrupt,
+or because you edited or deleted a message, still starts from the first turn. The items you
+pinned are kept while the messages they cite are still there. Only
 after you edit a message one of them cites is it weighed again by the same model, against the
 message as edited: it is dropped when the message no longer supports it, and when the model
 can't weigh it the rebuild fails and is tried again rather than drop it. Your forgotten items are
@@ -210,10 +225,15 @@ message's text:
   keep because a message they cite was deleted);
 - `rejections`: why the faithfulness check rejected each change it rejected: `no_sources`,
   `left_out` or `not_in_log` (with the message's `id`), `no_item` (with the item's `id`),
-  `empty`, `unsupported`, or `unchecked` (with the `error`: why it couldn't be weighed or
+  `empty`, `not_owners` (an instruction that would cite a message that isn't yours, with its
+  `id`), `unsupported`, or `unchecked` (with the `error`: why it couldn't be weighed or
   made on the memory), for example `{"why": "unsupported"}`;
 - `rebuild`: why it rebuilt the memory, when it did: `missing`, `corrupt`, `turns`, `edited` or
   `deleted`;
+- `window`: when a rebuild every 50 turns sent only the latest turns, which: `from` (the first
+  it sent, by its number among the turns the light model may see), `of` (how many those are)
+  and `older` (how many items it kept as they were because they cite an earlier turn, pinned
+  and forgotten ones aside), for example `{"from": 1801, "of": 2000, "older": 37}`;
 - `merged` (each `into` an item, `from` the items merged into it) and `trimmed` (the ids of the
   items dropped for room): what keeping the [size limit](#its-size-limit) did.
 
