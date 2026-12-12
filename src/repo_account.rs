@@ -760,17 +760,85 @@ pub async fn token(
 /// The user the Azure CLI signed in on this machine (`az account show`), if it has: the
 /// account Connect a repository offers for a repository on Azure Repos.
 pub async fn az_signed_in(cli: &Cli) -> Option<String> {
+    az_account(cli).await.ok()?.map(|(user, _)| user)
+}
+
+/// The user the Azure CLI signed in on this machine and its tenant (`az account show`):
+/// `None` when it isn't signed in; an error when az doesn't run.
+pub async fn az_account(cli: &Cli) -> Result<Option<(String, Option<String>)>> {
     let mut cmd = cli.command(&["account", "show", "--output", "json"]);
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), cli.run(&mut cmd))
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| anyhow!("the Azure CLI didn't answer in 60 s"))??;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
-    let shown: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let user = shown["user"]["name"].as_str()?.trim();
-    azure_user_ok(user).then(|| user.to_owned())
+    let Ok(shown) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Ok(None);
+    };
+    let Some(user) = shown["user"]["name"].as_str().map(str::trim) else {
+        return Ok(None);
+    };
+    if !azure_user_ok(user) {
+        return Ok(None);
+    }
+    let tenant = shown["tenantId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| tenant_ok(t))
+        .map(str::to_owned);
+    Ok(Some((user.to_owned(), tenant)))
+}
+
+/// Whether `tenant` can be a Microsoft Entra tenant, as `az account show` gives it (an id, or
+/// a domain such as `contoso.onmicrosoft.com`): safe to show in a command to run.
+pub(crate) fn tenant_ok(tenant: &str) -> bool {
+    !tenant.is_empty()
+        && tenant.len() <= 100
+        && !tenant.starts_with(['-', '.'])
+        && tenant
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+}
+
+/// Checks that `account`, an account gh or az signed in on this machine, reaches `repo` now,
+/// keeping nothing (see [`keep_login`]). A token account is refused: its token is kept where
+/// it was given.
+pub async fn check_login(repo: &RepoRef, account: RepoAccount, cli: &Cli) -> Result<Checked> {
+    account.validate(repo)?;
+    let token = match &account {
+        RepoAccount::GhAuth { user } => gh_auth_token(cli, &repo.host, user).await?,
+        RepoAccount::AzLogin { user } => az_login_token(cli, user).await?,
+        RepoAccount::GithubToken | RepoAccount::AzureToken => {
+            bail!("a token account isn't signed in on a machine: it keeps its token")
+        }
+    };
+    let reach = reach(cli, repo, &account, &token).await?;
+    Ok(Checked {
+        account,
+        reach,
+        token,
+    })
+}
+
+/// Keeps `account`, a gh auth or az login account [`check_login`] checked, as `repo`'s account
+/// in the profile's `repo-accounts.json`, deleting a token it used before from `store`.
+pub fn keep_login(
+    profile_dir: &Path,
+    repo: &RepoRef,
+    account: RepoAccount,
+    store: &dyn CredentialStore,
+) -> Result<()> {
+    if account.keeps_token() {
+        bail!("a token account is connected with its token");
+    }
+    let before = RepoAccounts::update(profile_dir, |accounts| accounts.set(repo, account))?;
+    if before.as_ref().is_some_and(RepoAccount::keeps_token) {
+        store
+            .delete(&token_key(repo))
+            .with_context(|| format!("deleting the token {repo} used before"))?;
+    }
+    Ok(())
 }
 
 /// An Azure DevOps token for `user`, whom the Azure CLI must have signed in (`az login`).

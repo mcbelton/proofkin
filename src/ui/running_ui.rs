@@ -161,11 +161,55 @@ async fn ask_running_ui(
     path: &str,
     body: &Value,
 ) -> Result<Option<String>> {
+    let timeout = Duration::from_secs(30);
+    let Some(result) = ask_running_ui_json(profile, method, path, body, timeout).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
+/// Asks the profile's running web UI to ask the owner's own peer `peer` what Connect a
+/// repository asks it (#2191, see [`crate::repo_connect::member`]): its answer, the web UI's
+/// error, or `None` if no web UI is running.
+pub async fn repo_connect_member_in_running_ui(
+    profile: &Profile,
+    peer: &str,
+    ask: &crate::repo_connect::member::MemberAsk,
+) -> Result<Option<crate::repo_connect::member::MemberAnswer>> {
+    let body = json!({ "peer": peer, "ask": ask });
+    // A peer may take ten minutes to clone a repository.
+    let timeout = Duration::from_secs(660);
+    let path = "/api/repo-connect/member";
+    let Some(result) =
+        ask_running_ui_json(profile, reqwest::Method::POST, path, &body, timeout).await?
+    else {
+        return Ok(None);
+    };
+    let answer = result.get("answer").cloned().context("missing answer")?;
+    Ok(Some(
+        serde_json::from_value(answer).context("reading the web UI's answer")?,
+    ))
+}
+
+/// Sends `body` to `path` of the profile's running web UI with `method`, waiting at most
+/// `timeout`: what it answers, its error, or `None` if no web UI is running.
+async fn ask_running_ui_json(
+    profile: &Profile,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Option<Value>> {
     let Some(link) = running_link(profile).await? else {
         return Ok(None);
     };
     let (base, token) = link.split_once("/#t=").context("invalid web UI link")?;
-    let client = crate::workiq::client::http_client_builder(Duration::from_secs(30))?
+    let client = crate::workiq::client::http_client_builder(timeout)?
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -185,12 +229,7 @@ async fn ask_running_ui(
             result["error"].as_str().unwrap_or("the web UI refused")
         );
     }
-    Ok(Some(
-        result["message"]
-            .as_str()
-            .context("missing answer")?
-            .to_owned(),
-    ))
+    Ok(Some(result))
 }
 
 /// Holds (or with `release`, releases) the merge of pull request `pr` (its number or URL)

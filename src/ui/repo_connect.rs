@@ -17,6 +17,9 @@
 //!   to command), the skill and plan stages save `text` if given, else what they found, and
 //!   the CI stage adds the starter pipeline on Azure Repos only as it showed it: `text` its
 //!   YAML and `committed` whether it was on the branch already (it refuses them changed).
+//!   Members that are the owner's own peers are asked through this agent (#2191).
+//! - `POST /api/repo-connect/member` `{peer, ask}`: asks the owner's own peer `peer` (see
+//!   [`crate::repo_connect::member`]) and answers its `answer`, for `proofkin repo connect`.
 
 use std::collections::BTreeMap;
 
@@ -29,6 +32,7 @@ use serde_json::{Value, json};
 use super::{ApiError, AppState, bad_request, factory};
 use crate::llm::Provider;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoHost, az_signed_in};
+use crate::repo_connect::member::{MemberAsk, Members};
 use crate::repo_connect::{Answer, Connector, Model, Request, Stage, cli_for};
 
 #[derive(Deserialize)]
@@ -122,7 +126,7 @@ pub(super) async fn stage(
     let profile = s.profile_now();
     let store = OsCredentialStore::new(profile.clone());
     let cli = cli_for(&body.request.url).map_err(|e| bad_request(format!("{e:#}")))?;
-    let connector = Connector::new(&profile, s.agent.id(), &store, &cli);
+    let connector = Connector::new(&profile, s.agent.id(), &store, &cli).with_members(&s.agent);
     let refused = |e: anyhow::Error| bad_request(format!("{e:#}"));
     if body.confirm {
         let answer = Answer {
@@ -171,4 +175,24 @@ pub(super) async fn stage(
         own.stop().await;
     }
     Ok(Json(json!({ "found": found.map_err(refused)? })))
+}
+
+#[derive(Deserialize)]
+struct MemberBody {
+    peer: String,
+    ask: MemberAsk,
+}
+
+/// Asks the owner's own peer `peer` what Connect a repository asks it (see
+/// [`crate::repo_connect::member`]), for `proofkin repo connect`, which runs the stages itself
+/// but reaches peers only through this agent: its `answer`, or why it can't be asked.
+pub(super) async fn member(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body: MemberBody = serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    let answer = Members::ask(&s.agent, &body.peer, body.ask)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({ "answer": answer })))
 }

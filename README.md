@@ -6786,7 +6786,9 @@ the new repository (see
 
 **Connect a repository** (`proofkin repo connect`) brings an existing GitHub or Azure DevOps
 repository in: it is cloned on your digital workers with the repository's account (gh auth or a
-GitHub token; az login or an Azure DevOps token), Proofkin finds how to build, test and lint it,
+GitHub token; az login or an Azure DevOps token), and on your own peers on other machines (dev
+boxes, Cloud PCs) by their own agents, with the same gh or az account signed in there.
+Proofkin finds how to build, test and lint it,
 drafts its skill, finds its CI (GitHub Actions, or Azure Pipelines on Azure DevOps) and offers a
 first plan, and each stage asks for your OK before it changes anything. In the web UI,
 **Connect a repository** on Settings › GitHub takes you through the same stages. See

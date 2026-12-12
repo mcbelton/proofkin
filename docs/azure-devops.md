@@ -2,7 +2,8 @@
 
 Proofkin works on a repository in Azure DevOps (Azure Repos) as it does on one on GitHub
 (issue #1396): [Connect a repository](connect-repository.md) clones it on your digital workers
-and takes it through the same stages, pull request steps push their branch and open, follow and
+and your own peers on other machines (#2191), and takes it through the same stages, pull request
+steps push their branch and open, follow and
 answer their pull request, and the boss merges it. This page says which account it uses, what
 that account may need to do, how Proofkin waits for the repository's branch policies, who its
 pull requests ask to review and how they are tagged, how the boss's merge queue and fallbacks
@@ -60,6 +61,33 @@ proofkin repo connect https://dev.azure.com/acme/shop/_git/shop --worker builder
 The boss merges with the account its owner connected the repository to, and does its
 [merge queue's batches and fallbacks](#the-bosss-merge-queue-and-fallbacks) with it too: when
 the boss is another person's agent, they connect the repository on their profile too.
+
+### On your own peers' machines
+
+For a squad or the workers you name, the members that are your own peers on other machines,
+such as dev boxes or Cloud PCs, clone the repository with the az login account it uses (#2191,
+see [Connect a repository](connect-repository.md#on-your-own-peers-machines)). Each one's Azure
+CLI must be signed in as the same user: the peer's agent checks it with `az account show`
+there, then reaches the repository with it as above, keeps it there as the repository's
+account, and shares the clone with you as the folder. No token is sent to a peer, so a
+repository connected with an Azure DevOps token is cloned only on your digital workers: connect
+it with az login to reach your peers.
+
+Install the Azure CLI and its `azure-devops` extension on each of those machines. A peer whose
+az isn't signed in as that user is named with the command to run there, with your az sign-in's
+tenant, and the others go on:
+
+```text
+devbox2: az isn't signed in as alice@example.com: run `az login --allow-no-subscriptions --tenant <tenant>` there, then Connect again
+```
+
+- **az isn't signed in**, or **is signed in as another user**: run
+  `az login --allow-no-subscriptions --tenant <tenant>` there, as your user.
+- **The Azure CLI doesn't run there**: install it with its `azure-devops` extension, then run
+  that `az login`.
+- **The extension is missing**: `az extension add --name azure-devops` there.
+
+Then Connect again: the peers that have the folder keep it, and only the others clone it.
 
 ## The permissions it needs
 

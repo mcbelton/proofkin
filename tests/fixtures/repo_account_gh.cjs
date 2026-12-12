@@ -1,13 +1,18 @@
 // A fake gh for src/repo_account.rs's tests: node repo_account_gh.cjs <log> <gh arguments>.
-// gh has signed in octo on github.com (token gh-octo-token). GitHub has one repository,
+// gh has signed in octo on github.com (token gh-octo-token), unless signed-in.json beside <log>
+// says whom it has signed in instead (`{}`: nobody). GitHub has one repository,
 // octo/app, that gh-octo-token and ghp_fixture_token can write and ghp_read_only can read;
 // any other token is refused. Each call adds a line to <log>: its arguments and GH_TOKEN.
 const fs = require("node:fs");
+const path = require("node:path");
 
 const [log, ...args] = process.argv.slice(2);
 fs.appendFileSync(log, `${JSON.stringify({ args, token: process.env.GH_TOKEN || null })}\n`);
 
-const signedIn = { "github.com": { octo: "gh-octo-token" } };
+const signedInFile = path.join(path.dirname(log), "signed-in.json");
+const signedIn = fs.existsSync(signedInFile)
+  ? JSON.parse(fs.readFileSync(signedInFile, "utf8"))
+  : { "github.com": { octo: "gh-octo-token" } };
 const tokens = { "gh-octo-token": "write", ghp_fixture_token: "write", ghp_read_only: "read" };
 const repos = ["octo/app"];
 

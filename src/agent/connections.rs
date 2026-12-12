@@ -977,6 +977,7 @@ async fn run_connection(
         lead_turns: inner.runs_lead_turns(),
         check_runs: true,
         repo_links: inner.repo_link_profile.is_some(),
+        repo_connects: inner.repo_link_profile.is_some(),
         images: inner.executor.is_some(),
         ranks: true,
         reviews: inner.reviews_for(&peer_id),
@@ -1017,6 +1018,7 @@ async fn run_connection(
         lead_turns,
         check_runs,
         repo_links,
+        repo_connects,
         images,
         ranks,
         reviews,
@@ -1082,6 +1084,7 @@ async fn run_connection(
         lead_turns,
         check_runs,
         repo_links,
+        repo_connects,
         images,
         ranks,
         queue: Vec::new(),
@@ -1812,6 +1815,25 @@ async fn run_connection(
                         let _ = wait.reply.send(*answer);
                     }
                 }
+                Message::RepoConnectRequest { request_id, ask } => {
+                    let (inner, tx) = (inner.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let answer = inner.connect_for(peer_id, *ask).await;
+                        let _ = tx.send(Message::RepoConnectAnswer {
+                            request_id,
+                            answer: Box::new(answer),
+                        });
+                    });
+                }
+                Message::RepoConnectAnswer { request_id, answer } => {
+                    let mut waits = inner.repo_connect_waits.lock().unwrap();
+                    // Only the peer it was asked of answers it.
+                    if waits.get(&request_id).is_some_and(|w| w.peer == peer_id)
+                        && let Some(wait) = waits.remove(&request_id)
+                    {
+                        let _ = wait.reply.send(*answer);
+                    }
+                }
                 Message::AccountChallenge { nonce } => {
                     let (inner, tx) = (inner.clone(), tx.clone());
                     tokio::spawn(async move {
@@ -1924,6 +1946,7 @@ pub(super) mod tests {
                 lead_turns: false,
                 check_runs: false,
                 repo_links: false,
+                repo_connects: false,
                 images: false,
                 ranks: false,
                 queue: Vec::new(),

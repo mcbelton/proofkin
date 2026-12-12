@@ -1,6 +1,7 @@
 // A fake Azure CLI for the Azure Repos tests (tests/azure_repos.rs, and src/azure_repos.rs's and
 // src/repo_connect.rs's own), run through an `az` (or `az.cmd`) launcher or with node: node
-// azure_repos_az.cjs <az arguments>. Its state is state.json beside it: the signed-in user, the
+// azure_repos_az.cjs <az arguments>. Its state is state.json beside it: the signed-in user (and
+// its `tenant`, which `az account show` shows when set), the
 // local bare repository
 // standing in for Azure Repos' acme/app/app (`origin`), whose branches `az repos ref list` lists
 // and whose source branch each active pull request follows, its pull requests (`prs`), whether a
@@ -872,7 +873,8 @@ if ((state.failing || []).includes(command)) fail("TF400898: An Internal Error O
 
 if (command.startsWith("account show")) {
   if (!state.user) fail("Please run 'az login' to setup account.");
-  console.log(JSON.stringify({ name: "Fixture subscription", user: { name: state.user, type: "user" } }));
+  const tenant = state.tenant ? { tenantId: state.tenant } : {};
+  console.log(JSON.stringify({ name: "Fixture subscription", user: { name: state.user, type: "user" }, ...tenant }));
 } else if (command.startsWith("account get-access-token")) {
   if (flag("resource") !== "499b84ac-1321-427f-aa17-267ca6975798") fail("not Azure DevOps' resource");
   console.log(JSON.stringify({ accessToken: "fake-aad-token", tokenType: "Bearer" }));

@@ -103,13 +103,16 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Connect an existing GitHub repository: clone it on your digital workers, find how to
-    /// build, test and lint it, draft its skill, find its CI and offer a first plan. Each
-    /// stage says what it found and asks before it changes anything (--yes answers for you).
+    /// Connect an existing GitHub repository: clone it on your digital workers and your own
+    /// peers, find how to build, test and lint it, draft its skill, find its CI and offer a
+    /// first plan. Each stage says what it found and asks before it changes anything (--yes
+    /// answers for you).
     #[command(after_help = "\
 stages:
   clone    clone it on each worker with the repository's account and share it there as a
-           folder (full access for you, pull request steps)
+           folder (full access for you, pull request steps). Your own peers on other
+           machines clone it with the same account signed in there (az login or gh auth);
+           one that can't is named with what to run there, and the others go on
   checks   a task that follows the build-run-discovery skill finds how to build, test and
            lint it, starting from the checks its build files propose: keep, edit or drop each
   skill    Learn this repository drafts its skill: save it for the folder, or not
@@ -120,7 +123,8 @@ stages:
 The account it uses: on GitHub, --gh-user (an account the GitHub CLI signed in) or --token
 (kept in the OS credential store); on Azure DevOps, --az-user (the account the Azure CLI
 signed in with az login) or --token (an Azure DevOps token, kept in the OS credential
-store); or the one it was connected to before.
+store); or the one it was connected to before. Your own peers are asked through your
+agent's running web UI, and need a gh auth or az login account: no token leaves this machine.
 
 examples:
   proofkin repo connect https://github.com/acme/shop --worker builder --gh-user alice --profile alice
@@ -237,10 +241,12 @@ pub(super) struct ConnectArgs {
     /// The repository's URL: https://github.com/owner/repo, git@github.com:owner/repo.git,
     /// owner/repo, or on Azure DevOps https://dev.azure.com/org/project/_git/repo.
     url: String,
-    /// A digital worker of yours that works on it (repeatable, or comma-separated).
+    /// A digital worker of yours, or one of your own peers, that works on it (repeatable, or
+    /// comma-separated).
     #[arg(long = "worker", value_delimiter = ',', value_name = "NAME")]
     workers: Vec<String>,
-    /// A squad whose members that are your digital workers work on it.
+    /// A squad whose members that are your digital workers or your own peers work on it. Your
+    /// own peers are asked through your agent's running web UI.
     #[arg(long)]
     squad: Option<String>,
     /// Folder name on each worker (default: the repository name).
@@ -287,6 +293,31 @@ fn read_token(what: &str) -> Result<String> {
     Ok(token)
 }
 
+/// Your own peers, as `proofkin repo connect` asks them: through your agent's running web UI,
+/// which is connected to them.
+struct PeersThroughUi {
+    me: Profile,
+}
+
+#[async_trait::async_trait]
+impl proofkin::repo_connect::member::Members for PeersThroughUi {
+    async fn ask(
+        &self,
+        peer: &str,
+        ask: proofkin::repo_connect::member::MemberAsk,
+    ) -> Result<proofkin::repo_connect::member::MemberAnswer> {
+        proofkin::ui::repo_connect_member_in_running_ui(&self.me, peer, &ask)
+            .await?
+            .with_context(|| {
+                format!(
+                    "the web UI of '{}' isn't running, so it can't ask {peer}: start the agent \
+                     with `--ui --profile {}`, then Connect again",
+                    self.me.name, self.me.name
+                )
+            })
+    }
+}
+
 /// `proofkin repo connect`: the account first, then each stage of Connect a repository, which
 /// says what it found and asks for the owner's OK at the terminal before it changes anything.
 async fn connect_repo(args: ConnectArgs) -> Result<()> {
@@ -316,7 +347,8 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
     }
     let store = OsCredentialStore::new(me.clone());
     let cli = Cli::for_host(host);
-    let connector = Connector::new(&me, me.identity()?.public(), &store, &cli);
+    let peers = PeersThroughUi { me: me.clone() };
+    let connector = Connector::new(&me, me.identity()?.public(), &store, &cli).with_members(&peers);
     let account = match (gh_user, az_user, token, host) {
         (Some(user), _, _, _) => Some((RepoAccount::GhAuth { user }, None)),
         (None, Some(user), _, _) => Some((RepoAccount::AzLogin { user }, None)),

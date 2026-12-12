@@ -44,6 +44,7 @@ mod pull_requests;
 mod pull_rounds;
 mod queues;
 mod refusals;
+mod repo_connects;
 mod repo_links;
 mod slots;
 mod tasks;
@@ -290,8 +291,9 @@ pub struct AgentConfig {
     /// [`crate::authorship`]). None: their git identity.
     pub commit_author: Option<Arc<dyn crate::authorship::OwnerAccount>>,
     /// The profile a new repository is linked in when a peer that may control this agent
-    /// asks (see [`crate::repo_new::link_for_peer`]). None: it links none, and doesn't say
-    /// it would.
+    /// asks (see [`crate::repo_new::link_for_peer`]), and the one a repository Connect a
+    /// repository connects is cloned in when its owner's own peer asks (see
+    /// [`crate::repo_connect::member::serve`]). None: it does neither, and doesn't say it would.
     pub repo_link_profile: Option<crate::profile::Profile>,
     /// The profile whose model session logs, and whose shared folders' task branches and
     /// worktree build caches, this agent cleans by itself, hourly and when one of its tasks
@@ -843,6 +845,9 @@ struct PeerHandle {
     check_runs: bool,
     /// It links a new repository this agent made, when asked.
     repo_links: bool,
+    /// It clones a repository Connect a repository connects, and saves its checks and skill,
+    /// for this agent when it is its owner's own (#2191).
+    repo_connects: bool,
     /// Its runners take the images sent with a turn or task (#1401).
     images: bool,
     /// It starts the tasks waiting for its slots by their rank, and takes `task_rank`
@@ -1187,6 +1192,8 @@ struct Inner {
     repo_link_profile: Option<crate::profile::Profile>,
     /// New repositories asked of peers to link and not answered yet, by request id.
     repo_link_waits: Mutex<HashMap<u64, repo_links::LinkWait>>,
+    /// Connect a repository's asks of the owner's own peers not answered yet, by request id.
+    repo_connect_waits: Mutex<HashMap<u64, repo_connects::ConnectWait>>,
     /// Approvals peers asked of this agent that wait for its owner, by approval id.
     pull_approvals: Mutex<BTreeMap<u64, peer_approvals::PendingPull>>,
     /// Approvals its plans wait for to share the owner's knowledge beyond its scope (#1551).
@@ -1440,6 +1447,7 @@ impl Agent {
             approve_waits: Mutex::new(HashMap::new()),
             repo_link_profile: config.repo_link_profile,
             repo_link_waits: Mutex::new(HashMap::new()),
+            repo_connect_waits: Mutex::new(HashMap::new()),
             pull_approvals: Mutex::new(BTreeMap::new()),
             knowledge_asks: Mutex::default(),
             received: Mutex::default(),
