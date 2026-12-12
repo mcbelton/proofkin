@@ -40,7 +40,7 @@
       "claim": "The Conversations list's search reads the chats' search index instead of every conversation's files: it finds the conversations at hand and archived whose messages have every word, in any order, each as the start of a word, or whose title does, with how many messages have them and the latest one's words around them, and never a deleted one.",
       "tests": [
         "lib::chats::index::the_conversations_search_finds_every_word_through_the_index",
-        "lib::chats::tests::a_search_finds_conversations_at_hand_and_archived_by_title_and_message"
+        "lib::chats::a_search_finds_conversations_at_hand_and_archived_by_title_and_message"
       ]
     },
     {
