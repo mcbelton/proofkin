@@ -40,6 +40,10 @@
 //! work (as Azure DevOps' commit diff compares them). It reviews the threads a round declined
 //! with the pull request's diff, which Azure DevOps doesn't give whole: the files its commit
 //! diff names, each one's text before and after (its items API), compared by git.
+//!
+//! The merge queue's batches go through it too (#1894), as on GitHub (#1174): the boss builds a
+//! batch branch with Azure DevOps' merge commits and runs the base branch's required build
+//! validations on it (`batches.rs`).
 
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
@@ -52,8 +56,8 @@ use serde_json::{Value, json};
 
 use crate::Profile;
 use crate::github::{
-    BranchUpdate, CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal, PlanMergeCheck,
-    Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
+    BatchBuild, BranchUpdate, CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal,
+    PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::plan::NamedWorkItem;
 use crate::protocol::ReadyPullRequest;
@@ -63,10 +67,13 @@ use crate::pulls::reviews::{
     DECLINED_STATUS, DeclineAnswer, DeclineDecision, HostComment, HostThread,
 };
 use crate::pulls::{
-    Asked, ChecksWait, CiLog, CommitStatus, Conflict, FailedCheck, MergeHost, MergedPullRequest,
-    Opened, PullHead, PullRequestAsk, PullRequestCheck, ReviewThreads, Status,
+    Asked, BatchCi, ChecksVerdict, ChecksWait, CiLog, CommitStatus, Conflict, FailedCheck,
+    MergeHost, MergedPullRequest, Opened, PullHead, PullRequestAsk, PullRequestCheck,
+    ReviewThreads, Status,
 };
 use crate::repo_account::{AzureRepo, Cli, OsCredentialStore, RepoAccount, RepoAccounts};
+
+mod batches;
 
 /// The Azure DevOps REST API version of the calls through `az devops invoke`.
 const API_VERSION: &str = "7.1";
@@ -105,6 +112,10 @@ const BUILD_POLICY: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
 
 /// The type of Azure DevOps' work item linking policy (Check for linked work items).
 const WORK_ITEM_LINKING_POLICY: &str = "40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e";
+
+/// The commit Azure DevOps' refs API names for a branch that isn't there: updated from it, a
+/// branch is made, and updated to it, deleted.
+const NO_COMMIT: &str = "0000000000000000000000000000000000000000";
 
 /// A blocking build validation that applies to a pull request, as its policy evaluation
 /// reports it: one of the pull request's checks.
@@ -164,6 +175,17 @@ enum Policies {
     Pending(Vec<String>),
     /// These blocking policies rejected it: a failed build, a reviewer who rejected it.
     Rejected(Vec<String>),
+}
+
+/// What Azure DevOps' refs API did with an update of a branch (see
+/// [`AzureRepos::update_branch_ref`]).
+#[derive(Debug, PartialEq, Eq)]
+enum RefUpdate {
+    Done,
+    /// The branch wasn't at the commit it was updated from: someone changed it meanwhile.
+    Stale,
+    /// It refused, saying this.
+    Refused(String),
 }
 
 /// A linked repository on Azure Repos, with the account its owner connected it to.
@@ -565,18 +587,8 @@ impl AzureRepos {
         name: &str,
         id: NonZeroU64,
     ) -> Result<Option<u64>> {
-        let id_arg = format!("--id={id}");
         let build = self
-            .az(&[
-                "pipelines",
-                "build",
-                "show",
-                &id_arg,
-                &self.organization(),
-                &self.project(),
-                "--output",
-                "json",
-            ])
+            .pipelines_build(id)
             .await
             .with_context(|| format!("reading build {id} of `{name}`"))?;
         let merge = format!("refs/pull/{number}/merge");
@@ -594,6 +606,22 @@ impl AzureRepos {
         let at = |field: &str| chrono::DateTime::parse_from_rfc3339(build[field].as_str()?).ok();
         let took = at("finishTime").zip(at("startTime"));
         Ok(took.and_then(|(end, start)| u64::try_from((end - start).num_milliseconds()).ok()))
+    }
+
+    /// Azure Pipelines build `id`, as `az pipelines build show` shows it.
+    async fn pipelines_build(&self, id: NonZeroU64) -> Result<Value> {
+        let id = format!("--id={id}");
+        self.az(&[
+            "pipelines",
+            "build",
+            "show",
+            &id,
+            &self.organization(),
+            &self.project(),
+            "--output",
+            "json",
+        ])
+        .await
     }
 
     /// The log a CI-fix round reads of failed build validation `check`: the logs of its Azure
@@ -1109,6 +1137,14 @@ impl AzureRepos {
 
     /// The commit branch `branch` of the repository is at now.
     async fn branch_head(&self, branch: &str) -> Result<String> {
+        self.branch_tip(branch)
+            .await?
+            .with_context(|| format!("Azure DevOps has no branch {branch} in {}", self.repo.slug))
+    }
+
+    /// The commit branch `branch` of the repository is at now, if it has that branch
+    /// (`az repos ref list`, which lists the branches whose names start with the one asked for).
+    async fn branch_tip(&self, branch: &str) -> Result<Option<String>> {
         let filter = format!("--filter=heads/{branch}");
         let refs = self
             .az(&[
@@ -1123,14 +1159,15 @@ impl AzureRepos {
                 "json",
             ])
             .await?;
+        let refs = refs
+            .as_array()
+            .context("az repos ref list didn't answer a list")?;
         let name = format!("refs/heads/{branch}");
-        refs.as_array()
-            .into_iter()
-            .flatten()
+        Ok(refs
+            .iter()
             .find(|r| r["name"].as_str() == Some(name.as_str()))
             .and_then(|r| r["objectId"].as_str())
-            .map(str::to_owned)
-            .with_context(|| format!("Azure DevOps has no branch {branch} in {}", self.repo.slug))
+            .map(str::to_owned))
     }
 
     /// Fails unless `ready` names a pull request of this repository, at a full head commit ID.
@@ -1172,37 +1209,56 @@ impl AzureRepos {
         let base = branch_of(&pr["targetRefName"])
             .context("Azure DevOps didn't report the pull request's base branch")?;
         let base_head = self.branch_head(base).await?;
-        let asked = json!({
-            "parents": [ready.head, base_head],
-            "comment": format!("Merge {base} into {branch}"),
-        });
+        let comment = format!("Merge {base} into {branch}");
+        let Some(merge) = self
+            .merge_commits([&ready.head, &base_head], &comment)
+            .await?
+        else {
+            return Ok(BranchUpdate::Conflict);
+        };
+        match self.update_branch_ref(branch, &ready.head, &merge).await? {
+            RefUpdate::Done => Ok(BranchUpdate::Updated),
+            RefUpdate::Stale => Ok(BranchUpdate::HeadMoved),
+            RefUpdate::Refused(said) => {
+                bail!("Azure DevOps didn't move {branch} to the merge: {said}")
+            }
+        }
+    }
+
+    /// The merge commit Azure DevOps makes of `parents`, the first and then the second, with
+    /// message `comment`, as the account (its merges API, a preview, through
+    /// `az devops invoke`): none when they conflict.
+    async fn merge_commits(&self, parents: [&str; 2], comment: &str) -> Result<Option<String>> {
+        let asked = json!({ "parents": parents, "comment": comment });
         let started = self
             .call(self.merges(Vec::new(), "POST", Some(&asked)))
             .await?;
-        let Some(merge) = self.merge_commit(started).await? else {
-            return Ok(BranchUpdate::Conflict);
-        };
+        self.merge_commit(started).await
+    }
+
+    /// Updates branch `branch` from commit `from` to commit `to` (its refs API, through
+    /// `az devops invoke`), which Azure DevOps does only while the branch is at `from`: from
+    /// [`NO_COMMIT`] it makes the branch, and to it, it deletes it.
+    async fn update_branch_ref(&self, branch: &str, from: &str, to: &str) -> Result<RefUpdate> {
         let update = json!([{
             "name": format!("refs/heads/{branch}"),
-            "oldObjectId": ready.head,
-            "newObjectId": merge,
+            "oldObjectId": from,
+            "newObjectId": to,
         }]);
-        let moved = self.invoke("refs", &[], "POST", Some(&update)).await?;
-        let result = &moved["value"][0];
-        match (result["success"].as_bool(), result["updateStatus"].as_str()) {
-            (Some(true), _) => Ok(BranchUpdate::Updated),
-            (_, Some("staleOldObjectId")) => Ok(BranchUpdate::HeadMoved),
-            (_, status) => {
-                let said = result["customMessage"]
-                    .as_str()
-                    .or(status)
-                    .unwrap_or("it didn't say why");
-                bail!(
-                    "Azure DevOps didn't move {branch} to the merge: {}",
-                    plain(said)
-                )
-            }
-        }
+        let answer = self.invoke("refs", &[], "POST", Some(&update)).await?;
+        let result = &answer["value"][0];
+        Ok(
+            match (result["success"].as_bool(), result["updateStatus"].as_str()) {
+                (Some(true), _) => RefUpdate::Done,
+                (_, Some("staleOldObjectId")) => RefUpdate::Stale,
+                (_, status) => RefUpdate::Refused(plain(
+                    result["customMessage"]
+                        .as_str()
+                        .or(status)
+                        .unwrap_or("it didn't say why"),
+                )),
+            },
+        )
     }
 
     /// A call of Azure DevOps' merges API on this repository: at `route` past the repository's.
@@ -1825,6 +1881,52 @@ impl MergeHost for AzureRepos {
         self.set_commit_status(head, CommitStatus::Success, description)
             .await
     }
+
+    async fn pull_base(&self, _slug: &str, number: u64) -> Result<String> {
+        AzureRepos::pull_base(self, number).await
+    }
+
+    async fn branch_head(&self, _slug: &str, branch: &str) -> Result<String> {
+        AzureRepos::branch_head(self, branch).await
+    }
+
+    async fn batch_trigger_missing(&self, _slug: &str) -> Result<Option<String>> {
+        AzureRepos::batch_trigger_missing(self).await
+    }
+
+    async fn build_batch(
+        &self,
+        _slug: &str,
+        branch: &str,
+        base_head: &str,
+        heads: &[(u64, &str)],
+    ) -> Result<BatchBuild> {
+        AzureRepos::build_batch(self, branch, base_head, heads).await
+    }
+
+    async fn start_batch_ci(
+        &self,
+        _slug: &str,
+        base: &str,
+        branch: &str,
+        head: &str,
+    ) -> Result<BatchCi> {
+        AzureRepos::start_batch_ci(self, base, branch, head).await
+    }
+
+    async fn batch_checks(
+        &self,
+        _slug: &str,
+        branch: &str,
+        head: &str,
+        ci: &BatchCi,
+    ) -> Result<ChecksVerdict> {
+        AzureRepos::batch_checks(self, branch, head, ci).await
+    }
+
+    async fn delete_batch_branch(&self, _slug: &str, branch: &str) -> Result<()> {
+        AzureRepos::delete_batch_branch(self, branch).await
+    }
 }
 
 /// Runs `cli` (az) with `args`, as `account` with its `token`; its JSON answer.
@@ -2005,6 +2107,17 @@ pub async fn repository_ids(
     account: &RepoAccount,
     token: &str,
 ) -> Result<RepositoryIds> {
+    let (ids, _) = shown_repository(cli, azure, account, token).await?;
+    Ok(ids)
+}
+
+/// [`repository_ids`], with the repository as `az repos show` answers it.
+async fn shown_repository(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+) -> Result<(RepositoryIds, Value)> {
     let organization = format!("--organization={}", azure.organization_url());
     let project = format!("--project={}", azure.project);
     let repository = format!("--repository={}", azure.repository);
@@ -2032,10 +2145,30 @@ pub async fn repository_ids(
             .map(str::to_owned)
             .with_context(|| format!("az repos show didn't answer the {what}'s ID"))
     };
-    Ok(RepositoryIds {
+    let ids = RepositoryIds {
         repository: id(&shown["id"], "repository")?,
         project: id(&shown["project"]["id"], "project")?,
-    })
+    };
+    Ok((ids, shown))
+}
+
+/// [`branch_policies`] of branch `branch`, or without one, of the repository's default branch,
+/// as `az repos show` names it; with the branch.
+async fn policies_of_branch(
+    cli: &Cli,
+    azure: &AzureRepo,
+    account: &RepoAccount,
+    token: &str,
+    branch: Option<&str>,
+) -> Result<(String, Value)> {
+    let (ids, shown) = shown_repository(cli, azure, account, token).await?;
+    let branch = match branch {
+        Some(branch) => branch,
+        None => branch_of(&shown["defaultBranch"])
+            .context("az repos show didn't answer the repository's default branch")?,
+    };
+    let configs = branch_policies(cli, azure, account, token, &ids.repository, branch).await?;
+    Ok((branch.to_owned(), configs))
 }
 
 /// The policies of branch `branch` of `azure`'s repository, whose ID is `repository_id` (see
@@ -4348,5 +4481,334 @@ mod tests {
         assert_eq!(statuses[1]["state"], "succeeded");
         assert_eq!(statuses[1]["description"], cleared);
         assert!(!azure.decline_status(&signed).await.unwrap());
+    }
+
+    /// Issue #1894: the boss builds a merge queue batch on Azure Repos as on GitHub (#1174),
+    /// with the account. Azure DevOps merges each pull request in queue order into its base
+    /// branch's tip, as the pull request names it, each merge a commit on the one before (its
+    /// merges API), named for the pull request and the batch branch; the boss then makes the
+    /// batch branch at the last (its refs API), once a branch of that name left from before is
+    /// gone. A pull request that conflicts with those before it makes no branch, and the batch
+    /// says which one it is. Once the batch ends, its branch goes; one that isn't there is left
+    /// alone, and no other branch is built or deleted as a batch's.
+    #[tokio::test]
+    async fn the_boss_builds_an_azure_batch_branch_from_main_with_each_pull_request_merged_in_order()
+     {
+        let (origin, main, signed) = origin(
+            &[("README.md", "base\n")],
+            &[("README.md", "valid signed work\n")],
+            &[],
+        );
+        let dir = origin.path();
+        git(dir, &["checkout", "-q", "-b", "p2p/other/5", &main]);
+        let five = commit(dir, &[("five.txt", "the work of 5\n")], &[], "Five");
+        git(dir, &["checkout", "-q", "-b", "p2p/other/9", &main]);
+        let nine = commit(dir, &[("README.md", "the README of 9\n")], &[], "Nine");
+        git(dir, &["checkout", "-q", "main"]);
+        let branch = "proofkin/queue/3";
+        git(dir, &["branch", branch, &main]);
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "origin": dir.join(".git"),
+            "prs": [pull_request_at(&signed, &main)],
+        }));
+        let azure = fake.repos();
+        let host: &dyn MergeHost = &azure;
+        let slug = "acme/app/app";
+        assert_eq!(host.pull_base(slug, 7).await.unwrap(), "main");
+        assert_eq!(host.branch_head(slug, "main").await.unwrap(), main);
+
+        let built = host
+            .build_batch(slug, branch, &main, &[(5, &five), (7, &signed)])
+            .await
+            .unwrap();
+        let BatchBuild::Built(head) = built else {
+            panic!("{built:?}");
+        };
+        let merge = |commit: &str| git(dir, &["show", "-s", "--format=%P%n%s%n%an", commit]);
+        let first = git(dir, &["rev-parse", &format!("{head}^1")]);
+        assert_eq!(
+            merge(&first),
+            format!("{main} {five}\nMerge pull request 5 into {branch}\n{USER}")
+        );
+        assert_eq!(
+            merge(&head),
+            format!("{first} {signed}\nMerge pull request 7 into {branch}\n{USER}")
+        );
+        assert_eq!(
+            git(dir, &["show", &format!("{head}:five.txt")]),
+            "the work of 5"
+        );
+        assert_eq!(
+            git(dir, &["show", &format!("{head}:README.md")]),
+            "valid signed work"
+        );
+        assert_eq!(host.branch_head(slug, branch).await.unwrap(), head);
+        // The branch left from before went first, from where it was; then the boss made it.
+        let name = format!("refs/heads/{branch}");
+        let none = "0".repeat(40);
+        let updates: Vec<Value> = fake
+            .lines("ref-updates.jsonl")
+            .iter()
+            .map(|u| {
+                json!([
+                    u["name"],
+                    u["oldObjectId"],
+                    u["newObjectId"],
+                    u["updateStatus"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                json!([name, main, none, "succeeded"]),
+                json!([name, none, head, "succeeded"]),
+            ]
+        );
+
+        // #7 conflicts with #9 before it: no branch is made, and the batch says which it is.
+        let built = host
+            .build_batch(
+                slug,
+                "proofkin/queue/4",
+                &main,
+                &[(5, &five), (9, &nine), (7, &signed)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(built, BatchBuild::Conflict(2));
+        assert_eq!(
+            git(dir, &["for-each-ref", "refs/heads/proofkin/queue/4"]),
+            ""
+        );
+        assert_eq!(fake.lines("merge-commits.jsonl").len(), 5);
+
+        // Once the batch ended, its branch goes; one that isn't there is left as it is.
+        host.delete_batch_branch(slug, branch).await.unwrap();
+        assert_eq!(git(dir, &["for-each-ref", "refs/heads/proofkin"]), "");
+        host.delete_batch_branch(slug, branch).await.unwrap();
+        assert_eq!(fake.lines("ref-updates.jsonl").len(), 3);
+        // No other branch is built or deleted as a batch's.
+        for other in ["p2p/other/5", "proofkin/queue/", "proofkin/queue/3/x"] {
+            let error = host.delete_batch_branch(slug, other).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("unexpected batch branch name"),
+                "{error:#}"
+            );
+        }
+        let error = host
+            .build_batch(slug, "main", &main, &[(5, &five)])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unexpected batch branch name"),
+            "{error:#}"
+        );
+        assert_eq!(git(dir, &["rev-parse", "refs/heads/p2p/other/5"]), five);
+        assert_eq!(fake.lines("ref-updates.jsonl").len(), 3);
+        assert_eq!(fake.lines("merge-commits.jsonl").len(), 5);
+    }
+
+    /// A branch policy's configuration of `kind`, as `az repos policy list` lists it, named
+    /// `name`, required or not, and for a build validation, the pipeline it runs.
+    fn branch_policy(kind: &str, name: &str, pipeline: Option<u64>, blocking: bool) -> Value {
+        let mut settings = json!({ "displayName": name });
+        if let Some(pipeline) = pipeline {
+            settings["buildDefinitionId"] = json!(pipeline);
+        }
+        json!({
+            "isBlocking": blocking,
+            "isEnabled": true,
+            "isDeleted": false,
+            "type": { "displayName": kind },
+            "settings": settings,
+        })
+    }
+
+    /// Issue #1894: Azure DevOps runs build validations only on pull requests, so the boss runs
+    /// them on a merge queue batch branch itself, with the account: it reads the base branch's
+    /// policies and queues a build of the pipeline of each required build validation, once, on
+    /// the batch branch at its head (`az pipelines build queue`), then follows those builds
+    /// (`az pipelines build show`). CI on the batch is pending while one runs, failed once one
+    /// failed or was canceled, and passed once each succeeded, partly too, as a build validation
+    /// passes then; a build that didn't build the batch's head isn't its CI. Optional and
+    /// disabled build validations, and other policies, aren't run. Without a required build
+    /// validation, or once Azure Pipelines refuses to queue a build, CI doesn't run on batch
+    /// branches, and the boss says why; whether it runs there is read from the default branch's
+    /// policies.
+    #[tokio::test]
+    async fn the_boss_runs_the_required_build_validations_of_main_on_an_azure_batch_branch() {
+        let (origin, main, signed) = origin(
+            &[("README.md", "base\n")],
+            &[("README.md", "valid signed work\n")],
+            &[],
+        );
+        let dir = origin.path();
+        let (slug, branch) = ("acme/app/app", "proofkin/queue/1");
+        git(dir, &["branch", branch, &signed]);
+        let mut disabled = branch_policy("Build", "nightly", Some(14), true);
+        disabled["isEnabled"] = json!(false);
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "origin": dir.join(".git"),
+            "prs": [],
+            "definitions": [
+                { "id": 12, "name": "app-ci" },
+                { "id": 13, "name": "app-lint" },
+                { "id": 14, "name": "app-nightly" },
+            ],
+            "branchPolicies": [
+                branch_policy("Build", "CI", Some(12), true),
+                // The same pipeline again: it runs once.
+                branch_policy("Build", "CI on docs", Some(12), true),
+                branch_policy("Build", "lint", Some(13), false),
+                disabled,
+                branch_policy("Required reviewers", "leads", None, true),
+            ],
+            "buildRunsFor": 1,
+        }));
+        let azure = fake.repos();
+        let host: &dyn MergeHost = &azure;
+
+        assert_eq!(host.batch_trigger_missing(slug).await.unwrap(), None);
+        let ci = host
+            .start_batch_ci(slug, "main", branch, &signed)
+            .await
+            .unwrap();
+        let BatchCi::Queued(builds) = &ci else {
+            panic!("{ci:?}");
+        };
+        let names: Vec<&str> = builds.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Build (CI)"]);
+        assert_eq!(
+            fake.lines("queued-builds.jsonl"),
+            [json!({
+                "id": builds[0].1.get(),
+                "definition": 12,
+                "branch": "refs/heads/proofkin/queue/1",
+                "commit": signed,
+            })]
+        );
+        let listed: Vec<Value> = fake
+            .lines("calls.jsonl")
+            .into_iter()
+            .filter(|call| {
+                call["args"].as_array().is_some_and(|args| {
+                    args.starts_with(&[json!("repos"), json!("policy"), json!("list")])
+                })
+            })
+            .map(|call| call["args"].clone())
+            .collect();
+        assert!(
+            listed.len() == 2
+                && listed.iter().all(|args| args
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("--branch=refs/heads/main"))),
+            "{listed:?}"
+        );
+        // Its build runs, then passes.
+        assert_eq!(
+            host.batch_checks(slug, branch, &signed, &ci).await.unwrap(),
+            ChecksVerdict::Pending
+        );
+        assert_eq!(
+            host.batch_checks(slug, branch, &signed, &ci).await.unwrap(),
+            ChecksVerdict::Passed
+        );
+        // A partial success passes, as it passes a build validation; a canceled build fails.
+        let id = builds[0].1.to_string();
+        let canceled = ChecksVerdict::Failed("Build (CI)".into());
+        for (result, verdict) in [
+            ("partiallySucceeded", ChecksVerdict::Passed),
+            ("canceled", canceled),
+        ] {
+            fake.change(|state| state["pipelines"][id.as_str()]["show"]["result"] = json!(result));
+            assert_eq!(
+                host.batch_checks(slug, branch, &signed, &ci).await.unwrap(),
+                verdict,
+                "{result}"
+            );
+        }
+        // A build of another head isn't the batch's CI, nor is CI the boss didn't queue.
+        let error = host
+            .batch_checks(slug, branch, &main, &ci)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!(
+                "didn't confirm that build {} of `Build (CI)` built the batch branch's head",
+                builds[0].1
+            )),
+            "{error:#}"
+        );
+        let pushed = BatchCi::Pushed;
+        let not_queued = host.batch_checks(slug, branch, &signed, &pushed).await;
+        assert!(not_queued.is_err(), "{not_queued:?}");
+
+        // Its build fails on a batch with the signed work in it: so does CI on the batch.
+        fake.change(|state| state["buildFailsWith"] = json!([signed]));
+        let ci = host
+            .start_batch_ci(slug, "main", branch, &signed)
+            .await
+            .unwrap();
+        assert_eq!(
+            host.batch_checks(slug, branch, &signed, &ci).await.unwrap(),
+            ChecksVerdict::Pending
+        );
+        assert_eq!(
+            host.batch_checks(slug, branch, &signed, &ci).await.unwrap(),
+            ChecksVerdict::Failed("Build (CI)".into())
+        );
+
+        // Azure Pipelines refuses to queue it: CI doesn't run on batch branches, as it says.
+        fake.change(|state| state["queueRefused"] = json!(true));
+        let ci = host
+            .start_batch_ci(slug, "main", branch, &signed)
+            .await
+            .unwrap();
+        let BatchCi::Missing(why) = &ci else {
+            panic!("{ci:?}");
+        };
+        assert!(
+            why.starts_with(
+                "CI doesn't run on batch branches: the boss couldn't queue `Build (CI)` on one: \
+                 az pipelines build queue failed: ERROR: TF215106: Access denied."
+            ) && why.contains("needs Queue builds permissions for build pipeline 12"),
+            "{why}"
+        );
+
+        // Without a required build validation, CI doesn't run on batch branches: the boss says
+        // what to add, for the base branch and, as the trigger, for the default branch.
+        fake.change(|state| {
+            state["branchPolicies"] = json!([branch_policy("Build", "lint", Some(13), false)]);
+        });
+        let missing = "CI doesn't run on batch branches: main has no required build validation \
+                       policy, whose pipeline the boss would run on them";
+        assert_eq!(
+            host.batch_trigger_missing(slug).await.unwrap().as_deref(),
+            Some(missing)
+        );
+        assert_eq!(
+            host.start_batch_ci(slug, "main", branch, &signed)
+                .await
+                .unwrap(),
+            BatchCi::Missing(missing.into())
+        );
+        // A required build validation that names no pipeline can't be run there.
+        fake.change(|state| {
+            state["branchPolicies"] = json!([branch_policy("Build", "CI", None, true)]);
+        });
+        let error = host
+            .start_batch_ci(slug, "main", branch, &signed)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("Azure DevOps didn't say which pipeline `Build (CI)` runs"),
+            "{error:#}"
+        );
+        assert_eq!(fake.lines("queued-builds.jsonl").len(), 2);
     }
 }

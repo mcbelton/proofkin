@@ -22,10 +22,12 @@ use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::github::{
     ActionsStatus, CiNotStarted, CloneUpdate, GithubCredentials, Repo, RepoStore, TaskBase,
 };
-use proofkin::plan::{NamedWorkItem, Plan, RunContext, SquadStore, StepState, run_plan_with};
+use proofkin::plan::{
+    NamedWorkItem, Plan, RunContext, SquadStore, StepState, merge_queue, run_plan_with,
+};
 use proofkin::profile::{CopilotAuth, PlanMerge};
 use proofkin::pulls::{
-    Asked, CiLog, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
+    Asked, ChecksWait, CiLog, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
     ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
 };
 use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoRef};
@@ -2600,6 +2602,338 @@ async fn on_azure_repos_the_boss_reviews_the_threads_a_round_declined_and_merges
         world.signed.as_str()
     );
     world.commands();
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Another plan's run, whose ready pull requests the tests put in the boss's merge queue.
+const OTHER_RUN: &str = "other-run";
+
+/// Main's required build validation `Build (CI)`, as `az repos policy list` lists it: it runs
+/// pipeline 12.
+fn main_ci() -> Value {
+    json!({
+        "isBlocking": true,
+        "isEnabled": true,
+        "isDeleted": false,
+        "type": { "id": "0609b952-1397-4640-95ec-e00a01b2c241", "displayName": "Build" },
+        "settings": { "displayName": "CI", "buildDefinitionId": 12 },
+    })
+}
+
+impl World {
+    /// Another plan's pull request `number` of the repository, from branch
+    /// `p2p/other/<number>` into main: main with a file of its own, active, in the fake az's
+    /// state. Its head.
+    fn other_pull_request(&self, number: u64) -> String {
+        let work = self.root.join(format!("other-{number}"));
+        let path = |p: &Path| p.to_str().unwrap().to_owned();
+        git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                "--branch",
+                "main",
+                &path(&self.origin),
+                &path(&work),
+            ],
+        );
+        git(&work, &["config", "core.autocrlf", "false"]);
+        let file = format!("other-{number}.txt");
+        fs::write(work.join(&file), format!("The work of #{number}\n")).unwrap();
+        git(&work, &["add", "--", &file]);
+        git(&work, &["commit", "-qm", &format!("The work of #{number}")]);
+        let branch = format!("p2p/other/{number}");
+        git(
+            &work,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+        );
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        let main = bare_git(&self.origin, &["rev-parse", "refs/heads/main"]);
+        let mut state = self.state();
+        state["prs"].as_array_mut().unwrap().push(json!({
+            "pullRequestId": number,
+            "status": "active",
+            "isDraft": false,
+            "title": format!("The work of #{number}"),
+            "sourceRefName": format!("refs/heads/{branch}"),
+            "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": { "commitId": head },
+            "lastMergeTargetCommit": { "commitId": main },
+            "mergeStatus": "succeeded",
+            "repository": { "name": "app", "project": { "name": "app" } },
+            "createdBy": { "uniqueName": USER },
+            "closedBy": null,
+        }));
+        fs::write(self.az.join("state.json"), state.to_string()).unwrap();
+        head
+    }
+
+    /// Puts pull request `number` of the repository, ready at `head` on its branch
+    /// `p2p/other/<number>`, in the boss's merge queue, as step `step` of [`OTHER_RUN`] puts it
+    /// there once ready: a batch may take it.
+    fn queue_other(&self, number: u64, step: &str, head: &str) {
+        let url = format!("https://dev.azure.com/acme/app/_git/app/pullrequest/{number}");
+        let entry = merge_queue::Entry::new(
+            "dev.azure.com",
+            "acme/app/app",
+            number,
+            &url,
+            OTHER_RUN,
+            step,
+        )
+        .with_head(head, &format!("p2p/other/{number}"));
+        merge_queue::join(&self.boss_profile.merge_queue_path(), entry).unwrap();
+    }
+}
+
+/// Issue #1894: the boss builds merge-queue batches on Azure Repos as on GitHub (#1174), with
+/// the account its owner connected the repository to. Three ready pull requests of acme/app/app
+/// are tested together: Azure DevOps merges each into `proofkin/queue/1` from main, in queue
+/// order, and the boss runs main's required build validation there, queuing its pipeline on the
+/// batch branch's head, as Azure DevOps runs it on a pull request into main. Once that build
+/// passed, the boss completes the three in that order at the heads it tested, without bringing
+/// one up to date or bypassing a policy, so main ends with the batch's tree; then the batch
+/// branch goes. Meanwhile the step's card says which batch its pull request is in, and the plan
+/// records its merge as the boss's, naming the Azure DevOps account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_the_boss_tests_ready_pull_requests_together_on_a_batch_branch_then_merges_them()
+ {
+    let _az = FAKE_AZ.lock().await;
+    let mut world = World::new(json!({
+        "prs": [],
+        // Each pull request's build validation passed on its merge with main.
+        "policies": [ci_build("approved", json!({ "buildId": 1 }))],
+        "definitions": [{ "id": 12, "name": "app-ci", "yamlFilename": "azure-pipelines.yml" }],
+        "branchPolicies": [main_ci()],
+        // The build on the batch branch runs while the boss looks at it 5 times, then passes.
+        "buildRunsFor": 5,
+        "realMerges": true,
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    let main = world.open_pull_request();
+    let five = world.other_pull_request(5);
+    let nine = world.other_pull_request(9);
+    world.queue_other(5, "first", &five);
+    world.queue_other(9, "second", &nine);
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    let ctx = RunContext {
+        merge_checks: ChecksWait {
+            every: Duration::from_millis(300),
+            up_to: wait(),
+        },
+        ..RunContext::default()
+    };
+    let text = [
+        "track: off",
+        "make @worker:app Signed work",
+        "ship after make pr @worker:app reviewers=none",
+    ]
+    .join("\n");
+    let (states, said) = world.run_plan_in(&boss, &text, ctx, None).await;
+    let StepState::Done {
+        output, verified, ..
+    } = &states["ship"]
+    else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(verified);
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ),
+        "{output}"
+    );
+    assert!(
+        said.iter().any(|text| text
+            == "in batch 3 of 3 with #5 and #9 · CI on the batch, under a minute so far"),
+        "{said:#?}"
+    );
+    // Azure DevOps merged each into the batch branch from main, in queue order, as the account.
+    let branch = "proofkin/queue/1";
+    let made = lines(&world.az.join("merge-commits.jsonl"));
+    assert_eq!(made.len(), 3, "{made:#?}");
+    let commit = |at: usize| made[at]["commit"].as_str().unwrap().to_owned();
+    assert_eq!(made[0]["parents"], json!([main, five]));
+    assert_eq!(made[1]["parents"], json!([commit(0), nine]));
+    assert_eq!(made[2]["parents"], json!([commit(1), world.signed]));
+    for (at, number) in [(0, 5), (1, 9), (2, 7)] {
+        assert_eq!(
+            made[at]["comment"],
+            format!("Merge pull request {number} into {branch}")
+        );
+    }
+    let tested = commit(2);
+    assert_eq!(
+        bare_git(&world.origin, &["show", "-s", "--format=%an", &tested]),
+        USER
+    );
+    // The boss made the branch at the last merge, ran main's build validation's pipeline there
+    // once, on that head, and deleted the branch once done.
+    let name = format!("refs/heads/{branch}");
+    let none = "0".repeat(40);
+    let updates: Vec<Value> = lines(&world.az.join("ref-updates.jsonl"))
+        .iter()
+        .map(|u| {
+            json!([
+                u["name"],
+                u["oldObjectId"],
+                u["newObjectId"],
+                u["updateStatus"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            json!([name, none, tested, "succeeded"]),
+            json!([name, tested, none, "succeeded"]),
+        ]
+    );
+    let queued = lines(&world.az.join("queued-builds.jsonl"));
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(
+        [
+            &queued[0]["definition"],
+            &queued[0]["branch"],
+            &queued[0]["commit"]
+        ],
+        [&json!(12), &json!(name), &json!(tested)]
+    );
+    assert_eq!(
+        bare_git(&world.origin, &["for-each-ref", "refs/heads/proofkin"]),
+        ""
+    );
+    // It completed them in that order, each at the head the batch tested, so main has the
+    // tested tree.
+    let merges = lines(&world.az.join("merges.jsonl"));
+    let merged: Vec<&str> = merges
+        .iter()
+        .map(|merge| merge["lastMergeSourceCommit"]["commitId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        merged,
+        [five.as_str(), nine.as_str(), world.signed.as_str()]
+    );
+    assert!(
+        merges.iter().all(|merge| merge["bypassPolicy"].is_null()),
+        "{merges:?}"
+    );
+    let tree =
+        |commit: &str| bare_git(&world.origin, &["rev-parse", &format!("{commit}^{{tree}}")]);
+    assert_eq!(
+        tree("refs/heads/main"),
+        tree(&tested),
+        "main has the tested tree"
+    );
+    assert!(merge_queue::read(&world.boss_profile.merge_queue_path()).is_empty());
+    // The plan recorded the merge of its own pull request as the boss's, once, naming the Azure
+    // DevOps account, and said so on the pull request.
+    let audits = AuditLog::read(&world.boss_profile.audit_path(), 10).unwrap();
+    let recorded: Vec<&str> = audits
+        .iter()
+        .filter(|audit| audit.automatic_merge)
+        .filter_map(|audit| audit.origin.as_deref())
+        .collect();
+    assert!(
+        recorded.len() == 1
+            && recorded[0].contains("https://dev.azure.com/acme/app/_git/app/pullrequest/7")
+            && recorded[0].contains("Azure DevOps account worker@example.com")
+            && recorded[0].contains(&world.signed),
+        "{recorded:?}"
+    );
+    let said_there = world.state()["threads"]["7"].to_string();
+    assert!(
+        said_there.contains("The Proofkin boss merged this pull request"),
+        "{said_there}"
+    );
+    world.commands();
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #1894: on Azure Repos, CI runs on batch branches through the required build
+/// validations of the repository's default branch, which the boss reads with the account its
+/// owner connected the repository to. Main's build validation is optional here, so the boss
+/// builds no batch: the merge queue records why and what to add, once, and the repository's
+/// pull requests merge one at a time; the step's merges alone once the one before it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_without_a_required_build_validation_the_merge_queue_goes_one_at_a_time() {
+    let _az = FAKE_AZ.lock().await;
+    let mut optional = main_ci();
+    optional["isBlocking"] = json!(false);
+    let mut world = World::new(json!({
+        "prs": [],
+        "policies": [ci_build("approved", json!({ "buildId": 1 }))],
+        "definitions": [{ "id": 12, "name": "app-ci" }],
+        "branchPolicies": [optional],
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    world.open_pull_request();
+    let five = world.other_pull_request(5);
+    world.queue_other(5, "first", &five);
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    // Once the boss found whether CI runs on batch branches, #5 merges elsewhere and leaves.
+    let path = world.boss_profile.merge_queue_path();
+    let found = async {
+        let found = timeout(wait(), async {
+            loop {
+                let queues = merge_queue::read_all(&path);
+                if let merge_queue::Trigger::Missing(why) =
+                    queues.trigger("dev.azure.com/acme/app/app")
+                {
+                    return why;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the boss didn't find whether CI runs on batch branches");
+        merge_queue::leave(&path, OTHER_RUN, &["first"]).unwrap();
+        found
+    };
+    let ((states, said), why) = tokio::join!(world.run(&boss, "reviewers=none"), found);
+    assert_eq!(
+        why,
+        "CI doesn't run on batch branches: main has no required build validation policy, whose \
+         pipeline the boss would run on them"
+    );
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(
+        output.starts_with(
+            "Pull request #7 was merged: https://dev.azure.com/acme/app/_git/app/pullrequest/7"
+        ),
+        "{output}"
+    );
+    // It merged alone, at the signed head: no batch was built, and no build queued.
+    let merges = lines(&world.az.join("merges.jsonl"));
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!(
+        merges[0]["lastMergeSourceCommit"]["commitId"],
+        world.signed.as_str()
+    );
+    assert!(lines(&world.az.join("merge-commits.jsonl")).is_empty());
+    assert!(lines(&world.az.join("queued-builds.jsonl")).is_empty());
+    // The boss read main's policies once, with the account's own sign-in.
+    let commands = world.commands();
+    let read = commands
+        .iter()
+        .filter(|command| *command == "repos policy list")
+        .count();
+    assert_eq!(read, 1, "{commands:?}");
     boss.shutdown().await;
     worker.shutdown().await;
 }

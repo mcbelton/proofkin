@@ -41,6 +41,17 @@
 // API gives a file's text at a commit. The statuses set on a commit are kept (`statuses`, by
 // commit), each with an ID, and listed newest first.
 //
+// So do the merge queue's batches (#1894). The refs API makes a branch updated from the zero
+// commit, and deletes one updated to it; `az repos ref list` lists the branches whose names start
+// with its filter, as Azure DevOps does, and `az repos show` names `main` the default branch.
+// `az pipelines build queue` queues a build of a pipeline (`definitions`) on a branch at a commit
+// on it, as the account, adding it to `pipelines` and a line to queued-builds.jsonl; with
+// `queueRefused`, Azure Pipelines refuses, as without the Queue builds permission. Shown
+// (`az pipelines build show`), such a build runs until it was shown `buildRunsFor` times (none by
+// default), then completes: failed when its commit contains one of `buildFailsWith`, else
+// succeeded. With `realMerges`, completing a pull request merges its source into its target
+// branch with a merge commit, as Azure DevOps does without a fast-forward.
+//
 // The Azure DevOps users az can find by email are `users` (each an email, or `{ email,
 // uniqueName }` for one whose uniqueName isn't their email): `az repos pr reviewer add` adds them
 // to a pull request's `reviewers`, optional, adding a line to reviewers.jsonl, and a REST PUT of
@@ -242,6 +253,50 @@ function newBuild(pr, status) {
     },
   };
   return id;
+}
+
+// Whether commit `commit` of the local repository contains commit `ancestor`.
+function contains(commit, ancestor) {
+  try {
+    originGit(["merge-base", "--is-ancestor", ancestor, commit]);
+    return true;
+  } catch (error) {
+    if (error.status === 1) return false;
+    throw error;
+  }
+}
+
+// A build `az pipelines build queue` queued, shown once more: it runs until it was shown
+// `buildRunsFor` times, then completes, failed when its commit contains one of `buildFailsWith`.
+function runQueued(build) {
+  if (build.show.status === "completed") return;
+  build.shown = (build.shown || 0) + 1;
+  if (build.shown <= (state.buildRunsFor || 0)) {
+    build.show.status = "inProgress";
+  } else {
+    const fails = (state.buildFailsWith || []).some((commit) => contains(build.show.sourceVersion, commit));
+    build.show.status = "completed";
+    build.show.result = fails ? "failed" : "succeeded";
+  }
+  save();
+}
+
+// Merges pull request `pr`'s source into its target branch with a merge commit, as the account,
+// as Azure DevOps completes it without a fast-forward, with `message`.
+function mergeInto(pr, message) {
+  const target = pr.targetRefName;
+  const tip = originGit(["rev-parse", target]);
+  const source = pr.lastMergeSourceCommit.commitId;
+  let tree;
+  try {
+    tree = originGit(["merge-tree", "--write-tree", tip, source]).split("\n")[0];
+  } catch (error) {
+    if (error.status !== 1) throw error;
+    fail("TF401182: The pull request has merge conflicts.");
+  }
+  const commit = originGit(["commit-tree", tree, "-p", tip, "-p", source, "-m", message]);
+  originGit(["update-ref", target, commit, tip]);
+  pr.lastMergeCommit = { commitId: commit };
 }
 
 // `--route-parameters name=value ...`, up to the next option.
@@ -797,6 +852,9 @@ function invoke() {
     }
     evaluateLinks(pr);
     if (!body.bypassPolicy && !policiesPass()) fail("TF401027: The pull request's policies aren't met.");
+    if (state.realMerges) {
+      mergeInto(pr, body.completionOptions?.mergeCommitMessage || `Merged PR ${pr.pullRequestId}`);
+    }
     pr.status = "completed";
     pr.closedBy = author;
     pr.completionOptions = body.completionOptions;
@@ -821,7 +879,12 @@ if (command.startsWith("account show")) {
 } else if (command === "repos show") {
   inRepository();
   console.log(
-    JSON.stringify({ id: "app-id", name: "app", project: { id: "project-id", name: "app", visibility: "private" } }),
+    JSON.stringify({
+      id: "app-id",
+      name: "app",
+      defaultBranch: "refs/heads/main",
+      project: { id: "project-id", name: "app", visibility: "private" },
+    }),
   );
 } else if (command === "repos policy build create") {
   // Makes a pipeline (`definitions`) a build validation of a branch (`branchPolicies`), as the
@@ -864,11 +927,19 @@ if (command.startsWith("account show")) {
   const source = `refs/heads/${flag("source-branch")}`;
   console.log(JSON.stringify(state.prs.filter((pr) => pr.sourceRefName === source).map(follow)));
 } else if (command === "repos ref list") {
+  // The branches whose names start with the filter, as Azure DevOps lists them.
   inRepository();
   const filter = flag("filter") || "";
   if (!filter.startsWith("heads/")) fail("unexpected ref filter");
-  const name = `refs/${filter}`;
-  console.log(JSON.stringify([{ name, objectId: tipOf(filter.slice("heads/".length)) }]));
+  const listed = originGit(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"])
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const [name, objectId] = line.split(" ");
+      return { name, objectId };
+    })
+    .filter((ref) => ref.name.startsWith(`refs/${filter}`));
+  console.log(JSON.stringify(listed));
 } else if (command === "repos pr create") {
   inRepository();
   const branch = flag("source-branch");
@@ -1028,11 +1099,45 @@ if (command.startsWith("account show")) {
   const process = found.yamlFilename ? { type: 2, yamlFilename: found.yamlFilename } : { type: 1 };
   console.log(JSON.stringify({ id: found.id, name: found.name, process, repository: { name: "app", type: "TfsGit" } }));
 } else if (command === "pipelines build show") {
-  // An Azure Pipelines build, as `pipelines` in the state has it.
+  // An Azure Pipelines build, as `pipelines` in the state has it; one queued here runs, then
+  // completes (see `runQueued`).
   inProject();
   const build = (state.pipelines || {})[flag("id")];
   if (!build || !build.show) fail(`TF215015: The requested build ${flag("id")} could not be found.`);
+  if (build.queued) runQueued(build);
   console.log(JSON.stringify({ id: Number(flag("id")), ...build.show }));
+} else if (command === "pipelines build queue") {
+  // Queues a build of a pipeline (`definitions`) on a branch at a commit on it, as the account.
+  inProject();
+  const definition = (state.definitions || []).find((d) => String(d.id) === flag("definition-id"));
+  if (!definition) fail(`TF401019: The pipeline ${flag("definition-id")} was not found.`);
+  if (state.queueRefused) {
+    fail(
+      `TF215106: Access denied. ${state.user} needs Queue builds permissions for build pipeline ` +
+        `${definition.id} in team project app to perform the action.`,
+    );
+  }
+  const branch = flag("branch") || "";
+  const commit = flag("commit-id") || "";
+  if (!branch.startsWith("refs/heads/") || !/^[0-9a-f]{40}$/.test(commit)) fail("unexpected build request");
+  if (!contains(branch, commit)) fail(`TF400898: The commit ${commit} isn't on ${branch}.`);
+  state.builds = (state.builds || 0) + 1;
+  const id = 100 + state.builds;
+  state.pipelines = state.pipelines || {};
+  state.pipelines[id] = {
+    queued: true,
+    show: {
+      status: "notStarted",
+      result: null,
+      definition: { id: definition.id, name: definition.name },
+      sourceBranch: branch,
+      sourceVersion: commit,
+      requestedFor: { uniqueName: state.user },
+    },
+  };
+  save();
+  record("queued-builds.jsonl", { id, definition: definition.id, branch, commit });
+  console.log(JSON.stringify({ id, ...state.pipelines[id].show }));
 } else if (command === "devops invoke") {
   console.log(JSON.stringify(invoke()));
 } else if (command === "boards work-item create") {

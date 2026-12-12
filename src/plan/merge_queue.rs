@@ -191,7 +191,11 @@ impl Batch {
 pub struct Outcome {
     pub run: String,
     pub step: String,
-    /// The pull request, at the head the batch tested, and its ID on GitHub.
+    /// The repository's queue: its host and owner/repo, in lowercase (#1894). Empty in an
+    /// outcome kept from before, which was on GitHub.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// The pull request, at the head the batch tested, and its ID on its host.
     pub slug: String,
     pub number: u64,
     pub url: String,
@@ -206,6 +210,7 @@ impl Outcome {
         Self {
             run: member.run.clone(),
             step: member.step.clone(),
+            repo: batch.repo.clone(),
             slug: batch.slug.clone(),
             number: member.number,
             url: member.url.clone(),
@@ -332,9 +337,9 @@ pub enum Ended {
     #[default]
     Nothing,
     /// A batch merged it: its outcome, taken, for the plan to record the merge.
-    Merged(Outcome),
-    /// A batch merges it now: it says what it did once GitHub answers, which may be after the
-    /// step's agent saw the merge and the step ended.
+    Merged(Box<Outcome>),
+    /// A batch merges it now: it says what it did once the repository's host answers, which may
+    /// be after the step's agent saw the merge and the step ended.
     Merging,
 }
 
@@ -632,7 +637,7 @@ impl Queues {
             outcome.run == run && outcome.step == step && outcome.done == Done::Merged
         });
         if let Some(at) = merged {
-            return Ended::Merged(self.outcomes.remove(at));
+            return Ended::Merged(Box::new(self.outcomes.remove(at)));
         }
         let merging = self.batches.iter().any(|batch| {
             batch.stage == Stage::Merging
