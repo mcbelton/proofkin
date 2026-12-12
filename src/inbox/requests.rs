@@ -1,0 +1,720 @@
+//! The Inbox's requests: `inbox/requests.json` in the owner's profile, owner-only. Items with
+//! the same ref join one request (see [`Requests::add`]), which remembers every place it was
+//! asked (see [`Request::places`]), its state, its triage and the owner's grades of it.
+//!
+//! A request is triaged once, and again each time it changes: an item joins it, or one leaves
+//! it at the end of its retention (see [`Request::needs_triage`]). Triage that says it needs
+//! action makes it wait for the owner ([`State::Waiting`]): nothing acts on it. The owner can
+//! ignore it, which a later item doesn't undo, or have it triaged again.
+//!
+//! An item is kept no longer than the retention period, counted from when the Inbox kept it;
+//! a request goes with its last item, and a grade at the end of its own retention (see
+//! [`Requests::prune`]).
+
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use super::{Item, Ref, Source, cut, redacted};
+use crate::profile::Profile;
+
+/// The requests' file in the Inbox's folder.
+pub const FILE: &str = "requests.json";
+
+/// The most of a triage's summary and why kept, in characters each.
+const MAX_TRIAGE_CHARS: usize = 1000;
+
+/// Where a request stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    /// Not triaged yet, or asked to be triaged again.
+    #[default]
+    New,
+    /// Triage said it needs action: it waits for the owner.
+    Waiting,
+    /// Triage said it is for the owner's information, or needs nothing.
+    Triaged,
+    /// The owner ignored it.
+    Ignored,
+}
+
+/// What triage said a request needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// Action: one of the actions in the catalog.
+    Act,
+    /// The owner's information only.
+    Fyi,
+    /// Nothing.
+    None,
+}
+
+/// What triage said of a request, as the Inbox keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Triage {
+    pub verdict: Verdict,
+    /// The kind of action, from the actions catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The connected repository it is for, as [`crate::repo_account::RepoRef`] shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// What is missing to act on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// How sure triage was, 0 to 100.
+    pub confidence: u8,
+    pub summary: String,
+    pub why: String,
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    /// The provider and the model that triaged it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The request's revision it triaged (see [`Request::revision`]).
+    pub revision: u32,
+}
+
+/// The owner's grade of a request's triage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grade {
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    /// The request's revision whose triage was graded.
+    pub revision: u32,
+    /// What the triage graded said.
+    pub verdict: Verdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Whether its kind was right.
+    pub kind_right: bool,
+    /// Whether its repository was right.
+    pub repo_right: bool,
+}
+
+/// A place a request was asked: the source and where there, with a link to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Place<'a> {
+    pub source: Source,
+    #[serde(rename = "where")]
+    pub place: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<&'a str>,
+    /// When it was last asked there, in seconds since the Unix epoch.
+    pub at: u64,
+}
+
+/// Items about one thing, and what became of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// Its ID in the Inbox: 8 hexadecimal digits.
+    pub id: String,
+    #[serde(default)]
+    pub state: State,
+    /// Counts its changes: an item joining it or leaving it.
+    #[serde(default)]
+    pub revision: u32,
+    /// Its items, oldest first.
+    pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Triage>,
+    /// The owner's grades of its triage, oldest first, one for each revision graded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grades: Vec<Grade>,
+}
+
+impl Request {
+    /// Its items' refs, each once, in the order they came.
+    pub fn refs(&self) -> Vec<&Ref> {
+        let mut refs: Vec<&Ref> = Vec::new();
+        for r in self.items.iter().flat_map(|item| &item.refs) {
+            if !refs.contains(&r) {
+                refs.push(r);
+            }
+        }
+        refs
+    }
+
+    /// Every place it was asked, each once, in the order it was first asked there, with the
+    /// last time and link.
+    pub fn places(&self) -> Vec<Place<'_>> {
+        let mut places: Vec<Place> = Vec::new();
+        for item in &self.items {
+            let link = item.link.as_deref();
+            match places
+                .iter_mut()
+                .find(|p| p.source == item.source && p.place == item.place)
+            {
+                Some(place) => {
+                    place.at = item.at;
+                    place.link = link.or(place.link);
+                }
+                None => places.push(Place {
+                    source: item.source,
+                    place: &item.place,
+                    link,
+                    at: item.at,
+                }),
+            }
+        }
+        places
+    }
+
+    /// When it was last asked, in seconds since the Unix epoch.
+    pub fn last_asked(&self) -> u64 {
+        self.items.iter().map(|item| item.at).max().unwrap_or(0)
+    }
+
+    /// The connected repository whose account read its newest item that has one, to act on
+    /// it with (see [`super::Arrived::account`]).
+    pub fn account(&self) -> Option<&crate::repo_account::Connected> {
+        self.items
+            .iter()
+            .rev()
+            .find_map(|item| item.account.as_ref())
+    }
+
+    /// Whether triage should run on it: it isn't ignored, and it has no triage of its
+    /// revision.
+    pub fn needs_triage(&self) -> bool {
+        self.state != State::Ignored
+            && self
+                .triage
+                .as_ref()
+                .is_none_or(|triage| triage.revision != self.revision)
+    }
+
+    /// Whether `item` joins it: they share a ref that joins requests (see [`Ref::joins`]).
+    fn joins(&self, item: &Item) -> bool {
+        let mut mine = self
+            .items
+            .iter()
+            .flat_map(|i| &i.refs)
+            .filter(|r| r.joins());
+        mine.any(|r| item.refs.iter().any(|other| other.joins() && r.same(other)))
+    }
+
+    /// Notes a change: its revision goes up, and its triage is stale.
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.items.sort_by_key(|item| item.at);
+    }
+}
+
+/// What [`Requests::add`] did with an item, and the request's ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Added {
+    /// It started a new request.
+    New(String),
+    /// It joined a request that shares a ref with it.
+    Joined(String),
+    /// The request already had it: nothing changed.
+    Seen(String),
+}
+
+impl Added {
+    /// The request's ID.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::New(id) | Self::Joined(id) | Self::Seen(id) => id,
+        }
+    }
+}
+
+/// The Inbox's requests, as its file keeps them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Requests {
+    #[serde(default)]
+    pub requests: Vec<Request>,
+}
+
+impl Requests {
+    /// Where `profile` keeps them.
+    pub fn path(profile: &Profile) -> PathBuf {
+        profile.inbox_dir().join(FILE)
+    }
+
+    /// `profile`'s requests: none when it has none yet.
+    pub fn load(profile: &Profile) -> Result<Self> {
+        super::read(&Self::path(profile))
+    }
+
+    /// Changes `profile`'s requests with `change` under their lock, and writes them,
+    /// owner-only, when it succeeds and changed them.
+    pub fn update<T>(profile: &Profile, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let path = Self::path(profile);
+        let _lock = super::lock(&path)?;
+        let mut requests: Self = super::read(&path)?;
+        let before = requests.clone();
+        let result = change(&mut requests)?;
+        if requests != before {
+            super::write(&path, &requests)?;
+        }
+        Ok(result)
+    }
+
+    /// The request with ID `id`.
+    pub fn get(&self, id: &str) -> Option<&Request> {
+        self.requests.iter().find(|request| request.id == id)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Result<&mut Request> {
+        match self.requests.iter_mut().find(|request| request.id == id) {
+            Some(request) => Ok(request),
+            None => bail!("there is no request {id:?} in the Inbox"),
+        }
+    }
+
+    /// Adds `item`. One a request already has (the same ID in the same source) changes
+    /// nothing. Otherwise it joins the request that shares a ref with it, or starts one. An
+    /// item that shares refs with several requests joins them into the oldest: they were
+    /// about one thing. The merged request is ignored only if all of them were; else it is
+    /// triaged again.
+    pub fn add(&mut self, item: Item) -> Added {
+        if let Some(request) = self
+            .requests
+            .iter()
+            .find(|request| request.items.iter().any(|kept| kept.same(&item)))
+        {
+            return Added::Seen(request.id.clone());
+        }
+        let matched: Vec<usize> = (0..self.requests.len())
+            .filter(|&at| self.requests[at].joins(&item))
+            .collect();
+        let Some((&first, rest)) = matched.split_first() else {
+            let id = self.new_id();
+            self.requests.push(Request {
+                id: id.clone(),
+                state: State::New,
+                revision: 0,
+                items: vec![item],
+                triage: None,
+                grades: Vec::new(),
+            });
+            return Added::New(id);
+        };
+        let mut merged = Vec::new();
+        for &at in rest.iter().rev() {
+            merged.push(self.requests.remove(at));
+        }
+        let request = &mut self.requests[first];
+        if !merged.is_empty() {
+            let all_ignored = request.state == State::Ignored
+                && merged.iter().all(|other| other.state == State::Ignored);
+            for other in merged.into_iter().rev() {
+                request.items.extend(other.items);
+                request.grades.extend(other.grades);
+                request.revision = request.revision.max(other.revision);
+            }
+            request.grades.sort_by_key(|grade| grade.at);
+            request.triage = None;
+            request.state = if all_ignored {
+                State::Ignored
+            } else {
+                State::New
+            };
+        }
+        request.items.push(item);
+        request.changed();
+        Added::Joined(request.id.clone())
+    }
+
+    /// The owner answered in the Teams chat or thread `conversation` at `at` (seconds since the
+    /// Unix epoch): each item of `source` asked there before then is answered. A request that
+    /// had one marked changes, and is triaged again. Returns how many items it marked.
+    pub fn answered(&mut self, source: Source, conversation: &str, at: u64) -> usize {
+        let mut marked = 0;
+        for request in &mut self.requests {
+            let before = marked;
+            for item in &mut request.items {
+                let there = item.id == conversation
+                    || item
+                        .id
+                        .strip_prefix(conversation)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if item.source == source && there && item.at < at && !item.answered {
+                    item.answered = true;
+                    marked += 1;
+                }
+            }
+            if marked > before {
+                request.changed();
+            }
+        }
+        marked
+    }
+
+    /// Keeps `triage` for request `id`, with secrets redacted and its texts cut: one that says
+    /// it needs action makes it wait for the owner. An ignored request stays ignored.
+    pub fn record_triage(&mut self, id: &str, triage: Triage) -> Result<()> {
+        let request = self.get_mut(id)?;
+        if request.state != State::Ignored {
+            request.state = match triage.verdict {
+                Verdict::Act => State::Waiting,
+                Verdict::Fyi | Verdict::None => State::Triaged,
+            };
+        }
+        request.triage = Some(Triage {
+            kind: triage.kind.as_deref().map(redacted),
+            repo: triage.repo.as_deref().map(redacted),
+            missing: triage
+                .missing
+                .iter()
+                .map(|text| cut(&redacted(text), MAX_TRIAGE_CHARS))
+                .collect(),
+            confidence: triage.confidence.min(100),
+            summary: cut(&redacted(&triage.summary), MAX_TRIAGE_CHARS),
+            why: cut(&redacted(&triage.why), MAX_TRIAGE_CHARS),
+            ..triage
+        });
+        Ok(())
+    }
+
+    /// The owner ignores request `id`.
+    pub fn ignore(&mut self, id: &str) -> Result<()> {
+        self.get_mut(id)?.state = State::Ignored;
+        Ok(())
+    }
+
+    /// The owner has request `id` triaged again, ignored or not.
+    pub fn retriage(&mut self, id: &str) -> Result<()> {
+        let request = self.get_mut(id)?;
+        request.triage = None;
+        request.state = State::New;
+        Ok(())
+    }
+
+    /// The owner grades request `id`'s triage at `at`: whether its kind and its repository
+    /// were right. A grade of the same triage replaces the one before. Fails for a request
+    /// with no triage.
+    pub fn grade(&mut self, id: &str, at: u64, kind_right: bool, repo_right: bool) -> Result<()> {
+        let request = self.get_mut(id)?;
+        let Some(triage) = &request.triage else {
+            bail!("request {id} has no triage to grade yet");
+        };
+        let grade = Grade {
+            at,
+            revision: triage.revision,
+            verdict: triage.verdict,
+            kind: triage.kind.clone(),
+            repo: triage.repo.clone(),
+            kind_right,
+            repo_right,
+        };
+        request
+            .grades
+            .retain(|other| other.revision != grade.revision);
+        request.grades.push(grade);
+        Ok(())
+    }
+
+    /// Removes at `now` each item kept longer ago than the retention period of
+    /// `retention_secs`, and each grade given longer ago. A request that loses an item but
+    /// keeps others loses its triage, which may tell of what left, and is triaged again; one
+    /// that loses its last item goes. Returns how many items it removed.
+    pub fn prune(&mut self, now: u64, retention_secs: u64) -> usize {
+        let kept = |at: u64| now.saturating_sub(at) <= retention_secs;
+        let mut removed = 0;
+        for request in &mut self.requests {
+            let before = request.items.len();
+            request.items.retain(|item| kept(item.seen));
+            request.grades.retain(|grade| kept(grade.at));
+            if request.items.len() < before {
+                removed += before - request.items.len();
+                request.triage = None;
+                if request.state != State::Ignored {
+                    request.state = State::New;
+                }
+                request.changed();
+            }
+        }
+        self.requests.retain(|request| !request.items.is_empty());
+        removed
+    }
+
+    /// A new request ID: 8 hexadecimal digits that no request has.
+    fn new_id(&self) -> String {
+        loop {
+            let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
+            if self.get(&id).is_none() {
+                return id;
+            }
+        }
+    }
+}
+
+/// Removes from `profile`'s Inbox at `now` what is older than the retention period of
+/// `retention_secs` (see [`Requests::prune`]). Returns how many items it removed; with no
+/// requests, it makes none.
+pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> Result<usize> {
+    if !Requests::path(profile).exists() {
+        return Ok(0);
+    }
+    Requests::update(profile, |requests| Ok(requests.prune(now, retention_secs)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::{Arrived, Sender};
+
+    const DAY: u64 = 24 * 60 * 60;
+    const NOW: u64 = 1_800_000_000;
+    const WIDGETS_PR: &str = "https://github.com/contoso-labs/widgets/pull/12";
+
+    fn item(source: Source, id: &str, place: &str, text: &str, seen: u64) -> Item {
+        let arrived = Arrived {
+            id: id.into(),
+            at: seen,
+            sender: Sender {
+                id: "ada@example.com".into(),
+                name: "Ada".into(),
+            },
+            place: place.into(),
+            link: None,
+            subject: String::new(),
+            text: text.into(),
+            refs: Vec::new(),
+            account: None,
+            cc_only: false,
+            answered: false,
+        };
+        Item::keep(source, arrived, seen)
+    }
+
+    fn triage(verdict: Verdict, revision: u32) -> Triage {
+        Triage {
+            verdict,
+            kind: Some("review".into()),
+            repo: Some("github.com/contoso-labs/widgets".into()),
+            missing: Vec::new(),
+            confidence: 80,
+            summary: "Ada asks for a review".into(),
+            why: "a review request".into(),
+            at: NOW,
+            model: None,
+            revision,
+        }
+    }
+
+    /// A mail, a Teams message and a GitHub notification about one pull request join one
+    /// request, which remembers each place it was asked; the same notification read again
+    /// changes nothing, and an item about something else starts a request of its own, as one
+    /// that names only a repository does.
+    #[test]
+    fn items_with_the_same_ref_join_one_request_that_remembers_each_place() {
+        let mut requests = Requests::default();
+        let mail = item(
+            Source::Mail,
+            "m1",
+            "inbox",
+            &format!("Review {WIDGETS_PR}?"),
+            NOW,
+        );
+        let Added::New(id) = requests.add(mail) else {
+            panic!("a new request")
+        };
+        let teams = item(
+            Source::Teams,
+            "t1",
+            "chat-7",
+            &format!("ping {WIDGETS_PR}/files"),
+            NOW + 1,
+        );
+        assert_eq!(requests.add(teams), Added::Joined(id.clone()));
+        let mut arrived = Arrived {
+            id: "n1".into(),
+            at: NOW + 2,
+            place: "github.com/contoso-labs/widgets".into(),
+            link: Some("https://github.com/contoso-labs/widgets/issues/12".into()),
+            ..Arrived::default()
+        };
+        let notification = Item::keep(Source::Github, arrived.clone(), NOW + 2);
+        assert_eq!(requests.add(notification), Added::Joined(id.clone()));
+        arrived.text = "read again".into();
+        let again = Item::keep(Source::Github, arrived, NOW + 3);
+        assert_eq!(requests.add(again), Added::Seen(id.clone()));
+
+        let request = requests.get(&id).unwrap();
+        assert_eq!(request.items.len(), 3);
+        assert_eq!(request.revision, 2);
+        let places: Vec<(Source, &str)> = request
+            .places()
+            .iter()
+            .map(|place| (place.source, place.place))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (Source::Mail, "inbox"),
+                (Source::Teams, "chat-7"),
+                (Source::Github, "github.com/contoso-labs/widgets"),
+            ]
+        );
+
+        let other = item(Source::Mail, "m2", "inbox", "Fix AB#4521 please", NOW);
+        assert!(matches!(requests.add(other), Added::New(other) if other != id));
+        let repo_only = "See https://github.com/contoso-labs/widgets";
+        let first = requests.add(item(Source::Mail, "m3", "inbox", repo_only, NOW));
+        let second = requests.add(item(Source::Mail, "m4", "inbox", repo_only, NOW));
+        assert!(matches!((&first, &second), (Added::New(a), Added::New(b)) if a != b));
+        assert_eq!(requests.requests.len(), 4);
+    }
+
+    /// An item that names the things of two requests joins them into the oldest, which is
+    /// triaged again with every item and grade of both.
+    #[test]
+    fn an_item_naming_two_requests_things_joins_them_into_one() {
+        let mut requests = Requests::default();
+        let pull = requests.add(item(Source::Mail, "m1", "inbox", WIDGETS_PR, NOW));
+        let work = requests.add(item(Source::Teams, "t1", "chat-7", "AB#4521", NOW + 1));
+        requests
+            .record_triage(pull.id(), triage(Verdict::Act, 0))
+            .unwrap();
+        requests.grade(pull.id(), NOW, true, false).unwrap();
+        let both = format!("{WIDGETS_PR} fixes AB#4521");
+        let added = requests.add(item(Source::Mail, "m2", "inbox", &both, NOW + 2));
+
+        assert_eq!(added, Added::Joined(pull.id().to_owned()));
+        assert!(requests.get(work.id()).is_none());
+        let request = requests.get(pull.id()).unwrap();
+        assert_eq!(request.items.len(), 3);
+        assert_eq!(request.grades.len(), 1);
+        assert_eq!(request.state, State::New);
+        assert!(request.triage.is_none() && request.needs_triage());
+    }
+
+    /// Triage that says a request needs action makes it wait for the owner; a new item makes
+    /// it need triage again. The owner's ignore holds through a new item, and retriage clears
+    /// it. A grade keeps what it graded, and replaces an earlier grade of the same triage.
+    #[test]
+    fn a_request_waits_for_the_owner_and_keeps_its_triage_and_grades() {
+        let mut requests = Requests::default();
+        let id = requests
+            .add(item(Source::Mail, "m1", "inbox", WIDGETS_PR, NOW))
+            .id()
+            .to_owned();
+        assert!(requests.get(&id).unwrap().needs_triage());
+        assert!(requests.grade(&id, NOW, true, true).is_err());
+        let mut answer = triage(Verdict::Act, 0);
+        answer.confidence = 250;
+        answer.why = format!("token ghp_{}", "a".repeat(36));
+        requests.record_triage(&id, answer).unwrap();
+        let request = requests.get(&id).unwrap();
+        assert_eq!(request.state, State::Waiting);
+        assert!(!request.needs_triage());
+        let kept = request.triage.as_ref().unwrap();
+        assert_eq!(kept.confidence, 100);
+        assert_eq!(kept.why, "token [REDACTED:github-token]");
+
+        requests.grade(&id, NOW, false, true).unwrap();
+        requests.grade(&id, NOW + 1, true, true).unwrap();
+        let grades = &requests.get(&id).unwrap().grades;
+        assert_eq!(grades.len(), 1);
+        assert!(grades[0].kind_right && grades[0].repo_right);
+        assert_eq!(grades[0].kind.as_deref(), Some("review"));
+
+        requests.add(item(Source::Teams, "t1", "chat-7", WIDGETS_PR, NOW + 5));
+        let request = requests.get(&id).unwrap();
+        assert!(request.needs_triage());
+        assert_eq!(request.state, State::Waiting);
+
+        requests.ignore(&id).unwrap();
+        requests.add(item(Source::Teams, "t2", "chat-7", WIDGETS_PR, NOW + 6));
+        requests
+            .record_triage(&id, triage(Verdict::Fyi, 2))
+            .unwrap();
+        let request = requests.get(&id).unwrap();
+        assert_eq!(request.state, State::Ignored);
+        assert!(!request.needs_triage());
+
+        requests.retriage(&id).unwrap();
+        let request = requests.get(&id).unwrap();
+        assert_eq!(request.state, State::New);
+        assert!(request.needs_triage());
+        assert!(requests.ignore("nope").is_err());
+    }
+
+    /// Retention removes the items kept longer ago than the retention period and the grades
+    /// given longer ago. A request that keeps other items loses its triage and is triaged
+    /// again; one with none left goes. With no requests, it makes none.
+    #[test]
+    fn retention_removes_old_items_and_the_requests_they_leave_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        assert_eq!(prune(&profile, NOW, 30 * DAY).unwrap(), 0);
+        assert!(!profile.dir.exists());
+
+        let (old, both) = Requests::update(&profile, |requests| {
+            let old = requests.add(item(Source::Mail, "m1", "inbox", "AB#1", NOW - 40 * DAY));
+            let both = requests.add(item(Source::Mail, "m2", "inbox", "AB#2", NOW - 31 * DAY));
+            requests.add(item(Source::Teams, "t1", "chat-7", "AB#2", NOW - 2 * DAY));
+            requests.record_triage(both.id(), triage(Verdict::Act, 1))?;
+            requests.grade(both.id(), NOW - 31 * DAY, true, true)?;
+            Ok((old, both))
+        })
+        .unwrap();
+        let fresh = Requests::update(&profile, |requests| {
+            let fresh = requests.add(item(Source::Mail, "m3", "inbox", "AB#3", NOW));
+            requests.record_triage(fresh.id(), triage(Verdict::Fyi, 0))?;
+            requests.grade(fresh.id(), NOW, false, true)?;
+            Ok(fresh)
+        })
+        .unwrap();
+
+        assert_eq!(prune(&profile, NOW, 30 * DAY).unwrap(), 2);
+        let requests = Requests::load(&profile).unwrap();
+        assert!(requests.get(old.id()).is_none());
+        let kept = requests.get(both.id()).unwrap();
+        assert_eq!(kept.items.len(), 1);
+        assert_eq!(kept.items[0].id, "t1");
+        assert!(kept.grades.is_empty() && kept.triage.is_none());
+        assert_eq!(kept.state, State::New);
+        let fresh = requests.get(fresh.id()).unwrap();
+        assert_eq!((fresh.state, fresh.grades.len()), (State::Triaged, 1));
+        assert_eq!(prune(&profile, NOW, 30 * DAY).unwrap(), 0);
+
+        assert_eq!(prune(&profile, NOW + 3 * DAY, 2 * DAY).unwrap(), 2);
+        assert!(Requests::load(&profile).unwrap().requests.is_empty());
+    }
+
+    /// The agent prunes the Inbox with the stand-in log's retention period when it starts,
+    /// then once a day while it runs.
+    #[tokio::test(start_paused = true)]
+    async fn the_agent_prunes_the_inbox_with_the_stand_in_log_s_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        crate::standin::StandIn::update(&profile.standin_path(), |s| s.set_retention(7)).unwrap();
+        let now = crate::runs::unix_now();
+        Requests::update(&profile, |requests| {
+            requests.add(item(Source::Mail, "m1", "inbox", "AB#1", now - DAY));
+            requests.add(item(Source::Mail, "m2", "inbox", "AB#2", now - 8 * DAY));
+            Ok(())
+        })
+        .unwrap();
+        let ids = || -> Vec<String> {
+            let requests = Requests::load(&profile).unwrap();
+            let items = requests.requests.iter().flat_map(|r| &r.items);
+            items.map(|item| item.id.clone()).collect()
+        };
+
+        let agent = tokio::spawn(crate::inbox::keep_pruned(profile.clone()));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(ids(), ["m1"]);
+        Requests::update(&profile, |requests| {
+            requests.add(item(Source::Mail, "m3", "inbox", "AB#3", now - 8 * DAY));
+            Ok(())
+        })
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(DAY - 2)).await;
+        assert_eq!(ids(), ["m1", "m3"]);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(ids(), ["m1"]);
+        agent.abort();
+    }
+}

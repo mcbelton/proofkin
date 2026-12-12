@@ -1397,6 +1397,40 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .ideas-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
 .ideas-panel > p { margin: 0 0 8px; }
 .ideas-panel .task-list:empty { display: none; }
+/* The Inbox (inbox.js, #2192): what people asked the owner for, above Tasks while it is on or
+   holds requests; each request a card with its triage, its grade form opened under it, the
+   ignored ones folded, then how often triage was right. */
+.inbox-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
+.inbox-panel > p { margin: 0 0 8px; }
+.inbox-panel .task-list:empty { display: none; }
+.inbox-panel .form-error:empty { display: none; }
+.inbox-request p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.inbox-places { margin-top: 4px; font-size: 12.5px; }
+.inbox-places > summary { min-height: 24px; cursor: pointer; color: var(--muted); }
+.inbox-places ul { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+.inbox-grade { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.inbox-grade legend { overflow-wrap: anywhere; }
+.inbox-grade-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.inbox-ignored { margin-top: 10px; }
+.inbox-ignored > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
+.inbox-ignored > .task-list { margin-top: 8px; }
+.inbox-tallies { margin-top: 12px; }
+.inbox-tallies h3 { margin: 0 0 2px; font-size: 13px; }
+.inbox-tallies > p { margin: 0 0 4px; }
+.inbox-tallies ul { margin: 0; padding-left: 18px; font-size: 13px; overflow-wrap: anywhere; }
+.inbox-tallies li.empty { list-style: none; margin-left: -18px; }
+/* A connected repository's Inbox settings on its row of the GitHub card, and the rows of those
+   with no folder here; the dialog's work items fields under their choice. */
+.repo-inbox { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; }
+.repo-inbox > p { flex: 1 1 16rem; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.repo-inbox > .btn { flex: none; }
+.inbox-other-repos { margin-top: 12px; }
+.inbox-other-repos h4 { margin: 0 0 2px; font-size: 13px; }
+.inbox-other-repos > p { margin: 0; }
+.inbox-other-repos .form-error:empty { display: none; }
+.inbox-repo-fields { display: flex; flex-direction: column; gap: 8px; margin-left: 28px; }
+.inbox-channel { align-items: end; }
+.inbox-channel .field { min-width: 0; }
 .idea-where, .repo-new-choices { display: flex; flex-direction: column; gap: 4px; }
 .idea-more summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 .idea-more[open] { display: flex; flex-direction: column; gap: 10px; }

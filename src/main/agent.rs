@@ -422,6 +422,22 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     // The stand-in's log keeps questions for its retention period only: pruned now, then
     // once a day while the agent runs.
     tokio::spawn(proofkin::standin::log::keep_pruned(profile.clone()));
+    // The Inbox's requests are kept no longer than the stand-in log's retention period.
+    tokio::spawn(proofkin::inbox::keep_pruned(profile.clone()));
+    // The Inbox's sources look for what people ask the owner for while a connected repository
+    // is on for it; the agent's log says only how many requests they found.
+    proofkin::inbox::sources::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
+    // The Inbox's triage sorts each request once, and again when it changes: cheap rules,
+    // then the owner's model. Nothing acts on it; the agent's log says only how many.
+    proofkin::inbox::triage::spawn(
+        &profile,
+        executor.clone().map(|e| e as Arc<dyn Executor>),
+        args.bridge.path(),
+        Arc::new(|line: &str| println!("{line}")),
+    );
+    // Each morning, the Inbox's digest of what waits for the owner goes through the profile's
+    // sign-off notices: by mail in full, in Teams only its counts.
+    proofkin::inbox::digest::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
 
     // Audit records go, as they're written, to the sink the owner or the enterprise default
     // names; while it fails, they wait in the audit log.

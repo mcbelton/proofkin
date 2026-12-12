@@ -258,6 +258,38 @@ export const SCREENS = [
     },
   },
   {
+    name: "Inbox",
+    root: "#inbox-panel",
+    open: async (page, { plans }) => {
+      // The Inbox's requests (start.mjs writes them, seed.mjs's inboxFiles): two waiting, one
+      // asked in two places, one graded, and the ignored one, unfolded; the first one's grade
+      // form open.
+      await openTasks(page, plans);
+      const panel = page.locator("#inbox-panel");
+      await expect(panel).toBeVisible();
+      await expect(page.locator("#inbox-list > li.inbox-request")).toHaveCount(3);
+      await page.locator("#inbox-ignored-summary").click();
+      await expect(page.locator("#inbox-ignored-list > li.inbox-request")).toHaveCount(1);
+      await page.locator('#inbox-list [data-request="1a2b3c4d"] [data-inbox-focus="grade"]').click();
+      await expect(page.locator("#inbox-1a2b3c4d-grade")).toBeVisible();
+      await expect(page.locator("#inbox-tallies > li")).toHaveCount(1);
+      await panel.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Inbox settings",
+    root: "#inbox-repo-dialog",
+    open: async (page) => {
+      // acme/app's row in GitHub and the tracker shows its Inbox settings, which open from it.
+      await openSettings(page, "github");
+      const open = page.locator('#github [data-inbox-settings="github.com/acme/app"]');
+      await expect(open).toBeVisible();
+      await open.click();
+      await expect(page.locator("#inbox-repo-dialog")).toBeVisible();
+      await expect(page.locator("#inbox-repo-channels .inbox-channel")).toHaveCount(1);
+    },
+  },
+  {
     name: "Plan graph",
     root: "#graph-dialog",
     measure: graphFit,

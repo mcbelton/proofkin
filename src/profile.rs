@@ -2433,6 +2433,12 @@ impl Profile {
         self.dir.join("standin").join("log.jsonl")
     }
 
+    /// The Inbox's requests and each connected repository's Inbox settings, owner-only (see
+    /// [`crate::inbox`]).
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.dir.join("inbox")
+    }
+
     /// Saved evidence runs (plan runs with their reports).
     pub fn runs_dir(&self) -> PathBuf {
         self.dir.join("runs")

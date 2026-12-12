@@ -402,13 +402,13 @@ fn next_midnight<Tz: TimeZone>(now: i64, tz: &Tz) -> i64 {
 }
 
 /// A Microsoft Graph time, in milliseconds since the Unix epoch.
-pub(super) fn time_of(value: Option<&Value>) -> Option<i64> {
+pub(crate) fn time_of(value: Option<&Value>) -> Option<i64> {
     let text = value?.as_str()?.trim();
     Some(DateTime::parse_from_rfc3339(text).ok()?.timestamp_millis())
 }
 
 /// The items of a Microsoft Graph collection.
-pub(super) fn values(data: &Value) -> Result<&Vec<Value>, Failure> {
+pub(crate) fn values(data: &Value) -> Result<&Vec<Value>, Failure> {
     data.get("value")
         .and_then(Value::as_array)
         .ok_or(Failure::Unreadable)
@@ -416,7 +416,7 @@ pub(super) fn values(data: &Value) -> Result<&Vec<Value>, Failure> {
 
 /// The entity `fetch` gave for each of `urls`: by its `entityUrl` when it names one, else in
 /// the order asked.
-pub(super) fn entities<'a>(answer: &'a Value, urls: &[&str]) -> Option<Vec<&'a Value>> {
+pub(crate) fn entities<'a>(answer: &'a Value, urls: &[&str]) -> Option<Vec<&'a Value>> {
     let results = answer.get("results")?.as_array()?;
     if results.len() != urls.len() {
         return None;
@@ -433,19 +433,19 @@ pub(super) fn entities<'a>(answer: &'a Value, urls: &[&str]) -> Option<Vec<&'a V
 }
 
 /// The text at `key` of `value`, trimmed.
-pub(super) fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str).map(str::trim)
 }
 
 /// The `@odata.nextLink` of `data` as a path to fetch, if it is Microsoft Graph's and names
 /// the same collection as `requested`.
-pub(super) fn next_link(data: &Value, requested: &str) -> Option<String> {
+pub(crate) fn next_link(data: &Value, requested: &str) -> Option<String> {
     graph_link(data, "@odata.nextLink", requested)
 }
 
 /// The link at `key` of `data` (such as `@odata.nextLink` or `@odata.deltaLink`) as a path,
 /// if it is Microsoft Graph's and names the same collection as `requested`.
-pub(super) fn graph_link(data: &Value, key: &str, requested: &str) -> Option<String> {
+pub(crate) fn graph_link(data: &Value, key: &str, requested: &str) -> Option<String> {
     let link = data.get(key)?.as_str()?.trim();
     let (version, rest) = link.strip_prefix(GRAPH)?.split_once('/')?;
     if !matches!(version, "v1.0" | "beta") {
@@ -635,7 +635,7 @@ pub fn spawn(profile: &Profile, log: Log, decide: Arc<dyn Decide>) {
 }
 
 #[cfg(test)]
-pub(in crate::standin) mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -658,11 +658,11 @@ pub(in crate::standin) mod tests {
     pub(in crate::standin) const PRIVATE: &str = "PRIVATE-TEXT";
     /// The questions' texts, which are handed on, and kept only in the stand-in's log.
     pub(super) const QUESTION: &str = "QUESTION-TEXT";
-    pub(in crate::standin) const OWNER: &str = "a11ce000-0000-4000-8000-00000000a11c";
+    pub(crate) const OWNER: &str = "a11ce000-0000-4000-8000-00000000a11c";
     pub(super) const ADELE: &str = "ade1e000-0000-4000-8000-00000000ade1";
     pub(in crate::standin) const MEGAN: &str = "3e6a0000-0000-4000-8000-000000003e6a";
     const BOB: &str = "b0b00000-0000-4000-8000-00000000b0b0";
-    pub(in crate::standin) const TENANT: &str = "c0de0000-0000-4000-8000-00000000c0de";
+    pub(crate) const TENANT: &str = "c0de0000-0000-4000-8000-00000000c0de";
     pub(super) const ONE: &str = "19:adele_alice@unq.gbl.spaces";
     pub(in crate::standin) const GROUP: &str = "19:release@thread.v2";
     pub(super) const MEETING: &str = "19:meeting_standup@thread.v2";
@@ -698,12 +698,12 @@ pub(in crate::standin) mod tests {
         FixedOffset::east_opt(3_600).unwrap()
     }
 
-    pub(in crate::standin) fn ok(data: Value) -> Value {
+    pub(crate) fn ok(data: Value) -> Value {
         json!({ "statusCode": 200, "data": data })
     }
 
     /// A page of a Microsoft Graph collection, with a link to the next one if `next`.
-    pub(in crate::standin) fn list(items: Vec<Value>, next: Option<&str>) -> Value {
+    pub(crate) fn list(items: Vec<Value>, next: Option<&str>) -> Value {
         let mut data = json!({ "value": items });
         if let Some(next) = next {
             data["@odata.nextLink"] = json!(next);
@@ -711,7 +711,7 @@ pub(in crate::standin) mod tests {
         ok(data)
     }
 
-    pub(in crate::standin) fn user(id: &str, name: &str) -> Value {
+    pub(crate) fn user(id: &str, name: &str) -> Value {
         json!({ "application": null, "device": null, "user": {
             "id": id,
             "displayName": name,
@@ -772,13 +772,7 @@ pub(in crate::standin) mod tests {
     }
 
     /// A message from `from` at `at`, in HTML, @mentioning `mentions`.
-    pub(in crate::standin) fn message(
-        id: &str,
-        from: Value,
-        at: &str,
-        html: &str,
-        mentions: &[&str],
-    ) -> Value {
+    pub(crate) fn message(id: &str, from: Value, at: &str, html: &str, mentions: &[&str]) -> Value {
         let mentions: Vec<Value> = mentions
             .iter()
             .enumerate()
@@ -836,7 +830,7 @@ pub(in crate::standin) mod tests {
     /// `error`, recording each fetch's URLs and each function's URL; and each `do_action` or
     /// `create_entity` with the next of `post_answers` (or a 201 with the posted message's
     /// ID), recording its arguments in `posts`.
-    pub(in crate::standin) struct FakeWorkIq {
+    pub(crate) struct FakeWorkIq {
         pages: Mutex<HashMap<String, Value>>,
         error: Mutex<Option<WorkIqError>>,
         batches: Mutex<Vec<Vec<String>>>,
@@ -856,7 +850,7 @@ pub(in crate::standin) mod tests {
 
     impl FakeWorkIq {
         /// Work IQ that serves nothing yet: each `fetch` gets a 404 for each URL.
-        pub(in crate::standin) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 pages: Mutex::new(HashMap::new()),
                 error: Mutex::new(None),
@@ -868,14 +862,19 @@ pub(in crate::standin) mod tests {
         }
 
         /// Serves `entity` for `url` from now on.
-        pub(in crate::standin) fn serve(&self, url: &str, entity: Value) {
+        pub(crate) fn serve(&self, url: &str, entity: Value) {
             let mut pages = self.pages.lock().unwrap();
             pages.insert(url.to_owned(), entity);
         }
 
         /// The URLs of each fetch so far.
-        pub(in crate::standin) fn batches(&self) -> Vec<Vec<String>> {
+        pub(crate) fn batches(&self) -> Vec<Vec<String>> {
             self.batches.lock().unwrap().clone()
+        }
+
+        /// The URL of each `call_function` so far.
+        pub(crate) fn function_urls(&self) -> Vec<String> {
+            self.functions.lock().unwrap().clone()
         }
     }
 
@@ -948,7 +947,7 @@ pub(in crate::standin) mod tests {
         }
     }
 
-    pub(in crate::standin) struct NoWait;
+    pub(crate) struct NoWait;
 
     #[async_trait::async_trait]
     impl Sleeper for NoWait {

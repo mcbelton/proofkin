@@ -13958,7 +13958,8 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::PlanPriority(_)
             | AuditRecord::ChatToolAction(_)
             | AuditRecord::PeerName(_)
-            | AuditRecord::FixMain(_) => None,
+            | AuditRecord::FixMain(_)
+            | AuditRecord::InboxCall(_) => None,
         })
         .collect();
     assert_eq!(changes, [PauseEvent::Pause, PauseEvent::Resume]);

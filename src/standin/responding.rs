@@ -1579,8 +1579,9 @@ impl Asking<'_> {
     /// `images` and nothing else: as a question, so without the profile's role and without
     /// built-in tools (no file, shell or write tools), in an empty folder of its own,
     /// read-only. Each call counts in `used`, with what it used as the provider reported it,
-    /// whether the model answered or not. A failure or a time-out is why, in words.
-    pub(super) async fn run(
+    /// whether the model answered or not. A failure or a time-out is why, in words. The
+    /// Inbox's triage asks the owner's model this way too (see [`crate::inbox::triage`]).
+    pub(crate) async fn run(
         &self,
         step: &str,
         prompt: String,

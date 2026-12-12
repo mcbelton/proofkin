@@ -1,0 +1,53 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-SOURCE-TEAMS",
+      "area": "inbox",
+      "claim": "The Inbox's Teams source (#2192, src/inbox/sources/teams.rs) reads the owner's Teams through Work IQ as the stand-in's watcher does, on the stand-in's budget with purpose inbox: against a fake Work IQ, a new message in a 1:1 chat, an @mention of the owner in a group chat, any message in a chat listed for the stand-in, and the new messages and replies of a channel of a repository on for the Inbox (read by its delta link) become items, from people of the owner's tenant only: the owner's own messages, a bot's, a guest's from another tenant, a group message that doesn't mention the owner and what came before the first look don't. The checkpoint keeps the owner's ID, each chat's newest message and each channel's delta link, never a message; with nothing new a look is the chat list and one delta call per channel.",
+      "tests": [
+        "lib::inbox::sources::teams_mentions_one_on_one_chats_and_listed_places_from_the_organization_become_items"
+      ]
+    },
+    {
+      "id": "INBOX-SOURCE-MAIL",
+      "area": "inbox",
+      "claim": "The Inbox's mail source (#2192, src/inbox/sources/mail.rs) reads the mail that arrived in the owner's inbox since its checkpoint through Work IQ, page by page: against a fake Work IQ, mail from the owner's organization (the domain of the account Work IQ signs in to, and its subdomains) and GitHub's notification mail become items, mail from outside doesn't, and mail with the owner on its Cc line but not its To line is marked cc-only; the checkpoint becomes the newest mail read, and with nothing new a look is one call.",
+      "tests": [
+        "lib::inbox::sources::mail_from_the_organization_and_notification_mail_since_the_checkpoint_become_items"
+      ]
+    },
+    {
+      "id": "INBOX-SOURCE-GITHUB",
+      "area": "inbox",
+      "claim": "The Inbox's GitHub source (#2192, src/inbox/sources/github.rs) reads the notifications once for each account the repositories on for the Inbox use (repositories sharing a gh auth account share one read; a token is read for its repository), on github.com and a GHE.com host, with the account's token in gh's environment: against a fake gh, only assign, review_requested, mention and team_mention notifications about those repositories become items, and each request keeps its repository's account. Each account keeps its own checkpoint: GitHub's Last-Modified, sent back as If-Modified-Since, whose 304 is the whole look, and its X-Poll-Interval, before which it doesn't look; a notification updated since joins its request. Each call is in the agent's audit log (what, where, as which account, how it ended, how many items), never a token or what it read.",
+      "tests": [
+        "lib::inbox::sources::github_notifications_are_read_once_per_account_each_with_its_own_checkpoint"
+      ]
+    },
+    {
+      "id": "INBOX-SOURCE-AZURE-BOARDS",
+      "area": "inbox",
+      "claim": "The Inbox's Azure Boards source (#2192, src/inbox/sources/azure.rs), with the repository's Azure DevOps account through az: against the fake az, the active Azure Repos pull requests with the owner as a reviewer (az repos pr list --reviewer me) become items once each, and a WIQL query given to az in a file (az boards query) gives the work items assigned to the owner (@Me) in the repository's project that changed since the last look; the account's own changes aren't items. Each keeps its repository's account, the checkpoint keeps the newest change and the pull requests read, and each call is in the agent's audit log.",
+      "tests": [
+        "lib::inbox::sources::azure_boards_work_items_and_pull_requests_to_review_become_items_once"
+      ]
+    },
+    {
+      "id": "INBOX-SOURCE-DEDUP",
+      "area": "inbox",
+      "claim": "A GitHub notification and GitHub's notification mail about the same pull request, read by two Inbox sources, make one request, which remembers both places (GitHub's repository and the mail inbox) and keeps the repository's account to act with.",
+      "tests": [
+        "lib::inbox::sources::a_github_notification_and_its_notification_mail_make_one_request"
+      ]
+    },
+    {
+      "id": "INBOX-SOURCE-BUDGET",
+      "area": "inbox",
+      "claim": "The Inbox's Work IQ reads count toward the stand-in's daily Work IQ budget (purpose inbox, not the profile's budget for plans) and keep half of it for the live stand-in: with 8 calls a day, mail looks 4 times, then stops looking until midnight, saying so once and making no call that would be refused, while the stand-in's own reads still have their 4. A source also stops once its own share of calls a day is spent, and looks again the next day. Looks come twice as often while the owner is away and three times less often after two quiet hours, up to an hour unless set to wait longer.",
+      "tests": [
+        "lib::inbox::sources::the_inbox_stops_at_its_share_and_leaves_the_live_stand_in_its_reserve",
+        "lib::inbox::sources::looks_come_more_often_while_away_and_less_often_after_a_quiet_while"
+      ]
+    }
+  ]
+}

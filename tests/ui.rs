@@ -15423,6 +15423,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/connect.js",
         "/tunnel.js",
         "/standin.js",
+        "/inbox.js",
         "/settings.js",
         "/develop.js",
         "/docs.js",
@@ -32436,6 +32437,34 @@ fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_sta
         .arg(&cases)
         .output()
         .expect("node must be installed to run the Connect a repository tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2192: the Inbox in the web UI. The Tasks pane's Inbox panel lists each request as
+/// GET /api/inbox answers: those waiting for the owner first, then those not triaged yet, then
+/// the rest, and those ignored folded apart, each with what it is about as plain text, who asked,
+/// where and when (each place with its https link only), its triage and why, what is missing,
+/// and the owner's grade. Each offers only Open (a new tab, saying so), Ignore, Triage again and
+/// Grade…: Ignore and Triage again say so while they wait and show a refusal on the row; the
+/// grade form asks whether its kind and its repository were right, says one missing inline,
+/// says "Saving…", keeps the choices on a refusal, and once saved shows the grade and how often
+/// triage was right per kind. Off with requests it says where to turn it on; off and empty, or
+/// on a digital worker (403), it is hidden without a word. Each connected repository's row of
+/// the GitHub card shows its Inbox settings (those without a folder here get rows of their own,
+/// one no longer connected without Inbox settings), and Inbox settings opens a dialog that
+/// sends them with PUT /api/inbox/repos, asks for what it needs inline, keeps a channel's IDs
+/// while it is unchanged, says "Saving…", keeps what was typed on a refusal, and goes back to
+/// its button (tests/inbox.test.cjs, run in node).
+#[test]
+fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

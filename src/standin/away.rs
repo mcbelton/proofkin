@@ -137,7 +137,7 @@ pub enum Failure {
 impl Failure {
     /// The failure of `error`: the EULA the Work IQ CLI says is not accepted, else from its
     /// class and kind only.
-    pub(super) fn of(error: &anyhow::Error) -> Self {
+    pub(crate) fn of(error: &anyhow::Error) -> Self {
         let Some(failure) = error.downcast_ref::<WorkIqError>() else {
             return Self::Failed;
         };
@@ -762,7 +762,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
 
 /// Connects to Work IQ with `profile` as saved at the time, recording the calls in the
 /// profile's audit file, where the stand-in's own budget counts them.
-pub(super) fn connect(profile: &Profile) -> Connect {
+pub(crate) fn connect(profile: &Profile) -> Connect {
     let saved = profile.clone();
     Box::new(move || {
         let current = saved.reload()?;
