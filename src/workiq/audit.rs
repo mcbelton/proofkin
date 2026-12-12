@@ -388,6 +388,23 @@ impl Audit {
         self.usage_on(self.clock.now().date_naive(), run, false)
     }
 
+    /// The stand-in's own daily budget, in calls.
+    pub fn standin_per_day(&self) -> u32 {
+        self.stand_in_per_day
+    }
+
+    /// The stand-in's calls today, with those under way: its own daily budget counts them.
+    pub fn standin_today(&self) -> u32 {
+        let held = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stand_in;
+        self.usage_on(self.clock.now().date_naive(), None, true)
+            .today
+            .saturating_add(held)
+    }
+
     /// The calls made on `day`, and by `run`: the stand-in's when `stand_in`, else the others.
     fn usage_on(&self, day: NaiveDate, run: Option<&str>, stand_in: bool) -> Usage {
         let mut usage = Usage {

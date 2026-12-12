@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -17,7 +17,7 @@ const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "try", "try-missing", "try-place", "log",
   "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
-  "practice", "going-live", "evals"];
+  "practice", "going-live", "evals", "learning", "learning-stop"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -2912,6 +2912,7 @@ async function accessibilityCases() {
       ["Mention names (optional)", ["#standin-mention-list", "#standin-mention-names", "#standin-mention-add"]],
       ["Places", ["#standin-listened-list"]],
       ["Add a chat, team or channel", ["#standin-find-form", "#standin-find-list"]],
+      ["Learn from this place", ["#standin-learn-form", "#standin-learn-run", "#standin-learn-topic", "#standin-learn-drafts"]],
       ["Last poll", ["#standin-read-list"]],
     ],
     "#standin-panel-rules": [
@@ -3190,12 +3191,251 @@ async function writingCases() {
   assert.ok(!dialog.open);
 }
 
+// ---------- Learn from this place (#1844) ----------
+// tests/ui.rs gives the stand-in the topics payments-release and onboarding, lists the group
+// chat Design review and the channel Platform / General (private, a guest among its members,
+// in the fake Work IQ CLI's teams mode), and seeds Learn from this place: its last run, on
+// Design review, stopped by the stand-in's Work IQ budget after drafting 3 entries, each
+// waiting for review: 1 and 3 Alice's, with a link to the message; 2 Megan's, without one.
+async function learningCases() {
+  const { audit, inOrder } = auditing();
+  const learnPath = "/api/standin/learn";
+  const learned = async () => (await raw("GET", learnPath)).body;
+  const cap = (text) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+  const drafts = () => $("#standin-learn-drafts").children.map((li) => li.dataset.id);
+  const draftOf = (id) => $(`#standin-learn-drafts li[data-id="${id}"]`);
+  const design = JSON.stringify({ chat: "19:design@thread.v2" });
+  const general = JSON.stringify({ team: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", channel: "19:platgeneral@thread.tacv2" });
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  await S.standinState.learnLoading;
+  await fire($("#standin-tab-listening"), "click");
+  const before = await learned();
+
+  // The last run says why it ended, in the server's words: out of budget here.
+  assert.equal(before.run.stopped_by, "budget");
+  assert.equal(said($("#standin-learn-status")), `Out of budget ${cap(before.run.shown)}.`);
+  assert.ok(before.run.shown.endsWith("the stand-in's daily Work IQ budget is used up"), before.run.shown);
+  assert.equal(said($("#standin-learn-when")), `Started ${stamp(before.run.started_ms)}; ended ${stamp(before.run.updated_ms)}.`);
+  assert.ok($("#standin-learn-stop").hidden, "Stop shows only while a run goes");
+  assert.ok(!$("#standin-learn-submit").disabled);
+
+  // Under the form, how many of the stand-in's Work IQ calls a run may use today, in the
+  // server's words: it keeps half of its daily budget for answering.
+  assert.equal(before.calls.kept, before.calls.per_day / 2);
+  assert.ok(before.calls.may_use > 0, JSON.stringify(before.calls));
+  assert.ok(before.calls.shown.startsWith(`may use up to ${before.calls.may_use} more Work IQ calls today`), before.calls.shown);
+  assert.equal(said($("#standin-learn-calls")), `A run ${before.calls.shown}.`);
+  assert.equal($("#standin-learn-submit").getAttribute("aria-describedby"), "standin-learn-calls");
+
+  // The form: a place listed and saved, the window (30 days by default) and the people whose
+  // answers count.
+  assert.deepEqual(optionsOf("#standin-learn-place"), [
+    ["", "Choose a place…"], [design, "Design review (group chat)"], [general, "Platform / General (channel)"],
+  ]);
+  assert.equal(checkedIn("standin-learn-days"), "30");
+  assert.deepEqual(optionsOf("#standin-learn-topic"), [["payments-release", "payments-release"], ["onboarding", "onboarding"]]);
+  assert.equal($("#standin-learn-topic").value, "payments-release");
+
+  // Each draft: its question, its answer, who answered and when, the place, its label and a link
+  // to the message, with Approve, Edit and Reject.
+  assert.deepEqual(drafts(), ["1", "2", "3"]);
+  const [first, second] = before.drafts;
+  const one = draftOf("1");
+  assert.equal(said(one.querySelector(".standin-entry-head")), first.question);
+  assert.equal(said(one.querySelector(".standin-learn-answer")), first.answer);
+  assert.deepEqual(one.querySelector("dl").children.map(said), [
+    "Answered by", `Alice Smith, ${stamp(first.answered_ms)}`, "From", 'the group chat "Design review"', "Label", "General",
+  ]);
+  const link = one.querySelector("a[href]");
+  assert.equal(link.getAttribute("href"), first.link);
+  assert.equal(link.getAttribute("rel"), "noopener noreferrer");
+  assert.equal(link.textContent, "Open the message in Teams");
+  // Its accessible name starts with the text it shows (axe's label-content-name-mismatch).
+  assert.ok(link.getAttribute("aria-label").startsWith("Open the message in Teams, answering"));
+  assert.equal(said(draftOf("2").querySelector("dl").children[1]), `Megan Bowen, ${stamp(second.answered_ms)}`);
+  assert.ok(said(draftOf("2")).includes("Work IQ gave no link to the message."));
+  assert.deepEqual(one.querySelectorAll(".standin-entry-actions button").map((b) => [b.textContent, b.getAttribute("aria-label")]), [
+    ["Approve", `Approve "${first.question}"`], ["Edit", `Edit "${first.question}"`], ["Reject", `Reject "${first.question}"`],
+  ]);
+  audit(dialog);
+  inOrder(dialog, "#standin-listening-submit", "#standin-learn-place", 'input[name="standin-learn-days"]:checked',
+    "#standin-learn-experts", "#standin-learn-submit", "#standin-learn-topic", "#standin-learn-draft-1-approve",
+    "#standin-learn-draft-1-edit", "#standin-learn-draft-1-reject");
+
+  // Each saved place's row picks it to learn from; the window is next.
+  const fromRow = $('button[aria-label="Learn FAQ entries from Platform / General"]');
+  assert.ok(fromRow.closest(".standin-place-row"), "the button is in the place's row");
+  assert.equal(fromRow.textContent, "Learn FAQ entries");
+  await fire(fromRow, "click");
+  assert.equal($("#standin-learn-place").value, general);
+  assert.equal(document.activeElement, document.querySelector('input[name="standin-learn-days"]:checked'));
+  assert.equal(checkedIn("standin-learn-days"), "30");
+
+  // No place: refused next to the picker, in the server's words.
+  await pickFrom("#standin-learn-place", "");
+  let sent = requests.length;
+  await submit("#standin-learn-form", "#standin-learn-submit", "Starting…");
+  assert.deepEqual(bodies[sent], { place: null, days: 30, experts: [] });
+  shownAt("standin-learn-place", await refusal("POST", learnPath, bodies[sent], "place"));
+
+  // A person who isn't one: refused next to the people, keeping what was typed.
+  await pickFrom("#standin-learn-place", general);
+  await pick("standin-learn-days", "7");
+  await type("#standin-learn-experts", "megan, megan@contoso.com");
+  sent = requests.length;
+  await submit("#standin-learn-form", "#standin-learn-submit", "Starting…");
+  assert.deepEqual(bodies[sent], {
+    place: { team: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", channel: "19:platgeneral@thread.tacv2" },
+    days: 7, experts: ["megan", "megan@contoso.com"],
+  });
+  const person = await refusal("POST", learnPath, bodies[sent], "experts");
+  assert.ok(person.includes('"megan" isn\'t an email address'), person);
+  shownAt("standin-learn-experts", person);
+  assert.equal($("#standin-learn-experts").value, "megan, megan@contoso.com");
+
+  // A place people outside the organization can read (a guest is among the channel's members):
+  // refused next to the picker, saying why, and nothing starts.
+  await type("#standin-learn-experts", "megan@contoso.com");
+  sent = requests.length;
+  await submit("#standin-learn-form", "#standin-learn-submit", "Starting…");
+  const outside = await refusal("POST", learnPath, bodies[sent], "place");
+  assert.ok(outside.includes("Learn from this place doesn't read"), outside);
+  assert.ok(outside.includes("people outside your organization can read"), outside);
+  shownAt("standin-learn-place", outside);
+  assert.deepEqual((await learned()).run, before.run, "nothing starts");
+  assert.equal(said($("#standin-learn-status")), `Out of budget ${cap(before.run.shown)}.`);
+  audit(dialog);
+
+  // Edit: the question and the answer as fields; one the server refuses shows next to it,
+  // keeping what was typed; saved, the draft says you edited it.
+  await fire($("#standin-learn-draft-1-edit"), "click");
+  assert.equal(document.activeElement, $("#standin-learn-draft-1-question"));
+  assert.equal($("#standin-learn-draft-1-question").value, first.question);
+  assert.equal($("#standin-learn-draft-1-answer").value, first.answer);
+  audit(dialog);
+  await type("#standin-learn-draft-1-question", "  ");
+  await fire($("#standin-learn-draft-1-save"), "click");
+  const empty = await refusal("PUT", `${learnPath}/drafts/1`, { question: "  ", answer: first.answer }, "question");
+  shownAt("standin-learn-draft-1-question", empty);
+  const question = "When does the next payments release ship?";
+  await type("#standin-learn-draft-1-question", question);
+  sent = requests.length;
+  await fire($("#standin-learn-draft-1-save"), "click");
+  assert.deepEqual(requests[sent], { method: "PUT", path: `${learnPath}/drafts/1` });
+  assert.deepEqual(bodies[sent], { question, answer: first.answer });
+  assert.equal(lastToast(), "Draft saved");
+  assert.equal(said(draftOf("1").querySelector(".standin-entry-head")), question);
+  assert.ok(said(draftOf("1")).includes("You edited it."));
+  assert.equal(document.activeElement, $("#standin-learn-draft-1-edit"));
+  // Cancel drops what was typed.
+  await fire($("#standin-learn-draft-3-edit"), "click");
+  await type("#standin-learn-draft-3-question", "Something else");
+  await fire($("#standin-learn-draft-3-cancel"), "click");
+  assert.equal(said(draftOf("3").querySelector(".standin-entry-head")), before.drafts[2].question);
+  assert.equal(document.activeElement, $("#standin-learn-draft-3-edit"));
+
+  // Approve: the entry joins the topic picked, and focus goes to the next draft.
+  await pickFrom("#standin-learn-topic", "payments-release");
+  sent = requests.length;
+  const approve = $("#standin-learn-draft-1-approve");
+  const approving = fire(approve, "click");
+  assert.equal(approve.textContent, "Approving…");
+  assert.ok(approve.disabled, "Approve is disabled while it sends");
+  await approving;
+  assert.deepEqual(requests[sent], { method: "POST", path: `${learnPath}/drafts/1/approve` });
+  assert.deepEqual(bodies[sent], { topic: "payments-release" });
+  assert.equal(lastToast(), "Approved: the entry joins payments-release");
+  assert.deepEqual(drafts(), ["2", "3"]);
+  assert.equal(document.activeElement, $("#standin-learn-draft-2-approve"));
+
+  // Reject asks first; Cancel keeps the draft, Reject draft deletes it.
+  await confirming($("#standin-learn-draft-2-reject"), false, "Reject this draft?");
+  assert.deepEqual(drafts(), ["2", "3"]);
+  sent = requests.length;
+  await confirming($("#standin-learn-draft-2-reject"), true, "Reject this draft?");
+  assert.deepEqual(requests[sent], { method: "DELETE", path: `${learnPath}/drafts/2` });
+  assert.equal(lastToast(), "Draft rejected");
+  assert.deepEqual(drafts(), ["3"]);
+  assert.deepEqual((await learned()).drafts.map((d) => d.id), [3]);
+  assert.equal(document.activeElement, $("#standin-learn-draft-3-approve"));
+  audit(dialog);
+
+  // The topic lists the place's FAQ among its sources: learned, never read again.
+  await fire($("#standin-tab-topics"), "click");
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  const source = $("#standin-source-list li.standin-source");
+  assert.equal(words(source.querySelector(".standin-source-head")), 'FAQ learned from a place the group chat "Design review"');
+  const facts = words(source.querySelector("dl"));
+  assert.ok(facts.includes("Refresh Never: it grows as you approve the entries Learn from this place drafts there"), facts);
+  assert.ok(facts.includes("Labels General"), facts);
+  assert.deepEqual(source.querySelectorAll("button").map((b) => b.textContent), ["Remove"]);
+  audit(dialog);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+}
+
+// tests/ui.rs lists Design review as for the learning cases, and seeds a run reading it,
+// going, which tests/ui.rs ends as stopped by you once you ask it to stop.
+async function learningStopCases() {
+  const { audit } = auditing();
+  const learnPath = "/api/standin/learn";
+  const cap = (text) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+  const status = $("#standin-learn-status");
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  await S.standinState.learnLoading;
+  await fire($("#standin-tab-listening"), "click");
+  const going = (await raw("GET", learnPath)).body.run;
+  assert.equal(going.going, true);
+
+  // Its progress, with Stop; Start is off while it goes.
+  assert.equal(said(status), `Reading ${cap(going.shown)}.`);
+  assert.equal(said($("#standin-learn-when")),
+    `Started ${stamp(going.started_ms)}; last update ${stamp(going.updated_ms)}. Answers that count: yours and megan@contoso.com's.`);
+  assert.ok(!$("#standin-learn-stop").hidden);
+  assert.ok($("#standin-learn-submit").disabled, "Start is off while a run goes");
+  assert.equal(textOf("#standin-learn-drafts"), "None yet: each draft shows here as it is made.");
+  audit(dialog);
+
+  // Stop: it stops before its next read or draft, and says so until it has.
+  const stop = $("#standin-learn-stop");
+  const sent = requests.length;
+  const stopping = fire(stop, "click");
+  assert.equal(stop.textContent, "Stopping…");
+  assert.ok(stop.disabled, "Stop is disabled while it sends");
+  await stopping;
+  assert.deepEqual(requests[sent], { method: "POST", path: `${learnPath}/stop` });
+  assert.equal(lastToast(), "Stopping: it stops before its next read or draft");
+  assert.ok($("#standin-learn-stop").hidden);
+  assert.equal(document.activeElement, $("#standin-learn-run"));
+  assert.ok(said(status).startsWith("Stopping "), said(status));
+  assert.ok(said(status).endsWith("You stopped it: it stops before its next read or draft."), said(status));
+
+  // The section reads it again while it goes, until it ended: stopped by you.
+  for (let i = 0; i < 80 && !said(status).startsWith("Stopped by you"); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await S.standinState.learnLoading;
+  }
+  const ended = (await raw("GET", learnPath)).body.run;
+  assert.equal(ended.stopped_by, "owner");
+  assert.equal(said(status), `Stopped by you ${cap(ended.shown)}.`);
+  assert.ok(ended.shown.endsWith(": you stopped it"), ended.shown);
+  assert.ok(!$("#standin-learn-submit").disabled, "Start is on again");
+  assert.equal(textOf("#standin-learn-drafts"), "No drafts wait for review.");
+  audit(dialog);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  assert.equal(S.standinState.learnTimer, null, "closing the dialog stops reading it again");
+}
+
 const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
   "try-place": tryPlaceCases, log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
   confidence: confidenceCases, thresholds: thresholdsCases, label: labelCases, drafts: draftsCases, marks: marksCases,
   sources: sourcesCases, writing: writingCases, practice: practiceCases, "going-live": goingLiveCases, evals: evalsCases,
+  learning: learningCases, "learning-stop": learningStopCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),

@@ -94,6 +94,7 @@ mod settings;
 mod sharing;
 mod standin;
 mod standin_choices;
+mod standin_learning;
 mod standin_listening;
 mod standin_sources;
 mod start;
@@ -2497,6 +2498,19 @@ async fn start_inner(
         .route(
             "/api/standin/topics/{name}/sources/{id}/refresh",
             post(standin_sources::refresh).layer(attached_limit()),
+        )
+        .route(
+            "/api/standin/learn",
+            get(standin_learning::get).post(standin_learning::start),
+        )
+        .route("/api/standin/learn/stop", post(standin_learning::stop))
+        .route(
+            "/api/standin/learn/drafts/{id}",
+            put(standin_learning::edit).delete(standin_learning::reject),
+        )
+        .route(
+            "/api/standin/learn/drafts/{id}/approve",
+            post(standin_learning::approve),
         )
         .route("/api/standin/never", post(standin::add_never))
         .route(

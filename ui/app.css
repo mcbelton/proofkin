@@ -3218,6 +3218,18 @@ details.form-section { display: block; }
 .standin-found-channels { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 0; padding: 0; list-style: none; }
 .standin-found-channels li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .standin-found-channels .standin-readers { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+/* Learn from this place (#1844): the last run's progress or why it ended, with Stop, then the
+   drafts to review, each its question, answer and where it was learned, with Approve, Edit and
+   Reject, or its fields while it is edited. */
+.standin-learn-run, .standin-learn-review { display: flex; flex-direction: column; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.standin-learn-run p, .standin-learn-review p { margin: 0; }
+#standin-learn-when:empty { display: none; }
+#standin-learn-stop { align-self: flex-start; }
+.standin-learn-review h4 { margin: 4px 0 0; font-size: 13px; }
+.standin-learn-review > .field { max-width: 360px; }
+.standin-learn-answer { white-space: pre-wrap; }
+.standin-learn-draft .field input, .standin-learn-draft .field textarea { width: 100%; }
+.standin-learn-draft .dialog-actions { justify-content: flex-end; }
 /* The answer dialog quotes the question as the asker wrote it, and the log shows each answer
    the owner wrote under the question. */
 .standin-quote {

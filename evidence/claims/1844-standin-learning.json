@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "STAND-LEARN-PLACE",
+      "area": "stand-in",
+      "claim": "Learn from this place (#1844, src/standin/learning.rs), run against a fake Work IQ and a fake model: on a group chat, meeting chat, team or channel the owner listed, with a window of 7, 30 (the default) or 90 days and the people besides the owner whose answers count (email addresses, looked up as users, or Teams user IDs), it first refuses, before reading a message and recording nothing, a place people outside the organization can read or may (#1785: a guest or someone from another organization among a chat's members or a channel's team, or members Work IQ doesn't give), saying why without naming anyone, and a place whose sensitivity label the stand-in's askers may not get (a team's label, read from its group, is its channels'; a chat has none and is unlabeled). It asks Work IQ only who can read the place, who the owner and the people named are, the team's label and the place's messages and replies, never other chats, mail or files, on the stand-in's own daily budget, and drops what Work IQ gives from another chat or channel and what is older than the window. Each question there that the owner answered (quoting it, or next) or a person named answered becomes a draft: the question in general words, the answer, who answered and when, a link to the answer and the place's label; the model gets each pair as data in envelopes, a pair it says isn't for an FAQ is skipped, and a question only the stand-in replied to is never learned. Only drafts the owner approves join the topic they pick, as edited, as FAQ entries in that topic's one source for the place, a knowledge base topic of its own marked with the label; a topic the stand-in doesn't have or a label no longer allowed is refused and the draft waits; a rejected draft is deleted and can't be approved. No file keeps a message the run read but the drafts, and none keeps anything of a rejected draft. The run keeps half the stand-in's daily budget for answering: it stops before a fetch would leave less, says so, makes no call past it and drafts from what it read; the owner's stop ends it before its next fetch or draft, and only one run goes at a time.",
+      "tests": [
+        "lib::standin::learning::question_and_answer_pairs_become_drafts",
+        "lib::standin::learning::only_approved_entries_join_the_topic",
+        "lib::standin::learning::nothing_is_kept_from_rejected_drafts_or_the_messages_read",
+        "lib::standin::learning::the_budget_or_the_owner_stops_it",
+        "lib::standin::learning::a_place_readable_outside_the_organization_is_refused"
+      ]
+    }
+  ]
+}

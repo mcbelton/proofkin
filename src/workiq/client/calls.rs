@@ -144,6 +144,11 @@ impl Client {
         self
     }
 
+    /// The audit that records its calls and budgets them (see [`Client::with_audit`]), if any.
+    pub fn audit(&self) -> Option<&Audit> {
+        self.audit.as_deref()
+    }
+
     /// The purpose and audience of the calls that don't give their own (see
     /// [`Client::call_tool_in`]); a command for the owner when not set.
     pub fn with_context(mut self, context: CallContext) -> Self {

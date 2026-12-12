@@ -455,6 +455,10 @@ examples:
     /// searches, each kept as a knowledge base topic the topic answers from.
     #[command(subcommand)]
     Source(StandinSourceCommand),
+    /// Learn from a chat, team or channel you listed: draft FAQ entries from the questions
+    /// there that you, or people you name, answered, then approve, edit or reject each.
+    #[command(subcommand)]
+    Learn(StandinLearnCommand),
     /// Add, remove or list the subjects the stand-in never answers: for questions about them,
     /// it takes a message for you instead.
     #[command(subcommand)]
@@ -880,6 +884,99 @@ budget; a file is read again only when you give it again."#)]
         /// The stand-in topic's name.
         topic: String,
         /// The source's number.
+        id: u32,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum StandinLearnCommand {
+    /// Learn from a group chat, meeting chat, team or channel you listed: read its messages
+    /// of the last days through Work IQ, on the stand-in's own daily budget, and draft an FAQ
+    /// entry from each question there that you, or a person you name, answered. It keeps half
+    /// that budget for the stand-in to answer, and says how many calls it may use today. It
+    /// runs until it has read the window, it would leave less of the budget than that, or you
+    /// stop it (proofkin standin learn stop); the drafts wait for you to approve, edit or
+    /// reject.
+    #[command(after_help = r#"examples:
+  proofkin standin learn start --chat "Release planning" --profile alice
+  proofkin standin learn start --team Payments --days 90 --expert megan@contoso.com \
+      --profile alice
+  proofkin standin learn start --team Payments --channel Releases --days 7 --profile alice
+It refuses, before it reads a message, a place people outside your organization can read (guests
+or people from another organization are among its members, it is shared with another
+organization, or Proofkin can't read its members), and one whose sensitivity label the stand-in
+doesn't allow (proofkin standin labels): a team's label is its channels', and a chat has none,
+so it is unlabeled. It never reads other chats, your mail or your files, and keeps none of the
+messages it reads: only the drafts, until you approve or reject them."#)]
+    Start {
+        /// A group or meeting chat you listed, by its name (its case doesn't matter) or its
+        /// ID.
+        #[arg(long, value_name = "CHAT", conflicts_with_all = ["team", "channel"])]
+        chat: Option<String>,
+        /// A team you listed, by its name or its ID: its channels; with --channel, the
+        /// channel's team.
+        #[arg(long, value_name = "TEAM", required_unless_present = "chat")]
+        team: Option<String>,
+        /// A channel the stand-in watches, by its name or its ID.
+        #[arg(long, value_name = "CHANNEL", requires = "team")]
+        channel: Option<String>,
+        /// How many days back it reads: 7, 30 or 90.
+        #[arg(long, default_value_t = proofkin::standin::learning::DEFAULT_DAYS)]
+        days: u32,
+        /// A person besides you whose answers count: an email address or a Teams user ID.
+        /// Give it once for each, at most 20.
+        #[arg(long = "expert", value_name = "PERSON")]
+        experts: Vec<String>,
+        #[command(flatten)]
+        bridge: BridgeArg,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop the run going: it stops before its next fetch or draft, and keeps the drafts it
+    /// made.
+    Stop {
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Show what the last run did, and the drafts waiting for review.
+    Show {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Change a draft's question or answer before you approve it.
+    Edit {
+        /// The draft's number, as proofkin standin learn show shows it.
+        id: u32,
+        /// The question, in general words, on one line.
+        #[arg(long)]
+        question: Option<String>,
+        /// The answer.
+        #[arg(long)]
+        answer: Option<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Approve a draft: its FAQ entry joins a stand-in topic, in the topic's source for the
+    /// draft's place, a knowledge base topic of its own the topic answers from.
+    #[command(after_help = r#"examples:
+  proofkin standin learn approve 3 --topic payments-release --profile alice"#)]
+    Approve {
+        /// The draft's number.
+        id: u32,
+        /// The stand-in topic the entry joins.
+        #[arg(long)]
+        topic: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Reject a draft: it is deleted, and nothing of it is kept.
+    Reject {
+        /// The draft's number.
         id: u32,
         #[command(flatten)]
         profile: ProfileArg,
@@ -1338,6 +1435,7 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
         }
         StandinCommand::Topic(command) => run_standin_topic(command)?,
         StandinCommand::Source(command) => run_standin_source(command).await?,
+        StandinCommand::Learn(command) => run_standin_learn(command).await?,
         StandinCommand::Never(command) => run_standin_never(command)?,
         StandinCommand::Channel(command) => run_standin_channel(command).await?,
         StandinCommand::Place(command) => run_standin_place(command)?,
@@ -2015,6 +2113,121 @@ async fn run_standin_source(command: StandinSourceCommand) -> Result<()> {
                 "profile '{}': removed source {id} from the stand-in topic '{topic}': {}",
                 opened.name,
                 removed.origin.describe()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Starts Learn from this place and waits for it, stops it, shows its drafts, or edits,
+/// approves or rejects one.
+async fn run_standin_learn(command: StandinLearnCommand) -> Result<()> {
+    use proofkin::standin::StandIn;
+    use proofkin::standin::learning::{self, Learning, Start};
+    use proofkin::standin::listening::Named;
+    let refused = |(field, e): learning::Refused| anyhow::anyhow!("{field}: {e:#}");
+    let now = chrono::Utc::now().timestamp();
+    match command {
+        StandinLearnCommand::Start {
+            chat,
+            team,
+            channel,
+            days,
+            experts,
+            bridge,
+            profile,
+        } => {
+            let named = match (chat, team, channel) {
+                (Some(chat), None, None) => Named::Chat(chat),
+                (None, Some(team), None) => Named::Team(team),
+                (None, Some(team), Some(channel)) => Named::Channel { team, channel },
+                _ => bail!("give --chat CHAT, --team TEAM, or --team TEAM --channel CHANNEL"),
+            };
+            let profile = Profile::open(&profile.name)?;
+            let standin = StandIn::load(&profile.standin_path())?;
+            let place = learning::listed_named(&standin, &named)?;
+            // Refused before Work IQ is asked, so a mistake costs no calls.
+            let start = Start {
+                place,
+                days,
+                experts,
+            }
+            .checked()
+            .map_err(refused)?;
+            standin.answerer(&profile).context("no model")?;
+            let client = proofkin::standin::channels::connect(&profile)?;
+            let prepared = learning::prepare(&profile, start, &client, now)
+                .await
+                .map_err(refused)?;
+            println!(
+                "profile '{}': learning from {}; to stop it: proofkin standin learn stop \
+                 --profile {}",
+                profile.name, prepared.run.name, profile.name
+            );
+            if let Some(calls) = learning::allowance(&client) {
+                println!("It {}.", calls.describe());
+            }
+            let run =
+                learning::learn_with_model(&profile, prepared, &client, None, bridge.path(), now)
+                    .await;
+            println!("Learn from this place {}", run.describe());
+            let waiting = Learning::load(&profile)?.drafts.len();
+            println!(
+                "{waiting} drafts wait for review: proofkin standin learn show --profile {}",
+                profile.name
+            );
+        }
+        StandinLearnCommand::Stop { profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let run = learning::stop(&profile)?;
+            println!(
+                "profile '{}': Learn from this place stops learning from {} before its next \
+                 fetch or draft",
+                profile.name, run.name
+            );
+        }
+        StandinLearnCommand::Show { json, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let learning = Learning::load(&profile)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&learning)?);
+            } else {
+                print!("{}", learning.describe(&profile.name, now));
+            }
+        }
+        StandinLearnCommand::Edit {
+            id,
+            question,
+            answer,
+            profile,
+        } => {
+            if question.is_none() && answer.is_none() {
+                bail!("give --question QUESTION, --answer ANSWER or both");
+            }
+            let profile = Profile::open(&profile.name)?;
+            let draft = learning::edit(&profile, id, question.as_deref(), answer.as_deref())
+                .map_err(refused)?;
+            println!("profile '{}': changed draft {id}", profile.name);
+            print!("{}", draft.describe());
+        }
+        StandinLearnCommand::Approve { id, topic, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let (draft, source) = learning::approve(&profile, id, &topic, now).map_err(refused)?;
+            println!(
+                "profile '{}': draft {id} joined the stand-in topic '{topic}' as an FAQ entry, \
+                 in source {}: {}",
+                profile.name,
+                source.id,
+                source.origin.describe()
+            );
+            print!("{}", draft.entry());
+        }
+        StandinLearnCommand::Reject { id, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            learning::reject(&profile, id)?;
+            println!(
+                "profile '{}': rejected draft {id}; nothing of it is kept",
+                profile.name
             );
         }
     }

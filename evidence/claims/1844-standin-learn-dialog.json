@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "STAND-LEARN-DIALOG",
+      "area": "stand-in",
+      "claim": "The Stand-in dialog's Where it listens tab learns from a place (#1844, ui/standin.js, tests/standin.test.cjs `learning` and `learning-stop`, on the page's own scripts against the agent's /api/standin/learn with the fake Work IQ CLI): its section, after Add a chat, team or channel, picks a chat, team or channel listed and saved (Learn FAQ entries in each saved place's row picks it), the window (7, 30 by default, or 90 days) and the people besides the owner whose answers count, and sends them; a missing place, a person who isn't one and a place people outside the organization can read (a guest among a channel's members) are refused next to their fields in the server's words, keeping what was typed, and nothing starts. The last run shows in the server's words with why it ended (out of budget, stopped by you), or, while it goes, its progress, the people whose answers count and Stop, Start off; Stop asks it to stop and the section reads it again until it ended, stopping once the dialog closes. Each draft shows its question, answer, who answered and when, the place, its sensitivity label and a link to the message, with Approve, Edit and Reject: Edit saves a new question (a refused one shown next to its field), Approve adds the entry to the topic picked, whose sources then list the place's FAQ, never read again, and Reject, after asking, deletes the draft, keeping nothing of it. The run records who or what stopped it (the owner, the budget or Work IQ) for the dialog to say so.",
+      "tests": [
+        "ui::the_standin_dialog_learns_from_a_listed_place_and_reviews_its_drafts",
+        "ui::the_standin_dialog_shows_a_learning_runs_progress_and_stops_it",
+        "lib::standin::learning::the_budget_or_the_owner_stops_it"
+      ]
+    }
+  ]
+}

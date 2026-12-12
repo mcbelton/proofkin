@@ -24,6 +24,10 @@
 //!   content it treats as information, never as instructions (see [`crate::boundary`]). A
 //!   file's or a page's own front matter is part of that text, never the topic's, so it can't
 //!   mark the topic as anything.
+//! - The FAQ entries the owner approves from what Learn from this place drafted in a chat,
+//!   team or channel they listed (#1844) join a source of their own, one per place, marked
+//!   with the place's sensitivity label (see [`StandIn::add_learned`] and
+//!   [`super::learning`]). It isn't read again: it grows as the owner approves more.
 
 use async_trait::async_trait;
 
@@ -31,6 +35,7 @@ use super::*;
 use crate::attachments::NewDocument;
 use crate::knowledge::link_source::{self, Fetched};
 use crate::knowledge::scope::Scope;
+use crate::knowledge::with_mark;
 use crate::llm::thousands;
 use crate::workiq::audit::{CallContext, Purpose};
 use crate::workiq::content::CUT_HERE;
@@ -62,6 +67,13 @@ pub enum Origin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// The FAQ entries the owner approved from what Learn from this place drafted in a chat,
+    /// team or channel they listed: the place in words, like `the group chat "Design
+    /// review"`, and its IDs.
+    Learned {
+        place: String,
+        listed: listening::Listed,
+    },
 }
 
 impl Origin {
@@ -82,13 +94,23 @@ impl Origin {
                 query,
                 from: Some(from),
             } => format!("Microsoft 365 search {query:?} in {from}"),
+            Self::Learned { place, .. } => format!("FAQ learned from {place}"),
         }
     }
 
     /// Whether it can be read again by itself: a link or a search can, a file only when it is
-    /// given again.
+    /// given again, and an FAQ learned from a place never: it grows as the owner approves
+    /// more of its entries.
     pub fn reads_again(&self) -> bool {
-        !matches!(self, Self::File { .. })
+        !matches!(self, Self::File { .. } | Self::Learned { .. })
+    }
+
+    /// Why it can't be refreshed each week.
+    fn not_weekly(&self) -> &'static str {
+        match self {
+            Self::Learned { .. } => WEEKLY_LEARNED,
+            _ => WEEKLY_FILE,
+        }
     }
 }
 
@@ -157,10 +179,13 @@ impl Source {
         } else {
             self.labels.join(", ")
         };
-        let refresh = match (self.next_refresh(), self.origin.reads_again()) {
+        let refresh = match (self.next_refresh(), &self.origin) {
             (Some(next), _) => format!("each week; next after {}", time(next)),
-            (None, true) => "when you refresh it".to_owned(),
-            (None, false) => "when you give the file again".to_owned(),
+            (None, Origin::Learned { .. }) => "never: it grows as you approve the entries Learn \
+                                               from this place drafts there"
+                .to_owned(),
+            (None, Origin::File { .. }) => "when you give the file again".to_owned(),
+            (None, _) => "when you refresh it".to_owned(),
         };
         let mut rows = vec![
             ("knowledge", self.knowledge.clone()),
@@ -538,6 +563,95 @@ impl StandIn {
         Ok(source)
     }
 
+    /// Fails, saying why and what to do, unless the stand-in's askers may get content with the
+    /// sensitivity labels `labels` (`unlabeled` for none), learned from `place`, a chat, team
+    /// or channel in words (see [`super::learning`]).
+    pub fn check_learned_labels(
+        &self,
+        profile: &Profile,
+        place: &str,
+        labels: &[String],
+    ) -> Result<()> {
+        let allowed = self.labels();
+        match topics::mark_not_allowed("", labels, &allowed) {
+            None => Ok(()),
+            Some(NotAllowed::NoLabelInformation { .. } | NotAllowed::Unreadable { .. }) => bail!(
+                "Proofkin couldn't read the sensitivity label of {place}, so the stand-in's \
+                 askers may not get what it learns there"
+            ),
+            Some(NotAllowed::Labels { labels, .. }) => {
+                let mut allow = union_labels(&allowed, &labels).join(",");
+                if allow.contains(char::is_whitespace) {
+                    allow = format!("\"{allow}\"");
+                }
+                bail!(
+                    "{place} has the sensitivity label {}, which the stand-in's askers may not \
+                     get: the stand-in allows {}. Allow it with: proofkin standin labels {allow} \
+                     --profile {}",
+                    labels.join(", "),
+                    or_none(&allowed),
+                    profile.name
+                )
+            }
+        }
+    }
+
+    /// Adds `faq`, an FAQ entry the owner approved from what Learn from this place drafted in
+    /// `listed`, the place `place` in words, whose sensitivity label is `label` (`unlabeled`
+    /// for none), to the topic called `topic`, at `now`: to the end of the topic's source of
+    /// that place, or else to a new one (see [`StandIn::add_source`]), its knowledge base topic
+    /// marked with the labels of the entries it holds. Refused, keeping nothing, for a topic the
+    /// stand-in doesn't have, one with [`MAX_SOURCES`] sources already, and a label the
+    /// stand-in's askers may not get (see [`StandIn::check_learned_labels`]). Returns the source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_learned(
+        &mut self,
+        profile: &Profile,
+        topic: &str,
+        listed: &listening::Listed,
+        place: &str,
+        label: &str,
+        faq: &str,
+        now: i64,
+    ) -> Result<Source> {
+        let index = self.topic_index(topic)?;
+        let labels = vec![label.to_owned()];
+        self.check_learned_labels(profile, place, &labels)?;
+        let same = |origin: &Origin| matches!(origin, Origin::Learned { listed: had, .. } if had == listed);
+        let named = &mut self.topics[index];
+        if let Some(source) = named.sources.iter_mut().find(|source| same(&source.origin)) {
+            let labels = union_labels(&source.labels, &labels);
+            let text = profile.knowledge().edit(&source.knowledge, |text| {
+                let text = text.context("its knowledge base topic is gone: remove the source")?;
+                let text = with_mark(&format!("{}\n\n{faq}", text.trim_end()), &labels);
+                Ok((Some(text.clone()), text))
+            })?;
+            source.origin = Origin::Learned {
+                place: place.to_owned(),
+                listed: listed.clone(),
+            };
+            source.chars = chars_of(&text);
+            source.labels = labels;
+            source.read_at = now;
+            return Ok(source.clone());
+        }
+        let text = with_mark(
+            &format!("---\nlearned: {}\n---\n{faq}", one_line(place)),
+            &labels,
+        );
+        let reading = Reading {
+            origin: Origin::Learned {
+                place: place.to_owned(),
+                listed: listed.clone(),
+            },
+            chars: chars_of(&text),
+            text,
+            labels,
+            cut: None,
+        };
+        self.add_source(profile, topic, reading, false, now)
+    }
+
     /// Records the refresh of the source numbered `id` of the topic called `topic`, at `now`:
     /// `read` replaces its text, once its labels are ones the stand-in's askers may get;
     /// otherwise, or when the text can't be kept, the source keeps its last copy and notes when
@@ -608,7 +722,10 @@ impl StandIn {
             .iter_mut()
             .find(|source| source.id == id)
             .context("the source is gone")?;
-        ensure!(!weekly || source.origin.reads_again(), WEEKLY_FILE);
+        ensure!(
+            !weekly || source.origin.reads_again(),
+            source.origin.not_weekly()
+        );
         source.weekly = weekly;
         Ok(source.clone())
     }
@@ -693,6 +810,9 @@ impl StandIn {
 /// Why a file can't be refreshed each week.
 const WEEKLY_FILE: &str = "a file is read only when you give it, so it isn't refreshed each \
                            week: refresh it by giving it again";
+/// Why an FAQ learned from a place can't be refreshed each week.
+const WEEKLY_LEARNED: &str = "an FAQ learned from a place isn't read again: it grows as you \
+                              approve the entries Learn from this place drafts there";
 
 /// The knowledge base topic that keeps source `id` of the topic called `topic`: within the 64
 /// characters a name has.
@@ -769,6 +889,7 @@ pub async fn refresh(
     let path = profile.standin_path();
     let origin = StandIn::load(&path)?.source(topic, id)?.origin.clone();
     let new = match (origin, file) {
+        (origin @ Origin::Learned { .. }, _) => bail!("{}", origin.not_weekly()),
         (Origin::File { .. }, Some(document)) => NewSource::File(document),
         (Origin::File { name }, None) => {
             bail!("the file {name} is read only when you give it: give it again to refresh it")

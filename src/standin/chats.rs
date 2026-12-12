@@ -635,7 +635,7 @@ pub fn spawn(profile: &Profile, log: Log, decide: Arc<dyn Decide>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::standin) mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -655,22 +655,22 @@ mod tests {
 
     /// Text no file or log may keep: the other messages, previews, chat names, the automatic
     /// replies and the owner's profile.
-    pub(super) const PRIVATE: &str = "PRIVATE-TEXT";
+    pub(in crate::standin) const PRIVATE: &str = "PRIVATE-TEXT";
     /// The questions' texts, which are handed on, and kept only in the stand-in's log.
     pub(super) const QUESTION: &str = "QUESTION-TEXT";
-    pub(super) const OWNER: &str = "a11ce000-0000-4000-8000-00000000a11c";
+    pub(in crate::standin) const OWNER: &str = "a11ce000-0000-4000-8000-00000000a11c";
     pub(super) const ADELE: &str = "ade1e000-0000-4000-8000-00000000ade1";
-    pub(super) const MEGAN: &str = "3e6a0000-0000-4000-8000-000000003e6a";
+    pub(in crate::standin) const MEGAN: &str = "3e6a0000-0000-4000-8000-000000003e6a";
     const BOB: &str = "b0b00000-0000-4000-8000-00000000b0b0";
-    pub(super) const TENANT: &str = "c0de0000-0000-4000-8000-00000000c0de";
+    pub(in crate::standin) const TENANT: &str = "c0de0000-0000-4000-8000-00000000c0de";
     pub(super) const ONE: &str = "19:adele_alice@unq.gbl.spaces";
-    pub(super) const GROUP: &str = "19:release@thread.v2";
+    pub(in crate::standin) const GROUP: &str = "19:release@thread.v2";
     pub(super) const MEETING: &str = "19:meeting_standup@thread.v2";
     const QUIET: &str = "19:quiet@thread.v2";
     pub(super) const SEEN: &str = "19:megan_alice@unq.gbl.spaces";
 
     /// "2026-12-15 09:00" or "2026-12-15 09:00:59", in UTC, in seconds since the Unix epoch.
-    pub(super) fn utc(time: &str) -> i64 {
+    pub(in crate::standin) fn utc(time: &str) -> i64 {
         let time = if time.len() == 16 {
             format!("{time}:00")
         } else {
@@ -698,12 +698,12 @@ mod tests {
         FixedOffset::east_opt(3_600).unwrap()
     }
 
-    pub(super) fn ok(data: Value) -> Value {
+    pub(in crate::standin) fn ok(data: Value) -> Value {
         json!({ "statusCode": 200, "data": data })
     }
 
     /// A page of a Microsoft Graph collection, with a link to the next one if `next`.
-    pub(super) fn list(items: Vec<Value>, next: Option<&str>) -> Value {
+    pub(in crate::standin) fn list(items: Vec<Value>, next: Option<&str>) -> Value {
         let mut data = json!({ "value": items });
         if let Some(next) = next {
             data["@odata.nextLink"] = json!(next);
@@ -711,7 +711,7 @@ mod tests {
         ok(data)
     }
 
-    pub(super) fn user(id: &str, name: &str) -> Value {
+    pub(in crate::standin) fn user(id: &str, name: &str) -> Value {
         json!({ "application": null, "device": null, "user": {
             "id": id,
             "displayName": name,
@@ -720,18 +720,18 @@ mod tests {
         }})
     }
 
-    pub(super) fn adele() -> Value {
+    pub(in crate::standin) fn adele() -> Value {
         user(ADELE, "Adele Vance")
     }
 
-    pub(super) fn megan() -> Value {
+    pub(in crate::standin) fn megan() -> Value {
         user(MEGAN, "Megan Bowen")
     }
 
     /// A member of a chat or team, as Microsoft Graph lists them: the user `id`, a person in
     /// the tenant `tenant` with the roles `roles`, whose name and address no file or log may
     /// keep.
-    pub(super) fn member(id: &str, tenant: &str, roles: &[&str]) -> Value {
+    pub(in crate::standin) fn member(id: &str, tenant: &str, roles: &[&str]) -> Value {
         json!({
             "@odata.type": "#microsoft.graph.aadUserConversationMember",
             "id": format!("member-{id}"),
@@ -745,7 +745,7 @@ mod tests {
     }
 
     /// Alice, Adele and Megan, all in Alice's tenant: the members of her chats and teams.
-    pub(super) fn colleagues() -> Vec<Value> {
+    pub(in crate::standin) fn colleagues() -> Vec<Value> {
         [OWNER, ADELE, MEGAN]
             .iter()
             .map(|id| member(id, TENANT, &["owner"]))
@@ -772,7 +772,13 @@ mod tests {
     }
 
     /// A message from `from` at `at`, in HTML, @mentioning `mentions`.
-    pub(super) fn message(id: &str, from: Value, at: &str, html: &str, mentions: &[&str]) -> Value {
+    pub(in crate::standin) fn message(
+        id: &str,
+        from: Value,
+        at: &str,
+        html: &str,
+        mentions: &[&str],
+    ) -> Value {
         let mentions: Vec<Value> = mentions
             .iter()
             .enumerate()
@@ -795,7 +801,7 @@ mod tests {
     }
 
     /// The `@odata.nextLink` to page `page` of the messages of `chat`.
-    pub(super) fn next_page(chat: &str, page: usize) -> String {
+    pub(in crate::standin) fn next_page(chat: &str, page: usize) -> String {
         format!("https://graph.microsoft.com/v1.0/chats/{chat}/messages?$skiptoken={page}")
     }
 
@@ -830,7 +836,7 @@ mod tests {
     /// `error`, recording each fetch's URLs and each function's URL; and each `do_action` or
     /// `create_entity` with the next of `post_answers` (or a 201 with the posted message's
     /// ID), recording its arguments in `posts`.
-    pub(super) struct FakeWorkIq {
+    pub(in crate::standin) struct FakeWorkIq {
         pages: Mutex<HashMap<String, Value>>,
         error: Mutex<Option<WorkIqError>>,
         batches: Mutex<Vec<Vec<String>>>,
@@ -846,6 +852,31 @@ mod tests {
             "structuredContent": answer,
             "isError": false,
         })
+    }
+
+    impl FakeWorkIq {
+        /// Work IQ that serves nothing yet: each `fetch` gets a 404 for each URL.
+        pub(in crate::standin) fn new() -> Self {
+            Self {
+                pages: Mutex::new(HashMap::new()),
+                error: Mutex::new(None),
+                batches: Mutex::new(Vec::new()),
+                functions: Mutex::new(Vec::new()),
+                posts: Mutex::new(Vec::new()),
+                post_answers: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        /// Serves `entity` for `url` from now on.
+        pub(in crate::standin) fn serve(&self, url: &str, entity: Value) {
+            let mut pages = self.pages.lock().unwrap();
+            pages.insert(url.to_owned(), entity);
+        }
+
+        /// The URLs of each fetch so far.
+        pub(in crate::standin) fn batches(&self) -> Vec<Vec<String>> {
+            self.batches.lock().unwrap().clone()
+        }
     }
 
     #[async_trait::async_trait]
@@ -917,7 +948,7 @@ mod tests {
         }
     }
 
-    pub(super) struct NoWait;
+    pub(in crate::standin) struct NoWait;
 
     #[async_trait::async_trait]
     impl Sleeper for NoWait {
@@ -1112,14 +1143,7 @@ mod tests {
             let knows = "What the team knows about payments-release.";
             let knowledge = profile.knowledge();
             knowledge.write("payments-release", knows, "").unwrap();
-            let work_iq = Arc::new(FakeWorkIq {
-                pages: Mutex::new(HashMap::new()),
-                error: Mutex::new(None),
-                batches: Mutex::new(Vec::new()),
-                functions: Mutex::new(Vec::new()),
-                posts: Mutex::new(Vec::new()),
-                post_answers: Mutex::new(VecDeque::new()),
-            });
+            let work_iq = Arc::new(FakeWorkIq::new());
             let clock = Arc::new(FakeClock(AtomicI64::new(0)));
             let lines = Arc::new(Mutex::new(Vec::new()));
             let decisions = Arc::new(Mutex::new(Vec::new()));
@@ -1223,8 +1247,7 @@ mod tests {
         }
 
         pub(super) fn serve(&self, url: &str, entity: Value) {
-            let mut pages = self.work_iq.pages.lock().unwrap();
-            pages.insert(url.to_owned(), entity);
+            self.work_iq.serve(url, entity);
         }
 
         pub(super) fn external_audience(&self, audience: Option<&str>) {
@@ -1282,7 +1305,7 @@ mod tests {
 
         /// The URLs of each fetch so far.
         pub(super) fn batches(&self) -> Vec<Vec<String>> {
-            self.work_iq.batches.lock().unwrap().clone()
+            self.work_iq.batches()
         }
 
         pub(super) fn fetches(&self) -> usize {

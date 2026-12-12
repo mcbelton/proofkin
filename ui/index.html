@@ -2090,6 +2090,56 @@
             <ul class="list standin-entries" id="standin-find-list" role="list" aria-labelledby="standin-find-h"></ul>
           </div>
         </details>
+        <section class="form-section" id="standin-learn-section" aria-labelledby="standin-learn-h">
+          <div class="form-section-head">
+            <h3 id="standin-learn-h">Learn from this place</h3>
+            <p class="form-section-about muted small">Reads a chat, team or channel you listed through Work IQ, on the <span class="whole-word">stand-in's</span> own daily budget, keeping half of it for answering, and drafts an FAQ entry from each question you, or the people you name, answered there. Only the entries you approve join a topic; it keeps none of the messages it read.</p>
+          </div>
+          <form id="standin-learn-form" class="tool-form standin-form" novalidate aria-labelledby="standin-learn-h">
+            <div class="form-grid">
+              <div class="field">
+                <label for="standin-learn-place">Place</label>
+                <select id="standin-learn-place" aria-describedby="standin-learn-place-hint standin-learn-place-error"></select>
+                <span class="muted small" id="standin-learn-place-hint">A place you listed and saved. It learns only where everyone who can read is in your organization, and where the place's label is one it may share.</span>
+                <p class="form-error field-error" id="standin-learn-place-error" role="alert"></p>
+              </div>
+              <fieldset class="field form-grid-full" id="standin-learn-days" aria-describedby="standin-learn-days-error">
+                <legend>How far back it reads</legend>
+                <label class="check"><input type="radio" name="standin-learn-days" value="7"><span>The last 7 days</span></label>
+                <label class="check"><input type="radio" name="standin-learn-days" value="30" checked><span>The last 30 days (the default)</span></label>
+                <label class="check"><input type="radio" name="standin-learn-days" value="90"><span>The last 90 days</span></label>
+                <p class="form-error field-error" id="standin-learn-days-error" role="alert"></p>
+              </fieldset>
+              <div class="field form-grid-full">
+                <label for="standin-learn-experts">People whose answers count <span class="muted">(optional)</span></label>
+                <input id="standin-learn-experts" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. megan@contoso.com…" aria-describedby="standin-learn-experts-hint standin-learn-experts-error">
+                <span class="muted small" id="standin-learn-experts-hint">Besides you: email addresses or Teams user IDs, separated by commas, at most 20. Only questions you or they answered become drafts.</span>
+                <p class="form-error field-error" id="standin-learn-experts-error" role="alert"></p>
+              </div>
+            </div>
+            <p class="muted small" id="standin-learn-calls"></p>
+            <p class="form-error field-error" id="standin-learn-error" role="alert"></p>
+            <div class="dialog-actions">
+              <button type="submit" class="btn primary" id="standin-learn-submit" data-icon="run" aria-describedby="standin-learn-calls">Start learning</button>
+            </div>
+          </form>
+          <div class="standin-learn-run" id="standin-learn-run" role="group" aria-label="The last run" tabindex="-1">
+            <p class="small" id="standin-learn-status" role="status" aria-live="polite"></p>
+            <p class="muted small" id="standin-learn-when"></p>
+            <p class="form-error field-error" id="standin-learn-run-error" role="alert"></p>
+            <button type="button" class="btn small danger" id="standin-learn-stop" data-icon="stop" hidden>Stop</button>
+          </div>
+          <div class="standin-learn-review">
+            <h4 id="standin-learn-review-h">Drafts to review</h4>
+            <div class="field">
+              <label for="standin-learn-topic">Topic approved entries join</label>
+              <select id="standin-learn-topic" aria-describedby="standin-learn-topic-hint standin-learn-topic-error"></select>
+              <span class="muted small" id="standin-learn-topic-hint"></span>
+              <p class="form-error field-error" id="standin-learn-topic-error" role="alert"></p>
+            </div>
+            <ul class="list standin-entries" id="standin-learn-drafts" role="list" tabindex="-1" aria-labelledby="standin-learn-review-h"></ul>
+          </div>
+        </section>
         <section class="form-section" aria-labelledby="standin-read-h">
           <div class="form-section-head">
             <h3 id="standin-read-h">Last poll</h3>
