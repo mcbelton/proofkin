@@ -243,7 +243,11 @@ Phase 3 builds the memory, its updates and rebuilds, and its place in a question
 The later phases of [#2062](https://github.com/mcbelton/proofkin/issues/2062) build on it:
 
 - **Recall** ([#2066](https://github.com/mcbelton/proofkin/issues/2066), phase 4) fills the
-  context's excerpts, which stay empty until then.
+  context's excerpts from [the chats' search index](chat-index.md#recall): the names of the
+  memory's active entities the responder may see go in its query, and "that", "it" or "the
+  email" in a question mean the most recent of them, whose cited messages' passages go first.
+  With a [local embedding model](chat-index.md#embeddings) named, recall also finds passages in
+  other words.
 - **The panel and evals** ([#2067](https://github.com/mcbelton/proofkin/issues/2067), phase 5):
   until then the page shows no working memory, its items or its update records, and offers no
   way to pin or forget an item; `pinned` and `forgotten` are kept and honored as above.

@@ -49,8 +49,13 @@ the turns after the last message it covers go whole, as room allows. A turn the 
 out for its labels, and the turns after it, go whole to a responder that may see it. When the
 responder may
 see none of the summary's items, or the summary has no room, the turns the memory covers go as
-turns, as they would without one. Excerpts have their place but stay empty until recall
-([#2066](https://github.com/mcbelton/proofkin/issues/2066)) comes.
+turns, as they would without one. Excerpts are passages of earlier turns the responder may see
+that [recall](chat-index.md#recall) ([#2066](https://github.com/mcbelton/proofkin/issues/2066))
+finds for the question in the chats' search index, `chats/index.db`, from the question, the
+memory's entities and the last turn: at most 8, within a quarter of the room left, never of a
+turn that goes whole, each with its turn's number ("From turn 3's answer:"), as external
+content. A responder that runs tools can read a turn whole with the `recall(turn)` tool, by the
+number the context gave it, and only while it may still see that turn.
 
 The context goes down a ladder, as far as it must:
 
@@ -99,10 +104,8 @@ summary come from; [A conversation's working memory](chat-memory.md) has it in f
 - **Metrics**: each update records its lag, time, rejections, merges and drops in
   `chats/<conversation>/memory-updates.jsonl`, on this agent only, without any message's text.
 
-Recall of older turns' passages into the excerpts
-([#2066](https://github.com/mcbelton/proofkin/issues/2066)), and the memory's panel on the page
-and its evals ([#2067](https://github.com/mcbelton/proofkin/issues/2067)), come in later
-phases.
+The memory's panel on the page and its evals
+([#2067](https://github.com/mcbelton/proofkin/issues/2067)) come in a later phase.
 
 ## Receipts
 

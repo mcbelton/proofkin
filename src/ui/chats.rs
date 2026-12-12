@@ -1006,8 +1006,9 @@ pub(super) async fn settings(
 
 /// `POST /api/chat/settings`: changes the owner's settings the body names, keeping the others
 /// (`retention_days`; `context_tokens`: the most tokens a question's context may take;
-/// `memory_chars`: the most characters of items a conversation's working memory may hold; and
-/// `memory_model`: the light model on this agent that updates the working memories),
+/// `memory_chars`: the most characters of items a conversation's working memory may hold;
+/// `memory_model`: the light model on this agent that updates the working memories; and
+/// `embedding_model`: the local embedding model recall fuses with bm25, on this machine),
 /// refused when one is out of its range; the retention runs at once. Answers with the ids of
 /// the conversations it deleted (`deleted`), which can be brought back for
 /// [`chats::UNDO_MS`].

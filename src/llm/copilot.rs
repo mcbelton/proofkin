@@ -94,6 +94,25 @@ const WORKIQ_QUESTION_SYSTEM: &str = concat!(
     "If you can't answer without more information, say briefly what you would need.",
 );
 
+const RECALL_QUESTION_SYSTEM: &str = concat!(
+    "You answer one question a person asked in a chat. ",
+    "You may use the read-only recall tool to read an earlier turn of this conversation whole, ",
+    "by the number your context gives it, if it helps answer the question. ",
+    "You have no other tools, files, workspace or memory here. ",
+    "Answer in plain text or Markdown, not with tool calls. ",
+    "If you can't answer without more information, say briefly what you would need.",
+);
+
+const WORKIQ_RECALL_QUESTION_SYSTEM: &str = concat!(
+    "You answer one question a person asked in a chat. ",
+    "You may use the read-only Work IQ tools to look up Microsoft 365 data, and the read-only ",
+    "recall tool to read an earlier turn of this conversation whole, by the number your ",
+    "context gives it, if they help answer the question. ",
+    "You have no other tools, files, workspace or memory here. ",
+    "Answer in plain text or Markdown, not with tool calls. ",
+    "If you can't answer without more information, say briefly what you would need.",
+);
+
 /// What a task's model is told when its shell commands get its temp folder ([`shell_temp`]).
 /// It sees each command with the setup that gives it the folder in front, as if it had written
 /// that setup itself, and so deleted the folder, sometimes while a build still used it (#1533).
@@ -134,11 +153,14 @@ fn task_message(instructions: String, images: &[ImageFile]) -> MessageOptions {
     )
 }
 
-/// A chat question gets its own instructions in place of the CLI's system message.
+/// A chat question gets its own instructions in place of the CLI's system message: which
+/// read-only tools it has, Work IQ's (`workiq`) and the recall tool (`recall`, see
+/// [`crate::chats::recall`]).
 fn with_question_rules(
     options: CreateSessionOptions,
     question_only: bool,
     workiq: bool,
+    recall: bool,
 ) -> CreateSessionOptions {
     if !question_only {
         return options;
@@ -146,10 +168,11 @@ fn with_question_rules(
     options.with_system_message(
         SystemMessageConfig::new()
             .with_mode("replace")
-            .with_content(if workiq {
-                WORKIQ_QUESTION_SYSTEM
-            } else {
-                QUESTION_SYSTEM
+            .with_content(match (workiq, recall) {
+                (false, false) => QUESTION_SYSTEM,
+                (true, false) => WORKIQ_QUESTION_SYSTEM,
+                (false, true) => RECALL_QUESTION_SYSTEM,
+                (true, true) => WORKIQ_RECALL_QUESTION_SYSTEM,
             }),
     )
 }
@@ -782,7 +805,10 @@ fn session_options(
                 None => session_hooks,
             }
         });
-    options = with_question_rules(options, task.question_only, !mcp.is_empty());
+    // The recall tool is a server of its own; any other a chat question gets is Work IQ's.
+    let recall = mcp.contains_key(crate::chats::recall::SERVER);
+    let workiq = mcp.len() > usize::from(recall);
+    options = with_question_rules(options, task.question_only, workiq, recall);
     if !mcp.is_empty() {
         options = options.with_mcp(|m| m.with_servers(mcp_servers(mcp)));
     }
@@ -1148,7 +1174,7 @@ mod tests {
 
     #[test]
     fn a_chat_questions_model_is_told_it_has_no_tools_instead_of_the_clis_system_message() {
-        let question = with_question_rules(CreateSessionOptions::default(), true, false);
+        let question = with_question_rules(CreateSessionOptions::default(), true, false, false);
         let system = question
             .system_message
             .expect("a question's own system message");
@@ -1159,13 +1185,13 @@ mod tests {
             "{text}"
         );
         // An ordinary task keeps the CLI's system message, with its tools.
-        let task = with_question_rules(CreateSessionOptions::default(), false, false);
+        let task = with_question_rules(CreateSessionOptions::default(), false, false, false);
         assert!(task.system_message.is_none());
     }
 
     #[test]
     fn a_chat_question_with_work_iq_is_told_to_use_only_read_only_work_iq_tools() {
-        let question = with_question_rules(CreateSessionOptions::default(), true, true);
+        let question = with_question_rules(CreateSessionOptions::default(), true, true, false);
         let system = question
             .system_message
             .expect("a question's own system message");

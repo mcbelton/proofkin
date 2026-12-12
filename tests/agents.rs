@@ -15134,6 +15134,130 @@ async fn failed_chat_questions_audit_a_fixed_reason_instead_of_provider_text() {
     worker.shutdown().await;
 }
 
+/// Answers a chat question with what the recall tool, when its runner was given it, says of
+/// turn 2, called over MCP as a model calls it; notes the servers each question's runner was
+/// given.
+#[derive(Default)]
+struct RecallingModel {
+    servers: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl Executor for RecallingModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        use proofkin::chats::recall;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        self.servers
+            .lock()
+            .unwrap()
+            .push(ctx.mcp.keys().cloned().collect());
+        let Some(server) = ctx.mcp.get(recall::SERVER) else {
+            return Ok(Ran::new("no recall tool", None));
+        };
+        assert_eq!(server.tools, [recall::TOOL]);
+        let url = server.url.clone().unwrap();
+        let (host, path) = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split_once('/'))
+            .unwrap();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": recall::TOOL, "arguments": { "turn": 2 } },
+        })
+        .to_string();
+        let request = format!(
+            "POST /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
+             Authorization: {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            server.headers["Authorization"],
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(host).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await?;
+        let (_, reply) = raw.split_once("\r\n\r\n").expect("an HTTP response");
+        let reply: serde_json::Value = serde_json::from_str(reply)?;
+        let text = reply["result"]["content"][0]["text"].as_str();
+        Ok(Ran::new(text.unwrap_or("no answer"), None))
+    }
+}
+
+/// #2066 Done when 4: a chat question sent to a peer with its recall tool: the peer's model
+/// gets the tool as an MCP server on the peer's own 127.0.0.1, and each call goes back to the
+/// requester, which keeps the conversation and answers it. A question sent without it gets no
+/// tool.
+#[tokio::test]
+async fn a_peers_model_calls_the_recall_tool_and_its_requester_answers_it() {
+    let model = Arc::new(RecallingModel::default());
+    let mut worker = Node::new("worker");
+    worker.executor = Some(model.clone());
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let question = |recall: bool| {
+        let mut question = LlmTask::new(Provider::Copilot, "And the egrets?");
+        question.question_only = true;
+        question.recall = recall;
+        question
+    };
+
+    let plain = boss.send_task(worker.id(), question(false), None).unwrap();
+    let plain = timeout(wait(), plain.finish(|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        plain.ok && plain.output.contains("no recall tool"),
+        "{}",
+        plain.output
+    );
+
+    let (sent, mut calls) = boss
+        .send_recalling_question(worker.id(), question(true), None)
+        .unwrap();
+    let answering = tokio::spawn(async move {
+        let mut asked = Vec::new();
+        while let Some(call) = calls.recv().await {
+            asked.push((call.method.clone(), call.params.clone()));
+            let turn = call.params["arguments"]["turn"].clone();
+            let text = format!("Turn {turn}, as the boss keeps it.");
+            call.answer(Ok(serde_json::json!({
+                "content": [{ "type": "text", "text": text }],
+            })));
+        }
+        asked
+    });
+    let delivered = timeout(wait(), sent.finish(|_| {})).await.unwrap().unwrap();
+    assert!(delivered.ok, "{}", delivered.output);
+    assert!(
+        delivered.output.contains("Turn 2, as the boss keeps it."),
+        "{}",
+        delivered.output
+    );
+    // The calls end with the question.
+    let asked = timeout(wait(), answering).await.unwrap().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].0, "tools/call");
+    assert_eq!(asked[0].1["name"], proofkin::chats::recall::TOOL);
+    assert_eq!(
+        *model.servers.lock().unwrap(),
+        [vec![], vec![proofkin::chats::recall::SERVER.to_owned()]]
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
 struct EditStarted {
     workspace: std::path::PathBuf,
     finish: oneshot::Sender<()>,

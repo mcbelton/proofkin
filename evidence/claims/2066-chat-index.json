@@ -1,0 +1,102 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-INDEX-1",
+      "area": "chat conversations",
+      "claim": "The profile's chat search index, chats/index.db (#2066), one SQLite FTS5 table ranked by bm25, is updated as each message is appended: its chunks of at most 400 tokens, counted as the pack counts them and overlapping the one before, are added at once, each with its conversation, message, turn number, chunk number and who may see it (the turn's responder, account, labels, Microsoft 365 content, and whether it is an answered turn), and an answer completes its question's turn. An update that fails never fails the append: the next recall in its conversation, or the next search, catches up from the turn log.",
+      "tests": [
+        "lib::chats::index::appending_a_message_indexes_its_chunks_with_their_turn_and_who_may_see_them",
+        "lib::chats::index::a_failed_index_update_never_fails_the_append_and_the_next_recall_or_search_catches_up"
+      ]
+    },
+    {
+      "id": "CHAT-INDEX-2",
+      "area": "chat conversations",
+      "claim": "Deleting a conversation, by the owner or the retention, and purging it remove its rows from the chats' search index, and bringing it back indexes it again; when the owner deletes a message its rows go, and when they edit one its rows are replaced with chunks of the new text. Secure delete is on in SQLite and FTS5, so the removed words don't stay in index.db.",
+      "tests": [
+        "lib::chats::index::deleting_a_conversation_the_retention_and_purging_remove_its_rows",
+        "lib::chats::index::a_deleted_message_loses_its_rows_and_an_edited_one_gets_its_new_texts"
+      ]
+    },
+    {
+      "id": "CHAT-INDEX-3",
+      "area": "chat conversations",
+      "claim": "The chats' search index is made anew from the turn logs when index.db is removed, isn't a database, fails its integrity check, or has another schema version.",
+      "tests": [
+        "lib::chats::index::the_index_is_rebuilt_from_the_turn_logs_when_removed_corrupt_or_of_another_schema"
+      ]
+    },
+    {
+      "id": "CHAT-INDEX-4",
+      "area": "chat conversations",
+      "claim": "A search of the chats' index quotes each of its terms, so a query full of FTS5 syntax (operators, NEAR, column filters, brackets, stars, quotes) neither fails nor changes what is searched: its words are searched as words.",
+      "tests": [
+        "lib::chats::index::a_query_full_of_fts5_syntax_is_searched_as_words"
+      ]
+    },
+    {
+      "id": "CHAT-INDEX-5",
+      "area": "chat conversations",
+      "claim": "The Conversations list's search reads the chats' search index instead of every conversation's files: it finds the conversations at hand and archived whose messages have every word, in any order, each as the start of a word, or whose title does, with how many messages have them and the latest one's words around them, and never a deleted one.",
+      "tests": [
+        "lib::chats::index::the_conversations_search_finds_every_word_through_the_index",
+        "lib::chats::tests::a_search_finds_conversations_at_hand_and_archived_by_title_and_message"
+      ]
+    },
+    {
+      "id": "CHAT-RECALL-1",
+      "area": "chat conversations",
+      "claim": "Recall (#2066) searches the chats' index with the question, the last turn and the working memory's entities, and resolves deixis: \"turn that into a reply\" after an email analysis puts the email entity's name in the query and recalls the email turn's passages first, as excerpts in the question's context; \"it\" means the most recent salient entity, and \"the email\" the latest entity that names an email.",
+      "tests": [
+        "lib::chats::recall::turn_that_into_a_reply_after_an_email_analysis_recalls_the_email_turn",
+        "lib::chats::recall::it_means_the_latest_entity_and_the_email_the_latest_email_entity"
+      ]
+    },
+    {
+      "id": "CHAT-RECALL-2",
+      "area": "chat conversations",
+      "claim": "Recall's excerpts pass the pack's audience projection: a passage of a message the responder may not see never reaches it, neither as an excerpt in its pack nor through the recall(turn) tool, which answers such a turn with nothing of it.",
+      "tests": [
+        "lib::chats::recall::a_message_the_responder_may_not_see_never_reaches_it_in_the_pack_or_through_recall"
+      ]
+    },
+    {
+      "id": "CHAT-RECALL-3",
+      "area": "chat conversations",
+      "claim": "A turn the pack gives whole isn't excerpted again; each excerpt carries its turn's number and is wrapped as untrusted external content, and stays inside its wrapper even when its text holds the wrapper's closing tag or instructions.",
+      "tests": [
+        "lib::chats::recall::a_turn_already_in_the_pack_isnt_excerpted_again",
+        "lib::chats::recall::an_excerpt_carries_its_turn_number_and_stays_in_its_wrapper_despite_closing_tags"
+      ]
+    },
+    {
+      "id": "CHAT-RECALL-4",
+      "area": "chat conversations",
+      "claim": "A follow-up's responder that runs tools gets the recall(turn) tool as its other tools are offered, an MCP server: this agent's model on 127.0.0.1 with the question's own bearer, and a peer's model through its agent, which passes each call back to the requester to answer. It returns the turn its pack numbered, wrapped as external content.",
+      "tests": [
+        "lib::ui::chat::a_follow_ups_model_reads_an_earlier_turn_by_its_number_with_the_recall_tool",
+        "agents::a_peers_model_calls_the_recall_tool_and_its_requester_answers_it"
+      ]
+    },
+    {
+      "id": "CHAT-RECALL-5",
+      "area": "chat conversations",
+      "claim": "Embeddings for recall (#2066) are off unless the owner names a local embedding model in the chat settings, an OpenAI-compatible endpoint whose URL must be on this machine. With one, each chunk's vector is kept in index.db, computed on a thread of its own after the save or catch-up that added the chunk, never holding it up; vectors are deleted with their chunks, those of a model no longer named go, and an index made anew gets them anew. Recall fuses bm25's ranking with the embeddings' by Reciprocal Rank Fusion and finds a chunk bm25 alone misses; without a model, or when it fails, recall's results are bm25's.",
+      "tests": [
+        "lib::chats::index::fusion_with_embeddings_finds_a_chunk_bm25_misses_and_without_them_recall_is_bm25s",
+        "lib::chats::index::vectors_are_computed_without_holding_up_the_save_and_go_and_come_with_their_chunks",
+        "lib::chats::index::a_local_embedding_model_named_in_the_settings_embeds_the_chunks_and_recall_fuses_them",
+        "lib::chats::embed::the_embedding_model_must_be_on_this_machine",
+        "lib::chats::embed::an_embeddings_answer_is_read_in_openais_or_ollamas_shape"
+      ]
+    },
+    {
+      "id": "CHAT-RECALL-6",
+      "area": "chat conversations",
+      "claim": "Over an index of 1,000 conversations of 200 messages each, recall with bm25 alone answers follow-ups within 100 ms at p95 after a warm-up, in the normal test run, and finds passages for nearly every question: its query drops stopwords and repeated terms and caps their number, and bm25 ranks only the conversation's own chunks.",
+      "tests": [
+        "lib::chats::recall::recall_over_1000_conversations_of_200_messages_takes_under_100_ms_at_p95"
+      ]
+    }
+  ]
+}

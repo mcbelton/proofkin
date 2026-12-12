@@ -306,6 +306,31 @@ pub(super) fn split(shelf: &Path, id: &str) -> Option<PathBuf> {
     folder.join(META).is_file().then_some(folder)
 }
 
+/// What conversation `id`'s files on folder `shelf` are now, by their sizes and when they were
+/// last written: its `meta.json` and turn log, or the file it was kept in before #2064. Any
+/// write to them changes it, so the search index (see [`super::index`]) tells a conversation it
+/// is behind on without reading it. None when it isn't there.
+pub(super) fn stamp(shelf: &Path, id: &str) -> Option<String> {
+    let of = |path: &Path| {
+        std::fs::metadata(path).ok().map(|meta| {
+            let at = meta
+                .modified()
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |at| at.as_nanos());
+            format!("{}@{at}", meta.len())
+        })
+    };
+    let folder = folder(shelf, id);
+    match of(&folder.join(META)) {
+        Some(meta) => Some(format!(
+            "{meta};{}",
+            of(&folder.join(TURNS)).unwrap_or_default()
+        )),
+        None => of(&file(shelf, id)).map(|file| format!("file:{file}")),
+    }
+}
+
 /// The ids of the conversations kept in folder `shelf`, in their folders or files.
 pub(super) fn ids(shelf: &Path) -> Result<Vec<String>> {
     let entries = match std::fs::read_dir(shelf) {

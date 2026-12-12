@@ -197,7 +197,7 @@ pub(super) async fn create_task(
         super::images::learn_models(&s, body.provider).await;
     }
     let attached = gather(&s, std::mem::take(&mut body.attachments)).await?;
-    start_task_with(&s, body, None, None, attached, None).map(|view| Json(json!(view)))
+    start_task_with(&s, body, None, None, attached, None, None).map(|view| Json(json!(view)))
 }
 
 /// The text of `attachments`, read on this agent for the profile as it is now (see
@@ -247,7 +247,7 @@ pub(super) fn start_task(
     body: TaskBody,
     via: Option<&'static str>,
 ) -> Result<TaskView, ApiError> {
-    start_task_with(s, body, via, None, Vec::new(), None)
+    start_task_with(s, body, via, None, Vec::new(), None, None)
 }
 
 /// Starts a task as [`start_task`] does; `asked`, for a question sent through Chat, is what
@@ -257,8 +257,10 @@ pub(super) fn start_task(
 /// (see [`crate::attachments::refusal`]), else the task is refused before anything is sent.
 /// `earlier`, for a question asked in a conversation, is what the context engine gives its
 /// responder of it (see [`crate::chats::context`]): this agent's model or a peer's agent gets
-/// it as its prompt, the question last. An evidence run kept of it records the prompt as it
-/// was asked (see [`as_asked`]).
+/// it as its prompt, the question last. `recall`, for such a question, is its recall tool (see
+/// [`crate::chats::recall`]), the one tool it gets beside Work IQ's: this agent's model as an
+/// MCP server here, a peer's agent through the peer, which passes its calls back here. An
+/// evidence run kept of it records the prompt as it was asked (see [`as_asked`]).
 pub(super) fn start_task_with(
     s: &AppState,
     body: TaskBody,
@@ -266,6 +268,7 @@ pub(super) fn start_task_with(
     asked: Option<super::chat::ChatAsk>,
     attached: Vec<crate::attachments::AttachedText>,
     earlier: Option<&crate::chats::context::Pack>,
+    recall: Option<crate::chats::recall::Recall>,
 ) -> Result<TaskView, ApiError> {
     if !body.attachments.is_empty() {
         return Err(bad_request(
@@ -464,6 +467,13 @@ pub(super) fn start_task_with(
     {
         asked_prompt = Some(std::mem::replace(&mut task.prompt, earlier.prompt.clone()));
     }
+    // Such a question reads its earlier turns with its recall tool, unless its runner can't use
+    // MCP servers (Codex): a peer's agent is asked to offer it.
+    let recall = recall.filter(|_| {
+        chat && task.provider != Provider::Codex
+            && matches!(route, Route::Peer(..) | Route::Local(_))
+    });
+    task.recall = recall.is_some() && matches!(route, Route::Peer(..));
     // Its attachments go in its prompt, to its runner only: a peer, or any member of a squad it
     // may move to, only what that peer may have (#1840).
     if !attached.is_empty() {
@@ -553,9 +563,20 @@ pub(super) fn start_task_with(
                         .question_only
                         .then(crate::factory::draft::EmptyFolder::new)
                         .transpose()?;
-                    let ctx = match &folder {
+                    let mut ctx = match &folder {
                         Some(folder) => TaskContext::new(Access::ReadOnly, folder.path()),
                         None => TaskContext::new(shared.info.access, shared.info.workspace.clone()),
+                    };
+                    // Its recall tool, closed when it ends.
+                    let _recall = match &recall {
+                        Some(recall) => {
+                            let (server, guard) =
+                                super::chat_recall::open(&shared, recall.clone()).await?;
+                            ctx.mcp
+                                .insert(crate::chats::recall::SERVER.to_owned(), server);
+                            Some(guard)
+                        }
+                        None => None,
                     };
                     if task.question_only {
                         crate::models::check_chat_selection(
@@ -578,7 +599,12 @@ pub(super) fn start_task_with(
                 }
             }
             Route::Peer(peer, name) => {
-                let delivered = deliver(&shared, id, peer, &task).await;
+                let delivered = match &recall {
+                    Some(recall) => {
+                        super::chat_recall::deliver(&shared, id, peer, &task, recall).await
+                    }
+                    None => deliver(&shared, id, peer, &task).await,
+                };
                 let task = as_asked(task, asked_prompt);
                 settle(&shared, &name, &task, delivered, started)
             }

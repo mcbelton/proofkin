@@ -17,6 +17,10 @@
 //! - **The working memory** ([`Conversation::pack_remembering`], #2065) gives the pinned items
 //!   and the summary: only its items each of whose cited messages the responder may see
 //!   ([`Recalled`]), as last saved; the turns after those it covers go whole.
+//! - **Recall** ([`Conversation::pack_recalling`], #2066, see [`super::recall`]) gives the
+//!   excerpts: passages of earlier turns the responder may see, found in the chats' search
+//!   index, each with its turn's number, never of a turn the pack gives whole, within a share
+//!   of the budget, each as external content.
 //! - **When the context is full** it goes down a ladder ([`Rung`]): older turns a summary
 //!   covers go as the summary; older turns still go out for room; when not even the latest
 //!   turn fits whole, its answer is cut; when nothing fits, the question goes alone. Notes in
@@ -62,6 +66,12 @@ const QUESTION: &str = "## The new question";
 const ASK: &str = "If the new question needs them, ask for what you need.";
 /// What the summary says before the working memory's items.
 const RECALLED: &str = "Noted from the earlier turns of this conversation:";
+/// What the excerpts say before the passages.
+const EXCERPTS: &str = "Passages of earlier turns that may bear on the new question, each with \
+                        its turn's number. Ask for a whole turn by its number if you need it.";
+/// Excerpts take at most this part of the room the pinned items and the summary leave: one in
+/// this many tokens.
+const EXCERPT_SHARE: u64 = 4;
 
 /// How many tokens the context of a question may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,11 +214,31 @@ impl Responder<'_> {
             }
         }
     }
+
+    /// Whether it may see a message whose turn's audience the chats' search index keeps as
+    /// `audience` (see [`super::index::Audience`]), as [`Responder::sees`] decides for the
+    /// turn: only a question with the answer it got, neither deleted.
+    pub(super) fn sees_indexed(&self, audience: &super::index::Audience) -> bool {
+        if !audience.answered {
+            return false;
+        }
+        let by = audience.responder.as_deref().unwrap_or_default();
+        match *self {
+            Self::Peer { key } => by == key,
+            Self::WorkIq { target, account } => {
+                by == target && audience.account.as_deref() == Some(account)
+            }
+            Self::Model { labels } => audience
+                .labels
+                .iter()
+                .all(|label| labels.allows_named(label)),
+        }
+    }
 }
 
 /// The sensitivity labels of what `message` holds: [`UNKNOWN`] for Microsoft 365 content
 /// without label information.
-fn labels_of(message: &Message) -> impl Iterator<Item = &str> {
+pub(super) fn labels_of(message: &Message) -> impl Iterator<Item = &str> {
     let unknown = (message.m365 && message.labels.is_empty()).then_some(UNKNOWN);
     message.labels.iter().map(String::as_str).chain(unknown)
 }
@@ -235,7 +265,7 @@ impl Voice {
     }
 
     /// The envelope's source of an answer `by` gave.
-    fn source(self, by: &str) -> String {
+    pub(super) fn source(self, by: &str) -> String {
         match self {
             Self::Model => format!("chat:{by}"),
             Self::Peer => "chat:your-answer".to_owned(),
@@ -376,11 +406,25 @@ pub enum Rung {
     QuestionOnly,
 }
 
-/// An item of a pack beside the turns: pinned, or an excerpt.
+/// An item of a pack beside the turns: pinned.
 #[derive(Debug, Clone, Copy)]
 pub struct Item<'a> {
     pub id: &'a str,
     pub text: &'a str,
+}
+
+/// A passage of an earlier turn recalled for a question (see [`super::recall`]): one chunk of
+/// one of its messages, as the chats' search index keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excerpt {
+    /// Its turn's number, as the pack numbers the turns its responder may see: from 1, oldest
+    /// first.
+    pub turn: usize,
+    /// Its message's id.
+    pub message: String,
+    /// It is from its turn's answer, not its question.
+    pub answer: bool,
+    pub text: String,
 }
 
 /// The summary of a conversation's older turns: what its working memory holds of them (see
@@ -395,19 +439,22 @@ pub struct Summary<'a> {
 }
 
 /// What a pack holds beside the turns. Pinned items and the summary come from the working
-/// memory (see [`Recalled`]); excerpts come with phase 4.
+/// memory (see [`Recalled`]); excerpts come from recall (see [`super::recall`]).
 #[derive(Debug, Clone, Default)]
 pub struct Extras<'a> {
     pub pinned: Vec<Item<'a>>,
     pub summary: Option<Summary<'a>>,
-    pub excerpts: Vec<Item<'a>>,
+    /// Passages of earlier turns, the best first: those of a turn the pack gives whole are
+    /// skipped.
+    pub excerpts: Vec<Excerpt>,
 }
 
 /// A conversation's working memory (see [`super::memory`]) as one responder may see it, ready
 /// for its pack: the items each of whose cited messages that responder may see, the others
 /// never. Its pinned items go as the pack's pinned items, the others as the summary of the
 /// turns it covers; the turns after them go whole. With no item the responder may see, it
-/// adds nothing, and the pack is as it is without a memory.
+/// adds nothing, and the pack is as it is without a memory. The passages recall found for
+/// the question go with it as the pack's excerpts ([`Recalled::with_excerpts`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Recalled {
     /// Its pinned items: each one's id, and what it says.
@@ -417,6 +464,7 @@ pub struct Recalled {
     summary: String,
     /// The place of the last message the memory covers.
     through: u64,
+    excerpts: Vec<Excerpt>,
 }
 
 impl Recalled {
@@ -461,6 +509,14 @@ impl Recalled {
         recalled
     }
 
+    /// It, with `excerpts`, the passages recall found for the question (see
+    /// [`super::recall::excerpts`]), the best first.
+    #[must_use]
+    pub fn with_excerpts(mut self, excerpts: Vec<Excerpt>) -> Self {
+        self.excerpts = excerpts;
+        self
+    }
+
     /// What it adds to a pack.
     pub fn extras(&self) -> Extras<'_> {
         Extras {
@@ -474,7 +530,7 @@ impl Recalled {
                 text: &self.summary,
                 through: self.through,
             }),
-            excerpts: Vec::new(),
+            excerpts: self.excerpts.clone(),
         }
     }
 }
@@ -566,6 +622,32 @@ impl Conversation {
         )
     }
 
+    /// [`Conversation::pack_remembering`], with the passages of its earlier turns that recall
+    /// finds for `question` in the chats' search index `index` as the pack's excerpts (#2066,
+    /// see [`super::recall`]): only those of messages `responder` may see, never of a turn the
+    /// pack gives whole, each with its turn's number.
+    pub fn pack_recalling(
+        &self,
+        responder: &Responder<'_>,
+        question: &str,
+        budget: Budget,
+        memory: Option<&Memory>,
+        index: &super::index::Index,
+    ) -> Pack {
+        let seen = self.seen_by(responder);
+        let excerpts = super::recall::recalled(index, self, responder, &seen, question, memory);
+        let recalled = memory
+            .map_or_else(Recalled::default, |memory| Recalled::of(memory, &seen))
+            .with_excerpts(excerpts);
+        pack(
+            &seen,
+            responder.voice(),
+            Some(question),
+            budget,
+            &recalled.extras(),
+        )
+    }
+
     /// What peer `responder` gets for `question` asked in it when the owner turned off carrying
     /// the turns it answered to its follow-ups (#2061): no turn. Each turn it could have seen
     /// is withheld for that ([`Why::FollowUpsOff`]), the others as [`Conversation::seen_by`]
@@ -614,13 +696,29 @@ fn cut_to(text: &str, tokens: u64) -> String {
     cut
 }
 
+/// Where the latest of `turns` that fit whole in `room` start, taking their room from it.
+fn latest_fitting(turns: &[Turn<'_>], room: &mut u64) -> usize {
+    let mut start = turns.len();
+    while let Some(turn) = start.checked_sub(1).map(|at| &turns[at]) {
+        let cost = turn.tokens + TURN_COST;
+        if cost > *room {
+            break;
+        }
+        *room -= cost;
+        start -= 1;
+    }
+    start
+}
+
 /// Packs what a responder may see (`seen`) with `question` within `budget`, in stable-prefix
 /// order: the rule for external content, `extras`' pinned items, summary and excerpts, the
-/// latest turns, then the question. Each part is given whole or left out, in that order, while
-/// room is left; then the latest turns, newest first, until one doesn't fit. When not even the
-/// latest fits, its answer is cut to the room left (when at least [`MIN_CUT`] tokens of it
-/// fit), else the question goes alone. Turns are numbered from 1, oldest first, among those
-/// the responder may see: the notes name them by those numbers.
+/// latest turns, then the question. Pinned items and the summary are each given whole or left
+/// out, in that order, while room is left. Then the excerpts, within a [`EXCERPT_SHARE`] part
+/// of the room left, skipping those of the turns that would go whole; then the latest turns,
+/// newest first, until one doesn't fit. When not even the latest fits, its answer is cut to
+/// the room left (when at least [`MIN_CUT`] tokens of it fit), else the question goes alone.
+/// Turns are numbered from 1, oldest first, among those the responder may see: the notes and
+/// the excerpts name them by those numbers.
 pub fn pack(
     seen: &Seen<'_>,
     voice: Voice,
@@ -664,12 +762,6 @@ pub fn pack(
     let summary = extras
         .summary
         .filter(|summary| fits(Part::Summary, summary.ids.to_vec(), summary.text, &mut room));
-    let excerpts: Vec<&Item> = extras
-        .excerpts
-        .iter()
-        .filter(|item| fits(Part::Excerpt, ids(&[item.id]), item.text, &mut room))
-        .collect();
-    let left_items = withheld.len() - seen.withheld.len();
 
     // The turns the summary covers go as it; the latest of the others whole, while they fit.
     let summarized = summary.map_or(0, |summary| {
@@ -679,15 +771,45 @@ pub fn pack(
             .count()
     });
     let open = &seen.turns[summarized..];
-    let mut start = open.len();
-    while let Some(turn) = start.checked_sub(1).map(|at| &open[at]) {
-        let cost = turn.tokens + TURN_COST;
-        if cost > room {
-            break;
+    // Excerpts go first, within a share of the room, only of turns that wouldn't go whole: the
+    // turns that then go whole, in the room they leave, are among those, so no turn goes twice.
+    let whole: HashSet<&str> = {
+        let mut dry = room;
+        let start = latest_fitting(open, &mut dry);
+        // A latest turn too long to go whole goes cut.
+        let from = if start == open.len() {
+            start.saturating_sub(1)
+        } else {
+            start
+        };
+        open[from..]
+            .iter()
+            .flat_map(|turn| turn.ids)
+            .filter(|id| !id.is_empty())
+            .collect()
+    };
+    let mut share = room / EXCERPT_SHARE;
+    let mut excerpts = Vec::new();
+    // A passage that doesn't fit is dropped: its turn is recorded as the pack gives it.
+    for excerpt in &extras.excerpts {
+        if whole.contains(excerpt.message.as_str()) {
+            continue;
         }
-        room -= cost;
-        start -= 1;
+        let cost = estimate_tokens(&excerpt.text) + TURN_COST;
+        if cost <= share {
+            share -= cost;
+            room -= cost;
+            used.push(Used {
+                part: Part::Excerpt,
+                ids: vec![excerpt.message.clone()],
+                tokens: cost,
+                cut: false,
+            });
+            excerpts.push(excerpt);
+        }
     }
+    let left_items = withheld.len() - seen.withheld.len();
+    let mut start = latest_fitting(open, &mut room);
     let mut cut = None;
     if let Some(latest) = open.last().filter(|_| start == open.len()) {
         let asked = estimate_tokens(latest.question) + TURN_COST;
@@ -699,28 +821,29 @@ pub fn pack(
     let given = &open[start..];
 
     let mut notes = Vec::new();
-    let rung = if !seen.turns.is_empty() && given.is_empty() && summary.is_none() {
-        notes.push(format!(
-            "The {} earlier {} of this conversation {} left out: no room was left for them \
+    let rung =
+        if !seen.turns.is_empty() && given.is_empty() && summary.is_none() && excerpts.is_empty() {
+            notes.push(format!(
+                "The {} earlier {} of this conversation {} left out: no room was left for them \
              beside the question. {ASK}",
-            seen.turns.len(),
-            if seen.turns.len() == 1 {
-                "turn"
-            } else {
-                "turns"
-            },
-            if seen.turns.len() == 1 { "was" } else { "were" },
-        ));
-        Rung::QuestionOnly
-    } else if cut.is_some() {
-        Rung::Cut
-    } else if start > 0 {
-        Rung::LeftOut
-    } else if summarized > 0 {
-        Rung::Summarized
-    } else {
-        Rung::Whole
-    };
+                seen.turns.len(),
+                if seen.turns.len() == 1 {
+                    "turn"
+                } else {
+                    "turns"
+                },
+                if seen.turns.len() == 1 { "was" } else { "were" },
+            ));
+            Rung::QuestionOnly
+        } else if cut.is_some() {
+            Rung::Cut
+        } else if start > 0 {
+            Rung::LeftOut
+        } else if summarized > 0 {
+            Rung::Summarized
+        } else {
+            Rung::Whole
+        };
     for turn in &seen.turns[..summarized] {
         withheld.push(Left {
             part: Part::Turn,
@@ -795,7 +918,7 @@ pub fn pack(
     }
     if left_items > 0 {
         notes.push(format!(
-            "Pinned items or excerpts were left out for room: {left_items} of them."
+            "Pinned items or the summary were left out for room: {left_items} of them."
         ));
     }
 
@@ -819,10 +942,17 @@ pub fn pack(
     if !excerpts.is_empty() {
         let items: Vec<String> = excerpts
             .iter()
-            .map(|item| boundary::wrap("chat:excerpt", item.text))
+            .map(|excerpt| {
+                format!(
+                    "From turn {}'s {}:\n{}",
+                    excerpt.turn,
+                    if excerpt.answer { "answer" } else { "question" },
+                    boundary::wrap("chat:excerpt", &excerpt.text)
+                )
+            })
             .collect();
         sections.push(format!(
-            "## Excerpts from this conversation\n\n{}",
+            "## Excerpts from this conversation\n\n{EXCERPTS}\n\n{}",
             items.join("\n\n")
         ));
     }
@@ -1435,9 +1565,11 @@ mod tests {
                 text: "Turns 1 and 2: tabs.",
                 through: 3,
             }),
-            excerpts: vec![Item {
-                id: "ex-1",
-                text: "Excerpt: spaces.",
+            excerpts: vec![Excerpt {
+                turn: 1,
+                message: c.messages[1].id.clone(),
+                answer: true,
+                text: "Excerpt: spaces.".to_owned(),
             }],
         };
         let summarized = packed(budget(10_000), &extras);
