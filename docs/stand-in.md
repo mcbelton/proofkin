@@ -11,7 +11,8 @@ A **stand-in** is a personal AI assistant that answers for you in Microsoft Team
 away, from knowledge you chose to share. People message or @mention you as usual; your stand-in
 replies in the same chat, always labeled as an AI acting for you, or tells them their question
 is saved for you. When you're back, a digest shows every question, what it answered and from
-which sources, and what's waiting for you.
+which sources, how it did in each place, the questions no source covered, and what's waiting
+for you.
 
 Each person runs their own stand-in on their own Proofkin agent, with their own Microsoft 365
 sign-in, so anyone who messages a person with a stand-in gets that person's stand-in.
@@ -79,7 +80,7 @@ items left open. Each decision is described where it applies on this page.
 | Posting and the tenant | Replies need the tenant's Work IQ to allow `do_action` and `create_entity` (and `call_function` for channel deltas). A refused post (HTTP 403) turns replies off. `standin teams replies on` governs posting, not `proofkin workiq changes`. |
 | Evals before Teams | Turning on Teams replies needs a stand-in agent release that passed its evals. `standin ask`, the try-it box and peers don't need one. |
 | Mentions in channel thread replies | For each root message the channel delta returns, the stand-in also reads the replies after the checkpoint and finds mentions there. |
-| The digest's delivery | By mail to the owner's own address, the full detail. In a Teams chat, which may have other members, only the counts and a pointer to the web UI. |
+| The digest's delivery | By mail to the owner's own address, the full detail. In a Teams chat, which may have other members, only the counts and a pointer to the web UI: never a question's text, an asker, a place or a subject. |
 | Checkpoints | IDs and times only. Kept while the stand-in is on, and deleted when it is turned off. |
 | The owner's own status message | The stand-in sets its message only when the owner has none, and never replaces or clears the owner's. |
 
@@ -429,8 +430,12 @@ is still its own. The owner gets a digest, built from the log alone, without the
 - in the web UI, and with `proofkin standin digest`;
 - and by mail or Teams, through the existing
   [sign-off notice setting](../README.md#sign-off-notices-in-teams-or-mail). By mail, to the
-  owner's own address, it has the full detail. In a Teams chat, which may have other members,
-  it has only the counts and a pointer to the web UI.
+  owner's own address, it has the full detail, with the places and the knowledge gaps below.
+  In a Teams chat, which may have other members, it has only the counts and a pointer to the
+  web UI: the questions by decision, how many messages wait, how many messages taken had no
+  source, and how many posts failed, times the agent wasn't running and days the budget was
+  spent. It never has a question's text, an asker, a place's name or a knowledge gap's
+  subject.
 
 The agent watches for the end of an away period once a minute while it runs
 ([#840](https://github.com/mcbelton/proofkin/issues/840)). An away period starts when the
@@ -440,6 +445,14 @@ return counts only on a fresh read of the automatic replies, not one too old to 
 the machine slept. The digest of the period holds:
 
 - the questions counted by decision (answered, taken messages, skipped);
+- a section for each place: each chat, team and channel the owner lists now, in their order
+  (chats, teams, then channels), with its status now (practice, live or paused), and one for
+  everywhere else (1:1 chats, chats not listed and peers) when questions came from there. Each
+  counts the questions asked there: answered (where it practices, those it would have
+  answered), with the share of them answered, taken as messages, stayed quiet (off the place's
+  subject, set to stay quiet), skipped, and the clarifying questions asked when there were
+  any; or says it had no questions. A question in a watched channel counts for its channel,
+  else for its team ([#1848](https://github.com/mcbelton/proofkin/issues/1848));
 - each answered question: who asked, a gist of the question (one line, at most 120
   characters, secrets redacted), the topic and the sources, whether the reply was only a dry
   run, its confidence score with each signal's points, and the owner's right or wrong mark on
@@ -447,12 +460,33 @@ the machine slept. The digest of the period holds:
   [Marking answers right or wrong](#marking-answers-right-or-wrong));
 - each taken message from the period that still waits in the queue, and whether the
   stand-in's draft answer to it waits for the owner;
+- the knowledge gaps: the messages taken because no source covered them (the stand-in had no
+  topics, none of the topics it answers from there covered the question, or the knowledge of
+  the topic it was routed to didn't), grouped by subject without the model, by the words the
+  questions share, the largest group first. Each group has its count ("2 questions about
+  ingestion lag had no source"), the topic most of its questions were routed to, and its
+  questions, each with who asked, when, its gist and whether it still waits. `proofkin
+  standin digest` gives the commands that fill a gap: `proofkin standin source add <topic>`,
+  and `proofkin standin queue answer <id> --text <answer> --save-to <topic>`. On the web UI's
+  **Stand-in** card, each group has:
+  - **Add a source…**, which opens **Set up…** on **Topics**, editing the group's topic (else
+    the first one) with its sources shown, **A Microsoft 365 search** picked and the group's
+    subject as its words, to change before **Add search**. With no topics, it opens the form
+    that adds one.
+  - **Answer and save as FAQ…**, which asks for one answer and a topic (the group's, at
+    first). It saves the answer once to that topic as an FAQ entry, records it on each of the
+    group's questions that still wait and marks them done, and sends nothing to the askers.
+    The button can't be pressed when none of the group's questions waits or there are no
+    topics ([#1848](https://github.com/mcbelton/proofkin/issues/1848));
 - the replies whose post failed (never retried);
 - the times the agent wasn't running when polls were due (its machine off or asleep), from the
   poll times (see [What `proofkin standin show` says](#what-proofkin-standin-show-says)),
   and a poll overdue now;
 - the days the stand-in's Work IQ budget was spent (from the audit file's refused stand-in
   calls).
+
+Questions logged before the log kept why a message was taken, or that a question was off a
+place's subject, aren't in the knowledge gaps, and count as skipped rather than stayed quiet.
 
 It is sent at most once through the sign-off notice setting, as the profile is saved then: the
 mail's subject has only the counts. The agent saves the attempt before sending; if that save

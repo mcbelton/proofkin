@@ -31,7 +31,10 @@
 // each place's eval cases (/api/standin/evals). Where it listens also learns from a place
 // (#1844, /api/standin/learn): it starts a run on a chat, team or channel listed, shows its
 // progress with Stop and why it ended, and approves, edits or rejects the FAQ entries it
-// drafted, the approved ones joining the topic picked. It also sets your
+// drafted, the approved ones joining the topic picked. The digest (#1848) has a section per
+// place with its status and what the stand-in decided there, and its knowledge gaps grouped by
+// subject, each with Add a source… (Set up… › Topics, on the topic's sources) and Answer and
+// save as FAQ… (/api/standin/digest/gaps/answer). It also sets your
 // name in Settings › This agent › Your name, through /api/profile/name. Uses app.js helpers:
 // $, el, api, toast, stamp, confirmDialog, externalLink, providerLabel, wholeWords,
 // attachLimits, imageBase64 and openKbImport.
@@ -3456,9 +3459,102 @@ function standinDigestDelivery(data) {
   return el("p", { class: "muted small", text: `${kind} from ${stamp(last.from)} to ${stamp(last.to)} ${where}.` });
 }
 
-/// The digest of the owner's time away: counts by decision, what was answered, the messages
-/// that still wait, failed posts, the times the agent wasn't running and the days the
-/// stand-in's Work IQ budget was spent. Where it goes shows below it.
+// A place's status now as the digest's section shows it, by its badge's class.
+const STANDIN_DIGEST_STATUS = { practice: "badge neutral", live: "badge ok", paused: "badge warn" };
+
+/// A place's section of the digest (`place`, as /api/standin/digest gives it): the place, its
+/// status now (practice, live or paused; none for everywhere else), and the questions asked
+/// there, answered (with the share answered), taken as messages, stayed quiet and skipped.
+function standinDigestPlace(place) {
+  const c = place.counts;
+  const clarified = c.clarified
+    ? `, ${c.clarified} ${c.clarified === 1 ? "clarifying question" : "clarifying questions"} asked` : "";
+  const counts = c.asked
+    ? `${c.asked} ${c.asked === 1 ? "question" : "questions"}: ${c.answered} answered (${place.share}%), ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.quiet} stayed quiet, ${c.skipped} skipped${clarified}.`
+    : "No questions.";
+  return el("li", { class: "standin-entry standin-digest-place" },
+    el("div", { class: "standin-entry-head" },
+      el("span", {}, ...wholeWords(standinCap(place.name))),
+      place.status ? el("span", {
+        class: STANDIN_DIGEST_STATUS[place.status] ?? "badge neutral",
+        text: STANDIN_PLACE_STATUS[place.status] ?? place.status,
+      }) : null),
+    el("p", { class: "small", text: counts }));
+}
+
+/// The topic a knowledge gap's Add a source… and Answer and save as FAQ… start from: the one
+/// most of its questions were routed to while the stand-in has it, else its first topic; none
+/// without topics.
+function standinGapTopic(gap) {
+  const names = (standinState.info?.topics ?? []).map((t) => t.name);
+  return names.includes(gap.topic) ? gap.topic : names[0] ?? null;
+}
+
+/// The knowledge gaps of the digest: for each subject, how many questions had no source, the
+/// topic they were routed to, each question with whether it still waits, then Add a source…
+/// and Answer and save as FAQ… (off while none of them waits, or the stand-in has no topics).
+function standinDigestGaps(gaps) {
+  if (!gaps.length) return [];
+  const topics = standinState.info?.topics ?? [];
+  const items = gaps.map((gap, index) => {
+    const id = `standin-gap-${index}`;
+    const target = standinGapTopic(gap);
+    const waits = gap.waiting.length;
+    const hint = [];
+    hint.push(target ? `Add a source… opens the sources of the topic ${target}.`
+      : "The stand-in has no topics yet: Add a source… opens Topics to add one first.");
+    if (!waits) hint.push("None of these questions waits for you now.");
+    else if (target) hint.push(`Answer and save as FAQ… saves one answer to a topic and marks the ${waits === 1 ? "question that waits" : `${waits} questions that wait`} done, sending nothing to the askers.`);
+    const source = el("button", {
+      type: "button", class: "btn small standin-gap-source", id: `${id}-source`, "data-icon": "add",
+      "aria-describedby": `${id}-hint`, text: "Add a source…",
+    });
+    source.addEventListener("click", () => standinGapSource(gap, source));
+    const answer = el("button", {
+      type: "button", class: "btn small standin-gap-answer", id: `${id}-answer`, "data-icon": "book",
+      "aria-describedby": `${id}-hint`, disabled: !waits || !topics.length, text: "Answer and save as FAQ…",
+    });
+    answer.addEventListener("click", () => openStandinGapAnswer(gap, answer));
+    return el("li", { class: "standin-entry standin-digest-gap", "data-subject": gap.subject },
+      el("div", { class: "standin-entry-head" }, ...wholeWords(standinCap(gap.shown))),
+      gap.topic ? el("p", { class: "muted small" }, ...wholeWords(`Routed to the topic ${gap.topic}`)) : null,
+      el("ul", { class: "plain-list small standin-gap-questions" }, ...gap.questions.map((q) =>
+        el("li", { "data-id": q.id },
+          el("span", { class: "muted", text: `${standinAsker(q)}, ${stamp(q.at)}: ` }), q.gist,
+          el("span", { class: "muted", text: q.waiting ? " (waits for you)" : " (no longer waits)" })))),
+      el("p", { class: "muted small", id: `${id}-hint` }, ...wholeWords(hint.join(" "))),
+      el("div", { class: "standin-entry-actions" }, source, answer));
+  });
+  return [
+    el("h4", { text: "Knowledge gaps: messages taken because no source covered them" }),
+    el("ul", { class: "list standin-entries standin-digest-gaps", role: "list" }, ...items),
+  ];
+}
+
+/// A knowledge gap's Add a source…: opens Set up… on Topics, changing the topic `gap` was
+/// routed to (else the first), with A Microsoft 365 search picked and its subject as the
+/// search's words, focus on them to change before Add search; at the most sources a topic has,
+/// focus on the topic. Without topics, focus on the form that adds one. Closing it gives focus
+/// back to `button`.
+async function standinGapSource(gap, button) {
+  await openStandin("topics", button.id);
+  if (!$("#standin-dialog").open) return;
+  const target = standinGapTopic(gap);
+  if (!target) {
+    $("#standin-topic-name").focus();
+    return;
+  }
+  standinEditTopic(target);
+  standinCheck("standin-source-kind", "search");
+  standinShowSourceKind();
+  $("#standin-source-query").value = gap.subject;
+  ($("#standin-source-add").disabled ? $("#standin-topic-about") : $("#standin-source-query")).focus();
+}
+
+/// The digest of the owner's time away: counts by decision, how it did in each place, what
+/// was answered, the messages that still wait, the knowledge gaps, failed posts, the times the
+/// agent wasn't running and the days the stand-in's Work IQ budget was spent. Where it goes
+/// shows below it.
 function renderStandinDigest() {
   const data = standinState.digest;
   if (!data) return;
@@ -3477,8 +3573,10 @@ function renderStandinDigest() {
         ? `${total} ${total === 1 ? "question" : "questions"}: ${c.answered} answered, ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.skipped} skipped${asked}. ${digest.waiting.length} still ${digest.waiting.length === 1 ? "waits" : "wait"} for you.`
         : "No questions.",
     }));
+    parts.push(...standinDigestList("By place", (digest.places ?? []).map(standinDigestPlace)));
     parts.push(...standinDigestList("Answered", digest.answered.map((item) => standinDigestItem(item, null, true))));
     parts.push(...standinDigestList("Taken messages that still wait for you", digest.waiting.map((item) => standinDigestItem(item))));
+    parts.push(...standinDigestGaps(digest.gaps ?? []));
     parts.push(...standinDigestList("Replies whose post failed (never retried)", digest.failed.map((item) =>
       standinDigestItem(item, `Failed ${stamp(item.failed_at)}: ${item.error}`))));
     parts.push(...standinDigestList("Reactions to questions that mention you", (digest.reactions ?? []).map((item) =>
@@ -3803,6 +3901,85 @@ function standinAnswerOpener() {
   return document.querySelector(`#standin-queue li[data-id="${CSS.escape(entry.id)}"] .standin-answer`);
 }
 
+// ---------- answering a knowledge gap of the digest (#1848) ----------
+
+// The control each field the server names in a gap's answer's error belongs to; `ids` (a
+// question that no longer waits) shows under the form.
+const STANDIN_GAP_FIELDS = { text: "standin-gap-text", topic: "standin-gap-topic" };
+
+// The gap the dialog answers and the button that opened it, so focus goes back to that gap
+// once the dialog closes.
+const standinGapAnswering = { gap: null, opener: null };
+
+/// The `.button` of the digest's gap about `subject`, as the digest shows now.
+function standinGapButton(subject, button) {
+  const gap = [...document.querySelectorAll("#standin-digest li.standin-digest-gap")]
+    .find((li) => li.dataset.subject === subject);
+  return gap?.querySelector(button) ?? null;
+}
+
+/// Opens Answer and save as FAQ for the knowledge gap `gap`, from `opener`: what it is, the
+/// questions that still wait, an empty answer, and the topics to save to, the one its
+/// questions were routed to first.
+function openStandinGapAnswer(gap, opener) {
+  standinGapAnswering.gap = gap;
+  standinGapAnswering.opener = opener;
+  const form = $("#standin-gap-form");
+  standinClearErrors(form);
+  $("#standin-gap-error").textContent = "";
+  standinWords($("#standin-gap-shown"), `${standinCap(gap.shown)}. The ${gap.waiting.length === 1 ? "one that waits" : `${gap.waiting.length} that wait`} for you:`);
+  $("#standin-gap-questions").replaceChildren(...gap.questions.filter((q) => q.waiting).map((q) =>
+    el("li", { "data-id": q.id }, el("span", { class: "muted", text: `${standinAsker(q)}, ${stamp(q.at)}: ` }), q.gist)));
+  $("#standin-gap-text").value = "";
+  const topics = (standinState.info?.topics ?? []).map((t) => t.name);
+  $("#standin-gap-topic").replaceChildren(...topics.map((name) => el("option", { value: name, text: name })));
+  const first = standinGapTopic(gap);
+  if (first) $("#standin-gap-topic").value = first;
+  $("#standin-gap-dialog").showModal();
+  $("#standin-gap-text").focus();
+}
+
+/// Saves one answer to the waiting questions of the gap as an FAQ entry of the topic picked,
+/// marking each done; nothing is sent to the askers. Errors show by the field the server
+/// names, keeping what was typed. Then the queue, the log and the digest show as they are now.
+async function standinGapAnswer() {
+  const gap = standinGapAnswering.gap;
+  if (!gap) return;
+  const form = $("#standin-gap-form");
+  standinClearErrors(form);
+  $("#standin-gap-error").textContent = "";
+  const body = { ids: gap.waiting, text: $("#standin-gap-text").value, topic: $("#standin-gap-topic").value };
+  let answer;
+  try {
+    answer = await standinBusy($("#standin-gap-submit"), "Saving…", () =>
+      api("/api/standin/digest/gaps/answer", { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    standinShowError(form, err, "#standin-gap-error", STANDIN_GAP_FIELDS);
+    if (!STANDIN_GAP_FIELDS[err.body?.field]) $("#standin-gap-submit").focus();
+    return;
+  }
+  standinState.queue = answer.queue;
+  for (const entry of answer.answered) standinLogReplace(entry);
+  renderStandinQueue();
+  renderStandinLog();
+  // The digest again: the gap's questions no longer wait.
+  await loadStandinLog();
+  $("#standin-gap-dialog").close();
+  const n = answer.answered.length;
+  toast(`Saved your answer to the topic ${body.topic} as an FAQ entry and marked ${n} ${n === 1 ? "question" : "questions"} done`);
+}
+
+/// Where focus goes once Answer and save as FAQ closes: back to its Answer button while it
+/// can be pressed, else that gap's Add a source…, else the queue.
+function standinGapAfter() {
+  const { gap, opener } = standinGapAnswering;
+  if (opener?.isConnected && !opener.disabled) return opener;
+  if (!gap) return $("#standin-queue");
+  const answer = standinGapButton(gap.subject, ".standin-gap-answer");
+  if (answer && !answer.disabled) return answer;
+  return standinGapButton(gap.subject, ".standin-gap-source") ?? $("#standin-queue");
+}
+
 // ---------- the stand-in's drafts in the queue ----------
 
 // The control each field the server names in an error about a draft belongs to.
@@ -4105,6 +4282,14 @@ async function standinToggle() {
     standinAnswering.entry = null;
     standinAnswering.opener = null;
     standinAnswering.after = null;
+  });
+  const gapAnswering = $("#standin-gap-dialog");
+  $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());
+  submit("#standin-gap-form", standinGapAnswer);
+  gapAnswering.addEventListener("close", () => {
+    standinGapAfter().focus();
+    standinGapAnswering.gap = null;
+    standinGapAnswering.opener = null;
   });
   const drafting = $("#standin-draft-dialog");
   $("#standin-draft-cancel").addEventListener("click", () => drafting.close());

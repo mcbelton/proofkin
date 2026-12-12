@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STAND-DIGEST-PLACES-GAPS-UI",
+      "area": "stand-in",
+      "claim": "The web UI's Stand-in card shows the digest's section per place and its knowledge gaps (#1848, ui/standin.js). By place lists each place alice lists, in her order, with its status now as a badge (practice, live or paused) and the questions asked there: answered with the share answered, taken as messages, stayed quiet and skipped, or 'No questions.'; questions from anywhere else show in one section for everywhere else, without a status. Knowledge gaps lists one group per subject with its count ('2 questions about ingestion lag EU cluster had no source'), the topic its questions were routed to and each question with who asked, when, its gist and whether it still waits. Add a source… opens Set up… on Topics changing that topic, its sources shown with A Microsoft 365 search picked and the gap's subject as the search's words, focus on them, and closing it gives focus back. Answer and save as FAQ… opens a dialog, guarded like the page's others, with the gap, the questions that wait, an empty answer and the topics, the routed one picked; an empty answer is refused next to the field in the server's words, keeping the dialog open; Cancel gives focus back; Save as FAQ, busy while it sends, posts the waiting IDs, the answer and the topic once to /api/standin/digest/gaps/answer, closes, takes the questions out of the queue, shows them no longer waiting with Answer and save as FAQ… off, focus on Add a source…, and the knowledge gets one FAQ entry. The card and the dialog pass the accessibility audit.",
+      "tests": [
+        "ui::the_standin_digest_shows_each_place_and_its_knowledge_gaps_and_answers_a_gap"
+      ]
+    }
+  ]
+}

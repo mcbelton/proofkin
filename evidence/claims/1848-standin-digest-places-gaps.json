@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "STAND-DIGEST-PLACES-GAPS",
+      "area": "stand-in",
+      "claim": "The stand-in's digest has a section per place and its knowledge gaps (#1848, src/standin/digest/places.rs and gaps.rs), counted from the stand-in's log for the period without the model. Each chat, team and channel the owner lists has a section, in the order listed, with its status now (practice, live or paused), even without a question; a watched channel's question counts in its channel when listed on its own, else in its team; questions anywhere else (1:1 chats, chats not listed, peers) count in one section for everywhere else. Each section counts the questions asked there and how many were answered, taken as messages, stayed quiet (off the place's subject, which the log now keeps), skipped otherwise and clarified, with the share answered in percent, and together the sections count every question of the period. The messages taken because no source covered them (no topics, no topic covering the question, or the routed topic's knowledge not covering it, which the log now keeps) are grouped by subject without the model: a question joins a group whose first question shares two of its words, or its only word, ignoring the words questions ask with, filler, the owner's names, case and plurals, so similar questions share a group and a single shared word doesn't; each group has its subject, the topic most of them were routed to, its count ('3 questions about ingestion lag had no source') and its questions, oldest first, with whether each still waits. GET /api/standin/digest gives places and gaps; POST /api/standin/digest/gaps/answer with {ids, text, topic} answers a gap's waiting questions with one answer saved once as an FAQ entry for the oldest to the topic's knowledge, marks each done with the answer recorded and sends nothing, refusing no IDs, a question that doesn't wait, an empty answer, an unknown topic or field, naming the field and changing nothing. In a Teams chat the digest keeps counts only, adding how many messages taken had no source, and holds no question text, subject, place name or asker; the mail and the web UI have the detail.",
+      "tests": [
+        "lib::standin::digest::places::the_per_place_counts_match_the_log",
+        "lib::standin::digest::gaps::gaps_group_similar_questions",
+        "lib::standin::digest::gaps::one_answer_to_a_gap_is_saved_once_and_marks_its_questions_done",
+        "lib::standin::digest::in_a_teams_chat_the_digest_has_only_the_counts",
+        "ui::the_standin_api_answers_a_knowledge_gaps_questions_with_one_faq_entry"
+      ]
+    }
+  ]
+}

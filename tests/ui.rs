@@ -28168,6 +28168,8 @@ fn standin_logged(profile: &Profile) -> u64 {
         writing: None,
         reaction: None,
         practice: None,
+        off_subject: None,
+        lacking: None,
     };
     let entries = [
         Entry {
@@ -28299,6 +28301,8 @@ fn standin_suggested(profile: &Profile) {
             dismissed: None,
         }),
         practice: None,
+        off_subject: None,
+        lacking: None,
     };
     let answered = Entry {
         id: "a7a7a7a7".into(),
@@ -28893,6 +28897,98 @@ async fn the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_s
     assert_eq!(saved["queue"], json!([]));
     assert!(knowledge().contains("## FAQ: Who owns the billing service?\n\nThe billing team"));
     assert_eq!(actions().len(), 1, "saving alone sends nothing");
+    agent.shutdown().await;
+}
+
+/// The web UI answers the questions of a knowledge gap of the digest at once, for the owner's
+/// page only (401 without the access token): one answer, saved once to the topic's knowledge
+/// as an FAQ entry for the oldest question, marks each done with the answer recorded, and
+/// sends nothing. Refused, naming the field and changing nothing: no question IDs, a question
+/// that doesn't wait, an empty answer, a topic the stand-in doesn't have, and an unknown
+/// field.
+#[tokio::test]
+async fn the_standin_api_answers_a_knowledge_gaps_questions_with_one_faq_entry() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, cli_state) = standin_workiq_actions(&profile);
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    standin_logged(&profile);
+    let knowledge = || {
+        let kb = profile.knowledge();
+        kb.read_if_exists("payments-release").unwrap().unwrap()
+    };
+    let answer = "The billing team does, Dana leads it.";
+    let ids = json!(["b2b2b2b2", "c3c3c3c3"]);
+    let both = json!({ "ids": ids, "text": answer, "topic": "payments-release" });
+    let path = "/api/standin/digest/gaps/answer";
+    let unauthorized = call_ui(port, None, "POST", path, both.clone()).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+
+    let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+    let kb_before = knowledge();
+    for (body, field, why) in [
+        (
+            json!({ "text": answer, "topic": "payments-release" }),
+            "ids",
+            "list of the gap's question IDs",
+        ),
+        (
+            json!({ "ids": ["b2b2b2b2", "a1a1a1a1"], "text": answer, "topic": "payments-release" }),
+            "ids",
+            "the stand-in decided answer",
+        ),
+        (
+            json!({ "ids": ids, "text": " ", "topic": "payments-release" }),
+            "text",
+            "write your answer",
+        ),
+        (
+            json!({ "ids": ids, "text": answer, "topic": "billing" }),
+            "topic",
+            "no topic",
+        ),
+        (
+            json!({ "ids": ids, "text": answer, "send": true }),
+            "answer.send",
+            "no field 'send'",
+        ),
+    ] {
+        let refused = standin_call(port, &token, "POST", path, body, 400).await;
+        assert_eq!(refused["field"], field, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(why), "{why:?} isn't in {error:?}");
+    }
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        log_before,
+        "a refused answer changed the log"
+    );
+    assert_eq!(knowledge(), kb_before);
+
+    let answered = standin_call(port, &token, "POST", path, both, 200).await;
+    let entries = answered["answered"].as_array().unwrap();
+    let answered_ids: Vec<&str> = entries.iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(answered_ids, ["c3c3c3c3", "b2b2b2b2"], "oldest first");
+    for entry in entries {
+        assert_eq!(entry["waits"], false, "{entry}");
+        let logged = &entry["answers"][0];
+        assert_eq!(logged["text"], answer);
+        assert_eq!(logged.get("sent"), None);
+        assert_eq!(
+            logged["saved"],
+            json!({ "topic": "payments-release", "knowledge": "payments-release" })
+        );
+    }
+    assert_eq!(answered["queue"], json!([]));
+    let after = knowledge();
+    assert_eq!(after.matches("## FAQ:").count(), 1, "{after}");
+    assert!(after.contains(&format!(
+        "## FAQ: Who owns the billing service?\n\n{answer}"
+    )));
+    assert_eq!(standin_actions(cli_state.path()), Vec::<Value>::new());
     agent.shutdown().await;
 }
 
@@ -29967,6 +30063,139 @@ async fn the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_update
         .map(|entry| entry.id)
         .collect();
     assert!(waiting.is_empty(), "the page marked both done: {waiting:?}");
+    agent.shutdown().await;
+}
+
+/// The Stand-in card's digest (tests/standin.test.cjs `digest`, #1848) shows a section per
+/// place alice lists, in her order, with its status now (practice, live or paused) and the
+/// questions asked there: answered with the share answered, taken as messages, stayed quiet
+/// and skipped, or that none were. Its knowledge gaps show one group per subject with its
+/// count, the topic its questions were routed to and each question with whether it waits.
+/// Add a source… opens Set up… on that topic's sources, its subject ready as a search's words.
+/// Answer and save as FAQ… refuses an empty answer by its field in the server's words, then
+/// saves one answer once as an FAQ entry of the topic, marks the questions done and shows
+/// them so; the card and its dialog pass the accessibility audit.
+#[tokio::test]
+async fn the_standin_digest_shows_each_place_and_its_knowledge_gaps_and_answers_a_gap() {
+    use proofkin::standin::away::{self, LastRead, Replies};
+    use proofkin::standin::listening::{ChatType, ListenedChat, OffSubject, PlaceStatus};
+    use proofkin::standin::log::{Entry, Who};
+    use proofkin::standin::{Decision, Lacking, StandIn};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, &token, "PUT", pay, topic, 200).await;
+    let now = standin_logged(&profile);
+
+    // Three more questions of the last hours, taken from b2b2b2b2, Megan's taken message in
+    // Design review.
+    let path = profile.standin_log_path();
+    let mut log = std::fs::read_to_string(&path).unwrap();
+    let taken: Entry = log
+        .lines()
+        .map(|line| serde_json::from_str::<Entry>(line).unwrap())
+        .find(|entry| entry.id == "b2b2b2b2")
+        .unwrap();
+    let entries = [
+        Entry {
+            id: "f1f1f1f1".into(),
+            at: now - 90 * 60,
+            question_id: Some("1700000000011".into()),
+            question: "How do I fix the ingestion lag on the EU cluster?".into(),
+            reasons: Vec::new(),
+            topic: Some("payments-release".into()),
+            lacking: Some(Lacking::Knowledge),
+            ..taken.clone()
+        },
+        Entry {
+            id: "f2f2f2f2".into(),
+            at: now - 30 * 60,
+            asker: Who {
+                id: "adele@contoso.com".into(),
+                name: "Adele Vance".into(),
+            },
+            chat: "19:payments@thread.v2".into(),
+            question_id: Some("1700000000012".into()),
+            question: "Why is the ingestion lag so high on the EU cluster?".into(),
+            reasons: Vec::new(),
+            lacking: Some(Lacking::Topic),
+            ..taken.clone()
+        },
+        Entry {
+            id: "f3f3f3f3".into(),
+            at: now - 20 * 60,
+            question_id: Some("1700000000013".into()),
+            question: "Anyone up for a game of table tennis?".into(),
+            decision: Decision::Skip,
+            reasons: Vec::new(),
+            reply: None,
+            off_subject: Some(OffSubject::StayQuiet),
+            ..taken
+        },
+    ];
+    for entry in &entries {
+        log.push_str(&serde_json::to_string(entry).unwrap());
+        log.push('\n');
+    }
+    std::fs::write(&path, log).unwrap();
+
+    // Away for four hours, with the stand-in on, listing three chats.
+    let at = i64::try_from(now).unwrap();
+    let read = away::State {
+        read: Some(LastRead {
+            at: at - 60,
+            replies: Replies::Scheduled {
+                start: at - 4 * 3600,
+                end: at + 2 * 86_400,
+            },
+        }),
+        failing: None,
+    };
+    read.save(&away::path(&profile)).unwrap();
+    let on = json!({ "enabled": true });
+    standin_call(port, &token, "PUT", "/api/standin", on, 200).await;
+    let mut standin = StandIn::load(&profile.standin_path()).unwrap();
+    let chat = |id: &str, name: &str, status: PlaceStatus| ListenedChat {
+        id: id.into(),
+        name: name.into(),
+        kind: ChatType::Group,
+        status: Some(status),
+        ..ListenedChat::default()
+    };
+    standin.chats = vec![
+        chat(
+            "19:design@thread.v2",
+            "Design review",
+            PlaceStatus::Practice,
+        ),
+        chat("19:payments@thread.v2", "Payments crew", PlaceStatus::Live),
+        chat("19:old@thread.v2", "Old project", PlaceStatus::Paused),
+    ];
+    standin.save(&profile.standin_path()).unwrap();
+
+    standin_page("digest", port, &token).await;
+
+    let kb = profile.knowledge();
+    let faq = kb.read_if_exists("payments-release").unwrap().unwrap();
+    assert_eq!(faq.matches("## FAQ:").count(), 1, "{faq}");
+    assert!(
+        faq.contains("## FAQ: How do I fix the ingestion lag on the EU cluster?"),
+        "{faq}"
+    );
+    let mut waiting: Vec<String> = proofkin::standin::log::queue(&profile, now + 60)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    waiting.sort();
+    assert_eq!(
+        waiting,
+        ["b2b2b2b2", "c3c3c3c3"],
+        "only the gap's questions are done"
+    );
     agent.shutdown().await;
 }
 

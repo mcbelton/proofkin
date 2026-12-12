@@ -366,7 +366,7 @@ pub struct Judgment {
 
 /// What the stand-in lacked to answer a question it took a message for, when the owner can
 /// add it (see [`Judgment::lacking`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Lacking {
     /// It has no topics (rule 7).
