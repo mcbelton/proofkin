@@ -8,19 +8,23 @@
 //! (see [`log::mark`]); each taken message from the period that still waits in the queue,
 //! with whether a draft of its answer waits for the owner; the posts that failed; the times
 //! the agent wasn't running when polls were due (its machine off or asleep); and the days the
-//! stand-in's Work IQ budget was spent. The questions are untrusted text: the digest holds
-//! only a cleaned gist of each, its secrets redacted, and nothing it holds is ever logged.
+//! stand-in's Work IQ budget was spent. It also has a section for each place the owner lists,
+//! and one for everywhere else, counting what the stand-in decided there, with the share it
+//! answered and the place's status (see [`places`]), and the knowledge gaps: the messages it
+//! took because no source covered them, grouped by subject (see [`gaps`]). The questions are
+//! untrusted text: the digest holds only a cleaned gist of each, its secrets redacted, and
+//! nothing it holds is ever logged.
 //!
 //! While the agent runs, the [`Watcher`] notes when an away period starts (the stand-in on
 //! and the owner away), and when the owner is back, it sends the digest of the period through
 //! the profile's sign-off notice setting (see [`crate::workiq::notice`]): by mail to the
 //! owner's own address, in full, or in the chosen Teams chat, which may have other members,
-//! with only the counts and a pointer to the web UI. Without a notice setting, it is in the
-//! web UI and `proofkin standin digest` only. With `digest daily on`, it also sends one each
-//! morning at the start of the owner's working hours while they are away. A digest is only
-//! sent after its attempt is saved, and an interrupted or failed delivery is shown, not
-//! retried. Sends use the stand-in's own Work IQ budget. [`FILE`] keeps only times and
-//! delivery results.
+//! with only the counts and a pointer to the web UI: no question, place or gap's subject.
+//! Without a notice setting, it is in the web UI and `proofkin standin digest` only. With
+//! `digest daily on`, it also sends one each morning at the start of the owner's working
+//! hours while they are away. A digest is only sent after its attempt is saved, and an
+//! interrupted or failed delivery is shown, not retried. Sends use the stand-in's own Work IQ
+//! budget. [`FILE`] keeps only times and delivery results.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -48,6 +52,12 @@ use crate::workiq::audit::{self, CallContext, Clock, Purpose, SystemClock};
 use crate::workiq::client::{Client, WorkIqError};
 use crate::workiq::document::number;
 use crate::workiq::notice::{self, Notifier};
+
+pub mod gaps;
+pub mod places;
+
+pub use gaps::{GapQuestion, KnowledgeGap};
+pub use places::{PlaceCounts, PlaceDigest};
 
 /// The file in the profile's folder that keeps when the current away period started and
 /// where the last digest went: times and results only, never a digest's text.
@@ -384,6 +394,11 @@ pub struct Digest {
     /// The questions that mention the owner with a reaction the stand-in suggested or added,
     /// oldest first.
     pub reactions: Vec<Item>,
+    /// How it did in each place the owner lists, and everywhere else (see [`places`]).
+    pub places: Vec<PlaceDigest>,
+    /// The questions it took a message for because no source covered them, grouped by
+    /// subject, the largest group first (see [`gaps`]).
+    pub gaps: Vec<KnowledgeGap>,
 }
 
 impl Digest {
@@ -411,10 +426,14 @@ impl Digest {
             not_running_since: None,
             budget_spent: Vec::new(),
             reactions: Vec::new(),
+            places: Vec::new(),
+            gaps: Vec::new(),
         };
+        let mut in_period: Vec<&Entry> = Vec::new();
         for entry in &entries {
             let at = secs(entry.at);
             if (from..=to).contains(&at) {
+                in_period.push(entry);
                 if entry.reaction.is_some() {
                     digest.reactions.push(Item::of(entry));
                 }
@@ -441,6 +460,10 @@ impl Digest {
                 digest.waiting.push(Item::of(entry));
             }
         }
+        digest.places = places::of(&standin, &in_period);
+        let mut owner = vec![super::owner_name(profile)];
+        owner.extend(standin.mention_names.iter().cloned());
+        digest.gaps = gaps::of(&in_period, &owner, now_secs);
         let polls = Polls::load(&polls::path(profile))?;
         digest.not_running = polls
             .gaps
@@ -494,6 +517,12 @@ impl Digest {
                 n => format!("{n} messages wait for you in the queue"),
             }
         );
+        if !self.places.is_empty() {
+            text.push_str("\nplaces:\n");
+            for place in &self.places {
+                text.push_str(&place.describe());
+            }
+        }
         if !self.answered.is_empty() {
             text.push_str(&format!(
                 "\nanswered (mark one right or wrong, which the confidence of its topic's next \
@@ -510,6 +539,17 @@ impl Digest {
             ));
             for item in &self.waiting {
                 text.push_str(&item.describe(tz));
+            }
+        }
+        if !self.gaps.is_empty() {
+            text.push_str(&format!(
+                "\nknowledge gaps: messages taken because no source covered them (add a source \
+                 to a topic: proofkin standin source add <topic> --profile {profile}; or answer \
+                 one and save it as an FAQ entry: proofkin standin queue answer <id> --text \
+                 <answer> --save-to <topic> --profile {profile}):\n"
+            ));
+            for gap in &self.gaps {
+                text.push_str(&gap.describe(tz));
             }
         }
         if !self.failed.is_empty() {
@@ -562,10 +602,17 @@ impl Digest {
     }
 
     /// The digest for a Teams chat, which may have other members: only the counts, and where
-    /// the details are; no askers and no questions. It names the stand-in by its owner,
-    /// `owner`, and the profile `profile` only in its command.
+    /// the details are; no askers, no questions, no places and no subjects. It names the
+    /// stand-in by its owner, `owner`, and the profile `profile` only in its command.
     pub fn teams_text<Tz: TimeZone>(&self, owner: &str, profile: &str, tz: &Tz) -> String {
         let mut parts = vec![self.counts.describe(), self.summary_waiting()];
+        let no_source: usize = self.gaps.iter().map(|gap| gap.questions.len()).sum();
+        if no_source > 0 {
+            parts.push(format!(
+                "{} no source",
+                plural(no_source, "message taken had", "messages taken had")
+            ));
+        }
         if !self.failed.is_empty() {
             parts.push(plural(
                 self.failed.len(),
@@ -638,6 +685,8 @@ impl Digest {
             "not_running": gaps,
             "not_running_since": self.not_running_since.map(ms),
             "budget_spent": self.budget_spent.iter().copied().map(ms).collect::<Vec<_>>(),
+            "places": self.places.iter().map(PlaceDigest::to_json).collect::<Vec<_>>(),
+            "gaps": self.gaps.iter().map(KnowledgeGap::to_json).collect::<Vec<_>>(),
         });
         if !self.reactions.is_empty() {
             value["reactions"] = json!(items(&self.reactions));
@@ -1684,10 +1733,14 @@ mod tests {
     }
 
     /// In a Teams chat, which may have other members, the digest has only the counts and
-    /// where the details are: no askers and no questions. It names the stand-in by its owner's
-    /// name, and the profile only in the command it gives.
+    /// where the details are: no askers, no questions, no places and no knowledge gaps'
+    /// subjects, only how many messages taken had no source. It names the stand-in by its
+    /// owner's name, and the profile only in the command it gives.
     #[tokio::test]
     async fn in_a_teams_chat_the_digest_has_only_the_counts() {
+        use super::super::Lacking;
+        use super::super::listening::{ChatType, ListenedChat};
+        use super::places::tests::{DESIGN, Decided, logged};
         let chat = "19:crew_1@thread.v2".to_owned();
         let mut alice = Alice::new(Some(WorkIqNotices::Teams { chat }), Away::On);
         alice.at("2026-12-14 08:00").await;
@@ -1695,7 +1748,20 @@ mod tests {
         let taken = Decision::TakeMessage;
         alice.asked(adele, SECRET_QUESTION, "2026-12-14 10:00", Decision::Answer);
         alice.asked(adele, "Can you call me?", "2026-12-14 11:00", taken);
+        let gap = "How do I fix the ingestion lag on the EU cluster?";
+        let no_source = Decided::Lacked(Lacking::Knowledge);
+        let design = (DESIGN, None);
+        let at = "2026-12-14 12:00";
+        logged(&alice.profile, gap, at, design, no_source, Some("platform"));
         alice.set(Away::Off, false);
+        let mut standin = StandIn::load(&alice.profile.standin_path()).unwrap();
+        standin.chats = vec![ListenedChat {
+            id: DESIGN.to_owned(),
+            name: "Design review".to_owned(),
+            kind: ChatType::Group,
+            ..ListenedChat::default()
+        }];
+        standin.save(&alice.profile.standin_path()).unwrap();
         alice.at("2026-12-16 09:00").await;
         let calls = alice.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -1707,9 +1773,9 @@ mod tests {
         assert_eq!(
             text,
             "Proofkin: the digest of Alice Smith's stand-in from Mon 2026-12-14 09:00 to Wed \
-             2026-12-16 10:00: 2 questions: 1 answered, 1 message taken, 0 skipped; 1 message \
-             waits for you. The details are only in Proofkin's web UI (the Stand-in card) and \
-             with: proofkin standin digest --profile alice"
+             2026-12-16 10:00: 3 questions: 1 answered, 2 messages taken, 0 skipped; 2 messages \
+             wait for you; 1 message taken had no source. The details are only in Proofkin's \
+             web UI (the Stand-in card) and with: proofkin standin digest --profile alice"
         );
         for absent in [
             "Adele",
@@ -1717,10 +1783,24 @@ mod tests {
             SECRET_QUESTION,
             "Can you call me",
             "payments",
+            gap,
+            "ingestion",
+            "lag",
+            "EU",
+            "platform",
+            "Design",
+            DESIGN,
+            "everywhere else",
         ] {
             assert!(!text.contains(absent), "{absent:?} is in: {text}");
         }
         assert_eq!(alice.state().last.unwrap().delivery, Delivery::Teams);
+        // The web UI and the mail have the detail.
+        let now = utc("2026-12-16 10:00");
+        let view = View::of(&alice.profile, now, None, &plus_one()).unwrap();
+        let digest = view.digest.unwrap();
+        assert_eq!(digest.gaps[0].subject, "ingestion lag EU cluster");
+        assert_eq!(digest.places[0].name, "the group chat \"Design review\"");
     }
 
     /// Without a notice setting, the digest is in the web UI and `proofkin standin digest`

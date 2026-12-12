@@ -2562,6 +2562,7 @@ async fn start_inner(
             post(standin::reaction_dismiss),
         )
         .route("/api/standin/digest", get(standin::digest_view))
+        .route("/api/standin/digest/gaps/answer", post(standin::gap_answer))
         .route(
             "/api/standin/listening",
             get(standin_listening::get).put(standin_listening::put),
