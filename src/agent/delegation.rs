@@ -394,6 +394,26 @@ impl Agent {
         Ok((delegation, received))
     }
 
+    /// Sends `peer` a chat question whose model may read its conversation's earlier turns with
+    /// the recall tool (`task.recall`, see [`crate::chats::recall`]), as [`Agent::send_task`]
+    /// does, and returns with its [`Delegation`] the calls its model makes to that tool: this
+    /// agent answers each, with only what `peer` may see. Calls stop when the delegation ends
+    /// or is dropped. A worker too old to offer the tool sends none.
+    pub fn send_recalling_question(
+        &self,
+        peer: EndpointId,
+        task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Result<(Delegation, mpsc::UnboundedReceiver<LeadCall>)> {
+        ensure!(
+            task.question_only && task.recall && task.lead.is_none(),
+            "only a chat question recalls its conversation's turns"
+        );
+        let (calls, received) = mpsc::unbounded_channel();
+        let delegation = self.send_task_with(peer, task, origin, Some(calls), Rank::default())?;
+        Ok((delegation, received))
+    }
+
     fn send_task_with(
         &self,
         peer: EndpointId,

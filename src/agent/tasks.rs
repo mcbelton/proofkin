@@ -1511,6 +1511,18 @@ impl Inner {
             ctx.mcp.insert(SERVER.to_owned(), server);
             workiq_sessions.push(session);
         }
+        // A chat question asked in a conversation reads its earlier turns through its
+        // requester, which keeps the conversation: each recall goes back to it, and it answers
+        // only with what this agent may see of them.
+        let _recall_tool = if task.question_only && task.recall && task.provider != Provider::Codex
+        {
+            let (server, tool) = lead::open_recall(self, *id, task_id).await?;
+            ctx.mcp
+                .insert(crate::chats::recall::SERVER.to_owned(), server);
+            Some(tool)
+        } else {
+            None
+        };
         // A lead turn's model reaches its lead's tools through this agent: each call goes to
         // the requester, which runs it.
         let _lead_tools = match &task.lead {

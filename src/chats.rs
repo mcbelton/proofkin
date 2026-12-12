@@ -19,7 +19,9 @@
 //! write a line in the profile's audit log naming it by its id, never by its title or text,
 //! which can quote an answer (see [`crate::audit::ConversationRecord`]). The owner may set a
 //! retention ([`Settings::retention_days`], off by default) that deletes those archived or
-//! untouched for that many days (see [`Conversation::retention_due`]).
+//! untouched for that many days (see [`Conversation::retention_due`]). The conversations at hand
+//! and archived are searched through the profile's search index, `index.db`, which each save
+//! updates and which is made anew from the turn logs when it must be (#2066, see [`index`]).
 //!
 //! A conversation is titled after its first answer, here, from what was asked (see
 //! [`title_after`]), unless the owner named it: no model or peer is asked to title it. A
@@ -43,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{AuditLog, ConversationEvent, ConversationRecord, ConversationWhy};
 use crate::chat_actions::{Action, MAX_KEPT, Status};
 use crate::chat_tools::ToolAction;
-use crate::develop::{check_title, cut, snippet, title_of};
+use crate::develop::{check_title, cut, title_of};
 use crate::images::{ImageRef, ImageStore, NewImage};
 use crate::profile::{Profile, WorkIqAccount};
 use crate::redact::redact;
@@ -55,8 +57,11 @@ pub use crate::develop::check_query;
 pub use crate::shelves::is_id;
 
 pub mod context;
+pub mod embed;
 mod folder;
+pub mod index;
 pub mod memory;
+pub mod recall;
 pub mod receipts;
 mod turn_log;
 
@@ -487,7 +492,7 @@ fn cut_at_word(line: &str, max: usize) -> String {
 }
 
 /// What a list shows of a conversation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub id: String,
     pub title: String,
@@ -943,16 +948,28 @@ impl Shelved for Conversation {
         folder::load(shelf, id)
     }
 
+    /// Saves it, then updates the search index (see [`index::saved`]), which never fails the
+    /// save.
     fn save(&mut self, shelf: &Path) -> Result<()> {
-        folder::save(self, shelf)
+        let whole = self.stored.rewrite;
+        folder::save(self, shelf)?;
+        index::saved(shelf, self, whole);
+        Ok(())
     }
 
+    /// Moves it, then updates the search index (see [`index::saved`]): a deleted one's rows go,
+    /// one brought back is indexed again.
     fn shelve(&mut self, from: &Path, to: &Path) -> Result<()> {
-        folder::shelve(self, from, to)
+        let whole = self.stored.rewrite;
+        folder::shelve(self, from, to)?;
+        index::saved(to, self, whole);
+        Ok(())
     }
 
     fn unkeep(shelf: &Path, id: &str) -> Result<bool> {
-        folder::remove(shelf, id)
+        let removed = folder::remove(shelf, id)?;
+        index::unkept(shelf, id);
+        Ok(removed)
     }
 
     fn is_kept(shelf: &Path, id: &str) -> bool {
@@ -986,32 +1003,6 @@ pub struct FoundMessage {
     pub snippet: String,
 }
 
-impl Found {
-    /// What `conversation` has of `needle` (lowercase); none when nothing.
-    fn of(conversation: &Conversation, needle: &str) -> Option<Self> {
-        let in_title = conversation.title.to_lowercase().contains(needle);
-        let mut matching = conversation
-            .messages
-            .iter()
-            .filter_map(|m| snippet(&m.text, needle).map(|snippet| (m, snippet)));
-        let latest = matching.next_back();
-        let messages = matching.count() + usize::from(latest.is_some());
-        if !in_title && latest.is_none() {
-            return None;
-        }
-        Some(Self {
-            conversation: conversation.summary(),
-            in_title,
-            messages,
-            latest: latest.map(|(m, snippet)| FoundMessage {
-                at_ms: m.at_ms,
-                role: m.role,
-                snippet,
-            }),
-        })
-    }
-}
-
 /// What the owner sets of how conversations are kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1032,6 +1023,10 @@ pub struct Settings {
     /// answers (see [`memory::update`]); none (the default): the memory isn't updated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_model: Option<memory::update::Light>,
+    /// The local embedding model whose vectors recall fuses with bm25 (see [`embed`]); none
+    /// (the default): recall reads bm25 alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<embed::Local>,
 }
 
 impl Settings {
@@ -1062,6 +1057,9 @@ impl Settings {
         if let Some(light) = &self.memory_model {
             light.check()?;
         }
+        if let Some(local) = &self.embedding_model {
+            local.check()?;
+        }
         Ok(())
     }
 
@@ -1091,6 +1089,22 @@ impl Settings {
         let settings: Self = serde_json::from_value(settings)?;
         settings.check()?;
         Ok(settings)
+    }
+}
+
+/// The owner's settings file, in the profile's `chats` folder.
+pub const SETTINGS: &str = "settings.json";
+
+/// The owner's settings kept in `dir`, a profile's `chats` folder: the defaults until they
+/// change them.
+pub fn settings_in(dir: &Path) -> Result<Settings> {
+    let path = dir.join(SETTINGS);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
@@ -1571,23 +1585,17 @@ impl Conversations {
         self.shelves.pin(id, pinned)
     }
 
-    /// The conversations, at hand and archived, whose title or messages have `query` (see
-    /// [`check_query`]), whatever its case; the latest active first.
+    /// The conversations, at hand and archived, whose title or messages have every word of
+    /// `query` (see [`check_query`]), each as the start of a word, whatever its case; the latest
+    /// active first. It reads the search index (see [`index::Index::found`]), not every
+    /// conversation's files: only those that changed since they were indexed.
     pub fn search(&self, query: &str) -> Result<Vec<Found>> {
-        let needle = query.to_lowercase();
-        let mut found = Vec::new();
-        for conversations in [self.list()?, self.archived()?] {
-            found.extend(
-                conversations
-                    .iter()
-                    .filter_map(|conversation| Found::of(conversation, &needle)),
-            );
-        }
-        found.sort_by(|a, b| {
-            (b.conversation.last_activity_ms, &b.conversation.id)
-                .cmp(&(a.conversation.last_activity_ms, &a.conversation.id))
-        });
-        Ok(found)
+        self.index().found(query)
+    }
+
+    /// The search index of these conversations, `index.db` in their folder (see [`index`]).
+    pub fn index(&self) -> index::Index {
+        index::Index::in_dir(&self.dir)
     }
 
     /// Forgets, with their images and an audit line each, the deleted conversations that
@@ -1598,18 +1606,12 @@ impl Conversations {
     }
 
     fn settings_path(&self) -> PathBuf {
-        self.dir.join("settings.json")
+        self.dir.join(SETTINGS)
     }
 
     /// The owner's settings: the defaults (no retention) until they change them.
     pub fn settings(&self) -> Result<Settings> {
-        let path = self.settings_path();
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        settings_in(&self.dir)
     }
 
     /// Saves `settings`, refused when the retention is out of its range.

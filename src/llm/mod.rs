@@ -117,6 +117,12 @@ pub struct LlmTask {
     /// A chat question is dispatched without a share workspace, memory, or tools.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub question_only: bool,
+    /// With a chat question asked in a conversation: its model may read the conversation's
+    /// earlier turns, by their numbers, with the recall tool, whose calls the worker passes
+    /// back to the requester, which answers them with what this worker may see (see
+    /// [`crate::chats::recall`]). Older workers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recall: bool,
     /// For delegated tasks: the peer's shared folder to run in (default: its `data` share).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
@@ -309,6 +315,7 @@ impl LlmTask {
             exact_effort: false,
             context_window: None,
             question_only: false,
+            recall: false,
             share: None,
             refresh_before_start: false,
             checks: Vec::new(),

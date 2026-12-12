@@ -46,6 +46,7 @@ mod capacity;
 mod chat;
 mod chat_actions;
 mod chat_memory;
+mod chat_recall;
 mod chat_tools;
 mod chats;
 mod checks;
@@ -709,6 +710,9 @@ struct Shared {
     proxy_refusals: Mutex<HashSet<String>>,
     /// Lead sessions' running turns and their tools (see [`develop`]).
     develop: develop::Leads,
+    /// The recall tools of the chat questions this agent's model answers (see
+    /// [`chat_recall`]).
+    chat_recall: chat_recall::Sessions,
     /// The private Dev Tunnel to the web UI: hosted, checked (see [`tunnel`]).
     tunnel: tunnel::Tunnel,
     /// The flows from an idea (#1047, see [`ideas`]).
@@ -1702,6 +1706,7 @@ async fn start_inner(
         github_sign_ins: github_sign_in::SignIns::default(),
         proxy_refusals: Mutex::new(HashSet::new()),
         develop: develop::Leads::default(),
+        chat_recall: chat_recall::Sessions::default(),
         tunnel: tunnel::Tunnel::new(),
         ideas,
         capacity: capacity::Reviews::default(),

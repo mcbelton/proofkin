@@ -9674,7 +9674,10 @@ your organization's Work IQ agents), and each private chat with peers. The activ
   it, or Microsoft 365's citations) or why none came, and each private message with who
   wrote it and when. The [images and attachments](#attachments-in-a-message) sent with a
   question are kept beside
-  it, owner-only, in `chats/images/<conversation>`.
+  it, owner-only, in `chats/images/<conversation>`. The profile's search index of the
+  conversations, `chats/index.db`, is beside them, owner-only too: it follows their turn logs
+  and is made anew from them when it is missing or corrupt (see
+  [The chats' search index](docs/chat-index.md)).
 - **The list**: **Conversations**, beside the feed (above it when the window is narrow),
   with **New conversation** at the top. Pinned conversations come first, then the latest
   active. Each shows its title, who answers ("With this agent", "With Microsoft 365 Copilot
@@ -9708,10 +9711,13 @@ What you can do with them:
   why under it, keeping what you typed.
 - **Pin** keeps a conversation at the top: it is never archived to make room, nor deleted by
   the retention. **Unpin** undoes it.
-- **Search conversations** finds the conversations, archived ones too, whose title or
-  messages have the words you type, whatever their case, once you pause typing (or press
-  Enter): each says whether its title has them and how many of its messages do, with the
-  latest one's words around them. Clear the box to see the list again.
+- **Search conversations** finds the conversations, archived ones too, whose messages have
+  every word you type, in any order, each as the start of a word, whatever their case, or whose
+  title does, once you pause typing (or press Enter): each says whether its title has them and
+  how many of its messages do, with the latest one's words around them. Clear the box to see
+  the list again. It reads the profile's search index, `chats/index.db`, which follows the
+  conversations as they change and is made anew from them when it is missing or corrupt (see
+  [The chats' search index](docs/chat-index.md)).
 - **Archive** moves a conversation to the archive, not while an answer is coming in it.
   **Show archived conversations** lists them. An archived conversation can be read, renamed,
   found and deleted; to ask or write in it, **Restore** it. A new private message with the
@@ -9778,7 +9784,8 @@ conversation](docs/chat-context.md) has the details). No responder gets a conver
   all go whole. Else the oldest are left out for room, and the latest that fit go whole. Else
   not even the latest fits whole, and its answer is cut, ending with `…`. Else the question
   goes alone. The context has places for pinned items, a summary of older turns and excerpts,
-  before the latest turns, which nothing fills yet.
+  before the latest turns: the working memory fills the first two, and recall the excerpts
+  (both below).
 - **Context notes** after the earlier turns tell the responder which turns were left out, cut
   or withheld, and to ask for one it needs by its number ("Turns 1 to 9 were left out for room:
   only the latest 2 are given whole. If the new question needs one, ask for it by its
@@ -9806,10 +9813,17 @@ conversation](docs/chat-context.md) has the details). No responder gets a conver
   update's lag, time and rejections are recorded locally. It stays within its size limit,
   merging resolved items and dropping the least useful, never a pinned one, and is rebuilt
   from the turn log every 50 turns (the latest 200 turns of a longer conversation), when you
-  edit or delete a message, and when its file is missing or corrupt. Recall
-  ([#2066](https://github.com/mcbelton/proofkin/issues/2066)) and the memory's panel and evals
-  ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) come later. See
+  edit or delete a message, and when its file is missing or corrupt. The memory's panel and
+  evals ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) come later. See
   [A conversation's working memory](docs/chat-memory.md).
+
+**Recall.** A follow-up's context also gets passages of earlier turns that bear on it, found in
+the chats' search index from the question, the last turn and the memory's entities ("turn that
+into a reply" finds the email it means), only of turns its responder may see, each with its
+turn's number and as external content. A responder that runs tools can read a turn whole with
+the `recall(turn)` tool. Name a local embedding model in the chat settings (`embedding_model`)
+and recall also finds passages in other words, fusing its ranking with bm25's. See
+[Recall](docs/chat-index.md#recall) and [Embeddings](docs/chat-index.md#embeddings).
 
 **Microsoft 365 content stays on your agent.** A conversation holds Microsoft 365 content once
 Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
@@ -9894,9 +9908,9 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `POST /api/chat/conversations/{id}/messages/{message}` | Edits a question or private message of yours (by its id): `{"text"}`. It keeps its id and place, and the working memory is rebuilt from the turn log after ([details](docs/chat-memory.md#editing-and-deleting-a-message)); 400 for an answer or an empty text. |
 | `DELETE /api/chat/conversations/{id}/messages/{message}` | Deletes a message (by its id): its text, citations and images go, it keeps its place, and it goes in no question's context again; the working memory's items citing it go at once, and the memory is rebuilt after. |
 | `GET /api/chat/conversations/{id}/messages/{m}/images/{n}` | Serves image `n` (from 0) of its message `m`. |
-| `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived: `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
-| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, and `settings.memory_chars`, the working memory's limit, left out while it is the default 2,000 characters, and `settings.memory_model`, the light model that updates the working memories, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
-| `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`; the working memory's limit, `{"memory_chars": N}`, from 500 to 20,000 characters, or the default, `{"memory_chars": null}`; the light model on this agent that updates the working memories, `{"memory_model": {"provider": "copilot", "model": "...", "labels": [...]}}` (`model` and `labels` optional), or none, `{"memory_model": null}` ([details](docs/chat-memory.md#the-light-model)). A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
+| `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived, through the search index ([details](docs/chat-index.md)): every word of `q`, each as the start of a word. `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
+| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, and `settings.memory_chars`, the working memory's limit, left out while it is the default 2,000 characters, and `settings.memory_model`, the light model that updates the working memories, left out while none is named, and `settings.embedding_model`, the local embedding model recall uses, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
+| `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`; the working memory's limit, `{"memory_chars": N}`, from 500 to 20,000 characters, or the default, `{"memory_chars": null}`; the light model on this agent that updates the working memories, `{"memory_model": {"provider": "copilot", "model": "...", "labels": [...]}}` (`model` and `labels` optional), or none, `{"memory_model": null}` ([details](docs/chat-memory.md#the-light-model)); the local embedding model recall fuses with bm25, `{"embedding_model": {"url": "http://127.0.0.1:11434/v1/embeddings", "model": "..."}}` (its URL on this machine), or none, `{"embedding_model": null}` ([details](docs/chat-index.md#embeddings)). A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
 
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
 starts a new one without it. Its answer names the `conversation`, and the

@@ -719,7 +719,13 @@ title, responder and state in `meta.json`, written atomically; its messages in t
 only when the owner edits or deletes a message; its asks' receipts in the append-only
 `receipts.jsonl` ([#2064](https://github.com/mcbelton/proofkin/issues/2064)); and its working
 memory in `memory.json`, with its updates' records in the append-only `memory-updates.jsonl`
-([#2065](https://github.com/mcbelton/proofkin/issues/2065)).
+([#2065](https://github.com/mcbelton/proofkin/issues/2065)). Beside the conversations' folders,
+`chats/index.db` is the profile's search index of them, at hand and archived
+([#2066](https://github.com/mcbelton/proofkin/issues/2066), see
+[The chats' search index](chat-index.md)): their messages' text in chunks, with who may see
+each, owner-only, updated as messages are appended, its rows deleted with the messages the
+owner deletes or edits and with deleted conversations, and made anew from the turn logs when
+it is missing or corrupt.
 A conversation kept before as one JSON file moves to its folder with its first new message.
 The terminal's `/ask-m365` conversation is still kept only while the agent runs.
 
@@ -740,10 +746,12 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   answer names its account by a key, the first 16 hexadecimal digits of the SHA-256 of the
   profile's name, the user and the tenant, which names no one. A Work IQ question to a responder that
   answered in the conversation for another account is refused, saying to start a new
-  conversation. The owner reads all of it; Work IQ gets only that window. A task number as
-  `conversation` still names the conversation at hand that holds that responder's answer to
-  that task for this account, as pages did before conversations were kept, and is refused as
-  no longer available when there is none.
+  conversation. The owner reads all of it; Work IQ gets only that window, and passages of
+  those same turns that [recall](chat-index.md#recall) finds for the question, as excerpts in
+  the same envelope (it runs no tool of the agent's, so it gets no `recall(turn)` tool). A
+  task number as `conversation` still names the conversation at hand that holds that
+  responder's answer to that task for this account, as pages did before conversations were
+  kept, and is refused as no longer available when there is none.
 - **Titles** are made on the owner's agent, from the first line of what was asked (of the
   answer, when the question has fewer than three words): never by a model, Work IQ or a peer.
 - **Never to a peer or GitHub.** A conversation is marked `m365` once Microsoft 365 Copilot,
@@ -761,6 +769,9 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   conversation, a peer's agent never gets another responder's turns, Microsoft 365's among
   them: its question says they were withheld, and the web UI says what goes. Nothing of a
   conversation goes to the activity feed, the shared-notes lookup, a run's evidence or GitHub.
+  The search index stays on the owner's agent too, and an embedding model for recall, when the
+  owner names one, must run on the same machine, so no message's text goes to an embedding
+  service.
 - **Redacted.** Secrets are redacted (`redact`) from each message, the title, and the
   citations' titles and links before they are written, as before the turn log: each message
   once, before its line is appended, so the turns Work IQ, a peer or a model gets are the

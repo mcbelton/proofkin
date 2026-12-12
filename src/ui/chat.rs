@@ -29,6 +29,7 @@ use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
 use crate::chat_context;
 use crate::chats::context::{Budget, Extras, Pack, Recalled, Responder};
 use crate::chats::memory::{Loaded, Memory};
+use crate::chats::recall::{Asker, Recall};
 use crate::chats::receipts::Receipt;
 use crate::llm::Provider;
 use crate::workiq::client::{Progress as WorkIqProgress, ProgressSink};
@@ -447,16 +448,16 @@ pub(super) async fn ask(
             }),
     };
     let budget = context_budget(window, context_cap(&app)?, &attached);
-    let labels = crate::workiq::content::Audience::Local;
-    let to = match responder {
-        None => Responder::Model { labels: &labels },
-        Some(_) => Responder::Peer { key: &body.target },
+    let asker = match responder {
+        None => Asker::Model(crate::workiq::content::Audience::Local),
+        Some(_) => Asker::Peer(body.target.clone()),
     };
+    let to = asker.responder();
     let carries = responder.is_none_or(|peer| app.agent.follow_ups_carry_turns(&peer));
     let pack = match &going_on {
         Some(conversation) if carries => {
             let memory = memory_of(&app, &conversation.id);
-            context_of(conversation, &to, &body.prompt, budget, memory.as_ref())
+            context_for(&app, conversation, &asker, &body.prompt, budget, memory).await?
         }
         Some(conversation) => conversation.pack_without_turns(&to, body.prompt.trim(), budget),
         None => crate::chats::context::pack(
@@ -469,6 +470,12 @@ pub(super) async fn ask(
     };
     let receipt = Receipt::of(&pack, &body.prompt, &attached);
     let earlier = (going_on.is_some() && carries).then_some(pack);
+    // A follow-up that carries its turns reads them whole with its recall tool, by the numbers
+    // its pack gave them.
+    let recall = going_on
+        .as_ref()
+        .filter(|_| carries)
+        .map(|conversation| Recall::of(conversation, asker.clone()));
     let target = body.target.clone();
     let images = body.images.clone();
     let kept = attached.clone();
@@ -492,6 +499,7 @@ pub(super) async fn ask(
         Some(asked.clone()),
         attached,
         earlier.as_ref(),
+        recall,
     )?;
     link_repeat(&app, &asked, task.id);
     // A peer's agent that offers its owner Work IQ may answer with Microsoft 365 content, and
@@ -571,17 +579,48 @@ fn context_budget(
     Budget::of(window, cap).beside(&crate::attachments::with_prompt("", attached))
 }
 
+/// What `asker` gets for `question` asked in `conversation`, as [`context_of`] packs it, packed
+/// off the async runtime: the chats' search index may have to be made anew from the turn logs
+/// first.
+async fn context_for(
+    app: &AppState,
+    conversation: &crate::chats::Conversation,
+    asker: &Asker,
+    question: &str,
+    budget: Budget,
+    memory: Option<Memory>,
+) -> Result<Pack, ApiError> {
+    let index = crate::chats::Conversations::of(&app.info.profile).index();
+    let (conversation, asker) = (conversation.clone(), asker.clone());
+    let question = question.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let responder = asker.responder();
+        context_of(
+            &conversation,
+            &responder,
+            &question,
+            budget,
+            memory.as_ref(),
+            &index,
+        )
+    })
+    .await
+    .map_err(internal)
+}
+
 /// What `responder` gets for `question` asked in `conversation`: the context engine's pack,
 /// within `budget` (see [`context_budget`]), with the conversation's working memory as last
-/// saved (#2065), filtered for that responder.
+/// saved (#2065), filtered for that responder, and the passages of its earlier turns recall
+/// finds for it in the chats' search `index` as excerpts (#2066).
 fn context_of(
     conversation: &crate::chats::Conversation,
     responder: &Responder<'_>,
     question: &str,
     budget: Budget,
     memory: Option<&Memory>,
+    index: &crate::chats::index::Index,
 ) -> Pack {
-    conversation.pack_remembering(responder, question.trim(), budget, memory)
+    conversation.pack_recalling(responder, question.trim(), budget, memory, index)
 }
 
 /// Conversation `id`'s working memory as last saved (#2065); none when it has none, or when it
@@ -667,11 +706,38 @@ async fn ask_workiq(
         .as_ref()
         .map(|c| c.seen_by(&responder))
         .unwrap_or_default();
-    let recalled = going_on
-        .as_ref()
-        .and_then(|c| memory_of(app, &c.id))
+    let memory = going_on.as_ref().and_then(|c| memory_of(app, &c.id));
+    // Passages of its earlier turns Work IQ may see go as excerpts too (#2066); it runs no tool
+    // of this agent's, so it gets no recall tool.
+    let excerpts = match &going_on {
+        Some(conversation) => {
+            let index = crate::chats::Conversations::of(&app.info.profile).index();
+            let (conversation, memory) = (conversation.clone(), memory.clone());
+            let (target, account, question) = (body.target.clone(), key.clone(), prompt.clone());
+            tokio::task::spawn_blocking(move || {
+                let responder = Responder::WorkIq {
+                    target: &target,
+                    account: &account,
+                };
+                let seen = conversation.seen_by(&responder);
+                crate::chats::recall::recalled(
+                    &index,
+                    &conversation,
+                    &responder,
+                    &seen,
+                    &question,
+                    memory.as_ref(),
+                )
+            })
+            .await
+            .map_err(internal)?
+        }
+        None => Vec::new(),
+    };
+    let recalled = memory
         .map(|memory| Recalled::of(&memory, &seen))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .with_excerpts(excerpts);
     let mut thread = Conversation::resume(&holder, account, agent.as_deref(), &seen, budget)
         .map_err(failed)?
         .recalling(recalled);
@@ -885,6 +951,7 @@ mod tests {
             "Next?",
             budget,
             None,
+            &store.index(),
         );
         assert_eq!(pack.rung, context::Rung::LeftOut);
         let prompt = crate::attachments::with_prompt(&pack.prompt, &attached);
@@ -995,6 +1062,104 @@ mod tests {
         ask_in(app, prompt, None).await
     }
 
+    /// Answers each chat question with what the recall tool, when its runner was given it,
+    /// gives for turn 1, called over MCP as a model calls it; notes the servers each question's
+    /// runner was given.
+    #[derive(Default)]
+    struct Recalling {
+        servers: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Recalling {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(
+            &self,
+            _: &crate::llm::LlmTask,
+            ctx: &crate::llm::TaskContext,
+        ) -> anyhow::Result<crate::llm::Ran> {
+            use crate::chats::recall;
+
+            self.servers
+                .lock()
+                .unwrap()
+                .push(ctx.mcp.keys().cloned().collect());
+            let Some(server) = ctx.mcp.get(recall::SERVER) else {
+                return Ok(crate::llm::Ran::new("no recall tool".to_owned(), None));
+            };
+            assert_eq!(server.tools, [recall::TOOL]);
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": recall::TOOL, "arguments": { "turn": 1 } },
+            });
+            let client = crate::workiq::client::http_client_builder(Duration::from_secs(10))?
+                .no_proxy()
+                .build()?;
+            let reply = client
+                .post(server.url.clone().unwrap())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Authorization", server.headers["Authorization"].clone())
+                .body(call.to_string())
+                .send()
+                .await?
+                .text()
+                .await?;
+            let reply: Value = serde_json::from_str(&reply)?;
+            let text = reply["result"]["content"][0]["text"].as_str();
+            Ok(crate::llm::Ran::new(text.unwrap_or("").to_owned(), None))
+        }
+    }
+
+    /// #2066 Done when 4: a follow-up's model is given the recall tool, as an MCP server on
+    /// 127.0.0.1 with a bearer of the question's own, and reads an earlier turn whole through
+    /// it by its number, as external content. A new conversation's first question has no
+    /// earlier turn, and no recall tool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_follow_ups_model_reads_an_earlier_turn_by_its_number_with_the_recall_tool() {
+        let root = tempfile::tempdir().unwrap();
+        let answers = Arc::new(Recalling::default());
+        let (_agent, app, profile) = answering_agent(root.path(), answers.clone(), false).await;
+        let store = crate::chats::Conversations::of(&profile);
+        let first = ask_here(&app, "Where do herons nest?").await.unwrap();
+        let id = first["conversation"].as_str().unwrap().to_owned();
+        until("the first answer is kept", || {
+            store.get(&id).unwrap().unwrap().messages.len() == 2
+        })
+        .await;
+        ask_in(&app, "And egrets?", Some(&id)).await.unwrap();
+        until("the follow-up's answer is kept", || {
+            store.get(&id).unwrap().unwrap().messages.len() == 4
+        })
+        .await;
+
+        let servers = answers.servers.lock().unwrap().clone();
+        assert_eq!(
+            servers,
+            [vec![], vec![crate::chats::recall::SERVER.to_owned()]]
+        );
+        let kept = store.get(&id).unwrap().unwrap();
+        assert!(kept.messages[1].text.contains("no recall tool"));
+        let recalled = &kept.messages[3].text;
+        for part in [
+            "Turn 1 of this conversation.\nQuestion:\n",
+            "Where do herons nest?",
+            "Answer:\n",
+            "no recall tool",
+        ] {
+            assert!(recalled.contains(part), "{part:?}: {recalled}");
+        }
+        // Once the question is answered, its tool is closed.
+        until("the recall tool is closed", || {
+            app.chat_recall.open.lock().unwrap().is_empty()
+        })
+        .await;
+    }
+
     /// Asks `prompt` of this agent through Chat, going on in conversation `conversation` when
     /// given: the reply, or the refusal's status and body.
     async fn ask_in(
@@ -1042,7 +1207,7 @@ mod tests {
     /// page's state and its profile; when `service`, its sign-in service runs it.
     async fn answering_agent(
         root: &std::path::Path,
-        answers: Arc<Answers>,
+        answers: Arc<dyn crate::llm::Executor>,
         service: bool,
     ) -> (crate::agent::Agent, AppState, crate::profile::Profile) {
         use crate::agent::{Agent, AgentConfig, Network};
