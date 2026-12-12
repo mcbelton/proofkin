@@ -1015,12 +1015,16 @@ mod tests {
     use serde_json::json;
 
     use super::super::tests::{
-        ADELE, Alice, GROUP, MEETING, MEGAN, ONE, PRIVATE, QUESTION, SEEN, TENANT, adele, busy,
-        chat, list, message, ms, next_page, refused, utc,
+        ADELE, Alice, GROUP, MEETING, MEGAN, NoWait, ONE, PRIVATE, QUESTION, SEEN, TENANT, adele,
+        busy, chat, colleagues, list, message, ms, next_page, refused, utc,
     };
     use super::*;
+    use crate::llm::{LlmTask, Provider, Ran, TaskContext};
+    use crate::standin::learning;
+    use crate::standin::listening::{ChatType, Listed, ListenedChat};
+    use crate::standin::{Asking, INSTRUCTIONS, MODEL_TIMEOUT};
     use crate::workiq::audit::Audit;
-    use crate::workiq::client::{RequestIds, WorkIqErrorKind};
+    use crate::workiq::client::{FixedToken, RequestIds, WorkIqErrorKind};
 
     const AWAY: &str = "stand-in: you are away, so the agent polls your Teams chats for \
                         questions to you sent since Tue 2026-12-15 10:00: every 2 minutes in \
@@ -1396,6 +1400,115 @@ mod tests {
             .map(|entry| entry.outcome)
             .collect();
         assert_eq!(outcomes, ["ok", "ok", "ok", "refused", "ok"]);
+    }
+
+    /// The stand-in's model for Learn from this place, which a run that finds no question
+    /// answered never asks.
+    struct NoDrafts;
+
+    #[async_trait::async_trait]
+    impl Executor for NoDrafts {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _: &LlmTask, _: &TaskContext) -> Result<Ran> {
+            anyhow::bail!("there was nothing to draft")
+        }
+    }
+
+    /// Learn from this place reads on the stand-in's daily Work IQ budget, the one polling
+    /// uses, and keeps half of it for answering (#1844): a run stops reading before a fetch
+    /// would leave less, saying so, and the poll right after it still reads Alice's chats and
+    /// finds the questions to her in them, instead of pausing until midnight.
+    #[tokio::test]
+    async fn a_learning_run_leaves_half_the_budget_for_polling() {
+        let mut alice = Alice::with(FixedOffset::east_opt(3_600).unwrap(), 8);
+        alice.at("2026-12-15 09:00").await;
+        assert_eq!(alice.fetches(), 1);
+        // She lists the group chat Design review, whose members are all in her organization,
+        // and allows what is unlabeled; it has more pages than her stand-in's 8 calls a day
+        // would let a run read.
+        let design = "19:design@thread.v2";
+        alice.change(|standin| {
+            standin.chats.push(ListenedChat {
+                id: design.to_owned(),
+                name: "Design review".to_owned(),
+                kind: ChatType::Group,
+                ..ListenedChat::default()
+            });
+            standin.labels = Some(vec!["General".to_owned(), "unlabeled".to_owned()]);
+            Ok(())
+        });
+        alice.serve(&audience::chat_members(design), list(colleagues(), None));
+        let text = format!("<p>{PRIVATE}</p>");
+        for page in 1..=6 {
+            let url = match page {
+                1 => messages(design),
+                _ => format!("{}?$skiptoken={page}", messages(design)),
+            };
+            let said = message(
+                &format!("design-{page}"),
+                adele(),
+                "2026-12-14 12:00",
+                &text,
+                &[],
+            );
+            alice.serve(&url, list(vec![said], Some(&next_page(design, page + 1))));
+        }
+
+        // Who can read it, who Alice is and its first page: a second would leave fewer than
+        // the 4 calls kept for answering.
+        let audit = Audit::for_profile(&alice.profile)
+            .with_clock(alice.clock.clone())
+            .with_standin_budget(8);
+        let tokens = Arc::new(FixedToken("token".to_owned()));
+        let client = Client::with_transport(alice.work_iq.clone(), tokens)
+            .with_audit(Arc::new(audit))
+            .with_sleeper(Arc::new(NoWait));
+        let start = learning::Start {
+            place: Listed::Chat(design.to_owned()),
+            days: learning::DEFAULT_DAYS,
+            experts: Vec::new(),
+        };
+        let now = utc("2026-12-15 09:00");
+        let prepared = learning::prepare(&alice.profile, start, &client, now)
+            .await
+            .unwrap();
+        let asking = Asking {
+            executor: &NoDrafts,
+            provider: Provider::Copilot,
+            model: None,
+            effort: None,
+            instructions: &INSTRUCTIONS,
+            agent: None,
+            timeout: MODEL_TIMEOUT,
+            images: &[],
+        };
+        let run = learning::learn_from(&alice.profile, prepared, &client, &asking, now).await;
+        assert_eq!(run.state, learning::State::Stopped);
+        assert_eq!(run.stopped_by, Some(learning::StoppedBy::Budget));
+        assert_eq!(
+            run.why.as_deref(),
+            Some("stopped to keep 4 Work IQ calls for answering today")
+        );
+        assert_eq!(run.read, 1);
+        assert_eq!(alice.fetches(), 4);
+
+        // The next poll reads her chat list and their new messages, and finds the questions.
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+        assert_eq!(alice.fetches(), 6);
+        assert_eq!(alice.found().concat().len(), 4);
+        let logged = alice.logged().join("\n");
+        assert!(!logged.contains("pauses"), "{logged}");
+        let audit = alice.profile.dir.join(crate::workiq::audit::FILE);
+        let outcomes: Vec<String> = crate::workiq::audit::read(&audit)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.outcome)
+            .collect();
+        assert_eq!(outcomes, ["ok"; 6]);
     }
 
     #[tokio::test]

@@ -18,9 +18,12 @@
 //!   until it reaches the window's start, each fetch on the stand-in's own daily Work IQ
 //!   budget, at most [`MAX_PAGES`] fetches of each list. It never asks about other chats or the
 //!   owner's mail and files, and drops anything Work IQ gives from another chat or channel.
-//!   What Work IQ gives is untrusted data. The run stops when the budget is used up, or when
-//!   the owner stops it ([`stop`]), which it checks before each fetch and each draft. A team's
-//!   channel whose messages Work IQ doesn't give is left out, and the run says so.
+//!   What Work IQ gives is untrusted data. That budget is the one the stand-in reads its chats
+//!   and channels on to answer, so a run keeps half of it for answering ([`Allowance`]): it
+//!   stops before a fetch would leave the stand-in fewer calls that day, when the budget is used
+//!   up anyway, or when the owner stops it ([`stop`]), which it checks before each fetch and
+//!   each draft; and none starts once a run may use no more calls that day. A team's channel
+//!   whose messages Work IQ doesn't give is left out, and the run says so.
 //! - **Drafting**: a question there (a message that asks something, from someone other than
 //!   the owner or the people named, and not a stand-in's reply) is answered by the first later
 //!   message in its chat or thread from the owner or a person named that quotes it, or else
@@ -55,7 +58,7 @@ use super::listening::{Listed, Named, chat_id_ok};
 use super::{Asking, ModelUse, StandIn, cut, invisible, one_line, owner_name, stand_in_label};
 use crate::llm::Executor;
 use crate::profile::Profile;
-use crate::workiq::audit::{CallContext, Purpose};
+use crate::workiq::audit::{Audit, CallContext, Purpose};
 use crate::workiq::changes::html_text;
 use crate::workiq::client::Client;
 use crate::workiq::content::UNLABELED;
@@ -99,8 +102,9 @@ pub enum State {
     Drafting,
     /// It read the window and drafted what it found.
     Done,
-    /// The owner stopped it, or Work IQ did (the budget, throttling, a sign-in): it drafted
-    /// from what it had read, unless the owner stopped it.
+    /// The owner stopped it, or the budget did (a run keeps half of it for answering, see
+    /// [`Allowance`]), or Work IQ did (throttling, a sign-in): it drafted from what it had read,
+    /// unless the owner stopped it.
     Stopped,
     /// It couldn't read the place, or had no model.
     Failed,
@@ -112,7 +116,8 @@ pub enum State {
 pub enum StoppedBy {
     /// The owner.
     Owner,
-    /// The stand-in's daily Work IQ budget, used up.
+    /// The stand-in's daily Work IQ budget: a run used what it may of it today, keeping the
+    /// rest for answering (see [`Allowance`]), or the budget is used up.
     Budget,
     /// Work IQ otherwise: throttling, a sign-in, a policy, a failure.
     WorkIq,
@@ -531,6 +536,69 @@ enum Target {
     Channel { team: String, channel: String },
 }
 
+/// How many of the stand-in's Work IQ calls a run may use today. The stand-in reads its chats
+/// and channels to answer on the same daily budget, so a run keeps half of it for that: it may
+/// use what is left of the other half.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Allowance {
+    /// The stand-in's daily Work IQ budget, in calls.
+    pub per_day: u32,
+    /// The stand-in's calls today, its runs' among them.
+    pub used: u32,
+    /// The calls kept for answering: half the budget.
+    pub kept: u32,
+    /// The calls a run may still use today.
+    pub may_use: u32,
+}
+
+impl Allowance {
+    /// What the stand-in's budget in `audit` leaves a run today.
+    pub fn of(audit: &Audit) -> Self {
+        let per_day = audit.standin_per_day();
+        let used = audit.standin_today();
+        let kept = per_day.div_ceil(2);
+        Self {
+            per_day,
+            used,
+            kept,
+            may_use: per_day.saturating_sub(kept).saturating_sub(used),
+        }
+    }
+
+    /// What a run may use, in words: "may use up to 296 more Work IQ calls today: 300 of the
+    /// stand-in's 600 a day are kept for answering".
+    pub fn describe(&self) -> String {
+        if self.may_use == 0 {
+            format!(
+                "may use no more Work IQ calls today: the stand-in has used {} of its {} a day, \
+                 and {} are kept for answering",
+                self.used, self.per_day, self.kept
+            )
+        } else {
+            format!(
+                "may use up to {} more Work IQ calls today: {} of the stand-in's {} a day are \
+                 kept for answering",
+                self.may_use, self.kept, self.per_day
+            )
+        }
+    }
+}
+
+/// What the stand-in's budget leaves a run today through `client` (see [`Allowance`]); none
+/// when `client` counts no calls.
+pub fn allowance(client: &Client) -> Option<Allowance> {
+    client.audit().map(Allowance::of)
+}
+
+/// Fails with [`Halt::Kept`] once a fetch through `client` would leave the stand-in fewer Work
+/// IQ calls today than a run keeps for answering.
+fn room(client: &Client) -> Result<(), Halt> {
+    match allowance(client) {
+        Some(calls) if calls.may_use == 0 => Err(Halt::Kept(calls.kept)),
+        _ => Ok(()),
+    }
+}
+
 /// A run that [`prepare`] started, ready to read and draft (see [`learn_from`]).
 #[derive(Debug, Clone)]
 pub struct Prepared {
@@ -545,16 +613,19 @@ pub struct Prepared {
     targets: Vec<Target>,
 }
 
-/// A refusal of [`prepare`]: the field that is wrong (`place`, `days` or `experts`) and why.
+/// A refusal of [`prepare`]: the field that is wrong (`place`, `days`, `experts` or `budget`)
+/// and why.
 pub type Refused = (&'static str, anyhow::Error);
 
 /// Starts Learn from this place on `start` at `now`, through `client`, on the stand-in's own
 /// daily Work IQ budget: checks it (see [`Start::checked`]); refuses a place the owner hasn't
-/// listed, a run already going, and [`MAX_WAITING`] drafts waiting; then, before reading a
-/// message, a place people outside the owner's organization can read, or may (see
-/// [`outsiders`]), and one whose sensitivity label the stand-in's askers may not get. It finds
-/// the owner's Teams user ID and the people's named, refusing one Work IQ doesn't know, and
-/// records the run, reading. Nothing is read when it refuses, and nothing is recorded.
+/// listed, a run already going, and [`MAX_WAITING`] drafts waiting; and (`budget`), before
+/// asking Work IQ, a start once a run may use no more of the stand-in's calls today (see
+/// [`Allowance`]); then, before reading a message, a place people outside the owner's
+/// organization can read, or may (see [`outsiders`]), and one whose sensitivity label the
+/// stand-in's askers may not get. It finds the owner's Teams user ID and the people's named,
+/// refusing one Work IQ doesn't know, and records the run, reading. Nothing is read when it
+/// refuses, and nothing is recorded.
 pub async fn prepare(
     profile: &Profile,
     start: Start,
@@ -573,6 +644,15 @@ pub async fn prepare(
              can't tell who can read {name}: sign in to Work IQ again (proofkin auth login workiq)"
         )));
     };
+    if let Some(calls) = allowance(client).filter(|calls| calls.may_use == 0) {
+        return Err((
+            "budget",
+            anyhow!(
+                "Learn from this place {}; start it again tomorrow",
+                calls.describe()
+            ),
+        ));
+    }
     let targets = targets(client, &start.place, &name).await.map_err(place)?;
     if let Some(why) = outsiders(client, &start.place, &targets, &tenant)
         .await
@@ -822,6 +902,9 @@ async fn people(client: &Client, experts: &[String]) -> Result<(String, Vec<Stri
 enum Halt {
     /// The owner stopped it.
     Owner,
+    /// A fetch would have left the stand-in fewer Work IQ calls today than these, which a run
+    /// keeps for answering (see [`Allowance`]).
+    Kept(u32),
     /// Work IQ stopped it: the budget, throttling, a sign-in, a failure.
     Work(Failure),
     /// Work IQ didn't give what it read: why.
@@ -832,6 +915,7 @@ impl Halt {
     fn describe(&self) -> String {
         match self {
             Self::Owner => "you stopped it".to_owned(),
+            Self::Kept(kept) => format!("stopped to keep {kept} Work IQ calls for answering today"),
             Self::Work(failure) => failure.describe(),
             Self::Unreadable(why) => why.clone(),
         }
@@ -841,7 +925,7 @@ impl Halt {
     fn stopped_by(&self) -> Option<StoppedBy> {
         match self {
             Self::Owner => Some(StoppedBy::Owner),
-            Self::Work(Failure::Budget) => Some(StoppedBy::Budget),
+            Self::Kept(_) | Self::Work(Failure::Budget) => Some(StoppedBy::Budget),
             Self::Work(_) => Some(StoppedBy::WorkIq),
             Self::Unreadable(_) => None,
         }
@@ -1006,7 +1090,8 @@ fn going_on(profile: &Profile, change: impl FnOnce(&mut Run)) -> Result<(), Halt
 }
 
 /// Reads the messages of the chat `chat` sent from `since` (in milliseconds since the Unix
-/// epoch), newest first, through `client`, into `read`.
+/// epoch), newest first, through `client`, into `read`, while the stand-in's budget leaves it
+/// room (see [`room`]).
 async fn read_chat(
     profile: &Profile,
     client: &Client,
@@ -1022,6 +1107,7 @@ async fn read_chat(
     for _ in 0..MAX_PAGES {
         let messages = read.messages;
         going_on(profile, |run| run.read = messages)?;
+        room(client)?;
         let unreadable = || Halt::Unreadable("Work IQ didn't give the chat's messages".to_owned());
         let data = fetch(client, &[url.as_str()])
             .await?
@@ -1055,7 +1141,8 @@ async fn read_chat(
 
 /// Reads the threads of the channel `channel` of the team `team` changed from `since` (in
 /// milliseconds since the Unix epoch), newest first, and their replies, through `client`, into
-/// `read`: each thread a conversation.
+/// `read`: each thread a conversation; while the stand-in's budget leaves it room (see
+/// [`room`]).
 async fn read_channel(
     profile: &Profile,
     client: &Client,
@@ -1074,6 +1161,7 @@ async fn read_channel(
     for _ in 0..MAX_PAGES {
         let messages = read.messages;
         going_on(profile, |run| run.read = messages)?;
+        room(client)?;
         let unreadable =
             || Halt::Unreadable("Work IQ didn't give the channel's messages".to_owned());
         let data = fetch(client, &[url.as_str()])
@@ -1126,6 +1214,7 @@ async fn read_channel(
         fetches += 1;
         let messages = read.messages;
         going_on(profile, |run| run.read = messages)?;
+        room(client)?;
         let batch: Vec<(usize, String, String)> =
             queue.drain(..queue.len().min(MAX_BATCH)).collect();
         let urls: Vec<&str> = batch.iter().map(|(_, _, url)| url.as_str()).collect();
@@ -1294,11 +1383,13 @@ fn end(
 
 /// Reads and drafts for `prepared`, the run [`prepare`] started at `now`, through `client` on
 /// the stand-in's own daily Work IQ budget, asking the model as `asking` says: reads the
-/// place's messages in its window (see the module's documentation), stopping when the budget
-/// or another Work IQ failure stops every call, or when the owner stops it; then drafts an FAQ
-/// entry from each question there the owner or a person they named answered, at most
-/// [`MAX_DRAFTS`], each saved for review as it is made, unless the owner stopped it. The
-/// messages read are dropped when it ends. Returns the run as it ended.
+/// place's messages in its window (see the module's documentation), stopping before a fetch
+/// would leave the stand-in fewer calls today than a run keeps for answering (see
+/// [`Allowance`]), when the budget or another Work IQ failure stops every call, or when the
+/// owner stops it; then drafts an FAQ entry from each question there the owner or a person
+/// they named answered, at most [`MAX_DRAFTS`], each saved for review as it is made, unless
+/// the owner stopped it. The messages read are dropped when it ends. Returns the run as it
+/// ended.
 pub async fn learn_from(
     profile: &Profile,
     prepared: Prepared,
@@ -1361,7 +1452,7 @@ pub async fn learn_from(
             })
             .unwrap_or(run);
         }
-        Some(Halt::Work(_)) | None => {}
+        Some(Halt::Kept(_) | Halt::Work(_)) | None => {}
     }
     let mut found = pairs(&mut read.conversations, &answerers);
     let waiting: HashSet<String> = Learning::load(profile)

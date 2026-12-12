@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "STAND-LEARN-RESERVE",
+      "area": "stand-in",
+      "claim": "Learn from this place (#1844, src/standin/learning.rs) reads on the stand-in's daily Work IQ budget, the one polling reads the owner's chats and channels on, and keeps half of it for answering: a run, against a fake Work IQ, stops reading before a fetch would leave the stand-in fewer calls that day, saying it stopped to keep them for answering today (stopped by the budget), makes no call past that and drafts from what it read; no run starts again that day, refused (budget) before Work IQ is asked and recording nothing. The stand-in's poll right after such a run, on the same budget, still reads the owner's chat list and new messages and finds the questions to them, its calls all sent, instead of pausing until midnight. `proofkin standin learn start` and the Where it listens tab's Learn from this place section say how many calls a run may use today (GET /api/standin/learn's calls, shown under the form in the server's words).",
+      "tests": [
+        "lib::standin::learning::the_budget_or_the_owner_stops_it",
+        "lib::standin::chats::watcher::a_learning_run_leaves_half_the_budget_for_polling",
+        "ui::the_standin_dialog_learns_from_a_listed_place_and_reviews_its_drafts"
+      ]
+    }
+  ]
+}

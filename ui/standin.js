@@ -2396,6 +2396,13 @@ function renderStandinLearnRun() {
   $("#standin-learn-submit").disabled = going;
 }
 
+/// How many of the stand-in's Work IQ calls a run may use today, in the server's words, under
+/// the form: it keeps half the stand-in's daily budget for answering.
+function renderStandinLearnCalls() {
+  const calls = standinState.learn?.calls;
+  standinWords($("#standin-learn-calls"), calls ? `A run ${calls.shown}.` : "");
+}
+
 /// A draft's ID prefix for its controls.
 function standinLearnDraftId(draft) {
   return `standin-learn-draft-${draft.id}`;
@@ -2480,6 +2487,7 @@ function renderStandinLearnDrafts() {
 
 function renderStandinLearn(drafts = true) {
   renderStandinLearnRun();
+  renderStandinLearnCalls();
   if (drafts) renderStandinLearnDrafts();
 }
 

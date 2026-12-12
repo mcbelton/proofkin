@@ -1,9 +1,10 @@
 //! Learn from this place in the web UI (see [`crate::standin::learning`] and
-//! docs/stand-in.md), as `proofkin standin learn` handles it: what the last run did and the
-//! drafts waiting for review; starting a run on a chat, team or channel the owner listed, which
-//! reads in the background once the place passes its checks; stopping it; and editing,
-//! approving or rejecting a draft. Each answers what Learn from this place keeps as it is
-//! then, and each refusal names its field, in the server's words.
+//! docs/stand-in.md), as `proofkin standin learn` handles it: what the last run did, the drafts
+//! waiting for review and how many of the stand-in's Work IQ calls a run may use today;
+//! starting a run on a chat, team or channel the owner listed, which reads in the background
+//! once the place passes its checks; stopping it; and editing, approving or rejecting a draft.
+//! Each answers what Learn from this place keeps as it is then, and each refusal names its
+//! field, in the server's words.
 
 use std::path::PathBuf;
 
@@ -16,9 +17,10 @@ use super::{ApiError, AppState, internal};
 use crate::profile::Profile;
 use crate::standin::StandIn;
 use crate::standin::learning::{
-    self, DEFAULT_DAYS, Draft, Learning, MAX_DRAFTS, MAX_EXPERTS, MAX_QUESTION_CHARS, MAX_WAITING,
-    Run, Start, WINDOWS,
+    self, Allowance, DEFAULT_DAYS, Draft, Learning, MAX_DRAFTS, MAX_EXPERTS, MAX_QUESTION_CHARS,
+    MAX_WAITING, Run, Start, WINDOWS,
 };
+use crate::workiq::audit::Audit;
 
 /// `run` as the page shows it at `now`: as Learn from this place keeps it (with who or what
 /// stopped it, `stopped_by`: `owner`, `budget` or `work-iq`), with whether it is going
@@ -43,8 +45,17 @@ fn draft_view(draft: &Draft) -> Value {
     value
 }
 
-/// What Learn from this place keeps for `profile`: `{run, drafts, windows, default_days,
-/// max_experts, max_drafts, max_waiting, max_question_chars, shown}`.
+/// What the stand-in's daily Work IQ budget leaves a run of `profile` today, as the page shows
+/// it: `{per_day, used, kept, may_use}` (see [`Allowance`]), in words (`shown`).
+fn calls_view(profile: &Profile) -> Value {
+    let calls = Allowance::of(&Audit::for_profile(profile));
+    let mut value = serde_json::to_value(calls).unwrap_or_else(|_| json!({}));
+    value["shown"] = json!(calls.describe());
+    value
+}
+
+/// What Learn from this place keeps for `profile`: `{run, drafts, calls, windows,
+/// default_days, max_experts, max_drafts, max_waiting, max_question_chars, shown}`.
 fn view(profile: &Profile) -> Result<Value, ApiError> {
     let learning = Learning::load(profile).map_err(|e| internal(format!("{e:#}")))?;
     let now = chrono::Utc::now().timestamp();
@@ -52,6 +63,7 @@ fn view(profile: &Profile) -> Result<Value, ApiError> {
     Ok(json!({
         "run": learning.run.as_ref().map(|run| run_view(run, now)),
         "drafts": drafts,
+        "calls": calls_view(profile),
         "windows": WINDOWS,
         "default_days": DEFAULT_DAYS,
         "max_experts": MAX_EXPERTS,
@@ -73,9 +85,10 @@ pub(super) async fn get(State(s): State<AppState>) -> Result<Json<Value>, ApiErr
 /// message is read: refused, naming the field, for a place the owner hasn't listed, one people
 /// outside the organization can read or whose label the stand-in's askers may not get, or a run
 /// already going (`place`), another window (`days`), a person who isn't one, or that Work IQ
-/// doesn't know (`experts`), and no model (`model`); nothing is recorded then. Otherwise it
-/// reads and drafts in the background, on the running agent's executor when it runs the
-/// stand-in's provider, and answers what Learn from this place keeps, the run reading.
+/// doesn't know (`experts`), a start once a run may use no more of the stand-in's Work IQ calls
+/// today (`budget`), and no model (`model`); nothing is recorded then. Otherwise it reads and
+/// drafts in the background, on the running agent's executor when it runs the stand-in's
+/// provider, and answers what Learn from this place keeps, the run reading.
 pub(super) async fn start(
     State(s): State<AppState>,
     Json(body): Json<Value>,

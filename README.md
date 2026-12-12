@@ -1141,7 +1141,8 @@ it back to Practice. See
 you name, answered. It refuses, before reading anything, a place people outside your
 organization can read, or whose sensitivity label the stand-in doesn't allow (a chat has no
 label: allow `unlabeled` to learn from one). It spends the
-stand-in's own Work IQ budget, and stops when that runs out or you press Stop. You approve
+stand-in's own Work IQ budget, keeping half of it each day for answering: it stops before it
+would use that half, or when you press Stop. You approve
 (into a topic, as that place's FAQ source), edit or reject each draft, which shows its
 sensitivity label and a link to the message. Nothing is kept of the messages read or of a
 rejected draft. Run it in the dialog's Where it listens tab, or with `proofkin standin learn`:
@@ -11225,7 +11226,7 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin source refresh <topic> <id> [--file <path>] --profile P` | Reads a source again and replaces its text: a link or a search as added, a file from `--file`. A refresh that fails keeps the last copy, says why and exits with an error |
 | `proofkin standin source weekly <topic> <id> on\|off --profile P` | Turns a link's or a search's weekly refresh on or off, on the stand-in's own Work IQ budget; a file can't be refreshed each week |
 | `proofkin standin source remove <topic> <id> --profile P` | Removes a source, and its knowledge base topic unless another stand-in topic answers from it; refused when the topic would be left with nothing to answer from |
-| `proofkin standin learn start --chat <chat>\|--team <team> [--channel <channel>] [--days 7\|30\|90] [--expert <person>]... --profile P`, `learn stop\|show`, `learn edit\|approve\|reject <id>` | [Learn from this place](docs/stand-in.md#learn-from-this-place): `start` drafts FAQ entries from what you, or the people `--expert` names, answered in a place you listed (the last 30 days unless `--days`), and refuses a place people outside your organization can read; `stop` stops it, keeping its drafts; `show` lists the drafts waiting; `edit --question\|--answer` changes one, `approve --topic <topic>` adds it to that topic's FAQ source for the place, and `reject` deletes it, keeping nothing |
+| `proofkin standin learn start --chat <chat>\|--team <team> [--channel <channel>] [--days 7\|30\|90] [--expert <person>]... --profile P`, `learn stop\|show`, `learn edit\|approve\|reject <id>` | [Learn from this place](docs/stand-in.md#learn-from-this-place): `start` drafts FAQ entries from what you, or the people `--expert` names, answered in a place you listed (the last 30 days unless `--days`), keeping half the stand-in's daily Work IQ budget for answering, and refuses a place people outside your organization can read; `stop` stops it, keeping its drafts; `show` lists the drafts waiting; `edit --question\|--answer` changes one, `approve --topic <topic>` adds it to that topic's FAQ source for the place, and `reject` deletes it, keeping nothing |
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |

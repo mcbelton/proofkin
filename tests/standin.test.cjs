@@ -3220,6 +3220,14 @@ async function learningCases() {
   assert.ok($("#standin-learn-stop").hidden, "Stop shows only while a run goes");
   assert.ok(!$("#standin-learn-submit").disabled);
 
+  // Under the form, how many of the stand-in's Work IQ calls a run may use today, in the
+  // server's words: it keeps half of its daily budget for answering.
+  assert.equal(before.calls.kept, before.calls.per_day / 2);
+  assert.ok(before.calls.may_use > 0, JSON.stringify(before.calls));
+  assert.ok(before.calls.shown.startsWith(`may use up to ${before.calls.may_use} more Work IQ calls today`), before.calls.shown);
+  assert.equal(said($("#standin-learn-calls")), `A run ${before.calls.shown}.`);
+  assert.equal($("#standin-learn-submit").getAttribute("aria-describedby"), "standin-learn-calls");
+
   // The form: a place listed and saved, the window (30 days by default) and the people whose
   // answers count.
   assert.deepEqual(optionsOf("#standin-learn-place"), [

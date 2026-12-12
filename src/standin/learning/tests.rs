@@ -592,9 +592,10 @@ async fn nothing_is_kept_from_rejected_drafts_or_the_messages_read() {
     assert!(standin.topics[0].sources.is_empty());
 }
 
-/// When the stand-in's daily Work IQ budget is used up, the run stops reading, saying so, and
-/// drafts from what it read; it makes no call the budget doesn't allow. When Alice stops a
-/// run, it reads nothing more and drafts nothing.
+/// A run keeps half the stand-in's daily Work IQ budget for answering: it stops reading before
+/// a fetch would leave the stand-in fewer calls that day, saying so, and drafts from what it
+/// read; it makes no call past that, and no run starts again that day, refused before Work IQ
+/// is asked. When Alice stops a run, it reads nothing more and drafts nothing.
 #[tokio::test]
 async fn the_budget_or_the_owner_stops_it() {
     let alice = Alice::new();
@@ -627,20 +628,36 @@ async fn the_budget_or_the_owner_stops_it() {
     alice.work_iq.serve(&page(2), second);
     alice.work_iq.serve(&page(3), list(Vec::new(), None));
 
-    // Who can read the chat, who Alice is, then two pages: the third is over budget.
-    let client = alice.client(4);
+    // Who can read the chat, who Alice is, then two pages: a third would leave her stand-in
+    // fewer than the 4 calls of its 8 a day that a run keeps for answering.
+    let client = alice.client(8);
     let chat = Listed::Chat(GROUP.to_owned());
+    let calls = allowance(&client).unwrap();
+    assert_eq!((calls.per_day, calls.kept, calls.may_use), (8, 4, 4));
     let prepared = alice.prepare(chat.clone(), &[], &client).await.unwrap();
     let run = alice.learn_from(prepared, &client).await;
     assert_eq!(run.state, State::Stopped);
-    let budget = "the stand-in's daily Work IQ budget is used up";
-    assert_eq!(run.why.as_deref(), Some(budget));
+    let kept = "stopped to keep 4 Work IQ calls for answering today";
+    assert_eq!(run.why.as_deref(), Some(kept));
     assert_eq!(run.stopped_by, Some(StoppedBy::Budget));
     assert_eq!(run.read, 3);
     let read: Vec<String> = alice.fetched().concat();
     assert_eq!(read.len(), 4, "{read:?}");
     assert!(!read.contains(&page(3)), "{read:?}");
     assert_eq!(alice.learning().drafts.len(), 1);
+    let calls = allowance(&client).unwrap();
+    assert_eq!((calls.used, calls.may_use), (4, 0));
+
+    // No run starts again today: refused before Work IQ is asked, saying why.
+    let (field, why) = alice.prepare(chat.clone(), &[], &client).await.unwrap_err();
+    assert_eq!(field, "budget");
+    assert_eq!(
+        format!("{why:#}"),
+        "Learn from this place may use no more Work IQ calls today: the stand-in has used 4 of \
+         its 8 a day, and 4 are kept for answering; start it again tomorrow"
+    );
+    assert_eq!(alice.fetched().concat().len(), 4);
+    assert_eq!(alice.learning().run.unwrap().why.as_deref(), Some(kept));
 
     // Alice stops the next run before it reads a message; another can't start meanwhile.
     let fetched = alice.fetched().len();

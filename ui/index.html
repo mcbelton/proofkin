@@ -2093,7 +2093,7 @@
         <section class="form-section" id="standin-learn-section" aria-labelledby="standin-learn-h">
           <div class="form-section-head">
             <h3 id="standin-learn-h">Learn from this place</h3>
-            <p class="form-section-about muted small">Reads a chat, team or channel you listed through Work IQ, on the <span class="whole-word">stand-in's</span> own daily budget, and drafts an FAQ entry from each question you, or the people you name, answered there. Only the entries you approve join a topic; it keeps none of the messages it read.</p>
+            <p class="form-section-about muted small">Reads a chat, team or channel you listed through Work IQ, on the <span class="whole-word">stand-in's</span> own daily budget, keeping half of it for answering, and drafts an FAQ entry from each question you, or the people you name, answered there. Only the entries you approve join a topic; it keeps none of the messages it read.</p>
           </div>
           <form id="standin-learn-form" class="tool-form standin-form" novalidate aria-labelledby="standin-learn-h">
             <div class="form-grid">
@@ -2117,9 +2117,10 @@
                 <p class="form-error field-error" id="standin-learn-experts-error" role="alert"></p>
               </div>
             </div>
+            <p class="muted small" id="standin-learn-calls"></p>
             <p class="form-error field-error" id="standin-learn-error" role="alert"></p>
             <div class="dialog-actions">
-              <button type="submit" class="btn primary" id="standin-learn-submit" data-icon="run">Start learning</button>
+              <button type="submit" class="btn primary" id="standin-learn-submit" data-icon="run" aria-describedby="standin-learn-calls">Start learning</button>
             </div>
           </form>
           <div class="standin-learn-run" id="standin-learn-run" role="group" aria-label="The last run" tabindex="-1">

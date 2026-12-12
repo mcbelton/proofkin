@@ -139,9 +139,9 @@ describes:
    back.
 9. When the owner is back, the digest, built from the log without the model, lists every
    question, what it answered and from which sources, and what's waiting.
-10. The stand-in's Work IQ calls stay within its own daily budget (600 calls by default). When
-    it is spent, polling pauses until midnight in the owner's time zone, and `show` and the
-    digest say so.
+10. The stand-in's Work IQ calls stay within its own daily budget (600 calls by default), and
+    Learn from this place keeps half of it for answering. When it is spent, polling pauses
+    until midnight in the owner's time zone, and `show` and the digest say so.
 
 ## How it works
 
@@ -1170,7 +1170,7 @@ Each command below follows `proofkin standin`:
 | `source refresh <topic> <id> [--file <path>]` | Reads a source again and replaces its text: a link or a search as it was added, a file from `--file`, which a file source needs and no other takes. A refresh that fails keeps the last copy, notes when and why on the source, prints it, and fails saying why. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
 | `source weekly <topic> <id> on\|off` | Turns a link's or a search's weekly refresh on or off: while the stand-in is on, the agent reads it again a week after it was last read (a day after a failed weekly refresh), on the stand-in's own Work IQ budget. It refuses a file. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
 | `source remove <topic> <id>` | Removes a source, and its knowledge base topic unless another of the stand-in's topics answers from it. It refuses when the topic would be left with nothing to answer from. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
-| `learn start --chat <chat>\|--team <team> [--channel <channel>] [--days 7\|30\|90] [--expert <person>]...` | Learns from a group or meeting chat, team or watched channel the owner listed, by its name in any case or its ID: reads its last 30 days (or `--days`) on the stand-in's Work IQ budget and drafts an FAQ entry from each question there the owner, or a person `--expert` names (an email address or a Teams user ID, at most 20), answered. It waits for the run and prints how it ended. It refuses, before reading a message, a place people outside the organization can read, or may, and one whose sensitivity label the stand-in doesn't allow. See [Learn from this place](#learn-from-this-place). | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
+| `learn start --chat <chat>\|--team <team> [--channel <channel>] [--days 7\|30\|90] [--expert <person>]...` | Learns from a group or meeting chat, team or watched channel the owner listed, by its name in any case or its ID: reads its last 30 days (or `--days`) on the stand-in's Work IQ budget, keeping half of it for answering, and drafts an FAQ entry from each question there the owner, or a person `--expert` names (an email address or a Teams user ID, at most 20), answered. It says how many calls the run may use today, waits for the run and prints how it ended. It refuses, before reading a message, a place people outside the organization can read, or may, one whose sensitivity label the stand-in doesn't allow, and a start once the stand-in has used half its budget that day. See [Learn from this place](#learn-from-this-place). | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
 | `learn stop` | Stops the run going before its next fetch or draft, keeping the drafts it made. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
 | `learn show [--json]` | Shows what the last run did and why it ended, then each draft waiting for review: its number, question, answer, who answered and when, the place, its label and its link. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
 | `learn edit <id> [--question "<question>"] [--answer "<answer>"]` | Changes a draft's question (one line, at most 300 characters) or answer (at most 4,000 characters) before it is approved. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
@@ -1531,8 +1531,9 @@ label, the first of its group's, is its channels' too, and a chat has none in Mi
 so its entries are `unlabeled`. With the default labels, that refuses every chat, and every team
 without a label, until the owner allows `unlabeled` too (`proofkin standin labels
 General,Public,unlabeled`). And it refuses a place not listed, a second run while one goes,
-a start while 200 drafts wait, no model, and an owner whose organization Proofkin doesn't know
-(sign in to Work IQ again). Nothing is read or recorded when it refuses.
+a start while 200 drafts wait, a start once a run may use no more of the stand-in's Work IQ
+calls that day (see **The budget and Stop** below), no model, and an owner whose organization
+Proofkin doesn't know (sign in to Work IQ again). Nothing is read or recorded when it refuses.
 
 **The window.** The last 7, 30 (the default) or 90 days, read newest first until the window's
 start, at most 20 fetches of each list (a chat's messages, a channel's threads, a thread's
@@ -1551,11 +1552,15 @@ skipped). A run drafts at most 50 entries, from the latest questions it found, a
 again an answer whose draft still waits.
 
 **The budget and Stop.** Each Work IQ call counts toward the stand-in's own daily budget (600
-calls by default, `proofkin standin budget`), the one polling uses: a long run can spend what
-polling needs that day (see
-[Polling and the Work IQ budget](#polling-and-the-work-iq-budget)). When the budget is used up,
-the run stops reading and drafts from what it read (*Out of budget*); throttling, a sign-in or
-a policy stops it the same way (*Stopped by Work IQ*). **Stop** (or `proofkin standin learn
+calls by default, `proofkin standin budget`), the same budget polling uses to read the chats
+and channels the stand-in answers in (see
+[Polling and the Work IQ budget](#polling-and-the-work-iq-budget)). So a run keeps half of it
+for answering: it may use only what the stand-in hasn't used of the other half that day. It
+stops reading before a call would leave the stand-in fewer calls that day, and drafts from what
+it read (*Out of budget*, "stopped to keep 300 Work IQ calls for answering today"); no run
+starts once a run may use no more calls that day. `learn start` and the section say how many
+calls a run may use today. A budget used up anyway, throttling, a sign-in or a policy stops it
+the same way (*Out of budget*, or *Stopped by Work IQ*). **Stop** (or `proofkin standin learn
 stop`) stops it before its next fetch or draft, keeping the drafts it made; stopped while it
 reads, it drafts nothing. One run goes at a time. A run that hasn't said where it is for 15
 minutes counts as ended: its process stopped.
@@ -1592,28 +1597,32 @@ and nothing is kept of a rejected draft.
 > proofkin standin learn reject 4 --profile alice
 ```
 
-`learn start` waits for the run and prints how it ended; the web UI runs it in the background on
-the agent. The section sits in **Where it listens**, after **Add a chat, team or channel**:
+`learn start` says how many calls the run may use today, waits for the run and prints how it
+ended; the web UI runs it in the background on the agent. The section sits in **Where it
+listens**, after **Add a chat, team or channel**:
 
 - **Place**: a chat, team or channel listed and saved (a channel not looked up yet can't be
   picked). **Learn FAQ entries** in a saved place's row picks it here, and focus goes to the
   window. **How far back it reads**: the last 7, 30 (the default) or 90 days. **People whose
   answers count** (optional): besides the owner, email addresses or Teams user IDs, separated
-  by commas, at most 20. **Start learning** sends `POST /api/standin/learn` (`{"place",
-  "days", "experts"}`, the place as `{"chat": id}`, `{"team": id}` or `{"team": id,
-  "channel": id}`).
+  by commas, at most 20. Under them, how many of the stand-in's Work IQ calls a run may use
+  today, in the server's words ("A run may use up to 296 more Work IQ calls today: 300 of the
+  stand-in's 600 a day are kept for answering."). **Start learning** sends `POST
+  /api/standin/learn` (`{"place", "days", "experts"}`, the place as `{"chat": id}`, `{"team":
+  id}` or `{"team": id, "channel": id}`).
 - A refusal (see **Where it refuses** above, or a window it doesn't offer, or a person who
   isn't one or that Work IQ doesn't know) shows next to its field (`place`, `days`, `experts`;
-  another, like `model`, under the form), in the server's words, keeping what was typed, and
-  nothing starts.
+  another, like `model` or `budget`, under the form), in the server's words, keeping what was
+  typed, and nothing starts.
 - The last run shows under the form, in the server's words, with a badge saying where it is
   (*Reading*, *Drafting*, *Stopping*) or why it ended: *Done*, *Stopped by you*, *Out of
-  budget* (the stand-in's daily Work IQ budget was used up: it drafted from what it had read),
-  *Stopped by Work IQ* (throttling, a sign-in, a policy), *Failed*, or *Ended* when it stopped
-  saying where it is (its process ended); then when it started and last said where it is, and
-  the people whose answers count. While it goes, the section reads it again every few seconds
-  while the dialog is open, **Start learning** is off, and **Stop** (`POST
-  /api/standin/learn/stop`) stops it before its next read or draft, keeping the drafts it made.
+  budget* (it used what it may of the stand-in's daily Work IQ budget, keeping half for
+  answering, or the budget was used up: it drafted from what it had read), *Stopped by Work
+  IQ* (throttling, a sign-in, a policy), *Failed*, or *Ended* when it stopped saying where it
+  is (its process ended); then when it started and last said where it is, and the people whose
+  answers count. While it goes, the section reads it again every few seconds while the dialog
+  is open, **Start learning** is off, and **Stop** (`POST /api/standin/learn/stop`) stops it
+  before its next read or draft, keeping the drafts it made.
 - **Drafts to review**, oldest first, each with its question, its answer, who answered and
   when, the place, its sensitivity label and **Open the message in Teams** (when Work IQ gave
   a link), then **Approve**, **Edit** and **Reject**. **Topic approved entries join**, above
@@ -1625,11 +1634,14 @@ the agent. The section sits in **Where it listens**, after **Add a chat, team or
   then deletes the draft (`DELETE /api/standin/learn/drafts/{id}`), keeping nothing of it. A
   refusal shows next to the topic, the question or the answer, else under the draft.
 
-`GET /api/standin/learn` gives `{run, drafts, windows, default_days, max_experts,
+`GET /api/standin/learn` gives `{run, drafts, calls, windows, default_days, max_experts,
 max_drafts, max_waiting, max_question_chars, shown}`; the run has the fields
 `standin-learning.json` keeps, `stopped_by` (`owner`, `budget` or `work-iq`) among them, with
 `going`, `started_ms`, `updated_ms` and `shown`; each draft has `answered_ms`, `entry` (the
-FAQ entry it adds) and `shown`. A refusal is `{"error", "field"}`.
+FAQ entry it adds) and `shown`; `calls` is `{per_day, used, kept, may_use, shown}`: the
+stand-in's daily Work IQ budget, its calls today, the calls kept for answering (half the
+budget) and those a run may still use today, then that in words. A refusal is `{"error",
+"field"}`.
 
 #### The Try it tab
 

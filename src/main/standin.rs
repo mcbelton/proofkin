@@ -894,9 +894,11 @@ budget; a file is read again only when you give it again."#)]
 pub(super) enum StandinLearnCommand {
     /// Learn from a group chat, meeting chat, team or channel you listed: read its messages
     /// of the last days through Work IQ, on the stand-in's own daily budget, and draft an FAQ
-    /// entry from each question there that you, or a person you name, answered. It runs until
-    /// it has read the window, the budget is used up, or you stop it (proofkin standin learn
-    /// stop); the drafts wait for you to approve, edit or reject.
+    /// entry from each question there that you, or a person you name, answered. It keeps half
+    /// that budget for the stand-in to answer, and says how many calls it may use today. It
+    /// runs until it has read the window, it would leave less of the budget than that, or you
+    /// stop it (proofkin standin learn stop); the drafts wait for you to approve, edit or
+    /// reject.
     #[command(after_help = r#"examples:
   proofkin standin learn start --chat "Release planning" --profile alice
   proofkin standin learn start --team Payments --days 90 --expert megan@contoso.com \
@@ -2162,6 +2164,9 @@ async fn run_standin_learn(command: StandinLearnCommand) -> Result<()> {
                  --profile {}",
                 profile.name, prepared.run.name, profile.name
             );
+            if let Some(calls) = learning::allowance(&client) {
+                println!("It {}.", calls.describe());
+            }
             let run =
                 learning::learn_with_model(&profile, prepared, &client, None, bridge.path(), now)
                     .await;
