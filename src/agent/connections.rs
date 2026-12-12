@@ -187,6 +187,8 @@ impl Inner {
         self.left.lock().unwrap().remove(&id);
         // A peer gone on purpose that connects again is back (#1309).
         self.departed.lock().unwrap().remove(&id);
+        // So is one that restarted onto an upgrade (#2111).
+        self.upgrades.holds.connected(id);
         // A peer back within the disconnect grace was never reported gone, so it
         // isn't reported as joining again either.
         if self.announced.lock().unwrap().insert(id) {

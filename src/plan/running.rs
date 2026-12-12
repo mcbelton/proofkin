@@ -19,6 +19,7 @@ use super::controls::{
 use super::conventions::Linked;
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
+use super::holder_waits::{HolderWaits, Look, about_to_take, holder_of, presence};
 use super::live_squads::LiveSquads;
 use super::m365::{
     apply_changes, ask_workiq, change_previews, evidence_labels, m365_refusal, proposal_problem,
@@ -1121,6 +1122,10 @@ pub(crate) async fn run_plan_reporting(
     let mut handing: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: Box<HashMap<String, UpgradeWait>> = Box::default();
+    // Pull request steps waiting for the member that holds their branch, and the branches its
+    // pull request steps are about to take: the boss asks the members holding them to upgrade
+    // when idle only once they are taken (#2111).
+    let mut holder_waits = Box::new(HolderWaits::new(agent.branch_holds(ctx.plan)));
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: Box<HashMap<String, String>> = Box::default();
     // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
@@ -1289,6 +1294,7 @@ pub(crate) async fn run_plan_reporting(
                     routes.entry(id.clone()).or_default().moved_by =
                         Some(format!("moved {}", ask.said_for(&from)));
                     upgrade_waits.remove(&id);
+                    holder_waits.end(&id);
                     targets.insert(id.clone(), to);
                     if !matches!(states[&id], StepState::Waiting) {
                         on_update(&id, &StepState::Waiting, None);
@@ -1349,6 +1355,7 @@ pub(crate) async fn run_plan_reporting(
                 // A held step, or one that hasn't started in a paused plan, waits (#1035);
                 // work sent before a restart is waited for again (its pauses still apply).
                 if ctx.pauses.holds(&step.id) && !sent_before.contains_key(&step.id) {
+                    holder_waits.end(&step.id);
                     if !matches!(states[&step.id], StepState::Waiting) {
                         on_update(&step.id, &StepState::Waiting, None);
                         states.insert(step.id.clone(), StepState::Waiting);
@@ -1908,6 +1915,38 @@ pub(crate) async fn run_plan_reporting(
                         .map(|to_member| pick_for_step(&to_member, &states, route, &history))
                         .filter(Result::is_ok)
                         .unwrap_or_else(|| pick_for_step(step, &states, route, &history));
+                    // A pull request step whose branch's member is away, or installs or
+                    // restarts onto an upgrade, waits for it rather than fail at once (#2111): up
+                    // to the grace a running step's peer has to come back, then it fails as
+                    // before. One that waits for something else already goes on waiting so.
+                    let waits_already = picked.as_ref().err().is_some_and(|error| {
+                        pause_wait(error).is_some() || waits_for_member(error)
+                    });
+                    let holder = (pull.is_none() && !waits_already)
+                        .then(|| holder_of(plan, original, &step.target, &states, squads))
+                        .flatten()
+                        .map(|holder| {
+                            let presence = presence(agent, &holder);
+                            (holder, presence)
+                        });
+                    let placed = picked.as_ref().ok().map(|choice| choice.peer.name.as_str());
+                    match holder_waits.look(&step.id, holder, placed, agent.step_task_grace()) {
+                        Look::Go => {}
+                        Look::Wait(text) => {
+                            line.look(step, squads, &agent.peers(), None);
+                            wait_for_peer(&step.id, &mut states, text, &mut on_update);
+                            continue;
+                        }
+                        Look::GaveUp => {
+                            if let Err(error) = &picked {
+                                let state = StepState::from_error(None, error);
+                                on_update(&step.id, &state, None);
+                                states.insert(step.id.clone(), state);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
                     // Its peer is gone on purpose (#1309): why, if it waits here for its
                     // squad or its owner rather than for that peer.
                     let gone_why = picked.as_ref().err().and_then(|error| {
@@ -2655,6 +2694,14 @@ pub(crate) async fn run_plan_reporting(
                 });
             }
         }
+        // The branches its pull request steps are about to take now: a member holding one is
+        // asked to upgrade when idle only once its step has taken it, as its task then keeps the
+        // member busy (#2111).
+        holder_waits.hold(about_to_take(plan, &states, &targets, squads, |id| {
+            ctx.pauses.holds(id)
+                || ctx.resume.pulls.contains_key(id)
+                || routes.get(id).is_some_and(|route| route.pull.is_some())
+        }));
         // Its steps that wait for room keep their place in the boss's line; a step sent to a
         // member keeps when it began to wait until its model starts there, so its task waits
         // there at its place, and a squad step looks again while queued there. The others leave

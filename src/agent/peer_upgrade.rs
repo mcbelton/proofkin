@@ -15,6 +15,7 @@ use tokio::sync::{
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::upgrade_holds::{BranchHold, HeldAsk, UpgradeHolds};
 use super::{Agent, Event, Inner, PeerHandle, PeerInfo, TaskStop};
 use crate::Profile;
 use crate::protocol::{Message, UpgradeStatus};
@@ -227,6 +228,9 @@ pub(super) struct Upgrades {
     busy: Arc<Busy>,
     /// A restart its owner asked for that waits for this agent to be idle (#1800).
     restart_wait: watch::Sender<Option<RestartWait>>,
+    /// What holds its requests to upgrade back: the branches its running plans' pull request
+    /// steps are about to take (#2111).
+    pub(super) holds: UpgradeHolds,
 }
 
 /// Who an upgrade this agent waits to install is for: a peer's request, or the latest
@@ -402,6 +406,7 @@ impl Upgrades {
             restarting: watch::Sender::new(false),
             busy: Arc::default(),
             restart_wait: watch::Sender::new(None),
+            holds: UpgradeHolds::default(),
         }
     }
 
@@ -616,19 +621,25 @@ impl Agent {
     }
 
     pub fn peer_upgrade_status(&self, peer: EndpointId) -> Option<&'static str> {
-        let observed = self
-            .inner
-            .peers
-            .lock()
-            .unwrap()
-            .get(&peer)?
-            .version
-            .clone()?;
+        let (observed, conn) = {
+            let peers = self.inner.peers.lock().unwrap();
+            let handle = peers.get(&peer)?;
+            (handle.version.clone()?, handle.conn_id)
+        };
+        let holds = &self.inner.upgrades.holds;
+        // It said it restarts onto an upgrade on this connection, which ends as it does.
+        if holds.restarts_on(peer, conn) {
+            return Some("restarting");
+        }
         let attempts = self.inner.upgrades.attempts.lock().unwrap();
         let asked = attempts
             .asked
             .get(&peer.to_string())
-            .filter(|a| attempts.pending(peer, a) && Some(a.observed) == version(&observed))?;
+            .filter(|a| attempts.pending(peer, a) && Some(a.observed) == version(&observed));
+        let Some(asked) = asked else {
+            // Asked to upgrade when idle, it is asked once the branches it holds are taken.
+            return holds.holds(peer).then_some("waiting");
+        };
         match asked.phase.as_ref()? {
             UpgradeStatus::Waiting { now: true, .. } => Some("stopping"),
             UpgradeStatus::Waiting { .. } => Some("waiting"),
@@ -915,6 +926,33 @@ impl Inner {
             "{} already has a request to upgrade to v{requested}",
             peer.name
         );
+        // A pull request step of a running plan is about to take a branch it holds: idle, it
+        // would restart before the step took it, so it is asked once the step has (#2111).
+        // Upgrade now goes at once, in place of a request held back.
+        if now {
+            self.upgrades.holds.forget(id);
+        } else if let Some(waits_for) = self.upgrades.holds.waits_for(&peer.name) {
+            let ask = HeldAsk {
+                name: peer.name.clone(),
+                requested,
+                automatic,
+                retry,
+            };
+            if self.upgrades.holds.hold(id, ask) {
+                let text = format!(
+                    "Will ask {} to upgrade to v{requested} once {waits_for}",
+                    peer.name
+                );
+                self.note_upgrade(&mut attempts, false, text);
+            } else {
+                ensure!(
+                    automatic,
+                    "{} already has a request to upgrade to v{requested}",
+                    peer.name
+                );
+            }
+            return Ok(());
+        }
         // A request the peer is waiting on: a newer one replaces it there and keeps its wait.
         let waiting = earlier
             .filter(|a| a.phase.is_some())
@@ -1080,12 +1118,12 @@ impl Inner {
         request_id: u64,
         status: UpgradeStatus,
     ) {
-        let Some(name) = self
+        let Some((name, conn)) = self
             .peers
             .lock()
             .unwrap()
             .get(&peer)
-            .map(|p| p.name.clone())
+            .map(|p| (p.name.clone(), p.conn_id))
         else {
             return;
         };
@@ -1126,6 +1164,11 @@ impl Inner {
                 asked.phase = Some(status);
             }
             _ => {
+                // It restarts onto the upgrade: a pull request step whose branch it holds waits
+                // for it until it connects again (#2111).
+                if matches!(status, UpgradeStatus::Restarting) {
+                    self.upgrades.holds.restarting(peer, &name, conn);
+                }
                 attempts.asked.remove(&endpoint);
             }
         }
@@ -1207,6 +1250,63 @@ impl Inner {
                 );
             }
         });
+    }
+
+    /// Sets run `run`'s branch holds (see [`super::BranchHolds::set`]), and asks the peers
+    /// whose requests to upgrade when idle no longer wait for a branch they hold to be taken
+    /// (#2111).
+    pub(super) fn set_branch_holds(
+        self: &Arc<Self>,
+        run: u64,
+        plan: Option<u64>,
+        holds: Vec<BranchHold>,
+    ) {
+        if !self.upgrades.holds.set(run, plan, holds) {
+            return;
+        }
+        let released = self.upgrades.holds.released();
+        if released.is_empty() {
+            return;
+        }
+        let failed: Vec<(HeldAsk, anyhow::Error)> = {
+            let peers = self.peers.lock().unwrap();
+            released
+                .into_iter()
+                .filter_map(|(peer, ask)| {
+                    let asked = match peers.get(&peer) {
+                        // It runs that release, or a newer one, by now.
+                        Some(handle)
+                            if handle
+                                .version
+                                .as_deref()
+                                .and_then(version)
+                                .is_some_and(|running| running >= ask.requested) =>
+                        {
+                            return None;
+                        }
+                        Some(handle) => {
+                            self.ask_upgrade(peer, handle, ask.automatic, false, ask.retry)
+                        }
+                        None => Err(anyhow::anyhow!("{} is not connected", ask.name)),
+                    };
+                    // An automatic request is asked again as the peer connects.
+                    asked
+                        .err()
+                        .filter(|_| !ask.automatic)
+                        .map(|error| (ask, error))
+                })
+                .collect()
+        };
+        for (ask, error) in failed {
+            self.note_upgrade(
+                &mut self.upgrades.attempts.lock().unwrap(),
+                true,
+                format!(
+                    "Could not ask {} to upgrade to v{}: {error:#}",
+                    ask.name, ask.requested
+                ),
+            );
+        }
     }
 
     pub(super) fn replay_upgrade_reports(

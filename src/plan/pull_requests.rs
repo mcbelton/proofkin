@@ -330,6 +330,25 @@ pub(super) fn branch_holder<'a>(
     }
 }
 
+/// The member that holds the committed branch pull request step `step` opens its pull request
+/// from, and the step that made it, as `states` says (#2111): the one step whose branch has
+/// all of its work, done there with a commit.
+pub(super) fn committed_branch<'p, 's>(
+    plan: &'p Plan,
+    step: &Step,
+    states: &'s BTreeMap<String, StepState>,
+) -> Option<(&'s str, &'p str)> {
+    let sources = pr_branch_sources(plan, step);
+    let [source] = sources.as_slice() else {
+        return None;
+    };
+    let state = states.get(&source.id);
+    let Some(StepState::Done { peer, .. }) = state else {
+        return None;
+    };
+    pr_commit(state, peer).map(|_| (peer.as_str(), source.id.as_str()))
+}
+
 fn pr_commit<'a>(
     state: Option<&'a StepState>,
     peer: &str,
