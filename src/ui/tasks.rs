@@ -255,16 +255,17 @@ pub(super) fn start_task(
 /// `attached`, the text of the documents, topics and links attached to it (see [`gather`]),
 /// goes in its prompt as external content, to its runner only: a peer only what it may have
 /// (see [`crate::attachments::refusal`]), else the task is refused before anything is sent.
-/// `earlier`, for a question to a peer's agent, is what it carries of its conversation (#2061,
-/// see [`crate::chats::Conversation::follow_up`]): in front of it in its prompt, for that peer
-/// only. An evidence run kept of it records the prompt as it was asked (see [`as_asked`]).
+/// `earlier`, for a question asked in a conversation, is what the context engine gives its
+/// responder of it (see [`crate::chats::context`]): this agent's model or a peer's agent gets
+/// it as its prompt, the question last. An evidence run kept of it records the prompt as it
+/// was asked (see [`as_asked`]).
 pub(super) fn start_task_with(
     s: &AppState,
     body: TaskBody,
     via: Option<&'static str>,
     asked: Option<super::chat::ChatAsk>,
     attached: Vec<crate::attachments::AttachedText>,
-    earlier: Option<&crate::chats::FollowUp>,
+    earlier: Option<&crate::chats::context::Pack>,
 ) -> Result<TaskView, ApiError> {
     if !body.attachments.is_empty() {
         return Err(bad_request(
@@ -455,14 +456,13 @@ pub(super) fn start_task_with(
             .takes_images(*peer, task.provider, task.model.as_deref())
             .map_err(|e| super::images::refused(format!("{e:#}")))?;
     }
-    // A chat follow-up to a peer's agent carries the turns that peer answered in its
-    // conversation, and says what was withheld (#2061): to that peer only.
+    // A question asked in a conversation carries what the context engine gives its responder
+    // of it (#2064): to this agent's model, or to the peer it goes to, only.
     let mut asked_prompt = None;
-    if let (Some(earlier), Route::Peer(..)) = (earlier, &route) {
-        let prompt = earlier.prompt(&task.prompt);
-        if prompt != task.prompt {
-            asked_prompt = Some(std::mem::replace(&mut task.prompt, prompt));
-        }
+    if let (Some(earlier), Route::Peer(..) | Route::Local(_)) = (earlier, &route)
+        && earlier.prompt != task.prompt
+    {
+        asked_prompt = Some(std::mem::replace(&mut task.prompt, earlier.prompt.clone()));
     }
     // Its attachments go in its prompt, to its runner only: a peer, or any member of a squad it
     // may move to, only what that peer may have (#1840).

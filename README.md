@@ -9359,9 +9359,20 @@ conversation, whoever answers it (this agent, a peer's agent, Microsoft 365 Copi
 your organization's Work IQ agents), and each private chat with peers. The activity feed
 (**All Peers**) isn't one of them.
 
-- **Where they are kept**: in the profile's `chats` folder, one file per conversation,
-  readable only by the profile's user (0600, in a 0700 folder on Unix) and written
-  atomically under the folder's lock, as lead sessions are. Secrets are redacted before a
+- **Where they are kept**: in the profile's `chats` folder, a folder per conversation,
+  readable only by the profile's user (0600 files, in 0700 folders on Unix), under the
+  folder's lock, as lead sessions are
+  ([#2064](https://github.com/mcbelton/proofkin/issues/2064)). Its title, who answers and its
+  state are in `meta.json`, written atomically and only when they change; its messages are
+  in `turns.jsonl`, one line each, appended and never rewritten. Each line holds the
+  message's id, its place, who wrote it, when, its text, labels and an estimate of its
+  tokens, with a SHA-256 checksum: a last line cut short by a crash is dropped when the
+  conversation is read, and cut off before the next message is added. A conversation kept
+  before as one `<id>.json` file is read as it is, and moves to its own folder with its
+  first new message, its messages keeping their ids. Each ask also appends its answer's
+  receipt to the folder's `receipts.jsonl`: what the question's context used and withheld, by
+  message ids, never their text (see
+  [Receipts](docs/chat-context.md#receipts)). Secrets are redacted before a
   conversation is written. It keeps each question with its answer (with the model that gave
   it, or Microsoft 365's citations) or why none came, and each private message with who
   wrote it and when. The [images and attachments](#attachments-in-a-message) sent with a
@@ -9378,8 +9389,12 @@ your organization's Work IQ agents), and each private chat with peers. The activ
   first line of your question (of the answer, when the question has fewer than three words),
   cut at a word to at most 60 characters. A private chat is titled by the first reply from
   someone else. A title you gave it is kept.
-- **Opening one** shows all of it, after a reload or a restart of the agent too, and what you
-  send next goes on in it. An Ask an agent conversation asks the responder that answered it
+- **Opening one** shows its latest 50 messages, after a reload or a restart of the agent too,
+  and what you send next goes on in it. Scrolling up near its top, or **Show earlier
+  messages** above them, reads the 50 before, until its start, keeping your place
+  ([#2064](https://github.com/mcbelton/proofkin/issues/2064)). A conversation continued from
+  another past its size limit starts with **Continued from "…"**, a link that opens the one it
+  continues. An Ask an agent conversation asks the responder that answered it
   last when that one can answer now; otherwise the line under the box says so, and you
   choose another. A question the agent stopped before it was answered says how it ended
   (cancelled or failed). The agent starting again isn't activity: that conversation keeps
@@ -9414,9 +9429,23 @@ What you can do with them:
 one more archives the least recently active one instead of dropping it, unless it is pinned
 or an answer is coming in it; if every one is, a new conversation is refused until you unpin,
 archive or delete one. It keeps up to 1,000 archived ones; past that, a conversation that
-would archive another is refused. A conversation keeps at most 200 messages, each cut at
-40,000 characters: an Ask an agent conversation that is full asks you to start a new one, and
-a private chat goes on in a new conversation.
+would archive another is refused. No conversation is full: each message is cut at 40,000
+characters, and past 5,000 messages or 20 MB, a new question or private message goes on in a
+new conversation that says which one it continues (`continued_from`), as the old one says
+where it went on (`continued_in`). The answer to a question asked before that stays with its
+question. A conversation is read a page at a time, its latest 50 messages first
+(`GET /api/chat/conversations/{id}?before=<seq>` gives the 50 before a message), so a long one
+opens as fast as a short one.
+
+**A question is asked once** ([#2064](https://github.com/mcbelton/proofkin/issues/2064)).
+Each message has an id, a ULID; `POST /api/chat/ask` takes a question's own (`question_id`)
+and makes one when it has none. A question sent again with its id, as by a retry or a second
+tab, after a restart of the agent too, is refused (409) and never asked twice: as being sent
+while it is, then as sent already, naming the `conversation` that keeps it (one that continues
+it past its size limit too) and its `task`. The page gives each question its id when you send
+it, and sends the same one when you send the same question to the same responder again after a
+send failed: one the agent had kept after all shows once, in its conversation, and the box
+clears. **Try again**, and the same words to another responder, ask with a new id.
 
 **Retention**, off by default: conversations stay until you delete them. In
 **Settings › Data and retention**, **Chat conversation retention** can keep them
@@ -9429,29 +9458,79 @@ Whatever it deletes can be brought back for ten minutes (what saving it deletes,
 **Undo** in the list), then is purged with its images. The setting is kept in the profile's
 `chats/settings.json`.
 
+**What a question carries** of its conversation
+([#2064](https://github.com/mcbelton/proofkin/issues/2064); [What a question carries of its
+conversation](docs/chat-context.md) has the details). No responder gets a conversation whole:
+
+- **Each message has its audience.** Whether a responder may see an earlier turn, a question
+  with the answer it got, is decided for that turn, never by what else the conversation holds:
+  Microsoft 365 Copilot or a Work IQ agent gets the turns it answered there for your Work IQ
+  account, a peer's agent the turns it answered (unless you turned that off for it), and this
+  agent's model every turn its label policy allows (see what each one gets, below). A question
+  that got no answer, or only word of why none came, goes to no one, and nor do the images and
+  attachments sent with earlier questions.
+- **The budget** is the responder's model window, as its models list gives it for the model
+  the question runs on, less 8,000 tokens for the answer and 4,000 for the runner's
+  instructions; 8,000 tokens when the window isn't known, as Microsoft 365's isn't. It is
+  never more than your limit: 32,000 tokens unless you set another under
+  **Settings › Data and retention › Chat context limit**, from 1,000 to 1,000,000 tokens (kept
+  as `context_tokens` in `chats/settings.json`). The documents, topics and links attached to
+  the question go in the same prompt and keep their room: the budget is less what they take.
+  Each turn counts as its messages' token estimates, kept with them in the turn log.
+- **When the context is full**, it goes down a ladder. Every turn the responder may see fits:
+  all go whole. Else the oldest are left out for room, and the latest that fit go whole. Else
+  not even the latest fits whole, and its answer is cut, ending with `…`. Else the question
+  goes alone. The context has places for pinned items, a summary of older turns and excerpts,
+  before the latest turns, which nothing fills yet.
+- **Context notes** after the earlier turns tell the responder which turns were left out, cut
+  or withheld, and to ask for one it needs by its number ("Turns 1 to 9 were left out for room:
+  only the latest 2 are given whole. If the new question needs one, ask for it by its
+  number."). When turns were withheld from it, the notes say so and why, so it asks for what it
+  needs rather than saying there is nothing before.
+- **Receipts**: each ask appends its answer's receipt, a JSON line, to the conversation's
+  `receipts.jsonl`, which nothing rewrites: the budget and what set it (the window,
+  the fallback or your limit), about how many tokens its context, its question and its
+  attachments took, how far down the ladder it went, and each earlier turn it used (with its
+  tokens, and whether it was cut) or withheld, with why, by its messages' ids. A new
+  conversation's first question has one too, with nothing used or withheld.
+- **The Context chip** under each answer (and under word of why none came) says how many parts
+  its context used and withheld ("Context: 1 used, 2 withheld", or "Context: question only").
+  It is a button: it opens the answer's receipt under it, in words ("Turn · no room was left
+  for it"), naming the question a turn starts with where the page has read it; Escape, or the
+  chip again, closes it. An answer asked before receipts were kept has no chip.
+
 **Microsoft 365 content stays on your agent.** A conversation holds Microsoft 365 content once
 Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
 **uses Microsoft 365 (Work IQ)** has answered in it, and the list marks it so.
 
-- No model or peer gets a conversation: a question goes to the responder you ask with only
-  the earlier turns that same responder answered there
-  ([#2061](https://github.com/mcbelton/proofkin/issues/2061)), the latest 6 within 16,000
-  characters, chosen alike for all of them. You can read all of it.
-  - Work IQ gets those it answered there for your Work IQ account (see
+- No model or peer gets a conversation whole: a question goes to the responder you ask with
+  only the earlier turns that responder may see, decided per message, the latest of them
+  within its token budget ([#2064](https://github.com/mcbelton/proofkin/issues/2064), see
+  [What a question carries of its conversation](docs/chat-context.md)). You can read all of
+  it. What each responder can see:
+  - **Microsoft 365 Copilot or a Work IQ agent**: the turns it answered there for your Work IQ
+    account, never another account's or another responder's (see
     [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat)).
-  - A peer's agent gets your earlier questions to it and its own answers, each answer marked
-    as data: nothing it hasn't seen. So does one asked in a conversation that holds Microsoft
-    365 content: an answer from a peer that uses Microsoft 365 (Work IQ) goes back only to that
-    peer.
-  - This agent's model gets only your question.
-  - Turns another responder answered stay on your agent: Microsoft 365's, another peer's and
-    this agent's model's, and the images and attachments sent with earlier questions. When some
-    do, the question says so ("Earlier turns of this conversation were withheld: they hold
-    Microsoft 365 content from another responder."), so the responder asks for what it needs
-    rather than saying there is nothing before.
-  - The line under the box says which applies, such as "Follow-ups include your last 6 turns
-    with m365-reader" or "m365-reader gets only your question: the earlier turns came from
-    Microsoft 365". To bring an answer along, **Quote in question** under it copies it into
+  - **A peer's agent**: your earlier questions to it and its own answers, its own Microsoft 365
+    answers among them, each answer marked as data: nothing it hasn't seen
+    ([#2061](https://github.com/mcbelton/proofkin/issues/2061)). So does one asked in a
+    conversation that holds Microsoft 365 content: an answer from a peer that uses Microsoft
+    365 (Work IQ) goes back only to that peer.
+  - **This agent's model**: every turn whose sensitivity labels its label policy allows,
+    whoever answered it, Microsoft 365's among them; on your own agent that is every label. A
+    turn with a label it may not get is withheld, and the context names the label.
+  - None of them gets a question that got no answer, or only word of why none came, nor the
+    images and attachments sent with earlier questions.
+  - Asking a peer's agent or Microsoft 365, the turns another responder answered stay on your
+    agent: Microsoft 365's, another peer's and this agent's model's. When some do, the
+    question says so ("Earlier turns of this conversation were withheld: they hold Microsoft
+    365 content from another responder."), so the responder asks for what it needs rather than
+    saying there is nothing before.
+  - The line under the box says which applies, such as "Follow-ups include your latest turns
+    with m365-reader that fit its context", "m365-reader gets only your question: the earlier
+    turns came from Microsoft 365", or, asking this agent, "Follow-ups to This agent include
+    this conversation's latest turns that fit its context, whoever answered them". To bring an
+    answer along, **Quote in question** under it copies it into
     the question box as a quote, which you send as part of your question.
   - **Follow-ups may carry this conversation's turns with it**, in a peer's **Change…** on the
     allowlist (`follow_ups` in `PUT /api/trust/{id}`), is on by default for every peer, your
@@ -9459,10 +9538,19 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
     you add it again.
 - To propose an answer's [next steps](#next-steps-from-an-answer), this agent's own model gets
   that answer and the question it answers, nothing else.
+- **Receipts hold ids and token counts, never text**: the ids of an answer, its question, its
+  task and the messages its context used or withheld; the tokens of the budget and of each
+  part; how far down the ladder it went; and why each turn was withheld (for labels, the
+  labels' names). They are kept beside the turn log, in the conversation's owner-only folder,
+  go with it when it is archived, deleted or purged, and only your web UI session reads them.
+  No model or peer gets one.
 - Nothing of a conversation goes to the activity feed, the shared-notes lookup, a run's
   evidence or GitHub. Its title is made on this agent.
 - Secrets are redacted from its messages, its title and Microsoft 365's citations before it
-  is written.
+  is written, as before the turn log: each message once, before its line is appended to
+  `turns.jsonl`, so the earlier turns a question carries are the redacted ones. Each earlier
+  answer goes as external content, marked with who gave it, after the rule for external
+  content.
 - Only your own web UI session reads them: without it the routes below answer 401, to an
   agent connected over MCP or A2A too, and no peer can list, read or search them. The page's
   live updates name a conversation by its id, never by what it says.
@@ -9484,7 +9572,8 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | --- | --- |
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
-| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering` and all its `messages`: each with its `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account` and `images`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](#next-steps-from-an-answer), which has their routes). |
+| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images` and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](#next-steps-from-an-answer), which has their routes). |
+| `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld` (see [Receipts](docs/chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
 | `POST /api/chat/conversations/{id}/archive` | Archives it, `{"archived": true}` (400 while an answer is coming in it), or restores it, `{"archived": false}`; `archived` names a conversation archived to make room. |
@@ -9492,8 +9581,8 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `POST /api/chat/conversations/{id}/undelete` | Brings it back where it was, within ten minutes (404 after); `archived` names a conversation archived to make room. |
 | `GET /api/chat/conversations/{id}/messages/{m}/images/{n}` | Serves image `n` (from 0) of its message `m`. |
 | `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived: `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
-| `GET /api/chat/settings` | Shows the retention (`settings.retention_days`, `null` while it is off), the `limits`, and `due`: how many conversations it would delete now (`?retention_days=N` for another number of days). |
-| `POST /api/chat/settings` | Sets the retention, `{"retention_days": N}`, or turns it off, `{"retention_days": null}`. It runs at once; `deleted` names the conversations it deleted. |
+| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, and `settings.context_tokens`, the chat context limit, left out while it is the default 32,000), the `limits` (with `page`, `soft_messages`, `soft_bytes` and the context limit's range), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
+| `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`. A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
 
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
 starts a new one without it. Its answer names the `conversation`, and the
@@ -10226,8 +10315,9 @@ missing, sign in on the **Work IQ** card or run `proofkin auth login workiq --cl
 The question shows at once with the time it has waited, Work IQ's progress (Proofkin asks
 for it with `_meta.progressToken` and reads the reply as it streams), and **Stop**. It runs
 as a task under **Tasks**, and its conversation is kept in your profile: it comes back after
-a reload or a restart and goes on from there, Work IQ getting that responder's latest 6 turns
-in it, within 16,000 characters ([Chat conversations](#chat-conversations)). An ask waits up
+a reload or a restart and goes on from there, Work IQ getting that responder's latest turns
+in it within its token budget ([Chat conversations](#chat-conversations),
+[What a question carries of its conversation](docs/chat-context.md)). An ask waits up
 to three minutes, is not sent again after a timeout, and past the limit offers **Try again**.
 
 In the terminal agent:

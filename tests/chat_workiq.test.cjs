@@ -111,6 +111,7 @@ const keptView = (id) => {
 };
 const page = loadApp({
   Node, state, chat, workiq: signedOut, authLost: false, composerBusy: false, openResults: new Map(),
+  crypto: require("node:crypto").webcrypto,
   document: { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(null, text) },
   ICONS: {}, renderMarkdown: (text) => new Node(null, text),
 }, statement("const STATUS_TEXT ="), statement("const WAITING_ON ="),
@@ -304,7 +305,11 @@ async function check() {
   const asked = (task, conversation) => ({
     target: task.target, prompt: task.prompt, ...(conversation === undefined ? {} : { conversation }),
   });
-  assert.deepEqual(posted, [
+  // Each question goes with its own id (#2064), Try again's too: it asks once more.
+  const ids = posted.map((body) => body.question_id);
+  for (const id of ids) assert.match(id, /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+  assert.equal(new Set(ids).size, ids.length, "each question its own id");
+  assert.deepEqual(posted.map(({ question_id: _, ...body }) => body), [
     asked(first), asked(next, "c1"), asked(slow, "c1"), asked(slow, "c1"), asked(restart),
   ]);
   page.workiq = signedOut;

@@ -4,11 +4,15 @@ const chat = {
   ask: null, lookup: null, lookupTexts: new Map(),
   m365: { account: null, agents: [] },
   // Ask an agent's conversation (#1744): kept conversation `id`, as the agent answers with it
-  // (`conversation`, with its messages), or a new one (both null); and its turns as drawn.
+  // (`conversation`, with the pages of its messages read so far), or a new one (both null); its
+  // turns as drawn; the question last sent and not yet kept (`unsent`: its text, its responder and
+  // its id, which a retry sends again); and the older page being read (`older`).
   thread: { id: null, conversation: null, turns: [] },
   // The kept private conversation the private feed shows ({ id, conversation }): one opened
   // from the list, else the latest at hand with the chosen members; null when there is none.
   privateShown: null,
+  // The answers whose Context chip is open, by their ids (#2064).
+  receiptsOpen: new Set(),
 };
 const PRIVATE_CHAT = "/api/private-chat";
 function chatKey(members) {
@@ -232,34 +236,43 @@ function askTurnsOf(conversation) {
       task = { ...asked, status: conversation.answering ? "running" : "unanswered", output: null };
     }
     const target = answer?.by ?? (live?.workiq ? live.target : null) ?? conversation.with?.target ?? null;
-    turns.push({ task, target, name: askTurnName(conversation, answer, live), kept: true, m365: Boolean(answer?.m365) });
+    turns.push({
+      task, target, name: askTurnName(conversation, answer, live), kept: true, m365: Boolean(answer?.m365),
+      question: question.id ?? null, receipt: answer?.receipt ?? null,
+    });
   });
   return turns;
 }
 
 /** `thread` is kept conversation `conversation` now, as the agent answers with it: its turns as
- * kept (each keeping a Stop being sent), then the questions asked here it doesn't have yet. */
+ * kept (each keeping a Stop being sent), then the questions asked here it doesn't have yet (by
+ * their tasks, or their ids while their task isn't known). */
 function askThreadFrom(thread, conversation) {
   thread.id = conversation.id;
   thread.conversation = conversation;
   const drawn = new Map(thread.turns.filter((t) => t.task.id != null).map((t) => [t.task.id, t]));
   const kept = askTurnsOf(conversation).map((turn) => {
     const was = drawn.get(turn.task.id);
-    return was ? Object.assign(was, { task: turn.task, name: turn.name, target: turn.target, kept: true, m365: turn.m365 }) : turn;
+    return was ? Object.assign(was, {
+      task: turn.task, name: turn.name, target: turn.target, kept: true, m365: turn.m365, question: turn.question,
+      receipt: turn.receipt,
+    }) : turn;
   });
   const ids = new Set(kept.map((t) => t.task.id));
-  thread.turns = [...kept, ...thread.turns.filter((t) => !t.kept && !ids.has(t.task.id))];
+  const questions = new Set(kept.map((t) => t.question).filter(Boolean));
+  thread.turns = [...kept, ...thread.turns.filter((t) => !t.kept && !ids.has(t.task.id) && !questions.has(t.question))];
 }
 
-/** Reads the open Ask conversation again, as the agent keeps it now: after a reload or a restart
- * too, it shows all of it, and its next question goes on from there. */
+/** Reads the open Ask conversation again, as the agent keeps it now (its latest page, after the
+ * older ones read already): after a reload or a restart too, and its next question goes on from
+ * there. */
 async function chatReloadThread() {
   const thread = chat.thread;
   if (!thread.id) return;
   const load = (thread.load ?? 0) + 1;
   thread.load = load;
   try {
-    const conversation = await api(`/api/chat/conversations/${encodeURIComponent(thread.id)}`);
+    const conversation = await chatFetchConversation(thread.id, () => thread.conversation);
     if (authLost || thread !== chat.thread || thread.load !== load) return;
     askThreadFrom(thread, conversation);
     renderAskConversation();
@@ -348,20 +361,24 @@ function askAnswerNode(task) {
 }
 
 /** Draws the Ask conversation's turns where it was read: at its end, or where it was scrolled
- * to, the control that had the focus focused again (a field with its caret where it was). */
-function renderAskConversation() {
+ * to (`keepPlace`: as far from its end as it was, as older messages come above), the control
+ * that had the focus focused again (a field with its caret where it was). Show earlier messages
+ * heads it while older messages are left; at its start, the conversation it continues. */
+function renderAskConversation(keepPlace = false) {
   const log = $("#ask-feed");
   const active = document.activeElement;
   const focused = active && log.contains(active) ? active.id : "";
   const caret = focused ? chatCaret(active) : null;
   const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   const top = log.scrollTop;
-  log.replaceChildren(...chat.thread.turns.map((turn) => askTurnNode(turn)));
+  const fromEnd = log.scrollHeight - log.scrollTop;
+  const head = chatHistoryHead(chat.thread, "ask");
+  log.replaceChildren(...[head, ...chat.thread.turns.map((turn) => askTurnNode(turn))].filter(Boolean));
   if (!chat.thread.turns.length) {
     log.append(el("p", { class: "feed-empty", text: chat.thread.id ? "No questions in this conversation yet."
       : "Ask a question to start a new conversation. It is kept with its answers, in the list of conversations." }));
   }
-  log.scrollTop = atEnd || !top ? log.scrollHeight : top;
+  log.scrollTop = keepPlace ? log.scrollHeight - fromEnd : atEnd || !top ? log.scrollHeight : top;
   const again = focused ? document.getElementById(focused) : null;
   again?.focus();
   if (again && caret) again.setSelectionRange?.(...caret);
@@ -406,6 +423,9 @@ function askTurnNode(turn, announce = false) {
     showAskProgress(turn);
   } else if (task.status === "done") {
     node.append(askAnswerNode(task));
+    // What went with its question (#2064).
+    const context = chatReceiptNode(turn);
+    if (context) node.append(context);
     // Brings the answer along to whoever is asked next (#2061).
     if (task.output) {
       node.append(el("div", { class: "task-actions" }, el("button", {
@@ -427,6 +447,8 @@ function askTurnNode(turn, announce = false) {
     // An archived conversation is read only: restored, it goes on.
     const retry = workiq && !chat.thread.conversation?.archived_ms;
     node.append(el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }));
+    const context = chatReceiptNode(turn);
+    if (context) node.append(context);
     if (retry) {
       node.append(el("div", { class: "task-actions" }, el("button", {
         "data-icon": "refresh",
@@ -474,12 +496,14 @@ function showAskProgress(turn) {
 
 /** Shows a question at once, clears the box and asks Microsoft 365 in the open conversation (a
  * new one when none is open). The ask runs as a task; its updates come over the live stream
- * (syncAskTurn), and the agent keeps it with its answer. */
-async function askWorkiq(chosen, text, input = null) {
+ * (syncAskTurn), and the agent keeps it with its answer. `again`: Try again, which asks once more
+ * with a new id, never the one a failed send of the same words left (#2064). */
+async function askWorkiq(chosen, text, input = null, again = false) {
   const thread = chat.thread;
+  const question = again ? chatUlid() : chatQuestionId(thread, text, chosen.target);
   const turn = {
     task: { id: null, prompt: text, status: "running", started_ms: Date.now(), workiq: true },
-    name: chosen.name, target: chosen.target,
+    name: chosen.name, target: chosen.target, question,
   };
   thread.turns.push(turn);
   if (input) input.value = "";
@@ -490,8 +514,11 @@ async function askWorkiq(chosen, text, input = null) {
   try {
     const reply = await api("/api/chat/ask", {
       method: "POST",
-      body: JSON.stringify({ target: chosen.target, prompt: text, ...(thread.id === null ? {} : { conversation: thread.id }) }),
+      body: JSON.stringify({
+        target: chosen.target, prompt: text, question_id: question, ...(thread.id === null ? {} : { conversation: thread.id }),
+      }),
     });
+    if (thread.unsent?.id === question) thread.unsent = null;
     if (authLost) return;
     const { conversation, archived_conversation: archived, ...task } = reply;
     // The live stream may already have brought a later state of the task.
@@ -504,6 +531,16 @@ async function askWorkiq(chosen, text, input = null) {
   } catch (err) {
     const i = thread.turns.indexOf(turn);
     if (i >= 0) thread.turns.splice(i, 1);
+    // Sent already, by a retry or another tab: it shows once, where the agent kept it.
+    const sent = chatSentAlready(err);
+    if (sent) {
+      chatAskedAlready(thread, sent);
+      if (!authLost && thread === chat.thread) {
+        renderAskConversation();
+        renderChatAsk();
+      }
+      return;
+    }
     if (authLost || thread !== chat.thread) return;
     if (input && !input.value) input.value = text;
     showRequestError($("#chat-error"), err);
@@ -512,12 +549,13 @@ async function askWorkiq(chosen, text, input = null) {
   }
 }
 
-/** A question went to model responder `chosen` as task `task`, in `thread`: its turn shows,
- * running, and the thread is the conversation the agent kept it in (see chatKeptIn). */
-function askAsked(thread, task, chosen, conversation, archived) {
+/** A question went to model responder `chosen` as task `task`, in `thread`, with id `question`:
+ * its turn shows, running, and the thread is the conversation the agent kept it in (see
+ * chatKeptIn). */
+function askAsked(thread, task, chosen, conversation, archived, question = null) {
   if (!thread.turns.some((t) => t.task.id === task.id)) {
     const latest = state.tasks.find((existing) => existing.id === task.id) ?? task;
-    thread.turns.push({ task: latest, name: chosen.name, target: chosen.target });
+    thread.turns.push({ task: latest, name: chosen.name, target: chosen.target, question });
   }
   chatKeptIn(thread, conversation, archived);
   renderAskConversation();
@@ -588,7 +626,7 @@ function retryWorkiqAsk(turn) {
     $("#chat-error").textContent = "Microsoft 365 is still answering a question. Wait for it, or stop it.";
     return;
   }
-  askWorkiq({ target: turn.target, name: turn.name }, turn.task.prompt);
+  askWorkiq({ target: turn.target, name: turn.name }, turn.task.prompt, null, true);
 }
 
 const chatOptionSignatures = new WeakMap();
@@ -665,7 +703,9 @@ function renderChatAsk() {
 /** What the line under Ask an agent's box says: who gets the question and what goes with it, or
  * why it can't be asked. A peer's agent gets, with a follow-up, only the turns it answered in the
  * conversation, unless the owner turned that off for it (#2061): the line says which applies, and
- * how to bring another responder's answer along when one stays here. */
+ * how to bring another responder's answer along when one stays here. This agent's model gets
+ * every answered turn, whoever answered it, as its label policy allows all on the owner's own
+ * agent. Either gets the latest of its turns that fit its context's token budget (#2064). */
 function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
   const thread = chat.thread;
   if (archived) return "This conversation is archived: restore it in the list of conversations to go on.";
@@ -676,14 +716,17 @@ function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
     const choose = pick.valid ? "" : " Choose an available model and reasoning level.";
     const shown = " Its answer shows here and under Tasks.";
     const quote = " To bring an answer along, use Quote in question under it.";
-    const follow = chosen.target === "local" ? null : chatFollowUp(thread, chosen.target);
-    if (!follow || (!follow.own && !follow.others)) return `Send only your question to ${chosen.name}.${shown}${choose}`;
+    const follow = chatFollowUp(thread, chosen.target);
+    if (!follow.own && !follow.others) return `Send only your question to ${chosen.name}.${shown}${choose}`;
+    if (chosen.target === "local") {
+      return `Follow-ups to ${chosen.name} include this conversation's latest turns that fit its context, whoever answered them.${shown}${choose}`;
+    }
     if (!follow.carry) {
       return `${chosen.name} gets only your question: on the allowlist, its follow-ups don't carry this conversation's turns.${quote}${choose}`;
     }
     const kept = follow.m365 ? "the turns from Microsoft 365" : "other responders' turns";
     if (follow.own) {
-      const carried = `Follow-ups include your last 6 turns with ${chosen.name}`;
+      const carried = `Follow-ups include your latest turns with ${chosen.name} that fit its context`;
       return follow.others ? `${carried}, not ${kept}.${quote}${choose}` : `${carried}.${shown}${choose}`;
     }
     const earlier = follow.m365 ? "the earlier turns came from Microsoft 365" : "other responders answered the earlier turns";
@@ -826,15 +869,22 @@ function chatPrivateKept() {
   return kept && chatKey(kept.with?.members ?? []) === chat.active ? kept : null;
 }
 
-/** The private conversation chosen: its kept messages, after a reload or a restart too, else
- * the messages this page has seen since the agent started. */
-function renderPrivateFeed(jump = false) {
+/** The private conversation chosen: its kept messages (the pages read so far, Show earlier
+ * messages above them while older ones are left), after a reload or a restart too, else the
+ * messages this page has seen since the agent started. `keepPlace`: as far from its end as it
+ * was, as older messages come above. */
+function renderPrivateFeed(jump = false, keepPlace = false) {
   const feed = $("#private-feed");
   if (feed.hidden) return;
   const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  const fromEnd = feed.scrollHeight - feed.scrollTop;
+  const active = document.activeElement;
+  const focused = active && feed.contains(active) ? active.id : "";
   feed.replaceChildren();
   const kept = chatPrivateKept();
   if (kept) {
+    const head = chatHistoryHead(chat.privateShown, "private");
+    if (head) feed.append(head);
     for (const m of kept.messages ?? []) {
       const from = m.role === "peer" ? m.by : state.me?.id;
       feed.append(feedNode({ kind: "chat", private: true, from: chatName(from ?? ""), from_id: from, self: m.role !== "peer", text: m.text, ts: m.at_ms }));
@@ -846,7 +896,9 @@ function renderPrivateFeed(jump = false) {
     }
   }
   if (!feed.children.length) feed.append(el("div", { class: "feed-empty", text: "No messages in this private conversation yet." }));
-  if (jump || nearBottom) feed.scrollTop = feed.scrollHeight;
+  if (keepPlace) feed.scrollTop = feed.scrollHeight - fromEnd;
+  else if (jump || nearBottom) feed.scrollTop = feed.scrollHeight;
+  if (focused) document.getElementById(focused)?.focus();
 }
 
 /** Chooses who a message goes to (`key`: all, new, ask or a private conversation's members),
@@ -900,7 +952,7 @@ async function chatReloadPrivate() {
   const load = (shown.load ?? 0) + 1;
   shown.load = load;
   try {
-    const conversation = await api(`/api/chat/conversations/${encodeURIComponent(shown.id)}`);
+    const conversation = await chatFetchConversation(shown.id, () => shown.conversation);
     if (authLost || chat.privateShown !== shown || shown.load !== load) return;
     shown.conversation = conversation;
   } catch (err) {
@@ -963,6 +1015,9 @@ const chatList = {
   // how many conversations those days delete now (`due`, for `dueFor` days), whether it saves,
   // and its error.
   retention: { choice: null, days: null, due: null, dueFor: null, seq: 0, timer: null, saving: false, error: "" },
+  // Its context limit's form (#2064): the tokens typed (null: the limit saved), whether it saves,
+  // and its error.
+  context: { typed: null, saving: false, error: "" },
 };
 const CHAT_BUSY = {
   pin: "Pinning…", unpin: "Unpinning…", archive: "Archiving…", restore: "Restoring…", delete: "Deleting…",
@@ -1033,11 +1088,12 @@ function chatFoundLine(f) {
   return parts.join(" · ");
 }
 
-/** A conversation as the agent answers with it (with its messages), as a list shows it. */
+/** A conversation as the agent answers with it (with a page of its messages), as a list shows
+ * it: how many messages it has in all. */
 function chatSummary(view) {
   return {
     ...view,
-    messages: Array.isArray(view.messages) ? view.messages.length : view.messages,
+    messages: view.message_count ?? (Array.isArray(view.messages) ? view.messages.length : view.messages),
     answering: Boolean(view.answering),
   };
 }
@@ -1123,6 +1179,7 @@ async function loadChats() {
       }
       renderChatList();
       renderChatRetention();
+      renderChatContextLimit();
     } while (chatList.again && !authLost);
   })();
   try {
@@ -1343,7 +1400,8 @@ async function chatPick(id) {
   await chatOpenAsk(id);
 }
 
-/** Shows conversation `view` (as the agent answered with it) open again, as it was. */
+/** Shows conversation `view` (as the agent answered with it, its latest page) open again, as it
+ * was; its older messages come as it is scrolled up (#2064). */
 function chatReopen(view) {
   if (view.with?.kind === "private") {
     chat.privateShown = { id: view.id, conversation: view };
@@ -1378,16 +1436,17 @@ async function chatAct(id, doing, path, body) {
 }
 
 /** A conversation the agent changed (renamed, pinned, archived or restored): where the lists
- * show it, and where it is open. */
+ * show it, and where it is open. The agent answers with its latest page of messages (#2064):
+ * open, it keeps the older ones read already. */
 function chatChanged(view) {
   chatRemember(view);
   if (chat.thread.id === view.id) {
-    askThreadFrom(chat.thread, view);
+    askThreadFrom(chat.thread, chatWithOlder(view, chat.thread.conversation));
     renderAskConversation();
     if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
   }
   if (chat.privateShown?.id === view.id) {
-    chat.privateShown.conversation = view;
+    chat.privateShown.conversation = chatWithOlder(view, chat.privateShown.conversation);
     renderPrivateFeed();
     if (state.mode === "chat" && chat.active !== "ask") updateChatAudience();
   }
@@ -1622,8 +1681,8 @@ async function chatLoadShelf(quiet = false) {
 }
 
 // ---------- Settings › Data and retention: chat conversations ----------
-/** Loads the owner's chat settings (their retention), as the agent keeps them, for Settings ›
- * Data and retention. */
+/** Loads the owner's chat settings (their retention and context limit), as the agent keeps them,
+ * for Settings › Data and retention. */
 async function loadChatSettings() {
   try {
     const answer = await api("/api/chat/settings");
@@ -1635,6 +1694,7 @@ async function loadChatSettings() {
     chatList.retention.error = err.message;
   }
   renderChatRetention();
+  renderChatContextLimit();
 }
 
 /** The most days the retention may be, as the agent says. */
@@ -1834,6 +1894,16 @@ function initChatList() {
     if ($("#chat-retention-on").checked) $("#chat-retention-days").focus();
   });
   $("#chat-retention-cancel").addEventListener("click", cancelChatRetention);
+  const context = $("#chat-context-form");
+  context.addEventListener("input", chatContextInput);
+  context.addEventListener("submit", saveChatContextLimit);
+  $("#chat-context-cancel").addEventListener("click", cancelChatContextLimit);
+  // Scrolled up, a conversation reads its older messages (#2064).
+  const ask = $("#ask-feed");
+  ask.addEventListener("scroll", () => chatFeedScrolled(ask, chat.thread));
+  const shown = $("#private-feed");
+  shown.addEventListener("scroll", () => chatFeedScrolled(shown, chat.privateShown));
   renderChatList();
   renderChatRetention();
+  renderChatContextLimit();
 }

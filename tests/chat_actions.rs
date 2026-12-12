@@ -595,8 +595,8 @@ async fn a_second_click_a_reload_or_a_restart_sends_nothing_again() {
     owner.agent.shutdown().await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    // As if the agent had stopped while Work IQ was making it.
-    let file = profile.dir.join("chats").join(format!("{id}.json"));
+    // As if the agent had stopped while Work IQ was making it: its state is in meta.json.
+    let file = profile.dir.join("chats").join(&id).join("meta.json");
     let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     kept["actions"][0]["state"] = json!("making");
     kept["actions"][0].as_object_mut().unwrap().remove("ended");

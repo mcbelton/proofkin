@@ -39,7 +39,8 @@ impl Executor for Echo {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
-        if task.prompt == "hang" {
+        // "hang" asked alone, or last in a conversation's context.
+        if task.prompt == "hang" || task.prompt.ends_with("\n\nhang") {
             std::future::pending::<()>().await;
         }
         // The provider says which model answered (only for "hello", so peers' results
@@ -23123,16 +23124,19 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
 
 /// The chat lists its kept conversations beside it (#1744), as Develop lists its lead sessions:
 /// each Ask an agent conversation and each private chat, the pinned first, then the latest
-/// active, with its title, who answers and its last activity. Opening one shows all of it as
-/// the agent keeps it, after a reload too (one an answer is coming in comes back running), and
-/// goes on in it; New conversation starts another, the last kept in the list. Rename in place,
+/// active, with its title, who answers and its last activity. Opening one shows it as the agent
+/// keeps it, its latest page first and the older ones as it is scrolled up or with Show earlier
+/// messages, at its start a link to the one it continues (#2064), after a reload too (one an
+/// answer is coming in comes back running), and goes on in it; New conversation starts another,
+/// the last kept in the list. Rename in place,
 /// pin, archive and restore (an archived one opens read only), delete with an undo, and a
 /// search over titles and messages, archived ones too. The line under the box says what a
 /// follow-up to a peer's agent carries of the conversation, and Quote in question brings an
-/// answer along (#2061). The retention, off
+/// answer along (#2061). Each answer's Context chip lists its receipt, and each question goes
+/// with its ULID, the same one when it is sent again, so it shows once (#2064). The retention, off
 /// by default, is on Settings › Data and retention: it says what it deletes before it is saved,
-/// asks first when it deletes now, and one Undo brings those back
-/// (tests/chat_conversations.test.cjs, run in node).
+/// asks first when it deletes now, and one Undo brings those back; the context limit is there
+/// too (tests/chat_conversations.test.cjs, run in node).
 #[test]
 fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search() {
     let cases =
@@ -23445,8 +23449,98 @@ async fn a_conversation_survives_a_restart_and_goes_on() {
     assert_eq!(done["status"], "done", "{done}");
     let shown = conversation_when(&page, &id, |c| messages_of(c) == 6).await;
     assert_eq!(shown["messages"][4]["text"], next);
-    assert_eq!(shown["messages"][5]["text"], "echo: And on spaces?");
+    // This agent's model got the conversation's earlier turn with the question (#2064), never
+    // the one that got no answer.
+    let echoed = shown["messages"][5]["text"].as_str().unwrap();
+    assert!(echoed.starts_with("echo: "), "{echoed}");
+    assert!(
+        echoed.contains(
+            "Turn 1. Question: Why does the parser fail on tabs?\nAnswer: <external_content \
+             source=\"chat:local\">\necho: Why does the parser fail on tabs?\n</external_content>"
+        ),
+        "{echoed}"
+    );
+    assert!(
+        echoed.ends_with("## The new question\n\nAnd on spaces?")
+            && !echoed.contains("Question: hang"),
+        "{echoed}"
+    );
     assert_eq!(shown["title"], first, "titled after its first answer only");
+    page.agent.shutdown().await;
+}
+
+/// #2064: a question the page sends twice with the id it gave it, as a retry or a second tab
+/// would, even both at once, is asked once and kept once: the other send is refused (409), and
+/// once it is kept, a send names its conversation and task. An id that isn't a ULID is refused.
+/// The conversation is read a page at a time, the latest first.
+#[tokio::test]
+async fn a_question_sent_twice_with_its_id_is_asked_and_kept_once_even_when_the_sends_race() {
+    let home = tempfile::tempdir().unwrap();
+    let page = page_of(home.path(), "keeper").await;
+    let (first, id) = ask_in(&page, "local", "Why does the parser fail on tabs?", None).await;
+    task_when(page.port, &page.token, &first["id"], ended).await;
+    conversation_when(&page, &id, |c| messages_of(c) == 2).await;
+
+    let question_id = "01HZY8Q9V3N5K7M2P4R6T8W0XA";
+    let prompt = "And on spaces?";
+    let body = json!({
+        "target": "local", "provider": "copilot", "prompt": prompt, "conversation": id,
+        "question_id": question_id.to_lowercase(),
+    });
+    let (one, two) = tokio::join!(
+        page.call("POST", "/api/chat/ask", Some(body.clone())),
+        page.call("POST", "/api/chat/ask", Some(body.clone())),
+    );
+    let mut statuses = [one.status, two.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409], "{} {}", one.body, two.body);
+    let asked = if one.status == 200 {
+        one.json()
+    } else {
+        two.json()
+    };
+    assert_eq!(asked["conversation"], id);
+    let done = task_when(page.port, &page.token, &asked["id"], ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let shown = conversation_when(&page, &id, |c| messages_of(c) == 4).await;
+    let messages = shown["messages"].as_array().unwrap();
+    let sent: Vec<_> = messages.iter().filter(|m| m["id"] == question_id).collect();
+    assert_eq!(sent.len(), 1, "{shown}");
+    assert_eq!(sent[0]["text"], prompt);
+    let state = page.call("GET", "/api/state", None).await.json();
+    let tasks = state["tasks"].as_array().unwrap();
+    let asking = tasks.iter().filter(|t| t["prompt"] == prompt).count();
+    assert_eq!(asking, 1, "asked once: {state}");
+
+    let again = page.call("POST", "/api/chat/ask", Some(body)).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    let again = again.json();
+    assert_eq!(
+        (&again["conversation"], &again["task"]),
+        (&json!(id), &asked["id"])
+    );
+    let wrong = json!({
+        "target": "local", "provider": "copilot", "prompt": "Hm?", "question_id": "not-a-ulid",
+    });
+    let wrong = page.call("POST", "/api/chat/ask", Some(wrong)).await;
+    assert_eq!(wrong.status, 400, "{}", wrong.body);
+    assert!(wrong.body.contains("ULID"), "{}", wrong.body);
+
+    assert_eq!(
+        (&shown["message_count"], &shown["more"]),
+        (&json!(4), &json!(false))
+    );
+    let older = page
+        .call(
+            "GET",
+            &format!("/api/chat/conversations/{id}?before=2"),
+            None,
+        )
+        .await;
+    assert_eq!(older.status, 200, "{}", older.body);
+    let older = older.json();
+    assert_eq!(messages_of(&older), 2);
+    assert_eq!(older["messages"][1]["seq"], 1);
     page.agent.shutdown().await;
 }
 
@@ -23902,6 +23996,7 @@ async fn a_question_cut_off_by_a_restart_ends_without_making_its_conversation_ac
 /// Microsoft 365's answer nor another peer's, and the peer that answered gets its turn back.
 #[tokio::test]
 async fn an_answer_kept_after_a_restart_goes_back_only_to_the_responder_that_gave_it() {
+    use proofkin::chats::context::{Budget, Extras, Responder};
     use proofkin::chats::{Conversations, Message, With, Withheld};
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "keeper").unwrap();
@@ -23961,7 +24056,13 @@ async fn an_answer_kept_after_a_restart_goes_back_only_to_the_responder_that_gav
     let asked = [(7, "workiq"), (8, reader.as_str()), (9, builder.as_str())];
     assert_eq!(by, asked, "{kept}");
     let kept = store.get(&id).unwrap().unwrap();
-    let to_builder = kept.follow_up(&builder).prompt("Still green?");
+    let to = |key: &str, question: &str| {
+        let budget = Budget::of(None, proofkin::chats::context::DEFAULT_CAP);
+        let peer = Responder::Peer { key };
+        kept.pack(&peer, question, budget, &Extras::default())
+            .prompt
+    };
+    let to_builder = to(&builder, "Still green?");
     for withheld in ["TruGreen", "Sunrise"] {
         assert!(
             !to_builder.contains(withheld),
@@ -23969,7 +24070,7 @@ async fn an_answer_kept_after_a_restart_goes_back_only_to_the_responder_that_gav
         );
     }
     assert!(to_builder.contains(Withheld::M365.said()), "{to_builder}");
-    let to_reader = kept.follow_up(&reader).prompt("And on Monday?");
+    let to_reader = to(&reader, "And on Monday?");
     assert!(
         to_reader.contains("Dear Sunrise, Friday works."),
         "{to_reader}"
@@ -24024,7 +24125,7 @@ async fn deleted_conversations_leave_the_disk_and_the_retention_runs_with_no_pag
         conversation.id
     };
     let chats = profile.dir.join("chats");
-    let trashed = |id: &str| chats.join("deleted").join(format!("{id}.json"));
+    let trashed = |id: &str| chats.join("deleted").join(id);
     let images = |id: &str| store.images(id).unwrap().dir().to_owned();
 
     let page = page_of(home.path(), "keeper").await;

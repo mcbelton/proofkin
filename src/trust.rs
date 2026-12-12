@@ -536,7 +536,7 @@ pub struct TrustStore {
     /// Peers the owner's chat follow-ups go to without the conversation's turns (#2061): the
     /// owner turned off that follow-ups may carry them. A question to any other peer's agent
     /// carries the turns of its conversation that peer answered (see
-    /// [`crate::chats::Conversation::follow_up`]).
+    /// [`crate::chats::context`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub follow_ups_without_turns: BTreeSet<EndpointId>,
     /// Each peer's recovery key, by its endpoint ID, as its first hello told it: a

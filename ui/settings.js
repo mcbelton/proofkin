@@ -288,6 +288,14 @@ const SETTINGS = [
     words: "chat conversation ask private keep delete days archive retention history",
     value: ({ chats }) => chats && (chats.retention_days ? settingsCount(chats.retention_days, "day") : "Off"),
   },
+  {
+    id: "chat-context", section: "data", name: "Chat context limit",
+    what: "The most tokens of a conversation's earlier turns a question asked in it takes to its responder: 32,000 unless you set it.",
+    words: "chat conversation ask context tokens limit model window turns receipt follow-up",
+    value: ({ chats, chatLimits }) => chats && (chats.context_tokens
+      ? `${chats.context_tokens.toLocaleString()} tokens`
+      : `${(chatLimits?.context_tokens_default ?? 32000).toLocaleString()} tokens (the default)`),
+  },
 ];
 
 const SETTINGS_KEEP_AWAKE = { "plugged-in": "Only when plugged in", always: "Even on battery", off: "Off" };
@@ -362,6 +370,7 @@ function settingsSnapshot() {
     standin: read(() => standinState.info),
     ownerName: read(() => standinState.name),
     chats: read(() => chatList.settings),
+    chatLimits: read(() => chatList.limits),
     workers: read(() => workerState),
     factory: read(() => factoryState),
     tools: read(() => (tools.loaded ? {

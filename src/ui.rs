@@ -192,6 +192,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/10-core.js"),
     include_str!("../ui/app/15-rendering.js"),
     include_str!("../ui/app/20-chats.js"),
+    include_str!("../ui/app/21-chat-context.js"),
     include_str!("../ui/app/22-chat-actions.js"),
     include_str!("../ui/app/25-first-steps.js"),
     include_str!("../ui/app/30-squads.js"),
@@ -2079,6 +2080,11 @@ async fn start_inner(
         .route(
             "/api/chat/conversations/{id}/messages/{message}/images/{at}",
             get(chats::image),
+        )
+        // Each answer's receipt (#2064): what its question's context used and withheld.
+        .route(
+            "/api/chat/conversations/{id}/receipts/{answer}",
+            get(chats::receipt),
         )
         // The next steps an answer offers in Microsoft 365 (#1745): the owner's to edit, sign
         // off and make once.

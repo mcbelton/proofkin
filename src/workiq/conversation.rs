@@ -1,6 +1,7 @@
 //! An owner's private Work IQ conversation. The web UI's are kept in the profile (see
 //! [`crate::chats`]) and resumed from their earlier turns for each question (see
-//! [`Conversation::resume`]); the terminal agent's is kept only while it runs.
+//! [`Conversation::resume`]); the terminal agent's is kept only while it runs. Either way the
+//! context engine packs the turns that go to Work IQ (see [`crate::chats::context`]).
 
 use anyhow::{Result, bail};
 
@@ -8,19 +9,48 @@ use super::audit::{CallContext, Purpose};
 use super::client::ProgressSink;
 use super::content::{Section, answer_for_owner};
 use super::context::client_for_profile;
-use crate::chats::Turns;
+use crate::chats::context::{self, Budget, Extras, Left, Pack, Seen, Turn, Voice};
 use crate::profile::{Profile, WorkIqAccount};
+use crate::redact::redact;
 
 /// Bound to the sign-in and the particular Microsoft 365 responder, not a Proofkin peer.
 pub struct Conversation {
     holder: String,
     account: WorkIqAccount,
     agent: Option<String>,
-    turns: Turns,
+    /// Its earlier turns, oldest first: each question with the answer the owner was shown.
+    turns: Vec<Kept>,
+    /// The turns of its kept conversation withheld from Work IQ, with why.
+    withheld: Vec<Left>,
+    budget: Budget,
+}
+
+/// An earlier turn, as a conversation keeps it while it goes on.
+#[derive(Debug, Clone)]
+struct Kept {
+    question: String,
+    answer: String,
+    ids: [String; 2],
+    seq: u64,
+    tokens: u64,
 }
 
 impl Conversation {
+    /// A new conversation, whose context Work IQ gets within the owner's limit (see
+    /// [`crate::chats::Settings::context_cap`]): its model window isn't known.
     pub fn new(holder: &Profile, account: WorkIqAccount, agent: Option<&str>) -> Result<Self> {
+        let cap = crate::chats::Conversations::of(holder)
+            .settings()?
+            .context_cap();
+        Self::with_budget(holder, account, agent, Budget::of(None, cap))
+    }
+
+    fn with_budget(
+        holder: &Profile,
+        account: WorkIqAccount,
+        agent: Option<&str>,
+        budget: Budget,
+    ) -> Result<Self> {
         if agent.is_some_and(|id| {
             !crate::plan::valid_workiq_agent_id(id) || id.parse::<iroh::EndpointId>().is_ok()
         }) {
@@ -30,24 +60,36 @@ impl Conversation {
             holder: holder.name.clone(),
             account,
             agent: agent.map(str::to_owned),
-            turns: Turns::new("workiq:ask"),
+            turns: Vec::new(),
+            withheld: Vec::new(),
+            budget,
         })
     }
 
-    /// [`Conversation::new`], going on from its earlier `turns` (each question with the
-    /// answer the owner was shown, oldest first): the latest
-    /// [`crate::chats::FOLLOW_UP_TURNS`] of them within [`crate::chats::FOLLOW_UP_CHARS`] go to
-    /// Work IQ as the next question's context, as when they were asked while the agent ran.
-    pub fn resume<'a>(
+    /// A conversation going on from what Work IQ may see of its kept one (`seen`, see
+    /// [`crate::chats::Conversation::seen_by`]): the latest of those turns within `budget` go
+    /// to Work IQ as the next question's context, as when they were asked while the agent
+    /// ran, with notes on those withheld or left out.
+    pub fn resume(
         holder: &Profile,
         account: WorkIqAccount,
         agent: Option<&str>,
-        turns: impl IntoIterator<Item = (&'a str, &'a str)>,
+        seen: &Seen<'_>,
+        budget: Budget,
     ) -> Result<Self> {
-        let mut conversation = Self::new(holder, account, agent)?;
-        for (question, answer) in turns {
-            conversation.remember(question, answer);
-        }
+        let mut conversation = Self::with_budget(holder, account, agent, budget)?;
+        conversation.turns = seen
+            .turns
+            .iter()
+            .map(|turn| Kept {
+                question: turn.question.to_owned(),
+                answer: turn.answer.to_owned(),
+                ids: turn.ids.map(str::to_owned),
+                seq: turn.seq,
+                tokens: turn.tokens,
+            })
+            .collect();
+        conversation.withheld = seen.withheld.clone();
         Ok(conversation)
     }
 
@@ -89,27 +131,54 @@ impl Conversation {
         Ok(section)
     }
 
+    /// What Work IQ gets of its earlier turns beside the next question (see
+    /// [`context::pack`]), and what it used and withheld.
+    pub fn pack(&self) -> Pack {
+        let seen = Seen {
+            turns: self
+                .turns
+                .iter()
+                .map(|kept| Turn {
+                    question: &kept.question,
+                    answer: &kept.answer,
+                    by: "",
+                    ids: [&kept.ids[0], &kept.ids[1]],
+                    seq: kept.seq,
+                    tokens: kept.tokens,
+                })
+                .collect(),
+            withheld: self.withheld.clone(),
+        };
+        context::pack(&seen, Voice::WorkIq, None, self.budget, &Extras::default())
+    }
+
     fn context(&self) -> Option<String> {
-        self.turns.context()
+        Some(self.pack().prompt).filter(|context| !context.is_empty())
     }
 
     /// Only the policy-filtered answer goes into a follow-up, not its raw reply.
     fn remember(&mut self, question: &str, answer: &str) {
-        self.turns.remember(question, answer);
+        let question = redact(question).0;
+        let seq = self.turns.last().map_or(0, |kept| kept.seq + 1);
+        let tokens = Turn::new(&question, answer, "", seq).tokens;
+        self.turns.push(Kept {
+            question,
+            answer: answer.to_owned(),
+            ids: Default::default(),
+            seq,
+            tokens,
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chats::FOLLOW_UP_CHARS;
+    use crate::chats::context::{Rung, Why};
     use crate::profile::WorkIqConnection;
 
-    #[test]
-    fn ask_context_keeps_only_recent_turns_within_the_count_and_size_limits() {
-        let home = tempfile::tempdir().unwrap();
-        let profile = Profile::open_in(home.path(), "owner").unwrap();
-        let account = WorkIqAccount {
+    fn account() -> WorkIqAccount {
+        WorkIqAccount {
             connection: WorkIqConnection::Cli {
                 account: None,
                 program: None,
@@ -118,57 +187,77 @@ mod tests {
             display_name: "Owner".into(),
             tenant_id: "test".into(),
             added: 0,
-        };
-        let mut thread = Conversation::new(&profile, account, None).unwrap();
+        }
+    }
+
+    /// #2064: Work IQ's window isn't known, so its context takes the fallback budget: the
+    /// latest turns that fit in it, however many, the oldest left out for room with a note
+    /// saying so.
+    #[test]
+    fn ask_context_keeps_the_latest_turns_within_its_token_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let mut thread = Conversation::new(&profile, account(), None).unwrap();
+        assert_eq!(thread.budget, Budget::of(None, context::DEFAULT_CAP));
         assert!(thread.context().is_none());
         for n in 0..8 {
             thread.remember(&format!("turn-{n}"), "Earlier answer.");
         }
-        assert_eq!(thread.turns.len(), 6);
         let context = thread.context().unwrap();
-        assert!(!context.contains("turn-0") && !context.contains("turn-1"));
-        assert!(context.find("turn-2").unwrap() < context.find("turn-7").unwrap());
+        assert!(context.find("turn-0").unwrap() < context.find("turn-7").unwrap());
+        assert_eq!(thread.pack().rung, Rung::Whole);
 
-        let long = "a".repeat(7_500);
+        let long = "a".repeat(12_000);
         for question in ["First large turn", "Second large turn", "Third large turn"] {
             thread.remember(question, &long);
         }
-        let context = thread.context().unwrap();
-        assert!(context.chars().count() <= FOLLOW_UP_CHARS);
-        assert!(!context.contains("First large turn"));
+        let pack = thread.pack();
+        let context = pack.prompt.clone();
+        assert!(pack.tokens <= context::FALLBACK, "{}", pack.tokens);
+        assert!(!context.contains("First large turn") && !context.contains("turn-7"));
         assert!(context.contains("Second large turn") && context.contains("Third large turn"));
+        assert!(
+            context.contains(
+                "Turns 1 to 9 were left out for room: only the latest 2 are given whole."
+            ),
+            "{context}"
+        );
+        assert_eq!(pack.rung, Rung::LeftOut);
+        assert_eq!(pack.withheld.len(), 9);
+        assert!(pack.withheld.iter().all(|left| left.why == Why::Room));
     }
 
-    /// A conversation resumed from its kept turns, after a restart, gives Work IQ the same
-    /// context as one that went on while the agent ran: its latest turns within the count and
-    /// size limits.
+    /// A conversation resumed from what Work IQ may see of its kept one, after a restart,
+    /// gives Work IQ the same context as one that went on while the agent ran: its latest
+    /// turns within the budget.
     #[test]
     fn a_resumed_conversation_gives_work_iq_its_latest_turns_within_the_limits() {
         let home = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(home.path(), "owner").unwrap();
-        let account = WorkIqAccount {
-            connection: WorkIqConnection::Cli {
-                account: None,
-                program: None,
-            },
-            upn: "owner@example.test".into(),
-            display_name: "Owner".into(),
-            tenant_id: "test".into(),
-            added: 0,
-        };
+        let budget = Budget::of(None, 1_000);
         let questions: Vec<String> = (0..8).map(|n| format!("turn-{n}")).collect();
-        let kept = questions.iter().map(|q| (q.as_str(), "Earlier answer."));
-        let resumed = Conversation::resume(&profile, account.clone(), None, kept).unwrap();
-        let mut ran = Conversation::new(&profile, account, None).unwrap();
+        let answer = "b".repeat(400);
+        let seen = Seen {
+            turns: (0..)
+                .zip(&questions)
+                .map(|(seq, q)| Turn::new(q, &answer, "workiq", seq))
+                .collect(),
+            withheld: Vec::new(),
+        };
+        let resumed = Conversation::resume(&profile, account(), None, &seen, budget).unwrap();
+        let mut ran = Conversation::with_budget(&profile, account(), None, budget).unwrap();
         for question in &questions {
-            ran.remember(question, "Earlier answer.");
+            ran.remember(question, &answer);
         }
         let context = resumed.context().unwrap();
         assert_eq!(Some(&context), ran.context().as_ref());
-        assert!(!context.contains("turn-0") && !context.contains("turn-1"));
-        assert!(context.find("turn-2").unwrap() < context.find("turn-7").unwrap());
+        assert!(
+            !context.contains("turn-0") && context.contains("turn-7"),
+            "{context}"
+        );
+        assert!(context.contains("left out for room"), "{context}");
         let peer = iroh::SecretKey::generate().public().to_string();
-        let refused = Conversation::resume(&profile, ran.account.clone(), Some(&peer), []);
+        let refused = Conversation::resume(&profile, account(), Some(&peer), &seen, budget);
         assert!(refused.is_err(), "a peer isn't a Microsoft 365 responder");
     }
 }

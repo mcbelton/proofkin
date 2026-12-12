@@ -292,7 +292,7 @@
         "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel",
         "ui::microsoft_365_ask_uses_the_owners_account_budget_and_content_policy",
         "workiq_e2e::terminal_microsoft_365_ask_follows_up_and_starts_fresh",
-        "lib::workiq::conversation::ask_context_keeps_only_recent_turns_within_the_count_and_size_limits"
+        "lib::workiq::conversation::ask_context_keeps_the_latest_turns_within_its_token_budget"
       ]
     },
     {

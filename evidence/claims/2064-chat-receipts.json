@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-RECEIPTS-1",
+      "area": "chat conversations",
+      "claim": "Each ask in Chat appends exactly one receipt to its conversation's chats/<id>/receipts.jsonl (#2064, part 3), a JSON line added without rewriting the lines before it. The receipt names its answer and question by their ids and its task, and lists what the context engine used (each part by its messages' ids, with its tokens) and withheld (by the messages' ids, with why), the tokens of its context, question and attachments, its rung and its budget. It holds none of the messages' text. When the owner turned off carrying a peer's turns to its follow-ups, the turns that peer could have seen are recorded as withheld for that reason.",
+      "tests": [
+        "lib::ui::chat::each_ask_keeps_one_receipt_of_what_its_context_used_and_withheld_without_text",
+        "lib::chats::receipts::a_receipt_is_appended_as_its_own_line_and_reads_back_as_kept",
+        "lib::chats::context::a_follow_up_without_its_turns_records_them_withheld_as_turned_off"
+      ]
+    },
+    {
+      "id": "CHAT-RECEIPTS-2",
+      "area": "chat conversations",
+      "claim": "A last receipt line cut short by a crash is skipped when the receipts are read, as in the turn log, and cut off before the next receipt is appended, reading back from the end only as far as that line; any other line that can't be read is refused (#2064).",
+      "tests": [
+        "lib::chats::receipts::a_torn_last_receipt_is_skipped_on_read_and_cut_off_before_the_next_append"
+      ]
+    },
+    {
+      "id": "CHAT-RECEIPTS-3",
+      "area": "chat conversations",
+      "claim": "The page gets each answer's receipt for its Context chip (#2064): as receipt on each answer of a conversation's history page, and by the answer's id at GET /api/chat/conversations/{id}/receipts/{answer}, which answers 404 for an id that isn't an answer. An answer the agent stopped before it came, kept when the agent starts again, gets the id its receipt names.",
+      "tests": [
+        "lib::ui::chat::each_ask_keeps_one_receipt_of_what_its_context_used_and_withheld_without_text",
+        "lib::ui::chat::an_answer_kept_after_a_restart_has_the_id_its_receipt_names"
+      ]
+    }
+  ]
+}

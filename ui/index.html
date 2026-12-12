@@ -1290,6 +1290,22 @@
               </div>
             </form>
           </section>
+          <section class="card setting" aria-labelledby="setting-chat-context-h" data-setting="chat-context">
+            <div class="card-head"><h3 id="setting-chat-context-h">Chat context limit</h3></div>
+            <div class="setting-about"></div>
+            <form class="chat-context-limit" id="chat-context-form" novalidate>
+              <div class="field narrow">
+                <label for="chat-context-tokens">Most tokens of earlier turns</label>
+                <input id="chat-context-tokens" type="number" min="1000" max="1000000" step="1000" inputmode="numeric" placeholder="e.g. 32000…" disabled aria-describedby="chat-context-hint chat-context-error">
+                <p class="muted small" id="chat-context-hint">From 1,000 to 1,000,000; 32,000 unless you set it. A smaller model window takes less, and the question's attachments keep their room. Each answer's Context chip shows what went.</p>
+              </div>
+              <p class="form-error" id="chat-context-error" role="alert"></p>
+              <div class="form-actions">
+                <button type="button" class="btn small" id="chat-context-cancel" disabled>Cancel</button>
+                <button type="submit" class="btn small primary" id="chat-context-save" disabled>Save limit</button>
+              </div>
+            </form>
+          </section>
         </section>
       </div>
     </div>
@@ -1401,7 +1417,7 @@
           <input id="add-follow-ups" type="checkbox" checked aria-describedby="follow-ups-hint">
           <span>Follow-ups may carry this conversation's turns with it</span>
         </label>
-        <span class="muted small" id="follow-ups-hint">In Chat › Ask an agent, a follow-up question to this peer's agent then includes your last 6 turns with it in that conversation: your questions to it and its answers, never another responder's. Without this, it gets only your question.</span>
+        <span class="muted small" id="follow-ups-hint">In Chat › Ask an agent, a follow-up question to this peer's agent then includes your latest turns with it in that conversation that fit its context: your questions to it and its answers, never another responder's. Without this, it gets only your question.</span>
       </div>
       <fieldset class="field" id="management-field" hidden>
         <legend>Manage this agent</legend>

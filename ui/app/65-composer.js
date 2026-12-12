@@ -377,6 +377,8 @@ async function submitComposer(e) {
         const { target, provider } = chosen;
         const thread = chat.thread;
         showChatContext();
+        // Its id, made when it is written: sent again (a retry), the agent asks it once (#2064).
+        const question = chatQuestionId(thread, text, `${target}:${provider}`);
         const body = {
           target, provider, prompt: text,
           model: $("#chat-model").value || null,
@@ -385,17 +387,29 @@ async function submitComposer(e) {
           ...(lookupContext ? { context_peers: preview.result.peers } : {}),
           ...withImages,
           ...withAttachments,
+          question_id: question,
           // The open conversation goes on: a peer's agent gets only the turns it answered there
           // with the question (#2061), this agent's model the question alone.
           ...(thread.id === null ? {} : { conversation: thread.id }),
         };
-        const { context, conversation, archived_conversation: archived, ...task } = await api("/api/chat/ask", {
-          method: "POST", body: JSON.stringify(body),
-        });
+        let reply;
+        try {
+          reply = await api("/api/chat/ask", { method: "POST", body: JSON.stringify(body) });
+        } catch (err) {
+          const sent = chatSentAlready(err);
+          if (!sent) throw err;
+          // Sent already, by a retry or another tab: it shows once, where the agent kept it.
+          input.value = "";
+          imageBox?.sent();
+          chatAskedAlready(thread, sent);
+          return;
+        }
+        if (thread.unsent?.id === question) thread.unsent = null;
+        const { context, conversation, archived_conversation: archived, ...task } = reply;
         if (!authLost && !state.tasks.some((existing) => existing.id === task.id)) upsertTask(task);
         if (!authLost && state.mode === "chat" && chat.active === "ask") showChatContext(context);
         // The question shows in its conversation, and its answer as it comes.
-        if (!authLost && thread === chat.thread) askAsked(thread, task, chosen, conversation, archived);
+        if (!authLost && thread === chat.thread) askAsked(thread, task, chosen, conversation, archived, question);
       } else if (audience === "all") {
         const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ text }) });
         if (res.sent === 0) $("#chat-error").textContent = "No peers were connected, so nobody received the message.";

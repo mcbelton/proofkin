@@ -1,8 +1,18 @@
 //! The owner's chat conversations (#1744): each **Ask an agent** conversation (with this
 //! agent, a peer's agent, Microsoft 365 Copilot or a Work IQ agent) and each private chat with
-//! peers. They are kept in the profile's `chats` folder as lead sessions are (see
-//! [`crate::shelves`]): one owner-only JSON file each, written atomically under a lock, with
-//! secrets redacted before it is written. At most [`MAX_AT_HAND`] are at hand; starting one
+//! peers. They are kept in the profile's `chats` folder on shelves, as lead sessions are (see
+//! [`crate::shelves`]), under a lock, with secrets redacted before they are written: each in a
+//! folder of its own, owner-only, its title, responder and state in `meta.json` and its messages
+//! in an append-only turn log, `turns.jsonl`, one checksummed line each (#2064, see
+//! [`folder`] and [`turn_log`]). Adding a message appends its line and rewrites no file; a
+//! conversation kept before as one JSON file is read as before, and split on its first new
+//! message. Each message has an id, a ULID: a question asked again with the id it was asked with
+//! isn't added again (see [`Conversation::has_message`]). Each ask keeps its answer's receipt
+//! beside them, in the append-only `receipts.jsonl`: what its context used and withheld, by
+//! the messages' ids, never their text (see [`receipts`]). Past [`SOFT_MESSAGES`] messages or
+//! [`SOFT_BYTES`] of turn log, a new question or private message goes on in a new conversation
+//! that names the one it continues ([`Conversation::continued_from`]); nothing is refused. At
+//! most [`MAX_AT_HAND`] are at hand; starting one
 //! past that archives the one least recently active that isn't pinned or answering (at most
 //! [`MAX_ARCHIVED`] are archived), so none is dropped. A deleted one can be brought back for
 //! [`UNDO_MS`]; then it is removed with its images. Archiving, deleting and purging one each
@@ -13,24 +23,24 @@
 //!
 //! A conversation is titled after its first answer, here, from what was asked (see
 //! [`title_after`]), unless the owner named it: no model or peer is asked to title it. A
-//! conversation never goes whole to a model or a peer. A question asked in it goes with only
-//! the earlier turns its own responder answered there: a Work IQ responder's for the same
-//! account (see [`Conversation::workiq_turns`]), and a peer's agent's unless the owner turned
-//! that off for it (#2061, see [`Conversation::follow_up`]), the latest of them chosen alike
-//! (see [`Turns`]). This agent's model gets the question alone. One that holds Microsoft 365
-//! content is marked so ([`Conversation::m365`]). The next steps in Microsoft 365 its answers
-//! offer are kept with it ([`Conversation::actions`], see [`crate::chat_actions`]), and those
-//! through the owner's other tools ([`Conversation::tool_actions`], see
+//! conversation never goes whole to a model or a peer. A question asked in it goes with what
+//! the context engine gives its responder (see [`context`], #2064): what each may see is
+//! decided per message. Work IQ gets the turns it answered there for the same account, a
+//! peer's agent the turns it answered unless the owner turned that off for it (#2061), and
+//! this agent's model the turns its label policy allows; the latest of them within a token
+//! budget, with notes saying what was summarized, left out, cut or withheld. One that holds
+//! Microsoft 365 content is marked so ([`Conversation::m365`]). The next steps in Microsoft 365
+//! its answers offer are kept with it ([`Conversation::actions`], see [`crate::chat_actions`]),
+//! and those through the owner's other tools ([`Conversation::tool_actions`], see
 //! [`crate::chat_tools`]).
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, ConversationEvent, ConversationRecord, ConversationWhy};
-use crate::boundary;
 use crate::chat_actions::{Action, MAX_KEPT, Status};
 use crate::chat_tools::ToolAction;
 use crate::develop::{check_title, cut, snippet, title_of};
@@ -44,6 +54,11 @@ use crate::workiq::content::Source;
 pub use crate::develop::check_query;
 pub use crate::shelves::is_id;
 
+pub mod context;
+mod folder;
+pub mod receipts;
+mod turn_log;
+
 /// The most conversations kept at hand; starting one past it archives the one least recently
 /// active that isn't pinned or answering.
 pub const MAX_AT_HAND: usize = 50;
@@ -52,26 +67,20 @@ pub const MAX_AT_HAND: usize = 50;
 pub const MAX_ARCHIVED: usize = 1_000;
 /// How long a deleted conversation can be brought back.
 pub const UNDO_MS: u64 = crate::develop::UNDO_MS;
-/// The most messages a conversation keeps; a private chat past it goes on in a new one.
-pub const MAX_MESSAGES: usize = 200;
+/// How many messages a conversation holds before a new question or private message goes on in
+/// a new conversation that continues it.
+pub const SOFT_MESSAGES: usize = 5_000;
+/// How large a conversation's turn log grows, in bytes, before a new question or private
+/// message goes on in a new conversation that continues it.
+pub const SOFT_BYTES: u64 = 20 * 1024 * 1024;
+/// How many messages a page of a conversation's history holds (see [`Conversation::page`]).
+pub const PAGE: usize = 50;
 /// How much of a message a conversation keeps, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 40_000;
 /// The most conversations a search finds.
 pub const MAX_FOUND: usize = 50;
 /// The longest retention the owner may set, in days.
 pub const MAX_RETENTION_DAYS: u32 = 3_650;
-/// The most earlier turns a follow-up carries, Work IQ's and a peer's agent's alike (see
-/// [`Turns`]).
-pub const FOLLOW_UP_TURNS: usize = 6;
-/// The most characters a follow-up's earlier turns take together, with the rule for external
-/// content in front of them.
-pub const FOLLOW_UP_CHARS: usize = 16_000;
-/// How much of an earlier question a follow-up carries, in characters.
-const FOLLOW_UP_QUESTION_CHARS: usize = 2_000;
-/// How much of an earlier answer a follow-up carries, in characters.
-const FOLLOW_UP_ANSWER_CHARS: usize = 6_000;
-/// Where a peer's agent's earlier answers come from, as the envelope they go back to it in says.
-const PEER_ANSWER: &str = "chat:your-answer";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long a title made from what was asked or answered may be.
 const TITLE_CHARS: usize = 60;
@@ -127,6 +136,16 @@ pub struct Conversation {
     /// [`crate::chat_tools`]), oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_actions: Vec<ToolAction>,
+    /// The conversation it continues: the one that was past its soft limit (see
+    /// [`SOFT_MESSAGES`]) when its first message came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_from: Option<String>,
+    /// The conversation it goes on in, past its soft limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_in: Option<String>,
+    /// What its shelf has of it, as it was read: what saving it writes (see [`folder`]).
+    #[serde(skip)]
+    stored: folder::Stored,
 }
 
 /// Who gave a conversation its title.
@@ -182,9 +201,24 @@ pub enum Ended {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
+    /// Its id, a ULID: the page's for a question it sends one with (see
+    /// [`check_message_id`]), else one made when it is first kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// Its place in its conversation, from 0: what its images are kept by, and what a page of
+    /// its history starts before (see [`Conversation::page`]).
+    #[serde(default)]
+    pub seq: u64,
     pub role: Role,
     pub text: String,
     pub at_ms: u64,
+    /// The Microsoft 365 sensitivity labels of what it holds: its citations' and its
+    /// attachments'.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// About how many tokens its text takes, estimated once, when it is first kept.
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub tokens: u64,
     /// For an answer, the responder that gave it (a target, as [`With::Ask`] names it); for
     /// a peer's private message, its sender's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +258,24 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn is_zero_tokens(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A new message id: a ULID for `at_ms`.
+pub fn new_message_id(at_ms: u64) -> String {
+    turn_log::new_ulid(at_ms)
+}
+
+/// `id`, a message's id as the page sends it, when it is a ULID (in either case), uppercase.
+pub fn check_message_id(id: &str) -> Result<String> {
+    let id = id.trim().to_ascii_uppercase();
+    if !turn_log::is_ulid(&id) {
+        bail!("a question's id must be a ULID: 26 letters and digits of Crockford's base 32");
+    }
+    Ok(id)
+}
+
 /// `text` as a conversation keeps it: trimmed, secrets redacted, cut at
 /// [`MAX_MESSAGE_CHARS`].
 fn kept_text(text: &str) -> String {
@@ -233,9 +285,13 @@ fn kept_text(text: &str) -> String {
 impl Message {
     fn new(role: Role, text: &str, at_ms: u64) -> Self {
         Self {
+            id: String::new(),
+            seq: 0,
             role,
             text: kept_text(text),
             at_ms,
+            labels: Vec::new(),
+            tokens: 0,
             by: None,
             task: None,
             ended: None,
@@ -247,6 +303,40 @@ impl Message {
             images: Vec::new(),
             attachments: Vec::new(),
         }
+    }
+
+    /// The message, with id `id` (see [`check_message_id`]).
+    pub fn with_id(mut self, id: &str) -> Self {
+        id.clone_into(&mut self.id);
+        self
+    }
+
+    /// Readies it to be kept as message `seq` of its conversation: its place, an id when it has
+    /// none, its labels, and its tokens, when they weren't estimated yet.
+    fn stamp(&mut self, seq: u64) {
+        self.seq = seq;
+        if self.id.is_empty() {
+            self.id = new_message_id(self.at_ms);
+        }
+        if self.tokens == 0 {
+            self.tokens = turn_log::estimate_tokens(&self.text);
+        }
+        let mut labels: Vec<String> = self
+            .sources
+            .iter()
+            .map(|source| source.label.clone())
+            .chain(
+                self.attachments
+                    .iter()
+                    .filter_map(|told| told.labels.clone())
+                    .flatten(),
+            )
+            .chain(std::mem::take(&mut self.labels))
+            .filter(|label| !label.is_empty())
+            .collect();
+        labels.sort();
+        labels.dedup();
+        self.labels = labels;
     }
 
     /// The owner's question, asked as task `task`.
@@ -396,6 +486,9 @@ pub struct Summary {
     pub pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived_ms: Option<u64>,
+    /// The conversation it continues (see [`Conversation::continued_from`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continued_from: Option<String>,
 }
 
 impl Conversation {
@@ -415,6 +508,20 @@ impl Conversation {
             restored_ms: None,
             actions: Vec::new(),
             tool_actions: Vec::new(),
+            continued_from: None,
+            continued_in: None,
+            stored: folder::Stored::default(),
+        }
+    }
+
+    /// A new conversation, `id`, that continues `from`, past its soft limit: with the same
+    /// members or responder, and the same title.
+    fn continuing(id: String, from: &Conversation, now_ms: u64) -> Self {
+        Self {
+            title: from.title.clone(),
+            named_by: from.named_by,
+            continued_from: Some(from.id.clone()),
+            ..Self::new(id, from.with.clone(), now_ms)
         }
     }
 
@@ -430,6 +537,7 @@ impl Conversation {
             m365: self.m365,
             pinned: self.pinned,
             archived_ms: self.archived_ms,
+            continued_from: self.continued_from.clone(),
         }
     }
 
@@ -442,35 +550,76 @@ impl Conversation {
             .unwrap_or(self.created_ms)
     }
 
-    /// Refused when it has no room for a question and its answer.
-    pub fn check_room(&self) -> Result<()> {
-        if self.messages.len() + 2 > MAX_MESSAGES {
-            bail!(
-                "this conversation has {} messages and keeps at most {MAX_MESSAGES}: start a \
-                 new conversation to go on",
-                self.messages.len()
-            );
+    /// Whether it has a message with id `id`.
+    pub fn has_message(&self, id: &str) -> bool {
+        !id.is_empty() && self.messages.iter().any(|m| m.id == id)
+    }
+
+    /// Whether it is past its soft limit, [`SOFT_MESSAGES`] messages or [`SOFT_BYTES`] of turn
+    /// log: a new question or private message goes on in a new conversation that continues it.
+    /// The answer to a question asked in it is still kept in it.
+    pub fn past_soft_limit(&self) -> bool {
+        self.messages.len() >= SOFT_MESSAGES || self.stored.bytes >= SOFT_BYTES
+    }
+
+    /// A page of its history: the [`PAGE`] messages before message `before` (by its
+    /// [`Message::seq`]), the latest when none, oldest first; and whether older ones are left.
+    pub fn page(&self, before: Option<u64>) -> (&[Message], bool) {
+        let end = before.map_or(self.messages.len(), |before| {
+            usize::try_from(before).map_or(self.messages.len(), |b| b.min(self.messages.len()))
+        });
+        let start = end.saturating_sub(PAGE);
+        (&self.messages[start..end], start > 0)
+    }
+
+    /// It, holding only `messages` (as a page of its history): what the page is shown of it.
+    pub fn holding(&self, messages: &[Message]) -> Conversation {
+        Conversation {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            named_by: self.named_by,
+            with: self.with.clone(),
+            created_ms: self.created_ms,
+            updated_ms: self.updated_ms,
+            messages: messages.to_vec(),
+            m365: self.m365,
+            pinned: self.pinned,
+            archived_ms: self.archived_ms,
+            deleted_ms: self.deleted_ms,
+            restored_ms: self.restored_ms,
+            actions: self.actions.clone(),
+            tool_actions: self.tool_actions.clone(),
+            continued_from: self.continued_from.clone(),
+            continued_in: self.continued_in.clone(),
+            stored: folder::Stored::default(),
         }
-        Ok(())
+    }
+
+    /// Adds `message` as its latest, readied to be kept (see [`Message::stamp`]).
+    fn push(&mut self, mut message: Message) {
+        message.stamp(self.messages.len() as u64);
+        self.messages.push(message);
     }
 
     /// Adds the owner's `question` (see [`Message::question`]) for `with`, the responder
-    /// that answers it, refused when it has no room for it and its answer. Its first message
-    /// titles it until its first answer.
-    pub fn ask(&mut self, with: With, question: Message) -> Result<()> {
-        self.check_room()?;
+    /// that answers it, unless it has a message with its id already. Its first message titles
+    /// it until its first answer. Whether it added it.
+    pub fn ask(&mut self, with: With, question: Message) -> bool {
+        if self.has_message(&question.id) {
+            return false;
+        }
         if self.messages.is_empty() && self.named_by == NamedBy::Message {
             self.title = title_of(&question.text);
         }
         self.with = with;
         self.updated_ms = question.at_ms;
-        self.messages.push(question);
-        Ok(())
+        self.push(question);
+        true
     }
 
     /// Adds how the question asked as task `message.task` ended: its answer, or why none
-    /// came, unless it has it already or has no room. Its first answer titles it (see
-    /// [`title_after`]) unless the owner named it. Whether it added it.
+    /// came, unless it has it already. Its first answer titles it (see [`title_after`]) unless
+    /// the owner named it. Whether it added it.
     pub fn answered(&mut self, message: Message) -> bool {
         let end = self.messages.len();
         // After the question: a task's id used again, as when the agent stopped before it
@@ -482,7 +631,7 @@ impl Conversation {
         let known = self.messages[since..]
             .iter()
             .any(|m| m.role == Role::Answer && m.task.is_some() && m.task == message.task);
-        if known || end >= MAX_MESSAGES {
+        if known || self.has_message(&message.id) {
             return false;
         }
         if self.named_by == NamedBy::Message
@@ -503,17 +652,14 @@ impl Conversation {
         }
         self.m365 |= message.m365;
         self.updated_ms = self.updated_ms.max(message.at_ms);
-        self.messages.push(message);
+        self.push(message);
         true
     }
 
     /// Adds a private message, the owner's or a peer's. Its first message titles it until
     /// the first reply from someone else, which titles it (see [`title_after`]) unless the
     /// owner named it.
-    pub fn private_message(&mut self, message: Message) -> Result<()> {
-        if self.messages.len() >= MAX_MESSAGES {
-            bail!("this conversation has {MAX_MESSAGES} messages, the most it keeps");
-        }
+    pub fn private_message(&mut self, message: Message) {
         match self.messages.first() {
             None if self.named_by == NamedBy::Message => self.title = title_of(&message.text),
             Some(first) if self.named_by == NamedBy::Message && first.by != message.by => {
@@ -523,8 +669,7 @@ impl Conversation {
             _ => {}
         }
         self.updated_ms = self.updated_ms.max(message.at_ms);
-        self.messages.push(message);
-        Ok(())
+        self.push(message);
     }
 
     /// The owner's latest question asked as task `task` before its message at `end`, and its
@@ -554,55 +699,15 @@ impl Conversation {
             .collect()
     }
 
-    /// The turns whose answer `picked` picks, oldest first: each question with the answer it
-    /// got, never one that got only word of why none came.
-    fn turns_answered(&self, picked: impl Fn(&Message) -> bool) -> Vec<(&str, &str)> {
-        self.messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.role == Role::Answer && m.ended.is_none() && picked(m))
-            .filter_map(|(at, answer)| {
-                let (_, question) = self.question_before(at, answer.task?)?;
-                Some((question.text.as_str(), answer.text.as_str()))
-            })
-            .collect()
-    }
-
     /// The turns Work IQ responder `target` answered in it for `account` (see
     /// [`account_key`]), oldest first: each question with its answer. Only they go back to
-    /// Work IQ, as the context of a question that goes on from them.
+    /// Work IQ, as the context of a question that goes on from them (see [`context`]).
     pub fn workiq_turns(&self, target: &str, account: &str) -> Vec<(&str, &str)> {
-        self.turns_answered(|m| {
-            m.by.as_deref() == Some(target) && m.account.as_deref() == Some(account)
-        })
-    }
-
-    /// What a question to peer `target` (its key, as [`With::Ask`] names it) carries of it
-    /// (#2061): the turns that peer answered in it, the owner's questions to it with its
-    /// answers, the latest of them chosen as Work IQ's are (see [`Turns`]). The peer gets back
-    /// only what it answered and was asked, so nothing it hasn't seen: never a turn another
-    /// responder answered (Microsoft 365, another peer or this agent's model), nor what was
-    /// attached to a question. Those withheld are named, with why (see [`Withheld`]).
-    pub fn follow_up(&self, target: &str) -> FollowUp {
-        let mut turns = Turns::new(PEER_ANSWER);
-        for (question, answer) in self.turns_answered(|m| m.by.as_deref() == Some(target)) {
-            turns.remember(question, answer);
-        }
-        let withheld = self
-            .messages
+        self.seen_by(&context::Responder::WorkIq { target, account })
+            .turns
             .iter()
-            .filter(|m| {
-                m.role == Role::Answer && m.ended.is_none() && m.by.as_deref() != Some(target)
-            })
-            .map(|m| {
-                if m.m365 {
-                    Withheld::M365
-                } else {
-                    Withheld::Others
-                }
-            })
-            .max();
-        FollowUp { turns, withheld }
+            .map(|turn| (turn.question, turn.answer))
+            .collect()
     }
 
     /// Whether Work IQ responder `target` answered task `task` in it for `account`.
@@ -694,92 +799,8 @@ impl Conversation {
     }
 }
 
-/// The earlier turns of a conversation that go with a follow-up, oldest first: Work IQ's (see
-/// [`crate::workiq::conversation::Conversation`]) and a peer's agent's (see
-/// [`Conversation::follow_up`]) are chosen alike (#2061). Each is a question, secrets redacted
-/// and cut at 2,000 characters, with the answer the owner was shown, cut at 6,000, as external
-/// content from `source`. Past [`FOLLOW_UP_TURNS`], or past [`FOLLOW_UP_CHARS`] with the rule
-/// for external content, the oldest go first.
-#[derive(Debug, Clone)]
-pub struct Turns {
-    /// Where the answers came from, as their envelope says.
-    source: &'static str,
-    kept: VecDeque<String>,
-}
-
-impl Turns {
-    pub fn new(source: &'static str) -> Self {
-        Self {
-            source,
-            kept: VecDeque::new(),
-        }
-    }
-
-    /// Adds `question`, answered `answer`, as the latest turn; the oldest go past the limits.
-    pub fn remember(&mut self, question: &str, answer: &str) {
-        let question: String = redact(question)
-            .0
-            .chars()
-            .take(FOLLOW_UP_QUESTION_CHARS)
-            .collect();
-        let answer: String = answer.chars().take(FOLLOW_UP_ANSWER_CHARS).collect();
-        let turn = format!(
-            "Question: {question}\nAnswer: {}",
-            boundary::wrap(self.source, &answer)
-        );
-        self.kept.push_back(turn);
-        while self.kept.len() > FOLLOW_UP_TURNS || self.chars() > FOLLOW_UP_CHARS {
-            self.kept.pop_front();
-        }
-    }
-
-    /// How many turns go.
-    pub fn len(&self) -> usize {
-        self.kept.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.kept.is_empty()
-    }
-
-    /// The turns as one text with the rule for external content in front, as Work IQ gets them
-    /// beside a question; none without turns.
-    pub fn context(&self) -> Option<String> {
-        self.joined().map(|turns| boundary::guard(&turns))
-    }
-
-    /// The turns as one text, oldest first; none without turns.
-    fn joined(&self) -> Option<String> {
-        (!self.kept.is_empty()).then(|| {
-            self.kept
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        })
-    }
-
-    /// The characters they take, with the rule for external content in front of them.
-    fn chars(&self) -> usize {
-        boundary::DIRECTIVE.chars().count()
-            + self
-                .kept
-                .iter()
-                .map(|turn| turn.chars().count() + 2)
-                .sum::<usize>()
-    }
-}
-
-/// What a question to a peer's agent carries of the conversation it is asked in (#2061, see
-/// [`Conversation::follow_up`]): the turns that peer answered there, and why the others were
-/// withheld, when some were.
-#[derive(Debug, Clone)]
-pub struct FollowUp {
-    turns: Turns,
-    withheld: Option<Withheld>,
-}
-
-/// Why earlier turns of a conversation stay out of a follow-up to a peer's agent.
+/// Why earlier turns of a conversation stay out of a question's context, as its notes say (see
+/// [`context::Why`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Withheld {
     /// Other responders answered them.
@@ -789,7 +810,7 @@ pub enum Withheld {
 }
 
 impl Withheld {
-    /// What the question a peer's agent gets says of them.
+    /// What the question's context says of them.
     pub fn said(self) -> &'static str {
         match self {
             Self::Others => {
@@ -801,40 +822,6 @@ impl Withheld {
                  content from another responder."
             }
         }
-    }
-}
-
-impl FollowUp {
-    /// Why earlier turns were withheld from it, when some were.
-    pub fn withheld(&self) -> Option<Withheld> {
-        self.withheld
-    }
-
-    /// The prompt a peer's agent gets for the owner's `question`: the earlier turns it
-    /// answered, each answer as external content (with the rule for it in front), and why the
-    /// others were withheld, then the question; the question alone when nothing came before.
-    pub fn prompt(&self, question: &str) -> String {
-        let turns = self.turns.joined();
-        if turns.is_none() && self.withheld.is_none() {
-            return question.to_owned();
-        }
-        let mut earlier = Vec::new();
-        if let Some(turns) = turns {
-            earlier.push(format!(
-                "You answered these questions earlier in this conversation, oldest first:\n\n\
-                 {turns}"
-            ));
-        }
-        if let Some(withheld) = self.withheld {
-            earlier.push(format!(
-                "{} If the new question needs them, ask for what you need.",
-                withheld.said()
-            ));
-        }
-        boundary::guard(&format!(
-            "## Earlier turns of this conversation\n\n{}\n\n## The new question\n\n{question}",
-            earlier.join("\n\n")
-        ))
     }
 }
 
@@ -878,6 +865,38 @@ impl Shelved for Conversation {
 
     fn restored(&mut self, now_ms: u64) {
         self.restored_ms = Some(now_ms);
+    }
+
+    fn continued_in(&self) -> Option<&str> {
+        self.continued_in.as_deref()
+    }
+
+    fn continue_in(&mut self, next: &str) {
+        self.continued_in = Some(next.to_owned());
+    }
+
+    fn load(shelf: &Path, id: &str) -> Result<Option<Self>> {
+        folder::load(shelf, id)
+    }
+
+    fn save(&mut self, shelf: &Path) -> Result<()> {
+        folder::save(self, shelf)
+    }
+
+    fn shelve(&mut self, from: &Path, to: &Path) -> Result<()> {
+        folder::shelve(self, from, to)
+    }
+
+    fn unkeep(shelf: &Path, id: &str) -> Result<bool> {
+        folder::remove(shelf, id)
+    }
+
+    fn is_kept(shelf: &Path, id: &str) -> bool {
+        folder::is_kept(shelf, id)
+    }
+
+    fn kept_ids(shelf: &Path) -> Result<Vec<String>> {
+        folder::ids(shelf)
     }
 }
 
@@ -937,6 +956,10 @@ pub struct Settings {
     /// [`Conversation::retention_due`]), pinned ones aside; none (the default): they are
     /// kept until the owner deletes them.
     pub retention_days: Option<u32>,
+    /// The most tokens the context of a question asked in a conversation may take (see
+    /// [`context::Budget`]); none (the default): [`context::DEFAULT_CAP`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
 }
 
 impl Settings {
@@ -946,7 +969,38 @@ impl Settings {
         {
             bail!("the retention must be from 1 to {MAX_RETENTION_DAYS} days, not {days}");
         }
+        if let Some(tokens) = self.context_tokens
+            && !(context::MIN_CAP..=context::MAX_CAP).contains(&tokens)
+        {
+            bail!(
+                "the context limit must be from {} to {} tokens, not {tokens}",
+                context::MIN_CAP,
+                context::MAX_CAP
+            );
+        }
         Ok(())
+    }
+
+    /// The most tokens the context of a question may take: the owner's limit, else
+    /// [`context::DEFAULT_CAP`].
+    pub fn context_cap(&self) -> u32 {
+        self.context_tokens.unwrap_or(context::DEFAULT_CAP)
+    }
+
+    /// These settings, with the ones `changes` (a JSON object) names changed; the others as
+    /// they were. Refused when `changes` isn't an object, names a setting there isn't, or sets
+    /// one out of its range.
+    pub fn changed(self, changes: serde_json::Value) -> Result<Self> {
+        let serde_json::Value::Object(changes) = changes else {
+            bail!("the settings to change must be a JSON object");
+        };
+        let mut settings = serde_json::to_value(self)?;
+        if let Some(fields) = settings.as_object_mut() {
+            fields.extend(changes);
+        }
+        let settings: Self = serde_json::from_value(settings)?;
+        settings.check()?;
+        Ok(settings)
     }
 }
 
@@ -967,6 +1021,17 @@ pub struct Conversations {
     shelves: Shelves<Conversation>,
     /// The audit log their archiving, deleting and purging go in.
     audit: PathBuf,
+}
+
+/// What asking in a conversation did (see [`Conversations::ask_with`]).
+#[derive(Debug, Clone)]
+pub struct Asked {
+    /// The conversation the question is in: the one asked in, or the one that continues it.
+    pub conversation: Conversation,
+    /// The question was added; not when one of them had its id already.
+    pub added: bool,
+    /// Another conversation, archived to make room for the one that continues it.
+    pub archived: Option<String>,
 }
 
 impl Conversations {
@@ -1043,8 +1108,8 @@ impl Conversations {
     }
 
     /// Adds the owner's `question` for `with` to conversation `id`, at hand (see
-    /// [`Conversation::ask`]), with the `images` sent with it kept beside it by its place;
-    /// none if there is no such conversation at hand.
+    /// [`Conversations::ask_with`]), with the `images` sent with it; returns the conversation it
+    /// is in, none if there is no such conversation at hand.
     pub fn ask(
         &self,
         id: &str,
@@ -1052,12 +1117,20 @@ impl Conversations {
         question: Message,
         images: &[NewImage],
     ) -> Result<Option<Conversation>> {
-        self.ask_with(id, with, question, images, &[])
+        let asked = self.ask_with(id, with, question, images, &[], |_| false)?;
+        Ok(asked.map(|asked| asked.conversation))
     }
 
-    /// [`Conversations::ask`], keeping the text of the documents, topics and links attached to
-    /// the question (#1840, see [`crate::attachments`]) beside its images, and what is told of
-    /// them (never their text) with it: they go when it is purged, as its images do.
+    /// Adds the owner's `question` for `with` to conversation `id`, at hand (see
+    /// [`Conversation::ask`]), with the `images` sent with it kept beside it by its place, and
+    /// the text of the documents, topics and links attached to it (#1840, see
+    /// [`crate::attachments`]) beside its images, what is told of them (never their text) with
+    /// it: they go when it is purged, as its images do. A question whose id (see
+    /// [`Message::with_id`]) one of them has already isn't added again, even when two asks race:
+    /// both are made under the folder's lock. Past its soft limit (see
+    /// [`Conversation::past_soft_limit`]), it goes on in the conversation that continues it,
+    /// made then (which may archive one not `busy` to make room, as
+    /// [`Conversations::start`] does). None if there is no such conversation at hand.
     pub fn ask_with(
         &self,
         id: &str,
@@ -1065,19 +1138,70 @@ impl Conversations {
         question: Message,
         images: &[NewImage],
         attached: &[crate::attachments::AttachedText],
-    ) -> Result<Option<Conversation>> {
-        let store = self.images(id)?;
-        let asked = self.shelves.update(id, |conversation| {
-            let at = conversation.messages.len();
-            conversation.ask(with, question)?;
-            if !images.is_empty() || !attached.is_empty() {
-                let told = store.save_with(&at.to_string(), images, attached)?;
-                conversation.messages[at].images = told;
-                conversation.messages[at].attachments = crate::attachments::told(attached);
+        busy: impl Fn(&str) -> bool,
+    ) -> Result<Option<Asked>> {
+        let mut question = question;
+        if question.id.is_empty() {
+            question.id = new_message_id(question.at_ms);
+        }
+        let asked_id = question.id.clone();
+        let at = question.at_ms;
+        let asked = self.shelves.update_or_continue(
+            id,
+            |conversation| conversation.past_soft_limit() && !conversation.has_message(&asked_id),
+            |id, from| Conversation::continuing(id, from, at),
+            |conversation| {
+                if conversation.has_message(&question.id) {
+                    return Ok(false);
+                }
+                if !images.is_empty() || !attached.is_empty() {
+                    let place = conversation.messages.len().to_string();
+                    question.images = self
+                        .images(&conversation.id)?
+                        .save_with(&place, images, attached)?;
+                    question.attachments = crate::attachments::told(attached);
+                }
+                Ok(conversation.ask(with, question))
+            },
+            at,
+            busy,
+        )?;
+        Ok(asked.map(|(conversation, added, archived)| Asked {
+            conversation,
+            added,
+            archived,
+        }))
+    }
+
+    /// Where message `message` (its id) is kept: in `from`, else in the conversations that go on
+    /// from it past its soft limit (see [`Conversation::continued_in`]), at hand or archived, as
+    /// [`Conversations::ask_with`] follows them. That conversation's id and the message's task.
+    pub fn find_message(
+        &self,
+        from: &Conversation,
+        message: &str,
+    ) -> Result<Option<(String, Option<u64>)>> {
+        let found = |c: &Conversation| {
+            c.messages
+                .iter()
+                .find(|m| !message.is_empty() && m.id == message)
+                .map(|m| (c.id.clone(), m.task))
+        };
+        if let Some(found) = found(from) {
+            return Ok(Some(found));
+        }
+        let mut seen = HashSet::from([from.id.clone()]);
+        let mut next = from.continued_in.clone();
+        while let Some(id) = next.filter(|id| is_id(id) && seen.insert(id.clone())) {
+            let Some(conversation) = self.get(&id)? else {
+                break;
+            };
+            if let Some(found) = found(&conversation) {
+                return Ok(Some(found));
             }
-            Ok(())
-        })?;
-        Ok(asked.map(|(conversation, ())| conversation))
+            next = conversation.continued_in;
+        }
+        Ok(None)
     }
 
     /// Keeps in conversation `id` (at hand or archived) how the question asked as task
@@ -1086,6 +1210,36 @@ impl Conversations {
     pub fn answered(&self, id: &str, message: Message) -> Result<Option<(Conversation, bool)>> {
         self.shelves
             .update_any(id, |conversation| Ok(conversation.answered(message)))
+    }
+
+    /// Appends `receipt` to conversation `id`'s receipts (see [`receipts`]), at hand or
+    /// archived, under the folder's lock; nothing before it is written. Whether it was kept:
+    /// not when there is no such conversation, or it is still kept as one file, as before
+    /// #2064 (its first new message splits it into its folder).
+    pub fn keep_receipt(&self, id: &str, receipt: &receipts::Receipt) -> Result<bool> {
+        let _lock = self.shelves.lock()?;
+        let Some(folder) = self.folder_of(id)? else {
+            return Ok(false);
+        };
+        receipts::append(&folder.join(receipts::RECEIPTS), receipt)?;
+        Ok(true)
+    }
+
+    /// The receipts of conversation `id`, at hand or archived, oldest first (see
+    /// [`receipts::read`]); none when it has none.
+    pub fn receipts(&self, id: &str) -> Result<Vec<receipts::Receipt>> {
+        match self.folder_of(id)? {
+            Some(folder) => receipts::read(&folder.join(receipts::RECEIPTS)),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The folder conversation `id` is kept in, at hand or archived.
+    fn folder_of(&self, id: &str) -> Result<Option<PathBuf>> {
+        Ok(self
+            .shelves
+            .shelf_of(id)?
+            .and_then(|shelf| folder::split(&shelf, id)))
     }
 
     /// Changes conversation `id`, only at hand, with `change` under the folder's lock, and
@@ -1111,9 +1265,10 @@ impl Conversations {
     }
 
     /// Keeps a private `message` to `members` (their keys, sorted, this agent's among them)
-    /// in their conversation: the latest active at hand, else archived, with room for it (an
-    /// archived one comes back at hand when room can be made), else a new one. Returns it,
-    /// and the id of another one archived to make room.
+    /// in their conversation: the latest active at hand, else archived (an archived one comes
+    /// back at hand when room can be made), else a new one. Past its soft limit (see
+    /// [`Conversation::past_soft_limit`]), it goes on in a new one that continues it. Returns
+    /// it, and the id of another one archived to make room.
     pub fn keep_private(
         &self,
         members: Vec<String>,
@@ -1123,9 +1278,16 @@ impl Conversations {
     ) -> Result<(Conversation, Option<String>)> {
         let with = With::Private { members };
         let (conversation, (), archived) = self.shelves.change_or_start(
-            |conversation| conversation.with == with && conversation.messages.len() < MAX_MESSAGES,
-            |id| Conversation::new(id, with.clone(), now_ms),
-            |conversation| conversation.private_message(message),
+            |conversation| conversation.with == with,
+            Conversation::past_soft_limit,
+            |id, from| match from {
+                Some(from) => Conversation::continuing(id, from, now_ms),
+                None => Conversation::new(id, with.clone(), now_ms),
+            },
+            |conversation| {
+                conversation.private_message(message);
+                Ok(())
+            },
             now_ms,
             busy,
         )?;
@@ -1252,6 +1414,18 @@ impl Conversations {
         Ok(settings)
     }
 
+    /// Changes the settings `changes` (a JSON object) names, under the folder's lock, keeping
+    /// the others (see [`Settings::changed`]).
+    pub fn change_settings(&self, changes: serde_json::Value) -> Result<Settings> {
+        let _lock = self.shelves.lock()?;
+        let settings = self.settings()?.changed(changes)?;
+        write_atomic_private(
+            &self.settings_path(),
+            &serde_json::to_vec_pretty(&settings)?,
+        )?;
+        Ok(settings)
+    }
+
     /// Whether the retention of `days` deletes `conversation` as of `now_ms`.
     fn due(conversation: &Conversation, days: u32, now_ms: u64) -> bool {
         conversation
@@ -1300,6 +1474,7 @@ mod tests {
     use super::*;
     use crate::audit::AuditRecord;
     use crate::images::tests::png;
+    use serde_json::json;
 
     fn store(dir: &Path) -> Conversations {
         Conversations::in_dir(dir.join("chats"), dir.join("audit.jsonl"))
@@ -1374,8 +1549,9 @@ mod tests {
             store.answered(&conversation.id, answer).unwrap().unwrap();
             conversation.id
         };
-        let path = dir.path().join("chats").join(format!("{id}.json"));
-        let file = std::fs::read_to_string(&path).unwrap();
+        let folder = dir.path().join("chats").join(&id);
+        let file = std::fs::read_to_string(folder.join("turns.jsonl")).unwrap()
+            + &std::fs::read_to_string(folder.join("meta.json")).unwrap();
         assert!(
             !file.contains(&secret) && file.contains("[REDACTED"),
             "{file}"
@@ -1383,13 +1559,15 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0, "{mode:o}");
-            let dir_mode = std::fs::metadata(dir.path().join("chats"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(dir_mode & 0o077, 0, "{dir_mode:o}");
+            for path in [
+                folder.join("turns.jsonl"),
+                folder.join("meta.json"),
+                folder.clone(),
+                dir.path().join("chats"),
+            ] {
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{}: {mode:o}", path.display());
+            }
         }
 
         // The agent restarted: another store reads the same folder.
@@ -1457,6 +1635,22 @@ mod tests {
         }
     }
 
+    /// What a question to peer `key` asked in `conversation` carries of it, within `budget`.
+    fn to_peer(
+        conversation: &Conversation,
+        key: &str,
+        question: &str,
+        budget: context::Budget,
+    ) -> context::Pack {
+        let peer = context::Responder::Peer { key };
+        conversation.pack(&peer, question, budget, &context::Extras::default())
+    }
+
+    /// The budget of a responder whose window isn't known, with the default limit.
+    fn fallback() -> context::Budget {
+        context::Budget::of(None, context::DEFAULT_CAP)
+    }
+
     /// #2061: a follow-up to a peer's agent carries the turns that peer answered in the
     /// conversation, its answers as external content, and never another responder's turn
     /// (Microsoft 365's, this agent's model's or another peer's), a turn that got no answer, nor
@@ -1474,7 +1668,7 @@ mod tests {
         let ask = |with: With, question: &str, task: u64, attached: &[AttachedText]| {
             let question = Message::question(question, task, task * 10);
             store
-                .ask_with(&id, with, question, &[], attached)
+                .ask_with(&id, with, question, &[], attached, |_| false)
                 .unwrap()
                 .unwrap();
         };
@@ -1507,10 +1701,18 @@ mod tests {
         ));
         let kept = store.get(&id).unwrap().unwrap();
 
-        let follow = kept.follow_up(&reader);
-        assert_eq!(follow.withheld(), Some(Withheld::M365));
-        let prompt = follow.prompt("Turn that into a reply");
-        assert!(prompt.starts_with(boundary::DIRECTIVE), "{prompt}");
+        let follow = to_peer(&kept, &reader, "Turn that into a reply", fallback());
+        let why: Vec<_> = follow.withheld.iter().map(|left| &left.why).collect();
+        assert_eq!(
+            why,
+            [
+                &context::Why::M365,
+                &context::Why::Responder,
+                &context::Why::Responder
+            ]
+        );
+        let prompt = follow.prompt;
+        assert!(prompt.starts_with(crate::boundary::DIRECTIVE), "{prompt}");
         assert!(
             prompt.contains(
                 "Question: Draft a reply to it\nAnswer: <external_content \
@@ -1543,12 +1745,12 @@ mod tests {
         ] {
             assert!(!prompt.contains(withheld), "{withheld:?} went: {prompt}");
         }
-        let prompt = kept.follow_up(&builder).prompt("Still green?");
+        let prompt = to_peer(&kept, &builder, "Still green?", fallback()).prompt;
         assert!(prompt.contains("Question: Is the build green?\nAnswer: "));
         assert!(!prompt.contains("Dear Sunrise") && !prompt.contains("TruGreen"));
         assert!(prompt.contains(Withheld::M365.said()), "{prompt}");
         assert_eq!(
-            kept.follow_up(&"3".repeat(64)).prompt("Who reviews it?"),
+            to_peer(&kept, &"3".repeat(64), "Who reviews it?", fallback()).prompt,
             format!(
                 "## Earlier turns of this conversation\n\n{} If the new question needs them, \
                  ask for what you need.\n\n## The new question\n\nWho reviews it?",
@@ -1563,7 +1765,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            going_on.follow_up(&builder).prompt("Is it green?"),
+            to_peer(&going_on, &builder, "Is it green?", fallback()).prompt,
             format!(
                 "## Earlier turns of this conversation\n\n{} If the new question needs them, \
                  ask for what you need.\n\n## The new question\n\nIs it green?",
@@ -1580,20 +1782,24 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(alone.follow_up(&builder).prompt("Green?"), "Green?");
+        assert_eq!(
+            to_peer(&alone, &builder, "Green?", fallback()).prompt,
+            "Green?"
+        );
         let yes = Message::answer(&builder, "Yes.", 8, 202);
         let (alone, _) = store.answered(&alone.id, yes).unwrap().unwrap();
-        let follow = alone.follow_up(&builder);
-        assert_eq!(follow.withheld(), None);
-        let prompt = follow.prompt("And tomorrow?");
+        let follow = to_peer(&alone, &builder, "And tomorrow?", fallback());
+        assert!(follow.withheld.is_empty(), "{:?}", follow.withheld);
+        let prompt = follow.prompt;
         assert!(prompt.contains("Question: Green?\nAnswer: "), "{prompt}");
         assert!(!prompt.contains("withheld"), "{prompt}");
     }
 
-    /// #2061: a follow-up to a peer's agent carries its latest 6 turns within 16,000
-    /// characters, as Work IQ's do, after a restart too: the oldest go first.
+    /// #2064: a follow-up to a peer's agent carries the latest turns it answered that fit in
+    /// its budget, however many, after a restart too: past it, the oldest are left out for
+    /// room, and the context says so.
     #[test]
-    fn a_follow_up_to_a_peer_carries_its_latest_6_turns_within_16000_characters() {
+    fn a_follow_up_to_a_peer_carries_its_latest_turns_within_its_token_budget() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let peer = "4".repeat(64);
@@ -1611,23 +1817,42 @@ mod tests {
         for n in 0..8 {
             turn(&format!("turn-{n}"), "Earlier answer.", n + 1);
         }
-        let follow = store.get(&id).unwrap().unwrap().follow_up(&peer);
-        assert_eq!(follow.turns.len(), FOLLOW_UP_TURNS);
-        let prompt = follow.prompt("Next?");
-        assert!(!prompt.contains("turn-0") && !prompt.contains("turn-1"));
-        assert!(prompt.find("turn-2").unwrap() < prompt.find("turn-7").unwrap());
+        let follow = to_peer(
+            &store.get(&id).unwrap().unwrap(),
+            &peer,
+            "Next?",
+            fallback(),
+        );
+        assert_eq!(follow.rung, context::Rung::Whole);
+        assert_eq!(follow.used.len(), 8, "no fixed count of turns");
+        assert!(follow.prompt.find("turn-0").unwrap() < follow.prompt.find("turn-7").unwrap());
 
         let long = "a".repeat(7_500);
         let large = ["First large turn", "Second large turn", "Third large turn"];
         for (task, question) in (10..).zip(large) {
             turn(question, &long, task);
         }
-        let follow = store.get(&id).unwrap().unwrap().follow_up(&peer);
-        let carried = follow.turns.context().unwrap();
-        assert!(carried.chars().count() <= FOLLOW_UP_CHARS);
-        let prompt = follow.prompt("Next?");
-        assert!(!prompt.contains("First large turn"));
-        assert!(prompt.contains("Second large turn") && prompt.contains("Third large turn"));
+        // Another store on the same folder: the agent restarted.
+        let store =
+            super::Conversations::in_dir(dir.path().join("chats"), dir.path().join("audit.jsonl"));
+        let kept = store.get(&id).unwrap().unwrap();
+        let budget = context::Budget::of(Some(16_000), context::DEFAULT_CAP);
+        let follow = to_peer(&kept, &peer, "Next?", budget);
+        assert!(follow.tokens <= budget.tokens, "{} tokens", follow.tokens);
+        let prompt = follow.prompt;
+        assert!(!prompt.contains("First large turn") && !prompt.contains("Second large turn"));
+        assert!(
+            prompt.contains("Turn 11. Question: Third large turn"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "Turns 1 to 10 were left out for room: only the latest is given whole. If the \
+                 new question needs one, ask for it by its number."
+            ),
+            "{prompt}"
+        );
+        assert_eq!(follow.rung, context::Rung::LeftOut);
     }
 
     /// The owner archives a conversation (not while an answer is coming in it): it leaves the
@@ -1735,7 +1960,7 @@ mod tests {
         assert!(undone.is_none());
         assert!(!folder.exists(), "its images went with it");
         let trash = dir.path().join("chats").join("deleted");
-        assert!(!trash.join(format!("{}.json", gone.id)).exists());
+        assert!(!trash.join(&gone.id).exists());
         assert_eq!(store.images(&kept.id).unwrap().messages().unwrap(), ["0"]);
         let (records, _) = audit(dir.path());
         let events: Vec<_> = records
@@ -1765,15 +1990,19 @@ mod tests {
         let question = Message::question("Is this spec complete?", 1, 2);
         let attached = std::slice::from_ref(&spec);
         let asked = store
-            .ask_with(&conversation.id, local(), question, &[], attached)
+            .ask_with(&conversation.id, local(), question, &[], attached, |_| {
+                false
+            })
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .conversation;
         let told = &asked.messages[0].attachments;
         assert_eq!((told[0].name.as_str(), told[0].chars), ("albums.md", 23));
         let file = dir
             .path()
             .join("chats")
-            .join(format!("{}.json", conversation.id));
+            .join(&conversation.id)
+            .join("turns.jsonl");
         let file = std::fs::read_to_string(file).unwrap();
         assert!(
             file.contains("albums.md") && !file.contains("500 photos"),
@@ -1975,11 +2204,13 @@ mod tests {
         for days in [0, MAX_RETENTION_DAYS + 1] {
             let wrong = Settings {
                 retention_days: Some(days),
+                ..Settings::default()
             };
             assert!(store.set_settings(wrong).is_err(), "{days}");
         }
         let week = Settings {
             retention_days: Some(7),
+            ..Settings::default()
         };
         store.set_settings(week).unwrap();
         assert_eq!(store.settings().unwrap(), week);
@@ -2142,20 +2373,422 @@ mod tests {
         );
         assert!(store.archived().unwrap().is_empty());
 
-        store
-            .shelves
-            .update(&first.id, |conversation| {
-                while conversation.messages.len() < MAX_MESSAGES {
-                    conversation
-                        .messages
-                        .push(Message::private(None, "more", 6));
-                }
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
+        // Past its soft limit, it goes on in a new conversation that continues it.
+        fill_to(&store, &first.id, SOFT_MESSAGES);
         let next = keep(&pair, None, "One more", 7);
         assert_ne!(next.id, first.id);
         assert_eq!(next.messages.len(), 1);
+        assert_eq!(next.continued_from.as_deref(), Some(first.id.as_str()));
+        let full = store.get(&first.id).unwrap().unwrap();
+        assert_eq!(
+            (full.messages.len(), full.continued_in.as_deref()),
+            (SOFT_MESSAGES, Some(next.id.as_str()))
+        );
+        let reply = keep(&pair, Some("k2"), "Got it", 8);
+        assert_eq!((reply.id, reply.messages.len()), (next.id, 2));
+    }
+
+    /// Fills conversation `id`, at hand, with the owner's messages up to `count`, their lines
+    /// appended to its turn log at once, as the store writes them.
+    fn fill_to(store: &Conversations, id: &str, count: usize) {
+        let have = store.get(id).unwrap().unwrap().messages.len();
+        let more: Vec<Message> = (have..count)
+            .map(|seq| {
+                let mut message = Message::private(None, "more", 6);
+                message.stamp(seq as u64);
+                message
+            })
+            .collect();
+        let turns = store.dir.join(id).join(turn_log::TURNS);
+        let kept = std::fs::metadata(&turns).map_or(0, |m| m.len());
+        turn_log::append(&turns, kept, false, &more).unwrap();
+    }
+
+    /// #2064: each message is one line of its conversation's turn log, holding its id (a ULID),
+    /// place, role, responder, account, task, time, redacted text, labels, Microsoft 365 mark and
+    /// tokens, with the SHA-256 of the line last. A last line torn by a crash is dropped on read,
+    /// and cut off before the next append; a whole last line without its newline is kept. Any
+    /// other line that fails its checksum makes the conversation unreadable, never wrong.
+    #[test]
+    fn the_turn_log_checksums_each_line_and_drops_a_torn_last_line_before_the_next_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let kept = asked(
+            &store,
+            "Why did the launch move?",
+            "It moved to May.",
+            7,
+            10,
+        );
+        let turns = dir.path().join("chats").join(&kept.id).join("turns.jsonl");
+        let whole = std::fs::read(&turns).unwrap();
+        let text = String::from_utf8(whole.clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        for key in [
+            "id", "seq", "role", "by", "account", "task", "at_ms", "text", "labels", "m365",
+            "tokens", "sha256",
+        ] {
+            assert!(first.get(key).is_some(), "{key}: {first}");
+        }
+        assert!(turn_log::is_ulid(first["id"].as_str().unwrap()), "{first}");
+        assert_eq!(
+            (
+                &first["seq"],
+                &first["task"],
+                &first["tokens"],
+                &first["role"]
+            ),
+            (&json!(0), &json!(7), &json!(6), &json!("owner"))
+        );
+        for line in &lines {
+            let (_, sum) = line.rsplit_once(",\"sha256\":\"").unwrap();
+            assert_eq!(sum.len(), 66, "{line}");
+        }
+
+        // A crash tore the next line while it was written: it is dropped.
+        let mut torn = whole.clone();
+        torn.extend_from_slice(&lines[1].as_bytes()[..lines[1].len() / 2]);
+        std::fs::write(&turns, &torn).unwrap();
+        let read = store.get(&kept.id).unwrap().unwrap();
+        assert_eq!(read.messages, kept.messages);
+        // The next message goes after the lines kept, the torn bytes cut off.
+        let next = Message::question("Who moved it?", 8, 20);
+        store.ask(&kept.id, local(), next, &[]).unwrap().unwrap();
+        let after = std::fs::read(&turns).unwrap();
+        assert!(after.starts_with(&whole));
+        assert_eq!(String::from_utf8_lossy(&after).lines().count(), 3);
+        assert_eq!(store.get(&kept.id).unwrap().unwrap().messages.len(), 3);
+
+        // A whole last line without its newline is kept, and the next line goes after it.
+        std::fs::write(&turns, &after[..after.len() - 1]).unwrap();
+        assert_eq!(store.get(&kept.id).unwrap().unwrap().messages.len(), 3);
+        let answer = Message::answer("local", "The launch team.", 8, 21);
+        assert!(store.answered(&kept.id, answer).unwrap().unwrap().1);
+        let texts: Vec<String> = store
+            .get(&kept.id)
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(texts[2..], ["Who moved it?", "The launch team."]);
+
+        // A line changed anywhere else is refused, not read as if it weren't there.
+        let mut changed = std::fs::read(&turns).unwrap();
+        let at = changed.windows(6).position(|w| w == b"launch").unwrap();
+        changed[at..at + 6].copy_from_slice(b"lunch!");
+        std::fs::write(&turns, &changed).unwrap();
+        let refused = store.get(&kept.id).unwrap_err();
+        assert!(format!("{refused:#}").contains("line 1"), "{refused:#}");
+        assert!(store.list().unwrap().is_empty(), "left out of the list");
+    }
+
+    /// #2064: adding a message appends its line to the turn log and rewrites no file: the log's
+    /// earlier bytes stay as they were, and `meta.json`, written only when the title, responder or
+    /// state change, isn't written again.
+    #[test]
+    fn adding_a_message_appends_its_line_and_leaves_the_earlier_bytes_and_meta_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let kept = asked(
+            &store,
+            "Why did the launch move?",
+            "It moved to May.",
+            7,
+            10,
+        );
+        let folder = dir.path().join("chats").join(&kept.id);
+        let (turns, meta) = (folder.join("turns.jsonl"), folder.join("meta.json"));
+        let (log, said) = (
+            std::fs::read(&turns).unwrap(),
+            std::fs::read(&meta).unwrap(),
+        );
+        let written = std::fs::metadata(&meta).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let next = Message::question("Who moved it?", 8, 20);
+        store.ask(&kept.id, local(), next, &[]).unwrap().unwrap();
+        let answer = Message::answer("local", "The launch team.", 8, 21);
+        assert!(store.answered(&kept.id, answer).unwrap().unwrap().1);
+
+        let grown = std::fs::read(&turns).unwrap();
+        assert!(grown.len() > log.len() && grown.starts_with(&log));
+        assert_eq!(std::fs::read(&meta).unwrap(), said);
+        let still = std::fs::metadata(&meta).unwrap().modified().unwrap();
+        assert_eq!(still, written, "meta.json wasn't written again");
+        assert_eq!(store.get(&kept.id).unwrap().unwrap().messages.len(), 4);
+    }
+
+    /// #2064: a conversation kept as one JSON file before the turn log is read as before, and
+    /// stays one file while only its title or state change, moving between shelves as one. Its
+    /// first new message splits it into its folder's `meta.json` and `turns.jsonl`, its messages
+    /// keeping the ids they were read with and their places, by which its images are kept.
+    #[test]
+    fn a_conversation_kept_as_one_file_is_read_as_before_and_split_on_its_first_new_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let chats = dir.path().join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let id = crate::shelves::new_id();
+        let old = json!({
+            "id": id,
+            "title": "Why did the launch move?",
+            "named_by": "answer",
+            "with": { "kind": "ask", "target": "local", "name": "this agent" },
+            "created_ms": 1,
+            "updated_ms": 3,
+            "messages": [
+                { "role": "owner", "text": "Why did the launch move?", "at_ms": 2, "task": 7 },
+                { "role": "answer", "text": "It moved to May.", "at_ms": 3, "by": "local",
+                  "task": 7 },
+            ],
+        });
+        let file = chats.join(format!("{id}.json"));
+        std::fs::write(&file, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let screen = NewImage::new("screen.png", png(64));
+        store.images(&id).unwrap().save("0", &[screen]).unwrap();
+
+        let read = store.get(&id).unwrap().unwrap();
+        let ids: Vec<String> = read.messages.iter().map(|m| m.id.clone()).collect();
+        assert!(
+            ids.iter().all(|id| turn_log::is_ulid(id)) && ids[0] != ids[1],
+            "{ids:?}"
+        );
+        let seqs: Vec<u64> = read.messages.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, [0, 1]);
+        let again = store.get(&id).unwrap().unwrap();
+        assert_eq!(again.messages, read.messages, "the same ids at each read");
+        assert_eq!(store.list().unwrap()[0].id, id);
+        assert_eq!(read.unanswered(), Vec::<u64>::new());
+
+        store.rename(&id, "Launch").unwrap().unwrap();
+        store
+            .set_archived(&id, true, 4, |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(chats.join("archive").join(format!("{id}.json")).is_file());
+        store
+            .set_archived(&id, false, 5, |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            file.is_file() && !chats.join(&id).exists(),
+            "still one file"
+        );
+
+        let next = Message::question("Who moved it?", 8, 10);
+        store.ask(&id, local(), next, &[]).unwrap().unwrap();
+        assert!(!file.exists(), "split");
+        let folder = chats.join(&id);
+        assert!(folder.join("meta.json").is_file());
+        let log = std::fs::read_to_string(folder.join("turns.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 3);
+        let split = store.get(&id).unwrap().unwrap();
+        let kept: Vec<String> = split.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(kept[..2], ids[..]);
+        let seqs: Vec<u64> = split.messages.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, [0, 1, 2]);
+        assert_eq!(
+            (split.title.as_str(), split.named_by, split.restored_ms),
+            ("Launch", NamedBy::Owner, Some(5))
+        );
+        assert_eq!(split.messages[1].text, "It moved to May.");
+        assert_eq!(split.turn(7).unwrap().1.text, "It moved to May.");
+        assert_eq!(store.images(&id).unwrap().messages().unwrap(), ["0"]);
+    }
+
+    /// #2064: a question asked with an id its conversation has already, as when the page sends it
+    /// again, isn't added again, even when two asks race. A question's id must be a ULID, in
+    /// either case; one is made for a question sent without one.
+    #[test]
+    fn a_question_asked_twice_with_its_id_is_kept_once_even_when_two_asks_race() {
+        assert!(check_message_id("not a ulid").is_err());
+        assert!(
+            check_message_id("81ARZ3NDEKTSV4RRFFQ69G5FAV").is_err(),
+            "too late a time"
+        );
+        assert!(
+            check_message_id("01ARZ3NDEKTSV4RRFFQ69G5FAU").is_err(),
+            "U isn't a digit"
+        );
+        let id = check_message_id(" 01arz3ndektsv4rrffq69g5fav ").unwrap();
+        assert_eq!(id, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let made = new_message_id(1_700_000_000_000);
+        assert_eq!(check_message_id(&made).unwrap(), made);
+        assert_ne!(made, new_message_id(1_700_000_000_000));
+        assert!(made < new_message_id(1_700_000_000_001), "sorted by time");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let (conversation, _) = store.start(local(), 1, |_| false).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (barrier, store, at, id) = (&barrier, &store, &conversation.id, &id);
+        let mut added: Vec<bool> = std::thread::scope(|scope| {
+            let sends: Vec<_> = (1..=2)
+                .map(|task| {
+                    scope.spawn(move || {
+                        let question = Message::question("Why?", task, 5).with_id(id);
+                        barrier.wait();
+                        store
+                            .ask_with(at, local(), question, &[], &[], |_| false)
+                            .unwrap()
+                            .unwrap()
+                            .added
+                    })
+                })
+                .collect();
+            sends.into_iter().map(|send| send.join().unwrap()).collect()
+        });
+        added.sort();
+        assert_eq!(added, [false, true]);
+        let kept = store.get(at).unwrap().unwrap();
+        assert_eq!(kept.messages.len(), 1);
+        assert_eq!(&kept.messages[0].id, id);
+
+        let question = Message::question("Why?", 3, 6).with_id(id);
+        let again = store
+            .ask_with(at, local(), question, &[], &[], |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(!again.added);
+        assert_eq!(again.conversation.messages.len(), 1);
+        let unnamed = Message::question("And how?", 4, 7);
+        let other = store.ask(at, local(), unnamed, &[]).unwrap().unwrap();
+        assert!(turn_log::is_ulid(&other.messages[1].id));
+    }
+
+    /// #2064: no conversation is full. Past its soft limit (5,000 messages, or 20 MB of turn log),
+    /// a new question goes on in a new conversation that names the one it continues, as that one
+    /// names it, and the old one's turn log isn't written; asked in the old one again, it goes on
+    /// in the new one. The answer to a question asked before the limit stays with its question.
+    #[test]
+    fn past_its_soft_limit_a_question_goes_on_in_a_new_conversation_that_continues_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let old = asked(
+            &store,
+            "Why did the launch move?",
+            "It moved to May.",
+            1,
+            10,
+        );
+        let pending = Message::question("And the budget?", 2, 20);
+        store.ask(&old.id, local(), pending, &[]).unwrap().unwrap();
+        fill_to(&store, &old.id, SOFT_MESSAGES);
+        let turns = dir.path().join("chats").join(&old.id).join("turns.jsonl");
+        let log = std::fs::read(&turns).unwrap();
+
+        let question = Message::question("Who moved it?", 3, 30);
+        let asked = store
+            .ask_with(&old.id, local(), question, &[], &[], |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(asked.added);
+        let new = asked.conversation;
+        assert_ne!(new.id, old.id);
+        assert_eq!(new.continued_from.as_deref(), Some(old.id.as_str()));
+        assert_eq!(new.summary().continued_from, new.continued_from);
+        assert_eq!(
+            (new.messages.len(), new.title.as_str(), new.messages[0].seq),
+            (1, "Why did the launch move?", 0)
+        );
+        assert_eq!(new.messages[0].text, "Who moved it?");
+        let full = store.get(&old.id).unwrap().unwrap();
+        assert_eq!(full.continued_in.as_deref(), Some(new.id.as_str()));
+        assert_eq!(full.messages.len(), SOFT_MESSAGES);
+        assert_eq!(
+            std::fs::read(&turns).unwrap(),
+            log,
+            "its turn log wasn't written"
+        );
+
+        let answer = Message::answer("local", "Within budget.", 2, 31);
+        let (full, added) = store.answered(&old.id, answer).unwrap().unwrap();
+        assert!(added);
+        assert_eq!(full.messages.len(), SOFT_MESSAGES + 1);
+        let again = Message::question("When?", 4, 40);
+        let again = store.ask(&old.id, local(), again, &[]).unwrap().unwrap();
+        assert_eq!(
+            (again.id.as_str(), again.messages.len()),
+            (new.id.as_str(), 2)
+        );
+        assert_eq!(store.list().unwrap().len(), 2);
+
+        let mut large = store.get(&new.id).unwrap().unwrap();
+        assert!(!large.past_soft_limit());
+        large.stored.bytes = SOFT_BYTES;
+        assert!(
+            large.past_soft_limit(),
+            "20 MB is past it, whatever the count"
+        );
+    }
+
+    /// #2064: a question sent again with its id, after it went on in the conversation that
+    /// continues the one it was sent to, past its soft limit, is found there, as the ask route
+    /// checks before it starts a task, and asking it again adds nothing to either.
+    #[test]
+    fn a_question_that_went_on_in_the_continuation_is_found_there_by_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let old = asked(
+            &store,
+            "Why did the launch move?",
+            "It moved to May.",
+            1,
+            10,
+        );
+        fill_to(&store, &old.id, SOFT_MESSAGES);
+        let id = new_message_id(30);
+        let question = Message::question("Who moved it?", 3, 30).with_id(&id);
+        let new = store
+            .ask_with(&old.id, local(), question, &[], &[], |_| false)
+            .unwrap()
+            .unwrap()
+            .conversation;
+        assert_ne!(new.id, old.id);
+
+        let old = store.get(&old.id).unwrap().unwrap();
+        assert!(!old.has_message(&id), "not in the one it was sent to");
+        assert_eq!(
+            store.find_message(&old, &id).unwrap(),
+            Some((new.id.clone(), Some(3)))
+        );
+        assert_eq!(store.find_message(&old, &new_message_id(31)).unwrap(), None);
+        assert_eq!(store.find_message(&old, "").unwrap(), None);
+
+        let again = Message::question("Who moved it?", 4, 31).with_id(&id);
+        let again = store
+            .ask_with(&old.id, local(), again, &[], &[], |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(!again.added);
+        assert_eq!(again.conversation.id, new.id);
+        assert_eq!(store.get(&new.id).unwrap().unwrap().messages.len(), 1);
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    /// #2064: a conversation's history is served in pages: the latest 50 messages, then the 50
+    /// before a given message, oldest first, each saying whether older ones are left.
+    #[test]
+    fn history_is_served_in_pages_of_the_latest_50_then_those_before_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let (conversation, _) = store.start(local(), 1, |_| false).unwrap();
+        fill_to(&store, &conversation.id, 120);
+        let kept = store.get(&conversation.id).unwrap().unwrap();
+        let shown = |before: Option<u64>| {
+            let (page, more) = kept.page(before);
+            (page.len(), page.first().map(|m| m.seq), more)
+        };
+        assert_eq!(shown(None), (50, Some(70), true));
+        assert_eq!(shown(Some(70)), (50, Some(20), true));
+        assert_eq!(shown(Some(20)), (20, Some(0), false));
+        assert_eq!(shown(Some(0)), (0, None, false));
+        assert_eq!(shown(Some(10_000)), shown(None));
+        let held = kept.holding(kept.page(None).0);
+        assert_eq!((held.id, held.messages.len()), (kept.id.clone(), 50));
     }
 }

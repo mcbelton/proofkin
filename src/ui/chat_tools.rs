@@ -1482,7 +1482,7 @@ mod tests {
             let (conversation, _) = store.start(with.clone(), now(), |_| false).unwrap();
             let question = Message::question(QUESTION, 7, now());
             store
-                .ask_with(&conversation.id, with, question, &[], &[])
+                .ask_with(&conversation.id, with, question, &[], &[], |_| false)
                 .unwrap()
                 .unwrap();
             let answer = Message::answer("workiq", answer, 7, now());
