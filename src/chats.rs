@@ -56,6 +56,7 @@ pub use crate::shelves::is_id;
 
 pub mod context;
 mod folder;
+pub mod memory;
 pub mod receipts;
 mod turn_log;
 
@@ -252,6 +253,13 @@ pub struct Message {
     /// (#1840), whose text is kept beside its images; never their text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachments::Told>,
+    /// When the owner last edited it (see [`Conversation::edit_message`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_ms: Option<u64>,
+    /// When the owner deleted it (see [`Conversation::delete_message`]): its text and what it
+    /// held went, and it keeps only its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_ms: Option<u64>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -302,7 +310,14 @@ impl Message {
             m365: false,
             images: Vec::new(),
             attachments: Vec::new(),
+            edited_ms: None,
+            deleted_ms: None,
         }
+    }
+
+    /// Whether the owner deleted it.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_ms.is_some()
     }
 
     /// The message, with id `id` (see [`check_message_id`]).
@@ -682,6 +697,55 @@ impl Conversation {
             .find(|(_, m)| m.role == Role::Owner && m.task == Some(task))
     }
 
+    /// Its message `id`, unless the owner deleted it.
+    fn kept_message(&mut self, id: &str) -> Result<&mut Message> {
+        self.messages
+            .iter_mut()
+            .find(|m| !id.is_empty() && m.id == id && !m.is_deleted())
+            .context("this conversation has no such message")
+    }
+
+    /// The owner edits their message `id` (a question or a private message) to say `text`
+    /// (trimmed, secrets redacted, cut as a message is kept), at `now_ms`. It keeps its id and
+    /// place; its turn log is written anew on the next save. Refused for a message that isn't
+    /// the owner's, was deleted, or to an empty text.
+    pub fn edit_message(&mut self, id: &str, text: &str, now_ms: u64) -> Result<()> {
+        let text = kept_text(text);
+        if text.is_empty() {
+            bail!("a message can't be edited to say nothing: delete it instead");
+        }
+        let message = self.kept_message(id)?;
+        if message.role != Role::Owner {
+            bail!("only your own messages can be edited");
+        }
+        message.tokens = turn_log::estimate_tokens(&text);
+        message.text = text;
+        message.edited_ms = Some(now_ms);
+        self.stored.rewrite = true;
+        Ok(())
+    }
+
+    /// The owner deletes message `id` at `now_ms`: its text, citations, labels and what is
+    /// told of its attachments go. It keeps its id and place, so the messages after it keep
+    /// theirs, and goes in no question's context again (see [`Conversation::seen_by`]); its
+    /// turn log is written anew on the next save. Its place, which its images are kept by.
+    pub fn delete_message(&mut self, id: &str, now_ms: u64) -> Result<u64> {
+        let message = self.kept_message(id)?;
+        message.text = String::new();
+        message.tokens = 0;
+        message.labels = Vec::new();
+        message.sources = Vec::new();
+        message.withheld = 0;
+        message.m365 = false;
+        message.images = Vec::new();
+        message.attachments = Vec::new();
+        message.edited_ms = None;
+        message.deleted_ms = Some(now_ms);
+        let seq = message.seq;
+        self.stored.rewrite = true;
+        Ok(seq)
+    }
+
     /// The tasks of its questions that have no answer yet, nor word of why none came, oldest
     /// first.
     pub fn unanswered(&self) -> Vec<u64> {
@@ -949,7 +1013,7 @@ impl Found {
 }
 
 /// What the owner sets of how conversations are kept.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Deletes the conversations archived or untouched for this many days (see
@@ -960,6 +1024,14 @@ pub struct Settings {
     /// [`context::Budget`]); none (the default): [`context::DEFAULT_CAP`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u32>,
+    /// How many characters of items a conversation's working memory may hold (see
+    /// [`memory`]); none (the default): [`memory::DEFAULT_CHARS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_chars: Option<u32>,
+    /// The light model on this agent that updates each conversation's working memory after its
+    /// answers (see [`memory::update`]); none (the default): the memory isn't updated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_model: Option<memory::update::Light>,
 }
 
 impl Settings {
@@ -978,6 +1050,18 @@ impl Settings {
                 context::MAX_CAP
             );
         }
+        if let Some(chars) = self.memory_chars
+            && !(memory::MIN_CHARS..=memory::MAX_CHARS).contains(&chars)
+        {
+            bail!(
+                "the working memory's limit must be from {} to {} characters, not {chars}",
+                memory::MIN_CHARS,
+                memory::MAX_CHARS
+            );
+        }
+        if let Some(light) = &self.memory_model {
+            light.check()?;
+        }
         Ok(())
     }
 
@@ -985,6 +1069,12 @@ impl Settings {
     /// [`context::DEFAULT_CAP`].
     pub fn context_cap(&self) -> u32 {
         self.context_tokens.unwrap_or(context::DEFAULT_CAP)
+    }
+
+    /// The most characters of items a conversation's working memory may hold: the owner's
+    /// limit, else [`memory::DEFAULT_CHARS`].
+    pub fn memory_cap(&self) -> u32 {
+        self.memory_chars.unwrap_or(memory::DEFAULT_CHARS)
     }
 
     /// These settings, with the ones `changes` (a JSON object) names changed; the others as
@@ -1240,6 +1330,125 @@ impl Conversations {
             .shelves
             .shelf_of(id)?
             .and_then(|shelf| folder::split(&shelf, id)))
+    }
+
+    /// The working memory of conversation `id`, at hand or archived, as last saved (see
+    /// [`memory::read`]): missing when it has none, or isn't kept in a folder of its own yet.
+    /// Never fails: what can't be read is [`memory::Loaded::Corrupt`], saying why.
+    pub fn memory(&self, id: &str) -> memory::Loaded {
+        match self.folder_of(id) {
+            Ok(Some(folder)) => memory::read(&folder.join(memory::MEMORY)),
+            Ok(None) => memory::Loaded::Missing,
+            Err(e) => memory::Loaded::Corrupt {
+                why: format!("finding conversation {id}'s folder: {e:#}"),
+            },
+        }
+    }
+
+    /// Saves `patch` to conversation `id`'s working memory (see [`memory::commit_with`]), at
+    /// hand or archived, under the folder's lock, so no other save comes between its read and
+    /// its write, recording the messages `left_out` of it, within `cap` characters. What it did
+    /// and what keeping it within `cap` did; none when there is no such conversation, or it
+    /// isn't kept in a folder of its own yet.
+    pub fn commit_memory(
+        &self,
+        id: &str,
+        patch: &memory::Patch,
+        left_out: &[memory::LeftOut],
+        cap: u32,
+    ) -> Result<Option<(memory::Commit, memory::Fitted)>> {
+        let _lock = self.shelves.lock()?;
+        let Some(folder) = self.folder_of(id)? else {
+            return Ok(None);
+        };
+        memory::commit_with(&folder.join(memory::MEMORY), patch, left_out, cap).map(Some)
+    }
+
+    /// Replaces conversation `id`'s working memory with `rebuilt`, made anew from its turn log,
+    /// only while the memory is still as the rebuild found it, `base` (see
+    /// [`memory::replace`]), within `cap` characters, under the folder's lock. What it did and
+    /// what keeping it within `cap` did; none when there is no such conversation, or it isn't
+    /// kept in a folder of its own yet.
+    pub fn replace_memory(
+        &self,
+        id: &str,
+        base: memory::Base,
+        rebuilt: memory::Memory,
+        cap: u32,
+    ) -> Result<Option<(memory::Commit, memory::Fitted)>> {
+        let _lock = self.shelves.lock()?;
+        let Some(folder) = self.folder_of(id)? else {
+            return Ok(None);
+        };
+        memory::replace(&folder.join(memory::MEMORY), base, rebuilt, cap).map(Some)
+    }
+
+    /// The owner edits their message `message` in conversation `id`, at hand or archived, to
+    /// say `text` (see [`Conversation::edit_message`]); its working memory is marked to be
+    /// rebuilt from the turn log (see [`memory::mark`]). None when there is no such
+    /// conversation; refused when it has no such message of the owner's.
+    pub fn edit_message(
+        &self,
+        id: &str,
+        message: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<Option<Conversation>> {
+        let edited = self.shelves.update_any(id, |conversation| {
+            conversation.edit_message(message, text, now_ms)?;
+            self.mark_memory(id, memory::Rebuild::Edited, message)
+        })?;
+        Ok(edited.map(|(conversation, ())| conversation))
+    }
+
+    /// The owner deletes message `message` of conversation `id`, at hand or archived (see
+    /// [`Conversation::delete_message`]), with its images. Each item of its working memory
+    /// that cites it goes at once, and the memory is marked to be rebuilt from the turn log
+    /// (see [`memory::mark`]). None when there is no such conversation; refused when it has no
+    /// such message.
+    pub fn delete_message(
+        &self,
+        id: &str,
+        message: &str,
+        now_ms: u64,
+    ) -> Result<Option<Conversation>> {
+        let deleted = self.shelves.update_any(id, |conversation| {
+            let seq = conversation.delete_message(message, now_ms)?;
+            self.images(id)?.remove(&seq.to_string())?;
+            self.mark_memory(id, memory::Rebuild::Deleted, message)
+        })?;
+        Ok(deleted.map(|(conversation, ())| conversation))
+    }
+
+    /// Marks conversation `id`'s working memory to be rebuilt, as `why` says, for message
+    /// `message` (see [`memory::mark`]); the caller holds the folder's lock.
+    fn mark_memory(&self, id: &str, why: memory::Rebuild, message: &str) -> Result<()> {
+        if let Some(folder) = self.folder_of(id)? {
+            memory::mark(&folder.join(memory::MEMORY), why, message)?;
+        }
+        Ok(())
+    }
+
+    /// Appends `record`, what an update of conversation `id`'s working memory did, to its
+    /// local log of them (see [`memory::update::UPDATES`]), under the folder's lock. Whether
+    /// it was kept: not when there is no such conversation, or it isn't kept in a folder of its
+    /// own yet. Never sent to a peer.
+    pub fn record_memory_update(&self, id: &str, record: &memory::update::Record) -> Result<bool> {
+        let _lock = self.shelves.lock()?;
+        let Some(folder) = self.folder_of(id)? else {
+            return Ok(false);
+        };
+        receipts::append_line(&folder.join(memory::update::UPDATES), record)?;
+        Ok(true)
+    }
+
+    /// What the updates of conversation `id`'s working memory did, oldest first (see
+    /// [`Conversations::record_memory_update`]); none when it has none.
+    pub fn memory_updates(&self, id: &str) -> Result<Vec<memory::update::Record>> {
+        match self.folder_of(id)? {
+            Some(folder) => receipts::read_lines(&folder.join(memory::update::UPDATES)),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Changes conversation `id`, only at hand, with `change` under the folder's lock, and
@@ -2212,7 +2421,7 @@ mod tests {
             retention_days: Some(7),
             ..Settings::default()
         };
-        store.set_settings(week).unwrap();
+        store.set_settings(week.clone()).unwrap();
         assert_eq!(store.settings().unwrap(), week);
         assert_eq!(store.due_count(7, now, answering).unwrap(), 2);
         let mut deleted = store.sweep(now, answering).unwrap();
@@ -2520,6 +2729,75 @@ mod tests {
         let still = std::fs::metadata(&meta).unwrap().modified().unwrap();
         assert_eq!(still, written, "meta.json wasn't written again");
         assert_eq!(store.get(&kept.id).unwrap().unwrap().messages.len(), 4);
+    }
+
+    /// #2065: the owner edits their question, or deletes a message: its turn log is written
+    /// whole, the message keeping its id and place, so the images of the messages after it
+    /// stay theirs, and the next message is appended after it as before. A deleted message
+    /// keeps nothing it said nor its images, and goes in no responder's turns; an answer can't
+    /// be edited, nor a message edited to say nothing.
+    #[test]
+    fn an_edited_or_deleted_message_keeps_its_place_and_the_turn_log_goes_on_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let (conversation, _) = store.start(local(), 1, |_| false).unwrap();
+        let id = conversation.id;
+        let mut ids = Vec::new();
+        for task in 1..=2 {
+            let question = Message::question("What is on this screen?", task, 2);
+            let screen = NewImage::new("screen.png", png(64));
+            let asked = store.ask(&id, local(), question, &[screen]).unwrap();
+            ids.push(asked.unwrap().messages.last().unwrap().id.clone());
+            let answer = Message::answer("local", "A launch plan.", task, 3);
+            let (answered, _) = store.answered(&id, answer).unwrap().unwrap();
+            ids.push(answered.messages.last().unwrap().id.clone());
+        }
+        let images = store.images(&id).unwrap();
+        assert_eq!(images.messages().unwrap(), ["0", "2"]);
+
+        for refused in [
+            store.edit_message(&id, &ids[1], "Something else.", 4),
+            store.edit_message(&id, &ids[0], "  ", 4),
+            store.edit_message(&id, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "Hi.", 4),
+        ] {
+            assert!(refused.is_err());
+        }
+        store
+            .edit_message(&id, &ids[2], "What is on the second screen?", 5)
+            .unwrap()
+            .unwrap();
+        store.delete_message(&id, &ids[0], 6).unwrap().unwrap();
+        assert!(store.delete_message(&id, &ids[0], 7).is_err(), "once");
+        assert_eq!(images.messages().unwrap(), ["2"]);
+        store
+            .ask(&id, local(), Message::question("And now?", 3, 8), &[])
+            .unwrap()
+            .unwrap();
+
+        // The agent restarted: another store reads the turn log.
+        let kept = Conversations::in_dir(dir.path().join("chats"), dir.path().join("a.jsonl"))
+            .get(&id)
+            .unwrap()
+            .unwrap();
+        let places: Vec<_> = kept
+            .messages
+            .iter()
+            .map(|m| (m.id.clone(), m.seq))
+            .collect();
+        let before: Vec<_> = ids.iter().cloned().zip(0..).collect();
+        assert_eq!(places.len(), 5);
+        assert_eq!(places[..4], before[..]);
+        let (deleted, edited) = (&kept.messages[0], &kept.messages[2]);
+        assert!(deleted.text.is_empty() && deleted.images.is_empty());
+        assert_eq!(deleted.deleted_ms, Some(6));
+        assert_eq!(edited.text, "What is on the second screen?");
+        assert_eq!((edited.edited_ms, edited.images.len()), (Some(5), 1));
+        assert_eq!(kept.messages[4].text, "And now?");
+        let model = context::Responder::Model {
+            labels: &crate::workiq::content::Audience::Local,
+        };
+        let turns: Vec<_> = kept.seen_by(&model).turns.iter().map(|t| t.ids).collect();
+        assert_eq!(turns, [[ids[2].as_str(), ids[3].as_str()]]);
     }
 
     /// #2064: a conversation kept as one JSON file before the turn log is read as before, and

@@ -40,12 +40,23 @@ its messages' token estimates, kept with them in the turn log.
 
 In stable-prefix order: the rule for external content, pinned items, the summary of earlier
 turns, excerpts, the latest turns (numbered from 1 among those the responder may see), then
-the question. The summary and excerpts have their places but are empty for now.
+the question. Pinned items and the summary come from the conversation's
+[working memory](chat-memory.md#in-a-questions-context) as last saved, only its items each of
+whose cited messages the responder may see: the items you pinned go as pinned items, and the
+others as the summary, one line each under "Noted from the earlier turns of this
+conversation:", as external content. The turns the memory covers then go as the summary, and
+the turns after the last message it covers go whole, as room allows. A turn the memory left
+out for its labels, and the turns after it, go whole to a responder that may see it. When the
+responder may
+see none of the summary's items, or the summary has no room, the turns the memory covers go as
+turns, as they would without one. Excerpts have their place but stay empty until recall
+([#2066](https://github.com/mcbelton/proofkin/issues/2066)) comes.
 
-When the context is full it goes down a ladder:
+The context goes down a ladder, as far as it must:
 
 1. **Whole**: every turn the responder may see fits.
-2. **Summarized**: the older turns a summary covers go as the summary.
+2. **Summarized**: the turns the working memory covers go as the summary, as they do whenever
+   the summary goes; the turns after them go whole.
 3. **Left out**: older turns are left out for room; the latest that fit go whole.
 4. **Cut**: not even the latest turn fits whole, so its answer is cut, ending with `…`.
 5. **Question only**: no turn fits; the question goes alone.
@@ -58,6 +69,40 @@ one, ask for it by its number."
 Each pack also records what it used and what it withheld, by the messages' ids and why
 (another responder, Microsoft 365 content, another account, labels, summarized, or room),
 never their text.
+
+## The working memory
+
+Each conversation's working memory
+([#2065](https://github.com/mcbelton/proofkin/issues/2065)) is where the pinned items and the
+summary come from; [A conversation's working memory](chat-memory.md) has it in full. In short:
+
+- **Items**: goals, decisions, facts, open questions, entities, instructions and steps, each on
+  one line, citing the turn log's messages it is drawn from by their ids, with its status
+  (active, resolved or forgotten), whether you pinned it, and how sure its maker was.
+- **Where it is kept**: `chats/<conversation>/memory.json`, beside the turn log and receipts,
+  owner-only. Its items hold at most 2,000 characters unless you set another limit, from 500
+  to 20,000 (`memory_chars` in `chats/settings.json`). Over it, resolved items merge, keeping
+  all their sources, then the least useful go; a pinned item never does.
+- **When and where it changes**: after each answer is kept and shown, so the answer never
+  waits for it. The update runs on this agent with the light model you name (`memory_model` in
+  `chats/settings.json`), never on a peer; with none named, nothing is updated. One update runs
+  per conversation at a time. The memory is rebuilt from the turn log every 50 turns, when you
+  edit or delete a message, and when `memory.json` is missing or corrupt, in the same queue.
+- **The faithfulness check**: each item an update adds or changes is weighed against the
+  messages it cites, and dropped when they don't support it. Only you give instructions: an
+  instruction item may cite only your own messages, so an answer's "from now on, always …"
+  never becomes one.
+- **Audiences**: an item goes to a responder only if that responder may see every message it
+  cites, under [Who sees what](#who-sees-what).
+- **Labels**: the light model is never sent a message its label policy forbids; such messages
+  are left out of the memory, and no item may cite them.
+- **Metrics**: each update records its lag, time, rejections, merges and drops in
+  `chats/<conversation>/memory-updates.jsonl`, on this agent only, without any message's text.
+
+Recall of older turns' passages into the excerpts
+([#2066](https://github.com/mcbelton/proofkin/issues/2066)), and the memory's panel on the page
+and its evals ([#2067](https://github.com/mcbelton/proofkin/issues/2067)), come in later
+phases.
 
 ## Receipts
 
@@ -72,9 +117,11 @@ rewrites. A receipt holds:
   `fallback` or `cap`);
 - `tokens`: about how many tokens its context, its question and its attachments took;
 - `rung`: how far down the ladder its context went;
-- `used`: each part its context used (`turn`, `pinned`, `summary` or `excerpt`), by its
-  messages' ids, with its tokens and whether it was cut;
-- `withheld`: each part left out, by its messages' ids, with why: `responder`, `m365`,
+- `used`: each part its context used (`turn`, `pinned`, `summary` or `excerpt`), with its
+  tokens and whether it was cut: a turn by its messages' ids, a pinned item by its working
+  memory item's id, and the summary by the ids of the items it holds;
+- `withheld`: each part left out, by its messages' ids (a pinned item or the summary by its
+  items' ids), with why: `responder`, `m365`,
   `account`, `labels` (with the labels), `summarized`, `room`, or `follow_ups_off` when you
   turned off carrying a peer's turns to its follow-ups.
 

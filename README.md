@@ -9516,6 +9516,21 @@ conversation](docs/chat-context.md) has the details). No responder gets a conver
   It is a button: it opens the answer's receipt under it, in words ("Turn · no room was left
   for it"), naming the question a turn starts with where the page has read it; Escape, or the
   chip again, closes it. An answer asked before receipts were kept has no chip.
+- **Working memory** ([#2065](https://github.com/mcbelton/proofkin/issues/2065)):
+  each conversation can keep typed items (goals, decisions, facts, open questions and more),
+  each citing the messages it comes from, in `chats/<conversation>/memory.json`. An item the
+  messages it cites don't support is dropped, and only your own messages can make an
+  instruction. A question's context carries only the items whose cited messages its responder
+  may all see, then the turns the memory doesn't cover yet, word for word. After each answer,
+  a light model on this agent that you name in the chat settings (`memory_model`) updates it
+  in the background, never on a peer and never sent a message its label policy forbids; each
+  update's lag, time and rejections are recorded locally. It stays within its size limit,
+  merging resolved items and dropping the least useful, never a pinned one, and is rebuilt
+  from the turn log every 50 turns (the latest 200 turns of a longer conversation), when you
+  edit or delete a message, and when its file is missing or corrupt. Recall
+  ([#2066](https://github.com/mcbelton/proofkin/issues/2066)) and the memory's panel and evals
+  ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) come later. See
+  [A conversation's working memory](docs/chat-memory.md).
 
 **Microsoft 365 content stays on your agent.** A conversation holds Microsoft 365 content once
 Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
@@ -9590,17 +9605,19 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | --- | --- |
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
-| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images` and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](#next-steps-from-an-answer), which has their routes). |
+| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images`, `edited_ms` or `deleted_ms` (when you edited or deleted it) and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](#next-steps-from-an-answer), which has their routes). |
 | `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld` (see [Receipts](docs/chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
 | `POST /api/chat/conversations/{id}/archive` | Archives it, `{"archived": true}` (400 while an answer is coming in it), or restores it, `{"archived": false}`; `archived` names a conversation archived to make room. |
 | `DELETE /api/chat/conversations/{id}` | Stops the answer coming in it, if one is, and deletes it; the answer says how long it can be undone (`undo_ms`, `undo_until_ms`). |
 | `POST /api/chat/conversations/{id}/undelete` | Brings it back where it was, within ten minutes (404 after); `archived` names a conversation archived to make room. |
+| `POST /api/chat/conversations/{id}/messages/{message}` | Edits a question or private message of yours (by its id): `{"text"}`. It keeps its id and place, and the working memory is rebuilt from the turn log after ([details](docs/chat-memory.md#editing-and-deleting-a-message)); 400 for an answer or an empty text. |
+| `DELETE /api/chat/conversations/{id}/messages/{message}` | Deletes a message (by its id): its text, citations and images go, it keeps its place, and it goes in no question's context again; the working memory's items citing it go at once, and the memory is rebuilt after. |
 | `GET /api/chat/conversations/{id}/messages/{m}/images/{n}` | Serves image `n` (from 0) of its message `m`. |
 | `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived: `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
-| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, and `settings.context_tokens`, the chat context limit, left out while it is the default 32,000), the `limits` (with `page`, `soft_messages`, `soft_bytes` and the context limit's range), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
-| `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`. A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
+| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, and `settings.memory_chars`, the working memory's limit, left out while it is the default 2,000 characters, and `settings.memory_model`, the light model that updates the working memories, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
+| `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`; the working memory's limit, `{"memory_chars": N}`, from 500 to 20,000 characters, or the default, `{"memory_chars": null}`; the light model on this agent that updates the working memories, `{"memory_model": {"provider": "copilot", "model": "...", "labels": [...]}}` (`model` and `labels` optional), or none, `{"memory_model": null}` ([details](docs/chat-memory.md#the-light-model)). A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
 
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
 starts a new one without it. Its answer names the `conversation`, and the

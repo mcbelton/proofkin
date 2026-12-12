@@ -34,6 +34,9 @@ pub(super) struct Stored {
     pub(super) bytes: u64,
     /// Its turn log's last line lacks its newline.
     open: bool,
+    /// A message already kept was changed (edited or deleted): its turn log is written whole
+    /// on the next save.
+    pub(super) rewrite: bool,
 }
 
 /// What `meta.json` keeps of a conversation: all but its messages, and when it last changed,
@@ -114,6 +117,7 @@ impl Meta {
                 logged: log.messages.len(),
                 bytes: log.kept,
                 open: log.open,
+                rewrite: false,
             },
             messages: log.messages,
         }
@@ -172,6 +176,7 @@ fn load_file(shelf: &Path, id: &str) -> Result<Option<Conversation>> {
         logged: conversation.messages.len(),
         bytes: bytes.len() as u64,
         open: false,
+        rewrite: false,
     };
     Ok(Some(conversation))
 }
@@ -197,9 +202,10 @@ fn remove_file(path: &Path) -> Result<bool> {
 }
 
 /// Saves `conversation` in folder `shelf`. Its new messages are appended to its turn log, and
-/// its `meta.json` is written only when what it keeps changed. One read from the file it was
-/// kept in before #2064 is written there whole, as before, until its first new message; that
-/// splits it into its folder, the file going last, so a crash loses nothing.
+/// its `meta.json` is written only when what it keeps changed. When a message already kept was
+/// edited or deleted, its turn log is written whole instead, atomically. One read from the file
+/// it was kept in before #2064 is written there whole, as before, until its first new message;
+/// that splits it into its folder, the file going last, so a crash loses nothing.
 pub(super) fn save(conversation: &mut Conversation, shelf: &Path) -> Result<()> {
     let id = conversation.id.clone();
     let stored = &conversation.stored;
@@ -207,6 +213,7 @@ pub(super) fn save(conversation: &mut Conversation, shelf: &Path) -> Result<()> 
         let bytes = serde_json::to_vec_pretty(conversation)?;
         write_atomic_private(&file(shelf, &id), &bytes)?;
         conversation.stored.bytes = bytes.len() as u64;
+        conversation.stored.rewrite = false;
         return Ok(());
     }
     let folder = folder(shelf, &id);
@@ -217,9 +224,10 @@ pub(super) fn save(conversation: &mut Conversation, shelf: &Path) -> Result<()> 
     }
     let turns = folder.join(TURNS);
     let stored = &mut conversation.stored;
-    if stored.legacy {
+    if stored.legacy || stored.rewrite {
         stored.bytes = turn_log::write_whole(&turns, &conversation.messages)?;
         stored.open = false;
+        stored.rewrite = false;
     } else if from < conversation.messages.len() {
         stored.bytes = turn_log::append(
             &turns,
