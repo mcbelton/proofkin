@@ -598,8 +598,11 @@ meets 80%. Going live in one place leaves the others as they are.
 minutes for a change to any topic: its settings, or the knowledge it answers from, saved FAQ
 entries and weekly source refreshes included. It keeps a fingerprint of each topic in
 `standin/topic-prints.json`; the first look only records them, a new topic counts as changed,
-and a removed one doesn't. For each place that answers from a changed topic, isn't Paused, and
-has eval cases, all its eval cases run again as a batch, through Try it, keeping nothing of
+and a removed one doesn't. A changed topic's cases run once a look finds it as the look before
+did: a topic still changing waits, so FAQ entries saved look after look while the owner grades
+cost one run, once they stop, not one every 5 minutes. For each place that answers from a
+changed topic, isn't Paused, and has eval cases, its latest 50 eval cases, by grade time (all
+of them, with 50 or fewer), run again as a batch, through Try it, keeping nothing of
 Try it's: no reply, no queue, no log entry, no limit counted. They are asked as
 `eval-case@` the owner's organization's domain, whoever the audience allows, because the cases
 test what the stand-in answers, not who may ask; while the owner's organization isn't known,
@@ -610,10 +613,12 @@ it is, as an outage says nothing of its answers: the agent's log says "stand-in:
 cases of … didn't run: the model failed or didn't answer in time; they run again at the next
 look", and they do. Each run is kept in
 `standin/eval-runs.jsonl`, the last 500 of them: the changed topics, the place and its status
-then, each case's result, how many passed against the share, and whether it sent the place
-back. The agent's log has one line a run, never a question: "stand-in: ran the 10 eval cases
-of the group chat "Design review" again after a change to the topic payments-release: 7
-passed (70%), under 80%: it practices there again".
+then, each case's result, how many passed against the share, how many cases the place had
+(`cases`), and whether it sent the place back. The agent's log has one line a run, never a
+question: "stand-in: ran the 10 eval cases of the group chat "Design review" again after a
+change to the topic payments-release: 7 passed (70%), under 80%: it practices there again",
+or, for a place with more cases than a run takes, "stand-in: ran the latest 50 of the 120
+eval cases of …".
 
 **Sent back to Practice.** A Live place whose cases pass under **Share passed** goes back to
 Practice (the count of cases doesn't matter there), unless the owner changed its status since
@@ -1575,7 +1580,8 @@ every place while it is *Anywhere you didn't list*. Each run shows the place; it
 ran, the changed topics and the place's status then; how many passed against the share it
 needs to stay live ("7 of 10 passed (70%): it needs 80% to stay live."); "It was live and fell
 under that, so it went back to practice." when it sent the place back; and, folded under
-"Each of its 10 cases", each case, Passed or Failed, with the question, what the stand-in
+"Each of its 10 cases" ("Each of the latest 50 of its 120 cases" when the place had more than
+a run takes), each case, Passed or Failed, with the question, what the stand-in
 should decide, what it decided and why. With no run yet, it says the place's graded questions
 run again once a topic it answers from changes.
 

@@ -2500,21 +2500,24 @@ const STANDIN_RAN_WHILE = { practice: "in practice", live: "live", paused: "paus
 
 /// A run of a place's eval cases: the place, when it ran, after a change to which topics and
 /// while it was in practice or live; its share passed against the bar to stay live, whether
-/// it sent the place back to practice, and each case, folded, with whether it passed.
+/// it sent the place back to practice, and each case, folded, with whether it passed: the
+/// latest of its cases, when it had more than a run takes.
 function standinEvalRun(run) {
   const share = run.total ? Math.floor((run.passed * 100) / run.total) : 0;
   const cases = run.results.map((c) => el("li", {},
     el("span", { class: c.passed ? "badge ok" : "badge", text: c.passed ? "Passed" : "Failed" }), " ",
     ...wholeWords(standinEvalCase(c)),
     c.reason ? el("span", { class: "muted" }, " Why: ", ...wholeWords(c.reason)) : null));
-  const total = `${run.total} ${run.total === 1 ? "case" : "cases"}`;
+  const total = run.cases > run.total
+    ? `the latest ${run.total} of its ${run.cases} cases`
+    : `its ${run.total} ${run.total === 1 ? "case" : "cases"}`;
   return el("li", { class: "standin-entry", "data-id": run.id },
     el("div", { class: "standin-entry-head" }, ...wholeWords(run.name)),
     el("p", { class: "muted small" }, ...wholeWords(`Run ${run.id}, ${stamp(run.at_ms)}, after a change to ${standinTopicsChanged(run.topics)}, while it was ${STANDIN_RAN_WHILE[run.status] ?? run.status}.`)),
     el("p", { text: `${run.passed} of ${run.total} passed (${share}%): it needs ${run.bar}% to stay live.` }),
     run.sent_back ? el("p", { class: "small warn-text", text: "It was live and fell under that, so it went back to practice." }) : null,
     el("details", { class: "small standin-eval-cases" },
-      el("summary", { text: `Each of its ${total}` }),
+      el("summary", { text: `Each of ${total}` }),
       el("ul", { class: "plain-list" }, ...cases)));
 }
 

@@ -2475,7 +2475,8 @@ async function evalsCases() {
 
   // Try it shows the runs of every place's eval cases, newest first: the place, when, after a
   // change to which topics and while it was in practice or live, the share passed against the
-  // bar, whether it went back to practice, and each case, folded.
+  // bar, whether it went back to practice, and each case, folded: the latest of the place's
+  // cases, when it had more than a run takes.
   assert.equal(said($("#standin-evals-for")), "The runs of every place, newest first. Pick where it's asked to see only that place's.");
   assert.deepEqual(items().map((li) => [li.dataset.id, said(li.querySelector(".standin-entry-head"))]),
     [["6f6f6f6f", "Design review"], ["5e5e5e5e", "Payments"]]);
@@ -2484,6 +2485,7 @@ async function evalsCases() {
     `Run 6f6f6f6f, ${stamp(design.at_ms)}, after a change to the topic payments-release, while it was in practice.`,
     "2 of 2 passed (100%): it needs 80% to stay live.",
   ]);
+  assert.equal(said(items()[0].querySelector("summary")), "Each of the latest 2 of its 10 cases");
   assert.deepEqual(paragraphs(items()[1]), [
     `Run 5e5e5e5e, ${stamp(payments.at_ms)}, after a change to the topic payments-release, while it was live.`,
     "3 of 4 passed (75%): it needs 80% to stay live.",

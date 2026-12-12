@@ -11560,8 +11560,9 @@ nothing of the log goes to peers.
   passed, Good and Small edits counting as passed. It may go live once it meets both **Least
   graded answers** (10 by default) and **Share passed** (80% by default), and Teams replies
   are on; otherwise going live is refused, saying what is missing. While the stand-in is on,
-  the agent looks every 5 minutes for a changed topic (its settings or its knowledge), and
-  runs the eval cases of each place that uses it, Paused ones aside, again as a batch,
+  the agent looks every 5 minutes for a changed topic (its settings or its knowledge), and,
+  once a look finds it as the look before did, runs the latest 50 eval cases of each place
+  that uses it, Paused ones aside, again as a batch,
   keeping nothing but the run (`standin/eval-runs.jsonl`); a place whose cases the model
   failed on has no run, stays as it is, and runs again at the next look. A Live place whose cases pass under
   the share goes back to Practice, and **Where it listens** and `place list` say why: the

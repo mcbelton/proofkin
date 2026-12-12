@@ -12,15 +12,17 @@
 //! **Staying live.** When one of the stand-in's topics changes (its settings, or the
 //! knowledge it answers from), the eval cases of each place that uses it and isn't paused are
 //! run again through Try it, as a batch, keeping nothing of Try it's (see [`rerun_changed`]):
-//! a case passes when the stand-in still answers a question graded good or with small edits,
-//! and still doesn't answer one graded wrong. Each run's results are kept in
-//! `standin/eval-runs.jsonl` (see [`Run`]). A live place whose cases pass under the bar's
-//! share goes back to practice, keeping why for the owner: the run, its share passed and
-//! the cases that failed (see [`SentBack`]). A place where the model failed or didn't answer
-//! in time on a case has no run and stays as it is: its cases run again at the next look
-//! (see [`Reran`]). The agent looks for changed topics every few
+//! its latest [`MAX_RUN_CASES`], by grade time. A case passes when the stand-in still answers
+//! a question graded good or with small edits, and still doesn't answer one graded wrong.
+//! Each run's results are kept in `standin/eval-runs.jsonl` (see [`Run`]). A live place whose
+//! cases pass under the bar's share goes back to practice, keeping why for the owner: the
+//! run, its share passed and the cases that failed (see [`SentBack`]). A place where the
+//! model failed or didn't answer in time on a case has no run and stays as it is: its cases
+//! run again at the next look (see [`Reran`]). The agent looks for changed topics every few
 //! minutes while the stand-in is on (see [`spawn`]), by a fingerprint of each topic kept in
-//! `standin/topic-prints.json`.
+//! `standin/topic-prints.json`, and runs a changed topic's cases once a look finds it as the
+//! look before did: a topic that changes look after look, as FAQ entries are saved while the
+//! owner grades, runs once it settles, not at each look.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +48,8 @@ pub const RUNS_FILE: &str = "eval-runs.jsonl";
 pub const PRINTS_FILE: &str = "topic-prints.json";
 /// The most eval runs kept: past it, the oldest go.
 pub const MAX_RUNS: usize = 500;
+/// The most eval cases of a place a run takes: its latest, by grade time.
+pub const MAX_RUN_CASES: usize = 50;
 /// How often the agent looks for changed topics.
 const LOOK_EVERY: Duration = Duration::from_secs(300);
 
@@ -339,6 +343,9 @@ pub struct Run {
     pub passed: u32,
     /// How many ran.
     pub total: u32,
+    /// How many eval cases the place had: more than ran when it had over [`MAX_RUN_CASES`].
+    #[serde(default)]
+    pub cases: u32,
     /// The share passed the place must reach to stay live, in percent.
     pub bar: u8,
     /// Whether it sent the place, live, back to practice.
@@ -354,10 +361,13 @@ impl Run {
         } else {
             String::new()
         };
+        let ran = if self.cases > self.total {
+            format!("the latest {} of the {} eval cases", self.total, self.cases)
+        } else {
+            format!("the {} eval cases", self.total)
+        };
         format!(
-            "stand-in: ran the {} eval cases of {} again after a change to {}: {} passed \
-             ({share}%){then}",
-            self.total,
+            "stand-in: ran {ran} of {} again after a change to {}: {} passed ({share}%){then}",
             self.name,
             topics_shown(&self.topics),
             self.passed
@@ -451,9 +461,21 @@ fn print_of(profile: &Profile, topic: &Topic) -> String {
     crate::evidence::sha256_hex(text.as_bytes())
 }
 
-/// The topics' fingerprints as their eval cases last ran, by the topic's name in lowercase:
-/// none before the first look.
-fn read_prints(profile: &Profile) -> Result<Option<BTreeMap<String, String>>> {
+/// The topics' fingerprints, each by the topic's name in lowercase: as their eval cases last
+/// ran, and, for a topic changed since, as the last look found it. A changed topic's cases run
+/// once a look finds it as the look before did: until then, it is still changing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Prints {
+    /// As their eval cases last ran, or as the first look found them.
+    #[serde(default)]
+    ran: BTreeMap<String, String>,
+    /// For a topic changed since, as the last look found it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    seen: BTreeMap<String, String>,
+}
+
+/// The topics' fingerprints (see [`Prints`]): none before the first look.
+fn read_prints(profile: &Profile) -> Result<Option<Prints>> {
     let path = prints_path(profile);
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text)
@@ -465,37 +487,52 @@ fn read_prints(profile: &Profile) -> Result<Option<BTreeMap<String, String>>> {
 }
 
 /// Keeps `prints` as the topics' fingerprints, owner-only.
-fn save_prints(profile: &Profile, prints: &BTreeMap<String, String>) -> Result<()> {
+fn save_prints(profile: &Profile, prints: &Prints) -> Result<()> {
     let path = prints_path(profile);
     let _lock = log::lock(&path)?;
     let text = serde_json::to_string_pretty(prints)?;
     write_atomic_private(&path, text.as_bytes())
 }
 
+/// A place whose eval cases must run again: the place, the changed topics it uses, its latest
+/// eval cases (at most [`MAX_RUN_CASES`], oldest grade first), and how many it has.
+struct DuePlace {
+    listed: Listed,
+    place: Place,
+    topics: Vec<String>,
+    cases: Vec<EvalCase>,
+    count: u32,
+}
+
 /// The places whose eval cases must run again: each place that isn't paused, uses one of the
-/// topics changed, and has eval cases, with those topics and its cases.
+/// topics changed, and has eval cases; and the topics' fingerprints to keep once they ran.
 struct Due {
-    places: Vec<(Listed, Place, Vec<String>, Vec<EvalCase>)>,
-    prints: BTreeMap<String, String>,
+    places: Vec<DuePlace>,
+    prints: Prints,
 }
 
 /// What `profile`'s stand-in `standin` must run again: the topics whose fingerprint changed
 /// since their eval cases last ran (a topic added since counts as changed; on the first look,
-/// none does), and the places that use them.
+/// none does), once a look finds it as the look before did, and the places that use them. A
+/// topic that changed since the look before is still changing: it waits for the next look.
 fn due(profile: &Profile, standin: &StandIn) -> Result<Due> {
     let old = read_prints(profile)?;
-    let mut prints = BTreeMap::new();
+    let mut prints = Prints::default();
     let mut changed = Vec::new();
     for topic in &standin.topics {
         let key = topic.name.to_lowercase();
         let print = print_of(profile, topic);
-        if old
-            .as_ref()
-            .is_some_and(|old| old.get(&key) != Some(&print))
-        {
+        if let Some(old) = old.as_ref().filter(|old| old.ran.get(&key) != Some(&print)) {
+            if old.seen.get(&key) != Some(&print) {
+                if let Some(ran) = old.ran.get(&key) {
+                    prints.ran.insert(key.clone(), ran.clone());
+                }
+                prints.seen.insert(key, print);
+                continue;
+            }
             changed.push(topic.name.clone());
         }
-        prints.insert(key, print);
+        prints.ran.insert(key, print);
     }
     if changed.is_empty() {
         return Ok(Due {
@@ -515,7 +552,7 @@ fn due(profile: &Profile, standin: &StandIn) -> Result<Due> {
             .filter(|topic| changed.contains(&topic.name))
             .map(|topic| topic.name.clone())
             .collect();
-        let here: Vec<EvalCase> = cases
+        let mut here: Vec<EvalCase> = cases
             .iter()
             .filter(|case| {
                 case.place
@@ -525,7 +562,16 @@ fn due(profile: &Profile, standin: &StandIn) -> Result<Due> {
             .cloned()
             .collect();
         if !used.is_empty() && !here.is_empty() {
-            places.push((listed, place, used, here));
+            here.sort_by_key(|case| case.at);
+            let count = u32::try_from(here.len()).unwrap_or(u32::MAX);
+            let latest = here.split_off(here.len().saturating_sub(MAX_RUN_CASES));
+            places.push(DuePlace {
+                listed,
+                place,
+                topics: used,
+                cases: latest,
+                count,
+            });
         }
     }
     Ok(Due { places, prints })
@@ -633,7 +679,14 @@ async fn run_due(
     let bar = standin.go_live.share_passed();
     let mut reran = Reran::default();
     let mut retry = Vec::new();
-    'places: for (listed, place, topics, cases) in due.places {
+    'places: for DuePlace {
+        listed,
+        place,
+        topics,
+        cases,
+        count,
+    } in due.places
+    {
         let name = place.name.clone().unwrap_or_default();
         let mut results = Vec::new();
         for case in &cases {
@@ -677,6 +730,7 @@ async fn run_due(
             results,
             passed,
             total,
+            cases: count,
             bar,
             sent_back: false,
         };
@@ -689,10 +743,14 @@ async fn run_due(
     Ok((reran, retry))
 }
 
-/// `prints` without those of the topics `retry`, so they count as changed at the next look.
-fn without(mut prints: BTreeMap<String, String>, retry: &[String]) -> BTreeMap<String, String> {
+/// `prints` with the topics `retry` still changed, as this look found them, so their cases
+/// run at the next look.
+fn without(mut prints: Prints, retry: &[String]) -> Prints {
     for topic in retry {
-        prints.remove(&topic.to_lowercase());
+        let key = topic.to_lowercase();
+        if let Some(print) = prints.ran.remove(&key) {
+            prints.seen.insert(key, print);
+        }
     }
     prints
 }
@@ -741,8 +799,9 @@ fn send_back(profile: &Profile, run: &Run) -> Result<bool> {
 
 /// Runs again, with `asking`, the eval cases of the places of `profile`'s stand-in that use a
 /// topic changed since they last ran (see the module's documentation), while the stand-in is
-/// on, and keeps the topics' fingerprints once they ran: those of a place the model failed
-/// on stay changed, to run again at the next look. Returns what ran.
+/// on, once the look before found the topic as it is now, and keeps the topics' fingerprints
+/// once they ran: those of a place the model failed on stay changed, to run again at the next
+/// look. Returns what ran.
 pub async fn rerun_changed(profile: &Profile, asking: &Asking<'_>, now: u64) -> Result<Reran> {
     let standin = StandIn::load(&profile.standin_path())?;
     if !standin.enabled {
@@ -894,6 +953,7 @@ pub fn describe_scores(profile: &Profile, standin: &StandIn) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::answers::{self, faq_entry};
     use super::super::tests::{NOW, profile, profile_with_topics, strings, topic};
     use super::super::{INSTRUCTIONS, MODEL_TIMEOUT, TopicMode};
     use super::*;
@@ -1148,10 +1208,10 @@ mod tests {
     }
 
     /// When a topic changes, the eval cases of each place that uses it run again through Try
-    /// it, and each run is kept. A live place whose cases pass under the bar goes back to
-    /// practice, keeping why: the run, its share passed and the cases that failed. Another
-    /// live place that doesn't use the topic isn't run, and stays live; and on the first
-    /// look, nothing counts as changed.
+    /// it, once the change settled, and each run is kept. A live place whose cases pass under
+    /// the bar goes back to practice, keeping why: the run, its share passed and the cases
+    /// that failed. Another live place that doesn't use the topic isn't run, and stays live;
+    /// and on the first look, nothing counts as changed.
     #[tokio::test]
     async fn a_topic_change_that_fails_the_cases_sends_a_live_place_back_to_practice() {
         let dir = tempfile::tempdir().unwrap();
@@ -1165,6 +1225,8 @@ mod tests {
         assert_eq!(model.asked.load(Ordering::SeqCst), 0);
 
         change_payments_release(&alice, "The payments release, its dates");
+        let changing = rerun_changed(&alice, &model.asking(), NOW).await.unwrap();
+        assert!(changing.runs.is_empty(), "it waits a look: {changing:?}");
         let reran = rerun_changed(&alice, &model.asking(), NOW).await.unwrap();
         assert!(reran.not_run.is_empty(), "{:?}", reran.not_run);
         let runs = reran.runs;
@@ -1235,6 +1297,7 @@ mod tests {
         };
         rerun_changed(&alice, &down.asking(), NOW).await.unwrap();
         change_payments_release(&alice, "The payments release, its dates");
+        rerun_changed(&alice, &down.asking(), NOW).await.unwrap();
 
         let reran = rerun_changed(&alice, &down.asking(), NOW).await.unwrap();
         assert!(reran.runs.is_empty(), "{:?}", reran.runs);
@@ -1261,5 +1324,56 @@ mod tests {
         };
         assert_eq!(run.place, Listed::Chat(DESIGN.to_owned()));
         assert!(run.sent_back);
+    }
+
+    /// While FAQ entries are saved to a topic look after look, as grading with Save to topic
+    /// does, the eval cases of the places that use it don't run: they run once, when a look
+    /// finds the topic as the look before did. The run takes the place's latest
+    /// [`MAX_RUN_CASES`] cases, by grade time, and says how many it has.
+    #[tokio::test]
+    async fn faq_saves_across_looks_run_a_places_latest_cases_once_the_topic_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = two_live_chats(dir.path());
+        let has = MAX_RUN_CASES + 5;
+        // Newest grade first, so the latest are found by grade time, not by their order.
+        let cases: Vec<EvalCase> = (1..=has)
+            .rev()
+            .map(|n| EvalCase {
+                at: NOW + n as u64,
+                ..case(DESIGN, n, "payments-release", Grade::Wrong)
+            })
+            .collect();
+        keep_cases(&alice, &cases);
+        let model = Model::default();
+        rerun_changed(&alice, &model.asking(), NOW).await.unwrap();
+
+        for n in 1..=3 {
+            let faq = faq_entry(&format!("Question {n}?"), "On Friday.", "Alice Smith", NOW);
+            answers::save(&alice, "payments-release", &faq).unwrap();
+            let look = rerun_changed(&alice, &model.asking(), NOW).await.unwrap();
+            assert!(look.runs.is_empty(), "still changing at save {n}: {look:?}");
+        }
+        assert_eq!(model.asked.load(Ordering::SeqCst), 0);
+
+        let settled = rerun_changed(&alice, &model.asking(), NOW).await.unwrap();
+        let [run] = settled.runs.as_slice() else {
+            panic!("one run once the topic settled: {settled:?}");
+        };
+        assert_eq!(run.place, Listed::Chat(DESIGN.to_owned()));
+        let most = u32::try_from(MAX_RUN_CASES).unwrap();
+        assert_eq!((run.passed, run.total, run.cases), (most, most, most + 5));
+        let ran: Vec<&str> = run.results.iter().map(|r| r.id.as_str()).collect();
+        let latest: Vec<String> = (6..=has).map(|n| format!("{n:08x}")).collect();
+        assert_eq!(ran, latest, "the latest, oldest grade first");
+        let line = run.line();
+        let says = format!(
+            "ran the latest {most} of the {} eval cases of the group chat \"Design review\"",
+            most + 5
+        );
+        assert!(line.contains(&says), "{line}");
+
+        let again = rerun_changed(&alice, &model.asking(), NOW).await.unwrap();
+        assert!(again.runs.is_empty(), "{again:?}");
+        assert_eq!(super::runs(&alice).unwrap().len(), 1, "one run in all");
     }
 }
