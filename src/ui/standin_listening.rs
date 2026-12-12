@@ -17,11 +17,13 @@ use super::standin::{list, object, only, refused, score, text, tone_of};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::profile::Profile;
 use crate::standin::channels::{self, Channel};
+use crate::standin::going_live::{self, NotLive, Score};
 use crate::standin::listening::{
-    ChatType, ListenedChat, ListenedTeam, MAX_BRIEF_CHARS, Mode, OffSubject, PlaceTopics,
-    UnlistedChats, When, checked_channel,
+    ChatType, Listed, ListenedChat, ListenedTeam, MAX_BRIEF_CHARS, Mode, OffSubject, PlaceStatus,
+    PlaceTopics, UnlistedChats, When, checked_channel,
 };
-use crate::standin::{MAX_STYLE_CHARS, Reactions, StandIn, Tone, places};
+use crate::standin::practice::{self, EvalCase};
+use crate::standin::{GoLive, MAX_STYLE_CHARS, Reactions, StandIn, Tone, places};
 use crate::workiq::client::Client;
 
 /// The fields of `standin.json` saving writes, as the request names them.
@@ -139,6 +141,16 @@ fn entry_reactions(entry: &Map<String, Value>, field: &str) -> Result<Option<Rea
     }
 }
 
+/// `entry`'s field `status` (the request's field `field`): `practice`, `live` or `paused`;
+/// left out or null, none given: the place keeps the one it has, and one listed anew starts
+/// in practice (see [`PlaceStatus`]).
+fn entry_status(entry: &Map<String, Value>, field: &str) -> Result<Option<PlaceStatus>, ApiError> {
+    match entry.get("status") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => choice(&format!("{field}.status"), value).map(Some),
+    }
+}
+
 /// What a listed place answers from, as [`view`] gives it: its `topics` (null: none of its
 /// own), `off_subject` (null: the default for its mode, `off_subject_default`), `brief`, the
 /// topics removed from the stand-in that left its pick (`removed_topics`), its thresholds
@@ -177,12 +189,80 @@ fn with_answers(mut place: Value, answers: Value) -> Value {
     place
 }
 
+/// How a listed place did in practice, as [`view`] gives it, by `cases`, the eval cases of
+/// the owner's grades, against `standin`'s bar to go live: its `score` (`graded`, `passed`,
+/// `share` in percent or null, whether it meets the bar, `meets_bar`, what it lacks,
+/// `missing`, and in words, `shown`), and, while it isn't live, why a run of its eval cases
+/// sent it back to practice, if one did (`sent_back`: the `run`, when, `at_ms`, the `topics`,
+/// `passed`, `total`, the `bar` it fell under, the `failed` cases, and `shown`), else null.
+/// A place without IDs (a channel not looked up) has neither.
+fn practice_of(
+    standin: &StandIn,
+    cases: &[EvalCase],
+    listed: Option<Listed>,
+    status: PlaceStatus,
+) -> Value {
+    let Some(listed) = listed else {
+        return json!({ "score": null, "sent_back": null });
+    };
+    let score = Score::of(cases, &listed);
+    let missing = score.missing(&standin.go_live);
+    let sent_back = standin
+        .sent_back
+        .iter()
+        .find(|sent| going_live::same_place(&sent.place, &listed))
+        .filter(|_| status != PlaceStatus::Live)
+        .map(|sent| {
+            json!({
+                "run": sent.run,
+                "at_ms": sent.at.saturating_mul(1000),
+                "topics": sent.topics,
+                "passed": sent.passed,
+                "total": sent.total,
+                "bar": sent.bar,
+                "failed": sent.failed,
+                "shown": sent.describe(),
+            })
+        });
+    json!({
+        "score": {
+            "graded": score.graded,
+            "passed": score.passed,
+            "share": score.share(),
+            "meets_bar": missing.is_empty(),
+            "missing": missing,
+            "shown": score.describe(),
+        },
+        "sent_back": sent_back,
+    })
+}
+
+/// The bar a place's practice must meet to go live, as the routes answer it: the least number
+/// graded, the share passed in percent, whether each is the default, and in words.
+pub(super) fn go_live_of(bar: &GoLive) -> Value {
+    json!({
+        "least_graded": bar.least_graded(),
+        "share_passed": bar.share_passed(),
+        "least_graded_default": bar.least_graded.is_none(),
+        "share_passed_default": bar.share_passed.is_none(),
+        "shown": bar.describe(),
+    })
+}
+
 /// Where `profile`'s stand-in `standin` listens, as the routes answer it: the setting for the
 /// chats not listed, the mention names and the owner's display name, each listed chat, team
 /// and channel with its mode and when (and a channel whether it was looked up), what it
-/// answers from there (see [`answers_of`]), each in words (`shown`), and the values each
-/// setting takes (`options`, with the stand-in's topics and the longest brief).
+/// answers from there (see [`answers_of`]), its status and how it did in practice (see
+/// [`practice_of`]), each in words (`shown`), the bar to go live (`go_live`, see
+/// [`go_live_of`]), whether Teams replies are on, which going live needs too
+/// (`teams_replies`: `on`, and in words, `shown`), and the values each setting takes
+/// (`options`, with the stand-in's topics and the longest brief). When the eval cases can't
+/// be read, the scores count none, and `cases_problem` says why.
 pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
+    let (cases, cases_problem) = match practice::cases(profile) {
+        Ok(cases) => (cases, None),
+        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    };
     let chats: Vec<Value> = standin
         .chats
         .iter()
@@ -193,6 +273,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 "kind": chat.kind,
                 "mode": chat.mode,
                 "when": chat.when,
+                "status": chat.status(),
                 "shown": chat.describe(),
             });
             let answers = answers_of(
@@ -204,7 +285,9 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 (chat.post_at, chat.draft_at),
                 (chat.tone, &chat.style, chat.reactions),
             );
-            with_answers(place, answers)
+            let listed = Some(Listed::Chat(chat.id.clone()));
+            let practiced = practice_of(standin, &cases, listed, chat.status());
+            with_answers(with_answers(place, answers), practiced)
         })
         .collect();
     let teams: Vec<Value> = standin
@@ -216,6 +299,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 "name": team.name,
                 "mode": team.mode,
                 "when": team.when,
+                "status": team.status(),
                 "shown": team.describe(),
             });
             let answers = answers_of(
@@ -227,7 +311,9 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 (team.post_at, team.draft_at),
                 (team.tone, &team.style, team.reactions),
             );
-            with_answers(place, answers)
+            let listed = Some(Listed::Team(team.id.clone()));
+            let practiced = practice_of(standin, &cases, listed, team.status());
+            with_answers(with_answers(place, answers), practiced)
         })
         .collect();
     let channels: Vec<Value> = standin
@@ -241,6 +327,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 "channel_id": channel.channel_id,
                 "mode": channel.mode,
                 "when": channel.when,
+                "status": channel.status(),
                 "looked_up": channel.resolved(),
                 "shown": channel.describe(&profile.name),
             });
@@ -253,7 +340,13 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 (channel.post_at, channel.draft_at),
                 (channel.tone, &channel.style, channel.reactions),
             );
-            with_answers(place, answers)
+            let listed = channel
+                .team_id
+                .clone()
+                .zip(channel.channel_id.clone())
+                .map(|(team, channel)| Listed::Channel { team, channel });
+            let practiced = practice_of(standin, &cases, listed, channel.status());
+            with_answers(with_answers(place, answers), practiced)
         })
         .collect();
     let topics: Vec<&str> = standin.topics.iter().map(|t| t.name.as_str()).collect();
@@ -267,6 +360,12 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
         "chats": chats,
         "teams": teams,
         "channels": channels,
+        "go_live": go_live_of(&standin.go_live),
+        "teams_replies": {
+            "on": standin.teams_replies,
+            "shown": standin.describe_teams_replies(profile),
+        },
+        "cases_problem": cases_problem,
         "options": {
             "mode": options::<Mode>(|mode| mode.describe()),
             "when": options::<When>(|when| when.describe()),
@@ -275,6 +374,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
             "off_subject": options::<OffSubject>(|off| off.describe()),
             "tone": options::<Tone>(|tone| tone.describe()),
             "reactions": options::<Reactions>(|reactions| reactions.describe()),
+            "status": options::<PlaceStatus>(|status| status.describe()),
             "topics": topics,
             "max_brief_chars": MAX_BRIEF_CHARS,
             "max_style_chars": MAX_STYLE_CHARS,
@@ -361,6 +461,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "tone",
         "style",
         "reactions",
+        "status",
     ];
     if let Some(found) = entries(body, "chats", &known)? {
         let mut chats = Vec::new();
@@ -379,6 +480,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 tone: tone_of(&format!("{field}.tone"), entry.get("tone"))?,
                 style: entry_text(entry, "style", &field)?.unwrap_or_default(),
                 reactions: entry_reactions(entry, &field)?,
+                status: entry_status(entry, &field)?,
                 ..ListenedChat::default()
             };
             chats.push(chat.checked().map_err(|e| refused_in(&field, e))?);
@@ -398,6 +500,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "tone",
         "style",
         "reactions",
+        "status",
     ];
     if let Some(found) = entries(body, "teams", &known)? {
         let mut teams = Vec::new();
@@ -415,6 +518,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 tone: tone_of(&format!("{field}.tone"), entry.get("tone"))?,
                 style: entry_text(entry, "style", &field)?.unwrap_or_default(),
                 reactions: entry_reactions(entry, &field)?,
+                status: entry_status(entry, &field)?,
                 ..ListenedTeam::default()
             };
             teams.push(team.checked().map_err(|e| refused_in(&field, e))?);
@@ -436,6 +540,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "tone",
         "style",
         "reactions",
+        "status",
     ];
     if let Some(found) = entries(body, "channels", &known)? {
         let mut list = Vec::new();
@@ -455,6 +560,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
                 tone: tone_of(&format!("{field}.tone"), entry.get("tone"))?,
                 style: entry_text(entry, "style", &field)?.unwrap_or_default(),
                 reactions: entry_reactions(entry, &field)?,
+                status: entry_status(entry, &field)?,
                 ..Channel::default()
             };
             let checked = checked_channel(channel);
@@ -518,6 +624,42 @@ fn check_topics<'a>(
     Ok(())
 }
 
+/// The field that names the status of `place` in `body`, the request to save the listening
+/// settings: like `chats[0].status`, or the list it would be in.
+fn status_field(body: &Value, place: &Listed) -> String {
+    let same = |entry: &Value, key: &str, id: &str| {
+        entry[key]
+            .as_str()
+            .is_some_and(|given| given.trim().eq_ignore_ascii_case(id.trim()))
+    };
+    let (list, index) = match place {
+        Listed::Chat(id) => (
+            "chats",
+            body["chats"]
+                .as_array()
+                .and_then(|list| list.iter().position(|entry| same(entry, "id", id))),
+        ),
+        Listed::Team(id) => (
+            "teams",
+            body["teams"]
+                .as_array()
+                .and_then(|list| list.iter().position(|entry| same(entry, "id", id))),
+        ),
+        Listed::Channel { team, channel } => (
+            "channels",
+            body["channels"].as_array().and_then(|list| {
+                list.iter().position(|entry| {
+                    same(entry, "team_id", team) && same(entry, "channel_id", channel)
+                })
+            }),
+        ),
+    };
+    match index {
+        Some(index) => format!("{list}[{index}].status"),
+        None => list.to_owned(),
+    }
+}
+
 /// Saves the listening settings `body` names, each whole: `unlisted_chats`,
 /// `mention_names` (a list, or a text separated by commas), and the lists `chats` (`id`,
 /// `name`, `kind`, `mode`, `when`), `teams` (`id`, `name`, `mode`, `when`) and `channels`
@@ -525,11 +667,15 @@ fn check_topics<'a>(
 /// answers from there: `topics` (`"all"` or a list of the stand-in's topics), `off_subject`
 /// and `brief` (at most [`MAX_BRIEF_CHARS`] characters), and how it writes its replies and
 /// reacts there: `tone`, `style` (at most [`MAX_STYLE_CHARS`] characters, one line) and
-/// `reactions` (`off`, `suggest` or `react`). A setting left out has its default:
+/// `reactions` (`off`, `suggest` or `react`); and `status` (`practice`, `live` or `paused`).
+/// A setting left out has its default:
 /// a place's topics none of its own (all of them, or for a channel, its team's), and what it
-/// does off them the default for its mode. All of them or, when one is refused (naming its
-/// field, like `chats[0].topics`), none. Answers where the stand-in listens now (see
-/// [`view`]).
+/// does off them the default for its mode; its status the one it has, a place listed anew
+/// starting in practice. Setting a place live that wasn't is Go live: refused, naming its
+/// `status` field (like `chats[0].status`), while Teams replies are off or its score is under
+/// the bar, saying what is missing (see [`going_live::check_going_live`]). All of them or,
+/// when one is refused (naming its field, like `chats[0].topics`), none. Answers where the
+/// stand-in listens now (see [`view`]).
 pub(super) async fn put(
     State(s): State<AppState>,
     Json(body): Json<Value>,
@@ -537,11 +683,14 @@ pub(super) async fn put(
     let mut changes = changes_in(&body)?;
     let profile = s.profile_now();
     let mut field = String::new();
-    // The settings saving writes: the listening settings, and Work IQ's refusal of a
-    // reaction, which a place set to react anew clears.
+    // The settings saving writes: the listening settings, Work IQ's refusal of a reaction,
+    // which a place set to react anew clears, and why runs sent places back to practice,
+    // which a place that goes live forgets.
     let mut keys = KEYS.to_vec();
     keys.push("reactions_refused");
+    keys.push("sent_back");
     let saved = StandIn::update_keys(&profile.standin_path(), &keys, |standin| {
+        let before = standin.clone();
         if reacts_anew(standin, &changes) {
             standin.reactions_refused = None;
         }
@@ -577,13 +726,37 @@ pub(super) async fn put(
             standin.set_listened_channels(list)?;
         }
         field.clear();
-        Ok(())
+        going_live::check_going_live(&profile, &before, standin)
     });
     match saved {
         Ok((standin, ())) => Ok(Json(view(&profile, &standin))),
-        Err(e) if field.is_empty() => Err(internal(format!("{e:#}"))),
-        Err(e) => Err(refused(&field, format!("{e:#}"))),
+        Err(e) => match e.downcast_ref::<NotLive>() {
+            Some(not_live) => Err(refused(
+                &status_field(&body, &not_live.place),
+                &not_live.why,
+            )),
+            None if field.is_empty() => Err(internal(format!("{e:#}"))),
+            None => Err(refused(&field, format!("{e:#}"))),
+        },
     }
+}
+
+/// The runs of the places' eval cases after topics changed, newest first, each as kept (see
+/// [`going_live::Run`]), with when it ran in milliseconds (`at_ms`) and in words (`shown`).
+pub(super) async fn evals(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let runs = going_live::runs(&profile).map_err(|e| internal(format!("{e:#}")))?;
+    let runs: Vec<Value> = runs
+        .iter()
+        .rev()
+        .map(|run| {
+            let mut value = json!(run);
+            value["at_ms"] = json!(run.at.saturating_mul(1000));
+            value["shown"] = json!(run.describe());
+            value
+        })
+        .collect();
+    Ok(Json(json!({ "runs": runs })))
 }
 
 /// The search the query asks for (`?search=`), checked.

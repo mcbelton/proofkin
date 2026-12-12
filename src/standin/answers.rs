@@ -267,7 +267,7 @@ const NO_MESSAGE: &str = "the log doesn't have the question's Teams message to q
 
 /// Where saving to the stand-in topic `name` (in any case) of `profile` adds the FAQ entry:
 /// refused when the stand-in has no such topic, or its first knowledge base topic is gone.
-fn save_target(profile: &Profile, name: &str) -> Result<Saved> {
+pub(super) fn save_target(profile: &Profile, name: &str) -> Result<Saved> {
     let name = name.trim();
     if name.is_empty() {
         return Err(Refused::error(
@@ -336,7 +336,7 @@ pub fn faq_entry(question: &str, answer: &str, by: &str, at: u64) -> String {
 }
 
 /// Appends `faq` to the knowledge base topic `knowledge` of `profile`, after what it has.
-fn save(profile: &Profile, knowledge: &str, faq: &str) -> Result<()> {
+pub(super) fn save(profile: &Profile, knowledge: &str, faq: &str) -> Result<()> {
     profile.knowledge().edit(knowledge, |text| {
         let Some(text) = text else {
             anyhow::bail!("the knowledge base has no topic '{knowledge}' anymore");

@@ -1130,6 +1130,11 @@ mention or subject beyond those facts, and the template reply goes instead. To a
 mentions you, it can suggest or add a reaction (👀 👍 ✅ 🙏 🎉, never a negative one), as each
 place says: see
 [Replies written for the asker, and reactions](docs/stand-in.md#replies-written-for-the-asker-and-reactions).
+A place you list starts in Practice: the stand-in decides there as it would live but posts
+nothing, and you grade each answer it would have given (Good, Small edits or Wrong), until
+its score lets it go live; a topic change re-runs the place's graded questions and can send
+it back to Practice. See
+[Practicing in a place before going live](docs/stand-in.md#practicing-in-a-place-before-going-live).
 
 ## Internet P2P
 
@@ -11199,18 +11204,22 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin never add "<subject>" --profile P` | Adds a subject the stand-in never answers: for questions about it, it takes a message for you instead. Adding one the list has already, in any case, changes nothing |
 | `proofkin standin never remove "<subject>" --profile P` | Removes a subject (in any case), a default one too |
 | `proofkin standin never list --profile P` | Lists the subjects it never answers |
-| `proofkin standin channel add <team> <channel> [--topics <topics>\|all] --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. When people outside your organization can read the channel, or may (it is shared, guests or people from another organization are among its members, or Proofkin can't read them), it says so, "Questions there get only take-a-message replies: …", and still adds it. `--topics` names the stand-in's topics it answers from there, separated by commas, or `all`; a topic the stand-in doesn't have is refused, listing those it has, before Work IQ is asked. Without it, a new channel answers from its team's topics if you listed its team, else from all of them, and one looked up again keeps its own. It needs Work IQ signed in (`proofkin auth login workiq`) |
+| `proofkin standin channel add <team> <channel> [--topics <topics>\|all] --profile P` | Watches a Teams channel for @mentions of you (see **Watched channels** below): looks up the team among the teams you are a member of and the channel among its channels through Work IQ, by their names as Teams shows them (in any case) or their IDs, and keeps their names and IDs. Adding one it watches already looks it up again. When people outside your organization can read the channel, or may (it is shared, guests or people from another organization are among its members, or Proofkin can't read them), it says so, "Questions there get only take-a-message replies: …", and still adds it. `--topics` names the stand-in's topics it answers from there, separated by commas, or `all`; a topic the stand-in doesn't have is refused, listing those it has, before Work IQ is asked. Without it, a new channel answers from its team's topics if you listed its team, else from all of them, and one looked up again keeps its own. A new channel starts in Practice, and one looked up again keeps its status (see **Practice before going live** below). It needs Work IQ signed in (`proofkin auth login workiq`) |
 | `proofkin standin channel remove <team> <channel> --profile P` | Stops watching a channel, named by its names (in any case) or IDs |
 | `proofkin standin channel list --profile P` | Lists the watched channels with their IDs, and which weren't looked up yet |
+| `proofkin standin place list --profile P`, `proofkin standin place set --chat <chat>\|--team <team> [--channel <channel>] --status practice\|live\|paused --profile P` | `place list` lists the chats, teams and channels you listed, each with its status, then the bar to go live and each place's score, what it needs to go live, and why a run sent it back to Practice. `place set --status` sets whether the stand-in practices, is live or is paused in one of them, by its name (in any case) or ID (see **Practice before going live** below). `--status live` for a place that isn't live is refused, saying what is missing, while Teams replies are off or the place's score is under the bar |
+| `proofkin standin place evals [--json] --profile P` | Shows the runs of the places' eval cases after a topic changed, newest first, each with its cases, passed or failed |
+| `proofkin standin go-live [--least-graded N] [--share-passed PERCENT] --profile P` | Sets the bar a place's practice must meet before it may go live: the least number of its answers you graded (1 to 1000; 10 by default) and the least share of them you graded Good or Small edits (1 to 100 percent; 80 by default), which a live place's eval cases must also reach when they run again. A setting you leave out is kept. `show` says it on its `go live` row |
 | `proofkin standin model <model>\|default --profile P` | Sets the model that routes questions and answers them (see `proofkin models list`); `default`, the default, is the profile's default model, on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model |
 | `proofkin standin agent <name>\|default --profile P` | Sets the stand-in agent: a [factory agent](#the-agent-factory) drafted from the `stand-in` template, whose active release's instructions and model (with its reasoning effort) the stand-in answers by, in place of the built-in instructions and `standin model`. It refuses an agent without an active release, one drafted from another template, and a release that changed or left out any of the template's eval cases or its knowledge fixture: the release must have passed the stand-in's evals. A new active release (or a rollback) is used from then on. `default`, the default, goes back to the built-in instructions, which are the template's. `show` names the agent and the release it uses |
 | `proofkin standin ask --as "Name <email>" "<question>" [--json] [--bridge <path>] --profile P` | Tries a question on the answer rules and the model (below), as if the stand-in were on and you away, and says so: prints who asked, the question, the decision (`skip`, `take-message`, `answer` or `clarify`), the rule that made it, why (each step's reason, one a line, when the model had a step), the topic the model routed it to, the answer and its sources, its confidence score with how each signal counted, the thresholds that applied (the topic's, or the defaults) and a draft it would hold for you, and the reply the asker would get. `--json` gives the same as JSON (`confidence`, `thresholds` and `draft` among it). The asker is "Name <email>", or an email address alone. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge |
-| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, that you haven't marked done, for at most 90 days, with its ID, when and where it was asked, who asked, the question, the reply, and where `queue answer --send` would post your answer (the Teams chat, or the watched channel's thread), or why it can't be sent. A question whose answer the stand-in held as a draft also shows the draft and the commands that send, edit or discard it |
+| `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, and each answer it would have given where it practices, that you haven't marked done or graded, for at most 90 days, with its ID, when and where it was asked, who asked, the question, the reply, and where `queue answer --send` would post your answer (the Teams chat, or the watched channel's thread), or why it can't be sent. A question whose answer the stand-in held as a draft also shows the draft and the commands that send, edit or discard it; an answer it would have given where it practices, the command that grades it |
+| `proofkin standin queue grade <id> good\|small-edits\|wrong [--text "<answer>"] [--note "<note>"] [--save-to <topic>] [--json] --profile P` | Grades an answer the stand-in would have given where it practices (see **Practice before going live** below): `good`, right as it was; `small-edits`, right once edited, with `--text`, the answer as you edited it (at most 4000 characters); or `wrong`, it shouldn't have answered, with an optional `--note` (at most 1000 characters). `--save-to` also adds a good or edited answer, as edited, to the topic's knowledge as an FAQ entry, as `queue answer --save-to` does. It posts nothing, makes the question an eval case of the place's topics, and marks it done. It refuses, changing nothing, a question that isn't such an answer waiting to be graded, `--text` without `small-edits` or the answer unedited, `--note` without `wrong`, and `--save-to` with `wrong` |
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
 | `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer as you where they asked, with no AI label, once, through your Work IQ account (and its daily budget): in their Teams chat, quoting their question, or for a question from a watched channel, in its thread (`create_entity .../messages/{rootId}/replies`, the thread its log entry keeps). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat or watched channel (a peer's), whose message the log doesn't have, or from a channel and logged before Proofkin kept its thread (save it to a topic instead), and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
 | `proofkin standin queue send\|edit\|discard <id> [--text "<answer>"] [--json] --profile P` | For a question whose answer the stand-in held as a draft (see **The confidence score** below). `send` posts the draft as the stand-in's answer where they asked, with its label, its sources and "*Name* reviewed this answer before it was sent.": in their Teams chat, quoting their question, or in the watched channel's thread, once, through your Work IQ account (and its daily budget), whether Teams replies are on or off, and marks the question done; `--text` edits it first. `edit --text` changes the draft before it is sent (at most 4000 characters). `discard` drops it, sending nothing: the message stays taken, and the question still waits for you. Each refuses a question with no draft that still waits, an empty answer and a send that can't go where it was asked (a peer's question, say), changing nothing; a send that fails is logged with why, and the draft still waits. `--json` gives the log entry |
 | `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID, an answer's confidence score and the thresholds that applied, a draft it held for you, and your mark. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
-| `proofkin standin mark <id> right\|wrong\|clear --profile P` | Marks an answer the stand-in gave, or a draft you sent, right or wrong, as the digest and the log list it, or takes the mark off (`clear`): the confidence score of the topic's next answers counts your marks. It refuses a question it didn't answer |
+| `proofkin standin mark <id> right\|wrong\|clear --profile P` | Marks an answer the stand-in gave, or a draft you sent, right or wrong, as the digest and the log list it, or takes the mark off (`clear`): the confidence score of the topic's next answers counts your marks. It refuses a question it didn't answer, and an answer it would have given where it practices, which `queue grade` grades instead |
 | `proofkin standin confidence-label on\|off --profile P` | Says in each answer's reply how sure the stand-in is, in a word with its sources, like "High confidence · from 2 sources", never the score (on, the default), or doesn't (off). `show` says which |
 | `proofkin standin calibrate <file> --as "Name <email>" [--json] [--bridge <path>] --profile P` | Asks each labeled question of an evals file as `ask` does, keeping nothing, and prints each topic's precision in each band of its thresholds (post, draft, message): the share of the questions scored there that it answered from the topic they were labeled for. The file is a JSON array, or one JSON object a line, of `{"question": "…", "topic": "…"}`, with `"topic": null` for a question it shouldn't answer. Each question calls the model. It only reports: the thresholds stay as you set them |
 | `proofkin standin digest [--since <duration>] --profile P` | Prints the digest of your time away (see **Digest** below): your time away so far while you are away, else your last one; `--since` covers that time instead, like `7d`. Each answer shows its confidence score and your mark, with the command that marks one. It also says where the last digest went |
@@ -11261,12 +11270,17 @@ opens a dialog that changes everything the commands above change, in five tabs:
   [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)),
   and optional **Post at** and **Draft at**: empty, its topic's apply, or the defaults, and
   where both set one, the higher applies (see
-  [The thresholds](docs/stand-in.md#the-thresholds)).
+  [The thresholds](docs/stand-in.md#the-thresholds)), and **Status**: Practice, Live (**Go
+  live** while it isn't live, which can be picked only once the place's score meets the bar
+  and Teams replies are on) or Paused, with its score under it, what it needs to go live, and,
+  for a place a run sent back to Practice, why (see **Practice before going live** below). A
+  place you add starts in Practice.
   **Save changes** saves them all. Last poll says which chats and channels it read and when
   (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
   (everyone, only some people, or everyone but some), the sensitivity labels, the escalation
-  contact (empty both fields to remove it) and the limits.
+  contact (empty both fields to remove it), the limits, and **Going live**: **Least graded
+  answers** and **Share passed, in percent**, as `standin go-live` sets them.
 - **Try it** (also **Try a question…** on the card): a name and a question, like `standin
   ask`, and **Where it's asked**: anywhere you didn't list (as `standin ask`), or a chat, team
   or channel you listed and saved, where it answers only from that place's topics, with its
@@ -11286,7 +11300,11 @@ opens a dialog that changes everything the commands above change, in five tabs:
   question's words, never your name or a mention name: "Thanks Belton, who is the backup
   IC?" is about the backup IC.
   [Images](#attachments-in-a-message) attached to the
-  question go to the stand-in's model only, and aren't kept either.
+  question go to the stand-in's model only, and aren't kept either. Under it, **Eval runs**
+  lists the runs of the places' eval cases after a topic changed, newest first, those of the
+  place picked in **Where it's asked** or of every place: each with how many passed against
+  the share it needs to stay live, whether it sent the place back to Practice, and each case,
+  passed or failed.
 
 A change the stand-in refuses shows its message next to the field that is wrong, keeping
 what you typed, and saves nothing.
@@ -11320,6 +11338,11 @@ its title says how many questions wait (none shows when none do):
   edited; **Discard** asks first, then keeps the message taken, and the question shows
   **Answer…** and **Done**. Each button says that it is busy, and a refusal shows in the
   agent's words.
+  An answer the stand-in would have given where it practices shows as **Would have
+  answered**, with the question, the answer, its sources and who it would name for the rest,
+  and **Grade…**, which opens a dialog, as `queue grade` does: **Good**, **Small edits** (edit
+  the answer) or **Wrong** (with an optional note), and for Good or Small edits, **Save to
+  topic**. **Save grade** grades it and marks it done.
 - **Digest of your time away**: the digest, as `standin digest` prints it (see **Digest**
   below): the counts by decision, each answered question with who asked, its gist, topic and
   sources, its confidence score (folded) and your mark, the taken messages that still wait
@@ -11384,7 +11407,13 @@ refusing what can't be done as asked with the field it is about (`id`, `text`, `
 `{"text"}`) and `/discard` send, edit or discard the stand-in's draft answer to a question, as
 `queue send`, `edit` and `discard` do, and give it (`draft`) and the queue now, refusing what
 can't be done with the field it is about (`id`, `text` or `send`) and changing nothing; a
-send that fails is logged and answered 502 with field `send`. `GET /api/standin/log` gives
+send that fails is logged and answered 502 with field `send`. `POST
+/api/standin/queue/{id}/grade` with `{"grade", "text", "note", "topic"}` (`grade` `good`,
+`small-edits` or `wrong`; `text` the answer as edited, for `small-edits`; `note` optional, for
+`wrong`; `topic` a stand-in topic's name or `null`) grades an answer the stand-in would have
+given where it practices, as `queue grade` does, and gives it (`graded`) and the queue now,
+refusing what can't be done with the field it is about (`id`, `grade`, `text`, `note` or
+`topic`) and changing nothing. `GET /api/standin/log` gives
 the log newest
 first (`{"log": [...], "since", "retention", "queue_days"}`), and with `?since=2d` only the
 questions asked within that time, as `log --since` does. Each entry is as `log --json` gives
@@ -11399,9 +11428,13 @@ answered question has its `confidence` and `mark`, each waiting one `draft_held`
 `?since=7d` of that time; `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
 the daily digest. `GET` and `PUT /api/standin/listening` read and save where the stand-in
 listens (the watched channels among it, as `standin channel` changes them), with each listed
-place's `topics`, `off_subject`, `brief`, `post_at` and `draft_at`, refusing a topic the
+place's `topics`, `off_subject`, `brief`, `post_at`, `draft_at` and `status`, refusing a topic the
 stand-in doesn't have, an unknown `off_subject`, a brief over 1,000 characters, a threshold
-over 100 and a draft-at above its post-at with their field, and `GET
+over 100, a draft-at above its post-at, and going live under the bar or while Teams replies
+are off (like `chats[0].status`), with their field; `GET` and `PUT` also give each place's
+`score` and `sent_back`, the bar (`go_live`) and `teams_replies`. `GET /api/standin/evals`
+gives the runs of the places' eval cases, newest first, and `PUT /api/standin` with
+`go_live` (`{"least_graded", "share_passed"}`) sets the bar to go live. `GET
 /api/standin/chats`, `/api/standin/teams` and `/api/standin/teams/{teamId}/channels`, with
 `?search=`, list your group and meeting chats, teams and channels through Work IQ to pick
 from (see [Where it listens](docs/stand-in.md#where-it-listens)). These serve only your page:
@@ -11514,6 +11547,27 @@ nothing of the log goes to peers.
   never-answer subject or drop the label. A topic you remove leaves the places that picked
   it, and `show` says so; a place left with no topic only takes messages (see
   [What it answers from in each place](docs/stand-in.md#what-it-answers-from-in-each-place)).
+- **Practice before going live.** Each chat, team and channel you list has a status:
+  Practice, Live or Paused. A place you list from now on starts in Practice; places listed
+  before statuses came are Live, so a place that answers today keeps answering. In Practice,
+  the stand-in reads and decides as it would live but posts nothing there, whether Teams
+  replies are on or off, and each answer it would have posted waits in the queue as **Would
+  have answered**, with its sources, for you to grade Good, Small edits (with your edit) or
+  Wrong (with an optional note); a Good or edited answer can also be saved to a topic as an
+  FAQ entry. Paused, it reads nothing there and posts nothing until you set the place to
+  Practice or Live again. Each grade makes the question an eval case of the place's topics
+  (`standin/cases.jsonl`). A place's score is how many of its answers you graded and how many
+  passed, Good and Small edits counting as passed. It may go live once it meets both **Least
+  graded answers** (10 by default) and **Share passed** (80% by default), and Teams replies
+  are on; otherwise going live is refused, saying what is missing. While the stand-in is on,
+  the agent looks every 5 minutes for a changed topic (its settings or its knowledge), and,
+  once a look finds it as the look before did, runs the latest 50 eval cases of each place
+  that uses it, Paused ones aside, again as a batch,
+  keeping nothing but the run (`standin/eval-runs.jsonl`); a place whose cases the model
+  failed on has no run, stays as it is, and runs again at the next look. A Live place whose cases pass under
+  the share goes back to Practice, and **Where it listens** and `place list` say why: the
+  run, its share passed and the cases that failed (see
+  [Practicing in a place before going live](docs/stand-in.md#practicing-in-a-place-before-going-live)).
 - **Teams replies.** `proofkin standin teams replies on` (off by default) makes the stand-in
   post its replies in your Teams chats. It needs the stand-in to answer by a stand-in agent
   release that passed its evals (`standin agent`), and refuses otherwise, changing nothing.

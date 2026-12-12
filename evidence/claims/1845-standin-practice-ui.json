@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "STAND-UI-GRADE",
+      "area": "stand-in",
+      "claim": "The Stand-in card's Waiting for you lists what the stand-in would have answered where it practices (#1845): the question, the answer from its topic with its sources, and whom it would name for the rest, with Grade… in place of Answer… and Done; the log says it posted nothing, with no Right or Wrong for it. Grade… opens a dialog: Good, Small edits (editing the answer) or Wrong (with an optional note), each refusal shown next to its field in the server's words, and a good or edited answer saved to a topic as an FAQ entry when ticked. A graded question leaves the queue, focus going to the next, and becomes an eval case of the place.",
+      "tests": [
+        "ui::the_standin_queue_grades_what_it_would_have_answered_where_it_practices"
+      ]
+    },
+    {
+      "id": "STAND-UI-GO-LIVE",
+      "area": "stand-in",
+      "claim": "Where it listens shows each place's status (practice, live or paused) with a way to change it, and its score (#1845). Go live is offered only once the place meets the bar and Teams replies are on (GET /api/standin/listening says whether they are, in teams_replies); otherwise the place says what is missing, in the server's words. A place a run sent back to practice says why, with the cases that failed. Going live under the bar is refused next to the place's status; Go live and Paused are saved, the other places staying as they are. Who and limits sets the bar, and a lower one offers Go live where a place now meets it.",
+      "tests": [
+        "ui::the_standin_places_show_their_status_and_score_and_offer_go_live_once_they_meet_the_bar"
+      ]
+    },
+    {
+      "id": "STAND-UI-EVAL-RUNS",
+      "area": "stand-in",
+      "claim": "Try it shows the batch runs of the places' eval cases (#1845), newest first: the place, when, after a change to which topics and while it was in practice or live, the share passed against the bar, whether it sent the place back to practice, and each case, passed or failed, with why. Where it's asked shows only the picked place's runs, and says when it has none yet.",
+      "tests": [
+        "ui::the_standin_try_it_shows_the_runs_of_each_places_eval_cases"
+      ]
+    }
+  ]
+}

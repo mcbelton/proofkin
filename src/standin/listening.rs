@@ -21,6 +21,12 @@
 //! without its own topics or brief takes its team's. A topic removed from the stand-in leaves
 //! the places that picked it, which note that it did (see [`StandIn::leave_places`]); a pick
 //! left empty only takes messages, and never turns into all topics.
+//!
+//! Each listed chat, team and channel has a status too ([`PlaceStatus`]): in practice, the
+//! stand-in reads and decides there as it would live, but posts nothing, and each answer it
+//! would have posted waits for the owner to grade (see [`super::practice`]); live, it posts;
+//! paused, it reads nothing there. A place listed from now on starts in practice; one listed
+//! before statuses came has none in `standin.json`, and is live, so it keeps answering.
 
 use std::collections::HashSet;
 
@@ -177,6 +183,58 @@ impl Listen {
     }
 }
 
+/// Whether the stand-in practices, is live or is paused in a place the owner listed. In
+/// `standin.json`, a place's `status`; left out, as in a place listed before statuses came,
+/// live. A place the owner lists from now on starts in practice (see
+/// [`StandIn::set_listened_chats`] and [`StandIn::add_channel`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlaceStatus {
+    /// It reads and decides there as it would live, but posts nothing: each answer it would
+    /// have posted waits in the owner's queue as "Would have answered", for them to grade.
+    Practice,
+    /// It posts its replies there, while Teams replies are on.
+    #[default]
+    Live,
+    /// It reads nothing there, and posts nothing, until the owner sets it to practice or live.
+    Paused,
+}
+
+impl PlaceStatus {
+    /// The status in words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Practice => "practice: posts nothing there; its answers wait for you to grade",
+            Self::Live => "live",
+            Self::Paused => "paused: reads nothing there",
+        }
+    }
+}
+
+/// How the stand-in listens in a place whose status is `status` and whose own setting is
+/// `listen`: not at all while it is paused.
+pub(super) fn listening_now(listen: Listen, status: Option<PlaceStatus>) -> Listen {
+    if status == Some(PlaceStatus::Paused) {
+        Listen::OFF
+    } else {
+        listen
+    }
+}
+
+/// The status of a place newly listed with `given`, or listed already with `old` (none when it
+/// is new): the one given, else the one it had (none, as before statuses came, stays live),
+/// else practice.
+pub(super) fn status_kept(
+    given: Option<PlaceStatus>,
+    old: Option<Option<PlaceStatus>>,
+) -> Option<PlaceStatus> {
+    match (given, old) {
+        (Some(status), _) => Some(status),
+        (None, Some(old)) => old,
+        (None, None) => Some(PlaceStatus::Practice),
+    }
+}
+
 /// Whether `value` is its type's default, which `standin.json` leaves out.
 pub(super) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
@@ -310,11 +368,18 @@ pub struct Place {
     /// the owner (a channel without its own setting: its team's); off anywhere not listed.
     #[serde(skip_serializing_if = "is_default")]
     pub reactions: Reactions,
+    /// Whether it practices there, is live or is paused (see [`PlaceStatus`]); live anywhere
+    /// the owner didn't list.
+    #[serde(skip_serializing_if = "is_default")]
+    pub status: PlaceStatus,
+    /// The place the owner listed, by its IDs; none anywhere they didn't list.
+    #[serde(skip)]
+    pub listed: Option<Listed>,
 }
 
 impl Default for Place {
     /// Anywhere the owner didn't list: every topic, taking a message off them, no brief, no
-    /// tone of its own, and no reactions.
+    /// tone of its own, no reactions, and live.
     fn default() -> Self {
         Self {
             name: None,
@@ -325,6 +390,8 @@ impl Default for Place {
             thresholds: Thresholds::default(),
             tone: None,
             reactions: Reactions::Off,
+            status: PlaceStatus::Live,
+            listed: None,
         }
     }
 }
@@ -367,8 +434,11 @@ impl Place {
     }
 }
 
-/// A place the owner listed, by its IDs, as Try it names one (see [`StandIn::listed_place`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A place the owner listed, by its IDs, as Try it names one (see [`StandIn::listed_place`])
+/// and a practice answer keeps where it was asked (see [`super::practice`]): in JSON,
+/// `{"chat": id}`, `{"team": id}` or `{"channel": {"team": id, "channel": id}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Listed {
     /// A group or meeting chat of `chats`, by its ID.
     Chat(String),
@@ -391,27 +461,33 @@ pub enum Named {
 }
 
 /// How `proofkin standin place set` changes the way the stand-in writes its replies in a
-/// place and reacts there (see [`StandIn::set_place_writes`]): each setting given changes,
-/// `Some(None)` going back to none of its own; the style note empty for none.
+/// place, reacts there, and whether it practices, is live or is paused there (see
+/// [`StandIn::set_place_writes`]): each setting given changes, `Some(None)` going back to
+/// none of its own; the style note empty for none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WritesChange {
     pub tone: Option<Option<Tone>>,
     pub style: Option<String>,
     pub reactions: Option<Option<Reactions>>,
+    pub status: Option<PlaceStatus>,
 }
 
 impl WritesChange {
     /// Whether it changes nothing.
     pub fn is_empty(&self) -> bool {
-        self.tone.is_none() && self.style.is_none() && self.reactions.is_none()
+        self.tone.is_none()
+            && self.style.is_none()
+            && self.reactions.is_none()
+            && self.status.is_none()
     }
 
-    /// Changes `tone`, `style` and `reactions`, a place's, as it says.
+    /// Changes `tone`, `style`, `reactions` and `status`, a place's, as it says.
     fn apply(
         &self,
         tone: &mut Option<Tone>,
         style: &mut String,
         reactions: &mut Option<Reactions>,
+        status: &mut Option<PlaceStatus>,
     ) {
         if let Some(changed) = self.tone {
             *tone = changed;
@@ -421,6 +497,9 @@ impl WritesChange {
         }
         if let Some(changed) = self.reactions {
             *reactions = changed;
+        }
+        if let Some(changed) = self.status {
+            *status = Some(changed);
         }
     }
 }
@@ -606,6 +685,10 @@ pub struct ListenedChat {
     /// the owner (see [`Reactions`]); none: off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<Reactions>,
+    /// Whether it practices, is live or is paused there (see [`PlaceStatus`]); none, as in a
+    /// chat listed before statuses came: live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<PlaceStatus>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -618,6 +701,16 @@ impl ListenedChat {
             mode: self.mode,
             when: self.when,
         }
+    }
+
+    /// How the stand-in listens in the chat now: not at all while it is paused there.
+    pub fn listening(&self) -> Listen {
+        listening_now(self.listen(), self.status)
+    }
+
+    /// Whether it practices, is live or is paused in the chat.
+    pub fn status(&self) -> PlaceStatus {
+        self.status.unwrap_or_default()
     }
 
     /// The chat with its ID trimmed, its name kept on one line and its brief, thresholds and
@@ -718,6 +811,10 @@ pub struct ListenedTeam {
     /// the owner, as for `tone` (see [`Reactions`]); none: off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<Reactions>,
+    /// Whether it practices, is live or is paused in the team's channels but those listed on
+    /// their own (see [`PlaceStatus`]); none, as in a team listed before statuses came: live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<PlaceStatus>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -730,6 +827,17 @@ impl ListenedTeam {
             mode: self.mode,
             when: self.when,
         }
+    }
+
+    /// How the stand-in listens in the team's channels now: not at all while it is paused
+    /// there.
+    pub fn listening(&self) -> Listen {
+        listening_now(self.listen(), self.status)
+    }
+
+    /// Whether it practices, is live or is paused in the team's channels.
+    pub fn status(&self) -> PlaceStatus {
+        self.status.unwrap_or_default()
     }
 
     /// The team with its ID trimmed, its name kept on one line and its brief, thresholds and
@@ -896,13 +1004,14 @@ fn not_too_many<T>(list: &[T], what: &str) -> Result<()> {
 
 impl StandIn {
     /// How the stand-in listens in the chat `chat` of kind `kind`: as the owner listed it,
-    /// for a group or meeting chat, else as [`StandIn::unlisted_chats`] says: in a 1:1 chat,
-    /// any message is a question to the owner; in a group or meeting chat, one that @mentions
-    /// them. A watched channel isn't a chat: see [`StandIn::listening_in_channel`].
+    /// for a group or meeting chat (not at all while it is paused there), else as
+    /// [`StandIn::unlisted_chats`] says: in a 1:1 chat, any message is a question to the owner;
+    /// in a group or meeting chat, one that @mentions them. A watched channel isn't a chat:
+    /// see [`StandIn::listening_in_channel`].
     pub fn listening_in_chat(&self, chat: &str, kind: ChatKind) -> Listen {
         let one_on_one = kind == ChatKind::OneOnOne;
         if !one_on_one && let Some(listed) = self.chats.iter().find(|c| same_id(&c.id, chat)) {
-            return listed.listen();
+            return listed.listening();
         }
         let mode = match (self.unlisted_chats, one_on_one) {
             (UnlistedChats::Off, _) | (UnlistedChats::OneOnOne, false) => Mode::Off,
@@ -916,13 +1025,14 @@ impl StandIn {
     }
 
     /// How the stand-in listens in the channel `channel` of the team `team` (their IDs): as
-    /// the owner listed the channel, else as they listed its team, else not at all.
+    /// the owner listed the channel, else as they listed its team, else not at all; not at all
+    /// either where the place that decides is paused.
     pub fn listening_in_channel(&self, team: &str, channel: &str) -> Listen {
         if let Some(listed) = self.listed_channel(team, channel) {
-            return listed.listen();
+            return listed.listening();
         }
         match self.teams.iter().find(|t| same_id(&t.id, team)) {
-            Some(listed) => listed.listen(),
+            Some(listed) => listed.listening(),
             None => Listen::OFF,
         }
     }
@@ -990,6 +1100,37 @@ impl StandIn {
         }
     }
 
+    /// Sets the status of the place the owner listed that `listed` names to `status` (see
+    /// [`PlaceStatus`]), keeping the rest of its settings. Refused, changing nothing, when they
+    /// haven't listed it.
+    pub fn set_place_status(&mut self, listed: &Listed, status: PlaceStatus) -> Result<()> {
+        let kept = match listed {
+            Listed::Chat(id) => self
+                .chats
+                .iter_mut()
+                .find(|c| same_id(&c.id, id))
+                .map(|chat| &mut chat.status),
+            Listed::Team(id) => self
+                .teams
+                .iter_mut()
+                .find(|t| same_id(&t.id, id))
+                .map(|team| &mut team.status),
+            Listed::Channel { team, channel } => self
+                .channels
+                .iter_mut()
+                .find(|c| {
+                    c.team_id.as_deref().is_some_and(|id| same_id(id, team))
+                        && c.channel_id
+                            .as_deref()
+                            .is_some_and(|id| same_id(id, channel))
+                })
+                .map(|channel| &mut channel.status),
+        };
+        let kept = kept.ok_or_else(|| anyhow!("you haven't listed that place where it listens"))?;
+        *kept = Some(status);
+        Ok(())
+    }
+
     /// The stand-in's topics it answers from in `place`, in the order they were added: all of
     /// them, or those of the place's pick.
     pub fn topics_in(&self, place: &Place) -> Vec<&Topic> {
@@ -1014,7 +1155,7 @@ impl StandIn {
             tone: ToneSet::of(chat.tone, Some(&chat.style)),
             reactions: chat.reactions.unwrap_or_default(),
         };
-        self.place(
+        let place = self.place(
             chat.named(),
             chat.mode,
             topics,
@@ -1022,7 +1163,12 @@ impl StandIn {
             &chat.brief,
             thresholds,
             writes,
-        )
+        );
+        Place {
+            status: chat.status(),
+            listed: Some(Listed::Chat(chat.id.clone())),
+            ..place
+        }
     }
 
     /// The channels of the listed team `team` but those listed on their own, as the stand-in
@@ -1037,7 +1183,7 @@ impl StandIn {
             tone: ToneSet::of(team.tone, Some(&team.style)),
             reactions: team.reactions.unwrap_or_default(),
         };
-        self.place(
+        let place = self.place(
             team.named(),
             team.mode,
             topics,
@@ -1045,12 +1191,17 @@ impl StandIn {
             &team.brief,
             thresholds,
             writes,
-        )
+        );
+        Place {
+            status: team.status(),
+            listed: Some(Listed::Team(team.id.clone())),
+            ..place
+        }
     }
 
     /// The listed channel `channel`, of the listed team `team` if its team is listed, as the
     /// stand-in answers there: with its own topics, brief, thresholds, tone and reactions, or
-    /// else its team's.
+    /// else its team's, and its own status.
     fn place_of_channel(&self, channel: &Channel, team: Option<&ListenedTeam>) -> Place {
         let topics = channel
             .topics
@@ -1073,7 +1224,13 @@ impl StandIn {
         let writes = Writes { tone, reactions };
         let name = format!("the channel \"{}\"", channel.name());
         let (mode, off) = (channel.mode, channel.off_subject);
-        self.place(name, mode, topics, off, brief, thresholds, writes)
+        let place = self.place(name, mode, topics, off, brief, thresholds, writes);
+        let listed = channel.team_id.clone().zip(channel.channel_id.clone());
+        Place {
+            status: channel.status(),
+            listed: listed.map(|(team, channel)| Listed::Channel { team, channel }),
+            ..place
+        }
     }
 
     /// The place called `name`, listening in `mode`, answering from `topics` (none: all of
@@ -1110,6 +1267,7 @@ impl StandIn {
             thresholds,
             tone: writes.tone,
             reactions: writes.reactions,
+            ..Place::default()
         }
     }
 
@@ -1171,23 +1329,24 @@ impl StandIn {
     }
 
     /// Whether the stand-in answers somewhere always, even while the owner isn't away: a
-    /// listed chat, team or looked-up channel set to `always` and not off. Unlisted chats
-    /// answer only while the owner is away.
+    /// listed chat, team or looked-up channel set to `always`, not off and not paused.
+    /// Unlisted chats answer only while the owner is away.
     pub fn listens_always(&self) -> bool {
-        self.chats.iter().any(|chat| chat.listen().always())
-            || self.teams.iter().any(|team| team.listen().always())
+        self.chats.iter().any(|chat| chat.listening().always())
+            || self.teams.iter().any(|team| team.listening().always())
             || self
                 .channels
                 .iter()
-                .any(|channel| channel.resolved() && channel.listen().always())
+                .any(|channel| channel.resolved() && channel.listening().always())
     }
 
-    /// Changes how the stand-in writes its replies in the place `named` and reacts there, as
-    /// `change` says, keeping the rest of its settings. Refused, changing nothing, for a
-    /// place the owner hasn't listed, a name two of the places they listed have, and a style
-    /// note of more than one line or longer than [`super::MAX_STYLE_CHARS`] characters.
-    /// Setting reactions to react automatically clears Work IQ's refusal of a reaction, so
-    /// the stand-in tries again. Returns the place as `show` gives it.
+    /// Changes how the stand-in writes its replies in the place `named` and reacts there, and
+    /// whether it practices, is live or is paused there, as `change` says, keeping the rest of
+    /// its settings. Refused, changing nothing, for a place the owner hasn't listed, a name
+    /// two of the places they listed have, and a style note of more than one line or longer
+    /// than [`super::MAX_STYLE_CHARS`] characters. Setting reactions to react automatically
+    /// clears Work IQ's refusal of a reaction, so the stand-in tries again. Returns the place
+    /// as `show` gives it, with its status.
     pub fn set_place_writes(&mut self, named: &Named, change: &WritesChange) -> Result<String> {
         let mut change = change.clone();
         if let Some(style) = &change.style {
@@ -1201,8 +1360,9 @@ impl StandIn {
                 let id = |chat: &ListenedChat| chat.id.clone();
                 let index = named_one(&self.chats, given.trim(), "chat", names, id)?;
                 let chat = &mut self.chats[index];
-                change.apply(&mut chat.tone, &mut chat.style, &mut chat.reactions);
-                chat.describe()
+                let status = &mut chat.status;
+                change.apply(&mut chat.tone, &mut chat.style, &mut chat.reactions, status);
+                format!("{}; {}", chat.describe(), chat.status().describe())
             }
             Named::Team(given) => {
                 let names = |team: &ListenedTeam, given: &str| {
@@ -1211,8 +1371,9 @@ impl StandIn {
                 let id = |team: &ListenedTeam| team.id.clone();
                 let index = named_one(&self.teams, given.trim(), "team", names, id)?;
                 let team = &mut self.teams[index];
-                change.apply(&mut team.tone, &mut team.style, &mut team.reactions);
-                team.describe()
+                let status = &mut team.status;
+                change.apply(&mut team.tone, &mut team.style, &mut team.reactions, status);
+                format!("{}; {}", team.describe(), team.status().describe())
             }
             Named::Channel { team, channel } => {
                 let (team, channel) = (team.trim(), channel.trim());
@@ -1230,13 +1391,11 @@ impl StandIn {
                     &mut channel.tone,
                     &mut channel.style,
                     &mut channel.reactions,
+                    &mut channel.status,
                 );
-                let shown = channel.listen_shown();
-                if shown.is_empty() {
-                    format!("{}: as by default", channel.name())
-                } else {
-                    format!("{}: {}", channel.name(), shown.join("; "))
-                }
+                let mut shown = channel.listen_shown();
+                shown.push(channel.status().describe().to_owned());
+                format!("{}: {}", channel.name(), shown.join("; "))
             }
         };
         if change.reactions == Some(Some(Reactions::React)) {
@@ -1247,7 +1406,8 @@ impl StandIn {
 
     /// What `proofkin standin place list` prints for `profile`: each chat, team and channel
     /// the owner listed, with how the stand-in listens there, what it answers from, how it
-    /// writes its replies and reacts there, unless as by default; then what reactions do.
+    /// writes its replies and reacts there, unless as by default, and its status; then what
+    /// reactions do.
     pub fn describe_places(&self, profile: &str) -> String {
         let count = self.chats.len() + self.teams.len() + self.channels.len();
         if count == 0 {
@@ -1260,13 +1420,19 @@ impl StandIn {
         }
         let mut text = format!("profile '{profile}': you have listed {count} places\n");
         for chat in &self.chats {
-            text.push_str(&format!("  chat     {}\n", chat.describe()));
+            let status = chat.status().describe();
+            text.push_str(&format!("  chat     {}; {status}\n", chat.describe()));
         }
         for team in &self.teams {
-            text.push_str(&format!("  team     {}\n", team.describe()));
+            let status = team.status().describe();
+            text.push_str(&format!("  team     {}; {status}\n", team.describe()));
         }
         for channel in &self.channels {
-            text.push_str(&format!("  channel  {}\n", channel.describe(profile)));
+            let status = channel.status().describe();
+            text.push_str(&format!(
+                "  channel  {}; {status}\n",
+                channel.describe(profile)
+            ));
         }
         text.push_str(&format!(
             "reactions: {}\n",
@@ -1313,8 +1479,9 @@ impl StandIn {
     /// [`ListenedChat::checked`]), with its topics among the stand-in's (see
     /// [`StandIn::check_place_topics`]), keeping the fields this version doesn't know of those
     /// listed already, and which of the topics removed from the stand-in left them, while their
-    /// pick doesn't name those again. Refuses a chat listed twice; when one is refused, nothing
-    /// changes.
+    /// pick doesn't name those again. A chat given without a status keeps the one it had (none,
+    /// as before statuses came, is live); a chat listed anew starts in practice (see
+    /// [`PlaceStatus`]). Refuses a chat listed twice; when one is refused, nothing changes.
     pub fn set_listened_chats(&mut self, chats: Vec<ListenedChat>) -> Result<()> {
         not_too_many(&chats, "chats")?;
         let mut seen = HashSet::new();
@@ -1331,6 +1498,7 @@ impl StandIn {
                 .with_context(|| format!("the chat {}", chat.id))?;
             let old = self.chats.iter().find(|old| same_id(&old.id, &chat.id));
             chat.removed_topics = Vec::new();
+            chat.status = status_kept(chat.status, old.map(|old| old.status));
             if let Some(old) = old {
                 chat.other = merged(&old.other, chat.other);
                 chat.removed_topics = still_removed(&old.removed_topics, chat.topics.as_ref());
@@ -1343,7 +1511,8 @@ impl StandIn {
 
     /// Sets the teams the owner lists, each checked (see [`ListenedTeam::checked`]), with its
     /// topics among the stand-in's, keeping the fields this version doesn't know of those
-    /// listed already, and which of the topics removed from the stand-in left them, as
+    /// listed already, which of the topics removed from the stand-in left them, and their
+    /// status unless given, a team listed anew starting in practice, as
     /// [`StandIn::set_listened_chats`] does. Refuses a team listed twice; when one is refused,
     /// nothing changes.
     pub fn set_listened_teams(&mut self, teams: Vec<ListenedTeam>) -> Result<()> {
@@ -1362,6 +1531,7 @@ impl StandIn {
                 .with_context(|| format!("the team {}", team.id))?;
             let old = self.teams.iter().find(|old| same_id(&old.id, &team.id));
             team.removed_topics = Vec::new();
+            team.status = status_kept(team.status, old.map(|old| old.status));
             if let Some(old) = old {
                 team.other = merged(&old.other, team.other);
                 team.removed_topics = still_removed(&old.removed_topics, team.topics.as_ref());
@@ -1374,9 +1544,10 @@ impl StandIn {
 
     /// Sets the watched channels, as the web UI lists them, each checked (see
     /// [`checked_channel`]), with its topics among the stand-in's, keeping the fields this
-    /// version doesn't know of those watched already, and which of the topics removed from the
-    /// stand-in left them, as [`StandIn::set_listened_chats`] does. Refuses a channel listed
-    /// twice; when one is refused, nothing changes.
+    /// version doesn't know of those watched already, which of the topics removed from the
+    /// stand-in left them, and their status unless given, a channel listed anew starting in
+    /// practice, as [`StandIn::set_listened_chats`] does. Refuses a channel listed twice; when
+    /// one is refused, nothing changes.
     pub fn set_listened_channels(&mut self, list: Vec<Channel>) -> Result<()> {
         not_too_many(&list, "channels")?;
         let mut kept: Vec<Channel> = Vec::new();
@@ -1390,6 +1561,7 @@ impl StandIn {
                 .with_context(|| format!("the channel {}", channel.name()))?;
             let old = self.channels.iter().find(|old| old.same(&channel));
             channel.removed_topics = Vec::new();
+            channel.status = status_kept(channel.status, old.map(|old| old.status));
             if let Some(old) = old {
                 channel.other = merged(&old.other, channel.other);
                 let topics = channel.topics.as_ref();
@@ -1560,10 +1732,12 @@ mod tests {
         assert_eq!(saved["unlisted_chats"], "off");
         let chat = json!([{
             "id": DESIGN, "name": "Design review", "kind": "group",
-            "mode": "any-question", "when": "always"
+            "mode": "any-question", "when": "always", "status": "practice"
         }]);
         assert_eq!(saved["chats"], chat);
-        let teams = json!([{ "id": TEAM, "name": "Payments", "mode": "any-question" }]);
+        let teams = json!([{
+            "id": TEAM, "name": "Payments", "mode": "any-question", "status": "practice"
+        }]);
         assert_eq!(saved["teams"], teams);
         assert_eq!(saved["channels"][0]["mode"], "off");
         assert_eq!(saved["channels"][0].get("when"), None);
@@ -1665,7 +1839,11 @@ mod tests {
         standin
             .set_listened_channels(vec![by_hand.clone()])
             .unwrap();
-        assert_eq!(standin.channels, [by_hand]);
+        let practicing = Channel {
+            status: Some(PlaceStatus::Practice),
+            ..by_hand
+        };
+        assert_eq!(standin.channels, [practicing]);
     }
 
     /// The stand-in's topics `names`, each answering from payments-release.
@@ -1721,6 +1899,8 @@ mod tests {
             thresholds: Default::default(),
             tone: None,
             reactions: Reactions::Off,
+            status: PlaceStatus::Live,
+            listed: Some(Listed::Chat(DESIGN.to_owned())),
         };
         assert_eq!(place, before);
         assert_eq!(standin.topics_in(&place).len(), 2);

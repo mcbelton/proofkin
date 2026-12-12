@@ -28102,6 +28102,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         mark: None,
         writing: None,
         reaction: None,
+        practice: None,
     };
     let entries = [
         Entry {
@@ -28232,6 +28233,7 @@ fn standin_suggested(profile: &Profile) {
             reacted: Reacted::Suggested,
             dismissed: None,
         }),
+        practice: None,
     };
     let answered = Entry {
         id: "a7a7a7a7".into(),
@@ -30165,6 +30167,352 @@ async fn the_standin_digest_and_log_mark_an_answer_right_or_wrong() {
             Some(proofkin::standin::log::Mark::Right)
         )]
     );
+    agent.shutdown().await;
+}
+
+/// The places alice's stand-in practices in (see [`standin_practiced`]): Design review's
+/// chat and the team Payments' ID.
+const PRACTICE_CHAT: &str = "19:design@thread.v2";
+const PRACTICE_TEAM: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+
+/// Gives alice's stand-in, through her web UI at `port` with its access `token`, the topic
+/// payments-release and four places, then writes what practicing there left:
+/// - Design review (a group chat), in practice, with 10 graded answers, 9 of them passed: it
+///   meets the bar to go live;
+/// - Weekly sync (a meeting chat), in practice, with 3 graded answers, all passed;
+/// - Release crew (a group chat), live, nothing graded;
+/// - the team Payments, in practice, with 4 graded answers, sent back to practice two hours
+///   ago by run 5e5e5e5e, which passed 3 of its 4 cases after a change to payments-release;
+///
+/// with Teams replies on; the runs 5e5e5e5e (Payments, then live) and, an hour ago, 6f6f6f6f
+/// (Design review, in practice, 2 of 2 passed); and her log as [`standin_logged`] writes it,
+/// with three answers the stand-in would have given in Design review, waiting for her grade:
+/// 9a9a9a9a from Megan Bowen 90 minutes ago, 9b9b9b9b from Adele Vance 70 minutes ago, naming
+/// Megan Bowen for the rest, and 9c9c9c9c from Megan Bowen 50 minutes ago.
+async fn standin_practiced(profile: &Profile, port: u16, token: &str) {
+    use proofkin::standin::going_live::{self, CaseRun, Failed, Run, SentBack};
+    use proofkin::standin::listening::{Listed, PlaceStatus};
+    use proofkin::standin::log::{Entry, Posting, Who};
+    use proofkin::standin::practice::{self, EvalCase, Grade, Practice};
+    use proofkin::standin::{Decision, Source, StandIn};
+
+    let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
+    let pay = "/api/standin/topics/payments-release";
+    standin_call(port, token, "PUT", pay, topic, 200).await;
+    let places = json!({
+        "chats": [
+            { "id": PRACTICE_CHAT, "name": "Design review", "kind": "group" },
+            { "id": "19:weekly@thread.v2", "name": "Weekly sync", "kind": "meeting" },
+            { "id": "19:crew@thread.v2", "name": "Release crew", "kind": "group" }
+        ],
+        "teams": [{ "id": PRACTICE_TEAM, "name": "Payments" }]
+    });
+    standin_call(port, token, "PUT", "/api/standin/listening", places, 200).await;
+    let now = standin_logged(profile);
+    let design = Listed::Chat(PRACTICE_CHAT.into());
+    let payments = Listed::Team(PRACTICE_TEAM.into());
+    let topics = vec!["payments-release".to_owned()];
+    let on_track = "Is the payments release on track?";
+    StandIn::update(&profile.standin_path(), |standin| {
+        standin.teams_replies = true;
+        standin.chats[2].status = Some(PlaceStatus::Live);
+        standin.sent_back = vec![SentBack {
+            place: payments.clone(),
+            run: "5e5e5e5e".into(),
+            at: now - 7200,
+            topics: topics.clone(),
+            passed: 3,
+            total: 4,
+            bar: 80,
+            failed: vec![Failed {
+                id: "p0p0p0p0".into(),
+                question: on_track.into(),
+                expected: Decision::Answer,
+                got: Decision::TakeMessage,
+            }],
+        }];
+        Ok(())
+    })
+    .unwrap();
+
+    let case = |id: String, place: &Listed, grade: Grade| EvalCase {
+        question: format!("Question {id}?"),
+        id,
+        at: now - 86_400,
+        place: Some(place.clone()),
+        topic: "payments-release".into(),
+        expected: grade.expected(),
+        gist: "It ships on Friday.".into(),
+        grade,
+    };
+    let weekly = Listed::Chat("19:weekly@thread.v2".into());
+    let mut cases: Vec<EvalCase> = (0..10)
+        .map(|i| {
+            let grade = match i {
+                9 => Grade::Wrong,
+                i if i % 2 == 0 => Grade::Good,
+                _ => Grade::SmallEdits,
+            };
+            case(format!("d{i}"), &design, grade)
+        })
+        .collect();
+    cases.extend((0..3).map(|i| case(format!("w{i}"), &weekly, Grade::Good)));
+    cases.extend((0..4).map(|i| case(format!("p{i}"), &payments, Grade::Good)));
+    let lines: String = cases
+        .iter()
+        .map(|case| format!("{}\n", serde_json::to_string(case).unwrap()))
+        .collect();
+    std::fs::write(practice::cases_path(profile), lines).unwrap();
+
+    let ran = |id: &str, question: &str, expected: Decision, got: Decision| CaseRun {
+        id: id.into(),
+        question: question.into(),
+        expected,
+        got,
+        topic: (got == Decision::Answer).then(|| "payments-release".into()),
+        passed: expected == got,
+        reason: if got == Decision::Answer {
+            "the topic payments-release answers it".into()
+        } else {
+            "no topic answers it".into()
+        },
+    };
+    let answer = Decision::Answer;
+    let take = Decision::TakeMessage;
+    let ship = "When does the payments release ship?";
+    let runs = [
+        Run {
+            id: "5e5e5e5e".into(),
+            at: now - 7200,
+            topics: topics.clone(),
+            place: payments,
+            name: "Payments".into(),
+            status: PlaceStatus::Live,
+            results: vec![
+                ran("p0p0p0p0", on_track, answer, take),
+                ran("p1p1p1p1", ship, answer, answer),
+                ran("p2p2p2p2", "Who signs off the release?", answer, answer),
+                ran("p3p3p3p3", "Can I expense a team lunch?", take, take),
+            ],
+            passed: 3,
+            total: 4,
+            cases: 4,
+            bar: 80,
+            sent_back: true,
+        },
+        Run {
+            id: "6f6f6f6f".into(),
+            at: now - 3600,
+            topics,
+            place: design.clone(),
+            name: "Design review".into(),
+            status: PlaceStatus::Practice,
+            results: vec![
+                ran("d0", "Question d0?", answer, answer),
+                ran("d1", "Question d1?", answer, answer),
+            ],
+            passed: 2,
+            total: 2,
+            cases: 10,
+            bar: 80,
+            sent_back: false,
+        },
+    ];
+    let lines: String = runs
+        .iter()
+        .map(|run| format!("{}\n", serde_json::to_string(run).unwrap()))
+        .collect();
+    std::fs::write(going_live::runs_path(profile), lines).unwrap();
+
+    let path = profile.standin_log_path();
+    let mut entries: Vec<Entry> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let answered = entries.iter().find(|e| e.id == "a1a1a1a1").unwrap().clone();
+    let source = Source {
+        title: "Payments release plan".into(),
+        link: Some("https://wiki.contoso.com/payments".into()),
+        section: Some("Dates".into()),
+    };
+    let who = |id: &str, name: &str| Who {
+        id: id.into(),
+        name: name.into(),
+    };
+    let would =
+        |id: &str, ago: u64, asker: Who, question: &str, said: &str, rest: Option<&str>| Entry {
+            id: id.into(),
+            at: now - ago * 60,
+            asker,
+            chat: PRACTICE_CHAT.into(),
+            question_id: None,
+            question: question.into(),
+            reply: Some(format!("Alice's stand-in (AI): {said}")),
+            sources: vec![source.clone()],
+            posting: Some(Posting::Practice),
+            practice: Some(Practice {
+                place: Some(design.clone()),
+                topic: "payments-release".into(),
+                answer: said.into(),
+                sources: vec![source.clone()],
+                ask_for_rest: rest.map(Into::into),
+                graded: None,
+            }),
+            ..answered.clone()
+        };
+    let megan = || who("megan@contoso.com", "Megan Bowen");
+    entries.extend([
+        would(
+            "9a9a9a9a",
+            90,
+            megan(),
+            ship,
+            "The payments release ships on Friday.",
+            None,
+        ),
+        would(
+            "9b9b9b9b",
+            70,
+            who("adele@contoso.com", "Adele Vance"),
+            on_track,
+            "It is on track for Friday.",
+            Some("Megan Bowen"),
+        ),
+        would(
+            "9c9c9c9c",
+            50,
+            megan(),
+            "Who reviews the billing service?",
+            "The billing team reviews it.",
+            None,
+        ),
+    ]);
+    let lines: String = entries
+        .iter()
+        .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+        .collect();
+    std::fs::write(&path, lines).unwrap();
+}
+
+/// Waiting for you lists what the stand-in would have answered where it practices
+/// (tests/standin.test.cjs `practice`): the question, the answer from its topic with its
+/// sources, whom it would name for the rest, and Grade… in place of Answer… and Done; the log
+/// says it posted nothing and has no Right or Wrong for it. Grade… opens a dialog: no grade
+/// is refused by the grades, in the server's words; Small edits shows the answer to edit, and
+/// one unchanged is refused next to it; Wrong takes an optional note in place of the answer
+/// and the topic. Each grade, a good or edited one saved to a topic when ticked, leaves the
+/// queue, focus going to the next, the log showing it, and becomes an eval case of the place.
+#[tokio::test]
+async fn the_standin_queue_grades_what_it_would_have_answered_where_it_practices() {
+    use proofkin::standin::practice::{self, Grade};
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_practiced(&profile, port, &token).await;
+
+    standin_page("practice", port, &token).await;
+
+    let cases: Vec<(String, Grade, String)> = practice::cases(&profile)
+        .unwrap()
+        .into_iter()
+        .filter(|case| case.id.starts_with('9'))
+        .map(|case| (case.id, case.grade, case.gist))
+        .collect();
+    assert_eq!(
+        cases,
+        [
+            (
+                "9a9a9a9a".to_owned(),
+                Grade::SmallEdits,
+                "The payments release ships on Friday, after the design review.".to_owned()
+            ),
+            (
+                "9b9b9b9b".to_owned(),
+                Grade::Wrong,
+                "Wrong: Megan owns the release dates: it should take a message.".to_owned()
+            ),
+            (
+                "9c9c9c9c".to_owned(),
+                Grade::Good,
+                "The billing team reviews it.".to_owned()
+            ),
+        ]
+    );
+    let faq = profile
+        .knowledge()
+        .read_if_exists("payments-release")
+        .unwrap()
+        .unwrap();
+    assert!(
+        faq.contains("## FAQ: When does the payments release ship?"),
+        "{faq}"
+    );
+    assert!(
+        faq.contains("The payments release ships on Friday, after the design review."),
+        "{faq}"
+    );
+    agent.shutdown().await;
+}
+
+/// Where it listens shows each place's status in its row (tests/standin.test.cjs
+/// `going-live`), with its score under it: Go live is offered only where the place meets the
+/// bar and Teams replies are on (which GET /api/standin/listening now says, in
+/// `teams_replies`), and elsewhere it says what is missing, in the server's words, Teams
+/// replies among them; a live place says so, and one a run sent back to practice says why,
+/// with each case that failed. Going live under the bar, from a page out of date, is refused
+/// next to its status; Go live saves the place live, leaving the others as they are; Paused
+/// is saved too. Who and limits sets the bar, a value the server refuses shown next to its
+/// field, and a lower one offers Go live where it now meets it.
+#[tokio::test]
+async fn the_standin_places_show_their_status_and_score_and_offer_go_live_once_they_meet_the_bar() {
+    use proofkin::standin::StandIn;
+    use proofkin::standin::listening::PlaceStatus;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_practiced(&profile, port, &token).await;
+    let listening = standin_call(
+        port,
+        &token,
+        "GET",
+        "/api/standin/listening",
+        Value::Null,
+        200,
+    )
+    .await;
+    let shown = listening["teams_replies"]["shown"].as_str().unwrap();
+    assert!(shown.starts_with("on: "), "{shown}");
+
+    standin_page("going-live", port, &token).await;
+
+    let standin = StandIn::load(&profile.standin_path()).unwrap();
+    let statuses: Vec<PlaceStatus> = standin.chats.iter().map(|chat| chat.status()).collect();
+    assert_eq!(
+        statuses,
+        [PlaceStatus::Live, PlaceStatus::Paused, PlaceStatus::Live]
+    );
+    assert_eq!(standin.teams[0].status(), PlaceStatus::Practice);
+    assert_eq!(standin.go_live.least_graded(), 3);
+    assert_eq!(standin.go_live.share_passed(), 80);
+    agent.shutdown().await;
+}
+
+/// Try it shows the runs of the places' eval cases (tests/standin.test.cjs `evals`), read
+/// once as the dialog opens: newest first, each with its place, when, after a change to which
+/// topics and while it was in practice or live, its share passed against the bar, whether it
+/// sent the place back to practice, and each case, folded, passed or failed with why. Where
+/// it's asked shows only the place picked's runs, and says when it has none yet.
+#[tokio::test]
+async fn the_standin_try_it_shows_the_runs_of_each_places_eval_cases() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    standin_practiced(&profile, port, &token).await;
+
+    standin_page("evals", port, &token).await;
     agent.shutdown().await;
 }
 

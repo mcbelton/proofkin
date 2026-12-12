@@ -23,6 +23,7 @@
 use std::collections::BTreeSet;
 
 use super::log::{Entry, Mark};
+use super::practice::Grade;
 use super::*;
 
 /// Post-at when neither the topic nor the place sets it: an answer scoring this or more is
@@ -338,7 +339,9 @@ pub struct History {
 impl History {
     /// The history of the topic `topic` for `question` in the stand-in's log `entries`: the
     /// owner's marks on the topic's answers, and the unmarked questions like it (see
-    /// [`similar`]) that were answered, or whose draft was corrected.
+    /// [`similar`]) that were answered, or whose draft was corrected. An answer the stand-in
+    /// would have given where it practices counts only once graded: good as marked right,
+    /// wrong as marked wrong, and with small edits, when like it, as a corrected draft.
     pub fn of(entries: &[Entry], topic: &str, question: &str) -> Self {
         let mut history = Self::default();
         let words = key_words(question);
@@ -348,6 +351,17 @@ impl History {
                 .as_deref()
                 .is_some_and(|theirs| theirs.eq_ignore_ascii_case(topic));
             if !ours {
+                continue;
+            }
+            if let Some(practice) = &entry.practice {
+                match practice.grade() {
+                    Some(Grade::Good) => history.right += 1,
+                    Some(Grade::Wrong) => history.wrong += 1,
+                    Some(Grade::SmallEdits) if similar(&words, &key_words(&entry.question)) => {
+                        history.corrected += 1;
+                    }
+                    Some(Grade::SmallEdits) | None => {}
+                }
                 continue;
             }
             match entry.mark {

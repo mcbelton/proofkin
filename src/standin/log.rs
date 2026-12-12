@@ -5,14 +5,15 @@
 //! reply was posted. Secrets are redacted from them before they are kept, as elsewhere in
 //! Proofkin (see [`crate::redact`]).
 //!
-//! The queue is every taken message, and every reply whose posting failed, that the owner
-//! hasn't marked done: `proofkin standin queue` lists it, and `proofkin standin queue done
-//! <id>` marks one done. The log keeps a question for the retention period the owner sets (see
-//! [`StandIn::retention`]), and one while it waits in the queue, for at most [`QUEUE_DAYS`]
-//! days. The agent removes the rest when it starts and once a day (see [`keep_pruned`]). A
-//! clarifying question the stand-in asked waits a day for its asker's answer where it was
-//! asked (see [`awaiting`]). Neither the log nor the queue keeps the messages before a
-//! question, which reach the model only (see [`Question::before`]).
+//! The queue is every taken message, every reply whose posting failed, and every answer the
+//! stand-in would have given where it practices ("Would have answered", for the owner to grade;
+//! see [`super::practice`]), that the owner hasn't marked done: `proofkin standin queue` lists
+//! it, and `proofkin standin queue done <id>` marks one done. The log keeps a question for the
+//! retention period the owner sets (see [`StandIn::retention`]), and one while it waits in the
+//! queue, for at most [`QUEUE_DAYS`] days. The agent removes the rest when it starts and once a
+//! day (see [`keep_pruned`]). A clarifying question the stand-in asked waits a day for its
+//! asker's answer where it was asked (see [`awaiting`]). Neither the log nor the queue keeps
+//! the messages before a question, which reach the model only (see [`Question::before`]).
 //!
 //! The log stays on the owner's machine: it is never sent to peers, and never goes into
 //! evidence runs or the audit log, which only notes that the stand-in decided a question, with
@@ -28,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use super::channels::Thread;
 use super::confidence::{Applied, Confidence};
 use super::drafts::Draft;
+use super::listening::Listed;
+use super::practice::{Graded, Practice};
 use super::reactions::{Reacted, Reaction};
 use super::writing::Writing;
 use super::{
@@ -50,6 +53,9 @@ const QUEUE_SECS: u64 = QUEUE_DAYS as u64 * DAY_SECS;
 /// How the log shows a dry run's reply (see [`Posting::DryRun`]).
 pub const DRY_RUN: &str = "dry run: would reply, nothing was posted";
 
+/// How the log shows the reply of a place that practices (see [`Posting::Practice`]).
+pub const PRACTICE: &str = "practice: would reply, nothing was posted where it practices";
+
 /// Who asked a question, as the log keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Who {
@@ -60,13 +66,18 @@ pub struct Who {
 }
 
 /// Whether the stand-in's reply was posted, added to the question's entry later (see
-/// [`record_posting`]), or that it was a dry run that posted nothing (see [`record_dry_run`]).
+/// [`record_posting`]), or that it was a dry run that posted nothing (see [`record_dry_run`]),
+/// or asked where it practices, posting nothing either (see [`record_practice`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
 pub enum Posting {
     /// A dry run: the stand-in would reply, but Teams replies are off, so nothing was posted.
     /// The limits count it as a reply, as they would the reply.
     DryRun,
+    /// The question was asked in a place where the stand-in practices (see
+    /// [`super::listening::PlaceStatus`]): it would reply, but posts nothing there, whether
+    /// Teams replies are on or off. The limits count it as a reply, as they would the reply.
+    Practice,
     /// The reply was posted.
     Posted {
         /// When, in seconds since the Unix epoch.
@@ -84,11 +95,12 @@ pub enum Posting {
 }
 
 impl Posting {
-    /// The result in words: "dry run: would reply, nothing was posted", "posted *time*
-    /// (message *id*)" or "failed *time*: *error*".
+    /// The result in words: "dry run: would reply, nothing was posted", "practice: would
+    /// reply, …", "posted *time* (message *id*)" or "failed *time*: *error*".
     pub fn describe(&self) -> String {
         match self {
             Self::DryRun => DRY_RUN.to_owned(),
+            Self::Practice => PRACTICE.to_owned(),
             Self::Posted { at, id } => format!("posted {} (message {id})", time(*at)),
             Self::Failed { at, error } => format!("failed {}: {error}", time(*at)),
         }
@@ -98,6 +110,7 @@ impl Posting {
     fn redacted(self) -> Self {
         match self {
             Self::DryRun => Self::DryRun,
+            Self::Practice => Self::Practice,
             Self::Posted { at, id } => Self::Posted {
                 at,
                 id: redacted(&id),
@@ -204,6 +217,11 @@ pub struct Entry {
     /// [`super::reactions`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<Reaction>,
+    /// For an answer the stand-in would have posted where it practices: the answer, which
+    /// waits in the queue as "Would have answered" for the owner to grade, and their grade
+    /// (see [`super::practice`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub practice: Option<Practice>,
 }
 
 /// The owner's mark on an answer the stand-in gave (see [`mark`]).
@@ -261,7 +279,7 @@ impl OwnerAnswer {
             Some(Posting::Failed { at, error }) => {
                 text.push_str(&format!("\nnot sent {}: {error}", time(*at)));
             }
-            Some(Posting::DryRun) | None => {}
+            Some(Posting::DryRun | Posting::Practice) | None => {}
         }
         if let Some(saved) = &self.saved {
             text.push_str(&format!(
@@ -318,6 +336,7 @@ impl Entry {
             mark: None,
             writing: judged.writing.clone().map(redacted_writing),
             reaction: None,
+            practice: None,
         }
     }
 
@@ -331,17 +350,20 @@ impl Entry {
         })
     }
 
-    /// Whether it waits in the queue at `now`: a taken message, or a reply whose posting
-    /// failed, that the owner hasn't marked done, asked less than [`QUEUE_DAYS`] days before.
+    /// Whether it waits in the queue at `now`: a taken message, a reply whose posting failed,
+    /// or an answer the stand-in would have posted where it practices, that the owner hasn't
+    /// marked done or graded, asked less than [`QUEUE_DAYS`] days before.
     pub fn waits(&self, now: u64) -> bool {
         self.queued() && self.done.is_none() && now.saturating_sub(self.at) < QUEUE_SECS
     }
 
-    /// Whether it goes into the queue: a taken message, or a reply whose posting failed (the
-    /// stand-in never retries it, so the owner answers it).
+    /// Whether it goes into the queue: a taken message, a reply whose posting failed (the
+    /// stand-in never retries it, so the owner answers it), or an answer the stand-in would
+    /// have posted where it practices, for the owner to grade ("Would have answered").
     fn queued(&self) -> bool {
         self.decision == Decision::TakeMessage
             || matches!(self.posting, Some(Posting::Failed { .. }))
+            || self.practice.is_some()
     }
 
     /// Whether the log keeps it at `now`, with a retention period of `retention_secs`: when it
@@ -413,6 +435,9 @@ impl Entry {
         if let Some(draft) = &self.draft {
             rows.push(("draft", draft.describe()));
         }
+        if let Some(practice) = &self.practice {
+            rows.push(("practice", practice.describe()));
+        }
         if let Some(posting) = &self.posting {
             rows.push(("posting", posting.describe()));
         }
@@ -468,6 +493,23 @@ fn redacted_draft(draft: Draft) -> Draft {
     }
 }
 
+/// `practice` with secrets redacted from its topic, answer, sources, who it names for the
+/// rest, and the owner's edit of it and note on it.
+pub(super) fn redacted_practice(practice: Practice) -> Practice {
+    let graded = practice.graded.map(|graded| Graded {
+        answer: graded.answer.as_deref().map(redacted),
+        note: graded.note.as_deref().map(redacted),
+        ..graded
+    });
+    Practice {
+        topic: redacted(&practice.topic),
+        answer: redacted(&practice.answer),
+        sources: practice.sources.iter().map(redacted_source).collect(),
+        ask_for_rest: practice.ask_for_rest.as_deref().map(redacted),
+        graded,
+        ..practice
+    }
+}
 /// `writing` with secrets redacted from the written reply, its style note and why the
 /// template went instead.
 fn redacted_writing(writing: Writing) -> Writing {
@@ -516,8 +558,9 @@ fn write(path: &Path, entries: &[Entry]) -> Result<()> {
 }
 
 /// Takes the lock on the log at `path`, making its folder first, owner-only (0700 on Unix), so
-/// that changes from separate processes never overwrite each other.
-fn lock(path: &Path) -> Result<FileLock> {
+/// that changes from separate processes never overwrite each other. The practice's eval cases,
+/// in the same folder, are locked the same way (see [`super::practice`]).
+pub(super) fn lock(path: &Path) -> Result<FileLock> {
     let dir = path.parent().context("the stand-in's log has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
@@ -551,7 +594,7 @@ pub fn record(
     thread: Option<&Thread>,
     judged: &Judgment,
 ) -> Result<Entry> {
-    log_entry(profile, question, thread, judged, None)
+    log_entry(profile, question, thread, judged, None, None)
 }
 
 /// Logs `question`, decided as `judged`, as [`record`] does, for a dry run that posts nothing:
@@ -563,17 +606,34 @@ pub fn record_dry_run(
     judged: &Judgment,
 ) -> Result<Entry> {
     let posting = judged.reply.as_ref().map(|_| Posting::DryRun);
-    log_entry(profile, question, thread, judged, posting)
+    log_entry(profile, question, thread, judged, posting, None)
 }
 
-/// Logs `question`, asked in `thread` if given, decided as `judged`, with `posting` (see
-/// [`record`]).
+/// Logs `question`, decided as `judged`, as [`record`] does, asked in the place `place` the
+/// owner listed, where the stand-in practices, posting nothing: a reply it would post is
+/// marked [`Posting::Practice`] at once, and an answer waits in the queue as "Would have
+/// answered", with its sources, for the owner to grade (see [`super::practice`]).
+pub fn record_practice(
+    profile: &Profile,
+    question: &Question,
+    thread: Option<&Thread>,
+    judged: &Judgment,
+    place: Option<&Listed>,
+) -> Result<Entry> {
+    let posting = judged.reply.as_ref().map(|_| Posting::Practice);
+    let practice = Practice::of(judged, place).map(redacted_practice);
+    log_entry(profile, question, thread, judged, posting, practice)
+}
+
+/// Logs `question`, asked in `thread` if given, decided as `judged`, with `posting` and the
+/// answer it would have given where it practices, `practice` (see [`record`]).
 fn log_entry(
     profile: &Profile,
     question: &Question,
     thread: Option<&Thread>,
     judged: &Judgment,
     posting: Option<Posting>,
+    practice: Option<Practice>,
 ) -> Result<Entry> {
     if judged.decision == Decision::AnswerCandidate {
         bail!("the model hasn't decided the question yet: log it once it has");
@@ -584,6 +644,7 @@ fn log_entry(
         let mut entries = read(&path)?;
         let entry = Entry {
             posting,
+            practice,
             ..Entry::of(new_id(&entries), question, thread, judged)
         };
         entries.push(entry.clone());
@@ -670,7 +731,8 @@ pub fn mark_done(profile: &Profile, id: &str, now: u64) -> Result<Entry> {
 fn not_queued(entry: &Entry) -> anyhow::Error {
     anyhow::anyhow!(
         "the question {} isn't in the queue: the stand-in decided {} for it, and only taken \
-         messages and replies that failed to post wait for you",
+         messages, replies that failed to post and answers it would have given where it \
+         practices wait for you",
         entry.id,
         entry.decision.name()
     )
@@ -738,12 +800,44 @@ pub(super) fn change_draft(
     })
 }
 
+/// Changes the answer the stand-in would have given where it practices, in the entry `id` of
+/// `profile`'s stand-in log, with `edit`, holding the log's lock, then redacts secrets from
+/// it. Fails for an entry without one. Returns the entry as changed; when `edit` fails,
+/// nothing is saved.
+pub(super) fn change_practice(
+    profile: &Profile,
+    id: &str,
+    edit: impl FnOnce(&mut Practice, &mut Option<u64>) -> Result<()>,
+) -> Result<Entry> {
+    change(profile, id, |entry| {
+        let Some(practice) = entry.practice.as_mut() else {
+            bail!(
+                "the question {} has no answer the stand-in would have given where it practices",
+                entry.id
+            );
+        };
+        edit(practice, &mut entry.done)?;
+        *practice = redacted_practice(practice.clone());
+        Ok(())
+    })
+}
+
 /// Marks the answer `id` in `profile`'s stand-in log right or wrong (`mark`), or clears its
 /// mark: the history signal of its topic's next answers counts it (see
 /// [`super::confidence::History`]). Fails for a question the stand-in didn't answer: only an
-/// answer it posted, or a draft the owner sent, can be marked. Returns the entry as changed.
+/// answer it posted, or a draft the owner sent, can be marked; an answer it would have given
+/// where it practices is graded instead (see [`super::practice`]). Returns the entry as
+/// changed.
 pub fn mark(profile: &Profile, id: &str, mark: Option<Mark>) -> Result<Entry> {
     change(profile, id, |entry| {
+        if entry.practice.is_some() {
+            bail!(
+                "the question {} was asked where the stand-in practices, so it posted nothing: \
+                 grade its answer instead (proofkin standin queue grade {})",
+                entry.id,
+                entry.id
+            );
+        }
         let answered =
             entry.decision == Decision::Answer || entry.draft.as_ref().is_some_and(Draft::was_sent);
         if !answered {
@@ -896,9 +990,9 @@ pub fn clarified(
         .map(|awaited| awaited.id))
 }
 
-/// Each clarifying question in `entries` whose reply wasn't a failed post, and after which
-/// its asker asked nothing more where it was asked: no later entry from them in its chat,
-/// and in its thread for a watched channel's.
+/// Each clarifying question in `entries` whose reply wasn't a failed post, nor left unposted
+/// where the stand-in practices, and after which its asker asked nothing more where it was
+/// asked: no later entry from them in its chat, and in its thread for a watched channel's.
 fn waiting_answers(entries: &[Entry]) -> impl Iterator<Item = Awaited> + '_ {
     let answered = |entry: &Entry| {
         entries.iter().any(|later| {
@@ -911,7 +1005,12 @@ fn waiting_answers(entries: &[Entry]) -> impl Iterator<Item = Awaited> + '_ {
     entries
         .iter()
         .filter(|entry| entry.decision == Decision::Clarify && entry.reply.is_some())
-        .filter(|entry| !matches!(entry.posting, Some(Posting::Failed { .. })))
+        .filter(|entry| {
+            !matches!(
+                entry.posting,
+                Some(Posting::Failed { .. } | Posting::Practice)
+            )
+        })
         .filter(move |entry| !answered(entry))
         .map(|entry| Awaited {
             id: entry.id.clone(),
@@ -925,7 +1024,8 @@ fn waiting_answers(entries: &[Entry]) -> impl Iterator<Item = Awaited> + '_ {
 /// The replies the stand-in gave while the owner was away in the conversation of the chat
 /// `chat`, or of its thread `thread` for a watched channel's question, to questions asked at
 /// `since` or later, as `profile`'s log keeps them (see [`Entry::away_line`]): all but those
-/// whose posting failed, a dry run's included, oldest first as written.
+/// whose posting failed or that it left unposted where it practices, a dry run's included,
+/// oldest first as written.
 pub(super) fn conversation(
     profile: &Profile,
     chat: &str,
@@ -936,12 +1036,15 @@ pub(super) fn conversation(
     let root = thread.map(|thread| redacted(&thread.root));
     let mut entries = read(&profile.standin_log_path())?;
     entries.retain(|entry| {
-        let failed = matches!(entry.posting, Some(Posting::Failed { .. }));
+        let unsaid = matches!(
+            entry.posting,
+            Some(Posting::Failed { .. } | Posting::Practice)
+        );
         entry.chat == chat
             && entry.root_id == root
             && entry.at >= since
             && entry.away_line.is_some()
-            && !failed
+            && !unsaid
     });
     Ok(entries)
 }
@@ -1057,6 +1160,16 @@ pub fn describe_queue(profile: &str, entries: &[Entry]) -> String {
                  {id} --text TEXT, or discard it with proofkin standin queue discard {id}"
             );
             text.push_str(&format!("  {:<9} {}\n", "held", indented(&draft)));
+        }
+        if entry.practice.as_ref().is_some_and(|p| p.graded.is_none()) {
+            let id = &entry.id;
+            let grade = format!(
+                "would have answered, where it practices: grade it with proofkin standin queue \
+                 grade {id} good, small-edits --text TEXT (the answer as you edited it) or \
+                 wrong [--note NOTE]; with good or small-edits, --save-to TOPIC also saves it as \
+                 an FAQ entry"
+            );
+            text.push_str(&format!("  {:<9} {}\n", "grade", indented(&grade)));
         }
     }
     text.push_str(&format!(

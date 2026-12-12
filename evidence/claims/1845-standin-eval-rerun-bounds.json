@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STAND-EVAL-RERUN-BOUNDED",
+      "area": "stand-in",
+      "claim": "A topic that changes look after look (#1845), as FAQ entries are saved to it while the owner grades with Save to topic, doesn't run its places' eval cases at each look: they run once, when a look finds the topic as the look before did. That run takes a place's latest 50 eval cases by grade time, oldest first, and says how many the place has (\"ran the latest 50 of the 55 eval cases\").",
+      "tests": [
+        "lib::standin::going_live::faq_saves_across_looks_run_a_places_latest_cases_once_the_topic_settles"
+      ]
+    }
+  ]
+}

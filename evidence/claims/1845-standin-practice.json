@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "STAND-PLACE-STATUS-PRACTICE",
+      "area": "stand-in",
+      "claim": "Each chat, team and channel the owner lists has a status (#1845): practice, live or paused. One listed now, through the listening settings the web UI saves (or channel add), starts in practice: the stand-in reads and decides there as it would live, but posts nothing, whether Teams replies are on or off, and logs the reply as practice; each answer it would have posted waits in the owner's queue as Would have answered, with its answer, its topic, its sources and the place. A place listed before statuses came has none in standin.json and is live: its question is answered and posted as before while another place practices.",
+      "tests": [
+        "lib::standin::chats::deciding::a_new_place_practices_and_queues_what_it_would_have_answered_while_an_old_one_posts"
+      ]
+    },
+    {
+      "id": "STAND-PLACE-STATUS-PAUSED",
+      "area": "stand-in",
+      "claim": "In a place the owner paused (#1845), the stand-in reads nothing: Work IQ is never asked for its messages, and nothing is decided or posted there, while the other chats are read and answered. Set live again (proofkin standin place set --status, or status in the listening settings), it is read from the next poll.",
+      "tests": [
+        "lib::standin::chats::deciding::a_paused_place_reads_nothing_and_posts_nothing"
+      ]
+    },
+    {
+      "id": "STAND-PRACTICE-GRADES",
+      "area": "stand-in",
+      "claim": "The owner grades each answer the stand-in would have given where it practices (#1845) Good, Small edits (with the answer as edited) or Wrong (with an optional note); a good or edited answer, as edited, can be saved to a topic as an FAQ entry. Each graded question leaves the queue and becomes an eval case of the place's topic, kept in standin/cases.jsonl: the question, the decision expected (answer for good or small edits, take-message for wrong) and the answer's gist (for wrong, the grade and the note). A small-edits grade without the edited answer, or a wrong one saved to a topic, is refused naming its field and keeps no case; an answer graded once, or one asked where it practices marked right or wrong, is refused.",
+      "tests": [
+        "lib::standin::practice::grades_become_eval_cases_of_the_places_topics"
+      ]
+    }
+  ]
+}

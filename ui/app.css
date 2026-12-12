@@ -3199,6 +3199,11 @@ details.form-section { display: block; }
 .standin-place-row .field { margin: 0; }
 .standin-entry .standin-place-row .btn.small { align-self: flex-end; }
 .standin-place-answers { margin-top: 4px; }
+/* A place's score and what it needs to go live, and the runs of its eval cases (#1845): long
+   questions wrap rather than widen the dialog. */
+.standin-place-practice { margin-top: 4px; overflow-wrap: anywhere; }
+.standin-place-practice p { margin: 2px 0; }
+.standin-eval-cases { overflow-wrap: anywhere; }
 .standin-topic-pick { display: flex; flex-direction: column; gap: 4px; }
 .standin-entry .standin-place-brief { width: 100%; resize: vertical; }
 .standin-try-subject { overflow-wrap: anywhere; }

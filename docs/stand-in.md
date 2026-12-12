@@ -512,6 +512,133 @@ In the card, a question whose answer the stand-in held as a draft shows the draf
 **Send**, **Edit…** and **Discard** in place of **Answer…** and **Done**, which come back once
 the draft is discarded (see [A draft for the owner](#a-draft-for-the-owner)).
 
+### Practicing in a place before going live
+
+Each group chat, meeting chat, team and channel the owner lists has a status
+([#1845](https://github.com/mcbelton/proofkin/issues/1845)): **Practice**, **Live** or
+**Paused** (`status` in `standin.json`: `practice`, `live` or `paused`). A channel has its own
+status; it doesn't take its team's.
+
+- **Practice**: the stand-in reads and decides there exactly as it would live (the rules, the
+  limits, the model, the confidence score and the thresholds), but posts nothing there,
+  whether Teams replies are on or off, and adds no reaction. The log shows its reply as
+  "practice: would reply, nothing was posted where it practices", and the limits count it as
+  a reply, as they would the posted one. Each answer it would have posted waits in the
+  owner's queue as **Would have answered**, with the question, the topic, the answer, its
+  sources and who it would name for the rest, for the owner to grade. A message it takes
+  there waits in the queue as any taken message does, its reply not posted. A practice reply
+  doesn't count as the away line said, and a clarifying question asked in practice doesn't
+  wait for an answer. The digest marks each such answer "not posted: the stand-in practices
+  where it was asked".
+- **Live**: it posts its replies there, while Teams replies are on, as before.
+- **Paused**: it reads nothing there and posts nothing: Work IQ isn't asked for the place's
+  messages, until the owner sets it to Practice or Live again, and then it reads from the
+  next poll. A reply decided before the pause and not yet posted is held, and waits in the
+  queue: "you paused the stand-in where the question was asked before the reply was posted".
+
+A place listed from now on, through **Add** in **Where it listens**, `PUT
+/api/standin/listening` or `proofkin standin channel add`, starts in Practice. A place listed
+before statuses came has none in `standin.json`, and is Live, so a place that answers today
+keeps answering. A place sent again without a status keeps the one it has. The owner changes a
+place's status with **Status** on its row in **Where it listens**, with `proofkin standin
+place set … --status practice|live|paused`, or with `status` in `PUT
+/api/standin/listening`.
+
+**Grading what it would have answered.** In **Waiting for you**, a **Would have answered**
+item has **Grade…**, which opens **Grade the stand-in's answer**: the question quoted, the
+answer, and **Its answer was**:
+
+- **Good: right as it was**;
+- **Small edits: right once I edit it**, with **The answer as you edit it** (at most 4,000
+  characters; the answer as the stand-in wrote it is refused: "that is the answer as the
+  stand-in wrote it: grade it good");
+- **Wrong: it shouldn't have answered**, with an optional **Note** of what was wrong, at most
+  1,000 characters.
+
+For Good or Small edits, **Save to topic** also adds the question and the answer, as edited,
+to the chosen stand-in topic's first knowledge base topic as an FAQ entry, as **Save to
+topic** does for the owner's own answers (see
+[Answering from the queue](#answering-from-the-queue)); a wrong answer isn't saved. Grading
+posts nothing, and marks the question done. `proofkin standin queue grade <id>
+good|small-edits|wrong [--text "<answer>"] [--note "<note>"] [--save-to <topic>]` and `POST
+/api/standin/queue/{id}/grade` do the same. A refusal names its field (`id`, `grade`, `text`,
+`note` or `topic`) and changes nothing. The log shows the grade on the question. An answer
+given in practice can't be marked right or wrong with `proofkin standin mark`: it is graded
+instead. The confidence score's history signal counts a practice answer only once graded:
+Good as marked right, Wrong as marked wrong, and Small edits as a corrected draft (see
+[Marking answers right or wrong](#marking-answers-right-or-wrong)).
+
+**Eval cases.** Each grade makes the question an eval case of the place's topics, kept in
+`standin/cases.jsonl` in the owner's profile, owner-only, past the log's retention: its `id`
+(the question's in the log), when it was graded (`at`), the `place`, the `topic` it answered
+from, the `question`, the decision `expected` (`answer` for Good or Small edits,
+`take-message` for Wrong), the answer's `gist` (the answer, as edited, on one line, at most
+120 characters, secrets redacted; for Wrong, "Wrong", or "Wrong: " and the note) and the
+`grade`.
+
+**The score.** A place's score is how many of its answers the owner graded, and how many of
+them passed: those graded Good or Small edits. Wrong doesn't pass. The owner's grade decides:
+there is no word-count threshold, and nothing measures the edit. It shows as "12 graded, 11
+passed (91%)", the share rounded down, or "nothing graded yet".
+
+**Go live.** Two settings, **Least graded answers** and **Share passed, in percent**, in the
+**Going live** section of the **Who and limits** tab (`go_live` in `standin.json`, with
+`least_graded`, 1 to 1,000, 10 by default, and `share_passed`, 1 to 100, 80 by default), set
+the bar. `proofkin standin go-live --least-graded N --share-passed PERCENT` sets them too, and
+`show` gives them on its `go live` row. Setting a place Live that isn't Live (in Practice or
+Paused) is going live: it needs the place's score to meet both settings, and Teams replies on
+(`proofkin standin teams replies on`), which posting anywhere still needs. Under either, it is
+refused, saying what is missing and changing nothing, like "the group chat "Design review"
+can't go live yet: it needs at least 10 graded answers, and it has 4. Grade more of its
+answers in the queue, keep practicing, or change the bar (proofkin standin go-live --profile
+alice)", or "… can't go live while Teams replies are off". Exactly the share passes: 8 of 10
+meets 80%. Going live in one place leaves the others as they are.
+
+**The batch re-run when a topic changes.** While the stand-in is on, the agent looks every 5
+minutes for a change to any topic: its settings, or the knowledge it answers from, saved FAQ
+entries and weekly source refreshes included. It keeps a fingerprint of each topic in
+`standin/topic-prints.json`; the first look only records them, a new topic counts as changed,
+and a removed one doesn't. A changed topic's cases run once a look finds it as the look before
+did: a topic still changing waits, so FAQ entries saved look after look while the owner grades
+cost one run, once they stop, not one every 5 minutes. For each place that answers from a
+changed topic, isn't Paused, and has eval cases, its latest 50 eval cases, by grade time (all
+of them, with 50 or fewer), run again as a batch, through Try it, keeping nothing of
+Try it's: no reply, no queue, no log entry, no limit counted. They are asked as
+`eval-case@` the owner's organization's domain, whoever the audience allows, because the cases
+test what the stand-in answers, not who may ask; while the owner's organization isn't known,
+they don't run, and are tried again later. A case passes when the stand-in still answers a
+question graded Good or Small edits, and doesn't answer one graded Wrong. Where the model
+fails or doesn't answer in time on one of a place's cases, the place has no run and stays as
+it is, as an outage says nothing of its answers: the agent's log says "stand-in: the eval
+cases of … didn't run: the model failed or didn't answer in time; they run again at the next
+look", and they do. Each run is kept in
+`standin/eval-runs.jsonl`, the last 500 of them: the changed topics, the place and its status
+then, each case's result, how many passed against the share, how many cases the place had
+(`cases`), and whether it sent the place back. The agent's log has one line a run, never a
+question: "stand-in: ran the 10 eval cases of the group chat "Design review" again after a
+change to the topic payments-release: 7 passed (70%), under 80%: it practices there again",
+or, for a place with more cases than a run takes, "stand-in: ran the latest 50 of the 120
+eval cases of …".
+
+**Sent back to Practice.** A Live place whose cases pass under **Share passed** goes back to
+Practice (the count of cases doesn't matter there), unless the owner changed its status since
+the run started. It keeps why (`sent_back` in `standin.json`): the run, when, the changed
+topics, how many of its cases passed, the share it fell under, and each case that failed,
+with what was expected and what the stand-in decided. **Where it listens** shows it under the
+place's **Status**: "Back in practice since …: after a change to the topic payments-release,
+run 3f2a9c1e of its eval cases passed 7 of 10 (70%), under the 80% it needs to stay live.",
+then each failed case ("Failed: "When does it ship?": it should answer it, and it took a
+message."). `proofkin standin place list` says the same. Going live again forgets it.
+
+**Removing a case.** A case is kept until the owner removes it, past the log's retention, with
+no end, and no command removes one: to drop a case, such as a question the owner decides
+shouldn't be kept, the owner deletes its line, the one with its `id`, from
+`standin/cases.jsonl`. It then no longer counts in the place's score, and doesn't run again.
+Its question stays in the log for the log's retention; in the runs that ran it, until 500
+newer runs replace them, unless the owner deletes their lines from `standin/eval-runs.jsonl`
+too; and, where it failed in the run that sent its place back, in `sent_back`, until the
+place goes live again (see [Data handling and retention](#data-handling-and-retention)).
+
 ## Configuration
 
 The configuration is stored in the owner's profile, in `standin.json`, and changed with
@@ -555,6 +682,7 @@ placeholders until those commands' work items settle them.
 | `…[].brief` | The owner's brief for a listed place: who asks there and about what, at most 1,000 characters. A channel with none takes its team's. | None |
 | `…[].removed_topics` | Kept by Proofkin, not set: the topics removed from the stand-in that left the place's pick, until its pick names them again, or it no longer has a pick. | None |
 | `…[].post_at`, `…[].draft_at` | A listed chat's, team's or channel's own thresholds, as a topic's: where the topic sets one too, the higher applies (see [The thresholds](#the-thresholds)). A channel without its own takes its team's ([#2036](https://github.com/mcbelton/proofkin/issues/2036)). | None: the topic's, or the defaults |
+| `…[].status` | Whether the stand-in practices (`practice`), is live (`live`) or is paused (`paused`) in a listed chat, team or channel (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)). Left out, as in a place listed before statuses came: live. A channel has its own, never its team's ([#1845](https://github.com/mcbelton/proofkin/issues/1845)). | `practice` for a place listed from now on |
 | `unlisted_chats` | What it does in the chats not in `chats[]`: `one-on-one-and-mentions` (1:1 chats answered, group and meeting chats on @mentions), `one-on-one` (1:1 chats only) or `off`. | `one-on-one-and-mentions` |
 | `mention_names` | Names besides the owner's display name that count as mentioning them, like `Belton` or `BA`: each one line of 2 to 64 characters, kept once whatever its case, at most 20. | None |
 | `status_message` | Whether to set the Teams status message while away. | Off |
@@ -564,6 +692,8 @@ placeholders until those commands' work items settle them.
 | `retention` | How long the log is kept, in whole days from 1 to 90 (`retention_days` in the file, left out for the default). A taken message stays in the queue until the owner marks it done, for at most 90 days. | 30 days |
 | `agent` | The stand-in agent: the name of a factory agent drafted from the `stand-in` template, whose active release (its instructions and model) the stand-in answers by. Teams replies can be turned on only with a release that passed its evals. | None: the built-in instructions, the template's |
 | `teams_replies` | Whether it posts in Teams. Off is a dry run: it reads and decides, but posts nothing. | Off |
+| `go_live` | The bar a place's practice must meet before it goes live: `least_graded`, the least number of its answers the owner graded (1 to 1,000), and `share_passed`, the least share of them graded good or with small edits, in percent (1 to 100), which a live place's eval cases must also reach when they run again after a topic changes (`proofkin standin go-live`; see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)). Each left out of the file for its default ([#1845](https://github.com/mcbelton/proofkin/issues/1845)). | 10 graded, 80% passed |
+| `sent_back` | Kept by Proofkin, not set: the live places a run of their eval cases sent back to practice, each with the run, when, the changed topics, how many cases passed of how many, the share it fell under and the cases that failed. A place's goes when it goes live again. | None |
 | `reactions_refused` | When the tenant's Work IQ refused a reaction (HTTP 403): while it is set, a place set to react automatically only suggests (see [Reactions](#reactions)). Setting a place to react again clears it ([#2038](https://github.com/mcbelton/proofkin/issues/2038)). | None |
 | `digest_daily` | Whether the digest is also sent each morning, at the start of the owner's working hours, while the owner is away (left out of the file when off). | Off |
 | `confidence_label` | Whether an answer's reply says how sure the stand-in is, in a word with its sources, like "High confidence · from 2 sources", never the score (`proofkin standin confidence-label on\|off`; see [The confidence label](#the-confidence-label)). Left out of the file until set ([#2036](https://github.com/mcbelton/proofkin/issues/2036)). | On |
@@ -770,7 +900,8 @@ The watcher follows these settings:
 
 - **Off**: it never reads the chat's or channel's messages; Work IQ isn't asked for them. With
   `unlisted_chats` set to `off` and no listed chat listening, it doesn't read the chat list
-  either.
+  either. A place whose status is **Paused** is read as if it were off, whatever its mode (see
+  [Practicing in a place before going live](#practicing-in-a-place-before-going-live)).
 - **When I'm mentioned** (`mentioned`): a Teams @mention of the owner is a question. Once the
   owner has added mention names, a message that names one of them, or the owner's display name
   in Teams, as whole words in any case ("Belton" is in "belton, can you check?" but not in
@@ -885,6 +1016,24 @@ over 1,000 characters, a threshold that isn't a whole number up to 100, and a dr
 its post-at (the default standing in for one not set), like `chats[0].topics`,
 `channels[2].brief` or `teams[0].draft_at`. A place's entry sent without these fields gets
 their defaults.
+
+Each chat, team and channel also carries its `status` (`practice`, `live` or `paused`; one
+sent without it keeps the one it has, and one listed anew starts in `practice`), and `GET`
+and `PUT` give each one's `score` (`graded`, `passed`, `share` in percent or `null`,
+`meets_bar`, `missing`, the words of what it lacks to go live, and `shown`) and, while it
+isn't live, `sent_back` (`run`, `at_ms`, `topics`, `passed`, `total`, `bar`, `failed` and
+`shown`) or `null`; a channel not looked up yet has `null` for both. They also give the bar,
+`go_live` (`least_graded`, `share_passed`, whether each is the default, and `shown`), whether
+Teams replies are on, `teams_replies` (`on` and `shown`), and, when the eval cases can't be
+read, `cases_problem`; `options.status` lists the statuses. `PUT` refuses setting a place
+live that isn't, under the bar or while Teams replies are off, naming its `status` field,
+like `chats[0].status`, in the words of
+[Practicing in a place before going live](#practicing-in-a-place-before-going-live), and
+changing nothing. `GET /api/standin/evals` gives the runs of the places' eval cases, newest
+first (`{"runs": [...]}`, each as `standin/eval-runs.jsonl` keeps it, with `at_ms` and
+`shown`), and `GET` and `PUT /api/standin` give and change `go_live`, refusing a value out of
+range with its field, like `go_live.share_passed`
+([#1845](https://github.com/mcbelton/proofkin/issues/1845)).
 
 The Stand-in dialog's **Where it listens** tab sets them all (see
 [The Where it listens tab](#the-where-it-listens-tab)).
@@ -1006,8 +1155,10 @@ Each command below follows `proofkin standin`:
 | `limits --per-asker-per-day N --chat-cooldown <duration>` | Sets the limits (5 replies per asker per day and a 10-minute cooldown per chat by default). They can't be turned off. | [#826](https://github.com/mcbelton/proofkin/issues/826) |
 | `topic add <name> --about "<what it covers>" --knowledge <topics> [--skills a,b] [--mcp server=tool1,tool2] [--mode answer\|take-message] [--expert "<name>"] [--post-at N] [--draft-at N] [--fresh-days D] [--tone professional\|friendly\|brief] [--style "<note>"]` | Adds a topic, or replaces the one of that name: what it covers, the knowledge base topics it answers from, its skills, its MCP tools named one by one, its mode (`answer` by default), who knows it (see [A topic's expert](#a-topics-expert)), its thresholds and freshness (see [The thresholds](#the-thresholds)), and the tone of its replies with a style note (see [Tone](#tone)). It refuses knowledge, skills and MCP servers the profile doesn't have, and `workiq`. Whatever the mode, it also refuses knowledge holding Microsoft 365 content with labels `labels` doesn't allow, naming the knowledge base topic and those labels, or content without label information, and knowledge it can't read, saying why. Replacing a topic keeps its sources, and the knowledge they keep (see [A topic's sources](#a-topics-sources)). | [#827](https://github.com/mcbelton/proofkin/issues/827), [#1846](https://github.com/mcbelton/proofkin/issues/1846), [#2036](https://github.com/mcbelton/proofkin/issues/2036), [#1843](https://github.com/mcbelton/proofkin/issues/1843), [#2038](https://github.com/mcbelton/proofkin/issues/2038) |
 | `topic set <name> [--post-at N] [--draft-at N] [--fresh-days D] [--tone professional\|friendly\|brief\|default] [--style "<note>"]`, `topic set <name> --default` | Changes a topic's thresholds and freshness, or the tone and style note of its replies, keeping the rest of it: only what it is given changes, `--default` goes back to post at 80, draft at 50 and fresh for 180 days, and `--tone default --style ""` takes its tone and note off. It refuses a topic the stand-in doesn't have, a threshold over 100, a draft-at above its post-at (the default standing in for one the topic doesn't set), a freshness outside 1 to 3,650 days, and a style note of more than one line or 300 characters, changing nothing. | [#2036](https://github.com/mcbelton/proofkin/issues/2036), [#2038](https://github.com/mcbelton/proofkin/issues/2038) |
-| `place list` | Lists the chats, teams and channels the owner listed, each with how it listens, what it answers from, its tone and its reactions, unless as by default, then what reactions do. | [#2038](https://github.com/mcbelton/proofkin/issues/2038) |
-| `place set --chat <chat>\|--team <team> [--channel <channel>] [--tone professional\|friendly\|brief\|default] [--style "<note>"] [--reactions off\|suggest\|react\|default]` | Sets how the stand-in writes its replies in a listed chat, team or watched channel, by its name in any case or its ID, and what it does with the reaction it picks for a question there that mentions the owner (see [Reactions](#reactions)): only what it is given changes. `default` leaves none of its own: a channel then takes its team's. `--reactions react` also tries reactions again after Work IQ refused one. | [#2038](https://github.com/mcbelton/proofkin/issues/2038) |
+| `place list` | Lists the chats, teams and channels the owner listed, each with how it listens, what it answers from, its tone and its reactions, unless as by default, and its status, then what reactions do. Then the bar to go live, and each place's status and score; for one not live, whether it may go live or what it needs to, and for one a run sent back to practice, why (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)). | [#2038](https://github.com/mcbelton/proofkin/issues/2038), [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
+| `place set --chat <chat>\|--team <team> [--channel <channel>] [--tone professional\|friendly\|brief\|default] [--style "<note>"] [--reactions off\|suggest\|react\|default] [--status practice\|live\|paused]` | Sets how the stand-in writes its replies in a listed chat, team or watched channel, by its name in any case or its ID, what it does with the reaction it picks for a question there that mentions the owner (see [Reactions](#reactions)), and whether it practices, is live or is paused there: only what it is given changes. `default` leaves none of its own: a channel then takes its team's. `--reactions react` also tries reactions again after Work IQ refused one. `--status live` for a place that isn't live is going live: it is refused, saying what is missing, while Teams replies are off or the place's score is under the bar. | [#2038](https://github.com/mcbelton/proofkin/issues/2038), [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
+| `place evals [--json]` | Shows the runs of the places' eval cases after a topic changed, newest first: each with its ID, when, the place, the changed topics, how many passed and whether it sent the place back to practice, then each case, passed or failed, with what was expected and what the stand-in decided. | [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
+| `go-live [--least-graded N] [--share-passed PERCENT]` | Sets the bar a place's practice must meet before it goes live: the least number of its answers graded (1 to 1,000; 10 by default) and the least share of them graded good or with small edits (1 to 100 percent; 80 by default), which a live place's eval cases must also reach when they run again. A setting left out is kept. | [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
 | `topic remove` | Removes a topic. It also leaves each listed place whose pick named it, and `show` says which (see [What it answers from in each place](#what-it-answers-from-in-each-place)). Its sources' knowledge base topics stay in the knowledge base. | [#827](https://github.com/mcbelton/proofkin/issues/827), [#1842](https://github.com/mcbelton/proofkin/issues/1842) |
 | `topic list` | Lists the topics with their knowledge, skills, MCP tools, mode and expert, their thresholds (a `confidence` row) and freshness (a `fresh` row) when they set them, their sources (a `sources` row) when they have any, and a warning for each whose knowledge holds labels the stand-in doesn't allow or can't be read: it only takes messages. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `source add <topic> --file <path>\|--link <url>\|--search "<query>" [--from <sources>] [--weekly]` | Adds a source to a topic: a Markdown, text, PDF or Word file (at most 10 MB), a link to a web page or a GitHub file, fetched once, or a Microsoft 365 search, with `--from` where it looks (`all` by default). It is kept as a knowledge base topic of its own, private, that the topic answers from, and printed as `source list` shows it. `--weekly` reads a link or a search again each week. It refuses, keeping nothing, a topic the stand-in doesn't have, a topic with 20 sources already, `--weekly` for a file, a file it can't read, a link the [link rules](#a-topics-sources) refuse or that can't be fetched, a search that keeps nothing, and a search whose results have labels the stand-in doesn't allow or no label information, saying why. A search counts as a knowledge import on the profile's Work IQ budget. | [#1843](https://github.com/mcbelton/proofkin/issues/1843) |
@@ -1019,20 +1170,21 @@ Each command below follows `proofkin standin`:
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `ask --as "Name <email>" "<question>" [--json]` | Judges a question from that asker as if the stand-in were on and the owner away, says so, and shows the decision (as JSON with `--json`): with the model, the topic, the answer, its sources and the reasons, and for an answer, its confidence score with how each signal counted, the thresholds that applied (the topic's or the defaults: `ask` asks anywhere not listed) and a draft it would hold for the owner (`confidence`, `thresholds` and `draft` in the JSON). It keeps nothing and counts toward no limit. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829), [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
 | `model <model>\|default` | Sets the model that routes questions and answers them, which the profile must allow, or goes back to the profile's default model. | [#829](https://github.com/mcbelton/proofkin/issues/829) |
-| `queue` | Lists the questions waiting for the owner: the taken messages not marked done, for at most 90 days, each with where sending an answer posts it, and for one whose answer the stand-in held as a draft, the commands that send, edit or discard it. After them, the reactions the stand-in suggested for questions that mention the owner, each with why it fits. | [#830](https://github.com/mcbelton/proofkin/issues/830), [#2038](https://github.com/mcbelton/proofkin/issues/2038) |
+| `queue` | Lists the questions waiting for the owner: the taken messages not marked done, for at most 90 days, each with where sending an answer posts it, and for one whose answer the stand-in held as a draft, the commands that send, edit or discard it, and for an answer it would have given where it practices, that it would have answered and the command that grades it. After them, the reactions the stand-in suggested for questions that mention the owner, each with why it fits. | [#830](https://github.com/mcbelton/proofkin/issues/830), [#2038](https://github.com/mcbelton/proofkin/issues/2038), [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
+| `queue grade <id> good\|small-edits\|wrong [--text "<answer>"] [--note "<note>"] [--save-to <topic>]` | Grades an answer the stand-in would have given where it practices: `good`; `small-edits`, with `--text`, the answer as edited; or `wrong`, with an optional `--note`. `--save-to` also adds a good or edited answer, as edited, to the topic's knowledge as an FAQ entry. It posts nothing, makes the question an eval case of the place's topics, and marks it done. See [Practicing in a place before going live](#practicing-in-a-place-before-going-live). | [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
 | `queue done <id>` | Marks a waiting question done: it leaves the queue and stays in the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `queue dismiss <id>` | Dismisses the reaction the stand-in suggested for a question: it no longer waits, and stays in the log. | [#2038](https://github.com/mcbelton/proofkin/issues/2038) |
 | `queue answer <id> --text "<answer>" [--send] [--save-to <topic>]` | Answers a waiting question: `--send` posts the answer as the owner where it was asked (in the asker's Teams chat, quoting the question, or in a watched channel's thread), with no label; `--save-to` adds it to the topic's knowledge as an FAQ entry. Either marks it done. See [Answering from the queue](#answering-from-the-queue). | [#842](https://github.com/mcbelton/proofkin/issues/842) |
 | `queue send <id> [--text "<answer>"]`, `queue edit <id> --text "<answer>"`, `queue discard <id>` | For a question whose answer the stand-in held as a draft: `send` posts the draft as the stand-in's answer where it was asked, quoting the question, edited first with `--text`, and marks it done; `edit` changes it before it is sent; `discard` drops it, keeping the message taken. See [A draft for the owner](#a-draft-for-the-owner). | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
 | `log [--since <duration>]` | Shows the log, with `--since` only the questions asked within that time, each entry's model row with the model's calls and what they used, and an answer's confidence score and the thresholds that applied (see [7. What the log shows](#7-what-the-log-shows)). | [#830](https://github.com/mcbelton/proofkin/issues/830), [#1846](https://github.com/mcbelton/proofkin/issues/1846) |
-| `mark <id> right\|wrong\|clear` | Marks an answer the stand-in gave, or a draft the owner sent, right or wrong, or takes the mark off: the confidence score of the topic's next answers counts it (see [Marking answers right or wrong](#marking-answers-right-or-wrong)). | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
+| `mark <id> right\|wrong\|clear` | Marks an answer the stand-in gave, or a draft the owner sent, right or wrong, or takes the mark off: the confidence score of the topic's next answers counts it (see [Marking answers right or wrong](#marking-answers-right-or-wrong)). An answer it would have given where it practices is graded with `queue grade` instead. | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
 | `confidence-label on\|off` | Says, or stops saying, how sure the stand-in is in an answer's reply, in a word with its sources, never the score (on by default; see [The confidence label](#the-confidence-label)). | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
 | `calibrate <file> --as "Name <email>" [--json]` | Asks each labeled question of an evals file as `ask` does, keeping nothing, and prints each topic's precision in each band of its thresholds. It never changes them (see [Calibration](#calibration)). | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
 | `retention <duration>` | Sets how long the log is kept, in whole days from `1d` to `90d` (30 days by default). | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `agent <name>` | Sets the stand-in agent, whose active release must have passed the stand-in template's evals; `default` goes back to the built-in instructions. `show` names the agent and its release. Teams replies need one. | [#831](https://github.com/mcbelton/proofkin/issues/831) |
 | `status-message on\|off` | Sets the Teams status message while away, or stops setting it (off by default). | [#836](https://github.com/mcbelton/proofkin/issues/836) |
 | `teams replies on\|off [--yes]` | Turns replies in Teams on, after asking for confirmation (`--yes` gives it), or back off to the dry run. | [#838](https://github.com/mcbelton/proofkin/issues/838) |
-| `channel add <team> <channel> [--topics <topics>\|all]` | Watches a channel for @mentions of the owner. It looks the team up among the owner's teams and the channel among its channels through Work IQ (see [the Work IQ table](#microsoft-365-through-work-iq)), by their names in any case or their IDs, on the stand-in's own budget, and keeps their names and IDs. It refuses a team or channel it can't find, and a name two of them have, listing their IDs. It also checks who can read the channel, as the stand-in does before answering there (see [Who can read the reply](#who-can-read-the-reply)), and when people outside the organization can, or may, it says so and still adds the channel: "Questions there get only take-a-message replies: people outside your organization can read this channel (guests are among its members)." `--topics` names the stand-in's topics it answers from there, separated by commas and in any case, or `all`; it refuses a topic the stand-in doesn't have, listing those it has, before asking Work IQ. Without `--topics`, a new channel takes its team's topics, if its team is listed, else all of them, and one looked up again keeps its own (see [What it answers from in each place](#what-it-answers-from-in-each-place)). | [#839](https://github.com/mcbelton/proofkin/issues/839), [#1785](https://github.com/mcbelton/proofkin/issues/1785), [#1842](https://github.com/mcbelton/proofkin/issues/1842) |
+| `channel add <team> <channel> [--topics <topics>\|all]` | Watches a channel for @mentions of the owner. It looks the team up among the owner's teams and the channel among its channels through Work IQ (see [the Work IQ table](#microsoft-365-through-work-iq)), by their names in any case or their IDs, on the stand-in's own budget, and keeps their names and IDs. It refuses a team or channel it can't find, and a name two of them have, listing their IDs. It also checks who can read the channel, as the stand-in does before answering there (see [Who can read the reply](#who-can-read-the-reply)), and when people outside the organization can, or may, it says so and still adds the channel: "Questions there get only take-a-message replies: people outside your organization can read this channel (guests are among its members)." `--topics` names the stand-in's topics it answers from there, separated by commas and in any case, or `all`; it refuses a topic the stand-in doesn't have, listing those it has, before asking Work IQ. Without `--topics`, a new channel takes its team's topics, if its team is listed, else all of them, and one looked up again keeps its own (see [What it answers from in each place](#what-it-answers-from-in-each-place)). A new channel starts in practice, and one looked up again keeps its status (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)). | [#839](https://github.com/mcbelton/proofkin/issues/839), [#1785](https://github.com/mcbelton/proofkin/issues/1785), [#1842](https://github.com/mcbelton/proofkin/issues/1842), [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
 | `channel remove <team> <channel>` | Stops watching a channel, named by its names or IDs. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
 | `channel list` | Lists the watched channels with their IDs, and how each listens and what it answers from unless as by default. `show` lists them too. | [#839](https://github.com/mcbelton/proofkin/issues/839) |
 | `digest [--since <duration>]` | Shows the digest: of the away period so far, else of the last one; `--since` of that time. Each answer has its confidence score and the owner's mark. | [#840](https://github.com/mcbelton/proofkin/issues/840) |
@@ -1048,7 +1200,9 @@ try-it box judges a question like `standin ask`, or as if asked in a place the o
 for `queue done` and **Answer…** for `queue answer`
 ([#842](https://github.com/mcbelton/proofkin/issues/842)), and **Send**, **Edit…** and
 **Discard** for a draft's `queue send`, `edit` and `discard`
-([#2036](https://github.com/mcbelton/proofkin/issues/2036)), and the log, newest first and
+([#2036](https://github.com/mcbelton/proofkin/issues/2036)), and **Grade…** for an answer it
+would have given where it practices, as `queue grade`
+([#1845](https://github.com/mcbelton/proofkin/issues/1845)), and the log, newest first and
 filterable by kind
 ([#833](https://github.com/mcbelton/proofkin/issues/833)). Its dialog's tabs are described in
 [The Stand-in dialog](#the-stand-in-dialog).
@@ -1074,13 +1228,17 @@ and its fields, two to a row where the dialog is wide:
   (what it does with a question, Who knows it) and **Confidence** (Post at, Draft at, Fresh
   for; see [The Topics tab's thresholds](#the-topics-tabs-thresholds)).
 - **Where it listens**: **Chats you haven't listed**, **Mention names** (as chips), **Places**
-  (each a compact row) and **Add a chat, team or channel**, a section of its own that folds
-  (see [The Where it listens tab](#the-where-it-listens-tab)); then **Last poll**.
+  (each a compact row, with its **Status** and score) and **Add a chat, team or channel**, a
+  section of its own that folds (see [The Where it listens tab](#the-where-it-listens-tab));
+  then **Last poll**.
 - **Who and limits**: **Never answers** (the subjects as chips, each with a button that removes
   it, after asking, and the field that adds one); **Who it answers** (with the people it answers
   or never replies to); **What it may share** (the sensitivity labels); **Urgent issues** (the
-  contact and their Teams user ID); **Limits**.
-- **Try it**: the question and its result side by side where the dialog is wide.
+  contact and their Teams user ID); **Limits**; **Going live** (Least graded answers, Share
+  passed, in percent; see
+  [Practicing in a place before going live](#practicing-in-a-place-before-going-live)).
+- **Try it**: the question and its result side by side where the dialog is wide; then **Eval
+  runs** (see [The Try it tab](#the-try-it-tab)).
 
 Each tab still saves on its own, what it saved before. The footer of General, Where it listens
 and Who and limits, with **Cancel** and **Save changes**, stays in view as the tab scrolls, and
@@ -1248,14 +1406,24 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
     (see [The thresholds](#the-thresholds)). Empty, the place has none of its own, and each
     field shows the default in its place: its topic's apply there, or the defaults, 80 and 50.
     The hint says that where both set one, the higher applies.
+  - **Status**: *Practice*, *Live* (*Go live* while the place isn't live) or *Paused* (see
+    [Practicing in a place before going live](#practicing-in-a-place-before-going-live)).
+    *Go live* can be picked only once the place's score meets the bar and Teams replies are
+    on. Under it, the place's score ("Score: 12 graded, 11 passed (91%)."), then "Live: it
+    posts its replies here.", "Paused: it reads nothing here.", "It meets the bar: pick Go
+    live, then save changes.", or what it needs to go live, in the server's words, with
+    "Teams replies on" among them while they are off. A place added and not saved yet says
+    it will practice there once saved; a channel not looked up yet shows its score once
+    `channel add` looks it up. A place a run sent back to Practice says why, with each case
+    that failed.
 
   A listed team stands for its channels not listed on their own. **Remove** takes one out.
   See [What it answers from in each place](#what-it-answers-from-in-each-place). Topic names
   and briefs are shown as text, and a name never breaks at its hyphen.
 - **Save changes** sends every setting whole in one `PUT /api/standin/listening`, each place
-  with its mode, when, topics, off-subject setting, brief and thresholds, or nothing when
+  with its mode, when, topics, off-subject setting, brief, thresholds and status, or nothing when
   nothing changed. A refused setting shows next to its field in the server's words (a place's
-  topics, off-subject setting, brief or thresholds next to that field; another error in a
+  topics, off-subject setting, brief, thresholds or status next to that field; another error in a
   listed chat, team or channel under the form), keeping what was typed and saving nothing.
   **Cancel** drops what wasn't saved.
 - **Add a chat, team or channel**, a section of its own that folds (open when the dialog opens
@@ -1265,7 +1433,7 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
   narrowed by part of a name (empty lists them all, the first pages of them). **Add** puts one
   in the list, listening *When I'm mentioned*, *While I'm away*, from all topics (a channel,
   its team's), with the default off-subject setting, no brief and no thresholds of its own,
-  until **Save changes**; one already there says *Listed*. Each channel **Show channels** lists
+  in Practice, until **Save changes**; one already there says *Listed*. Each channel **Show channels** lists
   is checked as the stand-in checks it before answering there (see
   [Who can read the reply](#who-can-read-the-reply)), on
   the same budget, all of the team's channels together: their kinds in one batched fetch, then
@@ -1412,6 +1580,19 @@ place's subject, `off_subject`: what the stand-in did, `stay-quiet` or `take-mes
 text it gives as `shown` has a `place` row, with the place's thresholds when it sets them, and
 a `subject` row ("off the place's subject: it stays quiet there: no reply, and it isn't
 queued"). `proofkin standin ask` has no place: it always asks as anywhere not listed.
+
+**Eval runs** ([#1845](https://github.com/mcbelton/proofkin/issues/1845)), a section under the
+result, lists the batch runs of the places' eval cases after a topic changed (see
+[Practicing in a place before going live](#practicing-in-a-place-before-going-live)), newest
+first, from `GET /api/standin/evals`: those of the place picked in **Where it's asked**, or of
+every place while it is *Anywhere you didn't list*. Each run shows the place; its ID, when it
+ran, the changed topics and the place's status then; how many passed against the share it
+needs to stay live ("7 of 10 passed (70%): it needs 80% to stay live."); "It was live and fell
+under that, so it went back to practice." when it sent the place back; and, folded under
+"Each of its 10 cases" ("Each of the latest 50 of its 120 cases" when the place had more than
+a run takes), each case, Passed or Failed, with the question, what the stand-in
+should decide, what it decided and why. With no run yet, it says the place's graded questions
+run again once a topic it answers from changes.
 
 #### Tone, reactions and the written reply
 
@@ -2461,6 +2642,8 @@ Kept, on the owner's machine only:
 | The Teams status message the stand-in set (`standin-status.json`): its own text, when it set it and its expiry; never the owner's presence or own message | Clearing it on return only if it is still the stand-in's own | Owner-only file in the owner's profile | Until it is cleared, or found changed or gone | The owner |
 | Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model, its calls by step and what they used, and the time; for an answer, its confidence score with how each signal counted and the thresholds that applied, a draft held for the owner with what they did with it, and the owner's right or wrong mark | Accountability for every decision, the digest, and the history signal of the topic's next scores | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner, some with the stand-in's draft answer | The owner answers them when back, or sends, edits or discards the draft | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
+| The eval cases (`standin/cases.jsonl`): for each answer the owner graded where the stand-in practices, the question as the log keeps it and its ID, when it was graded, the place, the topic, the decision expected, the gist of the answer as edited (one line, at most 120 characters, secrets redacted) or, for a wrong one, "Wrong" and the gist of the owner's note, if any, and the grade | A place's score for going live, and the runs that check, after a topic changes, that it still decides as graded | Owner-only file in the owner's profile | Until the owner removes it, even past the log's retention period, with no end (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)) | The owner |
+| The eval runs (`standin/eval-runs.jsonl`): for each run of a place's eval cases after a topic changed, when it ran, the changed topics, the place, its name and its status then, each case's ID, question, decision expected and made, the topic it was routed to and why it was decided so, how many passed against the share, how many cases the place had, and whether it sent the place back to Practice; for a place it sent back, why, in `standin.json` (`sent_back`): the run, its share passed and each failed case with its question | Showing the runs in Try it and `proofkin standin place evals`, and why a place went back to Practice | Owner-only file in the owner's profile; why a place went back, in `standin.json` | The last 500 runs: each new one past them drops the oldest. Why a place went back, until it goes live again | The owner |
 | A checkpoint per chat and channel: IDs and times only, and each watched channel's delta link; when polling started, when the away period started and when the owner came back | Finding new questions, and never reading in an away-only chat what was sent while the owner was back | The owner's profile | While the stand-in is on; deleted when it is turned off, or when the owner is back and it answers nowhere always | The owner |
 | The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, the chats and channels the polls read (IDs and kinds, never names) and when, and when the agent wasn't running when polls were due | Saying in `show`, the web UI and the digest when the stand-in last ran, where it read, and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the chats and channels read (at most 50) and the times it wasn't running (at most 100) for the log's retention period, also after the stand-in is turned off | The owner |
 | The digest's times (`standin-digest.json`): when the away period in progress started, the last one's start and end, when the last daily digest went, and the last digest's period and where it went (or the kind of failure); never a digest's text, which is built again from the log | Sending the digest once, and showing the last one | Owner-only file in the owner's profile | Until the next digest replaces it | The owner |
@@ -2472,9 +2655,9 @@ thread, in the agent's memory only, while it is decided; see
 [The thread as context](#the-thread-as-context)), the members of chats, channels and teams
 (only whether they are all in the organization, as above), anything from chats that didn't ask
 the owner something (except their checkpoint), and anything from `proofkin standin ask`,
-`proofkin standin calibrate` or the try-it box, including the
-[images](../README.md#attachments-in-a-message) attached to a try-it question, which go to the
-stand-in's model only.
+`proofkin standin calibrate` or the try-it box (except the eval runs that go through it, as
+above), including the [images](../README.md#attachments-in-a-message) attached to a try-it
+question, which go to the stand-in's model only.
 
 Nothing leaves the owner's machine except:
 

@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "STAND-PLACE-SCORE",
+      "area": "stand-in",
+      "claim": "A place's practice score (#1845) is how many of its answers the owner graded, each once, and the share that passed: those graded good or with small edits pass, wrong ones don't, and another place's grades don't count. The owner's grade decides: nothing measures the edit, and there is no word-count threshold.",
+      "tests": [
+        "lib::standin::going_live::the_score_counts_good_and_small_edits_as_passed_and_wrong_as_not"
+      ]
+    },
+    {
+      "id": "STAND-GO-LIVE",
+      "area": "stand-in",
+      "claim": "Going live in a place (#1845) needs its score to meet the bar kept with the stand-in's settings (go_live: at least 10 graded answers and 80% of them passed, by default) and Teams replies on. Under either part of the bar, or with Teams replies off, setting the place live is refused, saying what is missing, and nothing changes; once it meets the bar, it goes live and the other places stay as they are.",
+      "tests": [
+        "lib::standin::going_live::going_live_is_refused_under_the_bar_and_while_teams_replies_are_off"
+      ]
+    },
+    {
+      "id": "STAND-EVAL-RERUN",
+      "area": "stand-in",
+      "claim": "When one of the stand-in's topics changes (#1845), the eval cases of each place that uses it run again through Try it as a batch, and each run's results are kept in standin/eval-runs.jsonl. A live place whose cases pass under the bar's share goes back to practice, keeping why: the run, its share passed and the cases that failed. Another live place that doesn't use the topic isn't run and stays live; the first look counts no topic as changed, and nothing runs again until a topic changes again.",
+      "tests": [
+        "lib::standin::going_live::a_topic_change_that_fails_the_cases_sends_a_live_place_back_to_practice"
+      ]
+    },
+    {
+      "id": "STAND-EVAL-RERUN-MODEL-DOWN",
+      "area": "stand-in",
+      "claim": "When the model fails or doesn't answer in time on a place's eval cases after a topic changed (#1845), the place has no run and a live one isn't sent back to practice, since an outage says nothing of its answers; the topic still counts as changed, so the place's cases run at the next look.",
+      "tests": [
+        "lib::standin::going_live::a_model_failure_in_the_rerun_sends_no_live_place_back_and_runs_again_later"
+      ]
+    }
+  ]
+}

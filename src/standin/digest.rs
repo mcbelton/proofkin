@@ -253,6 +253,8 @@ pub struct Item {
     pub topic: Option<String>,
     pub sources: Vec<Source>,
     pub dry_run: bool,
+    /// Whether it was asked where the stand-in practices, so its reply wasn't posted.
+    pub practice: bool,
     pub confidence: Option<Confidence>,
     pub mark: Option<Mark>,
     /// Whether a draft of the answer waits for the owner.
@@ -274,6 +276,7 @@ impl Item {
             topic: entry.topic.as_deref().map(notice::clean),
             sources: entry.sources.clone(),
             dry_run: matches!(entry.posting, Some(Posting::DryRun)),
+            practice: matches!(entry.posting, Some(Posting::Practice)),
             confidence: entry.confidence.clone(),
             mark: entry.mark,
             draft_held: entry.draft.as_ref().is_some_and(Draft::held),
@@ -323,6 +326,9 @@ impl Item {
         if self.dry_run {
             text.push_str("    not posted: a dry run, as Teams replies are off\n");
         }
+        if self.practice {
+            text.push_str("    not posted: the stand-in practices where it was asked\n");
+        }
         text
     }
 
@@ -335,6 +341,7 @@ impl Item {
             "topic": self.topic,
             "sources": self.sources,
             "dry_run": self.dry_run,
+            "practice": self.practice,
             "confidence": self.confidence,
             "mark": self.mark,
             "draft_held": self.draft_held,

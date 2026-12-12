@@ -79,6 +79,7 @@ pub mod confidence;
 pub mod conversations;
 pub mod digest;
 pub mod drafts;
+pub mod going_live;
 mod judging;
 pub mod listening;
 pub mod log;
@@ -86,6 +87,7 @@ mod missing;
 pub mod peers;
 pub mod places;
 pub mod polls;
+pub mod practice;
 pub mod reactions;
 mod responding;
 mod settings;
@@ -110,7 +112,7 @@ use responding::indented;
 pub use responding::{
     AgentRelease, Answerer, Asking, INSTRUCTIONS, MODEL_TIMEOUT, TEMPLATE, Trial, agent_release,
 };
-pub use settings::{Audience, Away, Escalation, Limits, parse_cooldown, parse_retention};
+pub use settings::{Audience, Away, Escalation, GoLive, Limits, parse_cooldown, parse_retention};
 use settings::{duration_secs, person};
 pub use text::plain_text;
 use text::{WEB_URL, cut, escape_text, invisible, one_line, plain_text_with_links, web_url};
@@ -135,6 +137,14 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 30;
 /// The longest retention a profile may set, in days: as long as a taken message may wait in
 /// the queue (see [`log::QUEUE_DAYS`]).
 pub const MAX_RETENTION_DAYS: u32 = log::QUEUE_DAYS;
+/// The least number of a place's answers the owner must have graded before the stand-in goes
+/// live there, when the profile sets none (see [`GoLive`]).
+pub const DEFAULT_LEAST_GRADED: u32 = 10;
+/// The most graded answers a profile may ask for before going live.
+pub const MAX_LEAST_GRADED: u32 = 1000;
+/// The least share of a place's graded answers that passed, in percent, before the stand-in
+/// goes live there and to stay live, when the profile sets none (see [`GoLive`]).
+pub const DEFAULT_SHARE_PASSED: u8 = 80;
 /// Suffix added to labels that don't already end with `(AI)`.
 pub const AI_SUFFIX: &str = " (AI)";
 /// Names no topic may have: topic routing sends a question to `never` (a never-answer
@@ -285,6 +295,16 @@ pub struct StandIn {
     /// reactions where a place reacts automatically (see [`reactions`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions_refused: Option<i64>,
+    /// The bar a place's practice must meet before the stand-in goes live there, and its eval
+    /// cases to stay live, as the owner set it with `proofkin standin go-live` (see
+    /// [`GoLive`] and [`going_live`]).
+    #[serde(default, skip_serializing_if = "GoLive::is_unset")]
+    pub go_live: GoLive,
+    /// The live places a run of their eval cases sent back to practice, each with why: the
+    /// run, its share passed and the cases that failed (see [`going_live::SentBack`]); a
+    /// place's goes when it goes live again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_back: Vec<going_live::SentBack>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -952,6 +972,7 @@ impl StandIn {
             ("audience", self.audience.describe()),
             ("escalation", escalation),
             ("limits", self.limits.describe()),
+            ("go live", self.go_live.describe()),
             ("agent", self.describe_agent(profile)),
             ("model", model),
             ("retention", self.describe_retention()),

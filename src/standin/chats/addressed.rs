@@ -138,16 +138,18 @@ mod tests {
         message, utc,
     };
     use super::*;
-    use crate::standin::listening::{ChatType, ListenedChat};
+    use crate::standin::listening::{ChatType, ListenedChat, PlaceStatus};
     use crate::standin::{Decision, Owner, StandIn};
 
-    /// The group chat `id`, listed as "Release chat", listening in `mode`, `when`.
+    /// The group chat `id`, listed as "Release chat", listening in `mode`, `when`, and live
+    /// there: it posts its replies while Teams replies are on.
     fn listed(id: &str, mode: Mode, when: When) -> ListenedChat {
         ListenedChat {
             id: id.to_owned(),
             name: "Release chat".to_owned(),
             mode,
             when,
+            status: Some(PlaceStatus::Live),
             ..ListenedChat::default()
         }
     }
