@@ -381,8 +381,9 @@ function repoConnectText(label, text, hint) {
     el("span", { class: "muted small", id: "repo-connect-text-hint", text: hint }));
 }
 
-/** What the OK sends with the shown stage: the checks kept, as edited, or the text; or why it
- * can't be sent. */
+/** What the OK sends with the shown stage: the checks kept, as edited, or the text; the starter
+ * pipeline as it was shown (its YAML, and whether it was on the branch already: the agent adds
+ * it only as it was read); or why it can't be sent. */
 function repoConnectAnswer(id) {
   if (id === "checks") {
     const checks = {};
@@ -400,6 +401,8 @@ function repoConnectAnswer(id) {
     if (!text) return { error: `Write the ${id}, or skip this stage.` };
     return { text };
   }
+  const starter = repoConnect.found?.detail?.starter;
+  if (id === "ci" && starter?.may) return { text: starter.yaml, committed: starter.committed };
   return {};
 }
 

@@ -14,7 +14,9 @@
 //!   `{url, workers, squad?, folder?, provider?}`: what the stage found (`found`: its `lines`,
 //!   the `ask` to confirm, or null when there is nothing to change, and its `detail`). With
 //!   `"confirm": true` it makes its change (`done`): the checks stage saves `checks` (`name`
-//!   to command), and the skill and plan stages save `text` if given, else what they found.
+//!   to command), the skill and plan stages save `text` if given, else what they found, and
+//!   the CI stage adds the starter pipeline on Azure Repos only as it showed it: `text` its
+//!   YAML and `committed` whether it was on the branch already (it refuses them changed).
 
 use std::collections::BTreeMap;
 
@@ -96,6 +98,9 @@ struct StageBody {
     checks: Option<BTreeMap<String, String>>,
     #[serde(default)]
     text: Option<String>,
+    /// The CI stage showed the starter pipeline's YAML on the branch already.
+    #[serde(default)]
+    committed: Option<bool>,
     /// The provider whose model runs the checks stage's task and drafts the skill.
     #[serde(default)]
     provider: Option<Provider>,
@@ -123,6 +128,7 @@ pub(super) async fn stage(
         let answer = Answer {
             checks: body.checks,
             text: body.text,
+            committed: body.committed,
         };
         let done = connector
             .apply(stage, &body.request, &answer)

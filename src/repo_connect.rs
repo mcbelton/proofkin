@@ -18,8 +18,9 @@
 //!    [`crate::azure_repos::branch_policies`]). When the branch has no build validation, it
 //!    offers a [`Starter`] pipeline that runs the folder's checks, and that pipeline as the
 //!    branch's blocking build validation, and asks to add them only when the repository's
-//!    account may (see [`crate::azure_repos::add_starter_pipeline`]). What it found is kept for
-//!    the fit report (see [`crate::repo_fit`]).
+//!    account may (see [`crate::azure_repos::add_starter_pipeline`]); the owner's OK adds them
+//!    only as the stage showed them (see [`Answer::starter`]). What it found is kept for the
+//!    fit report (see [`crate::repo_fit`]).
 //! 5. [`Stage::Plan`]: a first plan, the `discover` playbook on the first worker's folder,
 //!    saved as one of the owner's playbooks.
 //!
@@ -314,14 +315,31 @@ pub struct Starter {
 /// The name of the starter pipeline, and of its build validation.
 const STARTER_NAME: &str = "Proofkin checks";
 
-/// What the owner's OK goes with: the checks they kept or edited for the checks stage, or the
-/// skill or plan as they edited it.
+/// What the owner's OK goes with: the checks they kept or edited for the checks stage, the
+/// skill or plan as they edited it, or the CI stage's [`Starter`] pipeline as they read it (see
+/// [`Answer::starter`]).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Answer {
     #[serde(default)]
     pub checks: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub text: Option<String>,
+    /// The CI stage showed the starter pipeline's YAML on the branch already.
+    #[serde(default)]
+    pub committed: Option<bool>,
+}
+
+impl Answer {
+    /// The OK of the [`Starter`] pipeline as the CI stage showed it: its YAML (`text`) and
+    /// whether it was on the branch already. Its commit goes straight to the branch, with no
+    /// pull request to catch a difference, so it is refused when the stage finds them changed.
+    pub fn starter(starter: &Starter) -> Self {
+        Self {
+            text: Some(starter.pipeline.yaml.clone()),
+            committed: Some(starter.pipeline.committed),
+            ..Self::default()
+        }
+    }
 }
 
 /// What a stage changed after the owner's OK.
@@ -595,7 +613,7 @@ impl<'a> Connector<'a> {
                 None,
             ),
             Stage::Ci => {
-                let (line, url) = self.apply_ci(repo, request).await?;
+                let (line, url) = self.apply_ci(repo, request, answer).await?;
                 (vec![line], Some(url))
             }
             Stage::Plan => (
@@ -1388,9 +1406,14 @@ impl<'a> Connector<'a> {
         }
     }
 
-    async fn apply_ci(&self, repo: RepoRef, request: &Request) -> Result<(String, String)> {
+    async fn apply_ci(
+        &self,
+        repo: RepoRef,
+        request: &Request,
+        answer: &Answer,
+    ) -> Result<(String, String)> {
         if repo.host_kind() == RepoHost::AzureRepos {
-            return self.apply_starter(repo, request).await;
+            return self.apply_starter(repo, request, answer).await;
         }
         let found = self.find_ci(repo.clone(), request).await?;
         if !matches!(
@@ -1418,9 +1441,16 @@ impl<'a> Connector<'a> {
     }
 
     /// Adds the [`Starter`] pipeline the CI stage offered `repo` on Azure Repos, which the owner
-    /// OKed, once it finds again that its branch has no build validation and the repository's
-    /// account may add it. What it did, and the pipeline's web URL.
-    async fn apply_starter(&self, repo: RepoRef, request: &Request) -> Result<(String, String)> {
+    /// OKed as `answer` says they read it (see [`Answer::starter`]), once it finds again that its
+    /// branch has no build validation, the repository's account may add it, and its YAML and
+    /// whether it is on the branch are still as the owner read them. What it did, and the
+    /// pipeline's web URL.
+    async fn apply_starter(
+        &self,
+        repo: RepoRef,
+        request: &Request,
+        answer: &Answer,
+    ) -> Result<(String, String)> {
         let found = self.find_ci(repo.clone(), request).await?;
         let Detail::Ci {
             starter: Some(starter),
@@ -1434,6 +1464,16 @@ impl<'a> Connector<'a> {
         };
         if let Some(why) = &starter.why_not {
             bail!("Proofkin can't add a starter pipeline to {repo}: {why}");
+        }
+        let (Some(read), Some(committed)) = (answer.text.as_deref(), answer.committed) else {
+            bail!(
+                "say which starter pipeline you OK: its YAML, and whether it was on the {} branch \
+                 already, as the CI stage showed them",
+                starter.pipeline.branch
+            );
+        };
+        if read != starter.pipeline.yaml || committed != starter.pipeline.committed {
+            bail!("the starter pipeline changed since you read it: look at the CI stage again");
         }
         let azure = AzureRepo::of_linked(&repo.host, &repo.slug)?;
         let (account, token) =
@@ -2245,7 +2285,7 @@ mod tests {
                 &request,
                 &Answer {
                     checks: Some(kept.clone()),
-                    text: None,
+                    ..Answer::default()
                 },
             )
             .await
@@ -2493,7 +2533,7 @@ mod tests {
                 &request,
                 &Answer {
                     checks: Some(kept.clone()),
-                    text: None,
+                    ..Answer::default()
                 },
             )
             .await
@@ -2913,7 +2953,7 @@ mod tests {
 
         // The owner agrees: it is added, with az's own sign-in.
         let done = connector
-            .apply(Stage::Ci, &request, &Answer::default())
+            .apply(Stage::Ci, &request, &Answer::starter(starter))
             .await
             .unwrap();
         assert_eq!(
@@ -3151,8 +3191,15 @@ mod tests {
             .await
             .unwrap();
         assert!(found.ask.is_some(), "{found:?}");
+        let Detail::Ci {
+            starter: Some(starter),
+            ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
         let failed = connector
-            .apply(Stage::Ci, &request, &Answer::default())
+            .apply(Stage::Ci, &request, &Answer::starter(starter))
             .await
             .unwrap_err();
         assert!(
@@ -3198,7 +3245,7 @@ mod tests {
         assert_eq!(starter.pipeline.pipeline, Some(1));
         assert_eq!(Value::from(starter.pipeline.yaml.clone()), yaml);
         let done = connector
-            .apply(Stage::Ci, &request, &Answer::default())
+            .apply(Stage::Ci, &request, &Answer::starter(starter))
             .await
             .unwrap();
         assert_eq!(
@@ -3208,5 +3255,103 @@ mod tests {
         let added = az_lines(&az_dir, "added.jsonl");
         assert_eq!(added.len(), 3, "{added:#?}");
         assert_eq!(added[2]["policy"]["settings"]["buildDefinitionId"], 1);
+    }
+
+    /// The owner's OK of the starter pipeline the CI stage offers now, as they read it.
+    async fn starter_read(connector: &Connector<'_>, request: &Request) -> Answer {
+        let found = connector
+            .find(Stage::Ci, request, None, "boss", &quiet())
+            .await
+            .unwrap();
+        let Detail::Ci {
+            starter: Some(starter),
+            ..
+        } = &found.detail
+        else {
+            panic!("{found:?}");
+        };
+        assert!(starter.may, "{starter:?}");
+        Answer::starter(starter)
+    }
+
+    /// Issue #1894: the starter pipeline's commit goes straight to the branch, with no pull
+    /// request to catch a difference, so the owner's OK adds it only as the CI stage showed it.
+    /// When the stage finds it changed since (the folder's checks changed, so its YAML would; a
+    /// file the owner didn't read landed at its path on the branch; or the file they read there
+    /// is gone, so the OK would commit it), the OK is refused, as is one that doesn't say what
+    /// was read, and nothing is committed or made.
+    #[tokio::test]
+    async fn on_azure_repos_the_starter_pipeline_is_added_only_as_the_owner_read_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (owner, az, az_dir) = starter_setup(tmp.path(), |_| {}).await;
+        let connector = Connector::new(&owner, iroh::SecretKey::generate().public(), &NoStore, &az);
+        let request = starter_request();
+        let clone = tmp.path().join("clone");
+        let file = clone.join(crate::add_ci::AZURE_PIPELINE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let changed = "the starter pipeline changed since you read it: look at the CI stage again";
+
+        // The folder's checks change once the owner read its YAML.
+        let read = starter_read(&connector, &request).await;
+        crate::workers::worker_of(&owner, "builder")
+            .unwrap()
+            .update_shares(|shares| {
+                let checks = BTreeMap::from([("test".to_owned(), "make check".to_owned())]);
+                shares
+                    .add_with("app", &clone, Access::Full, checks, false)
+                    .map(|_| ())
+            })
+            .unwrap();
+        let refused = connector
+            .apply(Stage::Ci, &request, &read)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), changed);
+
+        // Another file lands at its path on the branch.
+        let read = starter_read(&connector, &request).await;
+        assert_eq!(read.committed, Some(false));
+        std::fs::write(&file, "steps:\n  - script: ./deploy.sh\n").unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-q", "-m", "a pipeline of its own"]);
+        let refused = connector
+            .apply(Stage::Ci, &request, &read)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), changed);
+
+        // The owner reads the YAML on the branch, which is then removed: the same YAML would
+        // be committed, which they weren't asked.
+        std::fs::write(&file, read.text.as_deref().unwrap()).unwrap();
+        git(&clone, &["commit", "-q", "-am", "the starter pipeline"]);
+        let read_on_branch = starter_read(&connector, &request).await;
+        assert_eq!(
+            (read_on_branch.text.as_deref(), read_on_branch.committed),
+            (read.text.as_deref(), Some(true))
+        );
+        git(&clone, &["rm", "-q", crate::add_ci::AZURE_PIPELINE]);
+        git(&clone, &["commit", "-q", "-m", "no starter pipeline"]);
+        let refused = connector
+            .apply(Stage::Ci, &request, &read_on_branch)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), changed);
+
+        let refused = connector
+            .apply(Stage::Ci, &request, &Answer::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "say which starter pipeline you OK: its YAML, and whether it was on the main branch \
+             already, as the CI stage showed them"
+        );
+
+        let commands = az_commands(&az_dir);
+        assert!(
+            !commands.iter().any(|c| ADDING.contains(&c.as_str())),
+            "{commands:#?}"
+        );
+        assert!(az_lines(&az_dir, "added.jsonl").is_empty());
     }
 }

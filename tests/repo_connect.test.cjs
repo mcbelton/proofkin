@@ -421,7 +421,9 @@ function agent(r) {
   answer = (r) => (r.body?.confirm ? new Promise((resolve) => { added = () => resolve(agree(r)); }) : agree(r));
   const adding = fire(ok, "click");
   await tick();
-  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["POST /api/repo-connect/ci", { ...azureRequest, confirm: true }]]);
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [["POST /api/repo-connect/ci", {
+    ...azureRequest, confirm: true, text: "# Added by Proofkin\ntrigger: none\n", committed: false,
+  }]], "the OK sends the YAML it showed, and whether it was on the branch: it is added only as it was read");
   assert.equal(ok.textContent, "Adding…");
   assert.equal(ok.disabled, true);
   assert.equal(skip.disabled, true);

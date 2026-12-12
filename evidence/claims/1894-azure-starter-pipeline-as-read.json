@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-CONNECT-STARTER-PIPELINE-AS-READ",
+      "area": "azure repos",
+      "claim": "On Azure Repos, Connect a repository adds the starter pipeline only as its CI stage showed it, as its commit goes straight to the branch with no pull request to catch a difference: the web UI's OK sends the YAML shown (text) and whether it was on the branch already (committed). When the stage finds them changed by the OK (the folder's checks changed, so its YAML would; another file landed at its path on the branch; or the file read there is gone, so the OK would commit it), or the OK doesn't say what was read, it is refused, saying to look at the CI stage again, and nothing is committed or made. Tested against a fake az.",
+      "tests": [
+        "lib::repo_connect::on_azure_repos_the_starter_pipeline_is_added_only_as_the_owner_read_it",
+        "ui::connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for"
+      ]
+    }
+  ]
+}
