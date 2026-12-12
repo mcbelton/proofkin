@@ -1,0 +1,210 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-MEMORY-1",
+      "area": "chat conversations",
+      "claim": "Each conversation's working memory is kept in chats/<id>/memory.json (#2065), written whole and atomically, and reads back as it was saved: its revision, the last message it covers, and each typed item (goal, decision, fact, open_question, entity, instruction or step) with its text, its sources (turn-log message ids), the memory's revision that last changed it, its status (active, resolved or forgotten), whether it is pinned, and its confidence. Each save raises the memory's revision and the revision of the items it changes.",
+      "tests": [
+        "lib::chats::memory::a_working_memory_reads_back_as_it_was_committed"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-2",
+      "area": "chat conversations",
+      "claim": "Reading a working memory never fails (#2065): a missing memory.json is reported as missing, and one cut short, not JSON, or holding what a save never writes (such as a confidence out of its range, or an item id past the count of items added) is reported as corrupt, saying why. A patch isn't saved over a corrupt memory, which is left as it was.",
+      "tests": [
+        "lib::chats::memory::a_missing_or_corrupt_working_memory_is_told_apart_and_never_fails"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-3",
+      "area": "chat conversations",
+      "claim": "A working memory patch is saved only while the memory is still at the revision it was made from (#2065): one made from an out-of-date revision is refused and nothing is saved, and made again from the current revision it is saved, raising the revision.",
+      "tests": [
+        "lib::chats::memory::a_patch_from_an_out_of_date_revision_is_refused"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-4",
+      "area": "chat conversations",
+      "claim": "The working memory's faithfulness check (#2065) drops each item a patch adds or changes that the messages it cites don't support, as the judge model it is given says, that cites no message, or that cites a message the turn log doesn't have, and counts each with why; the supported items are kept and only they are saved.",
+      "tests": [
+        "lib::chats::memory::the_faithfulness_check_drops_unsupported_items_and_keeps_supported_ones"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-6",
+      "area": "chat conversations",
+      "claim": "The working memory's faithfulness check (#2065) weighs each change of a patch on the memory as the changes it kept before it leave it, so the patch it keeps is saved whole: a resolve is weighed with the text an earlier update gave the item, a second resolve of the same item is dropped, and an item the judge model can't weigh is dropped.",
+      "tests": [
+        "lib::chats::memory::the_faithfulness_check_keeps_only_changes_the_patch_can_make_together"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-5",
+      "area": "chat conversations",
+      "claim": "The working memory's size limit is the owner's chat setting memory_chars (#2065): 2,000 characters unless set, from 500 to 20,000; a value out of that range is refused, and null sets it back to the default.",
+      "tests": [
+        "lib::chats::memory::the_working_memory_limit_is_a_setting_within_its_range"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-7",
+      "area": "chat conversations",
+      "claim": "A question's context carries a conversation's working memory filtered for its responder (#2065 Done when 5): a peer's pack never holds an item drawn from another responder's Microsoft 365 turn (Work IQ's, or another peer's holding Microsoft 365 content), while that responder's own pack does, and this agent's model, whose label policy allows them all, gets every item.",
+      "tests": [
+        "lib::chats::context::a_peer_never_gets_a_memory_item_drawn_from_another_responders_microsoft_365_turn"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-8",
+      "area": "chat conversations",
+      "claim": "A working memory item goes to a responder only if it may see every message the item cites (#2065 Done when 5): one citing a single hidden message among visible ones is left out, as is one citing a message the turn log no longer has, for every responder, and a forgotten one; a pinned item goes as a pinned item and a resolved one in the summary marked resolved.",
+      "tests": [
+        "lib::chats::context::a_memory_item_citing_one_hidden_message_among_visible_ones_is_left_out"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-9",
+      "area": "chat conversations",
+      "claim": "A pack built while the working memory lags behind the turn log (#2065 Done when 2) holds the latest revision saved in memory.json, not an earlier one, in the summary's place, then, word for word, the turns after the last message it covers; the turns it covers are withheld as summarized. Without a memory the pack is as phase 2 builds it.",
+      "tests": [
+        "lib::chats::context::a_pack_built_while_the_memory_lags_holds_its_saved_revision_and_the_newer_turns_verbatim"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-10",
+      "area": "chat conversations",
+      "claim": "A question to Microsoft 365 asked in a kept conversation (#2065 Done when 5 and 2) carries, on the path it takes, only the working memory's items drawn from that responder's own turns, never one drawn from a peer's Microsoft 365 turn, then its turns after those the memory covers, word for word, within its budget.",
+      "tests": [
+        "lib::workiq::conversation::work_iq_resumed_with_a_memory_gets_only_its_own_items_then_its_newer_turns_verbatim"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-11",
+      "area": "chat conversations",
+      "claim": "A working memory larger than a question's budget leaves the pack within that budget (#2065): its summary goes whole or not at all; left out for room, the turns it covers go whole in its place, and with room for it, the turns after it go word for word.",
+      "tests": [
+        "lib::chats::context::a_working_memory_larger_than_the_budget_leaves_the_pack_within_it"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-12",
+      "area": "chat conversations",
+      "claim": "Once an answer is kept and shown, its conversation's working memory update is queued and the answer never waits for it (#2065 Done when 2): an answer from a peer's agent is kept while the update is held, then the update runs on this agent's own executor with the light model the chat settings name (read-only, a question only), never as a task sent to the peer, saves the memory and records its metrics. Without a light model named, no update runs. While an update is held, the next answers are kept and nothing is saved until it ends.",
+      "tests": [
+        "lib::ui::chat_memory::an_answer_is_kept_while_its_memory_update_runs_held_on_this_agent",
+        "lib::chats::memory::update::answers_are_kept_while_an_update_is_held_and_the_update_saves_after"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-13",
+      "area": "chat conversations",
+      "claim": "Only one working memory update runs per conversation at a time (#2065 Done when 2): the turns that arrive while one runs are handled together in one more pass, so a burst of five turns makes one pass sent all five, and however answers and queuing interleave, the light model is never asked for one conversation twice at once and no save finds the memory moved on.",
+      "tests": [
+        "lib::chats::memory::update::a_burst_of_turns_during_an_update_makes_one_more_pass",
+        "lib::chats::memory::update::two_updates_of_one_conversation_never_overlap"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-14",
+      "area": "chat conversations",
+      "claim": "A working memory update's patch is saved only while the memory is still at the revision the update read (#2065 Done when 2): a save made after another save moved the memory on is refused, and the update starts again from the new revision, which the light model is then sent, and is saved over it; its record says it was redone.",
+      "tests": [
+        "lib::chats::memory::update::a_save_from_an_out_of_date_revision_is_refused_and_the_update_redone"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-15",
+      "area": "chat conversations",
+      "claim": "The light model that updates the working memory is never sent a message its label policy forbids (#2065 Done when 6), in a patch prompt or an item it weighs: the turn's messages are recorded as left out of the memory with the labels that kept them out, in the memory and the update's record; the faithfulness check drops an item citing one before it is weighed; when the policy is narrowed later, the next update drops the items already drawn from a message it now forbids, and its record names them; their text stays in the turn log unchanged and local search finds it.",
+      "tests": [
+        "lib::chats::memory::update::a_message_the_light_models_label_policy_forbids_never_reaches_it_and_is_marked",
+        "lib::chats::memory::update::an_item_drawn_from_a_message_a_narrowed_label_policy_forbids_is_dropped"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-16",
+      "area": "chat conversations",
+      "claim": "Each working memory update records locally, beside the memory in memory-updates.jsonl and never for a peer (#2065 Done when 7), the summary lag when it started (the turns answered after the last message the memory covered, and how long since the first of them), how long the update took, and each faithfulness rejection with why; an update with nothing to do records nothing.",
+      "tests": [
+        "lib::chats::memory::update::each_update_records_its_lag_time_and_faithfulness_rejections"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-17",
+      "area": "chat conversations",
+      "claim": "The light model that updates the working memory is the owner's chat setting memory_model (#2065): one of this agent's providers, a model's name and optionally the sensitivity labels it may get (unset: every label, as this agent's model); a bad model name, an unknown provider, a blank label or any other field, such as a peer, is refused, and null turns updates off.",
+      "tests": [
+        "lib::chats::memory::update::the_light_model_is_named_in_the_chat_settings"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-18",
+      "area": "chat conversations",
+      "claim": "A working memory save that would put it over its size limit (#2065 Done when 4) first merges the resolved items of each kind that aren't pinned into one, citing every message they cited, so a responder that can't see one of them no longer gets it; still over, it drops the items worth least (resolved before active, then the least sure, then the least recently changed), never a pinned one, and keeps every pinned item even when they alone are over the limit. An update over the owner's limit is saved within it, and its record names the items dropped for room.",
+      "tests": [
+        "lib::chats::memory::over_its_limit_a_save_merges_resolved_items_drops_the_least_worth_and_keeps_pinned_ones",
+        "lib::chats::memory::update::an_update_over_the_size_limit_is_saved_within_it_and_records_what_it_dropped"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-19",
+      "area": "chat conversations",
+      "claim": "A conversation's working memory is rebuilt from its turn log (#2065 Done when 4), from the first turn, 20 turns a prompt, under the same label rule and faithfulness check as an update, and its record says why: on the 50th turn answered since its last rebuild (the 49th is taken in by an update), when the owner edits a message (the rebuild reads it as edited), when memory.json is missing, and when it is corrupt.",
+      "tests": [
+        "lib::chats::memory::update::the_50th_turn_since_the_last_rebuild_starts_a_rebuild",
+        "lib::chats::memory::update::an_edit_starts_a_rebuild_that_reads_the_message_as_edited",
+        "lib::chats::memory::update::a_missing_or_corrupt_memory_file_starts_a_rebuild"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-20",
+      "area": "chat conversations",
+      "claim": "When the owner deletes a message (#2065 Done when 4), each working memory item citing it goes at once, pinned or not, and no question's context holds one; the rebuild that follows never sends the message to the light model and leaves no item citing it, keeping the pinned items whose cited messages remain. The message keeps its id and place with nothing it said, and search no longer finds it.",
+      "tests": [
+        "lib::chats::memory::update::after_a_delete_no_memory_item_or_pack_cites_the_deleted_message"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-21",
+      "area": "chat conversations",
+      "claim": "The chat keeps answering while a working memory rebuild runs (#2065 Done when 4): with the rebuild held by the light model, a question is answered and kept, its context is packed and its update queued without waiting; nothing is saved until the rebuild ends, and the answer kept meanwhile is taken in by one more pass after it, never beside it.",
+      "tests": [
+        "lib::chats::memory::update::the_chat_keeps_answering_while_a_rebuild_runs"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-22",
+      "area": "chat conversations",
+      "claim": "The owner can edit a question or private message of theirs and delete any message of a kept conversation (#2065): the turn log is written whole, the message keeping its id and place so the images of later messages stay theirs, and later messages are appended after it as before. A deleted message keeps none of its text or images and goes in no responder's turns; an answer can't be edited, a message can't be edited to say nothing, and a message is deleted once.",
+      "tests": [
+        "lib::chats::an_edited_or_deleted_message_keeps_its_place_and_the_turn_log_goes_on_after_it"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-23",
+      "area": "chat conversations",
+      "claim": "An edit or delete by the owner while the first rebuild of a working memory not saved yet runs (#2065 Done when 4) marks the memory, so that rebuild, made from the messages as they were, isn't saved: it is made again from the turn log as it is now, reading the question as edited, sending nothing of the message deleted and leaving no item citing it.",
+      "tests": [
+        "lib::chats::memory::update::an_edit_or_delete_during_the_first_rebuild_makes_it_again_from_the_log_as_it_is"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-24",
+      "area": "chat conversations",
+      "claim": "A working memory rebuild never drops a pinned item on the light model's word alone (#2065 Done when 4): a rebuild the owner's changes didn't start keeps the pinned items unweighed; once the owner edits a message a pinned item cites, the item is weighed again and dropped only when the message no longer supports it, and when it can't be weighed the rebuild fails instead of dropping it.",
+      "tests": [
+        "lib::chats::memory::update::a_rebuild_drops_a_pinned_item_only_when_an_edited_message_no_longer_supports_it"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-25",
+      "area": "chat conversations",
+      "claim": "A turn the light model's label policy kept out of the working memory is in none of its items (#2065 Done when 2 and 6), so a responder that may see it, such as this agent's model with every label, gets it and the turns after it word for word, never withheld as summarized; the summary stands only for the turns before it. A responder that may not see it gets the summary over every turn the memory covers.",
+      "tests": [
+        "lib::chats::context::a_turn_the_memory_left_out_goes_whole_to_a_responder_that_may_see_it"
+      ]
+    }
+  ]
+}

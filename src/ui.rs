@@ -45,6 +45,7 @@ mod attach;
 mod capacity;
 mod chat;
 mod chat_actions;
+mod chat_memory;
 mod chat_tools;
 mod chats;
 mod checks;
@@ -2076,6 +2077,11 @@ async fn start_inner(
         .route(
             "/api/chat/conversations/{id}/archive",
             post(chats::set_archived),
+        )
+        // The owner edits or deletes a message (#2065): its working memory is rebuilt after.
+        .route(
+            "/api/chat/conversations/{id}/messages/{message}",
+            post(chats::edit_message).delete(chats::delete_message),
         )
         .route(
             "/api/chat/conversations/{id}/messages/{message}/images/{at}",

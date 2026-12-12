@@ -102,7 +102,12 @@ fn whole_lines(file: &mut File, len: u64) -> Result<u64> {
 /// Appends `receipt`'s line to the receipts at `path`, making the file (owner-only) when there
 /// is none. A torn last line is cut off first; nothing before it is written.
 pub fn append(path: &Path, receipt: &Receipt) -> Result<()> {
-    let mut line = serde_json::to_vec(receipt)?;
+    append_line(path, receipt)
+}
+
+/// Appends `value`'s line to the append-only JSON lines file at `path`, as [`append`] does.
+pub(super) fn append_line<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -133,6 +138,11 @@ pub fn append(path: &Path, receipt: &Receipt) -> Result<()> {
 /// can't be read was torn while it was written: it is left out. Any other line that can't be
 /// read is refused: the file was changed otherwise than by appending to it.
 pub fn read(path: &Path) -> Result<Vec<Receipt>> {
+    read_lines(path)
+}
+
+/// Reads the append-only JSON lines file at `path`, oldest first, as [`read`] does.
+pub(super) fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

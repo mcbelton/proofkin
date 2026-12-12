@@ -27,7 +27,8 @@ use super::{
 };
 use crate::agent::{MAX_PRIVATE_CHAT_PEERS, PrivateChat};
 use crate::chat_context;
-use crate::chats::context::{Budget, Extras, Pack, Responder};
+use crate::chats::context::{Budget, Extras, Pack, Recalled, Responder};
+use crate::chats::memory::{Loaded, Memory};
 use crate::chats::receipts::Receipt;
 use crate::llm::Provider;
 use crate::workiq::client::{Progress as WorkIqProgress, ProgressSink};
@@ -453,7 +454,10 @@ pub(super) async fn ask(
     };
     let carries = responder.is_none_or(|peer| app.agent.follow_ups_carry_turns(&peer));
     let pack = match &going_on {
-        Some(conversation) if carries => context_of(conversation, &to, &body.prompt, budget),
+        Some(conversation) if carries => {
+            let memory = memory_of(&app, &conversation.id);
+            context_of(conversation, &to, &body.prompt, budget, memory.as_ref())
+        }
         Some(conversation) => conversation.pack_without_turns(&to, body.prompt.trim(), budget),
         None => crate::chats::context::pack(
             &Default::default(),
@@ -568,14 +572,29 @@ fn context_budget(
 }
 
 /// What `responder` gets for `question` asked in `conversation`: the context engine's pack,
-/// within `budget` (see [`context_budget`]).
+/// within `budget` (see [`context_budget`]), with the conversation's working memory as last
+/// saved (#2065), filtered for that responder.
 fn context_of(
     conversation: &crate::chats::Conversation,
     responder: &Responder<'_>,
     question: &str,
     budget: Budget,
+    memory: Option<&Memory>,
 ) -> Pack {
-    conversation.pack(responder, question.trim(), budget, &Extras::default())
+    conversation.pack_remembering(responder, question.trim(), budget, memory)
+}
+
+/// Conversation `id`'s working memory as last saved (#2065); none when it has none, or when it
+/// can't be read, which is logged: the question goes on without it.
+fn memory_of(app: &AppState, id: &str) -> Option<Memory> {
+    match crate::chats::Conversations::of(&app.info.profile).memory(id) {
+        Loaded::Kept(memory) => Some(memory),
+        Loaded::Missing => None,
+        Loaded::Corrupt { why } => {
+            eprintln!("the working memory is left out of a question's context: {why}");
+            None
+        }
+    }
 }
 
 /// How long a new ask waits for the one before it to end, as when it was just stopped.
@@ -648,8 +667,14 @@ async fn ask_workiq(
         .as_ref()
         .map(|c| c.seen_by(&responder))
         .unwrap_or_default();
-    let mut thread =
-        Conversation::resume(&holder, account, agent.as_deref(), &seen, budget).map_err(failed)?;
+    let recalled = going_on
+        .as_ref()
+        .and_then(|c| memory_of(app, &c.id))
+        .map(|memory| Recalled::of(&memory, &seen))
+        .unwrap_or_default();
+    let mut thread = Conversation::resume(&holder, account, agent.as_deref(), &seen, budget)
+        .map_err(failed)?
+        .recalling(recalled);
     let receipt = Receipt::of(&thread.pack(), &prompt, &[]);
     let answer_id = crate::chats::new_message_id(u64::try_from(now_ms()).unwrap_or(u64::MAX));
     if going_on.is_none() {
@@ -854,7 +879,13 @@ mod tests {
         )];
         let budget = context_budget(window, cap, &attached);
         assert!(budget.tokens + 7_000 <= whole.tokens, "{budget:?}");
-        let pack = context_of(&kept, &Responder::Peer { key: &peer }, "Next?", budget);
+        let pack = context_of(
+            &kept,
+            &Responder::Peer { key: &peer },
+            "Next?",
+            budget,
+            None,
+        );
         assert_eq!(pack.rung, context::Rung::LeftOut);
         let prompt = crate::attachments::with_prompt(&pack.prompt, &attached);
         let tokens = (prompt.chars().count() as u64).div_ceil(4);

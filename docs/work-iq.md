@@ -713,9 +713,12 @@ API): each **Ask an agent** conversation, with Microsoft 365 Copilot or a Work I
 with this agent or a peer's agent, and each private chat with peers. Each is an owner-only
 folder in `<profile>/chats` (0600 files, in 0700 folders on Unix), under the folder's lock
 (`src/chats.rs` and `src/chats/`, on `src/shelves.rs`, the store lead sessions use): its
-title, responder and state in `meta.json`, written atomically; its messages in the
-append-only turn log `turns.jsonl`, a line each with its SHA-256; and its asks' receipts in
-the append-only `receipts.jsonl` ([#2064](https://github.com/mcbelton/proofkin/issues/2064)).
+title, responder and state in `meta.json`, written atomically; its messages in the turn log
+`turns.jsonl`, a line each with its SHA-256, appended to and written whole again, atomically,
+only when the owner edits or deletes a message; its asks' receipts in the append-only
+`receipts.jsonl` ([#2064](https://github.com/mcbelton/proofkin/issues/2064)); and its working
+memory in `memory.json`, with its updates' records in the append-only `memory-updates.jsonl`
+([#2065](https://github.com/mcbelton/proofkin/issues/2065)).
 A conversation kept before as one JSON file moves to its folder with its first new message.
 The terminal's `/ask-m365` conversation is still kept only while the agent runs.
 
@@ -768,6 +771,22 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   budget's and each part's tokens, and how far down the context-full ladder it went; never a
   message's text. It goes with its conversation, and only the owner's web UI session reads it
   (see [Receipts](chat-context.md#receipts)).
+- **A working memory made on the owner's agent.** Each conversation keeps short, typed items
+  (goals, decisions, facts, open questions, entities, instructions, steps), each citing the
+  messages it is drawn from, within a size limit (2,000 characters unless the owner sets
+  `memory_chars` from 500 to 20,000; a pinned item is never dropped). After each answer is
+  shown, never holding it up, it is updated, and rebuilt from the turn log every 50 turns, on
+  the owner's edit or delete of a message, or when its file is missing or corrupt. Updates
+  and rebuilds run only on this agent, with the light model the owner names
+  (`memory_model`): never on a peer, never on Work IQ, and not at all with none named. That
+  model is never sent a message its label policy forbids: such a message is left out of the
+  memory, and no item may cite it. Each item is checked against the messages it cites and
+  dropped when they don't support it. A question's context carries only the items each of
+  whose cited messages its responder may see, so a peer never gets an item drawn from Work
+  IQ's turns or another responder's Microsoft 365 answer. Deleting a message drops each item
+  citing it at once. Each update's lag, time and rejections are recorded in the
+  conversation's folder, by ids, never a message's text, and never sent anywhere (see
+  [A conversation's working memory](chat-memory.md)).
 - **Only for the owner.** Only the owner's web UI session lists, reads, searches or changes
   conversations (`/api/chat/conversations`, `/api/chat/archive`, `/api/chat/search`,
   `/api/chat/settings`): without it they answer 401, to an agent connected over MCP or A2A

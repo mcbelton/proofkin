@@ -9,7 +9,7 @@ use super::audit::{CallContext, Purpose};
 use super::client::ProgressSink;
 use super::content::{Section, answer_for_owner};
 use super::context::client_for_profile;
-use crate::chats::context::{self, Budget, Extras, Left, Pack, Seen, Turn, Voice};
+use crate::chats::context::{self, Budget, Left, Pack, Recalled, Seen, Turn, Voice};
 use crate::profile::{Profile, WorkIqAccount};
 use crate::redact::redact;
 
@@ -22,6 +22,8 @@ pub struct Conversation {
     turns: Vec<Kept>,
     /// The turns of its kept conversation withheld from Work IQ, with why.
     withheld: Vec<Left>,
+    /// What Work IQ may see of its kept conversation's working memory (#2065).
+    recalled: Recalled,
     budget: Budget,
 }
 
@@ -62,6 +64,7 @@ impl Conversation {
             agent: agent.map(str::to_owned),
             turns: Vec::new(),
             withheld: Vec::new(),
+            recalled: Recalled::default(),
             budget,
         })
     }
@@ -91,6 +94,14 @@ impl Conversation {
             .collect();
         conversation.withheld = seen.withheld.clone();
         Ok(conversation)
+    }
+
+    /// It, with `recalled`, its kept conversation's working memory as Work IQ may see it (see
+    /// [`Recalled::of`]): its items go in the context in the summary's place, and the turns
+    /// after those it covers whole.
+    pub fn recalling(mut self, recalled: Recalled) -> Self {
+        self.recalled = recalled;
+        self
     }
 
     pub fn agent_id(&self) -> Option<&str> {
@@ -149,7 +160,13 @@ impl Conversation {
                 .collect(),
             withheld: self.withheld.clone(),
         };
-        context::pack(&seen, Voice::WorkIq, None, self.budget, &Extras::default())
+        context::pack(
+            &seen,
+            Voice::WorkIq,
+            None,
+            self.budget,
+            &self.recalled.extras(),
+        )
     }
 
     fn context(&self) -> Option<String> {
@@ -259,5 +276,102 @@ mod tests {
         let peer = iroh::SecretKey::generate().public().to_string();
         let refused = Conversation::resume(&profile, account(), Some(&peer), &seen, budget);
         assert!(refused.is_err(), "a peer isn't a Microsoft 365 responder");
+    }
+
+    /// #2065 Done when 5 and 2, on the path a question to Microsoft 365 takes: resumed from a
+    /// kept conversation with its working memory, Work IQ gets the memory's items drawn from
+    /// its own turns, never one drawn from a peer's Microsoft 365 turn, then its turns after
+    /// those the memory covers, word for word, within its budget.
+    #[test]
+    fn work_iq_resumed_with_a_memory_gets_only_its_own_items_then_its_newer_turns_verbatim() {
+        use crate::chats::context::{Part, Recalled, Responder};
+        use crate::chats::memory::{Covers, Item, Kind, Memory, Status};
+        use crate::chats::{Conversations, Message, With};
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let store = Conversations::in_dir(home.path().join("chats"), home.path().join("a.jsonl"));
+        let asked = |target: &str| With::Ask {
+            target: target.to_owned(),
+            name: "a responder".to_owned(),
+        };
+        let peer = "1".repeat(64);
+        let (mut c, _) = store.start(asked("workiq"), 1, |_| false).unwrap();
+        let id = c.id.clone();
+        let latest = "The launch team, on *Friday*:\n  `see the plan`.";
+        let turns = [
+            ("workiq", "What moved?", "The launch moved to May."),
+            (
+                peer.as_str(),
+                "Any budget news?",
+                "The board's budget mail.",
+            ),
+            ("workiq", "Who moved it?", latest),
+        ];
+        for (task, (by, question, answer)) in (1..).zip(turns) {
+            let question = Message::question(question, task, task * 10);
+            store.ask(&id, asked(by), question, &[]).unwrap().unwrap();
+            let answer = Message::answer(by, answer, task, task * 10 + 1);
+            let answer = if by == "workiq" {
+                answer.for_account("acct".to_owned())
+            } else {
+                answer.holding_m365(true)
+            };
+            c = store.answered(&id, answer).unwrap().unwrap().0;
+        }
+        // The memory covers turns 1 and 2 (messages 0 to 3), one item drawn from each.
+        let item = |n: u64, text: &str, cited: [usize; 2]| Item {
+            id: format!("i{n}"),
+            kind: Kind::Fact,
+            text: text.to_owned(),
+            sources: cited.iter().map(|&at| c.messages[at].id.clone()).collect(),
+            revision: 1,
+            status: Status::Active,
+            pinned: false,
+            confidence: 0.9,
+        };
+        let memory = Memory {
+            revision: 1,
+            covers: Some(Covers {
+                id: c.messages[3].id.clone(),
+                seq: c.messages[3].seq,
+            }),
+            added: 2,
+            items: vec![
+                item(1, "The launch is on May 4.", [0, 1]),
+                item(2, "The board budget is two million.", [2, 3]),
+            ],
+            ..Memory::default()
+        };
+
+        let responder = Responder::WorkIq {
+            target: "workiq",
+            account: "acct",
+        };
+        let seen = c.seen_by(&responder);
+        let budget = Budget::of(None, context::DEFAULT_CAP);
+        let thread = Conversation::resume(&profile, account(), None, &seen, budget)
+            .unwrap()
+            .recalling(Recalled::of(&memory, &seen));
+        let pack = thread.pack();
+        let context = &pack.prompt;
+        assert!(
+            context.contains("- Fact: The launch is on May 4."),
+            "{context}"
+        );
+        for hidden in ["board budget", "budget mail", "Any budget news?"] {
+            assert!(!context.contains(hidden), "{hidden:?} went: {context}");
+        }
+        assert!(!context.contains("What moved?"), "summarized: {context}");
+        let whole = format!(
+            "Turn 2. Question: Who moved it?\nAnswer: {}",
+            crate::boundary::wrap("workiq:ask", latest)
+        );
+        assert!(context.contains(&whole), "{whole:?}: {context}");
+        let parts: Vec<_> = pack.used.iter().map(|used| used.part).collect();
+        assert_eq!(parts, [Part::Summary, Part::Turn]);
+        assert_eq!(pack.used[0].ids, ["i1"]);
+        assert_eq!(pack.rung, Rung::Summarized);
+        assert!(pack.tokens <= budget.tokens, "{}", pack.tokens);
     }
 }

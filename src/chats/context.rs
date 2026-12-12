@@ -14,6 +14,9 @@
 //! - **The pack** ([`pack`]) goes in stable-prefix order: the rule for external content,
 //!   pinned items, the summary of earlier turns, excerpts, the latest turns, then the
 //!   question. Each turn counts as its messages' stored tokens ([`super::Message::tokens`]).
+//! - **The working memory** ([`Conversation::pack_remembering`], #2065) gives the pinned items
+//!   and the summary: only its items each of whose cited messages the responder may see
+//!   ([`Recalled`]), as last saved; the turns after those it covers go whole.
 //! - **When the context is full** it goes down a ladder ([`Rung`]): older turns a summary
 //!   covers go as the summary; older turns still go out for room; when not even the latest
 //!   turn fits whole, its answer is cut; when nothing fits, the question goes alone. Notes in
@@ -23,8 +26,11 @@
 //!   [`Pack::withheld`]), by the messages' ids and never their text. Each ask keeps that as
 //!   its answer's receipt (see [`super::receipts`]).
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
+use super::memory::Memory;
 use super::turn_log::estimate_tokens;
 use super::{Conversation, Message, Role, Withheld};
 use crate::boundary;
@@ -54,6 +60,8 @@ const MIN_CUT: u64 = 200;
 const EARLIER: &str = "## Earlier turns of this conversation";
 const QUESTION: &str = "## The new question";
 const ASK: &str = "If the new question needs them, ask for what you need.";
+/// What the summary says before the working memory's items.
+const RECALLED: &str = "Noted from the earlier turns of this conversation:";
 
 /// How many tokens the context of a question may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,22 +383,100 @@ pub struct Item<'a> {
     pub text: &'a str,
 }
 
-/// The summary of a conversation's older turns (phase 3).
+/// The summary of a conversation's older turns: what its working memory holds of them (see
+/// [`Recalled`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Summary<'a> {
-    pub id: &'a str,
+    /// The ids of what it holds: the working memory's items.
+    pub ids: &'a [String],
     pub text: &'a str,
     /// The place of the last message it covers.
     pub through: u64,
 }
 
-/// What a pack holds beside the turns. None of them are kept yet: the summary comes with
-/// phase 3 and excerpts with phase 4.
+/// What a pack holds beside the turns. Pinned items and the summary come from the working
+/// memory (see [`Recalled`]); excerpts come with phase 4.
 #[derive(Debug, Clone, Default)]
 pub struct Extras<'a> {
     pub pinned: Vec<Item<'a>>,
     pub summary: Option<Summary<'a>>,
     pub excerpts: Vec<Item<'a>>,
+}
+
+/// A conversation's working memory (see [`super::memory`]) as one responder may see it, ready
+/// for its pack: the items each of whose cited messages that responder may see, the others
+/// never. Its pinned items go as the pack's pinned items, the others as the summary of the
+/// turns it covers; the turns after them go whole. With no item the responder may see, it
+/// adds nothing, and the pack is as it is without a memory.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Recalled {
+    /// Its pinned items: each one's id, and what it says.
+    pinned: Vec<(String, String)>,
+    /// The ids of the items the summary holds.
+    ids: Vec<String>,
+    summary: String,
+    /// The place of the last message the memory covers.
+    through: u64,
+}
+
+impl Recalled {
+    /// `memory` as a responder that may see `seen` sees it (see [`Memory::seen_by`]): a
+    /// message is visible to it only in one of the turns it may see, so never one the turn log
+    /// no longer has. The summary covers the turns up to the last message the memory covers,
+    /// but never a turn the memory left out (see [`Memory::left_out`]) that the responder may
+    /// see: no item holds it, so it and the turns after it go whole.
+    pub fn of(memory: &Memory, seen: &Seen<'_>) -> Self {
+        let Some(covers) = &memory.covers else {
+            return Self::default();
+        };
+        let visible: HashSet<&str> = seen
+            .turns
+            .iter()
+            .flat_map(|turn| turn.ids)
+            .filter(|id| !id.is_empty())
+            .collect();
+        let through = seen
+            .turns
+            .iter()
+            .take_while(|turn| turn.seq <= covers.seq)
+            .find(|turn| turn.ids.iter().any(|id| memory.leaves_out(id)))
+            .map_or(covers.seq, |turn| turn.seq.saturating_sub(1));
+        let mut recalled = Self {
+            through,
+            ..Self::default()
+        };
+        let mut lines = Vec::new();
+        for item in memory.seen_by(|id| visible.contains(id)) {
+            let said = item.said();
+            if item.pinned {
+                recalled.pinned.push((item.id.clone(), said));
+            } else {
+                recalled.ids.push(item.id.clone());
+                lines.push(format!("- {said}"));
+            }
+        }
+        if !lines.is_empty() {
+            recalled.summary = format!("{RECALLED}\n{}", lines.join("\n"));
+        }
+        recalled
+    }
+
+    /// What it adds to a pack.
+    pub fn extras(&self) -> Extras<'_> {
+        Extras {
+            pinned: self
+                .pinned
+                .iter()
+                .map(|(id, text)| Item { id, text })
+                .collect(),
+            summary: (!self.ids.is_empty()).then_some(Summary {
+                ids: &self.ids,
+                text: &self.summary,
+                through: self.through,
+            }),
+            excerpts: Vec::new(),
+        }
+    }
 }
 
 /// A question's context, packed.
@@ -414,17 +500,20 @@ pub struct Pack {
 
 impl Conversation {
     /// What `responder` may see of it, decided per message: each turn (a question with the
-    /// answer it got; never one that got only word of why none came), oldest first, and
-    /// those withheld from it, with why.
+    /// answer it got; never one that got only word of why none came, nor one whose question or
+    /// answer the owner deleted), oldest first, and those withheld from it, with why.
     pub fn seen_by<'a>(&'a self, responder: &Responder<'_>) -> Seen<'a> {
         let mut seen = Seen::default();
         for (at, answer) in self.messages.iter().enumerate() {
-            if answer.role != Role::Answer || answer.ended.is_some() {
+            if answer.role != Role::Answer || answer.ended.is_some() || answer.is_deleted() {
                 continue;
             }
             let Some((_, question)) = answer.task.and_then(|t| self.question_before(at, t)) else {
                 continue;
             };
+            if question.is_deleted() {
+                continue;
+            }
             match responder.sees(question, answer) {
                 Ok(()) => seen.turns.push(Turn::of(question, answer)),
                 Err(why) => seen.withheld.push(Left {
@@ -452,6 +541,28 @@ impl Conversation {
             Some(question),
             budget,
             extras,
+        )
+    }
+
+    /// The prompt `responder` gets for `question` asked in it, within `budget`, with its
+    /// working memory as last saved (#2065): the items it may see go as the pack's pinned
+    /// items and summary, then the turns it may see after those the memory covers, whole, as
+    /// room is left (see [`Recalled`]). Without a memory, as [`Conversation::pack`] packs it.
+    pub fn pack_remembering(
+        &self,
+        responder: &Responder<'_>,
+        question: &str,
+        budget: Budget,
+        memory: Option<&Memory>,
+    ) -> Pack {
+        let seen = self.seen_by(responder);
+        let recalled = memory.map_or_else(Recalled::default, |memory| Recalled::of(memory, &seen));
+        pack(
+            &seen,
+            responder.voice(),
+            Some(question),
+            budget,
+            &recalled.extras(),
         )
     }
 
@@ -525,21 +636,21 @@ pub fn pack(
         + estimate_tokens(voice.intro())
         + NOTES_ROOM;
     let mut room = budget.tokens.saturating_sub(asked + fixed);
-    let mut fits = |part: Part, id: &str, text: &str, room: &mut u64| {
+    let mut fits = |part: Part, ids: Vec<String>, text: &str, room: &mut u64| {
         let cost = estimate_tokens(text) + TURN_COST;
         let fits = cost <= *room;
         if fits {
             *room -= cost;
             used.push(Used {
                 part,
-                ids: ids(&[id]),
+                ids,
                 tokens: cost,
                 cut: false,
             });
         } else {
             withheld.push(Left {
                 part,
-                ids: ids(&[id]),
+                ids,
                 why: Why::Room,
             });
         }
@@ -548,15 +659,15 @@ pub fn pack(
     let pinned: Vec<&Item> = extras
         .pinned
         .iter()
-        .filter(|item| fits(Part::Pinned, item.id, item.text, &mut room))
+        .filter(|item| fits(Part::Pinned, ids(&[item.id]), item.text, &mut room))
         .collect();
     let summary = extras
         .summary
-        .filter(|summary| fits(Part::Summary, summary.id, summary.text, &mut room));
+        .filter(|summary| fits(Part::Summary, summary.ids.to_vec(), summary.text, &mut room));
     let excerpts: Vec<&Item> = extras
         .excerpts
         .iter()
-        .filter(|item| fits(Part::Excerpt, item.id, item.text, &mut room))
+        .filter(|item| fits(Part::Excerpt, ids(&[item.id]), item.text, &mut room))
         .collect();
     let left_items = withheld.len() - seen.withheld.len();
 
@@ -782,6 +893,7 @@ mod tests {
 
     use super::*;
     use crate::chats::With;
+    use crate::chats::memory::Status;
     use crate::models::{Offered, Window};
     use crate::workiq::content::Source;
 
@@ -1312,13 +1424,14 @@ mod tests {
         );
 
         // Summarized: the summary covers turns 1 and 2 (messages 0 to 3), in stable-prefix order.
+        let summary_ids = ["sum-1".to_owned()];
         let extras = Extras {
             pinned: vec![Item {
                 id: "pin-1",
                 text: "The launch is in May.",
             }],
             summary: Some(Summary {
-                id: "sum-1",
+                ids: &summary_ids,
                 text: "Turns 1 and 2: tabs.",
                 through: 3,
             }),
@@ -1425,9 +1538,10 @@ mod tests {
         assert!(c.ask(asked(&peer), Message::question("q-2?", 2, 20)));
         assert!(c.answered(Message::answer(&peer, "a-2", 2, 21)));
         assert!(c.answered(Message::answer(&peer, "a-1", 1, 22)));
+        let summary_ids = ["sum-1".to_owned()];
         let extras = Extras {
             summary: Some(Summary {
-                id: "sum-1",
+                ids: &summary_ids,
                 text: "q-2 got a-2.",
                 through: c.messages[2].seq,
             }),
@@ -1458,6 +1572,468 @@ mod tests {
             summarized,
             [vec![c.messages[1].id.clone(), c.messages[2].id.clone()]]
         );
+    }
+
+    /// A working memory saved once, covering `c`'s messages up to its message at `through`:
+    /// each of `items` a fact saying its text, citing the messages at its places (or, as
+    /// `None`, a message the turn log no longer has), with its status and pin.
+    fn remembered(
+        c: &Conversation,
+        through: usize,
+        items: &[(&str, &[Option<usize>], Status, bool)],
+    ) -> Memory {
+        use super::super::memory::{Covers, Item as Noted, Kind};
+        let items = items
+            .iter()
+            .zip(1..)
+            .map(|((text, cited, status, pinned), n)| Noted {
+                id: format!("i{n}"),
+                kind: Kind::Fact,
+                text: (*text).to_owned(),
+                sources: cited
+                    .iter()
+                    .map(|at| {
+                        at.map_or_else(|| "M-gone".to_owned(), |at| c.messages[at].id.clone())
+                    })
+                    .collect(),
+                revision: 1,
+                status: *status,
+                pinned: *pinned,
+                confidence: 0.9,
+            })
+            .collect::<Vec<_>>();
+        Memory {
+            revision: 1,
+            covers: Some(Covers {
+                id: c.messages[through].id.clone(),
+                seq: c.messages[through].seq,
+            }),
+            added: items.len() as u64,
+            items,
+            ..Memory::default()
+        }
+    }
+
+    /// The ids `pack` used for `part`, each part's in their order.
+    fn used_for(pack: &Pack, part: Part) -> Vec<String> {
+        pack.used
+            .iter()
+            .filter(|used| used.part == part)
+            .flat_map(|used| used.ids.clone())
+            .collect()
+    }
+
+    /// #2065 Done when 5, #2062 section 5: the working memory goes to each responder filtered
+    /// by phase 2's per-message audiences. A peer's pack never holds an item drawn from another
+    /// responder's Microsoft 365 turn (Work IQ's, or another peer's that held Microsoft 365
+    /// content), while that responder's own pack does; this agent's model, whose label policy
+    /// allows them all, gets every item.
+    #[test]
+    fn a_peer_never_gets_a_memory_item_drawn_from_another_responders_microsoft_365_turn() {
+        let (reader, builder) = ("1".repeat(64), "2".repeat(64));
+        let mut c = conversation();
+        let m365 = Message::answer("workiq", "The launch moved to May.", 1, 11)
+            .with_sources(&[source("General")], 0)
+            .for_account("acct".to_owned());
+        turn(&mut c, 1, "What moved?", m365);
+        let own = Message::answer(&reader, "Dear Sunrise, May works.", 2, 21);
+        turn(&mut c, 2, "Draft a reply", own);
+        let theirs =
+            Message::answer(&builder, "The board's budget mail.", 3, 31).holding_m365(true);
+        turn(&mut c, 3, "Any budget news?", theirs);
+        let active = Status::Active;
+        let memory = remembered(
+            &c,
+            5,
+            &[
+                (
+                    "Launch date: May 4, per the plan.",
+                    &[Some(0), Some(1)],
+                    active,
+                    false,
+                ),
+                (
+                    "The reply to Sunrise says May works.",
+                    &[Some(2), Some(3)],
+                    active,
+                    false,
+                ),
+                (
+                    "The board budget is two million.",
+                    &[Some(4), Some(5)],
+                    active,
+                    false,
+                ),
+            ],
+        );
+        let texts = [
+            "Launch date: May 4",
+            "The reply to Sunrise",
+            "The board budget is two million",
+        ];
+        let packed = |responder: &Responder<'_>| {
+            c.pack_remembering(responder, "Next?", roomy(), Some(&memory))
+        };
+        let holds = |pack: &Pack, only: &[usize]| {
+            for (at, text) in texts.iter().enumerate() {
+                assert_eq!(
+                    pack.prompt.contains(text),
+                    only.contains(&at),
+                    "{text:?}: {}",
+                    pack.prompt
+                );
+            }
+            let ids: Vec<String> = only.iter().map(|at| format!("i{}", at + 1)).collect();
+            assert_eq!(used_for(pack, Part::Summary), ids);
+        };
+
+        let to_reader = packed(&Responder::Peer { key: &reader });
+        holds(&to_reader, &[1]);
+        assert!(
+            to_reader
+                .prompt
+                .contains("## Summary of earlier turns\n\n<external_content source=\"chat:summary\">\nNoted from the earlier turns of this conversation:\n- Fact: The reply to Sunrise says May works.\n</external_content>"),
+            "{}",
+            to_reader.prompt
+        );
+        holds(&packed(&Responder::Peer { key: &builder }), &[2]);
+        let work_iq = Responder::WorkIq {
+            target: "workiq",
+            account: "acct",
+        };
+        holds(&packed(&work_iq), &[0]);
+        let local = Audience::Local;
+        holds(&packed(&Responder::Model { labels: &local }), &[0, 1, 2]);
+    }
+
+    /// #2065 Done when 5: an item goes to a responder only if it may see every message the item
+    /// cites. One citing a single hidden message among visible ones is left out, as is one
+    /// citing a message the turn log no longer has, which no one sees, and a forgotten one. A
+    /// pinned item goes as a pinned item, a resolved one in the summary as resolved.
+    #[test]
+    fn a_memory_item_citing_one_hidden_message_among_visible_ones_is_left_out() {
+        let (reader, builder) = ("1".repeat(64), "2".repeat(64));
+        let mut c = conversation();
+        let answer = |by: &str, text: &str, task: u64| Message::answer(by, text, task, task * 10);
+        turn(&mut c, 1, "Tabs?", answer(&reader, "Tabs break words.", 1));
+        turn(
+            &mut c,
+            2,
+            "Build?",
+            answer(&builder, "The build is green.", 2),
+        );
+        turn(&mut c, 3, "Spaces?", answer(&reader, "Spaces too.", 3));
+        let (active, resolved) = (Status::Active, Status::Resolved);
+        let mine = [Some(0), Some(1), Some(4), Some(5)];
+        let memory = remembered(
+            &c,
+            5,
+            &[
+                ("Tabs and spaces break words.", &mine, active, false),
+                (
+                    "Tabs break the green build.",
+                    &[Some(1), Some(3)],
+                    active,
+                    false,
+                ),
+                ("Tabs were in the old log.", &[Some(1), None], active, false),
+                ("Tabs were forgotten.", &[Some(0)], Status::Forgotten, false),
+                ("Spaces matter most.", &[Some(5)], active, true),
+                ("Do tabs break words?", &[Some(0), Some(1)], resolved, false),
+            ],
+        );
+
+        let to_reader = c.pack_remembering(
+            &Responder::Peer { key: &reader },
+            "Next?",
+            roomy(),
+            Some(&memory),
+        );
+        let prompt = &to_reader.prompt;
+        assert_eq!(used_for(&to_reader, Part::Summary), ["i1", "i6"]);
+        assert_eq!(used_for(&to_reader, Part::Pinned), ["i5"]);
+        for hidden in ["green build", "old log", "forgotten"] {
+            assert!(!prompt.contains(hidden), "{hidden:?} went: {prompt}");
+        }
+        assert!(
+            prompt.contains("<external_content source=\"chat:pinned\">\nFact: Spaces matter most."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("- Fact, resolved: Do tabs break words?"),
+            "{prompt}"
+        );
+
+        let to_builder = c.pack_remembering(
+            &Responder::Peer { key: &builder },
+            "Next?",
+            roomy(),
+            Some(&memory),
+        );
+        assert!(to_builder.used.iter().all(|used| used.part == Part::Turn));
+        assert!(!to_builder.prompt.contains("green build"));
+        let local = Audience::Local;
+        let to_model = c.pack_remembering(
+            &Responder::Model { labels: &local },
+            "Next?",
+            roomy(),
+            Some(&memory),
+        );
+        assert_eq!(used_for(&to_model, Part::Summary), ["i1", "i2", "i6"]);
+        assert!(!to_model.prompt.contains("old log"));
+    }
+
+    /// #2065 Done when 2 and 6: a turn the light model's label policy kept out of the working
+    /// memory is in no item, so a responder that may see it gets it word for word, not as
+    /// summarized: the summary covers only the turns before it, and it and the turns after it
+    /// go whole. A responder that may not see it gets the summary over all the turns it covers.
+    #[test]
+    fn a_turn_the_memory_left_out_goes_whole_to_a_responder_that_may_see_it() {
+        use super::super::memory::LeftOut;
+
+        let mut c = conversation();
+        let local = |text: &str, task: u64| Message::answer("local", text, task, task * 10 + 1);
+        turn(&mut c, 1, "Tabs?", local("Tabs break words.", 1));
+        let secret = Message::answer("workiq", "Board numbers: 42 million.", 2, 21)
+            .with_sources(&[source("Confidential")], 0)
+            .for_account("acct".to_owned());
+        turn(&mut c, 2, "The numbers?", secret);
+        turn(&mut c, 3, "Spaces?", local("Spaces too.", 3));
+        let active = Status::Active;
+        let mut memory = remembered(
+            &c,
+            5,
+            &[
+                ("Tabs break words.", &[Some(0), Some(1)], active, false),
+                (
+                    "Spaces break words too.",
+                    &[Some(4), Some(5)],
+                    active,
+                    false,
+                ),
+            ],
+        );
+        let why = Why::Labels {
+            labels: vec!["Confidential".to_owned()],
+        };
+        memory.left_out = [2, 3]
+            .map(|at| LeftOut {
+                id: c.messages[at].id.clone(),
+                why: why.clone(),
+            })
+            .to_vec();
+        let summarized = |pack: &Pack| -> Vec<Vec<String>> {
+            pack.withheld
+                .iter()
+                .filter(|left| left.why == Why::Summarized)
+                .map(|left| left.ids.clone())
+                .collect()
+        };
+        let ids = |at: [usize; 2]| at.map(|at| c.messages[at].id.clone()).to_vec();
+
+        let every = Audience::Local;
+        let to_model = Responder::Model { labels: &every };
+        let pack = c.pack_remembering(&to_model, "Next?", roomy(), Some(&memory));
+        assert_eq!(used_for(&pack, Part::Summary), ["i1", "i2"]);
+        assert_eq!(summarized(&pack), [ids([0, 1])]);
+        for whole in ["Board numbers: 42 million.", "Spaces too."] {
+            assert!(pack.prompt.contains(whole), "{whole:?}: {}", pack.prompt);
+        }
+        let parts: Vec<_> = pack.used.iter().map(|used| used.part).collect();
+        assert_eq!(parts, [Part::Summary, Part::Turn, Part::Turn]);
+
+        let narrow = Audience::peer(["General", "unlabeled"]);
+        let to_narrow = Responder::Model { labels: &narrow };
+        let pack = c.pack_remembering(&to_narrow, "Next?", roomy(), Some(&memory));
+        assert_eq!(summarized(&pack), [ids([0, 1]), ids([4, 5])]);
+        assert!(!pack.prompt.contains("42 million"), "{}", pack.prompt);
+        assert!(!pack.prompt.contains("Spaces too."), "{}", pack.prompt);
+    }
+
+    /// #2065 Done when 2: a pack built while the working memory lags behind the turn log holds
+    /// the latest revision saved in `memory.json` (not an earlier one) in the summary's place,
+    /// then, word for word, the turns after the last one it covers; the turns it covers go as
+    /// it. A conversation without a memory is packed as phase 2 packs it.
+    #[test]
+    fn a_pack_built_while_the_memory_lags_holds_its_saved_revision_and_the_newer_turns_verbatim() {
+        use super::super::memory::{self, Commit, Covers, Kind, Loaded, Op, Patch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::Conversations::in_dir(
+            dir.path().join("chats"),
+            dir.path().join("audit.jsonl"),
+        );
+        let peer = "9".repeat(64);
+        let (kept, _) = store.start(asked(&peer), 1, |_| false).unwrap();
+        let id = kept.id.clone();
+        let answers = [
+            "Tabs break words.",
+            "Spaces too.",
+            "Line one.\n  Indented `code`\tand a tab; <b>kept</b> as it was.",
+            "The latest answer: *as kept*, with its marks.",
+        ];
+        let mut c = kept;
+        for (task, answer) in (1..).zip(answers) {
+            let question = Message::question(&format!("q-{task}?"), task, task * 10);
+            store
+                .ask(&id, asked(&peer), question, &[])
+                .unwrap()
+                .unwrap();
+            let answer = Message::answer(&peer, answer, task, task * 10 + 1);
+            c = store.answered(&id, answer).unwrap().unwrap().0;
+        }
+        let to = Responder::Peer { key: &peer };
+        assert_eq!(store.memory(&id), Loaded::Missing);
+        assert_eq!(
+            c.pack_remembering(&to, "Next?", roomy(), None).prompt,
+            c.pack(&to, "Next?", roomy(), &Extras::default()).prompt,
+            "without a memory, as phase 2 packs it"
+        );
+
+        // Revision 1 covers turn 1; revision 2, the latest saved, turns 1 and 2.
+        let path = store.folder_of(&id).unwrap().unwrap().join(memory::MEMORY);
+        let ids = |at: &[usize]| -> Vec<String> {
+            at.iter().map(|&at| c.messages[at].id.clone()).collect()
+        };
+        let covers = |at: usize| Covers {
+            id: c.messages[at].id.clone(),
+            seq: c.messages[at].seq,
+        };
+        let first = Patch {
+            base: 0,
+            covers: covers(1),
+            ops: vec![Op::Add {
+                kind: Kind::Fact,
+                text: "Tabs break words.".to_owned(),
+                sources: ids(&[0, 1]),
+                confidence: 0.9,
+            }],
+        };
+        assert!(matches!(
+            memory::commit(&path, &first).unwrap(),
+            Commit::Saved(_)
+        ));
+        let second = Patch {
+            base: 1,
+            covers: covers(3),
+            ops: vec![Op::Update {
+                id: "i1".to_owned(),
+                kind: None,
+                text: Some("Tabs and spaces both break words.".to_owned()),
+                sources: ids(&[2, 3]),
+                confidence: None,
+            }],
+        };
+        assert!(matches!(
+            memory::commit(&path, &second).unwrap(),
+            Commit::Saved(_)
+        ));
+        let Loaded::Kept(saved) = store.memory(&id) else {
+            panic!("{:?}", store.memory(&id));
+        };
+        assert_eq!(saved.revision, 2);
+
+        let pack = c.pack_remembering(&to, "Next?", roomy(), Some(&saved));
+        let prompt = &pack.prompt;
+        assert_eq!(pack.rung, Rung::Summarized);
+        assert!(
+            prompt.contains("- Fact: Tabs and spaces both break words."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("- Fact: Tabs break words."), "{prompt}");
+        assert!(
+            !prompt.contains("q-1?") && !prompt.contains("q-2?"),
+            "{prompt}"
+        );
+        for (number, at) in [(3, 2), (4, 3)] {
+            assert_eq!(c.messages[2 * at + 1].text, answers[at], "kept as given");
+            let whole = format!(
+                "Turn {number}. Question: q-{number}?\nAnswer: {}",
+                boundary::wrap("chat:your-answer", answers[at])
+            );
+            assert!(prompt.contains(&whole), "{whole:?}: {prompt}");
+        }
+        assert!(
+            prompt.find("## Summary").unwrap() < prompt.find("Turn 3. Question").unwrap(),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Turns 1 to 2 were summarized above, not given whole."),
+            "{prompt}"
+        );
+        let parts: Vec<_> = pack.used.iter().map(|used| used.part).collect();
+        assert_eq!(parts, [Part::Summary, Part::Turn, Part::Turn]);
+        assert_eq!(used_for(&pack, Part::Summary), ["i1"]);
+        let summarized: Vec<_> = pack
+            .withheld
+            .iter()
+            .filter(|left| left.why == Why::Summarized)
+            .map(|left| left.ids.clone())
+            .collect();
+        assert_eq!(summarized, [ids(&[0, 1]), ids(&[2, 3])]);
+    }
+
+    /// #2065, within phase 2's budget: a working memory larger than a question's budget leaves
+    /// the pack within it. Its summary goes whole or not at all: left out for room, the turns it
+    /// covers go whole in its place; with room for it, the turns after it go word for word.
+    #[test]
+    fn a_working_memory_larger_than_the_budget_leaves_the_pack_within_it() {
+        let peer = "9".repeat(64);
+        let mut c = conversation();
+        for task in 1..=3 {
+            let answer = Message::answer(&peer, &format!("a-{task}"), task, task * 10 + 1);
+            turn(&mut c, task, &format!("q-{task}?"), answer);
+        }
+        let long = format!("{} end.", "Tabs break words. ".repeat(26));
+        let mine: &[Option<usize>] = &[Some(0), Some(1), Some(2), Some(3)];
+        let mut items = vec![("Spaces matter most.", mine, Status::Active, true)];
+        items.extend((0..40).map(|_| (long.as_str(), mine, Status::Active, false)));
+        let memory = remembered(&c, 3, &items);
+        let to = Responder::Peer { key: &peer };
+        let verbatim = |number: u64| {
+            format!(
+                "Turn {number}. Question: q-{number}?\nAnswer: {}",
+                boundary::wrap("chat:your-answer", &format!("a-{number}"))
+            )
+        };
+
+        let small = Budget::of(None, 2_000);
+        let pack = c.pack_remembering(&to, "Next?", small, Some(&memory));
+        assert!(
+            pack.tokens <= small.tokens,
+            "{} > {}",
+            pack.tokens,
+            small.tokens
+        );
+        assert!(
+            pack.withheld
+                .iter()
+                .any(|left| left.part == Part::Summary && left.why == Why::Room),
+            "{:?}",
+            pack.withheld
+        );
+        assert!(
+            !pack.prompt.contains("Tabs break words."),
+            "{}",
+            pack.prompt
+        );
+        assert_eq!(used_for(&pack, Part::Pinned), ["i1"]);
+        for number in 1..=3 {
+            assert!(pack.prompt.contains(&verbatim(number)), "{}", pack.prompt);
+        }
+
+        let roomy = roomy();
+        let pack = c.pack_remembering(&to, "Next?", roomy, Some(&memory));
+        assert!(
+            pack.tokens <= roomy.tokens,
+            "{} > {}",
+            pack.tokens,
+            roomy.tokens
+        );
+        assert_eq!(pack.rung, Rung::Summarized);
+        assert_eq!(used_for(&pack, Part::Summary).len(), 40);
+        assert!(pack.prompt.contains(&verbatim(3)), "{}", pack.prompt);
+        assert!(!pack.prompt.contains("q-1?"), "{}", pack.prompt);
     }
 
     /// #2064: the context of a 1,000-message conversation is built (who sees what, then the

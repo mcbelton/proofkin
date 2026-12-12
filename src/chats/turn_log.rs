@@ -2,7 +2,8 @@
 //! `turns.jsonl` of its folder (see [`super::folder`]). Each line is a message's JSON with the
 //! SHA-256 of that JSON as its last field (`"sha256"`), so a line a crash cut short while it was
 //! written is told apart: a last line whose checksum fails is dropped on read, and cut off before
-//! the next append. Adding messages appends their lines, and rewrites nothing.
+//! the next append. Adding messages appends their lines, and rewrites nothing; only the owner
+//! editing or deleting a message writes it whole again, atomically (see [`write_whole`]).
 //!
 //! Messages are named by ULIDs (see [`ulid`]): the time they were written, then 80 random bits.
 
@@ -96,6 +97,10 @@ struct Line {
     images: Vec<ImageRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<Told>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edited_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deleted_ms: Option<u64>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -122,6 +127,8 @@ impl Line {
             withheld: m.withheld,
             images: m.images.clone(),
             attachments: m.attachments.clone(),
+            edited_ms: m.edited_ms,
+            deleted_ms: m.deleted_ms,
         }
     }
 
@@ -144,6 +151,8 @@ impl Line {
             withheld: self.withheld,
             images: self.images,
             attachments: self.attachments,
+            edited_ms: self.edited_ms,
+            deleted_ms: self.deleted_ms,
         }
     }
 }

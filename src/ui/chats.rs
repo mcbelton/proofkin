@@ -52,6 +52,8 @@ pub(super) struct Chats {
     /// The plans being drafted for cards, and where the cards of the owner's other tools reach
     /// (see [`super::chat_tools`]).
     pub(super) tools: super::chat_tools::Tools,
+    /// The working memory's updates, made on first use (see [`super::chat_memory`]).
+    pub(super) memory: std::sync::OnceLock<Arc<chats::memory::update::Updates>>,
 }
 
 /// An ask whose answer is coming: its conversation, and the responder asked.
@@ -573,11 +575,17 @@ fn settle(s: &AppState) {
 /// Keeps `message`, how a question ended, in conversation `id`, unless it is kept already;
 /// the feed says when it can't be, never what it says. An answer newly kept from a responder
 /// on the owner's own agent then gets its next steps proposed (see [`super::chat_actions`]).
+/// An answer newly kept from any responder queues an update of the conversation's working
+/// memory, which runs on this agent while this returns (see [`super::chat_memory`]).
 pub(super) fn keep_answer(s: &AppState, id: &str, message: Message) {
     let proposes = super::chat_actions::proposes(&message);
+    let remembers = message.role == Role::Answer && message.ended.is_none();
     match Conversations::of(&s.info.profile).answered(id, message) {
         Ok(Some((_, true))) => {
             told(s, id);
+            if remembers {
+                super::chat_memory::queue(s, id);
+            }
             if let Some(task) = proposes {
                 super::chat_actions::propose_after(s, id, task);
             }
@@ -715,6 +723,9 @@ fn limits() -> Value {
         "context_tokens": chats::context::MAX_CAP,
         "context_tokens_min": chats::context::MIN_CAP,
         "context_tokens_default": chats::context::DEFAULT_CAP,
+        "memory_chars": chats::memory::MAX_CHARS,
+        "memory_chars_min": chats::memory::MIN_CHARS,
+        "memory_chars_default": chats::memory::DEFAULT_CHARS,
     })
 }
 
@@ -994,7 +1005,9 @@ pub(super) async fn settings(
 }
 
 /// `POST /api/chat/settings`: changes the owner's settings the body names, keeping the others
-/// (`retention_days`, and `context_tokens`: the most tokens a question's context may take),
+/// (`retention_days`; `context_tokens`: the most tokens a question's context may take;
+/// `memory_chars`: the most characters of items a conversation's working memory may hold; and
+/// `memory_model`: the light model on this agent that updates the working memories),
 /// refused when one is out of its range; the retention runs at once. Answers with the ids of
 /// the conversations it deleted (`deleted`), which can be brought back for
 /// [`chats::UNDO_MS`].
@@ -1019,6 +1032,54 @@ pub(super) async fn set_settings(
         "limits": limits(),
         "deleted": deleted,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MessageBody {
+    text: String,
+}
+
+/// `POST /api/chat/conversations/{id}/messages/{message}`: the owner edits a question or
+/// private message of theirs (by its id), at hand or archived, to say `text`. It keeps its id
+/// and place, and the conversation's working memory is rebuilt from the turn log after, off
+/// any answer's path (see [`super::chat_memory`]).
+pub(super) async fn edit_message(
+    State(s): State<AppState>,
+    Path((id, message)): Path<(String, String)>,
+    Json(body): Json<MessageBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !chats::is_id(&id) {
+        return Err(not_found());
+    }
+    let conversation = Conversations::of(&s.info.profile)
+        .edit_message(&id, &message, &body.text, now())
+        .map_err(refused)?
+        .ok_or_else(not_found)?;
+    told(&s, &id);
+    super::chat_memory::queue(&s, &id);
+    Ok(Json(view(&s, &conversation)))
+}
+
+/// `DELETE /api/chat/conversations/{id}/messages/{message}`: the owner deletes a message (by
+/// its id) of a conversation at hand or archived: its text, citations and images go, and it
+/// keeps only its place, going in no question's context again. Each item of the working
+/// memory that cites it goes at once, and the memory is rebuilt from the turn log after, off
+/// any answer's path (see [`super::chat_memory`]).
+pub(super) async fn delete_message(
+    State(s): State<AppState>,
+    Path((id, message)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    if !chats::is_id(&id) {
+        return Err(not_found());
+    }
+    let conversation = Conversations::of(&s.info.profile)
+        .delete_message(&id, &message, now())
+        .map_err(refused)?
+        .ok_or_else(not_found)?;
+    told(&s, &id);
+    super::chat_memory::queue(&s, &id);
+    Ok(Json(view(&s, &conversation)))
 }
 
 /// `GET /api/chat/conversations/{id}/messages/{message}/images/{at}`: an image sent with a
