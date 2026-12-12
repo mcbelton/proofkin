@@ -22,3 +22,12 @@ pr_labels: windows
 - Each step is sized to finish within about an hour of the model's time: one Copilot run stops
   after an hour and goes on in another attempt, which costs again. Split a large change into
   steps by area or by part, and give a step that may still run longer `attempts=3`.
+- Combine related work: before planning an issue, check the open issues that no running plan
+  works on, and put those that change the same area or files, or that build on each other,
+  in the same plan and pull request (for example #2187 with #1847). Each step names the issue
+  it does (`issue=#N`), so they share one docs step, one review and one CI run. Leave
+  unrelated issues out.
+- Run steps in parallel where nothing ties them: independent parts that can go in separate
+  pull requests run as separate chains side by side, each with its own pull request. Within
+  one pull request the steps stay a chain, since `apply=` takes one step, until #2309 lets a
+  step apply several.
