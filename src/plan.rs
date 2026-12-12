@@ -95,6 +95,7 @@ mod placement;
 pub mod priority;
 mod prompts;
 mod pull_requests;
+mod remakes;
 mod restarts;
 mod rework;
 mod round_moves;
@@ -1791,6 +1792,11 @@ pub struct Resume {
     pub redo: BTreeMap<String, Rework>,
     /// An already-open pull request to follow without opening one again.
     pub pulls: BTreeMap<String, crate::resume::ContinuedPull>,
+    /// The pull request steps of a run that resumes another whose branch, made by a step it
+    /// reuses, the run makes again from that step's kept work (`runs/<id>/<step>.patch`) on a
+    /// member that can take them, rather than wait for the member holding it to come back
+    /// (#2176).
+    pub kept_branches: BTreeSet<String>,
 }
 
 /// Told a step's id and its work as it is sent (see [`Journal`]).
@@ -1917,6 +1923,9 @@ struct StepRoute {
     /// start it now. It goes there while that member can take it and its owner hasn't moved it
     /// off that squad since, else as its target places it.
     member: Option<round_moves::RoundMember>,
+    /// A step whose branch is made again from its kept work (#2176): it goes only to a member
+    /// that can take its pull request step and commits kept work without its model.
+    remake: bool,
 }
 
 #[cfg(test)]

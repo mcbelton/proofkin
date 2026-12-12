@@ -1,35 +1,114 @@
 # When the member holding a pull request's branch is away
 
 A pull request step opens its pull request from the branch the work before it committed, on
-the member that made it. Only that member can open it: no other member of the squad has that
-branch. Until #2111, a pull request step whose member wasn't connected when its turn came
-failed at once, and a plan of a squad wasn't resumed on its own. That happened most when the
-boss had asked its members to upgrade when idle: the member that just finished the review
-restarted onto the upgrade in the same second, and the pull request step after it failed.
+the member that made it. That member holds the branch: it did the step whose branch has all
+of the pull request's work (step review in the examples below) and committed it there. Only
+that member can open the pull request: no other member of the squad has that branch. Until
+#2111, a pull request step whose member wasn't connected when its turn came failed at once,
+and a plan of a squad wasn't resumed on its own. That happened most when the boss had asked
+its members to upgrade when idle: the member that just finished the review restarted onto the
+upgrade in the same second, and the pull request step after it failed. Until #2176, a step on
+a squad whose member stayed away could open its pull request only once that member was back.
 
 ## The step waits for the member
 
 A pull request step whose branch's member isn't connected waits for it, as a running step
-waits for its peer to reconnect: up to 15 minutes (900 s) of the boss's awake time. This holds
-for a step on a squad whose member made the branch, and for a step pinned to the member that
-made it. Its card says what it waits for:
+waits for its peer to reconnect: up to 15 minutes (900 s) of the boss's awake time, whether
+the member restarted, lost its connection or was taken offline by its owner. This holds for a
+step on a squad whose member made the branch, and for a step pinned to the member that made
+it. Its card says what it waits for:
 
 > waiting for belton-devbox-ai2, which has the branch from step review, to come back
 
 Once the member is back, the step opens its pull request from it, as it would have. If the
-member isn't back in time, the step fails with what it failed with at once before:
+member isn't back in time, the step fails:
 
-- on a squad: **no online member of squad #devboxes can run it: belton-devbox has no
-  committed branch from step review; …**, with why each connected member can't run it. The
-  boss doesn't resume this by itself: [resume the run](troubleshooting.md#resuming-by-hand)
-  once the member is back, and its pull request step opens the pull request there;
+- on a squad, saying how to ship it without that member: **belton-devbox-ai2 holds the branch
+  from step review and is offline: resume with `ship: again` to ship it from the kept work on
+  another member**. The boss doesn't resume this by itself: resume the run as it says, and the
+  step [ships from the kept work](#shipping-from-the-kept-work) on another member;
 - pinned to the member: **belton-devbox-ai2 is not connected**, a machine stop that the boss
-  [resumes by itself](../README.md#what-the-boss-does-by-itself).
+  [resumes by itself](../README.md#what-the-boss-does-by-itself). Resumed, it waits for that
+  member again: only a step on a squad ships from the kept work.
 
 A member that comes back ends the wait; if it goes away again, the step gets 15 minutes
-anew. A member removed from the allowlist doesn't come back: the step fails at once, as
-before, even if it was already waiting for it. A step that follows an open pull request again
-isn't one of these: another member can take its pull request over.
+anew. A step that follows an open pull request again isn't one of these: another member can
+take its pull request over.
+
+A member removed from the allowlist doesn't come back, so the step doesn't wait for it: it
+fails at once, even if it was already waiting for it. On a squad, it says so:
+**belton-devbox-ai2 holds the branch from step review and is no longer on the allowlist:
+resume with `ship: again` to ship it from the kept work on another member**. Pinned to the
+member, it fails at once as before.
+
+## Shipping from the kept work
+
+A run keeps the work each step committed as a patch, `runs/<id>/<step>.patch` in the boss's
+profile folder, unless it is over 4 MB. A run that resumes a pull request step on a squad,
+reusing the step that made its branch, doesn't wait for the member holding that branch again
+while it is offline, hasn't come back from its upgrade, or is no longer on the allowlist
+(#2176). Another member makes the branch again from that patch, and the pull request opens
+there.
+
+Resume the run with the pull request step run again where the plan put it, as its failure
+says (`ship: again`; see [resuming by hand](troubleshooting.md#resuming-by-hand)):
+**Run it again**, the default, in **Resume…**; `proofkin runs resume <id> --profile boss`;
+or `POST /api/runs/{id}/resume` with `{"steps": {"ship": {"how": "again"}}}`. A resume the
+boss makes by itself, after a machine stop, does the same. Then:
+
+1. Step review runs again, from its kept patch, on an online member of the pull request step's
+   squad that can run it and take the pull request step, never the member holding the branch.
+   That member needs edit access in the step's folder, shared with `--worktrees`, and v0.56.14
+   or later: a release before would run its model on the work, so it isn't sent it. The work
+   goes with the Microsoft 365 labels of the result it was kept from, as earlier work does: a
+   member without a grant for them isn't sent it.
+   Meanwhile the pull request step's card says what it waits for:
+
+   > waiting for step review to be made again from its kept work: belton-devbox-ai2 holds its
+   > branch and is offline
+
+2. The member applies the patch to its folder as it is now and commits it as it was, without
+   the model: its card says **committing its kept work as it was, without the model**. Its
+   result, signed as any step's, says **Committed this step's work, kept from an earlier run,
+   as it was: no model ran.** The step's card and result say why it ran again: **made again
+   from its kept work for step ship: belton-devbox-ai2 holds its branch and is offline**.
+3. The pull request step opens its pull request on that member, from the branch it just made.
+
+Step review's model doesn't run on the patch unless it no longer applies cleanly: the
+repository moved on, and merging the patch onto it left conflicts. The model then resolves
+them on that member, told that the step's work is done and to change nothing else. The step's
+checks still run on the work, as on any attempt: one that fails fails the step, or, with an
+attempt left (`attempts=`), its model works on the next one, told what failed.
+
+While the member holding the branch is online, the resumed step opens its pull request there,
+as before: nothing is made again.
+
+If no member can make the branch again, or making it fails, the pull request step fails
+saying why. Step review then ends as it did in the run resumed, its kept work there for
+another resume:
+
+- **belton-devbox-ai2 holds the branch from step review and is offline, and no member can make
+  it again from the kept work: no online member of squad #devboxes can run it: …**, with why
+  each member can't, such as **belton-devbox runs v0.56.13: it would run its model on the kept
+  work (v0.56.14 commits it as it was)** or **its kept work needs edit access in a folder
+  shared with --worktrees; 'proofkin' on belton-devbox isn't**. Upgrade that member, or share
+  its folder that way, then resume the run again;
+- **belton-devbox-ai2 holds the branch from step review and is offline, and making it again
+  from the kept work on belton-devbox failed: …**, with why: the step failed there, or was
+  refused there before its task was sent, such as **step 'review' gets Microsoft 365 content
+  (labels: Confidential) that belton-devbox may not receive: …**, which names the command that
+  grants them. If it stopped for the machine (its member stopped, say), this is a machine stop
+  too, and the boss resumes it by itself.
+
+A run that kept no patch of that work (it was over 4 MB) can't ship it on another member, and
+the failure says so. Resumed, the step waits for the member holding the branch again:
+
+- **belton-devbox-ai2 holds the branch from step review and is offline, and the run kept no
+  patch of that step's work for another member to ship it from: resume once
+  belton-devbox-ai2 is back**;
+- **belton-devbox-ai2 holds the branch from step review and is no longer on the allowlist, and
+  the run kept no patch of that step's work for another member to ship it from**: only that
+  member, once allowed again, can ship it.
 
 ## Restarting for an upgrade
 
@@ -40,6 +119,10 @@ member goes away to restart and comes back on the new release. Its card says so:
 
 > waiting for belton-devbox-ai2, which has the branch from step review, to finish its upgrade
 > and come back
+
+If it isn't back within the 15 minutes, the step fails as above; on a squad, saying
+**belton-devbox-ai2 holds the branch from step review and hasn't come back from its upgrade:
+resume with `ship: again` to ship it from the kept work on another member**.
 
 The step may be sent to the member in the moment it begins to install, before the boss hears
 so, as when it restarts in the same second the work before the step ends. The member refuses
@@ -84,9 +167,21 @@ waits for it as above.
 ## Tests
 
 - `upgrade::a_pull_request_step_waits_for_the_member_holding_its_branch_and_opens_it_there_once_back`
-- `upgrade::a_pull_request_step_whose_branchs_member_stays_away_fails_as_before`
+- `upgrade::a_pull_request_step_whose_branchs_member_stays_away_fails_saying_how_to_ship_it`
 - `upgrade::a_pull_request_step_waits_for_the_member_holding_its_branch_to_restart_onto_its_upgrade`
 - `upgrade::a_pull_request_step_waits_for_the_member_that_restarts_onto_its_upgrade_as_its_review_ends`
 - `upgrade::the_boss_asks_the_member_holding_a_branch_to_upgrade_once_its_step_has_taken_it`
 - `lib::plan::holder_waits` and `lib::agent::upgrade_holds` unit tests (claims in
   `evidence/claims/2111-pull-request-branch-holder.json`).
+
+Shipping from the kept work (#2176, claims in
+`evidence/claims/2176-pull-request-kept-work.json`):
+
+- `upgrade::a_resumed_pull_request_step_ships_from_the_kept_work_on_another_member_while_its_branchs_member_is_offline`
+- `upgrade::a_pull_request_step_whose_branchs_member_is_gone_fails_at_once_and_ships_from_the_kept_work_once_resumed`
+- `upgrade::a_resumed_pull_request_step_opens_its_pull_request_on_its_branchs_member_while_that_is_online`
+- `upgrade::kept_work_isnt_sent_where_its_labels_may_not_go_and_its_pull_request_step_says_why`
+- `agents::kept_work_is_committed_as_it_was_without_the_model_unless_it_no_longer_applies`
+- `agents::a_resumed_pull_request_steps_kept_work_that_conflicts_is_resolved_on_the_member_that_ships_it`
+- `lib::resume::a_resumed_pull_request_step_ships_from_the_kept_work_of_the_step_that_made_its_branch`
+- `lib::plan::remakes::a_branch_made_again_from_kept_work_keeps_that_work_if_making_it_fails`

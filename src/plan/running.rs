@@ -19,7 +19,7 @@ use super::controls::{
 use super::conventions::Linked;
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
-use super::holder_waits::{HolderWaits, Look, about_to_take, holder_of, presence};
+use super::holder_waits::{HolderWaits, Look, Presence, about_to_take, holder_of, presence};
 use super::live_squads::LiveSquads;
 use super::m365::{
     apply_changes, ask_workiq, change_previews, evidence_labels, m365_refusal, proposal_problem,
@@ -35,6 +35,7 @@ use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask,
     pr_branch_sources, pr_sources, reviewers_for, signoff_steps,
 };
+use super::remakes;
 use super::restarts::Restarts;
 use super::rework::{
     Rework, changes_asked, choose_approver, redoable, review_note, rework_progress, rework_targets,
@@ -971,6 +972,9 @@ pub(crate) async fn run_plan_reporting(
             .or_else(|| ctx.resume.pulls.get(&step.id));
         // A step that carries images goes only to a peer whose model takes them (#1401).
         let images = step.runs_model() && ctx.images.carries(&step.id);
+        // Made again from its kept work (#2176), a step goes only to a member that can take its
+        // pull request step and commits that work without its model.
+        let remaking = route.is_some_and(|route| route.remake);
         let squads = live.now();
         let pr_routes = PullRequestRoutes::new(plan, &squads);
         pick_peer(
@@ -992,21 +996,23 @@ pub(crate) async fn run_plan_reporting(
                             peer.name
                         )
                     })
-                } else if moved_away(step) {
+                } else if moved_away(step) && !remaking {
                     None
                 } else {
                     pr_routes.refusal(step, peer, Some(states))
                 };
-                refusal.or_else(|| {
-                    images
-                        .then(|| {
-                            agent
-                                .takes_images(peer.id, step.provider, step.model.as_deref())
-                                .err()
-                        })
-                        .flatten()
-                        .map(|e| format!("{e:#}"))
-                })
+                refusal
+                    .or_else(|| remaking.then(|| remakes::refusal(step, peer)).flatten())
+                    .or_else(|| {
+                        images
+                            .then(|| {
+                                agent
+                                    .takes_images(peer.id, step.provider, step.model.as_deref())
+                                    .err()
+                            })
+                            .flatten()
+                            .map(|e| format!("{e:#}"))
+                    })
             },
         )
     };
@@ -1314,6 +1320,19 @@ pub(crate) async fn run_plan_reporting(
                 if ctx.cancellation.requested() || interruption.stopped() || agent.standby() {
                     break 'run;
                 }
+                // A step made again from its kept work that ended before its task was sent (no
+                // member could take it, or it was refused there) ends as it did before, and its
+                // pull request step fails saying why (#2176).
+                for id in holder_waits.remakes.settled(&states) {
+                    let (state, failed) = holder_waits.remakes.ended(&id, states[&id].clone());
+                    targets.remove(&id);
+                    if let Some((pr, failed)) = failed {
+                        on_update(&pr, &failed, None);
+                        states.insert(pr, failed);
+                    }
+                    on_update(&id, &state, None);
+                    states.insert(id, state);
+                }
                 if !matches!(
                     states[&original.id],
                     StepState::Waiting | StepState::WaitingForPeer { .. }
@@ -1360,6 +1379,12 @@ pub(crate) async fn run_plan_reporting(
                         on_update(&step.id, &StepState::Waiting, None);
                         states.insert(step.id.clone(), StepState::Waiting);
                     }
+                    continue;
+                }
+                // The step that made its branch is made again from its kept work (#2176): it
+                // waits for that, then opens its pull request from the new branch.
+                if let Some(text) = holder_waits.remakes.waited_for(&step.id) {
+                    wait_for_peer(&step.id, &mut states, text, &mut on_update);
                     continue;
                 }
                 let moved_pull = routes
@@ -1922,29 +1947,113 @@ pub(crate) async fn run_plan_reporting(
                     let waits_already = picked.as_ref().err().is_some_and(|error| {
                         pause_wait(error).is_some() || waits_for_member(error)
                     });
-                    let holder = (pull.is_none() && !waits_already)
-                        .then(|| holder_of(plan, original, &step.target, &states, squads))
-                        .flatten()
-                        .map(|holder| {
-                            let presence = presence(agent, &holder);
-                            (holder, presence)
-                        });
-                    let placed = picked.as_ref().ok().map(|choice| choice.peer.name.as_str());
-                    match holder_waits.look(&step.id, holder, placed, agent.step_task_grace()) {
-                        Look::Go => {}
-                        Look::Wait(text) => {
-                            line.look(step, squads, &agent.peers(), None);
-                            wait_for_peer(&step.id, &mut states, text, &mut on_update);
-                            continue;
-                        }
-                        Look::GaveUp => {
-                            if let Err(error) = &picked {
-                                let state = StepState::from_error(None, error);
+                    // Resumed, it doesn't wait for that member again (#2176): on a squad, the
+                    // step that made its branch is made again from its kept work on a member that
+                    // can take it, and it opens its pull request from that branch.
+                    if pull.is_none()
+                        && ctx.resume.kept_branches.contains(&step.id)
+                        && let Some(held) = remakes::away_holder(
+                            agent,
+                            plan,
+                            original,
+                            &step.target,
+                            &states,
+                            squads,
+                        )
+                        && let Some(made) = plan.steps.iter().find(|s| s.id == held.0.source)
+                        && let Some(StepState::Done {
+                            patch: Some(patch), ..
+                        }) = states.get(&held.0.source)
+                    {
+                        let patch = patch.clone();
+                        let remade = Step {
+                            target: step.target.clone(),
+                            ..made.clone()
+                        };
+                        let route = StepRoute {
+                            tried: [held.0.peer.clone()].into(),
+                            remake: true,
+                            ..StepRoute::default()
+                        };
+                        holder_waits.end(&step.id);
+                        match pick_for_step(&remade, &states, Some(&route), &history) {
+                            Err(error)
+                                if pause_wait(&error).is_none() && !waits_for_member(&error) =>
+                            {
+                                let mut state = StepState::from_error(None, &error);
+                                if let StepState::Failed { error, .. } = &mut state {
+                                    *error = remakes::unplaced(&held.0, held.1, error);
+                                }
                                 on_update(&step.id, &state, None);
                                 states.insert(step.id.clone(), state);
-                                changed = true;
+                            }
+                            _ => {
+                                let source = held.0.source.clone();
+                                let before = states[&source].clone();
+                                holder_waits.remakes.start(&step.id, held, patch, before);
+                                targets.insert(source.clone(), step.target.clone());
+                                routes.insert(source.clone(), route);
+                                on_update(&source, &StepState::Waiting, None);
+                                states.insert(source, StepState::Waiting);
+                                if let Some(text) = holder_waits.remakes.waited_for(&step.id) {
+                                    wait_for_peer(&step.id, &mut states, text, &mut on_update);
+                                }
+                            }
+                        }
+                        changed = true;
+                        continue;
+                    }
+                    // In a block, so what it knows of that member isn't kept across the awaits
+                    // below, in the run's future (#1532).
+                    {
+                        let holder = (pull.is_none() && !waits_already)
+                            .then(|| holder_of(plan, original, &step.target, &states, squads))
+                            .flatten()
+                            .map(|holder| {
+                                let presence = presence(agent, &holder);
+                                (holder, presence)
+                            });
+                        let held = holder.clone();
+                        let placed = picked.as_ref().ok().map(|choice| choice.peer.name.as_str());
+                        let gave_up = match holder_waits.look(
+                            &step.id,
+                            holder,
+                            placed,
+                            agent.step_task_grace(),
+                        ) {
+                            Look::Go => false,
+                            Look::Wait(text) => {
+                                line.look(step, squads, &agent.peers(), None);
+                                wait_for_peer(&step.id, &mut states, text, &mut on_update);
                                 continue;
                             }
+                            Look::GaveUp => true,
+                        };
+                        // Its branch's member didn't come back in time, or is no longer on the
+                        // allowlist, and no member can take it: it fails, on a squad saying how
+                        // a resume ships it from the kept work on another member (#2176).
+                        let squad = matches!(step.target, Target::Squad(_));
+                        let gone = held
+                            .as_ref()
+                            .is_some_and(|(_, presence)| *presence == Presence::Gone);
+                        if let Err(error) = &picked
+                            && (gave_up || (squad && gone))
+                        {
+                            let mut state = StepState::from_error(None, error);
+                            if squad
+                                && let Some((held, presence)) = &held
+                                && let StepState::Failed { error, .. } = &mut state
+                            {
+                                let kept = matches!(
+                                    states.get(&held.source),
+                                    Some(StepState::Done { patch: Some(_), .. })
+                                );
+                                *error = held.stopped(&step.id, *presence, kept);
+                            }
+                            on_update(&step.id, &state, None);
+                            states.insert(step.id.clone(), state);
+                            changed = true;
+                            continue;
                         }
                     }
                     // Its peer is gone on purpose (#1309): why, if it waits here for its
@@ -2089,6 +2198,10 @@ pub(crate) async fn run_plan_reporting(
                     let mut again_labels = rework.map(|r| r.labels.clone()).unwrap_or_default();
                     if let Some(kept) = route.and_then(|route| route.kept.as_ref()) {
                         again_labels = union_labels(&again_labels, &kept.labels);
+                    }
+                    // So does kept work made again (#2176).
+                    if let Some(labels) = holder_waits.remakes.labels(&step.id) {
+                        again_labels = union_labels(&again_labels, &labels);
                     }
                     if let Some(why) = m365_refusal(
                         agent,
@@ -2320,11 +2433,13 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(share) = &step.share {
                         task = task.in_share(share.clone());
                     }
+                    // Made again from its kept work (#2176): that work, all of it, is its patch.
+                    let kept_work = holder_waits.remakes.work(&step.id);
                     task.patch = step.apply.as_ref().and_then(|a| match &states[a] {
                         StepState::Done { patch, .. } => patch.clone(),
                         _ => None,
                     });
-                    if step.apply.is_some() && task.patch.is_none() {
+                    if kept_work.is_none() && step.apply.is_some() && task.patch.is_none() {
                         let state = fail(format!(
                             "step {} left no patch to apply (it changed nothing, or its folder isn't shared with --worktrees)",
                             step.apply.as_deref().unwrap_or_default()
@@ -2335,7 +2450,7 @@ pub(crate) async fn run_plan_reporting(
                         continue;
                     }
                     // It starts from an earlier run's work, merged or not.
-                    if let Some(base) = &step.base {
+                    if let Some(base) = step.base.as_ref().filter(|_| kept_work.is_none()) {
                         let patch = match ctx.recipients.runs_dir.as_deref() {
                             Some(dir) => base_patch(dir, base),
                             None => Err(anyhow!("this run has no evidence runs to start from")),
@@ -2359,6 +2474,13 @@ pub(crate) async fn run_plan_reporting(
                         if legacy_review_progress || !rework.found.is_empty() {
                             again = Some(rework_progress(rework));
                         }
+                    }
+                    // Its member commits that work as it was, without its model, unless it no
+                    // longer applies cleanly.
+                    if let Some((patch, card)) = kept_work {
+                        task.patch = Some(patch);
+                        task.kept_work = true;
+                        again = Some(card);
                     }
                     let route = routes.get(&step.id);
                     let handoff = route.and_then(|route| route.handoff.clone());
@@ -2747,6 +2869,7 @@ pub(crate) async fn run_plan_reporting(
             }
             let mut route = StepRoute {
                 tried: routes.get(id).map(|r| r.tried.clone()).unwrap_or_default(),
+                remake: routes.get(id).is_some_and(|r| r.remake),
                 ..StepRoute::default()
             };
             route.tried.insert(peer.clone());
@@ -2799,6 +2922,7 @@ pub(crate) async fn run_plan_reporting(
             }
             let mut route = StepRoute {
                 tried: routes.get(id).map(|r| r.tried.clone()).unwrap_or_default(),
+                remake: routes.get(id).is_some_and(|r| r.remake),
                 ..StepRoute::default()
             };
             route.tried.insert(peer.clone());
@@ -3517,7 +3641,23 @@ pub(crate) async fn run_plan_reporting(
                     (Some(again), Some(note)) => Some(format!("{again}; {note}")),
                     (again, note) => again.or(note),
                 };
+                // And that it was made again from its kept work (#2176).
+                let made_again = holder_waits.remakes.note(&id);
+                if made_again.is_some() {
+                    targets.remove(&id);
+                }
+                let note = match (made_again, note) {
+                    (Some(made), Some(note)) => Some(format!("{made}; {note}")),
+                    (made, note) => made.or(note),
+                };
                 let state = state.noted(note);
+                // Made again from its kept work, it ends as it did before unless it is done:
+                // its pull request step fails, saying why (#2176).
+                let (state, failed) = holder_waits.remakes.ended(&id, state);
+                if let Some((pr, failed)) = failed {
+                    on_update(&pr, &failed, None);
+                    states.insert(pr, failed);
+                }
                 on_update(&id, &state, None);
                 states.insert(id, state);
                 // A step ended: squads go by what its checks did, and by runs saved since.
@@ -3662,6 +3802,12 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
         }
+    }
+    // A step still made again from its kept work ends as it did before, that work kept for
+    // another resume (#2176).
+    for (id, before) in holder_waits.remakes.unfinished() {
+        on_update(&id, &before, None);
+        states.insert(id, before);
     }
     let cancelled_by = ctx.cancellation.0.borrow().clone();
     // Stopped with this agent, it goes on after its next start with the work it waits for.

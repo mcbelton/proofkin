@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "PR-KEPT-WORK-STOP-2176",
+      "area": "plans",
+      "claim": "A pull request step on a squad whose branch's member stays offline past its grace fails saying how to ship it: \"worker holds the branch from step review and is offline: resume with `ship: again` to ship it from the kept work on another member\". One whose member is no longer on the allowlist doesn't wait for it: it fails at once, saying \"is no longer on the allowlist\". If the run kept no patch of the work that made the branch, the failure says so instead of offering that resume. Pinned to that member, the step fails as before: it isn't connected, a machine stop (issue #2176).",
+      "tests": [
+        "upgrade::a_pull_request_step_whose_branchs_member_stays_away_fails_saying_how_to_ship_it",
+        "upgrade::a_pull_request_step_whose_branchs_member_is_gone_fails_at_once_and_ships_from_the_kept_work_once_resumed"
+      ]
+    },
+    {
+      "id": "PR-KEPT-WORK-RESUME-2176",
+      "area": "plans",
+      "claim": "Resumed with `again`, a pull request step on a squad whose branch's member is offline or no longer on the allowlist doesn't wait for it again: the step that made the branch is made again from the patch the run kept of its work (`runs/<id>/<step>.patch`), on an online member of the squad that can take the pull request step and runs a release that commits kept work without its model (from v0.56.14), and the pull request opens there, from that member's branch, with that work signed by that member. Meanwhile the pull request step's card says \"waiting for step review to be made again from its kept work: worker holds its branch and is offline\", and the step made again says why in its result.       While the member holding the branch is online, the step opens its pull request there as before. If the branch can't be made again, the pull request step fails saying why, and the step that made the branch ends as it did, its kept work there for another resume. This holds when the step made again is refused before its task is sent too: the kept work goes with the Microsoft 365 labels of the result it was kept from, as earlier work does, so a member without a grant for them isn't sent it, and the pull request step fails saying so rather than being skipped (issue #2176).",
+      "tests": [
+        "upgrade::a_resumed_pull_request_step_ships_from_the_kept_work_on_another_member_while_its_branchs_member_is_offline",
+        "upgrade::a_pull_request_step_whose_branchs_member_is_gone_fails_at_once_and_ships_from_the_kept_work_once_resumed",
+        "upgrade::a_resumed_pull_request_step_opens_its_pull_request_on_its_branchs_member_while_that_is_online",
+              "upgrade::kept_work_isnt_sent_where_its_labels_may_not_go_and_its_pull_request_step_says_why",
+        "lib::resume::a_resumed_pull_request_step_ships_from_the_kept_work_of_the_step_that_made_its_branch",
+        "lib::plan::remakes::a_branch_made_again_from_kept_work_keeps_that_work_if_making_it_fails"
+      ]
+    },
+    {
+      "id": "PR-KEPT-WORK-COMMIT-2176",
+      "area": "plans",
+      "claim": "A task whose patch is its step's kept work commits that work as it was, without the model, when it applies to the folder: its result says so and names no model, and its commit has the same work, patch for patch. When the work no longer applies cleanly, the model runs, told only to resolve the conflicts, as the work is done: a resumed pull request step whose kept work conflicts with the repository of the member that ships it has them resolved there, and its pull request opens from that member's branch (issue #2176).",
+      "tests": [
+        "agents::kept_work_is_committed_as_it_was_without_the_model_unless_it_no_longer_applies",
+        "agents::a_resumed_pull_request_steps_kept_work_that_conflicts_is_resolved_on_the_member_that_ships_it"
+      ]
+    }
+  ]
+}
