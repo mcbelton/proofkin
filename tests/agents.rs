@@ -200,8 +200,15 @@ impl FakeExecutor {
     /// Told the earlier work its task starts from was merged with conflicts, or that its last
     /// attempt left conflict markers, it says what it was told and resolves them keeping both
     /// sides' lines (not if its task says "leave-conflicts", nor, if it says
-    /// "resolve-on-retry", before it is told markers were left), then does its task.
+    /// "resolve-on-retry", before it is told markers were left), then does its task. Told the
+    /// kept work of a step that is done had conflicts, it resolves them and does nothing else.
     async fn answer(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<String> {
+        if let Some((told, _)) = task.prompt.split_once("\n---\nThe task it did:\n")
+            && told.contains("## Merge conflicts in the kept work\n")
+        {
+            resolve_conflicts(&ctx.workspace)?;
+            return Ok(format!("told: {told}\nresolved them"));
+        }
         let retried = task.prompt.contains("left conflict markers");
         let merged = task
             .prompt
@@ -6540,6 +6547,69 @@ async fn a_task_whose_earlier_work_conflicts_is_told_and_its_result_says_it_was_
         shown(repo.path(), &git_record.branch, "README.md"),
         "moved on\nmade by the model\n"
     );
+}
+
+/// Issue #2176: a task whose patch is its step's kept work commits that work as it was, without
+/// the model, when it applies to the folder: its result says so and names no model, and its
+/// commit, on a branch of its own, has the same work, patch for patch. Once the repository
+/// moved on and the work no longer applies cleanly, the model runs, told only to resolve the
+/// conflicts, as the work is done.
+#[tokio::test]
+async fn kept_work_is_committed_as_it_was_without_the_model_unless_it_no_longer_applies() {
+    let (repo, (worker, _we), (boss, _be)) = worktree_worker().await;
+    let earlier = LlmTask::new(Provider::Copilot, "write README.md").in_share("app");
+    let earlier = boss.delegate_verified(worker.id(), earlier).await.unwrap();
+    let made = earlier.evidence.unwrap().git.unwrap();
+    let mut kept = from_earlier_work("create README.md", &earlier.patch.unwrap(), 1);
+    kept.kept_work = true;
+    let done = boss
+        .delegate_verified(worker.id(), kept.clone())
+        .await
+        .unwrap();
+    assert!(done.ok && done.verified, "{}", done.output);
+    assert!(
+        done.output
+            .starts_with(proofkin::evidence::KEPT_WORK_COMMITTED),
+        "{}",
+        done.output
+    );
+    assert_eq!(done.model, None);
+    let git = done.evidence.unwrap().git.unwrap();
+    assert_ne!(git.branch, made.branch);
+    assert_eq!(git.patch_sha256, made.patch_sha256);
+    assert_eq!(merged_flag(&git), None);
+    assert_eq!(
+        shown(repo.path(), &git.branch, "README.md"),
+        "made by the model\n"
+    );
+
+    commit_file(repo.path(), "README.md", "moved on\n");
+    let done = boss.delegate_verified(worker.id(), kept).await.unwrap();
+    assert!(done.ok && done.verified, "{}", done.output);
+    assert!(
+        done.output.starts_with(
+            "told: ## Merge conflicts in the kept work\n\nThis step's work was done in an \
+             earlier run, on an older version of the repository. It is applied in your \
+             workspace, merged onto the current version, but these files have conflicts, \
+             marked `<<<<<<<`, `=======` and `>>>>>>>`: `README.md`. Resolve each, keeping both \
+             sides' intent, and change nothing else: the task below is done already.\n\n\
+             resolved them"
+        ),
+        "{}",
+        done.output
+    );
+    let git = done.evidence.unwrap().git.unwrap();
+    assert_eq!(merged_flag(&git), Some(vec!["README.md".to_owned()]));
+    assert_eq!(
+        shown(repo.path(), &git.branch, "README.md"),
+        "moved on\nmade by the model\n"
+    );
+}
+
+/// The files with conflicts a task's commit says it merged its earlier work with, if it merged
+/// it.
+fn merged_flag(git: &proofkin::evidence::GitCommit) -> Option<Vec<String>> {
+    git.merged.as_ref().map(|merged| merged.conflicts.clone())
 }
 
 #[tokio::test]
@@ -14368,6 +14438,150 @@ async fn a_branch_step_moved_off_its_away_peer_has_its_pull_request_opened_by_th
         let other = members.into_iter().find(|member| member != maker).unwrap();
         assert_eq!((opened(maker), opened(other)), (1, 0), "{review}");
     }
+}
+
+/// Issue #2176: resumed while the member holding a pull request step's branch (w1) is offline,
+/// the run makes that branch again on another member of the squad (w2) from the work it kept.
+/// There the repository moved on and the work no longer applies cleanly, so w2's model resolves
+/// the conflicts, told only that. The pull request then opens on w2, from w2's branch, with the
+/// work and its resolution; w1 opens none.
+#[tokio::test]
+async fn a_resumed_pull_request_steps_kept_work_that_conflicts_is_resolved_on_the_member_that_ships_it()
+ {
+    use proofkin::resume::{Ask, GoOn};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let repos = [git_repo(), git_repo()];
+    let pulls = [
+        Arc::new(FakePulls::default()),
+        Arc::new(FakePulls::default()),
+    ];
+    let mut boss = Node::new("boss");
+    let mut workers = Vec::new();
+    for (i, name) in ["w1", "w2"].into_iter().enumerate() {
+        let mut worker = Node::new(name).serving(vec![Provider::Copilot]);
+        mutual(&mut worker, &mut boss);
+        worker
+            .shares
+            .add_with(
+                "app",
+                repos[i].path(),
+                Access::WorkspaceWrite,
+                Default::default(),
+                true,
+            )
+            .unwrap();
+        worker.shares.set_pull_requests("app", true, false).unwrap();
+        worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+        worker.pulls = Some(pulls[i].clone());
+        // On a release that commits kept work without its model.
+        let version = proofkin::llm::KEPT_WORK_SINCE;
+        workers.push(
+            worker
+                .start_with(|config| config.version = version.into())
+                .await,
+        );
+    }
+    let (boss, _boss_events) = boss.start().await;
+    for (worker, _) in &workers {
+        boss.connect(worker.addr()).await.unwrap();
+    }
+    wait_for_peers(&boss, 2).await;
+    let mut squads = SquadStore::default();
+    squads
+        .set("devboxes", vec!["w1".into(), "w2".into()])
+        .unwrap();
+
+    // The review's work was done on w1 and kept; its pull request step failed as w1 went
+    // offline, and the repository w2 shares moved on since.
+    let review = "review @w1:app create README.md";
+    let reviewed = timeout(
+        wait(),
+        run_plan_with(
+            &boss,
+            &squads,
+            &Plan::parse(review).unwrap(),
+            &RunContext::default(),
+            |_, _| {},
+        ),
+    )
+    .await
+    .unwrap();
+    let text = format!("{review}\nship after review pr #devboxes:app");
+    let mut ended = reviewed.clone();
+    let offline = "w1 holds the branch from step review and is offline: resume with \
+                   `ship: again` to ship it from the kept work on another member";
+    ended.insert("ship".into(), StepState::failed(None, offline.into()));
+    let plan = Plan::parse(&text).unwrap();
+    let first = RunRecord::new("boss", &boss.id().to_string(), &text, &plan, &ended, 0);
+    first.save(&profile.runs_dir()).unwrap();
+    let (w1, _) = workers.remove(0);
+    w1.shutdown().await;
+    wait_for_peers(&boss, 1).await;
+    commit_file(repos[1].path(), "README.md", "moved on\n");
+
+    let again = GoOn::Again {
+        on: None,
+        timeout: None,
+    };
+    let ask = Ask {
+        steps: [("ship".to_owned(), again)].into(),
+        note: None,
+    };
+    let ready =
+        proofkin::resume::start_with(&boss, &profile, squads, &first.id, &ask).expect("it resumes");
+    let shipping = pulls[1].clone();
+    let second = timeout(
+        wait(),
+        ready.run(&boss, |id, state| {
+            if let StepState::Running {
+                progress: Some(progress),
+                ..
+            } = state
+                && id == "ship"
+                && progress.text.contains(" is open")
+            {
+                for state in shipping.states.lock().unwrap().values_mut() {
+                    *state = "MERGED".into();
+                }
+            }
+        }),
+    )
+    .await
+    .expect("the resumed run finished");
+    let StepState::Done {
+        peer,
+        output,
+        evidence: Some(evidence),
+        ..
+    } = state_in(&second, "review")
+    else {
+        panic!("{:?}", state_in(&second, "review"));
+    };
+    assert_eq!(peer, "w2");
+    assert!(
+        output.starts_with("told: ## Merge conflicts in the kept work\n"),
+        "{output}"
+    );
+    let git = evidence.git.as_ref().expect("a committed branch");
+    assert_eq!(merged_flag(git), Some(vec!["README.md".to_owned()]));
+    assert_eq!(
+        shown(repos[1].path(), &git.branch, "README.md"),
+        "moved on\nmade by the model\n"
+    );
+    assert!(
+        matches!(state_in(&second, "ship"), StepState::Done { peer, verified: true, .. }
+            if peer == "w2"),
+        "{:?}",
+        state_in(&second, "ship")
+    );
+    let calls = pulls[1].calls.lock().unwrap();
+    let opened: Vec<&str> = calls
+        .iter()
+        .map(|(_, ask, ..)| ask.branch.as_str())
+        .collect();
+    assert_eq!(opened, [git.branch.as_str()]);
+    assert!(pulls[0].calls.lock().unwrap().is_empty());
 }
 
 /// Issue #1943: the boss learns when a peer is usually away from when it saw it connect and go

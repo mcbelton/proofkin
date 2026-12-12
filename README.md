@@ -1339,9 +1339,12 @@ A pull request step whose branch's member isn't connected, or installs or restar
 upgrade, doesn't go elsewhere or fail at once either: only that member has the branch, so the
 step waits for it within the same grace, its card saying so (**waiting for worker, which has
 the branch from step review, to come back**), and opens its pull request there once it is
-back. Meanwhile the boss doesn't ask that member to upgrade when idle while such a step is
-about to take its branch: it asks once the step has taken it (#2111, [When the member holding
-a pull request's branch is away](docs/pull-request-branch-holder.md)).
+back. On a squad, one whose member isn't back in time, or was removed from the allowlist,
+fails saying how to ship it: a resume makes the branch again from the work the run kept, on
+another member, and opens the pull request there (#2176). Meanwhile the boss doesn't ask that
+member to upgrade when idle while such a step is about to take its branch: it asks once the
+step has taken it (#2111, [When the member holding a pull request's branch is
+away](docs/pull-request-branch-holder.md)).
 
 The **task grace** is 60 seconds by default (`PROOFKIN_TASK_GRACE_SECS`). Every confirmed
 reconnect ends the outage; a later drop gets its own grace. Only awake time counts, so
@@ -13301,7 +13304,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/owner-decisions.md](docs/owner-decisions.md), [src/knowledge/decisions.rs](src/knowledge/decisions.rs), [src/ui/develop/remember.rs](src/ui/develop/remember.rs) and [src/ui/decisions.rs](src/ui/decisions.rs): your decisions (`owner-decisions`): the topic, who reads it first and why it stays private, a lead's `remember`, `update` and `forget`, which always ask you first, and your edits and deletes on the Knowledge page
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
 - [docs/usual-absences.md](docs/usual-absences.md), [src/presence.rs](src/presence.rs) and [src/plan/absences.rs](src/plan/absences.rs): how the boss learns when each peer is usually away, how long it expects a step to take, how it places squad steps around those absences, and what the Peers pane gets of them
-- [docs/pull-request-branch-holder.md](docs/pull-request-branch-holder.md), [src/plan/holder_waits.rs](src/plan/holder_waits.rs) and [src/agent/upgrade_holds.rs](src/agent/upgrade_holds.rs): a pull request step that waits for the member holding its branch while it is away or restarts onto an upgrade, and the boss holding back that member's upgrade until the step has taken the branch
+- [docs/pull-request-branch-holder.md](docs/pull-request-branch-holder.md), [src/plan/holder_waits.rs](src/plan/holder_waits.rs), [src/plan/remakes.rs](src/plan/remakes.rs) and [src/agent/upgrade_holds.rs](src/agent/upgrade_holds.rs): a pull request step that waits for the member holding its branch while it is away or restarts onto an upgrade, a resume that ships it from the kept work on another member while that member stays away, and the boss holding back that member's upgrade until the step has taken the branch
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))
 - [docs/stand-in.md](docs/stand-in.md): the design for the stand-in, which answers for you in Teams while you're away, labeled as AI, from the topics you choose, through Work IQ (designed, not built yet, tracked in [#824](https://github.com/mcbelton/proofkin/issues/824))

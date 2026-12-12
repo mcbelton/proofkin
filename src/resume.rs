@@ -262,6 +262,10 @@ pub struct Resuming {
     pub automatic: Option<Automatic>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pulls: BTreeMap<String, ContinuedPull>,
+    /// The pull request steps that ship from the kept work of the step that made their branch
+    /// while the member holding it is away (see [`plan::Resume::kept_branches`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub kept_branches: BTreeSet<String>,
 }
 
 /// Puts the steps of `plan` that `moved` names where it says they run now (`@peer:folder`,
@@ -352,6 +356,10 @@ pub struct Resumed {
     /// again).
     pub send_back: BTreeMap<String, Vec<String>>,
     pub(crate) pulls: BTreeMap<String, ContinuedPull>,
+    /// The pull request steps that run whose branch a reused step made and kept as a patch:
+    /// they ship from that work on another member while the member holding the branch is away
+    /// (see [`plan::Resume::kept_branches`]).
+    pub(crate) kept_branches: BTreeSet<String>,
     requested_pulls: BTreeSet<String>,
 }
 
@@ -905,6 +913,26 @@ fn prepare_with(
     running.extend(redo.keys().cloned());
     with_steps_after(&plan, &mut running);
     pulls.retain(|step, _| plan::ancestors(&plan, step).is_disjoint(&running));
+    // A pull request step that runs, whose branch a reused step made and this run kept as a
+    // patch, ships from that work on another member while the member holding it is away
+    // (#2176). One that follows its open pull request opens none.
+    let kept_branches: BTreeSet<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.pr && running.contains(&step.id) && !pulls.contains_key(&step.id))
+        .filter(
+            |step| match plan::pr_branch_sources(&plan, step).as_slice() {
+                [source] => {
+                    let kept = states.get(&source.id);
+                    !running.contains(&source.id)
+                        && committed(kept)
+                        && matches!(kept, Some(StepState::Done { patch: Some(_), .. }))
+                }
+                _ => false,
+            },
+        )
+        .map(|step| step.id.clone())
+        .collect();
     if let Some(step) = requested_pulls
         .iter()
         .find(|step| !pulls.contains_key(*step))
@@ -986,6 +1014,7 @@ fn prepare_with(
         workiq,
         send_back,
         pulls,
+        kept_branches,
         requested_pulls,
     })
 }
@@ -1228,6 +1257,7 @@ impl Resumed {
             avoid: BTreeMap::new(),
             redo: self.redo.clone(),
             pulls: self.pulls.clone(),
+            kept_branches: self.kept_branches.clone(),
         }
     }
 
@@ -1261,6 +1291,7 @@ impl Resumed {
             redo: self.redo.clone(),
             automatic: None,
             pulls: self.pulls.clone(),
+            kept_branches: self.kept_branches.clone(),
         }
     }
 
@@ -2392,5 +2423,62 @@ review after impl @w:app apply=impl check it";
                 "{refused}"
             );
         }
+    }
+
+    /// Issue #2176: a resumed pull request step whose branch a reused step committed, and whose
+    /// run kept a patch of that work, ships from it on another member while the member holding
+    /// the branch is away, as the run resuming it and its restarts know; without the patch, it
+    /// ships only from that member.
+    #[test]
+    fn a_resumed_pull_request_step_ships_from_the_kept_work_of_the_step_that_made_its_branch() {
+        let (worker, boss) = (
+            iroh::SecretKey::generate(),
+            iroh::SecretKey::generate().public(),
+        );
+        let text = "review @worker:app Review it\nship after review pr #devboxes:app";
+        let patch = "diff --git a/parser.rs b/parser.rs\n";
+        let reviewed = |patch: Option<&str>| {
+            let mut evidence = crate::evidence::Evidence::new(
+                EvidenceKind::Task,
+                "worker",
+                worker.public(),
+                boss,
+                1,
+            );
+            evidence.git = Some(GitCommit {
+                branch: "p2p/boss/1-1".into(),
+                base: "base".into(),
+                commit: Some("c1".into()),
+                files: vec!["parser.rs".into()],
+                patch_sha256: patch.map(|patch| crate::evidence::sha256_hex(patch.as_bytes())),
+                merged: None,
+                left_out: Vec::new(),
+            });
+            StepState::Done {
+                peer: "worker".into(),
+                output: "reviewed".into(),
+                evidence: Some(evidence.sign("reviewed", &worker)),
+                verified: true,
+                patch: patch.map(Into::into),
+                model: None,
+                note: None,
+            }
+        };
+        let failed = StepState::failed(None, "worker holds the branch from step review".into());
+        let kept = |review: StepState| {
+            let runs = tempfile::tempdir().unwrap();
+            let ended = [("review", review), ("ship", failed.clone())];
+            saved(runs.path(), &boss.to_string(), text, &ended);
+            let resumed = prepare(runs.path(), "run-1", &boss.to_string(), &Ask::default());
+            let resumed = resumed.unwrap();
+            assert_eq!(resumed.runs, ["ship"]);
+            assert_eq!(resumed.resuming().kept_branches, resumed.kept_branches);
+            resumed.resume().kept_branches
+        };
+        assert_eq!(
+            kept(reviewed(Some(patch))),
+            BTreeSet::from(["ship".to_owned()])
+        );
+        assert!(kept(reviewed(None)).is_empty());
     }
 }

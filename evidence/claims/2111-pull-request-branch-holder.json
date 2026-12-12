@@ -13,9 +13,9 @@
     {
       "id": "PR-BRANCH-HOLDER-GIVE-UP-2111",
       "area": "plans",
-      "claim": "A pull request step whose branch's member stays away past the grace a running step's peer has to come back (the plan step grace, 900 s of awake time by default) fails with what it failed with at once before: \"no online member of squad #devboxes can run it: other has no committed branch from step review\". A member no longer on the allowlist leaves nothing to wait for, and a step that waited for a member since removed from it gives up at once (issue #2111).",
+      "claim": "A pull request step whose branch's member stays away past the grace a running step's peer has to come back (the plan step grace, 900 s of awake time by default) fails. Pinned to that member, it fails with what it failed with at once before: it isn't connected. On a squad, it says how a resume ships it from the work the run kept, on another member (issue #2176). A member no longer on the allowlist leaves nothing to wait for, and a step that waited for a member since removed from it gives up at once (issue #2111).",
       "tests": [
-        "upgrade::a_pull_request_step_whose_branchs_member_stays_away_fails_as_before",
+        "upgrade::a_pull_request_step_whose_branchs_member_stays_away_fails_saying_how_to_ship_it",
         "lib::plan::holder_waits::a_pull_request_step_waits_for_the_member_holding_its_branch_up_to_its_grace"
       ]
     },

@@ -148,6 +148,13 @@ pub struct LlmTask {
     /// before the model starts, so the work can be checked independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
+    /// The patch is this step's own finished work, kept from an earlier run (#2176): a
+    /// resumed run makes the branch of its pull request step again from it on another member.
+    /// The worker commits it as it is, without the model, unless it no longer applies cleanly:
+    /// then the model resolves its conflicts. Workers before [`KEPT_WORK_SINCE`] ignore it and
+    /// run the model on it, so placement doesn't send them one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_work: bool,
     /// Names of the folder's owner-defined MCP servers the model may use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
@@ -234,6 +241,10 @@ pub struct LlmTask {
     pub images: Vec<crate::images::NewImage>,
 }
 
+/// The first release whose workers commit a task's kept work without the model
+/// ([`LlmTask::kept_work`]).
+pub const KEPT_WORK_SINCE: &str = "0.56.14";
+
 /// Where checks run on demand run: the folder's default branch, or a branch (a pull
 /// request's) the worker fetches.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -306,6 +317,7 @@ impl LlmTask {
             for_pull_request: false,
             left_to_ci: Vec::new(),
             patch: None,
+            kept_work: false,
             mcp: Vec::new(),
             team: None,
             title: None,

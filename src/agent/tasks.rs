@@ -1377,6 +1377,12 @@ impl Inner {
             (Some(patch), Some(wt)) => wt.apply(patch).await?,
             _ => crate::worktree::Applied::default(),
         };
+        // The step's kept work that applies without conflicts is its first attempt's work, as it
+        // was: no model runs on it (#2176).
+        let kept_as_is = task.kept_work
+            && task.patch.is_some()
+            && worktree.is_some()
+            && applied.conflicts.is_empty();
         // What the runtime's deps says changed in Cargo.lock is since the work started, or deps
         // last passed: the model's checks may have updated it already.
         let mut lock = if deps {
@@ -1532,9 +1538,14 @@ impl Inner {
             None => with_skills.to_owned(),
         };
         // Conflicts merging the earlier work left come first: the model resolves them, then
-        // does the task.
+        // does the task. Kept work's task is done: its model only resolves them.
         let task_prompt = if applied.conflicts.is_empty() {
             own_prompt
+        } else if task.kept_work {
+            crate::evidence::kept_merge_prompt(
+                &own_prompt,
+                &crate::worktree::conflicts_named(&applied.conflicts),
+            )
         } else {
             crate::evidence::merge_prompt(
                 &own_prompt,
@@ -1651,7 +1662,10 @@ Your task:
             if !resolving && switching.is_none() {
                 used += 1;
             }
+            // Its first attempt's work is the kept work as it was: no model runs (#2176).
+            let kept = kept_as_is && used == 1 && !resolving && switching.is_none();
             let text = match (switching, attempts, used) {
+                _ if kept => "committing its kept work as it was, without the model".to_owned(),
                 (Some(text), _, _) => text,
                 _ if resolving => {
                     "the model is resolving conflicts from the repository update".to_owned()
@@ -1674,9 +1688,14 @@ Your task:
                 ..Progress::new(Phase::Running, text)
             };
             self.send_progress(id, task_id, progress.clone());
-            let activity = (prompt.provider == Provider::Copilot && !task.question_only)
+            let activity = (prompt.provider == Provider::Copilot && !task.question_only && !kept)
                 .then(ActivityReporter::default);
-            let ran = if let Some(activity) = &activity {
+            let ran = if kept {
+                Ok(crate::llm::Ran::new(
+                    crate::evidence::KEPT_WORK_COMMITTED,
+                    None,
+                ))
+            } else if let Some(activity) = &activity {
                 activity
                     .during(
                         executor.execute_with_activity(&prompt, &ctx, Some(activity)),
@@ -2054,8 +2073,10 @@ Your task:
             prompt.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
         }
         // Checks verified it: what it did is a lesson, with the labels of what it was given.
+        // Kept work, done in an earlier run, teaches nothing new.
         if !results.is_empty()
             && results.iter().all(|r| r.passed)
+            && !task.kept_work
             && let Some(memory) = &self.memory
         {
             use crate::knowledge::union_labels;

@@ -3274,6 +3274,11 @@ impl PlanProgress {
                 .as_ref()
                 .map(|r| r.redo.clone())
                 .unwrap_or_default(),
+            kept_branches: self
+                .resumes
+                .as_ref()
+                .map(|r| r.kept_branches.clone())
+                .unwrap_or_default(),
         }
     }
 }

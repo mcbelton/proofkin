@@ -1496,6 +1496,27 @@ pub fn merge_prompt(task: &str, named: &str) -> String {
     ))
 }
 
+/// What a task whose kept work (see [`crate::llm::LlmTask::kept_work`]) applied as it was
+/// says: no model ran.
+pub const KEPT_WORK_COMMITTED: &str =
+    "Committed this step's work, kept from an earlier run, as it was: no model ran.";
+
+/// The prompt for a task whose kept work (see [`crate::llm::LlmTask::kept_work`]) no longer
+/// applies cleanly to the repository, with conflicts in files `named` (Markdown): the model
+/// resolves them and changes nothing else, as the step's task is done.
+pub fn kept_merge_prompt(task: &str, named: &str) -> String {
+    let task = task
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(task);
+    crate::boundary::guard(&format!(
+        "## Merge conflicts in the kept work\n\nThis step's work was done in an earlier run, on \
+         an older version of the repository. It is applied in your workspace, merged onto the \
+         current version, but these files have conflicts, marked `<<<<<<<`, `=======` and \
+         `>>>>>>>`: {named}. Resolve each, keeping both sides' intent, and change nothing \
+         else: the task below is done already.\n\n---\nThe task it did:\n{task}"
+    ))
+}
+
 /// The prompt to resolve conflicts in files `named` (Markdown): either the last attempt
 /// left markers or the work was just merged onto the repository's latest commit.
 pub fn markers_prompt(task: &str, named: &str, after_update: bool) -> String {

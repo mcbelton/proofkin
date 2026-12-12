@@ -2231,20 +2231,33 @@ fn run_holder_plan(
     tokio::task::JoinHandle<std::collections::BTreeMap<String, StepState>>,
     tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
-    let reviewed = StepState::Done {
+    run_holder_steps(boss, ship, Some(reviewed(boss, key, false)))
+}
+
+/// Step review, done on worker (`key`): its work committed to branch p2p/boss/1-1, as its
+/// signed record says, and kept by the run as a patch if `kept`.
+fn reviewed(boss: &Agent, key: &SecretKey, kept: bool) -> StepState {
+    StepState::Done {
         peer: "worker".into(),
         output: REVIEWED.into(),
         evidence: Some(review_record(boss, key)),
         verified: true,
-        patch: None,
+        patch: kept.then(|| KEPT_WORK.to_owned()),
         model: None,
         note: None,
-    };
-    run_holder_steps(boss, ship, Some(reviewed))
+    }
 }
 
 /// What worker says it did in step review.
 const REVIEWED: &str = "Reviewed the change and fixed what it found";
+
+/// The patch of worker's commit in step review.
+const KEPT_WORK: &str = "diff --git a/parser.rs b/parser.rs\n\
+                         --- a/parser.rs\n\
+                         +++ b/parser.rs\n\
+                         @@ -1 +1 @@\n\
+                         -fn parse() {}\n\
+                         +fn parse() -> bool { true }\n";
 
 /// Worker's (`key`) signed record of step review for `boss`: its work committed to branch
 /// p2p/boss/1-1 of folder app.
@@ -2257,7 +2270,7 @@ fn review_record(boss: &Agent, key: &SecretKey) -> proofkin::evidence::Evidence 
         base: "base".into(),
         commit: Some("c1".into()),
         files: vec!["parser.rs".into()],
-        patch_sha256: None,
+        patch_sha256: Some(proofkin::evidence::sha256_hex(KEPT_WORK.as_bytes())),
         merged: None,
         left_out: Vec::new(),
     });
@@ -2380,26 +2393,38 @@ async fn a_pull_request_step_waits_for_the_member_holding_its_branch_and_opens_i
     boss.shutdown().await;
 }
 
-/// Issue #2111: a pull request step whose branch's member stays away past the grace a running
-/// step's peer has to come back (here 2 s) fails as it failed at once before. On a squad: no
-/// online member of it can run the step, as the other member doesn't hold the branch. Pinned
-/// to that member: it isn't connected, a machine stop, and the step doesn't wait on for good.
+/// Issues #2111 and #2176: a pull request step whose branch's member stays away past the grace a
+/// running step's peer has to come back (here 2 s) fails. On a squad, where the other member
+/// doesn't hold the branch, it says how a resume ships it from the work the run kept of the step
+/// that made the branch, on another member, or, with none kept, that only that member can ship
+/// it. Pinned to that member: it isn't connected, a machine stop, as before, and the step
+/// doesn't wait on for good.
 #[tokio::test]
-async fn a_pull_request_step_whose_branchs_member_stays_away_fails_as_before() {
+async fn a_pull_request_step_whose_branchs_member_stays_away_fails_saying_how_to_ship_it() {
     let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
     let grace = Duration::from_secs(2);
     let (boss, _events) = holder_boss(&key, &other_key, Some(grace)).await;
     let _other =
         StepPeer::connect_with(&boss, &other_key, "other", PEER_CURRENT, app_share(), false).await;
-    let on_squad = "no online member of squad #devboxes can run it: other has no committed \
-                    branch from step review";
+    let kept = "worker holds the branch from step review and is offline: resume with \
+                `ship: again` to ship it from the kept work on another member";
+    let unkept = "worker holds the branch from step review and is offline, and the run kept no \
+                  patch of that step's work for another member to ship it from: resume once \
+                  worker is back";
     let pinned = "worker is not connected";
-    for (ship, failed, machine) in [
-        (SHIP_ON_SQUAD, on_squad, None),
-        ("ship after review pr @worker:app", pinned, Some(pinned)),
+    for (ship, kept_work, failed, machine) in [
+        (SHIP_ON_SQUAD, true, kept, None),
+        (SHIP_ON_SQUAD, false, unkept, None),
+        (
+            "ship after review pr @worker:app",
+            true,
+            pinned,
+            Some(pinned),
+        ),
     ] {
         let started = std::time::Instant::now();
-        let (run, mut waiting) = run_holder_plan(&boss, &key, ship);
+        let review = reviewed(&boss, &key, kept_work);
+        let (run, mut waiting) = run_holder_steps(&boss, ship, Some(review));
         assert_eq!(
             next_card(&mut waiting).await,
             "waiting for worker, which has the branch from step review, to come back",
@@ -2598,6 +2623,338 @@ async fn the_boss_asks_the_member_holding_a_branch_to_upgrade_once_its_step_has_
         .answer(task_id, true, "pull request #7 opened", None)
         .await;
     opened_by_worker(run).await;
+    boss.shutdown().await;
+}
+
+/// What other shares with the boss in these plans: folder app, with worktrees, which takes
+/// pull request steps.
+fn worktree_share() -> serde_json::Value {
+    json!([{"name": "app", "access": "workspace-write", "worktrees": true, "pull_requests": true}])
+}
+
+/// Other, a member of #devboxes on a release that commits kept work without its model (#2176),
+/// as `boss` knows it by `key`.
+async fn kept_work_member(boss: &Agent, key: &SecretKey) -> StepPeer {
+    let version = proofkin::llm::KEPT_WORK_SINCE;
+    StepPeer::connect_with(boss, key, "other", version, worktree_share(), false).await
+}
+
+/// The squads of these plans: #devboxes of worker and other.
+fn devboxes() -> SquadStore {
+    let mut squads = SquadStore::default();
+    squads
+        .set("devboxes", vec!["worker".into(), "other".into()])
+        .unwrap();
+    squads
+}
+
+/// The record of a run of `boss` (on `profile`) of steps `REVIEW` and `SHIP_ON_SQUAD` that
+/// ended as `states` says, saved.
+fn saved_holder_run(
+    boss: &Agent,
+    profile: &Profile,
+    states: &std::collections::BTreeMap<String, StepState>,
+) -> proofkin::runs::RunRecord {
+    let text = format!("{REVIEW}\n{SHIP_ON_SQUAD}");
+    let plan = Plan::parse(&text).unwrap();
+    let boss_id = boss.id().to_string();
+    let run = proofkin::runs::RunRecord::new("boss", &boss_id, &text, &plan, states, 0);
+    run.save(&profile.runs_dir()).unwrap();
+    run
+}
+
+/// Run `id` of `boss`'s `profile` resumed with `ship: again` while `peers` does what the boss
+/// asks of them: the new run's record, and the cards ship showed while it waited.
+async fn resume_ship(
+    boss: &Agent,
+    profile: &Profile,
+    id: &str,
+    peers: impl std::future::Future<Output = ()>,
+) -> (proofkin::runs::RunRecord, Vec<String>) {
+    use proofkin::resume::{Ask, GoOn};
+    let again = GoOn::Again {
+        on: None,
+        timeout: None,
+    };
+    let ask = Ask {
+        steps: [("ship".to_owned(), again)].into(),
+        note: None,
+    };
+    let ready =
+        proofkin::resume::start_with(boss, profile, devboxes(), id, &ask).expect("it resumes");
+    let mut cards = Vec::new();
+    let resumed = ready.run(boss, |step, state| {
+        if let StepState::WaitingForPeer { progress } = state
+            && step == "ship"
+        {
+            cards.push(progress.text.clone());
+        }
+    });
+    let (run, ()) = tokio::time::timeout(PEER_WAIT, async { tokio::join!(resumed, peers) })
+        .await
+        .expect("the resumed run ended");
+    (run, cards)
+}
+
+/// Other's (`key`) signed record of step review for `boss` in its task `task_id`, made again
+/// from the work the run kept: that work committed as it was to branch p2p/boss/2-2.
+fn remade_record(boss: &Agent, key: &SecretKey, task_id: u64) -> proofkin::evidence::Evidence {
+    use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};
+    let mut evidence = Evidence::new(
+        EvidenceKind::Task,
+        "other",
+        key.public(),
+        boss.id(),
+        task_id,
+    );
+    evidence.share = Some("app".into());
+    evidence.git = Some(GitCommit {
+        branch: "p2p/boss/2-2".into(),
+        base: "base".into(),
+        commit: Some("c2".into()),
+        files: vec!["parser.rs".into()],
+        patch_sha256: Some(proofkin::evidence::sha256_hex(KEPT_WORK.as_bytes())),
+        merged: None,
+        left_out: Vec::new(),
+    });
+    evidence.sign(proofkin::evidence::KEPT_WORK_COMMITTED, key)
+}
+
+/// Other (`key`) does what `boss` asks of it to ship step review's work from what the run kept:
+/// it is asked to make review's branch again from that work, committing it as it was without
+/// its model, then to open ship's pull request from the branch it made.
+async fn ship_from_kept_work(other: &mut StepPeer, boss: &Agent, key: &SecretKey) {
+    let Message::TaskRequest {
+        task_id,
+        task,
+        origin,
+        ..
+    } = other
+        .next(|message| matches!(message, Message::TaskRequest { .. }))
+        .await
+    else {
+        unreachable!("a task");
+    };
+    assert_eq!(origin.and_then(|o| o.step).as_deref(), Some("review"));
+    assert!(task.kept_work && task.pull_request.is_none(), "{task:?}");
+    assert_eq!(task.patch.as_deref(), Some(KEPT_WORK));
+    let output = proofkin::evidence::KEPT_WORK_COMMITTED;
+    other
+        .done(task_id, output, remade_record(boss, key, task_id))
+        .await;
+    let Message::TaskRequest { task_id, task, .. } = other
+        .next(|message| matches!(message, Message::TaskRequest { .. }))
+        .await
+    else {
+        unreachable!("a task");
+    };
+    let ask = task.pull_request.as_deref().expect("a pull request step");
+    assert_eq!(
+        (ask.branch.as_str(), ask.commit.as_str()),
+        ("p2p/boss/2-2", "c2")
+    );
+    other
+        .answer(task_id, true, "pull request #7 opened", None)
+        .await;
+}
+
+/// Asserts that the resumed `run` made review again on other from its kept work, saying why,
+/// and opened ship's pull request there.
+fn shipped_from_kept_work(run: &proofkin::runs::RunRecord, away: &str) {
+    let state = |id: &str| &run.steps.iter().find(|s| s.step.id == id).unwrap().state;
+    let made =
+        format!("made again from its kept work for step ship: worker holds its branch and {away}");
+    assert!(
+        matches!(state("review"), StepState::Done { peer, verified: true, note: Some(note), .. }
+            if peer == "other" && *note == made),
+        "{:?}",
+        state("review")
+    );
+    assert!(
+        matches!(state("ship"), StepState::Done { peer, output, .. }
+            if peer == "other" && output == "pull request #7 opened"),
+        "{:?}",
+        state("ship")
+    );
+}
+
+/// Issue #2176: a pull request step on a squad whose branch's member stays offline fails saying
+/// how to ship it. Resumed with `ship: again`, it doesn't wait for that member again: the step
+/// that made the branch is made again from the work the run kept, on another member of the
+/// squad, which is asked to commit that work as it was, without its model; the pull request
+/// step's card says so meanwhile. Then the pull request opens there, from that member's branch,
+/// with that work, signed by that member.
+#[tokio::test]
+async fn a_resumed_pull_request_step_ships_from_the_kept_work_on_another_member_while_its_branchs_member_is_offline()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, Some(Duration::from_secs(2))).await;
+    let mut other = kept_work_member(&boss, &other_key).await;
+    let (run, _waiting) = run_holder_steps(&boss, SHIP_ON_SQUAD, Some(reviewed(&boss, &key, true)));
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("the step gave up waiting")
+        .unwrap();
+    let offline = "worker holds the branch from step review and is offline: resume with \
+                   `ship: again` to ship it from the kept work on another member";
+    assert!(
+        matches!(&states["ship"], StepState::Failed { error, .. } if error == offline),
+        "{states:?}"
+    );
+    let first = saved_holder_run(&boss, &profile, &states);
+
+    let shipping = ship_from_kept_work(&mut other, &boss, &other_key);
+    let (second, cards) = resume_ship(&boss, &profile, &first.id, shipping).await;
+    shipped_from_kept_work(&second, "is offline");
+    assert_eq!(
+        cards,
+        [
+            "waiting for step review to be made again from its kept work: worker holds its branch \
+          and is offline"
+        ]
+    );
+    boss.shutdown().await;
+}
+
+/// Issue #2176: a pull request step on a squad whose branch's member is no longer on the
+/// allowlist doesn't wait for it: it fails at once, saying so and how to ship it. Resumed, the
+/// step that made the branch is made again from the work the run kept on another member, and
+/// the pull request opens there.
+#[tokio::test]
+async fn a_pull_request_step_whose_branchs_member_is_gone_fails_at_once_and_ships_from_the_kept_work_once_resumed()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let mut other = kept_work_member(&boss, &other_key).await;
+    assert!(boss.remove_trusted("worker"));
+    let (run, mut waiting) =
+        run_holder_steps(&boss, SHIP_ON_SQUAD, Some(reviewed(&boss, &key, true)));
+    let states = tokio::time::timeout(PEER_WAIT, run)
+        .await
+        .expect("it doesn't wait for the member")
+        .unwrap();
+    let gone = "worker holds the branch from step review and is no longer on the allowlist: \
+                resume with `ship: again` to ship it from the kept work on another member";
+    assert!(
+        matches!(&states["ship"], StepState::Failed { error, .. } if error == gone),
+        "{states:?}"
+    );
+    assert!(waiting.try_recv().is_err(), "it waited");
+    let first = saved_holder_run(&boss, &profile, &states);
+
+    let shipping = ship_from_kept_work(&mut other, &boss, &other_key);
+    let (second, _) = resume_ship(&boss, &profile, &first.id, shipping).await;
+    shipped_from_kept_work(&second, "is no longer on the allowlist");
+    boss.shutdown().await;
+}
+
+/// Issue #2176: resumed while the member holding its branch is online, a pull request step
+/// opens its pull request there from that branch, as before: no branch is made again, and the
+/// other member gets no task.
+#[tokio::test]
+async fn a_resumed_pull_request_step_opens_its_pull_request_on_its_branchs_member_while_that_is_online()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let mut other = kept_work_member(&boss, &other_key).await;
+    let mut worker =
+        StepPeer::connect_with(&boss, &key, "worker", PEER_CURRENT, app_share(), false).await;
+    let offline = "worker holds the branch from step review and is offline: resume with \
+                   `ship: again` to ship it from the kept work on another member";
+    let states = std::collections::BTreeMap::from([
+        ("review".to_owned(), reviewed(&boss, &key, true)),
+        ("ship".to_owned(), StepState::failed(None, offline.into())),
+    ]);
+    let first = saved_holder_run(&boss, &profile, &states);
+
+    let opening = async {
+        let task = pull_request_task(&mut worker).await;
+        worker
+            .answer(task, true, "pull request #7 opened", None)
+            .await;
+    };
+    let (second, cards) = resume_ship(&boss, &profile, &first.id, opening).await;
+    let state = |id: &str| &second.steps.iter().find(|s| s.step.id == id).unwrap().state;
+    assert_eq!(state("review"), &states["review"]);
+    assert!(
+        matches!(state("ship"), StepState::Done { peer, output, .. }
+            if peer == "worker" && output == "pull request #7 opened"),
+        "{:?}",
+        state("ship")
+    );
+    assert!(cards.is_empty(), "{cards:?}");
+    let asked = other.next(|message| matches!(message, Message::TaskRequest { .. }));
+    let asked = tokio::time::timeout(Duration::from_secs(1), asked).await;
+    assert!(asked.is_err(), "the other member was asked: {asked:?}");
+    boss.shutdown().await;
+}
+
+/// Issue #2176: kept work goes with the Microsoft 365 labels of the result it was kept from, as
+/// earlier work does. Resumed while the member holding the branch is offline, the step that made
+/// it is made again on the other member, which may not receive them: it isn't sent the work.
+/// The pull request step fails saying why, rather than being skipped, and the step that made
+/// the branch ends as it did, its kept work there for another resume.
+#[tokio::test]
+async fn kept_work_isnt_sent_where_its_labels_may_not_go_and_its_pull_request_step_says_why() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (key, other_key) = (SecretKey::generate(), SecretKey::generate());
+    let (boss, _events) = holder_boss(&key, &other_key, None).await;
+    let mut other = kept_work_member(&boss, &other_key).await;
+    // Worker's own knowledge, labeled Confidential, was in front of its model in step review.
+    let mut review = reviewed(&boss, &key, true);
+    if let StepState::Done {
+        evidence: Some(record),
+        ..
+    } = &mut review
+    {
+        record.context = vec![proofkin::evidence::ContextUse {
+            source: "knowledge".into(),
+            sha256: "0".repeat(64),
+            results: 1,
+            labels: vec!["Confidential".into()],
+        }];
+        *record = record.clone().sign(REVIEWED, &key);
+    }
+    let offline = "worker holds the branch from step review and is offline: resume with \
+                   `ship: again` to ship it from the kept work on another member";
+    let states = std::collections::BTreeMap::from([
+        ("review".to_owned(), review),
+        ("ship".to_owned(), StepState::failed(None, offline.into())),
+    ]);
+    let first = saved_holder_run(&boss, &profile, &states);
+
+    let (second, cards) = resume_ship(&boss, &profile, &first.id, async {}).await;
+    assert_eq!(
+        cards,
+        [
+            "waiting for step review to be made again from its kept work: worker holds its branch \
+          and is offline"
+        ]
+    );
+    let state = |id: &str| &second.steps.iter().find(|s| s.step.id == id).unwrap().state;
+    assert_eq!(state("review"), &states["review"]);
+    let refused = "worker holds the branch from step review and is offline, and making it again \
+                   from the kept work on other failed: step 'review' gets Microsoft 365 content \
+                   (labels: Confidential) that other may not receive: it has no Microsoft 365 \
+                   grant";
+    assert!(
+        matches!(state("ship"), StepState::Failed { error, .. } if error.starts_with(refused)),
+        "{:?}",
+        state("ship")
+    );
+    let asked = other.next(|message| matches!(message, Message::TaskRequest { .. }));
+    let asked = tokio::time::timeout(Duration::from_secs(1), asked).await;
+    assert!(
+        asked.is_err(),
+        "the other member was sent the kept work: {asked:?}"
+    );
     boss.shutdown().await;
 }
 

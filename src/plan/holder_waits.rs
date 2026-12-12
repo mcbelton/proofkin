@@ -5,15 +5,18 @@
 //! grace ([`Agent::step_task_grace`], 900 s of awake time). So does a step whose member installs
 //! or restarts onto an upgrade, until that ends, rather than go to it meanwhile. Its card says
 //! what it waits for. Once the member is back, the step opens its pull request from it; if it
-//! isn't back in time, the step fails as it did before. Meanwhile, the boss asks none of the
-//! members holding a branch one of the run's pull request steps is about to take to upgrade
-//! when idle, until the step has taken it (see [`about_to_take`]).
+//! isn't back in time, or is no longer on the allowlist, the step fails, on a squad saying how
+//! a resume ships it from the kept work on another member (#2176, see [`super::remakes`]).
+//! Meanwhile, the boss asks none of the members holding a branch one of the run's pull request
+//! steps is about to take to upgrade when idle, until the step has taken it (see
+//! [`about_to_take`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use super::controls::Moves;
 use super::pull_requests::committed_branch;
+use super::remakes::Remakes;
 use super::routing::routed;
 use super::{Plan, SquadStore, Step, StepState, Target};
 use crate::agent::{Agent, BranchHold, BranchHolds};
@@ -39,6 +42,33 @@ impl Holder {
             self.peer, self.source
         )
     }
+
+    /// That it holds the branch while it is where `presence` says.
+    pub(super) fn holds(&self, presence: Presence) -> String {
+        format!(
+            "{} holds the branch from step {} and {}",
+            self.peer,
+            self.source,
+            presence.said()
+        )
+    }
+
+    /// Why pull request step `step` fails while it is where `presence` says, and how to ship
+    /// it: resumed, from the kept work of the step that made its branch, on another member
+    /// (#2176), if the run kept a patch of that work (`kept`).
+    pub(super) fn stopped(&self, step: &str, presence: Presence, kept: bool) -> String {
+        let holds = self.holds(presence);
+        let none = "and the run kept no patch of that step's work for another member to ship it \
+                    from";
+        match (kept, presence) {
+            (true, _) => format!(
+                "{holds}: resume with `{step}: again` to ship it from the kept work on another \
+                 member"
+            ),
+            (false, Presence::Gone) => format!("{holds}, {none}"),
+            (false, _) => format!("{holds}, {none}: resume once {} is back", self.peer),
+        }
+    }
 }
 
 /// Where the member that holds a step's branch is (see [`presence`]).
@@ -52,6 +82,18 @@ pub(super) enum Presence {
     Upgrading,
     /// No longer on the allowlist: it doesn't come back.
     Gone,
+}
+
+impl Presence {
+    /// Where it is, as a step's failure or card says it.
+    pub(super) fn said(self) -> &'static str {
+        match self {
+            Presence::Here => "is online",
+            Presence::Away => "is offline",
+            Presence::Upgrading => "hasn't come back from its upgrade",
+            Presence::Gone => "is no longer on the allowlist",
+        }
+    }
 }
 
 /// Where `holder` is, as `agent` knows it.
@@ -107,8 +149,8 @@ pub(super) enum Look {
     /// It waits, its card saying this.
     Wait(String),
     /// The member wasn't back within the step's grace, or was removed from the allowlist while
-    /// the step waited for it: the step goes on as its placement says, and fails as before if
-    /// that found no member.
+    /// the step waited for it: the step goes on as its placement says, and fails if that found
+    /// no member.
     GaveUp,
 }
 
@@ -125,12 +167,17 @@ impl Drop for Wait {
 }
 
 /// The pull request steps of a run that wait for the member that holds their branch, by step,
-/// and the branches its pull request steps are about to take (see [`about_to_take`]).
+/// and the branches its pull request steps are about to take (see [`about_to_take`]). A resumed
+/// run's pull request step doesn't wait for that member again: it waits for its branch made
+/// again from its kept work (#2176, see [`Remakes`]).
 #[derive(Default)]
 pub(super) struct HolderWaits {
     waits: HashMap<String, Wait>,
     /// Where the branches go to hold back their members' upgrades: none in tests of the waits.
     holds: Option<BranchHolds>,
+    /// The branches made again from kept work. Here, not on its own, as what the run holds
+    /// across an await is part of its future (#1532).
+    pub(super) remakes: Remakes,
 }
 
 impl HolderWaits {
@@ -139,6 +186,7 @@ impl HolderWaits {
         Self {
             waits: HashMap::new(),
             holds: Some(holds),
+            remakes: Remakes::default(),
         }
     }
 
