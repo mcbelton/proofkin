@@ -5386,10 +5386,11 @@ ship after ok pr @alice:shop
   through all its tests (the claims gate's `N/M tests passed`, nextest's `M tests run:` or
   cargo's `N targets failed:`), and the head CI ran declares each of those tests. A local
   failure in one of CI's failing tests or in a test CI didn't run (such as one the fix adds),
-  or any other failed check (`fmt`, `clippy`, a build error, a timeout), still stops the
-  round with `CI needs a person: <job>`. Review rounds are unchanged; a conflict round
-  leaves the tests to CI too (see **A conflict round pushes once fmt and clippy accept its
-  merge** above).
+  or any other failed check (`fmt`, `clippy`, a build error), still stops the round with
+  `CI needs a person: <job>`. A check that timed out stops only the round's try (see **A CI
+  fix whose check timed out on the worker** below). Review rounds are unchanged; a conflict
+  round leaves the tests to CI too (see **A conflict round pushes once fmt and clippy accept
+  its merge** above).
 - GitHub's CI builds a pull request's head merged into its current base. So when the base
   has commits the head lacks, a review round or CI fix first merges the fetched base into
   its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
@@ -5412,9 +5413,43 @@ ship after ok pr @alice:shop
   the whole suite. A test that fails only in a parallel run on the worker, and passes when
   run alone, isn't evidence against its fix: the model notes the test in its reply, leaves it
   to the pull request's CI, and changes no unrelated test for it. Proofkin still runs the
-  round's checks, as above. Where the checks run on the worker instead (`checks: local`, or
+  round's checks, as above, but a CI fix leaves those that run the whole suite to that CI
+  (next item). Where the checks run on the worker instead (`checks: local`, or
   `auto` that left none to CI, in a repository whose conventions don't say `checks: ci`), the
   prompts say none of this, and a review round runs the checks and the tests its fix touches.
+- **A CI fix where the pull request's CI runs the checks** (#2246) runs the failing tests
+  CI's log names, by name, as its `failing tests` check (above), and never the folder's whole
+  `test` check. It leaves to that CI the folder's checks that run the whole suite (`test`, the
+  claims gate's `claims`, and any that runs `cargo test` or `cargo nextest run` with options
+  only) and the folder's check named like a failed job whose own log names failing tests it
+  runs by name (`test-windows` for `windows / test-windows`). Its model's `run_check` tool
+  doesn't offer them either. A check named like a failed job whose log names no test, such as
+  `clippy`, still runs, even when the round also fixes a test job. Failures seen only on the
+  worker are left to that CI, which runs the whole suite on the fix's push: the round doesn't
+  run the whole suite, and its model is told to leave to CI a test that fails only in a
+  parallel run on the worker (above). The round's comment says so: "CI verifies the fix: it
+  runs `test`, `test-windows` on the new head, which this round left to it (the pull
+  request's CI runs the checks: the round runs the failing tests CI named instead of the
+  whole suite)."
+- **A CI fix of the claims** (#2246). When each failed check failed on CI's claims gate alone
+  (every test passed, and the gate found only unproven claims, such as one that cites a test
+  by an id the gate doesn't know, or tests no claim names; or it stopped at a duplicate claim
+  id or a claim without one), the round fixes the claims. Its prompt names what the gate
+  found: the unproven claims, the test ids it couldn't match in the tests CI ran with the ids
+  CI ran the same test functions by, the tests no claim names and the duplicate ids. Its model
+  is told to fix the claims, and to change source or tests only when a claim's test is really
+  missing. Its check is `claims gate`, the claims gate against the tests CI ran, which runs no
+  test, with `changed` for any test the fix adds where the requester has full access (which
+  `changed` needs: it runs the folder's tests); it leaves the folder's checks, the whole
+  suite included, to the pull request's CI
+  ([details](docs/ci-fix-logs.md#a-failure-of-the-claims-gate-alone)).
+- **A CI fix whose check timed out on the worker** (#2246) is tried again, as after any
+  machine stop. When that check runs the whole suite (`test`, the claims gate's `claims`, or
+  one that runs `cargo test` or `cargo nextest run` with options only), the next tries leave
+  it to the pull request's CI, so it doesn't run whole again, and run the failing tests CI's
+  log names, by name, instead. Another check that timed out runs again. The round's comment
+  says why: "CI verifies the fix: it runs `test` on the new head, which this round left to it
+  (`test` timed out on this worker in the round's last try)."
 - A check that times out or runs out of disk space or memory, or a model that runs out of
   time on a round's last attempt, doesn't spend a conflict, CI or review attempt. The step
   says when and why it will try again: after 10 minutes, then after 30 more minutes if the
@@ -5991,7 +6026,8 @@ review @alice:app verify=test Check the change:
   included, each up to 30 minutes, the runtime's limit. At `full` access it also runs check
   `changed` on the workspace as it is now and up to 20 tests the model names, for tests that
   need the loopback the sandbox blocks (see [the shell sandbox](#the-shell-sandbox-full)); a
-  CI fix gets the tool too, with its round's checks and named tests. The tool shares the
+  CI fix gets the tool too, with its round's checks and named tests (a CI fix of the claims,
+  with checks `changed` and `claims gate`). The tool shares the
   workers' check slots. The 30 minutes
   start when the check runs, not when it starts waiting for a slot. The tool reports the
   wait separately from the time the command ran. It sends progress to clients that ask for
@@ -13198,7 +13234,11 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   for each pull request round (review, CI fix, merge):
   - the step's checks with a fixed command (in a round, the round's);
   - check `changed` on the workspace as it is now, comparing it with the commit the task
-    started from, as the runtime runs it after the model (not in a round);
+    started from, as the runtime runs it after the model (not in a round, but in a CI fix of
+    the claims, from the commit the round started from);
+  - in a CI fix of the claims, check `claims gate`: the claims gate on the workspace's claims
+    files against the tests CI ran, without running any test
+    ([details](docs/ci-fix-logs.md#a-failure-of-the-claims-gate-alone));
   - up to 20 tests named in one call. A Rust test goes by its full name (letters, digits,
     `_`, `::` and `-`), and the named ones run together in one run of the folder's test
     command with an exact filter: its `test` check, or else the first check that runs
@@ -13659,7 +13699,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space, and how to set up a Windows worker for faster builds
 - [docs/housekeeping.md](docs/housekeeping.md), [src/housekeeping.rs](src/housekeeping.rs) and [src/agent/housekeeping.rs](src/agent/housekeeping.rs): what an agent's work keeps on disk (its worktrees and their build caches, its task branches, the model's session logs), what its housekeeping removes and when, what it never removes, the four limits only its owner sets, `proofkin worktrees --clean [--dry-run]`, and each peer's footprint and last cleanup on the Peers list
 - [docs/avatars.md](docs/avatars.md) and [ui/avatars.js](ui/avatars.js): avatars, the corner mark that says what each agent is (the boss, another person's peer, a digital worker, a custom agent, a squad) and how the page knows, and the machine's mark beside the names of the agents on one machine
-- [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; and that the model has no `gh` or GitHub credentials
+- [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; that the model has no `gh` or GitHub credentials; and the fix of the claims a round makes when CI's claims gate alone failed, checked with the claims gate against the tests CI ran ([src/pulls/ci/evidence.rs](src/pulls/ci/evidence.rs), [src/pulls/claims.rs](src/pulls/claims.rs))
 - [docs/cancelled-checks.md](docs/cancelled-checks.md), [src/github/jobs.rs](src/github/jobs.rs) and [src/pulls/reruns.rs](src/pulls/reruns.rs): cancelled check runs ([#1717](https://github.com/mcbelton/proofkin/issues/1717)): the job a check run runs, directly or through a calling job; a cancelled run that another run of its job replaced counts for nothing, and one that none replaced holds the merge; the step re-runs its job once, saves the re-run on the pull request, and waits for a person, whose Retry re-runs it, if the re-run is cancelled too or GitHub refuses it
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share

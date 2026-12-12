@@ -17,7 +17,8 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
 use crate::protocol::{Phase, Progress, Waiting};
-use crate::pulls::ci::CiRerun;
+use crate::pulls::ci::{CiRerun, ClaimsFix};
+use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
     KeptRound, MachineStop, RetryRound, Stop, WorkFailed, failed_checks, why_failed,
 };
@@ -482,16 +483,66 @@ fn folder_check_for<'s>(share: &'s Share, failed: &str) -> Option<&'s str> {
 }
 
 /// The checks a CI fix's round leaves to the pull request's CI, and why: the folder's CI
-/// checks, and each folder's check named like one of the failed `checks` when CI ran it in
-/// less time than this worker's recorded time for it (`worker_millis`, by check name and
-/// command, see [`worker_check_millis`]). CI's run on the round's push then verifies the fix.
+/// checks; where that CI runs the checks (`in_ci`: the failed checks' logs, one for each of
+/// `checks`), those that run the folder's whole test suite ([`whole_suite`]), and the folder's
+/// check named like each failed check whose log names failing tests the round runs by name
+/// instead ([`failing_tests_check`], #2246); each of the folder's checks that timed out on
+/// this machine in the round's earlier tries (`timed_out`, #2246); and each folder's check
+/// named like one of the failed `checks` when CI ran it in less time than this worker's
+/// recorded time for it (`worker_millis`, by check name and command, see
+/// [`worker_check_millis`]). CI's run on the round's push then verifies the fix, and the round
+/// runs the failing tests CI's log names instead.
 fn round_ci_checks(
     share: &Share,
     checks: &[&FailedCheck],
+    in_ci: Option<&[&str]>,
+    timed_out: &[String],
     worker_millis: impl Fn(&str, &str) -> Option<u64>,
 ) -> (Vec<String>, Option<String>) {
     let mut ci = share.ci_checks.clone();
     let mut why = Vec::new();
+    if let Some(logs) = in_ci {
+        // A failed job whose own log names no test the round can run by name, such as a lint
+        // job's: the round runs the folder's check named like it, unless it runs the suite.
+        let runs_by_name = |log: &&str| failing_tests_check(log, share, true).is_some();
+        let by_name = logs.iter().any(runs_by_name);
+        let named = checks
+            .iter()
+            .zip(logs)
+            .filter(|(_, log)| runs_by_name(log))
+            .filter_map(|(check, _)| folder_check_for(share, &check.name));
+        let suites = share
+            .checks
+            .iter()
+            .filter(|(name, command)| whole_suite(name, command))
+            .map(|(name, _)| name.as_str());
+        let mut left = false;
+        for name in named.chain(suites) {
+            if !ci.iter().any(|c| c == name) {
+                ci.push(name.to_owned());
+                left = true;
+            }
+        }
+        if left {
+            why.push(if by_name {
+                "the pull request's CI runs the checks: the round runs the failing tests CI \
+                 named instead of the whole suite"
+                    .to_owned()
+            } else {
+                "the pull request's CI runs the checks: the round doesn't run the whole suite"
+                    .to_owned()
+            });
+        }
+    }
+    for name in timed_out {
+        if share.checks.contains_key(name) && !ci.iter().any(|c| c == name) {
+            ci.push(name.clone());
+            why.push(format!(
+                "{} timed out on this worker in the round's last try",
+                conflicts_named(std::slice::from_ref(name))
+            ));
+        }
+    }
     for check in checks {
         if let Some(name) = folder_check_for(share, &check.name)
             && !ci.iter().any(|c| c == name)
@@ -508,6 +559,65 @@ fn round_ci_checks(
         }
     }
     (ci, (!why.is_empty()).then(|| why.join("; ")))
+}
+
+/// Whether the folder's check `name`, running `command`, runs its whole test suite: its `test`
+/// check, its claims gate's check, which runs every test to match the claims, or a check that
+/// runs `cargo test` or `cargo nextest run` with options only.
+fn whole_suite(name: &str, command: &str) -> bool {
+    name == "test"
+        || name == crate::pulls::CLAIMS_CHECK
+        || crate::checks_mcp::runs_whole_suite(command)
+}
+
+/// The checks a CI fix of the claims runs (#2246), of those its round would run (`names`) and
+/// leave to the pull request's CI (`left`): the built-in checks, which run no folder command,
+/// and check `changed`, which runs the tests the fix adds, when the requester's `access` lets
+/// it run the folder's tests ([`crate::shares::changed_refusal`]). It leaves the folder's
+/// checks to CI. Besides them it runs the claims gate against the tests CI ran (see
+/// [`crate::pulls::claims::check`]).
+fn claims_fix_checks(
+    names: Vec<String>,
+    mut left: Vec<String>,
+    access: Access,
+) -> (Vec<String>, Vec<String>) {
+    let changed = crate::shares::changed_refusal(access).is_none();
+    let (mut run, folder): (Vec<String>, Vec<String>) = names
+        .into_iter()
+        .filter(|name| changed || name != crate::spec::CHANGED)
+        .partition(|name| crate::spec::is_built_in(name));
+    for name in folder {
+        if !left.contains(&name) {
+            left.push(name);
+        }
+    }
+    if changed && !run.iter().any(|name| name == crate::spec::CHANGED) {
+        run.push(crate::spec::CHANGED.to_owned());
+    }
+    (run, left)
+}
+
+/// What a CI fix of the claims says of the checks it leaves to CI (see [`ci_verifies_note`]).
+const CLAIMS_FIX_LEAVES: &str =
+    "a fix of the claims runs the claims gate against the tests CI ran instead";
+
+/// Notes in `timed_out` each of the folder's checks (`share`'s) of `results` that runs its
+/// whole test suite ([`whole_suite`]) and timed out on this machine: the CI fix's later tries
+/// leave it to the pull request's CI (#2246). Another check that timed out is tried again.
+fn note_timeouts(timed_out: &mut Vec<String>, results: &[CheckResult], share: &Share) {
+    for result in results {
+        let timed_out_here = format!("check {} timed out after ", result.name);
+        let stopped = result
+            .stop_reason()
+            .is_some_and(|why| why.starts_with(&timed_out_here));
+        let suite = share
+            .checks
+            .get(&result.name)
+            .is_some_and(|command| whole_suite(&result.name, command));
+        if stopped && suite && !timed_out.contains(&result.name) {
+            timed_out.push(result.name.clone());
+        }
+    }
 }
 
 /// This machine's recorded time for check `name` running `command` (see
@@ -2593,15 +2703,34 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             _ => (Vec::new(), String::new()),
         };
         let failed_names: Vec<&str> = failed.iter().map(|check| check.name.as_str()).collect();
+        // Where the pull request's CI runs the checks, a review round or CI fix runs only the
+        // tests it adds or changes (#1583), and a CI fix leaves the whole suite to CI (#2246).
+        let in_ci = matches!(work, PullTask::Ci(..) | PullTask::Reviews(_))
+            && crate::pulls::checks_run_in_ci(&wt.path, &signed.left_to_ci);
+        // A CI fix whose every check failed on CI's claims gate alone fixes the claims (#2246).
+        let claims_fix = match work {
+            PullTask::Ci(failures, ..) => ClaimsFix::of(failures),
+            _ => None,
+        };
         // A CI fix leaves to CI the checks it runs whole, and those it ran faster than this
         // worker does.
-        let (ci, faster) = match work {
-            PullTask::Ci(..) if access >= Access::Full => {
-                round_ci_checks(share, &failed, worker_check_millis)
+        let (ci, why_left) = match work {
+            PullTask::Ci(failures, ..) if access >= Access::Full => {
+                let logs: Vec<&str> = failures.iter().map(|(_, log)| log.text.as_str()).collect();
+                let in_ci = in_ci.then_some(logs.as_slice());
+                round_ci_checks(share, &failed, in_ci, &retry.timed_out, worker_check_millis)
             }
             _ => (share.ci_checks.clone(), None),
         };
         let (names, left_to_ci) = pull_round_checks(signed, share, access, &failed_names, &ci);
+        // A fix of the claims runs check changed and the claims gate, and leaves the rest to CI.
+        let (names, left_to_ci, why_left) = match &claims_fix {
+            Some(_) => {
+                let (names, left) = claims_fix_checks(names, left_to_ci, access);
+                (names, left, Some(CLAIMS_FIX_LEAVES.to_owned()))
+            }
+            None => (names, left_to_ci, why_left),
+        };
         // A merge round pushes once the folder's lint checks accept the merge (#1319).
         let merging = matches!(work, PullTask::Conflicts(_) | PullTask::Fix(..));
         let (names, left_to_ci) = if merging {
@@ -2613,7 +2742,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let merge_note = merge_round_note(&names, &left_to_ci).filter(|_| merging);
         let ci_verifies = match work {
-            PullTask::Ci(..) => ci_verifies_note(&left_to_ci, faster.as_deref()),
+            PullTask::Ci(..) => ci_verifies_note(&left_to_ci, why_left.as_deref()),
             PullTask::Conflicts(_) | PullTask::Fix(..) => merge_verifies_note(&left_to_ci),
             PullTask::Reviews(_) => None,
         };
@@ -2629,7 +2758,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         }
         // A CI fix runs the tests CI's logs name first, before any check that runs them too.
         let failing_command = match work {
-            PullTask::Ci(..) if access >= Access::Full => {
+            PullTask::Ci(..) if access >= Access::Full && claims_fix.is_none() => {
                 failing_tests_check(&ci_logs, share, !left_to_ci.is_empty() || !broad.is_empty())
             }
             _ => None,
@@ -2668,6 +2797,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         let mut ctx = TaskContext::new(access, &wt.path);
         ctx.sessions = self.task_sessions(id, task_id);
+        // What a fix of the claims's claims gate is judged against: the tests CI ran, and what
+        // the gate finds where the round starts that CI didn't report, left to CI (#2246).
+        let against = match &claims_fix {
+            Some(fix) => {
+                Some(Against::from_start(&wt.path, &wt.base, fix.runs.clone(), &fix.reported).await)
+            }
+            None => None,
+        };
         // A round's model may run the round's checks, and tests it names (in a CI fix, those CI's
         // log names), through the checks tool while it works, outside its sandbox, which blocks
         // loopback and, on Windows, Git's sh.exe (#1768, #1940): only the round's checks after it
@@ -2676,12 +2813,23 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // Kept until the round ends, which removes it: the tool's runs count across its
         // attempts, so the budget it states is the round's.
         let mut round_runs = None;
+        // What its claims gate is judged against, for the tool: kept until the round ends too.
+        let mut claims_tests = None;
         if let Some(program) = &self.task_checks
             && access >= Access::Full
             && provider != Provider::Codex
         {
+            // A fix of the claims's tool runs check changed from where the round started, and
+            // the claims gate.
+            let start = against.as_ref().map(|_| (wt.base.as_str(), Path::new("")));
+            let root = self.worktrees_dir.join(&share.name);
             offers =
-                crate::checks_mcp::Offers::full_access(None, &wt.path, &wt.path, &share.checks);
+                crate::checks_mcp::Offers::full_access(start, &share.path, &root, &share.checks);
+            if let Some(against) = &against {
+                claims_tests
+                    .insert(crate::checks_mcp::ClaimsTests::new(against)?)
+                    .offer(&mut offers);
+            }
             let commands: Vec<(String, String)> = checks
                 .iter()
                 .filter_map(|(name, command)| command.map(|c| ((*name).clone(), c.clone())))
@@ -2698,10 +2846,6 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             && checks.iter().any(|(name, command)| {
                 name.as_str() == crate::pulls::CLAIMS_CHECK && command.is_some()
             });
-        // Where the pull request's CI runs the checks, a review round or CI fix runs only the
-        // tests it adds or changes (#1583).
-        let in_ci = matches!(work, PullTask::Ci(..) | PullTask::Reviews(_))
-            && crate::pulls::checks_run_in_ci(&wt.path, &signed.left_to_ci);
         let guidance = crate::pulls::check_guidance(
             crate::pulls::has_claims_gate(&wt.path, &share.checks),
             claims_offered,
@@ -2760,14 +2904,21 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .zip(&saved)
                     .map(|((check, log), saved)| (check, log, saved.as_slice()))
                     .collect();
-                (
-                    crate::pulls::ci::fix_prompt(
+                let guidance = ci_fix_guidance(&guidance, &ci_logs, &wt.path, &offers);
+                // A fix of the claims is told what CI's claims gate found, and its check.
+                let prompt = match &claims_fix {
+                    Some(fix) => crate::pulls::ci::claims_fix_prompt(
                         &shown,
-                        &ci_fix_guidance(&guidance, &ci_logs, &wt.path, &offers),
+                        fix,
+                        &guidance,
+                        claims_tests.is_some(),
+                        checks
+                            .iter()
+                            .any(|(name, _)| name.as_str() == crate::spec::CHANGED),
                     ),
-                    failed_check.as_str(),
-                    "CI fix",
-                )
+                    None => crate::pulls::ci::fix_prompt(&shown, &guidance),
+                };
+                (prompt, failed_check.as_str(), "CI fix")
             }
             PullTask::Reviews(threads) => (
                 reviews::prompt(threads, &guidance, in_ci),
@@ -2776,12 +2927,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             ),
         };
         let attempts = 2;
+        let mut asked_checks: Vec<String> =
+            checks.iter().map(|(name, _)| (*name).clone()).collect();
+        if against.is_some() {
+            asked_checks.push(CLAIMS_GATE.to_owned());
+        }
         let mut task = LlmTask::new(provider, asked.clone())
             .in_share(&share.name)
-            .with_checks(
-                checks.iter().map(|(name, _)| (*name).clone()).collect(),
-                Some(attempts),
-            );
+            .with_checks(asked_checks, Some(attempts));
         let deps = checks
             .iter()
             .position(|(name, _)| name.as_str() == crate::spec::DEPS)
@@ -3137,12 +3290,21 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         .await;
                     results.extend(checked);
                     notes.extend(more);
+                    // A fix of the claims's claims gate, against the tests CI ran (#2246).
+                    if let Some(against) = &against {
+                        let gate = crate::pulls::claims::check(&wt.path, against, Some(&wt.base));
+                        results.push(gate.await);
+                    }
                 }
                 if let Some(why) = results
                     .iter()
                     .filter(|r| r.blocks(defer_to_ci))
                     .find_map(CheckResult::stop_reason)
                 {
+                    // Its next try leaves a check of the folder that timed out to CI (#2246).
+                    if is_ci {
+                        note_timeouts(&mut retry.timed_out, &results, share);
+                    }
                     return Err(MachineStop(why).into());
                 }
                 // A CI fix is judged by CI's failing tests: a check that fails here only in
@@ -3633,7 +3795,7 @@ mod tests {
             assert_eq!((name, command), ("test", "cargo test --locked"));
             Some(30 * 60_000)
         };
-        let (ci, faster) = round_ci_checks(&share, &[&check], worker);
+        let (ci, faster) = round_ci_checks(&share, &[&check], None, &[], worker);
         assert_eq!(ci, ["test"]);
         assert_eq!(
             faster.as_deref(),
@@ -3658,15 +3820,118 @@ mod tests {
 
         let runs_here = (Vec::<String>::new(), None);
         check.millis = Some(30 * 60_000);
-        assert_eq!(round_ci_checks(&share, &[&check], worker), runs_here);
+        assert_eq!(
+            round_ci_checks(&share, &[&check], None, &[], worker),
+            runs_here
+        );
         check.millis = None;
-        assert_eq!(round_ci_checks(&share, &[&check], worker), runs_here);
+        assert_eq!(
+            round_ci_checks(&share, &[&check], None, &[], worker),
+            runs_here
+        );
         check.millis = Some(1);
-        assert_eq!(round_ci_checks(&share, &[&check], |_, _| None), runs_here);
+        let unknown = |_: &str, _: &str| None;
+        assert_eq!(
+            round_ci_checks(&share, &[&check], None, &[], unknown),
+            runs_here
+        );
         let (run, left) = pull_round_checks(&signed, &share, Access::Full, &["CI / test"], &[]);
         assert_eq!(run, ["fmt", "clippy", "test"]);
         assert!(left.is_empty());
         assert_eq!(ci_verifies_note(&left, None), None);
+    }
+
+    /// Issue #2246: where the pull request's CI runs the checks (`checks: ci`), a CI fix runs
+    /// neither the folder's checks that run the whole suite (`test`, and the claims gate's
+    /// `claims`) nor those named like the failed CI jobs whose own logs name failing tests it
+    /// runs by name instead (`test`, and `test-windows` of `windows / test-windows`), so its
+    /// checks tool doesn't offer them; it leaves them to CI, which verifies the fix. A check
+    /// named like a failed job whose log names no test, such as a lint job, still runs, even
+    /// beside a test job whose log does. Where the checks run on the worker, the round runs what
+    /// it ran. A fix of the claims runs check `changed` (with full access, which it needs) and
+    /// leaves the folder's checks to CI.
+    #[test]
+    fn where_ci_runs_the_checks_a_ci_fix_runs_the_failing_tests_by_name_not_the_whole_suite() {
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w", key, key, 1);
+        signed.checks = ["fmt", "clippy"]
+            .into_iter()
+            .map(|name| CheckResult {
+                name: name.into(),
+                command: format!("run {name}"),
+                exit_code: Some(0),
+                passed: true,
+                fails_without_change: false,
+                millis: 1,
+                output: String::new(),
+                cost: None,
+            })
+            .collect();
+        let mut share = ci_share(&[]);
+        share.checks.insert(
+            "test-windows".into(),
+            "cargo test --locked --target x86_64-pc-windows-msvc".into(),
+        );
+        let jobs = [
+            FailedCheck::named("test"),
+            FailedCheck::named("windows / test-windows"),
+        ];
+        let failed: Vec<&FailedCheck> = jobs.iter().collect();
+        let names: Vec<&str> = jobs.iter().map(|job| job.name.as_str()).collect();
+        let unknown = |_: &str, _: &str| None;
+        let log = "test plan::tests::parses ... FAILED";
+
+        let (ci, why) = round_ci_checks(&share, &failed, Some(&[log, log]), &[], unknown);
+        assert_eq!(ci, ["test", "test-windows", "claims"]);
+        let (run, left) = pull_round_checks(&signed, &share, Access::Full, &names, &ci);
+        assert_eq!(run, ["fmt", "clippy"]);
+        assert_eq!(left, ["test", "test-windows"]);
+        assert_eq!(
+            ci_verifies_note(&left, why.as_deref()).as_deref(),
+            Some(concat!(
+                "CI verifies the fix: it runs `test`, `test-windows` on the new head, which this ",
+                "round left to it (the pull request's CI runs the checks: the round runs the ",
+                "failing tests CI named instead of the whole suite)."
+            ))
+        );
+        assert_eq!(
+            failing_tests_check(log, &share, !left.is_empty()).as_deref(),
+            Some("cargo test --locked -- plan::tests::parses")
+        );
+        // A failed job whose log names no test, such as a lint job: its check still runs.
+        let clippy = FailedCheck::named("CI / clippy");
+        let lint = "error: unused variable: `x`";
+        let (ci, why) = round_ci_checks(&share, &[&clippy], Some(&[lint]), &[], unknown);
+        assert_eq!(ci, ["claims", "test"]);
+        assert_eq!(
+            why.as_deref(),
+            Some("the pull request's CI runs the checks: the round doesn't run the whole suite")
+        );
+        let (run, left) = pull_round_checks(&signed, &share, Access::Full, &["CI / clippy"], &ci);
+        assert_eq!(run, ["fmt", "clippy"]);
+        assert!(left.is_empty());
+        // So does it beside a failed test job whose log names failing tests.
+        let both = [&jobs[0], &clippy];
+        let (ci, _) = round_ci_checks(&share, &both, Some(&[log, lint]), &[], unknown);
+        assert_eq!(ci, ["test", "claims"]);
+        let both_names = ["test", "CI / clippy"];
+        let (run, left) = pull_round_checks(&signed, &share, Access::Full, &both_names, &ci);
+        assert_eq!(run, ["fmt", "clippy"]);
+        assert_eq!(left, ["test"]);
+
+        let (ci, why) = round_ci_checks(&share, &failed, None, &[], unknown);
+        assert!(ci.is_empty() && why.is_none(), "{ci:?} {why:?}");
+        let (mut run, left) = pull_round_checks(&signed, &share, Access::Full, &names, &ci);
+        assert_eq!(run, ["fmt", "clippy", "test", "test-windows"]);
+        assert!(left.is_empty());
+
+        let (fix_run, fix_left) = claims_fix_checks(run.clone(), left.clone(), Access::Full);
+        assert_eq!(fix_run, ["changed"]);
+        assert_eq!(fix_left, ["fmt", "clippy", "test", "test-windows"]);
+        // Check changed runs the folder's tests: without full access, the fix doesn't run it.
+        run.push("changed".into());
+        let (fix_run, _) = claims_fix_checks(run, left, Access::WorkspaceWrite);
+        assert!(fix_run.is_empty(), "{fix_run:?}");
     }
 
     /// Issue #1188: when every test CI's log names is in a file the pull request adds or
@@ -4165,6 +4430,269 @@ mod tests {
         );
         let tree = git(&wt.path, &["ls-tree", "-r", "--name-only", &fixed.tree]);
         assert_eq!(tree, "a.txt\n");
+        drop(wt);
+        agent.shutdown().await;
+    }
+
+    /// Runs git with `args` in `dir`: what it printed.
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {said}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A check of signed work, as it passed.
+    fn passed_check(name: &str, command: &str) -> CheckResult {
+        CheckResult {
+            name: name.into(),
+            command: command.into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            millis: 1,
+            output: String::new(),
+            cost: None,
+        }
+    }
+
+    /// Issue #2246: a CI fix whose check that runs the whole suite timed out on the machine is
+    /// tried again without it: its next try leaves the check to the pull request's CI, which
+    /// verifies the fix, and says why. A timed-out check that doesn't run the whole suite, which
+    /// CI may not run, is tried again as before.
+    #[tokio::test]
+    async fn a_ci_fix_whose_check_timed_out_tries_again_leaving_that_check_to_ci() {
+        let repo = crate::worktree::tests::repo().await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let head = git_in(repo.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        let model = Arc::new(Finisher::default());
+        let mut config = crate::agent::tests::local_peer("w1");
+        config.executor = Some(model.clone());
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let slow = r#"node -e "setTimeout(() => {}, 60000)""#;
+        let mut share = ci_share(&[]);
+        share.path = repo.path().to_owned();
+        share.checks = [("test".to_owned(), slow.to_owned())].into();
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+        signed.checks = vec![passed_check("test", slow)];
+        let failures = [(
+            FailedCheck::named("CI / build"),
+            CiLog::read("fake CI failure", "the failed job's log", 1),
+        )];
+        let requester = SecretKey::generate().public();
+        let mut retry = RetryRound::default();
+
+        let wt = Worktree::for_pull_request(repo.path(), &root, "p2p/boss/1", &head)
+            .await
+            .unwrap();
+        let stopped = agent
+            .inner
+            .run_pull_task(
+                &requester,
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                PullTask::Ci(&failures, None, &head),
+                "CI fix 1 of 2",
+                &signed,
+                &mut retry,
+                Duration::from_secs(1),
+                None,
+            )
+            .await
+            .err()
+            .expect("the check timed out");
+        let stop = stopped.downcast_ref::<MachineStop>().map(|stop| &stop.0);
+        assert_eq!(
+            stop.map(String::as_str),
+            Some("check test timed out after 1s"),
+            "{stopped:#}"
+        );
+        assert_eq!(retry.timed_out, ["test"]);
+        drop(wt);
+
+        let wt = Worktree::for_pull_request(repo.path(), &root, "p2p/boss/1", &head)
+            .await
+            .unwrap();
+        let fixed = agent
+            .inner
+            .run_pull_task(
+                &requester,
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                PullTask::Ci(&failures, None, &head),
+                "CI fix 1 of 2",
+                &signed,
+                &mut retry,
+                Duration::from_secs(1),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            fixed.details.contains(
+                "CI verifies the fix: it runs `test` on the new head, which this round left to \
+                 it (`test` timed out on this worker in the round's last try)."
+            ),
+            "{}",
+            fixed.details
+        );
+        assert_eq!(model.seen.lock().unwrap().len(), 2);
+        drop(wt);
+        agent.shutdown().await;
+
+        let mut e2e = passed_check("e2e", slow);
+        (e2e.passed, e2e.exit_code) = (false, None);
+        e2e.output = "timed out after 1s".into();
+        share.checks.insert("e2e".into(), slow.into());
+        let mut noted = Vec::new();
+        note_timeouts(&mut noted, &[e2e], &share);
+        assert!(noted.is_empty(), "{noted:?}");
+    }
+
+    /// A model that records each task's prompt, then cites the test the claims gate couldn't
+    /// match, `lib::x::tests::t`, by the id CI ran it by, in `evidence/claims.json`.
+    #[derive(Default)]
+    struct ClaimsFixer {
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for ClaimsFixer {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            self.prompts.lock().unwrap().push(task.prompt.clone());
+            let path = ctx.workspace.join("evidence").join("claims.json");
+            let claims = std::fs::read_to_string(&path)?;
+            std::fs::write(&path, claims.replace("lib::x::tests::t", "lib::x::t"))?;
+            Ok(Ran::new("Reason: cited the test by the gate's id", None))
+        }
+    }
+
+    /// Issue #2246: a CI fix whose failed check failed on CI's claims gate alone fixes the
+    /// claims. Its model is told what the gate found, and its checks are the claims gate against
+    /// the tests CI ran and check `changed`, which run no folder command: it leaves the
+    /// folder's checks, such as its whole `test`, to CI. Its fix changes the claims alone.
+    #[tokio::test]
+    async fn a_fix_of_the_claims_is_checked_with_the_claims_gate_not_the_folders_checks() {
+        use crate::pulls::ci::ClaimsFailure;
+        use crate::pulls::claims::{CiTests, Problem};
+
+        let repo = crate::worktree::tests::repo().await;
+        let claims = serde_json::json!({"claims": [
+            {"id": "C-1", "claim": "One.", "tests": ["lib::y::u"]},
+            {"id": "C-2", "claim": "Two.", "tests": ["lib::x::tests::t"]},
+        ]});
+        std::fs::create_dir(repo.path().join("evidence")).unwrap();
+        let file = repo.path().join("evidence").join("claims.json");
+        std::fs::write(file, claims.to_string()).unwrap();
+        git_in(repo.path(), &["add", "-A"]);
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "claims",
+        ];
+        git_in(repo.path(), &commit);
+        let head = git_in(repo.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+
+        let mut log = CiLog::read(
+            "FAIL: 1/2 claims proven, 2/2 tests passed.",
+            "the failed job's log",
+            1,
+        );
+        log.claims = Some(ClaimsFailure {
+            problems: [Problem::Test {
+                claim: "C-2".into(),
+                test: "lib::x::tests::t".into(),
+                status: "missing".into(),
+                windows: false,
+            }]
+            .into(),
+            tests: Some(CiTests {
+                windows: false,
+                tests: ["lib::x::t", "lib::y::u"]
+                    .into_iter()
+                    .map(|test| (test.to_owned(), "ok".to_owned()))
+                    .collect(),
+            }),
+        });
+        let failures = [(FailedCheck::named("test"), log)];
+        let model = Arc::new(ClaimsFixer::default());
+        let mut config = crate::agent::tests::local_peer("w1");
+        config.executor = Some(model.clone());
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let never = "git grep -q never-in-this-repository";
+        let mut share = ci_share(&[]);
+        share.path = repo.path().to_owned();
+        share.checks = [("test", never), ("claims", never)]
+            .map(|(name, command)| (name.to_owned(), command.to_owned()))
+            .into();
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+        signed.checks = vec![passed_check("test", never), passed_check("claims", never)];
+        let wt = Worktree::for_pull_request(repo.path(), &root, "p2p/boss/1", &head)
+            .await
+            .unwrap();
+        let fixed = agent
+            .inner
+            .run_pull_task(
+                &SecretKey::generate().public(),
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                PullTask::Ci(&failures, None, &head),
+                "CI fix 1 of 2",
+                &signed,
+                &mut RetryRound::default(),
+                CHECK_TIMEOUT,
+                None,
+            )
+            .await
+            .unwrap();
+
+        for expected in [
+            "Checks passed: `changed`, `claims gate`.",
+            "CI verifies the fix: it runs `test`, `claims` on the new head, which this round left \
+             to it (a fix of the claims runs the claims gate against the tests CI ran instead).",
+        ] {
+            assert!(fixed.details.contains(expected), "{}", fixed.details);
+        }
+        let prompts = model.prompts.lock().unwrap().clone();
+        let [prompt] = prompts.as_slice() else {
+            panic!("one model run: {prompts:?}");
+        };
+        for expected in [
+            "## Fix the claims of a failing pull request check\n",
+            "- `lib::x::tests::t`, cited by `C-2`: CI ran the same test function as `lib::x::t`\n",
+        ] {
+            assert!(prompt.contains(expected), "{prompt}");
+        }
+        let changed = git_in(&wt.path, &["diff", "--name-only", &head, &fixed.tree]);
+        assert_eq!(changed, "evidence/claims.json\n");
         drop(wt);
         agent.shutdown().await;
     }

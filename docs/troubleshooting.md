@@ -103,7 +103,7 @@ name or number that changes.
 | `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. If its checks failed, a fix commit was tried after it; the message then names the files the fix changed outside the conflicts and the failing checks, where to start. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `review comments need a person: <why>` | The review round ended on what waiting doesn't mend: GitHub refused its sign-in or a permission, Proofkin couldn't read the review threads, the round declined a person's thread and fixed none (`declined review threads from people are still open`), its model failed or its model's work failed its checks, or the head or threads changed while it worked. Its comment marks its threads as tried, so no later round takes them up by itself. A failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). | Fix what it names, such as a sign-in (`gh auth login` on the worker) or a declined thread (answer or resolve it on GitHub), then **Try another round** or **Address review comments** on the card. |
-| `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped. It is tried again after 10 minutes, then after 30. | Wait, or **Try again** now. |
+| `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped, or one of its checks timed out or ran out of disk space or memory. It is tried again after 10 minutes, then after 30. A CI fix's check that runs the whole suite and timed out (`...: check test timed out after 1800s`) is left to the pull request's CI on its next tries, which run the failing tests CI's log names, by name, instead (#2246); another check that timed out runs again. | Wait, or **Try again** now. |
 | ``review round 1 of 3 · attempt 2 of 2: the model is addressing pull request review comments, going on from its last run's 14 changed files (it timed out after 60 minutes)`` | The round's model run reached its 60-minute limit with an attempt left. Its next run goes on in the same folder from what the last one changed, told what changed, which checks it ran and its last notes, rather than starting over (#1677, [more](#when-a-rounds-model-times-out)). | Wait. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: the model timed out after 60 minutes; the next try goes on from its 14 changed files` | The round's model run timed out on its last attempt. A review round or CI fix keeps what it changed and hadn't committed for its next try, as a moved round does: that try applies it (`review round 1 of 3: applied what its last try changed and hadn't committed when the model timed out after 60 minutes; its model goes on from them`) and its model goes on from there. A run that changed nothing (`…, having changed nothing; the next try starts over`), and a conflict update, start over ([more](#when-a-rounds-model-times-out)). | Wait, or **Try again** now. If a round keeps timing out, split what its review threads ask into a follow-up issue. |
 | `a call to GitHub failed (TLS handshake timeout); trying again in 5 s` | A review round's or CI fix's call to GitHub failed for a moment: a TLS handshake or other timeout, a connection reset or refused, a host name that didn't resolve, HTTP 502, 503 or 504, or a secondary rate limit. It is made again up to three more times, after 5, 15 and 40 seconds; a reply or comment only when GitHub surely didn't get it. Sign-in and permission errors aren't ([more](#when-github-fails-during-a-round)). | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
@@ -372,7 +372,9 @@ as the checks after the model do. At `full` access, with Copilot or Claude, for 
 with checks and each pull request round (review, CI fix, merge), the tool runs:
 
 - the step's checks with a fixed command;
-- check `changed` on the workspace as it is now (not in a round);
+- check `changed` on the workspace as it is now (not in a round, but in a CI fix of the
+  claims, which also gets check `claims gate`:
+  [a failure of the claims gate alone](ci-fix-logs.md#a-failure-of-the-claims-gate-alone));
 - up to 20 tests named in one call: Rust tests by their full names, test target files
   `tests/NAME.rs`, and Node.js test files under `tests/` ending in `.test.cjs` or
   `.test.mjs`. A name with a space, a shell character, a backslash or a `..` segment, an
@@ -727,17 +729,23 @@ to leave to that CI a test that fails only in a parallel run on the worker but p
 noting it in its reply instead of changing unrelated tests for it (see
 **Which tests a review round or CI fix runs** in
 [Pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+When CI's claims gate alone failed, the round is a fix of the claims: it is told to fix the
+claims files, and to change source or tests only when a test a claim cites is really missing
+([a failure of the claims gate alone](ci-fix-logs.md#a-failure-of-the-claims-gate-alone)).
 Expected changes:
 
 - lint and format fixes;
-- a test corrected to match the design, when the test was wrong.
+- a test corrected to match the design, when the test was wrong;
+- in a fix of the claims, a claim that cites a test by the id the claims gate knows it by, a
+  new id for a claim that shared one, or a claim for a test no claim named.
 
 Look closer at:
 
 - removed or loosened assertions;
 - `#[ignore]`, skipped or deleted tests;
 - new `#[allow(...)]` or lint exceptions;
-- any change in behaviour, rather than in the test or the lint.
+- any change in behaviour, rather than in the test or the lint;
+- in a fix of the claims, a deleted claim, or any change outside the claims files.
 
 Show a fix with `git show <commit>`. If it weakened a test, revert the commit and fix the
 cause.

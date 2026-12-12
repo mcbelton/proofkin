@@ -27,6 +27,7 @@ use crate::changed_tests::{Outcome, Start, Target};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
+use crate::pulls::claims::CLAIMS_GATE;
 use crate::spec::{CHANGED, DEPS};
 
 /// The server's name in the task's MCP servers.
@@ -232,6 +233,10 @@ pub struct Offers {
     /// With --named-tests: the folder's test command, which Rust tests run with.
     #[arg(long, value_name = "COMMAND", requires = "named_tests")]
     pub test_command: Option<String>,
+    /// Offer check `claims gate` (a CI fix of the claims, #2246): the claims gate on the claims
+    /// files, against the tests CI ran that this file lists, without running any test.
+    #[arg(long, value_name = "FILE")]
+    pub claims_tests: Option<PathBuf>,
 }
 
 impl Offers {
@@ -303,8 +308,53 @@ impl Offers {
         if let Some(command) = &self.test_command {
             args.extend(["--test-command".to_owned(), command.clone()]);
         }
+        if let Some(path) = &self.claims_tests {
+            args.extend(["--claims-tests".to_owned(), path.display().to_string()]);
+        }
         args
     }
+}
+
+/// What the claims gate a CI fix of the claims offers its model is judged against (#2246): the
+/// tests CI ran, and what it leaves to CI, in a file of Proofkin's home, which the model's
+/// sandbox can't write (`--claims-tests`). Dropping this, as the round ends, removes it.
+pub(crate) struct ClaimsTests(PathBuf);
+
+impl ClaimsTests {
+    /// The file of `against`, for a round starting.
+    pub(crate) fn new(against: &crate::pulls::claims::Against) -> Result<Self> {
+        let home = std::path::absolute(crate::profile::data_root()?)
+            .context("resolving Proofkin home for the task's checks")?;
+        let dir = home.join("task-checks");
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = dir.join(format!("{}.claims.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(against)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    /// Has the tool offer the claims gate, judged against this file.
+    pub(crate) fn offer(&self, offers: &mut Offers) {
+        offers.claims_tests = Some(self.0.clone());
+    }
+
+    /// What the file at `path` holds.
+    fn read(path: &Path) -> Result<crate::pulls::claims::Against> {
+        let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_slice(&text).with_context(|| format!("reading {}", path.display()))
+    }
+}
+
+impl Drop for ClaimsTests {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Whether `command` runs a folder's whole Rust test suite: `cargo test` or `cargo nextest run`
+/// with options only (see [`TestCommand::parse`]).
+pub(crate) fn runs_whole_suite(command: &str) -> bool {
+    TestCommand::parse(command).is_some()
 }
 
 /// The folder's test command the tool runs the Rust tests a model names with: of its
@@ -721,6 +771,8 @@ enum Asked {
     Check(String),
     /// Check `changed`.
     Changed,
+    /// Check `claims gate`, of a CI fix of the claims.
+    ClaimsGate,
     /// The tests it names.
     Tests(Vec<Named>),
     /// One test it names, run `times` times in a row.
@@ -733,6 +785,7 @@ impl Asked {
         match self {
             Self::Check(name) => format!("check {name}"),
             Self::Changed => format!("check {CHANGED}"),
+            Self::ClaimsGate => format!("check {CLAIMS_GATE}"),
             Self::Tests(_) => "the tests".to_owned(),
             Self::Loop { test, .. } => format!("the loop of `{}`", test.text()),
         }
@@ -836,13 +889,17 @@ impl Checks {
         Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
-    /// The checks it runs by name: the step's, and `changed` where it is offered.
+    /// The checks it runs by name: the step's, `changed` where it is offered, and `claims gate`
+    /// where it is.
     fn names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.checks.keys().map(String::as_str).collect();
         if self.offers.start().is_some() && !self.checks.contains_key(CHANGED) {
             names.push(CHANGED);
-            names.sort_unstable();
         }
+        if self.offers.claims_tests.is_some() && !self.checks.contains_key(CLAIMS_GATE) {
+            names.push(CLAIMS_GATE);
+        }
+        names.sort_unstable();
         names
     }
 
@@ -863,6 +920,11 @@ impl Checks {
         };
         if self.offers.start().is_some() {
             description += " Check changed runs the Rust tests your change adds or edits, and the unit tests of the source files it changes, on your workspace as it is now, as the runtime runs it after you.";
+        }
+        if self.offers.claims_tests.is_some() {
+            description += &format!(
+                " Check {CLAIMS_GATE} runs the claims gate on the claims files of your workspace as it is now, against the tests CI ran, without running any test, as the runtime runs it after you."
+            );
         }
         let rust = self
             .offers
@@ -1005,6 +1067,8 @@ impl Checks {
             Ok(Asked::Check(name.to_owned()))
         } else if name == CHANGED && self.offers.start().is_some() {
             Ok(Asked::Changed)
+        } else if name == CLAIMS_GATE && self.offers.claims_tests.is_some() {
+            Ok(Asked::ClaimsGate)
         } else {
             Err(format!(
                 "there is no check {name:?}; this step's checks are: {}",
@@ -1205,6 +1269,28 @@ impl Checks {
                     &mut count,
                 )
                 .await;
+                (r, None)
+            }
+            // As the runtime runs it after the model: no test runs, so it takes no check slot.
+            Asked::ClaimsGate => {
+                count(CheckProgress::Starting);
+                let path = self.offers.claims_tests.as_deref().unwrap_or(Path::new(""));
+                let r = match ClaimsTests::read(path) {
+                    Ok(against) => {
+                        let start = self.offers.changed_from.as_deref();
+                        crate::pulls::claims::check(&self.dir, &against, start).await
+                    }
+                    Err(error) => CheckResult {
+                        name: CLAIMS_GATE.to_owned(),
+                        command: format!("built-in {CLAIMS_GATE}"),
+                        exit_code: Some(1),
+                        passed: false,
+                        fails_without_change: false,
+                        millis: 0,
+                        output: format!("couldn't read the tests CI ran: {error:#}"),
+                        cost: None,
+                    },
+                };
                 (r, None)
             }
             // A perf check's metrics and what missed come back in its output (none of it kept).
@@ -2549,6 +2635,7 @@ mod tests {
                 changed_root: Some(root.into()),
                 named_tests: true,
                 test_command: Some("cargo test --locked".into()),
+                claims_tests: None,
             }
         );
         let program = Path::new("/opt/proofkin");
@@ -2662,6 +2749,73 @@ mod tests {
         assert_eq!(
             text_of(&refused),
             "this tool runs only these checks: lint, test"
+        );
+    }
+
+    /// Issue #2246: the tool of a CI fix of the claims offers check `claims gate`: the claims
+    /// gate on the workspace's claims files, as they are now, against the tests CI ran that the
+    /// worker's file lists, without running any test. It names the id CI ran a test function
+    /// by when a claim cites another. It offers no check it isn't given, such as the folder's
+    /// whole `test`.
+    #[tokio::test]
+    async fn a_fix_of_the_claims_runs_the_claims_gate_against_the_tests_ci_ran_through_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let cites = |test: &str| {
+            let claim = json!({"id": "C-1", "claim": "One.", "tests": [test]});
+            json!({ "claims": [claim] }).to_string()
+        };
+        write_files(
+            dir.path(),
+            &[("evidence/claims.json", &cites("lib::x::tests::t"))],
+        );
+        let run = crate::pulls::claims::CiTests {
+            windows: false,
+            tests: BTreeMap::from([("lib::x::t".to_owned(), "ok".to_owned())]),
+        };
+        let against = crate::pulls::claims::Against {
+            runs: vec![run],
+            left: Default::default(),
+        };
+        let file = dir.path().join("ci-tests.json");
+        std::fs::write(&file, serde_json::to_vec(&against).unwrap()).unwrap();
+        let offers = Offers {
+            claims_tests: Some(file),
+            ..Offers::default()
+        };
+        let mut server = Checks::new(dir.path().to_path_buf(), BTreeMap::new()).with_offers(offers);
+        let tool = listed(&mut server).await;
+        assert_eq!(
+            tool["inputSchema"]["properties"]["name"]["enum"],
+            json!(["claims gate"])
+        );
+        let told = tool["description"].as_str().unwrap();
+        assert!(
+            told.contains(
+                "Check claims gate runs the claims gate on the claims files of your workspace as \
+                 it is now, against the tests CI ran, without running any test"
+            ),
+            "{told}"
+        );
+
+        let failed = call(&mut server, "claims gate").await;
+        assert_eq!(failed["isError"], true, "{failed}");
+        let text = text_of(&failed);
+        assert!(
+            text.starts_with("check claims gate failed (exit code 1, ")
+                && text.contains(
+                    "- `lib::x::tests::t`, cited by `C-1`: CI ran the same test function as \
+                     `lib::x::t`"
+                ),
+            "{text}"
+        );
+        write_files(dir.path(), &[("evidence/claims.json", &cites("lib::x::t"))]);
+        let passed = call(&mut server, "claims gate").await;
+        assert_eq!(passed["isError"], false, "{passed}");
+        assert!(text_of(&passed).contains("; 8 of 10 runs left"), "{passed}");
+        let refused = call(&mut server, "test").await;
+        assert_eq!(
+            text_of(&refused),
+            "there is no check \"test\"; this step's checks are: claims gate"
         );
     }
 

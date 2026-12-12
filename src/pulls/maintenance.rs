@@ -112,6 +112,10 @@ pub(crate) struct RetryRound {
     /// A review round's or CI fix's work whose checks passed, from its try that a failure
     /// after them stopped, for its next try ([`KeptRound`]).
     pub(crate) kept: Option<KeptRound>,
+    /// The folder's checks that run its whole test suite and timed out on this machine in a try
+    /// of this CI fix: its later tries leave them to the pull request's CI, and run the failing
+    /// tests CI named (#2246).
+    pub(crate) timed_out: Vec<String>,
 }
 
 /// A review round's or CI fix's work whose checks passed, kept when a failure after them
