@@ -173,6 +173,13 @@ pub(super) fn start_refusal(peer: &PeerInfo) -> Option<String> {
     if load.paused {
         return Some(format!("{name} is paused"));
     }
+    // It would refuse the step for its hourly limit for this agent (#2205).
+    if let Some(quota) = load.quota_hold() {
+        return Some(format!(
+            "{name} reached its hourly limit ({} tasks)",
+            quota.per_hour
+        ));
+    }
     match NoFreeSlot::of(peer) {
         Some(NoFreeSlot::Member {
             running,
@@ -643,6 +650,21 @@ pub(super) fn pick_peer(
             })
         })
         .collect();
+    // A pull request step's rounds count once toward a member's hourly quota (#2205): a round
+    // of one counted there already isn't held back by it.
+    let peers: Vec<PeerInfo> = if step.pr {
+        peers
+            .into_iter()
+            .map(|mut peer| {
+                if let Some(load) = &mut peer.load {
+                    load.quota = agent.pull_step_quota(&peer.id, ctx.run_id.as_deref(), &step.id);
+                }
+                peer
+            })
+            .collect()
+    } else {
+        peers
+    };
     // A plan step goes only where its folder can start it now (#1286).
     let folders = gate_folders.then(|| folder_uses(agent, step, ctx, &peers));
     // Not on a member about to be away, if another can take it (#1943).

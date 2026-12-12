@@ -411,6 +411,23 @@ pub(super) fn off_machine(peer: &PeerInfo, own_machine: Option<&str>) -> bool {
     own_machine.is_none_or(|own| peer.machine.as_ref().is_none_or(|m| m.id != own))
 }
 
+/// What a squad step says while it waits for the hourly limit of the members of #`squad` that
+/// could run it (#2205), `held` naming each: "waiting for w1's hourly limit (20 tasks): it frees
+/// one at 23:41", or, for several, "waiting for an hourly limit on #devs: w1's hourly limit (20
+/// tasks): it frees one at 23:41; w2's hourly limit (5 tasks): it frees one at 23:50".
+fn quota_wait(squad: &str, held: &[(String, crate::agent::QuotaStand)]) -> String {
+    match held {
+        [(name, quota)] => quota.waiting(name),
+        _ => format!(
+            "waiting for an hourly limit on #{squad}: {}",
+            held.iter()
+                .map(|(name, quota)| quota.of(name))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    }
+}
+
 /// Why a squad step goes to `peer`, an agent on the boss's own machine, rather than to a member
 /// elsewhere (#1714): no member elsewhere can start it now, `full` naming each of them without a
 /// free slot (see [`NoFreeSlot::named`]). What else its card says (`more`) follows, each as
@@ -493,6 +510,11 @@ pub(super) fn choose_peer_with(
             if let Some(full) = peer.load.and_then(|load| load.queue_full_text(name)) {
                 return Err(PausedSquad(format!("waiting: {full}")).into());
             }
+            // It reached its hourly limit for this agent (#2205): the step waits here until a
+            // task leaves its hour, as it would refuse it.
+            if let Some(quota) = peer.load.and_then(|load| load.quota_hold()) {
+                return Err(PausedSquad(quota.waiting(name)).into());
+            }
             Ok(Choice {
                 peer: peer.clone(),
                 note: pull_request_version_warning(step, peer),
@@ -551,6 +573,17 @@ pub(super) fn choose_peer_with(
                 Some(why) => {
                     skipped.push(format!("{} skipped: {why}", p.name));
                     drained.push(p.name.clone());
+                    false
+                }
+                None => true,
+            });
+            // Never a member at its hourly limit for this agent: it would refuse the task
+            // (#2205). With none that has room, the step waits for one.
+            let mut quota_held: Vec<(String, crate::agent::QuotaStand)> = Vec::new();
+            pool.retain(|p| match p.load.and_then(|load| load.quota_hold()) {
+                Some(quota) => {
+                    skipped.push(quota.skipped(&p.name));
+                    quota_held.push((p.name.clone(), quota));
                     false
                 }
                 None => true,
@@ -738,6 +771,9 @@ pub(super) fn choose_peer_with(
                     full.join("; ")
                 ))
                 .into());
+            }
+            if best.is_none() && !quota_held.is_empty() {
+                return Err(PausedSquad(quota_wait(name, &quota_held)).into());
             }
             // Every member that could run it can't run its model now (#1963): it waits here for
             // one that can, rather than fail or go back and forth between them.
@@ -1368,6 +1404,151 @@ mod tests {
             ),
             "an older peer keeps today's unbounded queue"
         );
+    }
+
+    /// A load whose hourly quota for the boss has `used` of 20 tasks, the next freeing at
+    /// Unix second `frees_at` (#2205).
+    fn quota_load(used: u32, frees_at: u64) -> crate::agent::PeerLoad {
+        crate::agent::PeerLoad {
+            slots: 2,
+            quota: Some(crate::agent::QuotaStand {
+                per_hour: 20,
+                used,
+                frees_at: Some(frees_at),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Issue #2205: a squad step skips a member at its hourly limit for the boss, as it skips
+    /// one with a full queue, and its card says when the member frees a task; with every member
+    /// at its limit it waits at the boss. A step pinned to a member at its limit waits at the
+    /// boss, its card saying so, and goes once a task leaves the member's hour.
+    #[test]
+    fn a_squad_step_skips_a_member_at_its_hourly_limit_and_a_pinned_step_waits_for_it() {
+        let at = 1_800_000_000;
+        let clock = crate::model_refusals::clock(at);
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].load = Some(quota_load(20, at));
+        peers[1].load = Some(quota_load(19, at));
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let any = parse("work #any:app check it");
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            (
+                "w2".into(),
+                Some(format!(
+                    "on w2: w1 skipped: it reached its hourly limit (20 tasks): it frees one at \
+                     {clock}"
+                ))
+            )
+        );
+
+        let waiting = |step: &Step, peers: &[PeerInfo]| {
+            let Err(error) = choose_peer(step, peers, &squads, &HashMap::new(), None, &history)
+            else {
+                panic!("the step waits");
+            };
+            pause_wait(&error).expect("a wait at the boss, not a failure")
+        };
+        let pinned = parse("work @w1:app check it");
+        assert_eq!(
+            waiting(&pinned, &peers),
+            format!("waiting for w1's hourly limit (20 tasks): it frees one at {clock}")
+        );
+        peers[1].load = Some(quota_load(20, at + 600));
+        let later = crate::model_refusals::clock(at + 600);
+        assert_eq!(
+            waiting(&any, &peers),
+            format!(
+                "waiting for an hourly limit on #any: w1's hourly limit (20 tasks): it frees one \
+                 at {clock}; w2's hourly limit (20 tasks): it frees one at {later}"
+            )
+        );
+
+        // A task leaves w1's hour: the steps go.
+        peers[0].load = Some(quota_load(19, at + 3600));
+        assert_eq!(learned(&pinned, &peers, &squads, &history, &[]).0, "w1");
+        assert_eq!(learned(&any, &peers, &squads, &history, &[]).0, "w1");
+    }
+
+    /// Issue #2205: a pull request step that needs the member holding its branch waits at the
+    /// boss while that member is at its hourly limit, its card saying when the member frees a
+    /// task, rather than failing for want of another member; it goes to the member once a task
+    /// leaves its hour. A round of the step counted there already (no quota holding it back)
+    /// goes at once.
+    #[test]
+    fn a_pull_request_step_waits_for_its_branch_holders_hourly_limit() {
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.pull_requests = true;
+        }
+        let plan =
+            Plan::parse("build #devboxes:app Build it\nship after build pr #devboxes:app").unwrap();
+        let ship = &plan.steps[1];
+        let mut squads = SquadStore::default();
+        squads
+            .set("devboxes", vec!["w1".into(), "w2".into()])
+            .unwrap();
+        let routes = PullRequestRoutes::new(&plan, &squads);
+        let states = BTreeMap::from([
+            (
+                "build".to_owned(),
+                StepState::Done {
+                    peer: "w1".into(),
+                    output: "built".into(),
+                    evidence: Some(committed_work("w1")),
+                    verified: true,
+                    patch: None,
+                    model: None,
+                    note: None,
+                },
+            ),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let holder = branch_holder(&routes, None, ship, &states);
+        assert_eq!(holder, Some("w1"));
+        let route = |peer: &PeerInfo| routes.refusal(ship, peer, Some(&states));
+        let place = |peers: &[PeerInfo]| {
+            choose_peer_with(
+                ship,
+                peers,
+                &squads,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                None,
+                &CheckHistory::default(),
+                None,
+                false,
+                &HashMap::new(),
+                holder,
+                None,
+                route,
+            )
+        };
+        let at = 1_800_000_000;
+        peers[0].load = Some(quota_load(20, at));
+        let error = place(&peers).unwrap_err();
+        assert_eq!(
+            pause_wait(&error),
+            Some(format!(
+                "waiting for w1's hourly limit (20 tasks): it frees one at {}",
+                crate::model_refusals::clock(at)
+            ))
+        );
+
+        // A task leaves its hour: the step goes to it.
+        peers[0].load = Some(quota_load(19, at + 3600));
+        assert_eq!(place(&peers).unwrap().peer.name, "w1");
+        // A round of the step w1 counted already: its quota doesn't hold the step back.
+        peers[0].load = Some(crate::agent::PeerLoad {
+            quota: None,
+            ..quota_load(20, at)
+        });
+        assert_eq!(place(&peers).unwrap().peer.name, "w1");
     }
 
     /// Issue #1963: a squad or `#any` step skips a member whose provider refused the model it

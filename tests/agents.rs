@@ -15583,17 +15583,31 @@ async fn tasks_survive_a_dropped_connection_when_the_peer_comes_back_in_time() {
     assert_eq!(delivered.output, "slow done");
 }
 
-/// A squad step its member never runs (here it refuses: over its hourly limit) goes
-/// to another member, which says why it came.
+/// A usage file at `dir` in which a peer caps what `boss` may use of its accounts at no task a
+/// day (#1212): it refuses every task of `boss`'s, which the boss can't foresee, as it does an
+/// hourly limit the peer reports (#2205).
+fn refusing_every_task(dir: &std::path::Path, boss: &Node) -> Arc<UsageBook> {
+    let path = dir.join("peer-usage.json");
+    let none = Caps {
+        tasks_per_day: Some(0),
+        ..Caps::default()
+    };
+    proofkin::peer_usage::set_caps(&path, &boss.id(), "boss", none).unwrap();
+    Arc::new(UsageBook::new(path))
+}
+
+/// A squad step its member never runs (here it refuses: the boss reached its cap on that
+/// member's accounts) goes to another member, which says why it came.
 #[tokio::test]
 async fn squad_steps_move_to_another_member_when_theirs_refuses_them() {
     let mut boss = Node::new("boss");
     let mut m1 = Node::new("m1").serving(vec![Provider::Copilot]);
     let mut m2 = Node::new("m2").serving(vec![Provider::Copilot]);
-    m1.trusts(&boss, Some(0));
-    boss.trusts(&m1, Some(100));
+    mutual(&mut m1, &mut boss);
     mutual(&mut m2, &mut boss);
-    let (m1, _e1) = m1.start().await;
+    let usage = tempfile::tempdir().unwrap();
+    let book = refusing_every_task(usage.path(), &boss);
+    let (m1, _e1) = m1.start_with(|config| config.peer_usage = Some(book)).await;
     let (m2, _e2) = m2.start().await;
     let (boss, _be) = boss.start().await;
     boss.connect(m1.addr()).await.unwrap();
@@ -15623,7 +15637,8 @@ async fn squad_steps_move_to_another_member_when_theirs_refuses_them() {
         .expect("it says it moved");
     assert_eq!(
         moved,
-        "moved here: m1: m1 refused the task: boss reached its limit of 0 tasks per hour"
+        "moved here: m1: m1 refused the task: boss reached its cap of 0 tasks a day on m1's \
+         accounts; its tasks are taken again tomorrow"
     );
 }
 
@@ -16116,21 +16131,20 @@ async fn a_squad_step_that_checks_work_goes_to_a_member_other_than_the_one_that_
 }
 
 /// A squad step that checks another step's work and moves to another member when its own
-/// turns it down (here w2: the boss is over its hourly limit there) still avoids the member
+/// turns it down (here w2: the boss reached its cap on w2's accounts) still avoids the member
 /// that made that work while another can take it: the review goes to w2, then w3, never w1.
 #[tokio::test]
 async fn a_squad_step_that_checks_work_moves_to_a_member_other_than_the_one_that_made_it() {
     let repos = [git_repo(), git_repo(), git_repo()];
     let mut boss = Node::new("boss");
     let w1 = checked_worker("w1", repos[0].path(), "ok.txt", &mut boss);
-    let mut w2 = checked_worker("w2", repos[1].path(), "ok.txt", &mut boss);
+    let w2 = checked_worker("w2", repos[1].path(), "ok.txt", &mut boss);
     let w3 = checked_worker("w3", repos[2].path(), "ok.txt", &mut boss);
-    w2.trusts(&boss, Some(0));
-    w2.grant("boss", Access::Full, &["app"]);
-    let mut workers = Vec::new();
-    for worker in [w1, w2, w3] {
-        workers.push(worker.start().await);
-    }
+    let usage = tempfile::tempdir().unwrap();
+    let book = refusing_every_task(usage.path(), &boss);
+    let mut workers = vec![w1.start().await];
+    workers.push(w2.start_with(|config| config.peer_usage = Some(book)).await);
+    workers.push(w3.start().await);
     let (boss, _be) = boss.start().await;
     for (worker, _) in &workers {
         boss.connect(worker.addr()).await.unwrap();

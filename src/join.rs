@@ -24,7 +24,7 @@ use crate::invite::{Invite, InvitedShare};
 use crate::profile::{ClaudeAuth, DEFAULT_GITHUB_HOST, GithubAuth, validate_name};
 use crate::shares::DATA_SHARE;
 use crate::store::write_atomic;
-use crate::trust::DEFAULT_TASKS_PER_HOUR;
+use crate::trust::OWN_TASKS_PER_HOUR;
 use crate::{Access, Network, Profile, Provider, TrustedPeer};
 
 #[derive(Args)]
@@ -207,7 +207,7 @@ impl JoinArgs {
                 can_upgrade,
                 can_control: false,
                 paused: false,
-                tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
+                tasks_per_hour: OWN_TASKS_PER_HOUR,
                 access: Access::Full,
                 shares: invite.setup.shares.iter().map(|f| f.name.clone()).collect(),
                 m365: None,

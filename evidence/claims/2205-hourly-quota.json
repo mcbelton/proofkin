@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "HOURLY-QUOTA-REPORT",
+      "area": "delegation",
+      "claim": "A member tells its boss where the boss's hourly task quota stands there (#2205): the quota, how many of the boss's tasks it admitted in the last hour, how long until the oldest leaves the hour and the pull request steps among them, with its load and in its answer to each task, admitted or refused. A refusal for the quota is marked apart from other refusals.",
+      "tests": [
+        "lib::agent::quota::answers_report_the_hourly_quota_and_mark_a_refusal_for_it",
+        "lib::agent::quota::a_pull_request_steps_rounds_count_once_in_the_hourly_window"
+      ]
+    },
+    {
+      "id": "HOURLY-QUOTA-ROUNDS-ONCE",
+      "area": "delegation",
+      "claim": "A pull request step's own rounds count once toward its requester's hourly quota, as the step's task (#2205): a round of a step already admitted in the hour is neither counted again nor refused at the quota, while a new step's task is refused there.",
+      "tests": [
+        "lib::agent::quota::a_pull_request_steps_rounds_count_once_in_the_hourly_window",
+        "lib::agent::quota::answers_report_the_hourly_quota_and_mark_a_refusal_for_it"
+      ]
+    },
+    {
+      "id": "HOURLY-QUOTA-OWN-DEFAULT",
+      "area": "delegation",
+      "claim": "One of the owner's own peers, allowed with --own, may delegate 60 tasks an hour by default; another person's peer keeps 5 and an unmarked one 20 (#2205). Own peers allowed before with the old default of 20 get 60 once, and a limit chosen with --tasks-per-hour stays.",
+      "tests": [
+        "lib::trust::own_peers_get_sixty_tasks_an_hour_by_default_and_a_chosen_limit_stays"
+      ]
+    },
+    {
+      "id": "HOURLY-QUOTA-LIVE-ALLOWLIST",
+      "area": "delegation",
+      "claim": "A running agent takes an allowlist entry `proofkin peers allow` changed without a restart (#2205): the peer's connected agent learns its new quota at once, and a raised or lowered quota applies from the peer's next task.",
+      "tests": [
+        "lib::agent::quota::a_running_agent_takes_a_changed_quota_from_the_saved_allowlist"
+      ]
+    }
+  ]
+}

@@ -182,6 +182,10 @@ pub enum Message {
         /// neither an attempt nor the model's failure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_refused: Option<crate::model_refusals::ModelRefused>,
+        /// The receiver's hourly task quota on the sender as it stands with this answer, and
+        /// whether the sender refused the task for it (#2205). Older peers don't say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota: Option<TaskQuota>,
     },
     /// Where a task the receiver delegated is now (sent while it runs, when it moves on).
     TaskProgress {
@@ -230,6 +234,10 @@ pub enum Message {
         /// with its place in its whole queue (#1839). Older agents omit it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         queue: Vec<QueuedTask>,
+        /// The receiver's hourly task quota on the sender (#2205): none when the receiver may
+        /// not delegate to it. Older agents omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota: Option<TaskQuota>,
     },
     /// What the sender's machine used since its last report, a sample every 15 seconds
     /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
@@ -609,6 +617,47 @@ pub struct FolderTasks {
     pub running: u32,
     pub queued: u32,
     pub yours: u32,
+}
+
+/// The receiver's hourly task quota on the sender (#2205, `proofkin peers allow
+/// --tasks-per-hour`): the sender admits at most `per_hour` of the receiver's tasks in any
+/// hour, and refuses the next one until the oldest leaves the hour. A pull request step's
+/// rounds count once, as the step's task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskQuota {
+    /// The receiver's tasks the sender admits an hour.
+    pub per_hour: u32,
+    /// Of them, those it admitted in the last hour.
+    pub used: u32,
+    /// Seconds until the oldest of those leaves the hour and frees one: none when it admitted
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frees_in_secs: Option<u64>,
+    /// With a task's answer: the sender refused that task for this quota, not for another
+    /// reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// The receiver's pull request steps among those it admitted in the last hour: their next
+    /// rounds count none, so the receiver needn't hold them back, even after a restart that
+    /// lost what it sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<CountedStep>,
+}
+
+/// A pull request step a [`TaskQuota`] counted already: its run and its name on its
+/// requester's side, as its task's [`Origin`] says them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountedStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    pub step: String,
+}
+
+impl TaskQuota {
+    /// Whether a new task would be refused for it now.
+    pub fn reached(&self) -> bool {
+        self.used >= self.per_hour
+    }
 }
 
 /// A report for one Proofkin home, not just for the peer sending it.
@@ -2611,6 +2660,7 @@ mod tests {
             }),
             round: None,
             model_refused: None,
+            quota: None,
         };
         let json = serde_json::to_string(&with_model).unwrap();
         assert!(json.contains(r#""model":"claude-sonnet-5.5""#), "{json}");
@@ -2637,6 +2687,7 @@ mod tests {
                 folders: None,
                 housekeeping: None,
                 queue: Vec::new(),
+                quota: None,
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -2660,6 +2711,7 @@ mod tests {
             folders: None,
             housekeeping: None,
             queue: Vec::new(),
+            quota: None,
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(
@@ -2714,6 +2766,7 @@ mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            quota: None,
         };
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["stopped"], output);

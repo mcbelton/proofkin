@@ -30,7 +30,7 @@ use crate::llm::{Access, Provider};
 use crate::profile::{InstanceProcess, Profile, validate_name};
 use crate::protocol::{ControlOrigin, ControlState, ControlStatus};
 use crate::shares::{DATA_SHARE, Share};
-use crate::trust::{DEFAULT_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
+use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 
 /// Longest role, in characters (it goes into every task's prompt).
 pub const MAX_ROLE_CHARS: usize = 200;
@@ -197,7 +197,7 @@ fn finish(
             can_upgrade: false,
             can_control: true,
             paused: false,
-            tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
+            tasks_per_hour: OWN_TASKS_PER_HOUR,
             // Each folder caps it at the most its owner allows there.
             access: folders
                 .iter()
@@ -220,7 +220,7 @@ fn finish(
         can_upgrade: false,
         can_control: false,
         paused: false,
-        tasks_per_hour: DEFAULT_TASKS_PER_HOUR,
+        tasks_per_hour: OWN_TASKS_PER_HOUR,
         access: Access::ReadOnly,
         shares: vec![DATA_SHARE.to_owned()],
         m365: None,

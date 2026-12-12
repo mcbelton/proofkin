@@ -2014,6 +2014,7 @@ impl StepPeer {
             usage: None,
             round: None,
             model_refused: None,
+            quota: None,
         };
         write_message(&mut self.writer, &result).await.unwrap();
     }
@@ -2032,6 +2033,7 @@ impl StepPeer {
             usage: None,
             round: None,
             model_refused: None,
+            quota: None,
         };
         write_message(&mut self.writer, &result).await.unwrap();
     }

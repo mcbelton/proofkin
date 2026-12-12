@@ -633,6 +633,13 @@ pub async fn run_plan_with(
     .await
 }
 
+/// Whether its peer refused a step's task for its hourly limit for this agent (#2205).
+fn quota_refused(result: &Result<Delivered>) -> bool {
+    result
+        .as_ref()
+        .is_ok_and(|delivered| delivered.refused && delivered.quota_refused)
+}
+
 fn wait_for_peer(
     id: &str,
     states: &mut BTreeMap<String, StepState>,
@@ -1933,13 +1940,15 @@ pub(crate) async fn run_plan_reporting(
                     // Moved for a round its peer couldn't start (#1670), or, queued on its member,
                     // to one that can start it now (#1714), it goes to the member the boss picked
                     // while that one can take it, unless its owner moved it off that squad since;
-                    // else as its target places it.
+                    // else as its target places it. The choice is kept on the heap: it would
+                    // otherwise be part of the run's future, across the awaits below (#1532).
                     let picked = route
                         .and_then(|route| route.member.as_ref())
                         .and_then(|member| member.step(step))
                         .map(|to_member| pick_for_step(&to_member, &states, route, &history))
                         .filter(Result::is_ok)
-                        .unwrap_or_else(|| pick_for_step(step, &states, route, &history));
+                        .unwrap_or_else(|| pick_for_step(step, &states, route, &history))
+                        .map(Box::new);
                     // A pull request step whose branch's member is away, or installs or
                     // restarts onto an upgrade, waits for it rather than fail at once (#2111): up
                     // to the grace a running step's peer has to come back, then it fails as
@@ -3338,6 +3347,19 @@ pub(crate) async fn run_plan_reporting(
                     states.insert(id, StepState::Waiting);
                     continue;
                 }
+                // Its peer refused it for its hourly limit for this agent (#2205): neither an
+                // attempt nor a failure, even when the limit was lowered after this agent last
+                // learned it, or the peer is too old to report it. Placement knows the limit
+                // from the refusal now: a squad step goes to a member with room, and any other
+                // step waits for a task to leave the peer's hour, saying so.
+                if quota_refused(&result) {
+                    ctx.retro.moved(&id);
+                    notes.remove(&id);
+                    upgrade_waits.remove(&id);
+                    on_update(&id, &StepState::Waiting, None);
+                    states.insert(id, StepState::Waiting);
+                    continue;
+                }
                 ctx.retro.ended(step, &result, &ctx.work_log.labels(&id));
                 let blocked = result
                     .as_ref()
@@ -4376,5 +4398,150 @@ mod tests {
             "run_plan_with's future takes {size} bytes, over its limit of \
              {PLAN_RUN_FUTURE_LIMIT}: keep what the run holds across an await on the heap"
         );
+    }
+
+    /// A boss that allowlists stand-in peer `peer` (see [`crate::test_peers`]), which shares
+    /// folder "app" and serves Copilot, connected to it: `peer`'s own lines go in its entry.
+    async fn boss_with(peer: &str) -> Agent {
+        use crate::agent::{AgentConfig, Network};
+        use crate::test_peers::TestPeers;
+        let peers = TestPeers::parse(&format!(r#"{{ "peers": [{peer}] }}"#)).unwrap();
+        let mut config = AgentConfig::new("boss", iroh::SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        for trusted in peers.trusted().unwrap() {
+            config.trust.allow(trusted);
+        }
+        let (agent, _events) = Agent::bind(config).await.unwrap();
+        peers.connect(&agent).await.unwrap();
+        let name = &peers.peers[0].name;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !agent
+                .peers()
+                .iter()
+                .any(|p| &p.name == name && p.load.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stand-in connects and says how busy it is");
+        agent
+    }
+
+    /// Runs plan `text` on `agent` in the background: what each step's card says, as it
+    /// changes, and the run, to stop.
+    fn run_in_background(
+        agent: &Agent,
+        text: &str,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<StepState>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (updates, seen) = tokio::sync::mpsc::unbounded_channel();
+        let (agent, plan) = (agent.clone(), Plan::parse(text).unwrap());
+        let run = tokio::spawn(async move {
+            let (squads, ctx) = (SquadStore::default(), RunContext::default());
+            run_plan_with(&agent, &squads, &plan, &ctx, |_, state| {
+                let _ = updates.send(state.clone());
+            })
+            .await;
+        });
+        (seen, run)
+    }
+
+    /// The first card among `seen` that `wanted` picks; fails on a failed step.
+    async fn seen_card(
+        seen: &mut tokio::sync::mpsc::UnboundedReceiver<StepState>,
+        wanted: impl Fn(&StepState) -> bool,
+    ) -> StepState {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let state = seen.recv().await.expect("the run goes on");
+                assert!(!matches!(state, StepState::Failed { .. }), "{state:?}");
+                if wanted(&state) {
+                    return state;
+                }
+            }
+        })
+        .await
+        .expect("the card comes")
+    }
+
+    /// Issue #2205: a member too old to report its hourly quota refuses a step for it. The
+    /// step neither fails nor uses an attempt: it waits at the boss, its card naming the limit
+    /// the refusal gives, for a task to leave the member's hour.
+    #[tokio::test]
+    async fn a_quota_refusal_makes_a_step_wait_instead_of_failing() {
+        let agent = boss_with(
+            r#"{ "name": "old", "trust": { "own": true },
+                 "hello": { "capabilities": ["copilot"],
+                            "shares": [{ "name": "app", "access": "workspace-write" }] },
+                 "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }],
+                 "steps": { "build": { "result": { "ok": false, "refused": true,
+                     "output": "old refused the task: boss reached its limit of 2 tasks per hour"
+                 } } } }"#,
+        )
+        .await;
+        let (mut seen, run) = run_in_background(&agent, "build @old:app Build it");
+        let waiting = seen_card(&mut seen, |state| {
+            matches!(state, StepState::WaitingForPeer { .. })
+        })
+        .await;
+        let StepState::WaitingForPeer { progress } = waiting else {
+            unreachable!()
+        };
+        assert!(
+            progress
+                .text
+                .starts_with("waiting for old's hourly limit (2 tasks): it frees one at "),
+            "{}",
+            progress.text
+        );
+        run.abort();
+        agent.shutdown().await;
+    }
+
+    /// Issue #2205: a step pinned to a member that reports it reached its hourly limit for the
+    /// boss isn't sent there: it waits at the boss, its card saying when the member frees a
+    /// task, and is sent once a task leaves the member's hour.
+    #[tokio::test]
+    async fn a_step_pinned_to_a_member_at_its_hourly_limit_waits_and_runs_when_it_frees() {
+        let agent = boss_with(
+            r#"{ "name": "busy", "trust": { "own": true },
+                 "hello": { "capabilities": ["copilot"],
+                            "shares": [{ "name": "app", "access": "workspace-write" }] },
+                 "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2,
+                                "quota": { "per_hour": 1, "used": 1, "frees_in_secs": 3 } }] }"#,
+        )
+        .await;
+        let (mut seen, run) = run_in_background(&agent, "build @busy:app Build it");
+        let StepState::WaitingForPeer { progress } = seen_card(&mut seen, |state| {
+            matches!(
+                state,
+                StepState::WaitingForPeer { .. } | StepState::Running { .. }
+            )
+        })
+        .await
+        else {
+            panic!("it waits at the boss first");
+        };
+        assert!(
+            progress
+                .text
+                .starts_with("waiting for busy's hourly limit (1 tasks): it frees one at "),
+            "{}",
+            progress.text
+        );
+        let running = seen_card(&mut seen, |state| {
+            matches!(state, StepState::Running { .. })
+        })
+        .await;
+        assert!(
+            matches!(&running, StepState::Running { peer, .. } if peer == "busy"),
+            "{running:?}"
+        );
+        run.abort();
+        agent.shutdown().await;
     }
 }

@@ -62,6 +62,14 @@ struct RevokeCommand {
     expires: u64,
 }
 
+/// A peer whose allowlist entry `proofkin peers allow` changed, for the running agent to take
+/// from the saved allowlist (#2205), in an `.allowlist` file.
+#[derive(Deserialize, Serialize)]
+struct AllowlistCommand {
+    peer: iroh::EndpointId,
+    expires: u64,
+}
+
 /// How long `proofkin peers revoke` waits for the running agent to tell the peer.
 const REVOKE_WAIT: Duration = Duration::from_secs(30);
 
@@ -204,6 +212,20 @@ impl Agent {
         ask_running_for(profile, "revoke", &command, REVOKE_WAIT).await
     }
 
+    /// Asks the running profile to take peer `id`'s allowlist entry as it is saved now
+    /// (`proofkin peers allow`; see [`Agent::take_saved_peer`]): its grants and hourly quota
+    /// apply from its next task. Gives its name. An agent from before #2205 doesn't answer.
+    pub async fn request_running_allowlist(
+        profile: &Profile,
+        id: iroh::EndpointId,
+    ) -> Result<String> {
+        let command = AllowlistCommand {
+            peer: id,
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        ask_running(profile, "allowlist", &command, COMMAND_WAIT).await
+    }
+
     pub fn watch_peer_control_commands(&self, profile: Profile, workers: Option<Arc<Supervisor>>) {
         let agent = self.clone();
         tokio::spawn(async move {
@@ -223,7 +245,15 @@ impl Agent {
                     let kind = file.extension().and_then(|ext| ext.to_str());
                     if !matches!(
                         kind,
-                        Some("request" | "limits" | "machines" | "in-use" | "verify" | "revoke")
+                        Some(
+                            "request"
+                                | "limits"
+                                | "machines"
+                                | "in-use"
+                                | "verify"
+                                | "revoke"
+                                | "allowlist"
+                        )
                     ) {
                         continue;
                     }
@@ -233,6 +263,20 @@ impl Agent {
                         continue;
                     }
                     let Some(bytes) = bytes else { continue };
+                    if kind == Some("allowlist") {
+                        let Some(command) = serde_json::from_slice::<AllowlistCommand>(&bytes)
+                            .ok()
+                            .filter(|c| crate::runs::unix_now() <= c.expires)
+                        else {
+                            continue;
+                        };
+                        let result = profile
+                            .trust()
+                            .and_then(|saved| agent.take_saved_peer(&saved, command.peer))
+                            .map_err(|error| format!("{error:#}"));
+                        answer(&file, &result);
+                        continue;
+                    }
                     if kind == Some("revoke") {
                         let Some(command) = serde_json::from_slice::<RevokeCommand>(&bytes)
                             .ok()

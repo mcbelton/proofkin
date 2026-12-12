@@ -16,7 +16,7 @@ use crate::check_slots::{MACHINE_FULL, Machine, RunningTask};
 use crate::plan::Priority;
 use crate::profile::HonorPriority;
 use crate::protocol::{
-    MachineInfo, Message, Phase, Progress, QueuedTask, Rank, ResourceLimits, WaitCounts,
+    MachineInfo, Message, Phase, Progress, QueuedTask, Rank, ResourceLimits, TaskQuota, WaitCounts,
 };
 use crate::shares::ShareStore;
 use crate::trust::TrustStore;
@@ -430,6 +430,7 @@ impl Slots {
             folders: None,
             housekeeping: self.housekeeping,
             queue: self.queue_of(peer),
+            quota: None,
         }
     }
 
@@ -663,31 +664,37 @@ impl Inner {
 
     pub(super) fn announce_load(&self, slots: &Slots) {
         let ids: Vec<EndpointId> = self.peers.lock().unwrap().keys().copied().collect();
-        let (withheld, granted) = {
+        let (withheld, granted, quotas) = {
             let trust = self.trust.lock().unwrap();
             let granted: HashMap<EndpointId, Vec<String>> = ids
                 .iter()
                 .filter_map(|id| Some((*id, self.folders_granted(&trust, id)?)))
                 .collect();
-            (trust.readings_withheld(), granted)
+            let quotas: HashMap<EndpointId, TaskQuota> = ids
+                .iter()
+                .filter_map(|id| Some((*id, self.quota_in(&trust, id)?)))
+                .collect();
+            (trust.readings_withheld(), granted, quotas)
         };
         for (peer, handle) in self.peers.lock().unwrap().iter_mut() {
             let folders = granted.get(peer).map(Vec::as_slice);
-            self.send_load(slots, peer, handle, withheld.contains(peer), folders);
+            let quota = quotas.get(peer).cloned();
+            self.send_load(slots, peer, handle, withheld.contains(peer), folders, quota);
         }
     }
 
     /// Sends this agent's load to the connected peer `peer` alone.
     pub(super) fn announce_load_to(&self, slots: &Slots, peer: &EndpointId) {
-        let (withheld, folders) = {
+        let (withheld, folders, quota) = {
             let trust = self.trust.lock().unwrap();
             (
                 !trust.shares_machine_readings(peer),
                 self.folders_granted(&trust, peer),
+                self.quota_in(&trust, peer),
             )
         };
         if let Some(handle) = self.peers.lock().unwrap().get_mut(peer) {
-            self.send_load(slots, peer, handle, withheld, folders.as_deref());
+            self.send_load(slots, peer, handle, withheld, folders.as_deref(), quota);
         }
     }
 
@@ -705,7 +712,8 @@ impl Inner {
 
     /// Sends `peer` this agent's load with its machine's readings or, to a peer they're
     /// `withheld` from (#1214), its slots and whether there's room, only when those change.
-    /// It tells the tasks in each of `folders`, the folders `peer` may use.
+    /// It tells the tasks in each of `folders`, the folders `peer` may use, and `peer`'s hourly
+    /// `quota` here (#2205).
     fn send_load(
         &self,
         slots: &Slots,
@@ -713,12 +721,21 @@ impl Inner {
         handle: &mut PeerHandle,
         withheld: bool,
         folders: Option<&[String]>,
+        quota: Option<TaskQuota>,
     ) {
         let serves = self.executor.is_some();
         let paused = self.paused.load(Ordering::Relaxed);
         let with_folders = |mut load: Message| {
-            if let (Message::Load { folders: told, .. }, Some(names)) = (&mut load, folders) {
-                *told = Some(slots.folder_tasks(names, peer));
+            if let Message::Load {
+                folders: told,
+                quota: reported,
+                ..
+            } = &mut load
+            {
+                if let Some(names) = folders {
+                    *told = Some(slots.folder_tasks(names, peer));
+                }
+                *reported = quota;
             }
             load
         };

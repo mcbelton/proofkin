@@ -242,7 +242,7 @@ impl Refusal {
 }
 
 /// `at` (Unix seconds) as the local time of day: "09:05".
-fn clock(at: u64) -> String {
+pub(crate) fn clock(at: u64) -> String {
     use chrono::TimeZone;
     i64::try_from(at)
         .ok()

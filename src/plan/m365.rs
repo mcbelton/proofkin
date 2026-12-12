@@ -247,6 +247,7 @@ pub(super) fn ask_workiq(
             usage: None,
             round: None,
             model_refused: None,
+            quota_refused: false,
         })
     }
 }
@@ -398,6 +399,7 @@ pub(super) fn apply_changes(
             usage: None,
             round: None,
             model_refused: None,
+            quota_refused: false,
         })
     }
 }

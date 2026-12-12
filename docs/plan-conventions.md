@@ -157,6 +157,37 @@ your goal (`run the benchmarks on @w1 with pin=strict`) to have the model write 
 The text after the front matter can say which of the repository's steps need their machine,
 and the model follows it.
 
+## A member at its hourly limit
+
+Each member runs at most its owner's [hourly limit](../README.md#hourly-limit) of the boss's
+tasks in any hour: by default 60 when the member's owner allowed the boss as one of their own
+peers (`proofkin peers allow <boss> --delegate --own`), 5 when the boss is another person's
+peer, and 20 otherwise. A pull request step's CI-fix, review and conflict rounds count once,
+as the step's task. The member's owner changes the limit with `--tasks-per-hour N`, and a
+running agent applies it from the boss's next task
+([while the agent runs](../README.md#hourly-limit)).
+
+The boss keeps where each member's limit stands, from the member's reports and the tasks it
+sent since, and sends no member a step the member would refuse for it
+([members' hourly limits](../README.md#plan-hourly-limit)):
+
+- A step on a squad, such as the `squad:` convention's or `#any`, goes to a member with room.
+  Its card names the member it skipped and when that member frees a task (*on w2: w1 skipped:
+  it reached its hourly limit (20 tasks): it frees one at 23:41*). While every member that
+  could run it is at its limit, it waits at the boss.
+- A step pinned to a peer, `pin=strict` included, or a pull request step that needs the
+  member holding its branch, waits at the boss for that member's hour, its card saying when
+  the member frees a task: *waiting for w1's hourly limit (20 tasks): it frees one at 23:41*.
+  It starts once a task leaves the member's hour, in the same order as steps waiting for a
+  free slot. A pinned step with `or #squad` moves to its squad after its `move-after=`
+  minutes, as it does for a free slot.
+- A refusal for the limit that still comes, say because the owner lowered it, or from a
+  member on an older release that doesn't report it, is handled the same way: the step
+  waits or goes to a member with room, and never fails or uses an attempt for it.
+
+So a convention that runs steps on a squad spreads them over its members' limits, while
+`pin=strict` steps on one member wait for that member's hour.
+
 ## Overlaps that make no plan wait
 
 With `wait: overlapping`, two kinds of overlap add no `wait:` line. The plan check still
