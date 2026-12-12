@@ -391,9 +391,13 @@ impl GithubCredentials {
     /// of its pull request step (`labeled`) that the pull request has count as required ones
     /// (#1646): until one from each is on the head, it waits up to [`LABELED_CHECKS_WAIT`] (at
     /// most `wait.up_to`) and then answers [`PlanMergeCheck::LabeledMissing`], unless it
-    /// waited for them on this head already. A cancelled check run that another run of its job
-    /// on the head replaced counts for nothing, so a head GitHub calls `UNSTABLE` only for it
-    /// is clean; one that none replaced fails the check, as a failed one does (#1717).
+    /// waited for them on this head already. A run of such a workflow, or of one that calls it,
+    /// that hasn't finished though its check runs did keeps it waiting for up to
+    /// [`LABELED_CHECKS_WAIT`] after the last one finished, even past `wait.up_to`: GitHub adds
+    /// the check run of a job that needs them only as it starts (#2059). A cancelled check run
+    /// that another run of its job on the head replaced counts for nothing, so a head GitHub
+    /// calls `UNSTABLE` only for it is clean; one that none replaced fails the check, as a
+    /// failed one does (#1717).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_plan_merge(
         &self,
@@ -474,11 +478,14 @@ impl GithubCredentials {
             } = head;
             // The check runs of the workflows its step's labels start count too (#1646).
             let mut missing = Vec::new();
+            // A job of theirs may yet start, once the jobs it needs finished (#2059).
+            let mut settling = false;
             if !workflows.is_empty() {
                 let runs = self
                     .labeled_runs(host, slug, &ready.head, &workflows)
                     .await?;
                 let found = runs.state(&check_runs);
+                settling = found.settling;
                 verdict = found.verdict(verdict);
                 for job in found.running {
                     if !running.contains(&job) {
@@ -546,8 +553,9 @@ impl GithubCredentials {
             }
             // A check run still unfinished past its limit, while its workflow run says its job
             // is done, is stuck (#1623): its job is re-run once, then it is left to a person.
-            // One that runs within its limit is waited for.
-            let mut within = false;
+            // One that runs within its limit is waited for, as is a labeled workflow's job that
+            // may yet start.
+            let mut within = settling;
             if let Some(limits) = stuck.filter(|_| verdict == ChecksVerdict::Pending) {
                 let now = chrono::Utc::now();
                 for job in &running {

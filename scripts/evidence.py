@@ -24,6 +24,8 @@ file.
   python scripts/evidence.py --no-gates  # skip fmt/clippy, e.g. while iterating
   python scripts/evidence.py --ids-only  # only check the claim ids (--claims FILE: another file)
   python scripts/evidence.py --no-gates --test-output FILE  # match saved test output
+  python scripts/evidence.py --no-gates --test-output A --test-output B  # parts' results
+  python scripts/evidence.py --no-gates --partition count:1/2  # half the tests, no claims
   python scripts/evidence.py --cargo-test  # run the tests with `cargo test` even with nextest
 
 It runs the tests with cargo-nextest (`cargo nextest run --profile evidence`, each test in a
@@ -31,7 +33,15 @@ process of its own, in parallel) where it is installed, as on CI, and reads thei
 nextest's JUnit file (.config/nextest.toml), with the same test ids as `cargo test` gives.
 Without nextest, as on workers, it runs `cargo test`. The report lists the slowest tests
 (nextest times each test). --test-output reads a saved `cargo test` output or nextest JUnit
-file. PROOFKIN_CARGO names another cargo program to run.
+file; given more than once, it reads each as the results of a part of the tests and matches
+the claims on all of them: a test that failed in any part failed, and a file it can't read
+fails the tests. PROOFKIN_CARGO names another cargo program to run.
+
+--partition SPEC runs only a part of the tests, with nextest's --partition (as count:1/2), and
+matches no claims, as no part's results prove them all: CI's Windows tests run in two halves
+that way, and a last job matches the claims on both halves' JUnit files (#2059). --gate
+NAME=RESULT reports a gate that ran elsewhere, as fmt and clippy in a CI job of their own: it
+passed only when RESULT is `success`.
 
 With --live and PROOFKIN_LIVE_WORKIQ set (cli or hosted), it also runs the live Work IQ check
 (scripts/live_workiq.py) against your tenant. A claim's live entry is a check name (a trailing
@@ -226,6 +236,55 @@ def slowest(seconds):
     return [{"id": test_id, "seconds": round(secs, 3)} for test_id, secs in ranked]
 
 
+# Which result of a test that more than one part's results have counts: a failure, then a pass.
+RESULT_RANK = {"FAILED": 2, "ok": 1, "ignored": 0}
+
+
+def merge_results(into, part):
+    """Adds a part's results ({test id: result}, {test id: output lines}, {test id: seconds}) to
+    `into`'s: a test in more than one part failed if it failed in any, else passed if it passed
+    in any, and took its longest time."""
+    tests, sections, seconds = into
+    part_tests, part_sections, part_seconds = part
+    for test_id, status in part_tests.items():
+        if RESULT_RANK.get(status, 0) >= RESULT_RANK.get(tests.get(test_id), -1):
+            tests[test_id] = status
+    for test_id, lines in part_sections.items():
+        sections.setdefault(test_id, lines)
+    for test_id, secs in part_seconds.items():
+        seconds[test_id] = max(secs, seconds.get(test_id, secs))
+
+
+def read_saved_results(paths):
+    """The results in saved `cargo test` outputs or nextest JUnit files `paths`, as parts of the
+    tests: ({test id: result}, {test id: output lines}, {test id: seconds}), the runner the
+    report names, and [{file, why}] for each file that couldn't be read."""
+    tests, sections, seconds, unread = {}, {}, {}, []
+    junits = outputs = 0
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                saved = f.read()
+            if is_junit(saved):
+                part = parse_junit(saved)
+                junits += 1
+            else:
+                part = (parse_tests(saved), failed_output(saved), {})
+                outputs += 1
+        except (OSError, ElementTree.ParseError) as e:
+            why = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+            unread.append({"file": path, "why": why})
+            continue
+        merge_results((tests, sections, seconds), part)
+    runners = []
+    if junits:
+        runners.append("cargo-nextest (saved JUnit file)" if junits == 1
+                       else f"cargo-nextest ({junits} saved JUnit files)")
+    if outputs:
+        runners.append("cargo test (saved output)" if outputs == 1 else f"cargo test ({outputs} saved outputs)")
+    return (tests, sections, seconds), ", ".join(runners) or "none (no saved results read)", unread
+
+
 def applies(evidence):
     os_name = evidence.get("os") if isinstance(evidence, dict) else None
     return os_name is None or (os_name == "unix") == (os.name != "nt")
@@ -318,12 +377,28 @@ def main():
                         help="only this claims file (default: evidence/claims.json and evidence/claims/*.json)")
     parser.add_argument("--ids-only", action="store_true",
                         help="only check that every claim has an id of its own, without running anything")
-    parser.add_argument("--test-output", metavar="FILE",
+    parser.add_argument("--test-output", metavar="FILE", action="append",
                         help="match the claims against this saved `cargo test` output or nextest JUnit file "
-                             "instead of running the tests")
+                             "instead of running the tests; repeat it for each part's results, as "
+                             "--partition's: a test that failed in any part failed")
+    parser.add_argument("--partition", metavar="SPEC",
+                        help="run only this part of the tests with cargo-nextest (its --partition, as "
+                             "count:1/2) and match no claims, as no part's results prove them all")
+    parser.add_argument("--gate", metavar="NAME=RESULT", action="append", default=[],
+                        help="also report gate NAME, which ran elsewhere (as in another CI job), with its "
+                             "result there: it passed only when RESULT is success")
     parser.add_argument("--cargo-test", action="store_true",
                         help="run the tests with `cargo test` even where cargo-nextest is installed")
     args = parser.parse_args()
+    if args.partition and (args.test_output or args.cargo_test or args.live):
+        parser.error("--partition runs a part of the tests with cargo-nextest: "
+                     "not with --test-output, --cargo-test or --live")
+    elsewhere = {}
+    for spec in args.gate:
+        name, has_result, result = spec.partition("=")
+        if not name.strip() or not has_result:
+            parser.error(f"--gate {spec!r}: expected NAME=RESULT, as fmt=success")
+        elsewhere[name.strip()] = result.strip()
     files = claims_files(args.claims)
     claims_name = ", ".join(files)
     try:
@@ -349,6 +424,7 @@ def main():
     if not args.no_gates:
         gates.append(("fmt", *run("fmt", [cargo(), "fmt", "--check"])[:1]))
         gates.append(("clippy", *run("clippy", [cargo(), "clippy", "--all-targets", "--locked", "--", "-D", "warnings"])[:1]))
+    gates += [(name, result == "success") for name, result in elsewhere.items()]
     test_env = {}
     if os.name == "nt" and "CARGO_TARGET_DIR" not in os.environ:
         # A running debug agent can hold proofkin.exe open on Windows. Separate
@@ -361,19 +437,16 @@ def main():
     # Nor on the machine's resources: the run was admitted already, the build just used the
     # processors, and a CI runner's disk is small (see "Resource floors" in README.md).
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
-    seconds, runner = {}, "cargo test"
+    seconds, runner, unread, test_out = {}, "cargo test", [], ""
     if args.test_output:
-        with open(args.test_output, encoding="utf-8", errors="replace") as f:
-            test_out = f.read()
-        if is_junit(test_out):
-            runner = "cargo-nextest (saved JUnit file)"
-            tests, sections, seconds = parse_junit(test_out)
-        else:
-            runner = "cargo test (saved output)"
-            tests, sections = parse_tests(test_out), failed_output(test_out)
-        tests_ok = not sections and all(s != "FAILED" for s in tests.values())
+        (tests, sections, seconds), runner, unread = read_saved_results(args.test_output)
+        tests_ok = not unread and not sections and all(s != "FAILED" for s in tests.values())
     else:
         nextest = None if args.cargo_test else nextest_version()
+        if args.partition and not nextest:
+            print(f"FAIL: --partition {args.partition} runs a part of the tests with cargo-nextest, "
+                  "which isn't installed.")
+            return 1
         with tempfile.TemporaryDirectory(prefix="proofkin-tests-") as home:
             test_env["PROOFKIN_HOME"] = home
             if nextest:
@@ -383,8 +456,9 @@ def main():
                 for junit in junits:
                     if os.path.exists(junit):
                         os.remove(junit)
+                partition = ["--partition", args.partition] if args.partition else []
                 tests_ok, test_out = run("test", [cargo(), "nextest", "run", "--locked", "--no-fail-fast",
-                                                  "--profile", NEXTEST_PROFILE, "--color", "never"],
+                                                  "--profile", NEXTEST_PROFILE, "--color", "never", *partition],
                                          env=test_env)
                 junit = next((path for path in junits if os.path.exists(path)), None)
                 tests, sections = {}, {}
@@ -399,10 +473,25 @@ def main():
                 tests_ok, test_out = run("test", [cargo(), "test", "--locked", "--no-fail-fast", "--color", "never"],
                                          env=test_env)
                 tests, sections = parse_tests(test_out), failed_output(test_out)
+    if args.partition and not tests:
+        # Nothing for the claims to be matched on, as when the tests didn't build.
+        tests_ok = False
     gates.append(("tests", tests_ok))
     failed_tests = [{"id": t, "output": sections.get(t, [])}
                     for t in dict.fromkeys([*sections, *(t for t, s in tests.items() if s == "FAILED")])]
     slowest_tests = slowest(seconds)
+
+    if args.partition:
+        # A part's results prove only some of the claims: they are matched on every part's
+        # results together (--test-output, once for each part's JUnit file).
+        print()
+        print_tests(failed_tests, tests_ok, runner, test_out, unread, slowest_tests)
+        print_failed_gates(gates, elsewhere)
+        part_ok = all(ok for _, ok in gates)
+        passed = sum(s == "ok" for s in tests.values())
+        print(f"\n{'PASS' if part_ok else 'FAIL'}: {passed}/{len(tests)} tests passed in part {args.partition}; "
+              "the claims are matched on every part's results (--test-output, once for each).")
+        return 0 if part_ok else 1
 
     live = None
     if args.live:
@@ -481,7 +570,7 @@ def main():
     }
     report = {"meta": meta, "gates": [{"gate": g, "ok": o} for g, o in gates], "claims": report_claims,
               "orphan_tests": orphan_tests, "orphan_live_checks": orphan_live, "failed_tests": failed_tests,
-              "slowest_tests": slowest_tests}
+              "slowest_tests": slowest_tests, "unread_test_outputs": unread}
     with open(os.path.join(OUT, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
     with open(os.path.join(OUT, "report.md"), "w", encoding="utf-8") as f:
@@ -492,11 +581,29 @@ def main():
     print()
     for claim in report_claims:
         print(f"  {claim['status']:<22} {claim['id']:<7} {claim['claim'][:90]}")
+    print_tests(failed_tests, tests_ok, runner, test_out, unread, slowest_tests)
+    for name in orphan_tests:
+        print(f"  ORPHAN TEST            {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
+    for name in orphan_live:
+        print(f"  ORPHAN LIVE CHECK      {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
+    print_failed_gates(gates, elsewhere)
+    print(f"\n{meta['result']}: {len(report_claims) - len(unproven)}/{len(report_claims)} claims proven, "
+          f"{meta['tests_passed']}/{meta['tests_run']} tests passed"
+          + (f", {meta['live_passed']}/{meta['live_checks']} live checks passed" if live is not None else "")
+          + f". Report: {os.path.relpath(os.path.join(OUT, 'report.md'), REPO)}")
+    return 0 if ok else 1
+
+
+def print_tests(failed_tests, tests_ok, runner, test_out, unread, slowest_tests):
+    """Prints each failed test with its output, each saved test results file that couldn't be
+    read, the end of the runner's log when it ran no tests, and the slowest tests."""
     for failed in failed_tests:
         print(f"  TEST FAILED            {failed['id']}")
         for line in failed["output"][:30]:
             print(f"    {line}")
-    if not tests_ok and not failed_tests:
+    for problem in unread:
+        print(f"  NO TEST RESULTS        {problem['file']}: {problem['why']}")
+    if not tests_ok and not failed_tests and not unread:
         print(f"  TEST FAILED            {runner} did not run its tests; end of its log:")
         for line in test_out.splitlines()[-40:]:
             print(f"    {line}")
@@ -505,18 +612,18 @@ def main():
         for test in slowest_tests:
             print(f"  {test['seconds']:>9.2f} s  {test['id']}")
         print()
-    for name in orphan_tests:
-        print(f"  ORPHAN TEST            {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
-    for name in orphan_live:
-        print(f"  ORPHAN LIVE CHECK      {name} (add it to a claim, in a claims file of its own in evidence/claims/)")
+
+
+def print_failed_gates(gates, elsewhere):
+    """Prints each gate that failed, with where to read why: its log, or for one that ran
+    elsewhere (--gate), its result there."""
     for gate, gate_ok in gates:
-        if not gate_ok:
+        if gate_ok:
+            continue
+        if gate in elsewhere:
+            print(f"  GATE FAILED            {gate} (it ran elsewhere: {elsewhere[gate] or 'no result'})")
+        else:
             print(f"  GATE FAILED            {gate} (see target/evidence/logs/{gate}.log)")
-    print(f"\n{meta['result']}: {len(report_claims) - len(unproven)}/{len(report_claims)} claims proven, "
-          f"{meta['tests_passed']}/{meta['tests_run']} tests passed"
-          + (f", {meta['live_passed']}/{meta['live_checks']} live checks passed" if live is not None else "")
-          + f". Report: {os.path.relpath(os.path.join(OUT, 'report.md'), REPO)}")
-    return 0 if ok else 1
 
 
 def markdown_head(report, title):
@@ -543,8 +650,13 @@ def markdown_claim_evidence(claim):
 
 
 def markdown_tests(report):
-    """The failed tests with the first 30 lines of their output, and the slowest tests."""
+    """The saved test results that couldn't be read, the failed tests with the first 30 lines of
+    their output, and the slowest tests."""
     lines = []
+    if report.get("unread_test_outputs"):
+        lines += ["## Test results not read", ""]
+        lines += [f"- `{problem['file']}`: {problem['why']}" for problem in report["unread_test_outputs"]]
+        lines.append("")
     if report.get("failed_tests"):
         lines += ["## Failed tests", ""]
         for failed in report["failed_tests"]:

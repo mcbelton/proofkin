@@ -30,6 +30,15 @@ after the calling job's, as GitHub names it `<calling job> / <its job>`. So `ci`
 run of another app than GitHub Actions, or of a workflow run GitHub doesn't list on the head,
 can't be told apart by its job: no other run replaces it, and it replaces none.
 
+windows.yml runs the Windows tests in two halves at once, `test-windows (half 1)` and
+`test-windows (half 2)`, with fmt and clippy in `fmt-clippy`, and then its `test-windows` job
+checks the claims on both halves' results (#2059). Each half is a job of its own: `ci`'s
+`windows / test-windows (half 1)` and windows.yml's own `test-windows (half 1)` are two runs
+of one job, and half 2 is another. `test-windows` runs once both halves ran, passed or
+failed, but not when one was cancelled: then it is skipped, and the cancelled half holds the
+merge until another run of its job replaces it. The step's re-run of the half re-runs
+`test-windows` with it, as a job that needs it ([below](#the-step-re-runs-its-job-once)).
+
 Only once a GitHub Actions check run on the head was cancelled, Proofkin reads which workflow
 each run on the head is of, from GitHub Actions' list of the head's workflow runs, and, when a
 check run's name says it ran through a calling job, which jobs call another workflow, from the

@@ -151,7 +151,7 @@ fn job_block<'a>(job: &'a str, key: &str) -> Vec<&'a str> {
 
 #[test]
 fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest() {
-    for (file, name) in [("ci.yml", "test"), ("windows.yml", "test-windows")] {
+    for (file, name) in [("ci.yml", "test"), ("windows.yml", "test-windows-half")] {
         let text = workflow(file);
         // Every job that installs Rust caches what it compiles.
         assert_eq!(
@@ -178,6 +178,19 @@ fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_wit
             "{steps}"
         );
     }
+    // fmt and clippy's job builds too (#2059): it restores the cache before they run, and saves
+    // it from main only.
+    let lint = job(&workflow("windows.yml"), "fmt-clippy").to_owned();
+    let toolchain = lint.find("uses: dtolnay/rust-toolchain@").unwrap();
+    let cache = lint
+        .find("uses: Swatinem/rust-cache@v2")
+        .unwrap_or_else(|| panic!("fmt-clippy caches the build: {lint}"));
+    let fmt = lint.find("run: cargo fmt --check").unwrap();
+    assert!(toolchain < cache && cache < fmt, "{lint}");
+    assert!(
+        lint[cache..fmt].contains("save-if: ${{ github.ref == 'refs/heads/main' }}"),
+        "{lint}"
+    );
     // The profile evidence.py runs writes the JUnit file it reads.
     let nextest = repo_file(".config/nextest.toml").replace("\r\n", "\n");
     assert!(
@@ -216,7 +229,16 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
         "{call}"
     );
     // The caller grants every permission the called jobs ask for.
-    for name in ["test-windows", "report-failure", "close-failure-issue"] {
+    let windows_jobs = [
+        "fmt-clippy",
+        "test-windows-half",
+        "wait-for-test-windows",
+        "test-windows",
+    ];
+    for name in windows_jobs
+        .into_iter()
+        .chain(["report-failure", "close-failure-issue"])
+    {
         let Some((_, permissions)) = job(&windows, name).split_once("    permissions:\n") else {
             continue;
         };
@@ -252,23 +274,30 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     // A workflow-wide group would let a run for another label cancel the tests in progress.
     assert!(!header.contains("\nconcurrency:"), "{header}");
 
-    let tests = job(&windows, "test-windows");
-    for condition in [
-        "github.event_name != 'pull_request'",
-        "(github.event.action == 'labeled' && github.event.label.name == 'windows')",
-        "(github.event.action != 'labeled'\n      && contains(github.event.pull_request.labels.*.name, 'windows'))",
-    ] {
-        assert!(tests.contains(condition), "{condition:?} in {tests}");
+    // The jobs that start a run, fmt and clippy and the halves of the tests, run for the
+    // `windows` label only; test-windows runs after them.
+    for name in ["fmt-clippy", "test-windows-half"] {
+        let starts = job(&windows, name);
+        for condition in [
+            "github.event_name != 'pull_request'",
+            "(github.event.action == 'labeled' && github.event.label.name == 'windows')",
+            "(github.event.action != 'labeled'\n      && contains(github.event.pull_request.labels.*.name, 'windows'))",
+        ] {
+            assert!(starts.contains(condition), "{condition:?} in {starts}");
+        }
     }
-    // A run for another label gets a group of its own (its run id), so it cancels nothing.
-    assert!(
-        tests.contains("github.event.label.name != 'windows'\n        && github.run_id ||"),
-        "{tests}"
-    );
-    assert!(
-        tests.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
-        "{tests}"
-    );
+    // A run for another label gets groups of its own (its run id), so it cancels nothing.
+    for name in windows_jobs {
+        let each = job(&windows, name);
+        assert!(
+            each.contains("github.event.label.name != 'windows'\n        && github.run_id ||"),
+            "{each}"
+        );
+        assert!(
+            each.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+            "{each}"
+        );
+    }
 }
 
 /// The issue lookup in a job's script: the open issue titled exactly `$title`.
@@ -398,6 +427,299 @@ fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
         "windows-failure-issue",
         "Windows CI is failing on main",
     );
+}
+
+/// The concurrency group of a workflow job, its folded lines joined as GitHub reads them.
+fn concurrency_group(job: &str) -> String {
+    let lines = job_block(job, "concurrency");
+    let lines: Vec<&str> = lines
+        .iter()
+        .skip_while(|line| **line != "group: >-")
+        .skip(1)
+        .take_while(|line| !line.starts_with("cancel-in-progress:"))
+        .copied()
+        .collect();
+    lines.join(" ")
+}
+
+/// Issue #2059: the Windows tests run in two halves at once, each a job of its own on Windows,
+/// wherever the one test job ran them (the test above checks the events): nextest's
+/// `--partition count:1/2` and `count:2/2`, through the claims gate as before, with its nextest
+/// profile and as many tests at once (nextest's default). Both halves run to the end though
+/// one fails, and each uploads its nextest JUnit file. fmt and clippy run once, in a job of
+/// their own, with the gate's commands. Each job asks only to read the repository, and has a
+/// concurrency group of its own, so the jobs of one run never cancel each other.
+#[test]
+fn the_windows_tests_run_in_two_halves_each_uploading_its_junit_and_fmt_and_clippy_run_once() {
+    let windows = workflow("windows.yml");
+    let lint = job(&windows, "fmt-clippy");
+    let halves = job(&windows, "test-windows-half");
+    let claims = job(&windows, "test-windows");
+
+    // Two halves at once, by nextest's partitions, through the gate without its gates.
+    let strategy = job_block(halves, "strategy");
+    for line in ["fail-fast: false", "half: [1, 2]"] {
+        assert!(strategy.contains(&line), "{line:?} in {halves}");
+    }
+    assert!(
+        halves.contains(
+            "\n        run: python scripts/evidence.py --no-gates --partition \
+             count:${{ matrix.half }}/2\n"
+        ),
+        "{halves}"
+    );
+    let nextest = repo_file(".config/nextest.toml");
+    for threads in ["test-threads", "TEST_THREADS"] {
+        assert!(!halves.contains(threads), "{halves}");
+        assert!(!nextest.contains(threads), "{nextest}");
+    }
+    // Its JUnit file, where nextest writes it under CARGO_TARGET_DIR, by the half's name, though
+    // its tests failed.
+    assert!(
+        halves.contains("\n      CARGO_TARGET_DIR: target\n"),
+        "{halves}"
+    );
+    let upload = &halves[halves
+        .find("- name: Upload the half's results\n")
+        .expect("an upload of the half's results")..];
+    assert!(
+        upload.contains(
+            "        if: always()\n        uses: actions/upload-artifact@v7\n        with:\n          \
+             name: windows-tests-${{ matrix.half }}\n          path: |\n            \
+             target/nextest/evidence/junit.xml\n"
+        ),
+        "{upload}"
+    );
+
+    // fmt and clippy once, with the gate's commands; clippy though fmt failed, as there.
+    let evidence = repo_file("scripts/evidence.py");
+    for (command, gate) in [
+        ("cargo fmt --check", r#"[cargo(), "fmt", "--check"]"#),
+        (
+            "cargo clippy --all-targets --locked -- -D warnings",
+            r#"[cargo(), "clippy", "--all-targets", "--locked", "--", "-D", "warnings"]"#,
+        ),
+    ] {
+        assert_eq!(windows.matches(command).count(), 1, "{command}: {windows}");
+        assert!(
+            lint.contains(&format!("        run: {command}\n")),
+            "{lint}"
+        );
+        assert!(evidence.contains(gate), "{gate}");
+    }
+    assert!(
+        lint.contains("        id: clippy\n        if: ${{ !cancelled() }}\n"),
+        "{lint}"
+    );
+    let gate_runs: Vec<&str> = windows
+        .lines()
+        .filter(|line| line.contains("python scripts/evidence.py"))
+        .collect();
+    assert_eq!(gate_runs.len(), 2, "{gate_runs:?}");
+    assert!(
+        gate_runs.iter().all(|line| line.contains(" --no-gates ")),
+        "{gate_runs:?}"
+    );
+
+    // Only to read the repository, and a group of its own, by the pull request (or the commit,
+    // or for another label the run).
+    let run = "windows-${{ github.event.action == 'labeled' && github.event.label.name != \
+               'windows' && github.run_id || github.event.pull_request.number || github.sha }}";
+    for (job, end) in [
+        (lint, "-fmt-clippy"),
+        (halves, "-half-${{ matrix.half }}"),
+        (claims, "-claims"),
+    ] {
+        assert_eq!(job_block(job, "permissions"), ["contents: read"], "{job}");
+        assert_eq!(concurrency_group(job), format!("{run}{end}"), "{job}");
+    }
+}
+
+/// Issue #2059: test-windows, named as the one job that ran all the Windows tests, checks the
+/// claims on both halves' JUnit files once they ran, passed or failed: not when one was
+/// cancelled, as a later run for the pull request cancels them, nor when they didn't run. It
+/// runs on Windows, where the claims' Windows evidence counts, and builds nothing. fmt and
+/// clippy's results are its gates, a job it needs that failed fails it, and it keeps the one
+/// job's report, step summary and evidence-report-windows artifact, which report-failure reads;
+/// report-failure and close-failure-issue follow it.
+#[test]
+fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
+    let windows = workflow("windows.yml");
+    let claims = job(&windows, "test-windows");
+    assert!(
+        claims.contains("\n    needs: [fmt-clippy, test-windows-half]\n"),
+        "{claims}"
+    );
+    assert_eq!(
+        job_block(claims, "if").join(" "),
+        "!cancelled() && (needs.fmt-clippy.result == 'success' \
+         || needs.fmt-clippy.result == 'failure') && (needs.test-windows-half.result == 'success' \
+         || needs.test-windows-half.result == 'failure')"
+    );
+    assert!(
+        claims.contains("\n    runs-on: windows-latest\n"),
+        "{claims}"
+    );
+    for builds in ["rust-toolchain", "rust-cache", "install-action"] {
+        assert!(!claims.contains(builds), "{builds} in {claims}");
+    }
+
+    // Both halves' JUnit files, by the names the halves upload them with.
+    assert!(
+        claims
+            .contains("          pattern: windows-tests-*\n          path: target/windows-tests\n"),
+        "{claims}"
+    );
+    assert!(
+        claims.contains(
+            "python scripts/evidence.py --no-gates --gate \"fmt=$FMT\" --gate \"clippy=$CLIPPY\""
+        ),
+        "{claims}"
+    );
+    for half in [1, 2] {
+        let junit = format!(
+            "--test-output target/windows-tests/windows-tests-{half}/nextest/evidence/junit.xml"
+        );
+        assert!(claims.contains(&junit), "{junit} in {claims}");
+    }
+    // fmt and clippy's results, as their job's outputs.
+    for line in [
+        "FMT: ${{ needs.fmt-clippy.outputs.fmt }}",
+        "CLIPPY: ${{ needs.fmt-clippy.outputs.clippy }}",
+    ] {
+        assert!(claims.contains(line), "{line:?} in {claims}");
+    }
+    assert_eq!(
+        job_block(job(&windows, "fmt-clippy"), "outputs"),
+        [
+            "fmt: ${{ steps.fmt.outcome }}",
+            "clippy: ${{ steps.clippy.outcome }}"
+        ]
+    );
+    // A job it needs that failed fails it, though the results it read passed.
+    let needs = &claims[claims
+        .find("- name: The jobs it needs\n")
+        .expect("a step that checks the jobs it needs")..];
+    for line in [
+        "if: ${{ !cancelled() }}",
+        "FMT_CLIPPY: ${{ needs.fmt-clippy.result }}",
+        "HALVES: ${{ needs.test-windows-half.result }}",
+        "exit \"$failed\"",
+    ] {
+        assert!(needs.contains(line), "{line:?} in {needs}");
+    }
+
+    // The one job's report, step summary and artifact.
+    assert!(
+        claims.contains(
+            "          name: evidence-report-windows\n          \
+             # The report and logs, not the halves' results.\n          path: |\n            \
+             target/evidence/report.*\n            target/evidence/logs/\n"
+        ),
+        "{claims}"
+    );
+    for line in [
+        "summary=target/evidence/summary.md",
+        "cat \"$summary\" >> \"$GITHUB_STEP_SUMMARY\"",
+        "`evidence-report-windows` artifact",
+    ] {
+        assert!(claims.contains(line), "{line:?} in {claims}");
+    }
+    let report = job(&windows, "report-failure");
+    assert!(
+        report.contains("          pattern: evidence-report-windows\n"),
+        "{report}"
+    );
+    for name in ["report-failure", "close-failure-issue"] {
+        assert!(
+            job(&windows, name).contains("\n    needs: test-windows\n"),
+            "{name}"
+        );
+    }
+}
+
+/// Issue #2059: GitHub adds the check run of a job that needs others only once they finished,
+/// as test-windows needs both halves, so between the halves' end and test-windows's start every
+/// check on a pull request's head would have finished. On a pull request labeled `windows`,
+/// wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub
+/// lists test-windows on it, by the name its check run has (test-windows, or `<calling job> /
+/// test-windows` in ci.yml's call), queued, running or finished: so neither a boss on a release
+/// before this one nor a merge that reads only the head's checks finds them all passed in
+/// between. It only lists the run's jobs, which ci.yml's call lets it, needs nothing and
+/// nothing needs it, and it never fails, ending with a warning before its job's time limit.
+#[test]
+fn a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run() {
+    let windows = workflow("windows.yml");
+    let wait = job(&windows, "wait-for-test-windows");
+
+    // For a pull request labeled `windows` only, from the run's start.
+    assert_eq!(
+        job_block(wait, "if").join(" "),
+        "github.event_name == 'pull_request' && ((github.event.action == 'labeled' \
+         && github.event.label.name == 'windows') || (github.event.action != 'labeled' \
+         && contains(github.event.pull_request.labels.*.name, 'windows')))"
+    );
+    assert!(!wait.contains("\n    needs:"), "{wait}");
+    // Nothing waits for it: on main, where it doesn't run, the failure issue's jobs still run.
+    let needs: Vec<&str> = windows
+        .lines()
+        .filter(|line| line.trim_start().starts_with("needs:"))
+        .collect();
+    assert!(
+        needs
+            .iter()
+            .all(|line| !line.contains("wait-for-test-windows")),
+        "{needs:?}"
+    );
+    // test-windows's check run has the name it waits for.
+    assert!(
+        !job(&windows, "test-windows").contains("\n    name:"),
+        "test-windows keeps its job's name"
+    );
+
+    // Only to list the run's jobs, on Linux, without the repository, with a group of its own.
+    assert_eq!(job_block(wait, "permissions"), ["actions: read"], "{wait}");
+    assert!(
+        job(&workflow("ci.yml"), "windows").contains("\n      actions: read\n"),
+        "ci.yml's call lets it list the run's jobs"
+    );
+    assert!(wait.contains("\n    runs-on: ubuntu-latest\n"), "{wait}");
+    assert!(!wait.contains("actions/checkout"), "{wait}");
+    let run = "windows-${{ github.event.action == 'labeled' && github.event.label.name != \
+               'windows' && github.run_id || github.event.pull_request.number || github.sha }}";
+    assert_eq!(concurrency_group(wait), format!("{run}-wait"), "{wait}");
+
+    // It lists the run's jobs until test-windows, by its check run's name, is queued, running
+    // or finished.
+    let script = &wait[wait.find("        run: |\n").expect("a script")..];
+    for line in [
+        "GH_TOKEN: ${{ github.token }}",
+        "jobs=\"repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest\
+         &per_page=100\"",
+        "status='.jobs[] | select(.name == \"test-windows\" or (.name | endswith(\" / \
+         test-windows\"))) | .status'",
+        "if found=$(timeout 60 gh api \"$jobs\" --jq \"$status\"); then",
+        "*queued* | *in_progress* | *completed*)",
+        "sleep 30",
+    ] {
+        assert!(wait.contains(line), "{line:?} in {wait}");
+    }
+
+    // It never fails: each way out is exit 0, and past its deadline, under its job's time
+    // limit, it ends with a warning.
+    let exits: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("exit"))
+        .collect();
+    assert_eq!(exits, ["exit 0", "exit 0"], "{script}");
+    assert!(
+        script.contains("deadline=$((SECONDS + 110 * 60))"),
+        "{script}"
+    );
+    assert!(wait.contains("\n    timeout-minutes: 120\n"), "{wait}");
+    let last = script.trim_end().lines().last().unwrap_or_default().trim();
+    assert!(last.starts_with("echo \"::warning::"), "{script}");
 }
 
 /// Issue #1753: the UX check runs on every commit on main, whatever it changes (a release

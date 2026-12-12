@@ -581,11 +581,16 @@ step of the pull request's `ci` run for Linux. For a Windows CI comparison, add 
 label to the pull request (ci then runs the Windows tests on each push, see
 [How long CI takes](#how-long-ci-takes)) or run the
 [`windows` workflow](../.github/workflows/windows.yml) manually from Actions. It also runs on
-pushes to `main` and nightly at 03:00 UTC. The
-**Windows CI is failing on main** issue links to failed runs on `main` or on the schedule
-and lists their failing tests when an evidence report is available. The next run that passes
-on `main` (a push, the nightly run or one by hand) comments with links to that run and its
-commit and closes the issue; runs for pull requests and on other branches leave it open. The
+pushes to `main` and nightly at 03:00 UTC. It runs the tests in two halves at once, each on a
+runner of its own: each half's `Tests (half 1 of 2)` or `Tests (half 2 of 2)` step builds all
+the tests and runs half of them, and fmt and clippy run in the `fmt-clippy` job. Its
+`report-failure` job, which follows `test-windows`, opens or updates the
+**Windows CI is failing on main** issue for failed runs on `main` or on the schedule, and
+lists their failing tests when `test-windows` left its evidence report
+(`evidence-report-windows`). Its `close-failure-issue` job, which follows `test-windows` too,
+comments on the issue with links to the next run that passes on `main` (a push, the nightly
+run or one by hand) and its commit, and closes it; runs for pull requests and on other
+branches leave it open. The
 `ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
 Both issues, and the UX check's, open labeled `P0`.
 
@@ -641,9 +646,26 @@ each job does to stay short (issue #1120):
   `windows` job (a call of `windows.yml`), only when the pull request has the `windows`
   label; without it the job shows as skipped. Adding the `windows` label starts a
   **Windows tests: …** run at once; adding another label starts no Windows tests and cancels
-  none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its job
+  none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its jobs
   skipped). A push cancels the Windows tests of the commit before it. The `windows` workflow
   also runs on `main`, nightly at 03:00 UTC and by hand.
+- **The Windows tests in two halves** (#2059). Wherever `windows.yml` runs them, on its own
+  or in `ci`'s call, it runs them as two jobs at once, `test-windows (half 1)` and
+  `test-windows (half 2)`, each with half of every test binary's tests
+  (`scripts/evidence.py --partition count:1/2` and `count:2/2`, nextest's partitions), and
+  fmt and clippy once, in `fmt-clippy`. Then its `test-windows` job checks the claims on both
+  halves' JUnit files (`--test-output` once for each), with fmt and clippy's results as its
+  gates (`--gate`), and keeps the report, summary and `evidence-report-windows` artifact the
+  one job had. It fails naming any test that failed in either half, and when a half left no
+  results or a job it needs failed. `report-failure` and `close-failure-issue` follow it, and
+  the boss waits for both halves and then for `test-windows` before it merges a pull request
+  its step labeled `windows` ([the checks a label starts](../README.md#labeled-checks)). On a
+  pull request, `wait-for-test-windows` keeps a check of the run in progress until
+  `test-windows` starts, as GitHub adds that check run only once both halves finished: a boss
+  on an earlier release, or a merge that reads only the head's checks, never finds them all
+  passed in between. In a trial (run 48718290308), each half's tests took 345 to 395 s
+  against 894 s for all of them in one job, and each half's evidence step ended 10 to 12
+  minutes sooner. More tests at once on one runner gained about 10%, for slower tests.
 
 Before, measured on CI run 47608108023 for #1108 (2026-12-05), with no cache:
 
