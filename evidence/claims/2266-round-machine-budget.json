@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "ROUND-MACHINE-BUDGET-2266-1",
+      "area": "plans",
+      "claim": "A pull request step's round that waits on its peer for its machine's task budget (the peer says waiting for a free slot on this machine: 1 of 1 in use) never moves to another agent on that machine (the same machine ID in PeerInfo.machine), whatever that agent's last report says of the machine: with no other member that can start it now, the round waits on its peer for the first free slot, the boss sends no task and stops none as it looks every few seconds, and the step's card says it waits for a free slot and why no other member can take it (its CI-fix round waits on w1: no other member of #devboxes can start it now: w2 is on w1's machine, which has no free slot (1 of 1 in use)) (issue #2266).",
+      "tests": [
+        "lib::plan::round_moves::a_round_waits_on_a_machine_at_its_task_budget_and_never_moves_to_another_member_of_it"
+      ]
+    },
+    {
+      "id": "ROUND-MACHINE-BUDGET-2266-2",
+      "area": "plans",
+      "claim": "A pull request step's round that waits on its peer for its machine's task budget moves once to a member on another machine that can start it now, not to another agent on its peer's machine, though that machine looks less busy, and not again on what its peer said of it before its task there ended. A round that moved off a member doesn't move back to it within 5 minutes while another member besides the round's peer could take its pull request over, its card saying why (it moved off w1 1 minute ago and doesn't go back within 5 minutes); it does once they pass, or at once when that member is the only other one that can take its pull request over, a member that takes pull request steps in the folder but doesn't take over one another member started not counting (issue #2266).",
+      "tests": [
+        "lib::plan::round_moves::a_round_moves_once_to_a_member_with_room_on_another_machine_and_not_back_for_a_while"
+      ]
+    },
+    {
+      "id": "ROUND-MACHINE-BUDGET-2266-3",
+      "area": "plans",
+      "claim": "Squad placement counts each machine's task budget: a squad or #any step skips a member whose machine runs as many tasks as its budget allows, and every other member of that machine though its own report says a slot is free, while a member on another machine can run it, though theirs is the least busy machine, and its card says why (on devbox: office skipped: its machine has no free slot (1 of 1 in use)). A squad step queued on its member for its machine's task budget doesn't move to another agent on that machine either, whatever that agent's last report says, but to a member that can start it now elsewhere; nor does a step queued on another member for its own slots, the report of any member on that machine counting for the others there. While every member's machine is at its budget, the step goes where it went before (issue #2266).",
+      "tests": [
+        "lib::plan::placement::a_squad_step_skips_the_members_of_a_machine_at_its_task_budget_while_another_has_room"
+      ]
+    },
+    {
+      "id": "ROUND-MACHINE-BUDGET-2266-4",
+      "area": "plans",
+      "claim": "A pull request step's round its peer can't start never moves to an agent whose own last report says its machine has a free slot while another member of the squad on that machine (the same machine ID in PeerInfo.machine) last reported it running as many tasks as its budget allows: the round waits on its peer, its card saying why (w2's machine has no free slot (1 of 1 in use)), and moves there once no member on that machine reports it full (issue #2266).",
+      "tests": [
+        "lib::plan::round_moves::a_round_never_moves_to_a_member_of_a_machine_another_agent_there_reports_at_its_budget"
+      ]
+    },
+    {
+      "id": "ROUND-MACHINE-BUDGET-2266-5",
+      "area": "plans",
+      "claim": "A squad step that waited 30 minutes on its member's machine moves only to a member on another machine that isn't under a floor nor at its task budget, by the last report of that member or of any other agent on its machine: never to another agent on its own machine, nor to one whose machine another agent there reports at its budget, where it would only wait again (issue #2266).",
+      "tests": [
+        "lib::plan::routing::a_step_held_long_on_its_machine_never_moves_to_a_machine_at_its_task_budget"
+      ]
+    }
+  ]
+}

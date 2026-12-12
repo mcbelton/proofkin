@@ -26,8 +26,8 @@ use super::m365::{
     result_labels, search_work, sent_labels, signed_changes, with_actual_labels,
 };
 use super::placement::{
-    FolderWait, IndependentWait, ModelWait, folder_queue_card, pause_wait, queued_folder,
-    waits_for_member,
+    FolderWait, FullMachine, IndependentWait, ModelWait, folder_queue_card, pause_wait,
+    queued_folder, waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
@@ -42,11 +42,11 @@ use super::rework::{
     rework_text,
 };
 use super::round_moves::{
-    RoundMember, RoundMove, RoundWaits, cant_move, noted, round_move, round_squad,
+    RoundMember, RoundMove, RoundWaits, cant_move, noted, round_left_out, round_move, round_squad,
 };
 use super::routing::{
     StepMove, Work, checked_work_maker, fresh_recipients, gone_peer, gone_wait, held_by_machine,
-    movable, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin, round_blocked,
+    movable, moves_off_machine, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin,
     routed, shift_left_out, shift_reason, step_move, unless_moved, within_pauses,
 };
 use super::sharing::{Gate, Receiver, Shares, kept_note};
@@ -2896,17 +2896,16 @@ pub(crate) async fn run_plan_reporting(
                 ..StepRoute::default()
             };
             route.tried.insert(peer.clone());
-            let held = agent
-                .peers()
-                .into_iter()
+            // Only to a member on another machine with room: not under a floor nor at its task
+            // budget, where it would wait again (#2266).
+            let peers = agent.peers();
+            let held = peers
+                .iter()
                 .find(|p| &p.name == peer)
-                .and_then(|p| p.machine)
-                .map(|m| m.id);
-            let elsewhere = pick_for_step(&step, &states, Some(&route), &history).is_ok_and(|c| {
-                c.peer.machine.as_ref().is_none_or(|m| {
-                    m.under_floor().is_none() && held.as_deref() != Some(m.id.as_str())
-                })
-            });
+                .and_then(|p| p.machine.as_ref())
+                .map(|m| m.id.as_str());
+            let elsewhere = pick_for_step(&step, &states, Some(&route), &history)
+                .is_ok_and(|c| moves_off_machine(held, &c.peer, &peers));
             if elsewhere {
                 wait.move_away();
             }
@@ -2951,11 +2950,12 @@ pub(crate) async fn run_plan_reporting(
             route.tried.insert(peer.clone());
             // Queued there, it moves only to a member that can start it now, as a pull request
             // step's round does (#1670): squad placement picks among those, off the boss's
-            // machine first (#1714).
+            // machine first (#1714), and never another member of the machine its member says
+            // has no free slot in its task budget (#2266).
             let holder = peers.iter().find(|p| &p.name == peer);
             let queued = queued.as_deref().zip(holder).map(|(card, at)| (at, card));
             let left_out = match queued {
-                Some(_) if member => {
+                Some((at, card)) if member => {
                     // Not a peer gone on purpose that is still closing its connection (#1309).
                     let members: Vec<&PeerInfo> = squads
                         .online(squad, &peers)
@@ -2964,9 +2964,15 @@ pub(crate) async fn run_plan_reporting(
                         .filter(|p| agent.departure(&p.name).is_none())
                         .collect();
                     let maker = checked_work_maker(plan, &step, &states);
-                    shift_left_out(&step, &members, peer, maker, |member, folder| {
-                        own_tasks_in(agent, member.id, folder, ctx, id)
-                    })
+                    let full = FullMachine::of(at, card);
+                    shift_left_out(
+                        &step,
+                        &members,
+                        peer,
+                        full.as_ref(),
+                        maker,
+                        |member, folder| own_tasks_in(agent, member.id, folder, ctx, id),
+                    )
                 }
                 _ => Vec::new(),
             };
@@ -3053,11 +3059,25 @@ pub(crate) async fn run_plan_reporting(
                         target: Target::Squad(squad.clone()),
                         ..planned.clone()
                     };
-                    // Squad placement picks among the members that can start it now.
+                    // Squad placement picks among the members it may move to now: not one that
+                    // can't start it now, nor another member of the machine its peer says has
+                    // no free slot, nor, for a few minutes, one it moved off unless no other
+                    // member can take its pull request over (#2266).
                     let members = squads.online(&squad, &peers).unwrap_or_default();
-                    let blocked = round_blocked(&on_squad, members, &peer, |member, folder| {
-                        own_tasks_in(agent, member.id, folder, ctx, &id)
-                    });
+                    let full = peers
+                        .iter()
+                        .find(|p| p.name == peer)
+                        .and_then(|at| FullMachine::of(at, &queued.wait));
+                    let left = round_waits.left(&id, now);
+                    let blocked = round_left_out(
+                        &on_squad,
+                        &members,
+                        &peer,
+                        full.as_ref(),
+                        &left,
+                        |member| pull.accepts_peer(&on_squad, member),
+                        |member, folder| own_tasks_in(agent, member.id, folder, ctx, &id),
+                    );
                     let mut route = StepRoute {
                         tried: routes.get(&id).map(|r| r.tried.clone()).unwrap_or_default(),
                         pull: Some(pull),
@@ -3085,6 +3105,7 @@ pub(crate) async fn run_plan_reporting(
                                     peer: member,
                                 });
                                 moving.insert(id.clone(), (Target::Squad(squad), why, false));
+                                round_waits.moved_off(&id, &peer, now);
                             }
                             continue;
                         }

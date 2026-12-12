@@ -772,7 +772,13 @@ number in the environment of each worker on a machine to cap the tasks they run 
 all together, for example `3`. They share it through `check-slots/task-N.lock` in the
 Proofkin home, as they share check slots. Without it, each worker runs as many tasks as its
 own slots allow. A task past the budget waits next in line saying **waiting for a free slot
-on this machine: 3 of 3 in use**, and starts when a task ends on any of the workers.
+on this machine: 3 of 3 in use**, and starts when a task ends on any of the workers. A boss
+counts the budget too, by the last report of any member on the machine, since one agent's
+report can lag behind another's: it doesn't place a squad or `#any` step on any agent of a
+machine with no free slot while a member on another machine can take it, and doesn't move
+one there, nor a pull request step's round. A queued step or round that no member with room
+can take waits where it is for the first free slot, its card saying so
+([squads and plans](#squads-and-plans)).
 
 <a id="limits-per-agent"></a>**Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
 ceiling, task budget, task slots and queue; options set them in its profile:
@@ -2452,7 +2458,12 @@ report after api,tests @helper Write a one-paragraph status report
   progress says so (*on worker: its machine has more room than w2's …*). It skips a member
   whose machine is under its memory or disk floor (see **Resource floors** above) while
   another member can run it, and says
-  why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*.
+  why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*. It also
+  skips a member whose machine runs as many tasks as its task budget allows (see **A task
+  budget for the machine** above), and every other member on that machine, while a member on
+  another machine can run it, even when that machine is the least busy: *on devbox: office
+  skipped: its machine has no free slot (1 of 1 in use)*. While every member's machine is at
+  its budget, this leaves none out, and the step waits for a free slot where it goes.
 - **The boss's own machine comes last.** A squad or `#any` step keeps off the boss's own
   machine (the same machine ID), so that machine keeps its room for the boss, and with
   [work kept off it](#work-off) never goes there. Otherwise it goes to an agent there only
@@ -2476,12 +2487,13 @@ report after api,tests @helper Write a one-paragraph status report
   steps go on at once.
 - **A step held back by its machine moves.** A squad or `#any` step that has waited 30
   minutes on its worker for memory, disk space, the processors or a free task slot on that
-  machine moves to another member that can run it now, as a turned-down step moves (its
-  card says **moved here**: *it waited 30 minutes for its machine: waiting for memory: …*).
-  One waiting for a free task slot on that machine moves as soon as another member can start
-  it now (below). If no other member can take it, it keeps waiting where it is. A step on a
-  named `@peer` keeps waiting there, and its progress says why, unless it has a
-  [fallback](#plan-move) or you move it.
+  machine moves to another member that can run it now, on another machine that isn't under
+  a floor or at its task budget, as a turned-down step moves (its card says **moved here**:
+  *it waited 30 minutes for its machine: waiting for memory: …*).
+  One waiting for a free task slot on that machine moves as soon as a member on another
+  machine can start it now (below). If no other member can take it, it keeps waiting where
+  it is. A step on a named `@peer` keeps waiting there, and its progress says why, unless it
+  has a [fallback](#plan-move) or you move it.
 - <a id="squad-folders"></a>**Squad steps start where their folder can start them now.**
   Each peer reports each folder's task limit (`share tasks`) and how many editing tasks it
   runs or queues; an older peer that reports neither counts as one task at a time per
@@ -2501,7 +2513,10 @@ report after api,tests @helper Write a one-paragraph status report
   here: worker3: waiting for a free slot on worker3 (next in line); on w1 (the boss's
   machine): no member elsewhere has a free slot (worker3 2 of 2 and 1 queued)*). While none
   can, it stays queued. A check never moves to the member that did the work it checks, and
-  no step moves to a member whose tools fail its checks while its own member's pass them.
+  no step moves to a member whose tools fail its checks while its own member's pass them, nor,
+  queued for its machine's task budget, to another agent on that machine, whatever that agent
+  last reported, nor to an agent on a machine that another member there last reported at its
+  budget.
   It also moves when its member leaves the squad (*moved here: worker3: it left #devboxes*).
   **A queued step leaves a peer that disconnects:** when its member's connection drops
   before its model starts, it moves at once to another connected member that can run it,
@@ -2554,10 +2569,20 @@ report after api,tests @helper Write a one-paragraph status report
   no other member can start the round, it stays queued, and the step's card and, while the
   run goes on, `proofkin runs show` say where it waits and why no other member can take it:
   *its CI-fix round waits on w1: no other member of #devboxes can start it now: w2 is paused
-  by its owner; w3 has no free slot (2 of 2 in use)*. A step pinned to a peer
-  (`pr @peer:folder`) or moved to one never moves this way, nor does a round that waits for
-  its folder or whose model has started, until the round ends: a try of it that its machine
-  or GitHub's connection stopped waits to try again on the same peer, with the work it kept.
+  by its owner; w3 has no free slot (2 of 2 in use)*. It waits there for the first free slot,
+  and the boss sends no task and stops none meanwhile. When the round waits for its machine's
+  task budget, no other agent on that machine (the same machine ID) can take it either,
+  whatever that agent last reported (*w2 is on w1's machine, which has no free slot (1 of 1 in
+  use)*), and no agent takes it whose machine another member there last reported at its budget
+  (*w2's machine has no free slot (1 of 1 in use)*). A round that moved off a member doesn't
+  move back to it within 5 minutes, so it doesn't go back and forth: it goes to another member
+  that can start it now, or waits where it is, its card saying why (*it moved off w1 1 minute
+  ago and doesn't go back within 5 minutes*). It goes back sooner only when that member is the
+  only one besides the round's peer that isn't paused and can take its pull request over. A
+  step pinned to a peer (`pr @peer:folder`) or
+  moved to one never moves this way, nor does a round that waits for its folder or whose
+  model has started, until the round ends: a try of it that its machine or GitHub's
+  connection stopped waits to try again on the same peer, with the work it kept.
 - **The plan check counts a machine's task budget.** When steps that can run at once all
   land on one machine's agents (named `@peer` steps, or squad steps whose only able members
   share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or
@@ -2689,9 +2714,10 @@ report after api,tests @helper Write a one-paragraph status report
   (*Typical check times in app: …*).
 - **Steps go where they should finish soonest.** When every member a squad step (`#any`
   included) could go to, after the rules above that leave members out (a timed-out check,
-  a machine under a floor, a Rust toolchain or another tool that will fail, a full queue, the boss's own
-  machine), reports its machine's resources and has a recent passing run of the step's
-  checks in its folder, the boss forecasts each one from what it already knows, with no
+  a machine under a floor or at its task budget, a Rust toolchain or another tool that will
+  fail, a full queue, the boss's own machine), reports its machine's resources and has a
+  recent passing run of the step's checks in its folder, the boss forecasts each one from
+  what it already knows, with no
   model call: a 5-minute allowance for the model for each round of tasks ahead of the step
   there (and its machine's task budget) and one for its own, then its checks' typical time
   there, stretched while they want more of its processors than are idle (as their measured

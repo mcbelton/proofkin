@@ -35,9 +35,11 @@ pub struct Choice {
 /// for the built-in `#any`) that serves the provider (and the folder, if one is named).
 /// Pass the maker of work `step` checks as `checked_work_by`, not the maker of work it
 /// builds on. A squad step goes to another member if one can run it; otherwise it runs on
-/// the maker, and the choice says so. Of the members left, one whose last run of one of
-/// the step's checks (`verify=`) in its folder timed out, as `history` says, is left out
-/// while another one didn't; then the least busy machine goes first, then the least busy
+/// the maker, and the choice says so. A member whose machine runs as many tasks as its budget
+/// allows, and every other member of that machine, is left out while a member on another
+/// machine can run it (#2266). Of the members left, one whose last run of one of the step's
+/// checks (`verify=`) in its folder timed out, as `history` says, is left out while another
+/// one didn't; then the least busy machine goes first, then the least busy
 /// member, then the one whose checks typically take the least time (one with no history
 /// comes after those with one), then by name. The choice says why when that isn't the
 /// fewest tasks first by name. With telemetry for each of them (issue #1113), the forecast
@@ -376,6 +378,12 @@ impl NoFreeSlot {
                 queued: load.queued,
             });
         }
+        Self::machine(peer)
+    }
+
+    /// What keeps `peer` from starting a step now of its machine's task budget alone, as its
+    /// last report says: its machine runs as many tasks as its budget allows (#2266).
+    pub(super) fn machine(peer: &PeerInfo) -> Option<Self> {
         let machine = peer.machine.as_ref()?;
         let budget = machine
             .task_budget
@@ -402,6 +410,71 @@ impl NoFreeSlot {
             } => format!("{name} {running} of {slots} and {queued} queued"),
             Self::Machine { running, budget } => format!("{name}'s machine {running} of {budget}"),
         }
+    }
+}
+
+/// How many tasks `peer`'s machine runs, and its task budget, when it runs as many as that budget
+/// allows, as the last report of `peer`, or of another of `members` on that machine, says
+/// (#2266): one agent's report of their machine can lag behind another's.
+pub(super) fn budget_full<'a>(
+    peer: &'a PeerInfo,
+    members: impl IntoIterator<Item = &'a PeerInfo>,
+) -> Option<(u32, u32)> {
+    let id = &peer.machine.as_ref()?.id;
+    std::iter::once(peer)
+        .chain(members)
+        .filter(|member| member.machine.as_ref().is_some_and(|m| &m.id == id))
+        .find_map(|member| match NoFreeSlot::machine(member)? {
+            NoFreeSlot::Machine { running, budget } => Some((running, budget)),
+            NoFreeSlot::Member { .. } => None,
+        })
+}
+
+/// The machine of the member a step, or a pull request step's round, is queued on, when that
+/// member says the work waits there for a free slot in its machine's task budget (#2266): no
+/// other member of that machine can start it now either, whatever the machine's last reports
+/// say. Its ID, that member, and how many of its slots are in use as it says ("1 of 1 in use").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FullMachine {
+    id: String,
+    holder: String,
+    used: Option<String>,
+}
+
+impl FullMachine {
+    /// `holder`'s machine, when what it says of the work it queued (`said`: "CI fix 2 of 3:
+    /// waiting for a free slot on this machine: 1 of 1 in use (next in line)") is that the work
+    /// waits for its machine's task budget. None for any other wait, and for a holder that
+    /// doesn't say which machine it runs on.
+    pub(super) fn of(holder: &PeerInfo, said: &str) -> Option<Self> {
+        let machine = holder.machine.as_ref()?;
+        let (_, rest) = said.split_once(crate::check_slots::MACHINE_FULL)?;
+        let used = rest
+            .strip_prefix(": ")
+            .and_then(|rest| rest.split([';', '(']).next())
+            .map(str::trim)
+            .filter(|used| !used.is_empty())
+            .map(str::to_owned);
+        Some(Self {
+            id: machine.id.clone(),
+            holder: holder.name.clone(),
+            used,
+        })
+    }
+
+    /// Why `member`, another member of that machine, can't start the work now: "office2 is on
+    /// office's machine, which has no free slot (1 of 1 in use)". None for a member elsewhere.
+    pub(super) fn holds(&self, member: &PeerInfo) -> Option<String> {
+        let here = member.machine.as_ref().is_some_and(|m| m.id == self.id);
+        (here && member.name != self.holder).then(|| {
+            let used = self.used.as_ref().map(|used| format!(" ({used})"));
+            format!(
+                "{} is on {}'s machine, which has no free slot{}",
+                member.name,
+                self.holder,
+                used.unwrap_or_default()
+            )
+        })
     }
 }
 
@@ -666,6 +739,26 @@ pub(super) fn choose_peer_with(
                 pool.retain(|p| !short.iter().any(|(name, _)| name == &p.name));
                 skipped.extend(
                     short
+                        .into_iter()
+                        .map(|(name, why)| format!("{name} skipped: {why}")),
+                );
+            }
+            // Not on a machine that runs as many tasks as its budget allows, nor on any other
+            // member of that machine, if a member on another machine can run it (#2266): it
+            // would wait there for a free slot.
+            let budgets: Vec<(String, String)> = pool
+                .iter()
+                .filter_map(|p| {
+                    let (running, budget) = budget_full(p, online.iter().copied())?;
+                    let why =
+                        format!("its machine has no free slot ({running} of {budget} in use)");
+                    Some((p.name.clone(), why))
+                })
+                .collect();
+            if !budgets.is_empty() && budgets.len() < pool.len() {
+                pool.retain(|p| !budgets.iter().any(|(name, _)| name == &p.name));
+                skipped.extend(
+                    budgets
                         .into_iter()
                         .map(|(name, why)| format!("{name} skipped: {why}")),
                 );
@@ -2299,6 +2392,47 @@ mod tests {
         );
     }
 
+    /// Issue #2266: a squad step skips a member whose machine runs as many tasks as its budget
+    /// allows, and every other member of that machine though its own report says a slot is free,
+    /// while a member on another machine can run it, though theirs is the least busy machine;
+    /// its card says why. A step queued on office for that budget doesn't move to office2
+    /// either, but to devbox; nor does one queued on devbox for its own slots, office's report of
+    /// their machine counting for office2. While every member's machine is at its budget, it goes
+    /// where it went before.
+    #[test]
+    fn a_squad_step_skips_the_members_of_a_machine_at_its_task_budget_while_another_has_room() {
+        let mut peers = loaded(
+            &[
+                ("office", "e55d7401", 1),
+                ("office2", "e55d7401", 0),
+                ("devbox", "far", 2),
+            ],
+            &[("e55d7401", 1)],
+        );
+        peers[1].machine.as_mut().unwrap().tasks_running = 0;
+        peers[2].load.as_mut().unwrap().slots = 4;
+        let skipped = "on devbox: office skipped: its machine has no free slot (1 of 1 in use); \
+                       office2 skipped: its machine has no free slot (1 of 1 in use)";
+        assert_eq!(
+            placed(&peers, false).unwrap(),
+            ("devbox".to_owned(), Some(skipped.to_owned()))
+        );
+        let build = devboxes_build();
+        let card = "waiting for a free slot on this machine: 1 of 1 in use (next in line)";
+        assert_eq!(
+            shifted_from(&build, &peers, "office", card, None, false),
+            Some((
+                "devbox".to_owned(),
+                format!("{card}; devbox can start it now")
+            ))
+        );
+        peers[2].load.as_mut().unwrap().running = 4;
+        assert_eq!(shifted(&build, &peers, "devbox", None, false), None);
+        peers[2].load.as_mut().unwrap().running = 2;
+        peers[2].machine.as_mut().unwrap().task_budget = Some(2);
+        assert_eq!(placed(&peers, false).unwrap(), ("office2".to_owned(), None));
+    }
+
     /// [`devboxes_build`] with its test check (`verify=test`), `peers` sharing folder "app" with
     /// that check and the full access it needs.
     fn tested_build(peers: &mut [PeerInfo]) -> Step {
@@ -2352,8 +2486,25 @@ mod tests {
         maker: Option<&str>,
         work_off: bool,
     ) -> Option<(String, String)> {
+        let card = format!("waiting for a free slot on {holder} (next in line)");
+        shifted_from(step, peers, holder, &card, maker, work_off)
+    }
+
+    /// [`shifted`], its member `holder` saying of it `card`.
+    fn shifted_from(
+        step: &Step,
+        peers: &[PeerInfo],
+        holder: &str,
+        card: &str,
+        maker: Option<&str>,
+        work_off: bool,
+    ) -> Option<(String, String)> {
         let members: Vec<&PeerInfo> = peers.iter().collect();
-        let left_out = shift_left_out(step, &members, holder, maker, |_, _| Vec::new());
+        let at = peers.iter().find(|p| p.name == holder).unwrap();
+        let full = FullMachine::of(at, card);
+        let left_out = shift_left_out(step, &members, holder, full.as_ref(), maker, |_, _| {
+            Vec::new()
+        });
         let left: Vec<PeerInfo> = peers
             .iter()
             .filter(|p| p.name != holder && !left_out.iter().any(|(out, _)| out.name == p.name))
@@ -2382,9 +2533,7 @@ mod tests {
             None,
             |_| None,
         );
-        let at = peers.iter().find(|p| p.name == holder).unwrap();
-        let card = format!("waiting for a free slot on {holder} (next in line)");
-        let queued = Some((at, card.as_str()));
+        let queued = Some((at, card));
         let why = shift_reason("devboxes", true, queued, &next, Some("boss"), &left_out)?;
         Some((next.unwrap().peer.name, why))
     }
