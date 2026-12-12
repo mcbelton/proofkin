@@ -28,8 +28,8 @@ use crate::azure_repos::AzureRepos;
 use crate::evidence::{Evidence, EvidenceKind};
 use crate::github::jobs::{Call, HeadJobs, Job};
 use crate::github::{
-    BranchUpdate, CloneUpdate, GithubCredentials, JobRerun, LabeledChecks, PlanMergeCheck, Repo,
-    ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
+    BatchBuild, BranchUpdate, CloneUpdate, GithubCredentials, JobRerun, LabeledChecks,
+    PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::protocol::ReadyPullRequest;
 use crate::repo_account::RepoHost;
@@ -2503,11 +2503,28 @@ impl PullRequests for ProfilePulls {
     }
 }
 
+/// How CI runs on the head of a merge queue batch branch (see [`MergeHost::start_batch_ci`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchCi {
+    /// The branch's push started it: the repository's GitHub Actions workflows run on pushes to
+    /// batch branches.
+    Pushed,
+    /// The boss queued these builds on the head (#1894): on Azure Repos, a build of the
+    /// pipeline of each required build validation of the base branch, by the validation's name,
+    /// with the build's ID.
+    Queued(Vec<(String, NonZeroU64)>),
+    /// It doesn't run there: why, and what to add. The repository's pull requests merge one at
+    /// a time meanwhile.
+    Missing(String),
+}
+
 /// Where the boss merges a pull request step's pull request for its owner (see
 /// [`merge_host`]): GitHub through gh with the owner's GitHub account, or Azure Repos through
 /// az with the account the owner connected the repository to. Its fallbacks go through it too
 /// (#1894): bringing a queued pull request up to date when the folder's agent doesn't,
-/// following one whose folder's agent is gone, and reviewing the threads a round declined.
+/// following one whose folder's agent is gone, and reviewing the threads a round declined. So
+/// do the merge queue's batches (#1174, #1894): building a batch branch, running CI on it and
+/// following what CI says.
 #[async_trait]
 pub(crate) trait MergeHost: Send + Sync {
     /// The host's name, as the boss's words about the merge give it.
@@ -2599,6 +2616,51 @@ pub(crate) trait MergeHost: Send + Sync {
     /// Sets Proofkin's own `proofkin` status on commit `head` of repository `slug` to success,
     /// saying `description`.
     async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()>;
+
+    /// The base branch of pull request `number` of repository `slug`, which a merge queue batch
+    /// is built on.
+    async fn pull_base(&self, slug: &str, number: u64) -> Result<String>;
+
+    /// The commit branch `branch` of repository `slug` is at.
+    async fn branch_head(&self, slug: &str, branch: &str) -> Result<String>;
+
+    /// Why CI doesn't run on the merge queue's batch branches of repository `slug`
+    /// (`proofkin/queue/**`), and what to add; `None` when it does.
+    async fn batch_trigger_missing(&self, slug: &str) -> Result<Option<String>>;
+
+    /// Builds batch branch `branch` of repository `slug`: from `base_head`, with each of
+    /// `heads` (pull request numbers and heads, in order) merged in with a merge commit. A
+    /// branch of that name left from before goes first.
+    async fn build_batch(
+        &self,
+        slug: &str,
+        branch: &str,
+        base_head: &str,
+        heads: &[(u64, &str)],
+    ) -> Result<BatchBuild>;
+
+    /// Starts CI on `head`, the head of batch branch `branch` of repository `slug`, built on
+    /// base branch `base`: how it runs there, or why it can't.
+    async fn start_batch_ci(
+        &self,
+        slug: &str,
+        base: &str,
+        branch: &str,
+        head: &str,
+    ) -> Result<BatchCi>;
+
+    /// What CI, started as `ci` says, says about `head`, the head of batch branch `branch` of
+    /// repository `slug`.
+    async fn batch_checks(
+        &self,
+        slug: &str,
+        branch: &str,
+        head: &str,
+        ci: &BatchCi,
+    ) -> Result<ChecksVerdict>;
+
+    /// Deletes batch branch `branch` of repository `slug`, if it is there.
+    async fn delete_batch_branch(&self, slug: &str, branch: &str) -> Result<()>;
 }
 
 #[async_trait]
@@ -2702,6 +2764,53 @@ impl MergeHost for GithubCredentials {
     async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()> {
         let api = crate::tracker::GhApi::new(self.clone());
         set_maintenance_status(&api, slug, head, CommitStatus::Success, description).await
+    }
+
+    async fn pull_base(&self, slug: &str, number: u64) -> Result<String> {
+        self.plan_pull_base(slug, number).await
+    }
+
+    async fn branch_head(&self, slug: &str, branch: &str) -> Result<String> {
+        GithubCredentials::branch_head(self, slug, branch).await
+    }
+
+    async fn batch_trigger_missing(&self, slug: &str) -> Result<Option<String>> {
+        GithubCredentials::batch_trigger_missing(self, slug).await
+    }
+
+    async fn build_batch(
+        &self,
+        slug: &str,
+        branch: &str,
+        base_head: &str,
+        heads: &[(u64, &str)],
+    ) -> Result<BatchBuild> {
+        GithubCredentials::build_batch(self, slug, branch, base_head, heads).await
+    }
+
+    /// The branch's push starts the workflows that run on pushes to batch branches.
+    async fn start_batch_ci(
+        &self,
+        _slug: &str,
+        _base: &str,
+        _branch: &str,
+        _head: &str,
+    ) -> Result<BatchCi> {
+        Ok(BatchCi::Pushed)
+    }
+
+    async fn batch_checks(
+        &self,
+        slug: &str,
+        _branch: &str,
+        head: &str,
+        _ci: &BatchCi,
+    ) -> Result<ChecksVerdict> {
+        self.commit_checks(slug, head).await
+    }
+
+    async fn delete_batch_branch(&self, slug: &str, branch: &str) -> Result<()> {
+        GithubCredentials::delete_batch_branch(self, slug, branch).await
     }
 }
 

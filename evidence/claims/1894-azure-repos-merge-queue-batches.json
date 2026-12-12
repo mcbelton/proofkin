@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "AZURE-REPOS-MERGE-QUEUE-BATCHES",
+      "area": "azure repos",
+      "claim": "The boss builds merge-queue batches on Azure Repos as on GitHub, with the account its owner connected the repository to: ready pull requests at the front of a repository's queue are tested together on the batch branch proofkin/queue/<n>, which Azure DevOps builds from the base branch's tip with each pull request merged in, in queue order, each merge a commit it makes on the one before (its merges API, named Merge pull request N into the branch), before the boss makes the branch at the last (its refs API). Azure DevOps runs build validations only on pull requests, so the boss runs them on the batch branch: it queues a build of the pipeline of each required build validation of the base branch's policies, once, at the batch branch's head (az pipelines build queue), and follows those builds (az pipelines build show). Once they pass, it completes the pull requests in order at the heads it tested, without bypassing a policy, so the base branch ends with the tested tree, and deletes the batch branch; the step's card says which batch its pull request is in, and the plan records the merge as the boss's, naming the Azure DevOps account. A failed or canceled build fails the batch, a partly succeeded one passes it as it passes a build validation, a build of another head isn't the batch's CI, and a pull request that conflicts with those merged in before it makes no batch branch, the batch naming it (issue #1894).",
+      "tests": [
+        "lib::azure_repos::the_boss_builds_an_azure_batch_branch_from_main_with_each_pull_request_merged_in_order",
+        "lib::azure_repos::the_boss_runs_the_required_build_validations_of_main_on_an_azure_batch_branch",
+        "azure_repos::on_azure_repos_the_boss_tests_ready_pull_requests_together_on_a_batch_branch_then_merges_them"
+      ]
+    },
+    {
+      "id": "AZURE-REPOS-MERGE-QUEUE-ONE-AT-A-TIME-WITHOUT-BUILD-VALIDATION",
+      "area": "azure repos",
+      "claim": "On Azure Repos, CI runs on batch branches once the repository's default branch has a required build validation that names a pipeline, as the boss reads its branch policies with the account its owner connected the repository to; optional and disabled build validations, and other policies, don't count, and aren't run on a batch. Without one, or once Azure Pipelines refuses to queue a build on a batch branch (such as without the Queue builds permission), the boss builds no batch: the merge queue records why (main has no required build validation policy, whose pipeline the boss would run on them; or Azure Pipelines' refusal, in its words), and the repository's pull requests merge one at a time, each alone at its own head (issue #1894).",
+      "tests": [
+        "lib::azure_repos::the_boss_runs_the_required_build_validations_of_main_on_an_azure_batch_branch",
+        "azure_repos::on_azure_repos_without_a_required_build_validation_the_merge_queue_goes_one_at_a_time"
+      ]
+    }
+  ]
+}

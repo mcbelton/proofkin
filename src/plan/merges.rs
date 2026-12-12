@@ -18,16 +18,16 @@ use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::check_history::CheckHistory;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
-    BatchBuild, BranchUpdate, GithubCredentials, LabeledChecks, MergeRefusal, PlanMergeCheck,
-    UnattendedPull, UnattendedSeen, rate_limit,
+    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, PlanMergeCheck, UnattendedPull,
+    UnattendedSeen, rate_limit,
 };
 use crate::llm::{Access, LlmTask};
-use crate::profile::{GithubAuth, PlanMerge, PlanMergeQueue, Profile};
+use crate::profile::{PlanMerge, PlanMergeQueue, Profile};
 use crate::protocol::{Phase, Progress, ReadyPullRequest, Waiting};
 use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
-use crate::pulls::{ChecksVerdict, ChecksWait};
+use crate::pulls::{BatchCi, ChecksVerdict, ChecksWait, MergeHost};
 use crate::repo_account::RepoHost;
 use crate::resume::ContinuedPull;
 use crate::retro::RoundKind;
@@ -503,7 +503,7 @@ impl Merges {
             Ended::Merged(outcome) => {
                 if let Some(profile) = &ctx.owner_profile {
                     let run = ctx.run_id.clone();
-                    spawn_outcome(&mut self.jobs, agent, profile, run, step, &sent, outcome);
+                    spawn_outcome(&mut self.jobs, agent, profile, run, step, &sent, *outcome);
                 }
             }
             Ended::Merging => {
@@ -1634,7 +1634,12 @@ fn update_through_host(
 
 /// The host of the repository of merge queue entry `entry`.
 fn queue_host(entry: &Entry) -> &str {
-    entry.repo.split_once('/').map_or("", |(host, _)| host)
+    repo_host(&entry.repo)
+}
+
+/// The host of the repository of merge queue key `repo` (see [`merge_queue::repo_key`]).
+fn repo_host(repo: &str) -> &str {
+    repo.split_once('/').map_or("", |(host, _)| host)
 }
 
 /// The issues the pull request step's pull request closes (`owner/repo#N`), as its task carries
@@ -2251,7 +2256,7 @@ fn repo_line(host: &str, slug: &str) -> std::sync::Arc<RepoLine> {
 /// another of its merges moved the base branch.
 enum Recheck<'a> {
     /// A pull request a folder's agent reported ready (see
-    /// [`GithubCredentials::check_plan_merge`]).
+    /// [`crate::github::GithubCredentials::check_plan_merge`]).
     Ready {
         host: &'a str,
         branch: &'a str,
@@ -2599,7 +2604,8 @@ fn spawn_outcome(
     });
 }
 
-/// Records a merge a batch made for the step, as [`MergeFor::record`] records the boss's.
+/// Records a merge a batch made for the step, as [`MergeFor::record`] records the boss's, with
+/// the account the boss merges with on the repository's host (#1894).
 async fn record_batch_merge(
     agent: &Agent,
     profile: &Profile,
@@ -2611,7 +2617,8 @@ async fn record_batch_merge(
     let SentWork::Task { task, .. } = &sent.work else {
         return;
     };
-    let creds = match profile.github() {
+    let host = repo_host(&outcome.repo);
+    let creds = match crate::pulls::merge_host(profile, host, &outcome.slug).await {
         Ok(creds) => creds,
         Err(error) => {
             eprintln!("could not record the merge of {}: {error:#}", outcome.url);
@@ -2628,7 +2635,7 @@ async fn record_batch_merge(
     let merge = MergeFor {
         agent,
         profile,
-        creds: &creds,
+        creds: creds.as_ref(),
         run,
         step,
         task_id: sent.task_id,
@@ -2644,25 +2651,23 @@ async fn record_batch_merge(
 }
 
 /// Finds whether CI runs on the batch branches of repository `slug` (its queue key `repo`),
-/// and records it in the queues at `path` (#1174). When the boss can't tell, its pull
+/// and records it in the queues at `path` (#1174): on GitHub, as its workflows say; on Azure
+/// Repos, as its default branch's policies say (#1894). When the boss can't tell, its pull
 /// requests go one at a time.
 async fn check_batch_trigger(profile: &Profile, path: &Path, repo: &str, slug: &str) {
-    let host = repo.split_once('/').map_or(repo, |(host, _)| host);
-    let found = if RepoHost::of_host(host) == RepoHost::AzureRepos {
-        Ok(Some(
-            "the boss builds batches only on GitHub: Azure Repos' pull requests merge one at a time"
-                .to_owned(),
-        ))
-    } else {
-        match profile.github() {
-            Ok(creds) => creds.batch_trigger_missing(slug).await,
-            Err(error) => Err(error),
-        }
+    let host = repo_host(repo);
+    let found = match crate::pulls::merge_host(profile, host, slug).await {
+        Ok(creds) => creds.batch_trigger_missing(slug).await,
+        Err(error) => Err(error),
     };
     let missing = found.unwrap_or_else(|error| {
         let why = crate::redact::redact(&format!("{error:#}")).0;
+        let read = match RepoHost::of_host(host) {
+            RepoHost::Github => "workflows",
+            RepoHost::AzureRepos => "branch policies",
+        };
         Some(format!(
-            "the boss couldn't read the repository's workflows: {}",
+            "the boss couldn't read the repository's {read}: {}",
             super::cut_text(&crate::runs::one_line(&why), 300)
         ))
     });
@@ -2673,7 +2678,8 @@ async fn check_batch_trigger(profile: &Profile, path: &Path, repo: &str, slug: &
 
 /// A batch a plan made (see [`Turn::Lead`], #1174): the boss builds the batch's branch, waits
 /// for CI on it and merges its pull requests in order, each at the head CI tested there, so
-/// the base branch ends with the tree CI tested.
+/// the base branch ends with the tree CI tested. It does so on the repository's host (see
+/// [`MergeHost`]), on GitHub or on Azure Repos (#1894), with the account it merges with there.
 struct BatchLead {
     agent: Agent,
     profile: Profile,
@@ -2692,9 +2698,15 @@ impl BatchLead {
     async fn run(self) {
         let batch = &self.batch;
         let mut section = None;
-        let led = match self.profile.github() {
-            Ok(creds) => {
-                let led = self.lead(&creds, &mut section).await;
+        let creds = match self.host() {
+            Ok(host) => crate::pulls::merge_host(&self.profile, host, &batch.slug)
+                .await
+                .map(|creds| (host, creds)),
+            Err(error) => Err(error),
+        };
+        let led = match creds {
+            Ok((host, creds)) => {
+                let led = self.lead(creds.as_ref(), host, &mut section).await;
                 if section.is_none() {
                     section = Some(self.agent.run_section().await);
                 }
@@ -2728,18 +2740,25 @@ impl BatchLead {
         drop(section);
     }
 
-    /// Leads the batch: `merging` holds this agent busy from its first merge on (#1800).
+    /// The host of the batch's repository, as its queue key names it.
+    fn host(&self) -> Result<&str> {
+        let slug = self.batch.slug.to_ascii_lowercase();
+        self.batch
+            .repo
+            .strip_suffix(&format!("/{slug}"))
+            .context("unexpected merge queue key")
+    }
+
+    /// Leads the batch through `creds`, on `host`: `merging` holds this agent busy from its
+    /// first merge on (#1800).
     async fn lead(
         &self,
-        creds: &GithubCredentials,
+        creds: &dyn MergeHost,
+        host: &str,
         merging: &mut Option<RunSection>,
     ) -> Result<BatchEnd> {
         let batch = &self.batch;
         let slug = batch.slug.as_str();
-        let host = batch
-            .repo
-            .strip_suffix(&format!("/{}", slug.to_ascii_lowercase()))
-            .context("unexpected merge queue key")?;
         // Each is checked as for a merge of its own, but not against the current base: the
         // batch tests that.
         let mut base: Option<String> = None;
@@ -2771,7 +2790,8 @@ impl BatchLead {
             .map(|member| (member.number, member.head.as_str()))
             .collect();
         let branch = batch.branch();
-        // Building its branch holds this agent busy (#1800); waiting for its CI doesn't.
+        // Building its branch and starting CI on it hold this agent busy (#1800); waiting for
+        // its CI doesn't.
         let building = self.agent.run_section().await;
         let build = creds.build_batch(slug, &branch, &base_head, &heads);
         let head = match self.unless_stopped(build).await?? {
@@ -2779,6 +2799,13 @@ impl BatchLead {
             // It conflicts with the base or those before it: its own turn finds which.
             BatchBuild::Conflict(index) => return Ok(alone(&batch.members[index])),
         };
+        // On GitHub, the branch's push started CI; on Azure Repos, the boss queues it (#1894).
+        let start = creds.start_batch_ci(slug, &base, &branch, &head);
+        let ci = self.unless_stopped(start).await??;
+        if let BatchCi::Missing(missing) = &ci {
+            merge_queue::set_trigger(&self.path, &batch.repo, Some(missing.clone()))?;
+            return Ok(BatchEnd::default());
+        }
         if self.keep(Stage::Testing)?.is_err() {
             return Ok(BatchEnd::default());
         }
@@ -2787,7 +2814,7 @@ impl BatchLead {
         loop {
             let waited = since.elapsed();
             match self
-                .unless_stopped(creds.commit_checks(slug, &head))
+                .unless_stopped(creds.batch_checks(slug, &branch, &head, &ci))
                 .await??
             {
                 ChecksVerdict::Passed => break,
@@ -2847,7 +2874,7 @@ impl BatchLead {
                     merge_queue::batch_merged(&self.path, batch, member, id, done)?;
                     return Ok(BatchEnd::default());
                 }
-                // GitHub refused it: it and those after it take their turns alone, where the
+                // Its host refused it: it and those after it take their turns alone, where the
                 // boss checks each again and says why it can't merge one.
                 None => {
                     return Ok(BatchEnd {
@@ -2860,23 +2887,23 @@ impl BatchLead {
         Ok(BatchEnd::default())
     }
 
-    /// Checks a member as [`GithubCredentials::check_plan_merge`] does: its base branch and
-    /// pull request ID.
+    /// Checks a member as [`MergeHost::check_ready`] does for its own merge: its base branch
+    /// and pull request ID.
     async fn check(
         &self,
-        creds: &GithubCredentials,
+        creds: &dyn MergeHost,
         host: &str,
         member: &Member,
     ) -> Result<(String, String)> {
         let slug = &self.batch.slug;
-        let base = creds.plan_pull_base(slug, member.number).await?;
+        let base = creds.pull_base(slug, member.number).await?;
         let wait = ChecksWait {
             every: self.wait.every,
             up_to: self.wait.up_to.min(BATCH_MEMBER_WAIT),
         };
         let ready = member_ready(member);
         match creds
-            .check_plan_merge(
+            .check_ready(
                 host,
                 slug,
                 &member.branch,
@@ -2896,20 +2923,20 @@ impl BatchLead {
         }
     }
 
-    /// Merges a member at the head CI tested on the batch, trying again when GitHub's
-    /// refusal passes (as [`MergeFor::merge`] does): what happened, or `None` once GitHub
+    /// Merges a member at the head CI tested on the batch, trying again when its host's
+    /// refusal passes (as [`MergeFor::merge`] does): what happened, or `None` once the host
     /// refused it.
-    async fn merge(&self, creds: &GithubCredentials, member: &Member, id: &str) -> Option<Done> {
+    async fn merge(&self, creds: &dyn MergeHost, member: &Member, id: &str) -> Option<Done> {
         let (slug, ready) = (&self.batch.slug, member_ready(member));
         let mut tries = 0;
         loop {
             tries += 1;
-            let error = match creds.merge_plan_pull(slug, id, &ready).await {
+            let error = match creds.merge(slug, id, &ready).await {
                 Ok(()) => return Some(Done::Merged),
                 Err(error) => error,
             };
             // A lost answer may hide a merge.
-            match creds.plan_pull_merged(slug, &ready).await {
+            match creds.merged(slug, &ready).await {
                 Ok(Some(true)) => return Some(Done::Merged),
                 Ok(Some(false)) => return Some(Done::MergedByOther),
                 Ok(None) | Err(_) => {}
@@ -2922,7 +2949,8 @@ impl BatchLead {
                 .filter(|_| passes.is_some())
             else {
                 eprintln!(
-                    "GitHub refused to merge #{} of {slug}: {error:#}",
+                    "{} refused to merge #{} of {slug}: {error:#}",
+                    creds.host_name(),
                     member.number
                 );
                 return None;
@@ -2934,21 +2962,16 @@ impl BatchLead {
         }
     }
 
-    /// Whether the boss may still merge for the owners, as [`MergeFor::confirm`] checks.
-    fn may_merge(&self, creds: &GithubCredentials) -> bool {
+    /// Whether the boss may still merge for the owners, as [`MergeFor::confirm`] checks: with
+    /// the account it merges with on the repository's host.
+    fn may_merge(&self, creds: &dyn MergeHost) -> bool {
         let Ok(current) = self.profile.reload() else {
             return false;
         };
-        let account = Some(GithubAuth::Gh {
-            user: creds.user.clone(),
-            host: creds.host.clone(),
-        });
         current.config.plan_merge == PlanMerge::Auto
             && current.config.plan_merge_queue == PlanMergeQueue::Strict
             && current.config.plan_merge_freeze.is_none()
-            && current
-                .account_profile()
-                .is_ok_and(|profile| profile.config.github == account)
+            && creds.confirm_account(&current).is_ok()
             && !self.cancelled.requested()
             && !self.agent.standby()
     }
