@@ -9,7 +9,8 @@
 //
 // sections: every section shows each of its settings with its name, what it does and its value
 //   now, and a control of each section saves through the API it used before the move; the
-//   commands in its text keep each word whole on one line, the profile's name too (#1676).
+//   commands in its text keep each word whole on one line, the profile's name too (#1676);
+//   Repository accounts and Repository trackers are read as the page opens (#2197).
 // routes:   #settings and #settings/<section> open the page at that section (an unknown one at
 //   the first), the search box finds settings by name and says how many, Escape clears it, and
 //   leaving the page brings focus back to the Settings link.
@@ -280,6 +281,20 @@ answer("GET /api/chat/settings", {
   settings: { retention_days: null }, due: 0,
   limits: { at_hand: 50, archived: 1000, messages: 200, message_chars: 40000, retention_days: 3650 },
 });
+// Settings' repositories (#2197): ada's account is the default on github.com, and bob's account
+// is octo/app's; the profile's tracker isn't linked, and octo/app tracks its runs in its own issues.
+answer("GET /api/repo-accounts", {
+  default: { host: "github.com", user: "ada" },
+  hosts: [{ host: "github.com", service: "GitHub", accounts: [
+    { kind: "gh-auth", login: "ada", label: "gh auth account ada on github.com", signed_in: true, default: true, repos: [] },
+    { kind: "gh-auth", login: "bob", label: "gh auth account bob on github.com", signed_in: true, default: false, repos: ["github.com/octo/app"] },
+  ] }],
+  repos: [
+    { repo: "github.com/octo/app", host: "github.com", slug: "octo/app", account: { kind: "gh-auth", user: "bob" }, account_label: "gh auth account bob on github.com", by_default: false, tracker: "own", tracker_mapped: true },
+    { repo: "github.com/ada/app", host: "github.com", slug: "ada/app", folder: "app", account: null, by_default: true, tracker: "none", tracker_mapped: false },
+  ],
+  trackers: [],
+});
 
 // ---------- the scripts ----------
 const toasts = [];
@@ -336,6 +351,8 @@ run(slice("// ---------- plan settings ----------", "// ---------- schedules ---
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
 // Data and retention's chat conversations (#1744): the setting's state, from the chat's part.
 run(statement("const chatList ="), "app.js");
+// Repository accounts and Repository trackers (#2197): read as the page opens.
+run(statement("const repoSettings ="), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
   "plan-work-off", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
@@ -398,6 +415,10 @@ async function sectionsCases() {
   assert.deepEqual(wholeIn("proofkin ui github-users add LOGIN --profile work-laptop"), ["github-users", "--profile", "work-laptop"]);
   await loadAll();
   go("#settings");
+  // Repository accounts and Repository trackers are read as the page opens.
+  await tick();
+  await tick();
+  assert.ok(requests.some((r) => r.method === "GET" && r.path === "/api/repo-accounts"));
 
   // Each section, in the order the issue lists them, with its heading and its link.
   const names = plain(S.SETTINGS_SECTIONS.map((s) => s.name));
@@ -438,7 +459,8 @@ async function sectionsCases() {
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker",
     "without-ci": "No shared repository without CI", models: "Copilot",
-    github: "Signed in as ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
+    github: "Default for new repositories: ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
+    "repo-accounts": "2 accounts on 1 host · 2 repositories", "repo-trackers": "No trackers · 1 repository mapped",
     "fix-main-first": "On",
     workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",

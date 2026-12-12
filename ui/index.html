@@ -49,6 +49,7 @@
   <script src="/connect.js?v={{version}}" defer></script>
   <script src="/tunnel.js?v={{version}}" defer></script>
   <script src="/standin.js?v={{version}}" defer></script>
+  <script src="/inbox.js?v={{version}}" defer></script>
   <script src="/settings.js?v={{version}}" defer></script>
   <script src="/start.js?v={{version}}" defer></script>
 </head>
@@ -611,6 +612,26 @@
         <p class="muted small">Plans a lead session kept to run once an issue closes as completed or a pull request merges. If the issue closes as not planned or the pull request closes unmerged, the plan doesn't start and the lead hears so.</p>
         <ol class="task-list" id="develop-after-list"></ol>
       </section>
+      <section id="inbox-panel" class="inbox-panel" aria-labelledby="inbox-h" hidden>
+        <div class="card-head panel-head">
+          <h2 id="inbox-h" tabindex="-1">Inbox</h2>
+          <span class="count" id="inbox-count"></span>
+        </div>
+        <p class="muted small">What people asked you for in Teams, mail, GitHub and Azure Boards, sorted by triage: Proofkin's rules first, then your model. Nothing here acts on a request: you can ignore it, have it triaged again, open it where it was asked, or grade its triage.</p>
+        <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+        <p class="form-error" id="inbox-error" role="alert"></p>
+        <p class="muted small" id="inbox-empty" hidden>Nothing asked of you yet. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.</p>
+        <ol class="task-list" id="inbox-list"></ol>
+        <details class="inbox-ignored" id="inbox-ignored" hidden>
+          <summary id="inbox-ignored-summary">Ignored</summary>
+          <ol class="task-list" id="inbox-ignored-list"></ol>
+        </details>
+        <section class="inbox-tallies" aria-labelledby="inbox-tallies-h">
+          <h3 id="inbox-tallies-h">How often triage was right</h3>
+          <p class="muted small">By your grades, per kind of request, for as long as the Inbox keeps them.</p>
+          <ul id="inbox-tallies"></ul>
+        </section>
+      </section>
       <section id="ideas-panel" class="ideas-panel" aria-labelledby="ideas-h">
         <div class="card-head panel-head">
           <h2 id="ideas-h">From an idea</h2>
@@ -1067,6 +1088,11 @@
             <div class="setting-about"></div>
             <div id="github"></div>
           </section>
+          <section class="card setting" aria-labelledby="repo-accounts-h" data-setting="repo-accounts">
+            <div class="card-head"><h3 id="repo-accounts-h" tabindex="-1">Repository accounts</h3></div>
+            <div class="setting-about"></div>
+            <div id="repo-accounts"><p class="muted small">Loading…</p></div>
+          </section>
           <section class="card" aria-labelledby="tracker-h" data-setting="tracker">
             <div class="card-head">
               <h3 id="tracker-h">Tracker</h3>
@@ -1074,6 +1100,11 @@
             </div>
             <div class="setting-about"></div>
             <div id="tracker"></div>
+          </section>
+          <section class="card setting" aria-labelledby="repo-trackers-h" data-setting="repo-trackers">
+            <div class="card-head"><h3 id="repo-trackers-h" tabindex="-1">Repository trackers</h3></div>
+            <div class="setting-about"></div>
+            <div id="repo-trackers"><p class="muted small">Loading…</p></div>
           </section>
           <section class="card" aria-labelledby="projects-h" data-setting="projects">
             <div class="card-head">
@@ -3406,6 +3437,48 @@
     </div>
   </dialog>
 
+  <dialog id="inbox-repo-dialog" aria-labelledby="inbox-repo-h">
+    <form method="dialog" id="inbox-repo-form" novalidate>
+      <h2 id="inbox-repo-h">Inbox settings</h2>
+      <p class="muted small">Whether the Inbox reads what people ask you about this repository, and what its triage knows of it. Nothing acts on a request: the Inbox only lists it for you.</p>
+      <label class="check"><input type="checkbox" id="inbox-repo-on" aria-describedby="inbox-repo-on-hint"><span>Read requests for this repository</span></label>
+      <p class="muted small" id="inbox-repo-on-hint">On: the Inbox looks for what people ask you about it, in Teams, your mail, its GitHub notifications and its Azure Boards, with its account, and triage may name it. The Inbox looks only while a repository is on. Off: nothing new comes in for it; what came stays.</p>
+      <label class="check"><input type="checkbox" id="inbox-repo-work" aria-describedby="inbox-repo-work-hint"><span>A work repository</span></label>
+      <p class="muted small" id="inbox-repo-work-hint">Triage tells your work's requests from the rest by it.</p>
+      <label class="field"><span>Description</span><input id="inbox-repo-description" type="text" maxlength="200" autocomplete="off" placeholder="e.g. The web app: sign-in, accounts and the dashboard…" aria-describedby="inbox-repo-description-hint"></label>
+      <p class="muted small" id="inbox-repo-description-hint">One line triage reads to tell which repository a request is about.</p>
+      <fieldset class="field" aria-describedby="inbox-repo-items-hint">
+        <legend>Work items</legend>
+        <label class="check"><input type="radio" name="inbox-repo-items" id="inbox-repo-items-own" value="own"><span id="inbox-repo-items-own-text">Its own</span></label>
+        <label class="check"><input type="radio" name="inbox-repo-items" id="inbox-repo-items-azure" value="azure-boards"><span>An Azure Boards project</span></label>
+        <div class="inbox-repo-fields" id="inbox-repo-azure-fields" hidden>
+          <label class="field"><span>Organization</span><input id="inbox-repo-organization" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. acme…"></label>
+          <label class="field"><span>Project</span><input id="inbox-repo-project" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Web…"></label>
+          <label class="field"><span>Area paths <span class="muted">(optional)</span></span><textarea id="inbox-repo-area-paths" rows="2" spellcheck="false" placeholder="e.g. Web\Sign-in…" aria-describedby="inbox-repo-area-paths-hint"></textarea></label>
+          <p class="muted small" id="inbox-repo-area-paths-hint">One a line, each starting with the project's name. None: the whole project.</p>
+        </div>
+        <label class="check"><input type="radio" name="inbox-repo-items" id="inbox-repo-items-github" value="github"><span>A GitHub repository's issues</span></label>
+        <div class="inbox-repo-fields" id="inbox-repo-github-fields" hidden>
+          <label class="field"><span>Repository</span><input id="inbox-repo-github" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. acme/web…"></label>
+        </div>
+        <p class="muted small" id="inbox-repo-items-hint">Where its work items are: triage takes a request about one of them as this repository's, and the Azure Boards source reads an Azure Boards project's.</p>
+      </fieldset>
+      <fieldset class="field" aria-describedby="inbox-repo-channels-hint">
+        <legend>Teams channels</legend>
+        <div class="pair-rows" id="inbox-repo-channels"></div>
+        <button type="button" class="btn small" id="inbox-repo-add-channel" data-icon="add">Add a channel</button>
+        <p class="muted small" id="inbox-repo-channels-hint">Channels where people ask about it: triage takes a request there as this repository's. The Inbox reads a channel once the stand-in has looked it up: add it there too with <code>proofkin standin channel add</code>.</p>
+      </fieldset>
+      <label class="field"><span>Keywords</span><input id="inbox-repo-keywords" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. sign-in, passkeys…" aria-describedby="inbox-repo-keywords-hint"></label>
+      <p class="muted small" id="inbox-repo-keywords-hint">Words that name it, separated by commas.</p>
+      <p class="form-error" id="inbox-repo-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="inbox-repo-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="inbox-repo-save" data-icon="save">Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="tracker-dialog" aria-labelledby="tracker-dialog-h">
     <form method="dialog" id="tracker-form" novalidate>
       <h2 id="tracker-dialog-h">Track plan runs</h2>
@@ -3426,6 +3499,67 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="tracker-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="tracker-submit" data-icon="link">Link</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="repo-account-dialog" aria-labelledby="repo-account-h" aria-describedby="repo-account-desc">
+    <form method="dialog" id="repo-account-form" novalidate>
+      <h2 id="repo-account-h">Change the account</h2>
+      <p class="small" id="repo-account-desc"></p>
+      <fieldset class="field">
+        <legend>Account</legend>
+        <div id="repo-account-choices" class="share-checks"></div>
+      </fieldset>
+      <div class="field" id="repo-account-token-field" hidden>
+        <label for="repo-account-token" id="repo-account-token-label">Token</label>
+        <input id="repo-account-token" type="password" spellcheck="false" autocomplete="off" aria-describedby="repo-account-token-hint">
+        <span class="muted small" id="repo-account-token-hint"></span>
+      </div>
+      <p class="muted small">Proofkin checks that the account reaches the repository, as Connect a repository does, before it keeps it. If it can't, nothing changes, and you see why.</p>
+      <p class="form-error" id="repo-account-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-account-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="repo-account-submit">Change account</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="repo-tracker-dialog" aria-labelledby="repo-tracker-h" aria-describedby="repo-tracker-desc">
+    <form method="dialog" id="repo-tracker-form" novalidate>
+      <h2 id="repo-tracker-h">Change the tracker</h2>
+      <p class="small" id="repo-tracker-desc"></p>
+      <fieldset class="field">
+        <legend>Track its runs in</legend>
+        <div id="repo-tracker-choices" class="share-checks">
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="own"><span id="repo-tracker-own-label">Its own issues</span></label>
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="github"><span>A GitHub repository's issues, such as a tracker other repositories share</span></label>
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="boards"><span>An Azure DevOps project's Azure Boards</span></label>
+          <label class="check"><input type="radio" name="repo-tracker-kind" value="off"><span>Nowhere: don't track its runs</span></label>
+        </div>
+      </fieldset>
+      <div class="field" id="repo-tracker-github-field" hidden>
+        <label for="repo-tracker-github">GitHub repository</label>
+        <input id="repo-tracker-github" type="text" list="repo-tracker-github-known" placeholder="owner/repo or host/owner/repo" spellcheck="false" autocomplete="off" aria-describedby="repo-tracker-github-hint">
+        <datalist id="repo-tracker-github-known"></datalist>
+        <span class="muted small" id="repo-tracker-github-hint">Pick one of your trackers, or type a repository: owner/repo is on the profile's GitHub host.</span>
+      </div>
+      <div class="field" id="repo-tracker-boards-field" hidden>
+        <label for="repo-tracker-boards">Azure DevOps project</label>
+        <input id="repo-tracker-boards" type="text" list="repo-tracker-boards-known" placeholder="organization/project" spellcheck="false" autocomplete="off" aria-describedby="repo-tracker-boards-hint">
+        <datalist id="repo-tracker-boards-known"></datalist>
+        <span class="muted small" id="repo-tracker-boards-hint">Its Azure Boards get a work item per run, reached with the account of a repository you connected in that project.</span>
+      </div>
+      <p class="muted small">Proofkin refuses a tracker that more people can read than the repository, such as a public tracker for a private repository, or one whose visibility it can't read.</p>
+      <p class="form-error" id="repo-tracker-error" role="alert"></p>
+      <div class="repo-tracker-fixes" id="repo-tracker-fixes" hidden>
+        <span class="small">Or:</span>
+        <button type="button" class="btn small" id="repo-tracker-own-fix">Track it in its own issues</button>
+        <button type="button" class="btn small" id="repo-tracker-off-fix">Don't track its runs</button>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-tracker-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="repo-tracker-submit">Change tracker</button>
       </div>
     </form>
   </dialog>

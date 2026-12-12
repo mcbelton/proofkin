@@ -1,0 +1,1168 @@
+//! Trackers mapped to repositories (#2197). A tracker is defined once: a GitHub repository's
+//! issues on any host the owner has an account on (optionally with a GitHub Project's board
+//! there), or an Azure DevOps project's Azure Boards. Each linked or connected repository maps
+//! to exactly one tracker (`proofkin tracker link <tracker> --repo <repository>`):
+//!
+//! - `own`: its own issues, on its host, with its account (a repository on Azure Repos: its
+//!   project's Azure Boards);
+//! - a shared tracker, such as one repository and board on a GHE.com host for all the owner's
+//!   work repositories there;
+//! - Azure Boards (`ado:<organization>/<project>`);
+//! - `off`: its runs aren't tracked.
+//!
+//! A run whose plan names no tracker (`tracker:`, `track:`, `project:`) is tracked as the
+//! repository it works in is mapped (see [`Slot::for_run`]). A repository with no mapping of
+//! its own is tracked by the profile's tracker link only when it is on that link's host: one
+//! on another host isn't tracked. Each tracker acts with the account mapped to its repository
+//! on its host (see [`TrackerConfig::credentials`]). They are kept in the profile's
+//! `trackers.json`, which holds no secrets.
+
+use super::*;
+use crate::repo_account::{Cli, RepoAccounts, RepoHost, RepoRef};
+
+/// Where a profile keeps its trackers and the repositories mapped to them.
+pub const TRACKERS_FILE: &str = "trackers.json";
+
+/// A tracker as a mapping names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TrackerRef {
+    /// The repository's own issues, on its host, with its account; for a repository on Azure
+    /// Repos, its project's Azure Boards.
+    Own,
+    /// Its runs aren't tracked.
+    Off,
+    /// A GitHub repository's issues (`owner/repo`) on `host`.
+    Github { host: String, repo: String },
+    /// An Azure DevOps project's Azure Boards (`ado:<organization>/<project>`).
+    Boards { project: String },
+}
+
+impl TrackerRef {
+    /// `own`, `off`, `ado:<organization>/<project>`, or a GitHub repository: `owner/repo` (on
+    /// `default_host`), `host/owner/repo` or its URL.
+    pub fn parse(input: &str, default_host: &str) -> Result<Self> {
+        let text = input.trim();
+        if text.eq_ignore_ascii_case("own") {
+            return Ok(Self::Own);
+        }
+        if text.eq_ignore_ascii_case("off") {
+            return Ok(Self::Off);
+        }
+        if names_boards(text) {
+            return Ok(Self::Boards {
+                project: BoardsProject::parse(text)?.to_string(),
+            });
+        }
+        let (host, repo) = crate::github::parse_repo(text, default_host).with_context(|| {
+            format!(
+                "a tracker is own, off, owner/repo, host/owner/repo or \
+                 ado:<organization>/<project>; got {text:?}"
+            )
+        })?;
+        if !crate::github::valid_repo_slug(&repo) {
+            bail!("{text:?} isn't a GitHub repository (owner/repo)");
+        }
+        Ok(Self::Github {
+            host: host.to_ascii_lowercase(),
+            repo,
+        })
+    }
+
+    /// Whether it is `other`, whatever their case.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Own, Self::Own) | (Self::Off, Self::Off) => true,
+            (Self::Github { host, repo }, Self::Github { host: h, repo: r }) => {
+                host.eq_ignore_ascii_case(h) && repo.eq_ignore_ascii_case(r)
+            }
+            (Self::Boards { project }, Self::Boards { project: p }) => {
+                project.eq_ignore_ascii_case(p)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for TrackerRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Own => f.write_str("own"),
+            Self::Off => f.write_str("off"),
+            Self::Github { host, repo } => write!(f, "{host}/{repo}"),
+            Self::Boards { project } => f.write_str(project),
+        }
+    }
+}
+
+/// A tracker defined once, which repositories map to: a GitHub repository's issues with its
+/// board, if it has one, or an Azure DevOps project's Azure Boards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefinedTracker {
+    pub tracker: TrackerRef,
+    /// The GitHub Project whose board its issues go on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectRef>,
+}
+
+/// A repository and the tracker it maps to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappedRepo {
+    #[serde(flatten)]
+    pub repo: RepoRef,
+    pub tracker: TrackerRef,
+}
+
+/// The profile's `trackers.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoTrackers {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<DefinedTracker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<MappedRepo>,
+}
+
+impl RepoTrackers {
+    pub fn path(profile: &Profile) -> PathBuf {
+        profile.dir.join(TRACKERS_FILE)
+    }
+
+    pub fn load(profile: &Profile) -> Result<Self> {
+        let path = Self::path(profile);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Changes the file under its lock.
+    pub fn update<T>(profile: &Profile, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let path = Self::path(profile);
+        let _lock = FileLock::acquire(&path)?;
+        let mut trackers = Self::load(profile)?;
+        let out = change(&mut trackers)?;
+        write_atomic(&path, &serde_json::to_vec_pretty(&trackers)?)?;
+        Ok(out)
+    }
+
+    /// The tracker `repo` maps to, if it has a mapping of its own.
+    pub fn of_repo(&self, repo: &RepoRef) -> Option<&TrackerRef> {
+        self.repos
+            .iter()
+            .find(|mapped| same_repo(&mapped.repo, repo))
+            .map(|mapped| &mapped.tracker)
+    }
+
+    /// The definition of `tracker`, a GitHub repository's issues or Azure Boards.
+    pub fn defined(&self, tracker: &TrackerRef) -> Option<&DefinedTracker> {
+        self.trackers.iter().find(|d| d.tracker.same(tracker))
+    }
+
+    /// Maps `repo` to `tracker`, defining it if it isn't yet; `project`, if given, becomes the
+    /// board of that tracker, for every repository mapped to it. A tracker no repository maps to
+    /// any more is forgotten.
+    pub fn map(&mut self, repo: RepoRef, tracker: TrackerRef, project: Option<ProjectRef>) {
+        if matches!(
+            tracker,
+            TrackerRef::Github { .. } | TrackerRef::Boards { .. }
+        ) {
+            match self.trackers.iter_mut().find(|d| d.tracker.same(&tracker)) {
+                Some(defined) => {
+                    if project.is_some() {
+                        defined.project = project;
+                    }
+                }
+                None => self.trackers.push(DefinedTracker {
+                    tracker: tracker.clone(),
+                    project,
+                }),
+            }
+        }
+        match self.repos.iter_mut().find(|m| same_repo(&m.repo, &repo)) {
+            Some(mapped) => mapped.tracker = tracker,
+            None => self.repos.push(MappedRepo { repo, tracker }),
+        }
+        let repos = &self.repos;
+        self.trackers
+            .retain(|d| repos.iter().any(|m| m.tracker.same(&d.tracker)));
+    }
+}
+
+fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.slug.eq_ignore_ascii_case(&b.slug)
+}
+
+/// How a repository's runs are tracked, from its mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Mapped {
+    /// Not tracked.
+    Off,
+    /// In a GitHub repository's issues.
+    Github {
+        host: String,
+        repo: String,
+        project: Option<ProjectRef>,
+    },
+    /// In an Azure DevOps project's Azure Boards.
+    Boards(BoardsProject),
+}
+
+/// How `profile` maps `work`, the repository a run works in: none when it has no mapping of its
+/// own.
+pub(super) fn of_repo(profile: &Profile, work: &RepoRef) -> Result<Option<Mapped>> {
+    let trackers = RepoTrackers::load(profile)?;
+    let Some(tracker) = trackers.of_repo(work) else {
+        return Ok(None);
+    };
+    Ok(Some(match tracker {
+        TrackerRef::Off => Mapped::Off,
+        TrackerRef::Own => match work.host_kind() {
+            RepoHost::Github => Mapped::Github {
+                host: work.host.clone(),
+                repo: work.slug.clone(),
+                project: None,
+            },
+            RepoHost::AzureRepos => {
+                let azure = crate::repo_account::AzureRepo::of_linked(&work.host, &work.slug)?;
+                Mapped::Boards(BoardsProject {
+                    organization: azure.organization,
+                    project: azure.project,
+                })
+            }
+        },
+        TrackerRef::Github { host, repo } => Mapped::Github {
+            host: host.clone(),
+            repo: repo.clone(),
+            project: trackers
+                .defined(tracker)
+                .and_then(|defined| defined.project.clone()),
+        },
+        TrackerRef::Boards { project } => Mapped::Boards(BoardsProject::parse(project)?),
+    }))
+}
+
+/// Who a GitHub tracker acts as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TrackerAccount {
+    /// The account its repository was connected to on its host (`repo-accounts.json`).
+    Kept(crate::repo_account::Connected),
+    /// The profile's GitHub account, for a tracker on its host whose repository was connected
+    /// to none.
+    Profile,
+}
+
+/// The account a tracker in `repo` on `host` acts with: the one mapped to that repository on
+/// that host, else the profile's GitHub account when it is on that host.
+pub(super) fn tracker_account(profile: &Profile, host: &str, repo: &str) -> Result<TrackerAccount> {
+    if let Some(kept) = crate::repo_account::kept_github(profile, host, repo)? {
+        return Ok(TrackerAccount::Kept(kept));
+    }
+    match github_host(profile) {
+        Ok(own) if own.eq_ignore_ascii_case(host) => Ok(TrackerAccount::Profile),
+        _ => bail!(
+            "{host}/{repo} has no account on {host}: connect it (proofkin repo connect), or map \
+             it with an account: proofkin tracker link {host}/{repo} --repo <repository> \
+             --account <login>"
+        ),
+    }
+}
+
+impl TrackerConfig {
+    /// The credentials it acts with (see [`tracker_account`]), its token from gh (`cli`) or the
+    /// OS credential store.
+    pub(super) async fn credentials(
+        &self,
+        profile: &Profile,
+        cli: &Cli,
+    ) -> Result<GithubCredentials> {
+        match tracker_account(profile, &self.host, &self.repo)? {
+            TrackerAccount::Kept(kept) => {
+                let owner = profile.account_profile()?;
+                let store = crate::repo_account::OsCredentialStore::new(owner);
+                let token =
+                    crate::repo_account::token(&kept.repo, &kept.account, &store, cli).await?;
+                Ok(GithubCredentials {
+                    user: kept.account.login(),
+                    host: kept.repo.host,
+                    token,
+                })
+            }
+            TrackerAccount::Profile => profile.github(),
+        }
+    }
+}
+
+/// The repositories a plan's run works in (see [`work_repositories`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkRepos {
+    /// Each repository its folders are in, once.
+    pub known: Vec<RepoRef>,
+    /// Each folder whose repository is unknown: no member that holds it reports it now, and the
+    /// profile has no record of it. The privacy guard tracks the run only in a private tracker
+    /// then (see [`super::guard`]).
+    pub unknown: Vec<String>,
+}
+
+impl WorkRepos {
+    /// The repository the run works in, when all its folders that are in one are in the same:
+    /// its tracker is the one that repository maps to (see [`Slot::for_run`]).
+    pub fn one(&self) -> Option<RepoRef> {
+        match self.known.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the run works in no repository: none of its folders is in one, nor in one unknown.
+    pub fn none(&self) -> bool {
+        self.known.is_empty() && self.unknown.is_empty()
+    }
+}
+
+/// Each repository a plan's run works in, from the folders its steps work in: as the members on
+/// `peers` that may run a step report its folder (the connected peer it is pinned to, or its
+/// squad's members that are online and able to), else, when none of them does, as `profile`
+/// recorded that folder by name: among its own linked repositories, its digital workers' (which
+/// Connect a repository clones it on) and Connect's reading copies (for its own peers on other
+/// machines). A folder neither gives is unknown; one a member reports with no repository is in
+/// none. The privacy guard checks the run's tracker against each (see [`super::guard`]).
+pub fn work_repositories(
+    profile: &Profile,
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> WorkRepos {
+    let reported = crate::plan::work_folders(plan, peers, squads);
+    let mut repos = WorkRepos {
+        known: reported
+            .repos
+            .into_iter()
+            .map(|(host, slug)| RepoRef {
+                host: host.to_ascii_lowercase(),
+                slug: slug.to_owned(),
+            })
+            .collect(),
+        unknown: Vec::new(),
+    };
+    if reported.unreported.is_empty() {
+        return repos;
+    }
+    let recorded = recorded_folders(profile);
+    for folder in reported.unreported {
+        let mut named = recorded.iter().filter(|r| r.name == folder).peekable();
+        if named.peek().is_none() {
+            repos.unknown.push(folder);
+            continue;
+        }
+        for linked in named {
+            let repo = RepoRef {
+                host: linked.host.to_ascii_lowercase(),
+                slug: linked.slug.clone(),
+            };
+            if !repos.known.iter().any(|known| same_repo(known, &repo)) {
+                repos.known.push(repo);
+            }
+        }
+    }
+    repos
+}
+
+/// The folders `profile` recorded the repositories of: its own linked repositories, its digital
+/// workers' and Connect's reading copies. A record it can't read gives none.
+fn recorded_folders(profile: &Profile) -> Vec<crate::github::Repo> {
+    let workers = crate::workers::workers_of(profile).unwrap_or_default();
+    std::iter::once(profile.repos_path())
+        .chain(workers.iter().map(Profile::repos_path))
+        .chain(crate::repo_connect::reading_copies(profile).ok())
+        .filter_map(|path| crate::github::RepoStore::load(&path).ok())
+        .flat_map(|store| store.repos)
+        .collect()
+}
+
+/// A repository as `--repo` names it: a linked repository's folder, or `host/owner/repo`
+/// (`owner/repo` on `default_host`), or an Azure Repos URL.
+pub fn parse_repository(profile: &Profile, input: &str, default_host: &str) -> Result<RepoRef> {
+    let text = input.trim();
+    if !text.contains('/') {
+        let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+        let linked = repos
+            .repos
+            .iter()
+            .find(|r| r.name == text)
+            .with_context(|| {
+                format!(
+                    "profile '{}' has no linked repository '{text}': give host/owner/repo",
+                    profile.name
+                )
+            })?;
+        return Ok(RepoRef {
+            host: linked.host.to_ascii_lowercase(),
+            slug: linked.slug.clone(),
+        });
+    }
+    if RepoHost::of_remote(text) == RepoHost::AzureRepos {
+        return RepoRef::from_remote(text);
+    }
+    let (host, slug) = crate::github::parse_repo(text, default_host)?;
+    if !crate::github::valid_repo_slug(&slug) {
+        bail!("{text:?} isn't a GitHub repository (owner/repo)");
+    }
+    Ok(RepoRef {
+        host: host.to_ascii_lowercase(),
+        slug,
+    })
+}
+
+/// What `proofkin tracker link <tracker> --repo <repository>` did.
+#[derive(Clone)]
+pub struct RepoLinked {
+    pub repo: RepoRef,
+    pub tracker: TrackerRef,
+    /// The GitHub tracker it checked, if it is one.
+    pub github: Option<Tracker>,
+    /// The Azure Boards it checked, if it is one.
+    pub boards: Option<LinkedBoards>,
+}
+
+/// Maps `repo` to `tracker` (see [`TrackerRef::parse`]), with `project`'s board for a GitHub
+/// tracker. With `account`, a gh auth login on the tracker's host, the tracker's repository is
+/// connected to that account first (checked as Connect checks it). The privacy guard refuses a
+/// tracker more people can read than the repository (see [`super::guard::at_link`]), and the
+/// tracker is checked with its account, before the mapping is kept. Settings' Change maps a
+/// repository this way too.
+pub async fn link_repo(
+    profile: &Profile,
+    tracker: &str,
+    repo: &str,
+    project: Option<&str>,
+    account: Option<&str>,
+) -> Result<RepoLinked> {
+    link_repo_seen(
+        profile,
+        tracker,
+        repo,
+        project,
+        account,
+        &Cli::gh(),
+        &super::guard::Live(profile),
+    )
+    .await
+}
+
+/// [`link_repo`], with `gh` checking `account` and `seen` reading who can read the tracker and
+/// the repository.
+pub(super) async fn link_repo_seen(
+    profile: &Profile,
+    tracker: &str,
+    repo: &str,
+    project: Option<&str>,
+    account: Option<&str>,
+    gh: &Cli,
+    seen: &dyn super::guard::Visibility,
+) -> Result<RepoLinked> {
+    let default_host = github_host(profile).unwrap_or_else(|_| DEFAULT_HOST.to_owned());
+    let tracker = TrackerRef::parse(tracker, &default_host)?;
+    let repo = parse_repository(profile, repo, &default_host)?;
+    // The GitHub repository whose issues the tracker uses, if it uses one.
+    let issues = match &tracker {
+        TrackerRef::Github { host, repo } => Some((host.clone(), repo.clone())),
+        TrackerRef::Own if repo.host_kind() == RepoHost::Github => {
+            Some((repo.host.clone(), repo.slug.clone()))
+        }
+        _ => None,
+    };
+    let project = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| match &tracker {
+            TrackerRef::Github { host, .. } => parse_project(p, host),
+            _ => {
+                bail!("--project names a GitHub Project's board: give a GitHub repository's issues")
+            }
+        })
+        .transpose()?;
+    if let Some(login) = account.map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((host, slug)) = &issues else {
+            bail!("--account is a GitHub account: give a GitHub repository's issues, or own");
+        };
+        let target = RepoRef {
+            host: host.clone(),
+            slug: slug.clone(),
+        };
+        let account = crate::repo_account::RepoAccount::GhAuth {
+            user: login.to_owned(),
+        };
+        let checked = crate::repo_account::check_login(&target, account, gh).await?;
+        let owner = profile.account_profile()?;
+        crate::repo_account::keep_login(
+            &owner.dir,
+            &target,
+            checked.account,
+            &crate::repo_account::OsCredentialStore::new(owner.clone()),
+        )?;
+    }
+    super::guard::at_link(&repo, &tracker, seen).await?;
+    let mut linked = RepoLinked {
+        repo: repo.clone(),
+        tracker: tracker.clone(),
+        github: None,
+        boards: None,
+    };
+    if let Some((host, slug)) = &issues {
+        let kept_project = match &tracker {
+            TrackerRef::Github { .. } => RepoTrackers::load(profile)?
+                .defined(&tracker)
+                .and_then(|d| d.project.clone()),
+            _ => None,
+        };
+        let (_, mut config) = Slot::for_repo(profile, slug, host, Slot::Main)?;
+        if let Some(board) = project.clone().or(kept_project) {
+            config.project = Some(board);
+        }
+        let creds = config.credentials(profile, gh).await?;
+        linked.github = Some(Tracker::connect(Arc::new(GhApi::new(creds)), config).await?);
+    }
+    match &tracker {
+        TrackerRef::Boards { project } => {
+            linked.boards = Some(prepare_boards_link(profile, project, None).await?);
+        }
+        TrackerRef::Own if repo.host_kind() == RepoHost::AzureRepos => {
+            let azure = crate::repo_account::AzureRepo::of_linked(&repo.host, &repo.slug)?;
+            let project = format!("{BOARDS_PREFIX}{}/{}", azure.organization, azure.project);
+            linked.boards = Some(prepare_boards_link(profile, &project, None).await?);
+        }
+        _ => {}
+    }
+    RepoTrackers::update(profile, |trackers| {
+        trackers.map(repo, tracker, project);
+        Ok(())
+    })?;
+    Ok(linked)
+}
+
+const DEFAULT_HOST: &str = crate::profile::DEFAULT_GITHUB_HOST;
+
+/// A tracker and the repositories mapped to it, as `proofkin tracker list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedTracker {
+    /// `host/owner/repo`, `ado:<organization>/<project>`, or a profile's link's label.
+    pub tracker: String,
+    /// The profile's link it is (`tracker`, `tasks tracker`), if it is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<&'static str>,
+    /// Its GitHub Project's board, as `owner/number`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    /// The account it acts with (`host/login`), when one is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The repositories mapped to it (`host/owner/repo`).
+    pub repos: Vec<String>,
+}
+
+/// A repository, its one tracker and its account, as `proofkin tracker list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedRepo {
+    /// `host/owner/repo`.
+    pub repo: String,
+    /// Its tracker: `own`, `off`, `host/owner/repo`, `ado:…`, the profile's link it falls to
+    /// (`tracker`), or `none` when nothing tracks its runs.
+    pub tracker: String,
+    /// Whether that is a mapping of its own.
+    pub mapped: bool,
+    /// The account it is reached with (`host/login`), when one is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TrackerList {
+    pub trackers: Vec<ListedTracker>,
+    pub repos: Vec<ListedRepo>,
+}
+
+/// Each of `profile`'s trackers with the repositories mapped to it, and each linked, connected or
+/// mapped repository with its tracker and account.
+pub fn list(profile: &Profile) -> Result<TrackerList> {
+    let mapped = RepoTrackers::load(profile)?;
+    let owner = profile.account_profile()?;
+    let accounts = RepoAccounts::load(&owner.dir)?;
+    let mut repos: Vec<RepoRef> = mapped.repos.iter().map(|m| m.repo.clone()).collect();
+    let linked = crate::github::RepoStore::load(&profile.repos_path())?
+        .repos
+        .into_iter()
+        .map(|linked| RepoRef {
+            host: linked.host.to_ascii_lowercase(),
+            slug: linked.slug,
+        });
+    let connected = accounts.accounts.iter().map(|c| RepoRef {
+        host: c.repo.host.to_ascii_lowercase(),
+        slug: c.repo.slug.clone(),
+    });
+    for repo in linked.chain(connected) {
+        if !repos.iter().any(|r| same_repo(r, &repo)) {
+            repos.push(repo);
+        }
+    }
+    let account_of = |repo: &RepoRef| -> Option<String> {
+        if let Some(account) = accounts
+            .accounts
+            .iter()
+            .find(|c| same_repo(&c.repo, repo))
+            .map(|c| &c.account)
+        {
+            return Some(format!("{}/{}", repo.host, account.login()));
+        }
+        let (host, user) = profile.github_account()?;
+        (repo.host_kind() == RepoHost::Github && host.eq_ignore_ascii_case(&repo.host))
+            .then(|| format!("{host}/{user}"))
+    };
+    let mut list = TrackerList::default();
+    let mut links = Vec::new();
+    for slot in [Slot::Main, Slot::Tasks] {
+        if let Some(config) = TrackerConfig::load(&slot.path(profile))? {
+            let issues = RepoRef {
+                host: config.host.clone(),
+                slug: config.repo.clone(),
+            };
+            list.trackers.push(ListedTracker {
+                tracker: issues.to_string(),
+                link: Some(slot.label()),
+                board: config.project.as_ref().map(board_name),
+                account: account_of(&issues),
+                repos: Vec::new(),
+            });
+            links.push((slot, Some(config.host)));
+        } else if let Some(link) = boards_link(profile, slot)? {
+            list.trackers.push(ListedTracker {
+                tracker: link.project.to_string(),
+                link: Some(slot.label()),
+                board: None,
+                account: None,
+                repos: Vec::new(),
+            });
+            links.push((slot, Some(crate::repo_account::AZURE_HOST.to_owned())));
+        }
+    }
+    for defined in &mapped.trackers {
+        let account = match &defined.tracker {
+            TrackerRef::Github { host, repo } => account_of(&RepoRef {
+                host: host.clone(),
+                slug: repo.clone(),
+            }),
+            _ => None,
+        };
+        list.trackers.push(ListedTracker {
+            tracker: defined.tracker.to_string(),
+            link: None,
+            board: defined.project.as_ref().map(board_name),
+            account,
+            repos: Vec::new(),
+        });
+    }
+    // The main link tracks the runs of the repositories on its host with no mapping of their own.
+    let main_host = links
+        .iter()
+        .find(|(slot, _)| *slot == Slot::Main)
+        .and_then(|(_, host)| host.clone());
+    for repo in repos {
+        let (tracker, mapped_own) = match mapped.of_repo(&repo) {
+            Some(tracker) => (tracker.to_string(), true),
+            None => match &main_host {
+                Some(host) if host.eq_ignore_ascii_case(&repo.host) => {
+                    (Slot::Main.label().to_owned(), false)
+                }
+                _ => ("none".to_owned(), false),
+            },
+        };
+        let shared = match mapped.of_repo(&repo) {
+            Some(t @ (TrackerRef::Github { .. } | TrackerRef::Boards { .. })) => list
+                .trackers
+                .iter_mut()
+                .find(|l| l.link.is_none() && l.tracker.eq_ignore_ascii_case(&t.to_string())),
+            Some(_) => None,
+            None if !mapped_own && tracker == Slot::Main.label() => list
+                .trackers
+                .iter_mut()
+                .find(|l| l.link == Some(Slot::Main.label())),
+            None => None,
+        };
+        if let Some(listed) = shared {
+            listed.repos.push(repo.to_string());
+        }
+        list.repos.push(ListedRepo {
+            account: account_of(&repo),
+            repo: repo.to_string(),
+            tracker,
+            mapped: mapped_own,
+        });
+    }
+    Ok(list)
+}
+
+fn board_name(project: &ProjectRef) -> String {
+    format!("{}/{}", project.owner, project.number)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo_account::{Connected, RepoAccount};
+    use crate::tracker::guard::{at_start, run_place};
+    use crate::tracker::testing::{Fake, Seen, config, known};
+    use crate::tracker::tracking::start_with;
+
+    const GHE: &str = "corp.ghe.com";
+
+    fn repo(host: &str, slug: &str) -> RepoRef {
+        RepoRef {
+            host: host.into(),
+            slug: slug.into(),
+        }
+    }
+
+    /// A profile signed in to github.com as alice, linked to acme/app there (the existing link).
+    fn linked_profile(dir: &Path) -> Profile {
+        let mut profile = Profile::open_in(dir, "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        config().save(&profile.tracker_path()).unwrap();
+        profile
+    }
+
+    fn connect(profile: &Profile, repo: RepoRef, user: &str) {
+        let mut accounts = RepoAccounts::load(&profile.dir).unwrap();
+        accounts.accounts.push(Connected {
+            repo,
+            account: RepoAccount::GhAuth { user: user.into() },
+        });
+        write_atomic(
+            &RepoAccounts::path(&profile.dir),
+            &serde_json::to_vec_pretty(&accounts).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn map(profile: &Profile, work: RepoRef, tracker: TrackerRef, project: Option<ProjectRef>) {
+        RepoTrackers::update(profile, |trackers| {
+            trackers.map(work, tracker, project);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A fake gh that has signed in `signed_in` (`{host: {login: token}}`).
+    fn fake_gh(dir: &Path, signed_in: Value) -> Cli {
+        std::fs::write(dir.join("signed-in.json"), signed_in.to_string()).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("repo_account_gh.cjs");
+        Cli::with_program(
+            "node",
+            vec![
+                script.display().to_string(),
+                dir.join("gh.log").display().to_string(),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn own_on_a_ghe_host_tracks_the_run_there_with_that_hosts_account_and_assigns_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        let app = repo(GHE, "acme/app");
+        // Two accounts on the GHE.com host: each repository uses its own.
+        connect(&profile, app.clone(), "bob");
+        connect(&profile, repo(GHE, "acme/api"), "carol");
+        map(&profile, app.clone(), TrackerRef::Own, None);
+        let plan = Plan::parse("do @worker:app Work on it").unwrap();
+
+        let (store, config) = Slot::for_run(&profile, &plan, Some(&app)).unwrap().unwrap();
+        assert_eq!(store, OpenRuns::Other(profile.tracker_runs_path()));
+        assert_eq!(
+            (config.host.as_str(), config.repo.as_str()),
+            (GHE, "acme/app")
+        );
+        assert_eq!(
+            config.project, None,
+            "github.com's board isn't on the GHE.com host"
+        );
+        assert!(
+            super::super::boards::for_run(&profile, &plan, Some(&app))
+                .unwrap()
+                .is_none()
+        );
+
+        let gh = fake_gh(
+            dir.path(),
+            json!({ GHE: { "bob": "gh-bob-token", "carol": "gh-carol-token" } }),
+        );
+        let creds = config.credentials(&profile, &gh).await.unwrap();
+        assert_eq!(
+            (
+                creds.host.as_str(),
+                creds.user.as_str(),
+                creds.token.as_str()
+            ),
+            (GHE, "bob", "gh-bob-token"),
+            "the GHE.com host's account mapped to the repository, not the profile's"
+        );
+
+        // GitHub on that host answers as bob: the run's issues are made there, assigned to bob.
+        let fake = Arc::new(Fake {
+            viewer: Some(("U7", "bob")),
+            ..Fake::default()
+        });
+        let tracking = start_with(fake.clone(), config, &plan, "r1", "boss", Some(store))
+            .await
+            .unwrap();
+        assert_eq!(tracking.tracked.repo.as_deref(), Some("acme/app"));
+        let created = fake.calls("createIssue");
+        assert_eq!(created.len(), 2);
+        assert!(
+            created.iter().all(|c| c["assigneeIds"] == json!(["U7"])),
+            "{created:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_tracker_mapped_to_two_repositories_tracks_the_runs_of_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        let shared = TrackerRef::parse("corp.ghe.com/acme/tracking", "github.com").unwrap();
+        let board = ProjectRef {
+            owner: "acme".into(),
+            number: 3,
+        };
+        let (app, api) = (repo(GHE, "acme/app"), repo(GHE, "acme/api"));
+        map(&profile, app.clone(), shared.clone(), Some(board.clone()));
+        // Mapped again without a board, the tracker keeps the one it was defined with.
+        map(&profile, api.clone(), shared.clone(), None);
+        // One account for the tracker's repository, another for the work repositories.
+        connect(&profile, repo(GHE, "acme/tracking"), "bob");
+        connect(&profile, app.clone(), "carol");
+        connect(&profile, api.clone(), "carol");
+        let saved = RepoTrackers::load(&profile).unwrap();
+        assert_eq!(saved.trackers.len(), 1, "the tracker is defined once");
+
+        let gh = fake_gh(dir.path(), json!({ GHE: { "bob": "gh-bob-token" } }));
+        for work in [&app, &api] {
+            let plan = Plan::parse("do @worker:app Work on it").unwrap();
+            let (store, config) = Slot::for_run(&profile, &plan, Some(work)).unwrap().unwrap();
+            assert_eq!(store, OpenRuns::Other(profile.tracker_runs_path()));
+            assert_eq!(
+                (config.host.as_str(), config.repo.as_str()),
+                (GHE, "acme/tracking"),
+                "{work}"
+            );
+            assert_eq!(config.project.as_ref(), Some(&board), "{work}");
+            let creds = config.credentials(&profile, &gh).await.unwrap();
+            assert_eq!((creds.host.as_str(), creds.user.as_str()), (GHE, "bob"));
+        }
+
+        let listed = list(&profile).unwrap();
+        let tracker = listed
+            .trackers
+            .iter()
+            .find(|t| t.tracker == "corp.ghe.com/acme/tracking")
+            .unwrap();
+        assert_eq!(
+            tracker.repos,
+            ["corp.ghe.com/acme/app", "corp.ghe.com/acme/api"]
+        );
+        assert_eq!(tracker.board.as_deref(), Some("acme/3"));
+        assert_eq!(tracker.account.as_deref(), Some("corp.ghe.com/bob"));
+        let app_row = listed
+            .repos
+            .iter()
+            .find(|r| r.repo == "corp.ghe.com/acme/app")
+            .unwrap();
+        assert_eq!(app_row.tracker, "corp.ghe.com/acme/tracking");
+        assert_eq!(app_row.account.as_deref(), Some("corp.ghe.com/carol"));
+
+        // Moving one repository to off leaves the other on the shared tracker.
+        map(&profile, api.clone(), TrackerRef::Off, None);
+        let plan = Plan::parse("do @worker:app Work on it").unwrap();
+        assert!(
+            Slot::for_run(&profile, &plan, Some(&api))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::super::boards::for_run(&profile, &plan, Some(&api))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Slot::for_run(&profile, &plan, Some(&app))
+                .unwrap()
+                .is_some()
+        );
+        // An Azure Boards tracker takes the run to Azure Boards.
+        map(
+            &profile,
+            api.clone(),
+            TrackerRef::parse("ado:acme/shop", "github.com").unwrap(),
+            None,
+        );
+        assert!(
+            Slot::for_run(&profile, &plan, Some(&api))
+                .unwrap()
+                .is_none()
+        );
+        let link = super::super::boards::for_run(&profile, &plan, Some(&api))
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.project.to_string(), "ado:acme/shop");
+    }
+
+    #[tokio::test]
+    async fn the_existing_link_keeps_tracking_repositories_on_its_host_with_no_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        let plan = Plan::parse("do @worker:proofkin Work on it").unwrap();
+        let proofkin = repo("github.com", "mcbelton/proofkin");
+        for work in [Some(&proofkin), None] {
+            let (store, config) = Slot::for_run(&profile, &plan, work).unwrap().unwrap();
+            assert_eq!(store, OpenRuns::Linked(profile.tracker_path()), "{work:?}");
+            assert_eq!(config, crate::tracker::testing::config(), "{work:?}");
+            assert_eq!(
+                tracker_account(&profile, &config.host, &config.repo).unwrap(),
+                TrackerAccount::Profile,
+                "the profile's GitHub account, as before"
+            );
+        }
+        // A repository on another host with no mapping isn't tracked in it.
+        let elsewhere = repo(GHE, "acme/app");
+        assert!(
+            Slot::for_run(&profile, &plan, Some(&elsewhere))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::super::boards::for_run(&profile, &plan, Some(&elsewhere))
+                .unwrap()
+                .is_none()
+        );
+        // Nor can a tracker act on a host the owner has no account on.
+        let err = tracker_account(&profile, GHE, "acme/app")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no account on corp.ghe.com"), "{err}");
+
+        let listed = list(&profile).unwrap();
+        assert_eq!(listed.trackers[0].tracker, "github.com/acme/app");
+        assert_eq!(listed.trackers[0].link, Some("tracker"));
+        assert_eq!(
+            listed.trackers[0].account.as_deref(),
+            Some("github.com/alice")
+        );
+
+        // The privacy guard is on for the link as for any tracker: a public repository's run
+        // passes it, and a private one's is refused.
+        let place = run_place(&profile, &plan, Some(&proofkin))
+            .unwrap()
+            .unwrap();
+        let seen = Seen::new(&[
+            ("github.com/acme/app", Readers::Public),
+            ("github.com/mcbelton/proofkin", Readers::Public),
+        ]);
+        at_start(&profile, &plan, &place, &known(&proofkin), &seen)
+            .await
+            .unwrap();
+        seen.set("github.com/mcbelton/proofkin", Readers::Private);
+        let err = at_start(&profile, &plan, &place, &known(&proofkin), &seen)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::tracker::refused(&err).unwrap().code,
+            "tracker_readers"
+        );
+    }
+
+    #[test]
+    fn the_plans_tracker_names_a_repository_on_a_ghe_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        let plan =
+            Plan::parse("tracker: corp.ghe.com/acme/tracking\ntrack: #3\ndo @worker Work on it")
+                .unwrap();
+        assert_eq!(plan.tracking_repo(), Some("acme/tracking"));
+        assert_eq!(plan.tracking_host(), Some(GHE));
+        // The plan's tracker: comes before the work repository's mapping.
+        let app = repo(GHE, "acme/app");
+        map(&profile, app.clone(), TrackerRef::Off, None);
+        let (store, config) = Slot::for_run(&profile, &plan, Some(&app)).unwrap().unwrap();
+        assert_eq!(store, OpenRuns::Other(profile.tracker_runs_path()));
+        assert_eq!(
+            (config.host.as_str(), config.repo.as_str()),
+            (GHE, "acme/tracking")
+        );
+        assert_eq!(config.project, None);
+        check_plan(&profile, &plan).unwrap();
+        let same = Plan::parse(
+            "tracker: corp.ghe.com/acme/tracking\ntrack: acme/tracking#3\ndo @worker Do it",
+        )
+        .unwrap();
+        same.check_issues(None).unwrap();
+    }
+
+    #[test]
+    fn trackers_and_repositories_are_read_strictly() {
+        let gh = "github.com";
+        assert_eq!(TrackerRef::parse(" OWN ", gh).unwrap(), TrackerRef::Own);
+        assert_eq!(TrackerRef::parse("off", gh).unwrap(), TrackerRef::Off);
+        assert_eq!(
+            TrackerRef::parse("acme/app", gh).unwrap().to_string(),
+            "github.com/acme/app"
+        );
+        assert_eq!(
+            TrackerRef::parse("https://Corp.GHE.com/acme/app", gh)
+                .unwrap()
+                .to_string(),
+            "corp.ghe.com/acme/app"
+        );
+        assert_eq!(
+            TrackerRef::parse("ado:acme/shop", gh).unwrap().to_string(),
+            "ado:acme/shop"
+        );
+        for bad in ["acme", "a/b/c/d", "ado:acme", "own it"] {
+            assert!(TrackerRef::parse(bad, gh).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_accounts_on_one_host_each_have_their_own_repositories_and_each_tracker_acts_with_its_own()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        let (app, api) = (repo(GHE, "acme/app"), repo(GHE, "acme/api"));
+        connect(&profile, app.clone(), "bob");
+        connect(&profile, api.clone(), "carol");
+        map(&profile, app.clone(), TrackerRef::Own, None);
+        map(&profile, api.clone(), TrackerRef::Own, None);
+
+        let settings = crate::repo_settings::read(&profile, &[], None).unwrap();
+        let ghe = settings.hosts.iter().find(|h| h.host == GHE).unwrap();
+        let owned: Vec<(&str, Vec<String>)> = ghe
+            .accounts
+            .iter()
+            .map(|a| (a.login.as_str(), a.repos.clone()))
+            .collect();
+        assert_eq!(
+            owned,
+            [
+                ("bob", vec!["corp.ghe.com/acme/app".to_owned()]),
+                ("carol", vec!["corp.ghe.com/acme/api".to_owned()]),
+            ]
+        );
+        assert!(ghe.accounts.iter().all(|a| !a.default));
+        for (work, user) in [(&app, "bob"), (&api, "carol")] {
+            let row = settings
+                .repos
+                .iter()
+                .find(|r| r.repo == work.to_string())
+                .unwrap();
+            assert_eq!(row.account, Some(RepoAccount::GhAuth { user: user.into() }));
+            assert_eq!((row.tracker.as_str(), row.tracker_mapped), ("own", true));
+        }
+
+        let gh = fake_gh(
+            dir.path(),
+            json!({ GHE: { "bob": "gh-bob-token", "carol": "gh-carol-token" } }),
+        );
+        let plan = Plan::parse("do @worker:app Work on it").unwrap();
+        for (work, user, token) in [
+            (&app, "bob", "gh-bob-token"),
+            (&api, "carol", "gh-carol-token"),
+        ] {
+            let (_, config) = Slot::for_run(&profile, &plan, Some(work)).unwrap().unwrap();
+            assert_eq!(config.repo, work.slug);
+            let creds = config.credentials(&profile, &gh).await.unwrap();
+            assert_eq!(
+                (
+                    creds.host.as_str(),
+                    creds.user.as_str(),
+                    creds.token.as_str()
+                ),
+                (GHE, user, token),
+                "{work}'s tracker acts with {work}'s account"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_repositorys_tracker_changed_to_a_public_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = linked_profile(&dir.path().join("profiles"));
+        let docs = repo("github.com", "acme/docs");
+        map(&profile, docs.clone(), TrackerRef::Own, None);
+        let seen = Seen::new(&[
+            ("github.com/acme/docs", Readers::Private),
+            ("github.com/acme/site", Readers::Public),
+            ("github.com/acme/team", Readers::Internal),
+            ("github.com/acme/vault", Readers::Private),
+            ("ado:acme/shop", Readers::Public),
+        ]);
+        // Nothing here gets as far as asking gh.
+        let gh = Cli::with_program("no-gh-here", Vec::new());
+        let change = |tracker: &'static str| {
+            link_repo_seen(
+                &profile,
+                tracker,
+                "github.com/acme/docs",
+                None,
+                None,
+                &gh,
+                &seen,
+            )
+        };
+
+        let err = change("acme/site").await.err().unwrap().to_string();
+        assert_eq!(
+            err,
+            "github.com/acme/docs is private, but github.com/acme/site is public: more people \
+             could read its runs there than can read the repository. Map it to its own issues \
+             (proofkin tracker link own --repo github.com/acme/docs), to a tracker no more people \
+             can read, or to off"
+        );
+        let err = change("acme/team").await.err().unwrap().to_string();
+        assert!(
+            err.contains("but github.com/acme/team is internal"),
+            "{err}"
+        );
+        let err = change("ado:acme/shop").await.err().unwrap().to_string();
+        assert!(err.contains("but ado:acme/shop is public"), "{err}");
+        let err = change("acme/unread").await.err().unwrap();
+        assert!(
+            format!("{err:#}").starts_with(
+                "couldn't check who can read github.com/acme/unread, so github.com/acme/docs \
+                 isn't mapped to it"
+            ),
+            "{err:#}"
+        );
+        assert_eq!(
+            RepoTrackers::load(&profile).unwrap().of_repo(&docs),
+            Some(&TrackerRef::Own),
+            "a refused change keeps the tracker it had"
+        );
+
+        // A private tracker passes the guard, and off needs no check.
+        let vault = TrackerRef::parse("acme/vault", "github.com").unwrap();
+        crate::tracker::guard::at_link(&docs, &vault, &seen)
+            .await
+            .unwrap();
+        change("off").await.unwrap();
+        assert_eq!(
+            RepoTrackers::load(&profile).unwrap().of_repo(&docs),
+            Some(&TrackerRef::Off)
+        );
+    }
+}

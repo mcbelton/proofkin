@@ -414,6 +414,23 @@ impl Notifier {
         self.send_message(subject, text, Purpose::StandIn).await
     }
 
+    /// Sends the Inbox's daily digest (see [`crate::inbox::digest`]): `mail` by mail to the
+    /// account's own address, or `teams` in the chosen Teams chat, which may have other
+    /// members. One call of a Work IQ change tool, audited with purpose `inbox`, so it counts
+    /// toward the stand-in's own daily budget; it is never sent again.
+    pub(crate) async fn send_inbox_digest(
+        &self,
+        subject: &str,
+        mail: &str,
+        teams: &str,
+    ) -> Result<()> {
+        let text = match self.setting {
+            WorkIqNotices::Mail => mail,
+            WorkIqNotices::Teams { .. } => teams,
+        };
+        self.send_message(subject, text, Purpose::Inbox).await
+    }
+
     async fn send_message(&self, subject: &str, text: &str, purpose: Purpose) -> Result<()> {
         self.post(subject, text, purpose).await.map(|_| ())
     }

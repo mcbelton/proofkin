@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "HOURLY-QUOTA-ROUNDS-BRANCH",
+      "area": "delegation",
+      "claim": "A pull request step's rounds count once toward its requester's hourly quota only on the step's branch (#2205): the requester names the run and the step, so a pull request task on another branch counts as a new task. Another person's peer (5 tasks an hour) that sends pull request tasks named as the same step, each on a new branch, is refused at the sixth, while a round on a branch counted already still isn't counted. The boss holds back the step on another branch as a new task too.",
+      "tests": [
+        "lib::agent::quota::a_pull_request_task_on_another_branch_counts_as_a_new_task",
+        "lib::agent::member_quotas::the_boss_counts_its_tasks_between_reports_and_a_counted_rounds_step_isnt_held_back"
+      ]
+    }
+  ]
+}

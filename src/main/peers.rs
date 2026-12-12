@@ -16,9 +16,13 @@ examples:
   proofkin peers allow p2pa1eyJuYW1lIjoi... --profile alice --delegate --other-person
 Both sides must allowlist each other. Only peers allowed with --delegate can make this
 agent run LLM tasks (on this profile's accounts), with at most their --access and the
-agent's own --access. Another person's peer (--other-person) gets least privilege by
-default: workspace-write access, 5 tasks an hour, no upgrades and no control; full access
-for it needs --allow-shell, since it runs shell commands.")]
+agent's own --access, and at most --tasks-per-hour of them in any hour: 60 for one of your
+own peers (--own), 5 for another person's peer, 20 otherwise. A pull request step's review,
+CI-fix and conflict rounds count once, as the step's task. Another person's peer
+(--other-person) gets least privilege by default: workspace-write access, 5 tasks an hour,
+no upgrades and no control; full access for it needs --allow-shell, since it runs shell
+commands. A running agent takes the change at once and applies it from the peer's next task;
+an agent that can't says the change waits for its restart.")]
     Allow {
         /// Peer's ticket (`p2pa1...`, from `peers id` or `/ticket`) or endpoint id.
         target: String,
@@ -30,8 +34,8 @@ for it needs --allow-shell, since it runs shell commands.")]
         /// Allow this peer to delegate LLM tasks to this profile's agents.
         #[arg(long)]
         delegate: bool,
-        /// Maximum tasks this peer may delegate per hour (default: 20, or 5 for another
-        /// person's peer).
+        /// Maximum tasks this peer may delegate per hour (default: 60 for one of your own
+        /// peers, marked with --own; 5 for another person's peer; 20 otherwise).
         #[arg(long)]
         tasks_per_hour: Option<u32>,
         /// What this peer's tasks may do: read-only, workspace-write (edit files) or
@@ -543,7 +547,6 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     } else {
                         Access::ReadOnly
                     };
-                    let tasks_per_hour = tasks_per_hour.unwrap_or(defaults.tasks_per_hour);
                     if needs_shell_consent(access, other) && !allow_shell {
                         bail!("{SHELL_CONSENT} (--allow-shell)");
                     }
@@ -554,6 +557,9 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     } else {
                         trust.own_of(&ticket.addr.id, &name)
                     };
+                    // One of the owner's own delegates more an hour (#2205).
+                    let tasks_per_hour = tasks_per_hour
+                        .unwrap_or(DefaultGrant::for_entry(other, own).tasks_per_hour);
                     let m365 = match grant {
                         Some(grant) => grant,
                         None => trust.m365_of(&ticket.addr.id, &name),
@@ -644,6 +650,19 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             }
             for note in repo_notes {
                 println!("  {note}");
+            }
+            // A running agent takes it now, from the peer's next task (#2205).
+            if profile.is_running() {
+                match Agent::request_running_allowlist(&profile, ticket.addr.id).await {
+                    Ok(_) => println!(
+                        "The running agent applies it from {name}'s next task, and tells {name} \
+                         its hourly limit now."
+                    ),
+                    Err(error) => println!(
+                        "The running agent couldn't take it now ({error:#}): the change waits \
+                         for the agent's restart."
+                    ),
+                }
             }
         }
         PeersCommand::Ignore { id, profile } => {

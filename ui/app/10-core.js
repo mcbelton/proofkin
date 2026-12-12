@@ -407,7 +407,7 @@ function requestLimit(path) {
     /^\/api\/standin\/queue\/[^/]+\/(answer|send)$/, /^\/api\/chat\/(ask|context-preview)$/,
     /^\/api\/standin\/topics\/[^/]+\/sources(\/[^/]+\/refresh)?$/,
     /^\/api\/chat\/conversations\/[^/]+\/actions\//, /^\/api\/factory\//, /^\/api\/develop\/sessions(\/[^/]+\/messages)?$/,
-    /^\/api\/(repos|new-repo|repo-connect|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,
+    /^\/api\/(repos|new-repo|repo-connect|repo-accounts|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,
     /^\/api\/runs\/[^/]+\/(pull-request|perf\/issues|resume)$/, /^\/api\/start\/(repos|folder)$/,
     /^\/api\/shares\/[^/]+\/checks\/proposed$/, /^\/api\/workers(\/[^/]+\/(start|models))?$/, /^\/api\/peers\/upgrade$/,
   ];

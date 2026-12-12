@@ -949,6 +949,7 @@ async fn run_plan_here(
         .as_ref()
         .and_then(|r| RunRecord::load(&runs_dir, &r.run).ok());
     // What its plan record on GitHub says beyond the plan's steps.
+    let repos = crate::tracker::work_repositories(&profile, &plan, &shared.agent.peers(), &squads);
     let info = crate::tracker::PlanInfo {
         plan: Some(plan_id),
         text: Some(text.clone()),
@@ -960,8 +961,17 @@ async fn run_plan_here(
         }),
         ended: progress.finished.clone(),
         paused: pauses.now().pauses_only(),
+        work: repos.one(),
+        repos,
     };
     let mut tracking_problem = None;
+    // The privacy guard refused it as it started or resumed: none of its steps runs (#2197).
+    let refuse = |err: &anyhow::Error| {
+        let refused = crate::tracker::refused(err)?;
+        shared.system("warn", format!("The run was refused: {refused}"));
+        cancellation.request(crate::tracker::REFUSED_BY);
+        Some(())
+    };
     let tracking = if restarted {
         match &progress.tracked {
             Some(tracked) => {
@@ -976,6 +986,7 @@ async fn run_plan_here(
                 .await
                 {
                     Ok(tracking) => tracking,
+                    Err(err) if refuse(&err).is_some() => None,
                     Err(err) => {
                         let problem = format!("The run's issues aren't followed any more: {err:#}");
                         shared.system("warn", problem.clone());
@@ -1001,6 +1012,7 @@ async fn run_plan_here(
                 .await
                 {
                     Ok(tracking) => tracking,
+                    Err(err) if refuse(&err).is_some() => None,
                     Err(err) => {
                         let problem = format!("The run's issues aren't taken up: {err:#}");
                         shared.system("warn", problem.clone());
@@ -1014,6 +1026,7 @@ async fn run_plan_here(
     } else {
         match crate::tracker::start(&profile, &plan, &run_id, shared.agent.name(), &info).await {
             Ok(tracking) => tracking,
+            Err(e) if refuse(&e).is_some() => None,
             Err(e) => {
                 shared.system("warn", format!("The run isn't tracked: {e:#}"));
                 None

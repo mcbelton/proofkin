@@ -30,6 +30,29 @@ pub fn issue_number(text: &str) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
+/// A GitHub repository `tracker:` names, `owner/repo` or `host/owner/repo`, split into its host
+/// (if it names one) and `owner/repo`.
+fn split_tracker_host(tracker: &str) -> (Option<&str>, &str) {
+    match tracker.split_once('/') {
+        Some((host, rest)) if rest.contains('/') => (Some(host), rest),
+        _ => (None, tracker),
+    }
+}
+
+/// Whether `tracker:` names a GitHub repository: `owner/repo`, or `host/owner/repo` on a host
+/// such as a GHE.com one.
+fn valid_tracker_repo(tracker: &str) -> bool {
+    let (host, repo) = split_tracker_host(tracker);
+    let host_ok = host.is_none_or(|host| {
+        host.contains('.')
+            && !host.starts_with(['.', '-'])
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    });
+    host_ok && crate::github::valid_repo_slug(repo)
+}
+
 fn parse_track(rest: &str) -> Result<Track> {
     let rest = rest.trim();
     if rest.is_empty() {
@@ -135,10 +158,10 @@ impl Plan {
                     crate::tracker::BoardsProject::parse(repo)
                         .map(|project| tracker = Some(project.to_string()))
                         .map_err(|e| anyhow!("tracker: {e:#}"))
-                } else if !crate::github::valid_repo_slug(repo) {
+                } else if !valid_tracker_repo(repo) {
                     Err(anyhow!(
-                        "tracker: needs owner/repo (or ado:<organization>/<project> for Azure \
-                         Boards), got {repo:?}"
+                        "tracker: needs owner/repo or host/owner/repo (or \
+                         ado:<organization>/<project> for Azure Boards), got {repo:?}"
                     ))
                 } else {
                     tracker = Some(repo.to_owned());
@@ -311,13 +334,24 @@ impl Plan {
         }
     }
 
-    /// The GitHub repository a plan names for the run, before linked tracker defaults: none
-    /// when `tracker:` names an Azure Boards project (see [`Plan::boards_tracker`]).
+    /// The GitHub repository a plan names for the run (`owner/repo`), before linked tracker
+    /// defaults: none when `tracker:` names an Azure Boards project (see
+    /// [`Plan::boards_tracker`]). `tracker:` may name its host too (see [`Plan::tracking_host`]).
     pub fn tracking_repo(&self) -> Option<&str> {
         self.tracker
             .as_deref()
             .filter(|tracker| !crate::tracker::names_boards(tracker))
+            .map(|tracker| split_tracker_host(tracker).1)
             .or_else(|| self.run_issue()?.repo())
+    }
+
+    /// The host of the GitHub repository `tracker:` names, when it names one
+    /// (`tracker: host/owner/repo`); else the profile's GitHub host is the run's.
+    pub fn tracking_host(&self) -> Option<&str> {
+        self.tracker
+            .as_deref()
+            .filter(|tracker| !crate::tracker::names_boards(tracker))
+            .and_then(|tracker| split_tracker_host(tracker).0)
     }
 
     /// The Azure DevOps project whose Azure Boards track the run (`ado:<organization>/<project>`),
@@ -365,10 +399,11 @@ impl Plan {
             );
         }
         let run = self.run_issue();
-        if let (Some(repo), Some(issue)) = (&self.tracker, run)
+        if let (Some(repo), Some(issue)) = (self.tracker.as_deref(), run)
+            && !crate::tracker::names_boards(repo)
             && issue
                 .repo()
-                .is_some_and(|name| !repo.eq_ignore_ascii_case(name))
+                .is_some_and(|name| !split_tracker_host(repo).1.eq_ignore_ascii_case(name))
         {
             bail!(
                 "tracker: {repo} conflicts with track: {issue}; they must name the same repository"
@@ -729,10 +764,14 @@ give each step its own `model=`. Model names use letters, digits and -._:/@+.
 - `claim: ID what must be true`: a claim the plan proves (ID: letters, digits, '-', '_' or \
 '.'). Only passing checks (`verify=` on a step with `claims=ID`) or a sign-off (`approve` \
 with `claims=ID`) prove it.
-- `tracker: owner/repo`: the repository the run and its new step issues are tracked in, \
-at most one. A bare #N in `track:` or `issue=` refers to the run's repository. Without it, \
-the run uses the linked tracker (the tasks tracker for `kind: task` if linked), unless a \
-qualified `track:` names another repository. Neither explicit form needs a linked tracker. \
+- `tracker: owner/repo` (or `tracker: host/owner/repo` for a repository on another host the \
+owner has an account on, such as a GHE.com one): the repository the run and its new step \
+issues are tracked in, with the account mapped to it on its host, at most one. A bare #N in \
+`track:` or `issue=` refers to the run's repository. Without it, the run uses the tracker \
+the repository it works in maps to (`proofkin tracker link <tracker> --repo <repository>`), \
+else the linked tracker (the tasks tracker for `kind: task` if linked) for a repository on \
+its host or none, unless a qualified `track:` names another repository. Neither explicit \
+form needs a linked tracker. \
 `tracker: ado:organization/project` tracks the run in that Azure DevOps project's Azure \
 Boards instead: the run gets a work item of the project's backlog type and each step a Task \
 under it, with the account of a repository connected in that project; such a plan names no \

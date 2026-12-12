@@ -33,6 +33,8 @@ mod auth;
 mod github;
 #[path = "main/idea.rs"]
 mod idea;
+#[path = "main/inbox.rs"]
+mod inbox;
 #[path = "main/kb.rs"]
 mod kb;
 #[path = "main/mcp.rs"]
@@ -85,6 +87,7 @@ use audit::run_audit;
 use auth::{AuthCommand, run_auth};
 use github::{GithubCommand, run_github};
 use idea::{IdeaCommand, run_idea_command};
+use inbox::{InboxCommand, run_inbox};
 use kb::{KbCommand, run_kb};
 use mcp::{McpCommand, run_mcp};
 use models::{ModelsCommand, run_models};
@@ -251,6 +254,11 @@ enum Command {
     /// answer rules; nothing answers in Teams yet.
     #[command(subcommand)]
     Standin(StandinCommand),
+    /// The Inbox: what people ask you for in Teams, mail, GitHub and Azure Boards, gathered
+    /// into requests that wait for you and triaged; nothing acts on them. Its requests, each
+    /// connected repository's Inbox settings, and its daily digest.
+    #[command(subcommand)]
+    Inbox(InboxCommand),
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.
     #[command(subcommand)]
     Squad(SquadCommand),
@@ -821,6 +829,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Worker(command)) => run_worker(command),
         Some(Command::Workiq(command)) => run_workiq(command).await,
         Some(Command::Standin(command)) => run_standin(command).await,
+        Some(Command::Inbox(command)) => run_inbox(command),
         Some(Command::Squad(command)) => run_squad(command),
         Some(Command::Project(command)) => run_project(command),
         Some(Command::Runs(command)) => run_runs(command).await,

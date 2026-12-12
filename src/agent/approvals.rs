@@ -617,6 +617,7 @@ impl Agent {
                     usage: None,
                     round: None,
                     model_refused: None,
+                    quota_refused: false,
                 }),
             );
             // The run that waits for it takes it in at once, with a hold of its own: until it
@@ -640,6 +641,7 @@ impl Agent {
                 usage: None,
                 round: None,
                 model_refused: None,
+                quota: None,
             };
             // Kept for its requester to ask for again, back from a restart that lost the
             // answer or kept it from coming (#1800).

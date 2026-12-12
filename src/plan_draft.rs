@@ -538,7 +538,18 @@ impl Available {
                 if let Err(err) = tracker::check_issue_destination(&plan, default) {
                     problems.push(error(format!("{err:#}")));
                 }
-                problems.extend(self.destination(&plan).and_then(|dest| dest.warning(&plan)));
+                // A run in repositories, or in folders whose repositories are unknown, is held
+                // to the privacy guard after it is drafted.
+                let guarded = match &self.profile {
+                    Some(profile) => {
+                        !tracker::work_repositories(profile, &plan, &self.peers, &self.squads)
+                            .none()
+                    }
+                    None => !crate::plan::work_repos(&plan, &self.peers, &self.squads).is_empty(),
+                };
+                if !guarded {
+                    problems.extend(self.destination(&plan).and_then(|dest| dest.warning(&plan)));
+                }
                 if let Some(profile) = &self.profile {
                     problems.extend(tracker::work_repo_warning(
                         profile,
@@ -1313,14 +1324,26 @@ pub(crate) async fn write(
     );
     let plan = with_label_priority(plan, request);
     let (parsed, untracked) = Plan::parse_with_untracked(&plan);
-    let warning = match (parsed.as_ref(), &available.profile) {
+    let mut warning = match (parsed.as_ref(), &available.profile) {
         (Ok(plan), Some(profile))
             if plan.tracking_repo().is_some() && available.destination(plan).is_none() =>
         {
-            tracker::check(profile, plan).await
+            let repos =
+                tracker::work_repositories(profile, plan, &available.peers, &available.squads);
+            tracker::check(profile, plan, &repos)
+                .await
+                .into_iter()
+                .collect()
         }
-        _ => None,
+        _ => Vec::new(),
     };
+    // The privacy guard's errors, with who can read the tracker and the repositories read now
+    // (#2197).
+    if let (Ok(plan), Some(profile)) = (parsed.as_ref(), &available.profile) {
+        warning.extend(
+            tracker::guard_problems(profile, plan, &available.peers, &available.squads).await,
+        );
+    }
     let mut problems = with_offers(
         available.problems(parsed),
         &plan,

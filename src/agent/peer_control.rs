@@ -121,6 +121,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             folders: _,
             housekeeping: _,
             queue: _,
+            quota: _,
         }
         | Message::Goodbye => true,
         _ => false,
@@ -1325,6 +1326,7 @@ impl Inner {
                 usage: None,
                 round: None,
                 model_refused: None,
+                quota_refused: false,
             }));
         }
         drop(kept);
@@ -1345,6 +1347,7 @@ impl Inner {
                     usage: None,
                     round: None,
                     model_refused: None,
+                    quota: None,
                 });
             }
             let _ = self.events.send(Event::ApprovalClosed { id });

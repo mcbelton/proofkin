@@ -555,7 +555,7 @@ function perfIssueLink(issue) {
 }
 
 /** The model's analysis of a perf report: what is slow, then its fixes, each with a box to
- * file it as an issue on this agent's tracker (once). */
+ * file it as an issue in the tracker the run is tracked in (once). */
 function perfAnalysisNode(runId, report) {
   const a = report.analysis;
   const issues = report.issues ?? {};
@@ -612,7 +612,7 @@ function perfAnalysisNode(runId, report) {
     },
   },
   list,
-  el("p", { class: "muted small", text: "Each fix you choose becomes an enhancement issue, labeled performance, on this agent's tracker. A fix is filed once." }),
+  el("p", { class: "muted small", text: "Each fix you choose becomes an enhancement issue, labeled performance, in the tracker this run is tracked in, if the privacy guard allows it. A fix is filed once." }),
   error,
   el("div", { class: "form-actions" }, button));
   return el("div", { class: "perf-analysis" },

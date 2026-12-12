@@ -2,16 +2,17 @@
 
 use super::*;
 
-/// Checks a repository and optional board before linking it. A board that doesn't
-/// work is in the returned tracker's `board_problem`.
+/// Checks a repository and optional board before linking it, with the account the tracker will
+/// act with (see [`TrackerConfig::credentials`]). A board that doesn't work is in the returned
+/// tracker's `board_problem`.
 pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) -> Result<Tracker> {
-    let creds = profile.github()?;
-    let (host, slug) = crate::github::parse_repo(repo, &creds.host)?;
-    if host != creds.host {
+    let signed_in = profile.github()?;
+    let own_host = signed_in.host.clone();
+    let (host, slug) = crate::github::parse_repo(repo, &own_host)?;
+    if host != own_host {
         bail!(
-            "{slug} is on {host}, but profile '{}' is signed in to {}",
+            "{slug} is on {host}, but profile '{}' is signed in to {own_host}",
             profile.name,
-            creds.host
         );
     }
     let project = project
@@ -25,6 +26,14 @@ pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) 
         project,
         open_runs: Vec::new(),
         hide_plan_details: false,
+    };
+    let creds = match super::mapping::tracker_account(profile, &config.host, &config.repo)? {
+        super::mapping::TrackerAccount::Profile => signed_in,
+        super::mapping::TrackerAccount::Kept(_) => {
+            config
+                .credentials(profile, &crate::repo_account::Cli::gh())
+                .await?
+        }
     };
     Tracker::connect(Arc::new(GhApi::new(creds)), config).await
 }
@@ -111,6 +120,24 @@ pub async fn open_for(profile: &Profile, kind: Kind) -> Result<Option<Tracker>> 
     }
 }
 
+/// The tracker the issues filed about `plan`'s run once it ended go to, such as its
+/// performance fixes (see [`crate::perf::file_fixes`]), when it worked in `repos` (see
+/// [`work_repositories`]): the GitHub tracker it is tracked in (see [`Slot::for_run`]), with
+/// who can read it and the repositories read again, as when the run starts. The privacy
+/// guard's refusal (see [`super::refused`]) when more people can read it than can read one of
+/// the repositories, or it is on another host than one's that the owner didn't map there; an
+/// error when the run isn't tracked on GitHub; none when no tracker is linked to track it.
+pub async fn open_for_run(
+    profile: &Profile,
+    plan: &Plan,
+    repos: &WorkRepos,
+) -> Result<Option<Tracker>> {
+    match guard::at_filing(profile, plan, repos, &guard::Live(profile)).await? {
+        Some(config) => config.connect(profile).await.map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Opens a repository on the profile's GitHub host, with the board a run would use.
 pub async fn open_repo(profile: &Profile, repo: &str, preferred: Slot) -> Result<Tracker> {
     if !crate::github::valid_repo_slug(repo) {
@@ -129,7 +156,7 @@ pub struct Destination {
 
 impl TrackerConfig {
     pub async fn destination(self, profile: &Profile) -> Destination {
-        let visibility = match self.api(profile) {
+        let visibility = match self.api(profile).await {
             Ok(api) => repository(api.as_ref(), &self)
                 .await
                 .ok()
@@ -144,6 +171,9 @@ impl TrackerConfig {
 }
 
 impl Destination {
+    /// The plan check's warning when a task that works in no repository would have public
+    /// issues here, or who can read them couldn't be checked. A run that works in repositories
+    /// is held to the privacy guard instead (see [`super::guard_problems`]).
     pub fn warning(&self, plan: &Plan) -> Option<Problem> {
         if plan.kind != Some(Kind::Task) || plan.track == Some(Track::Off) {
             return None;
@@ -171,6 +201,10 @@ impl Destination {
     }
 }
 
+/// The plan check's suggestion to track a plan with its work, when it works in one repository
+/// on the linked tracker's host and is tracked in another: a warning. A repository on another
+/// host, which no linked tracker tracks unless the owner mapped it, gets the privacy guard's
+/// error instead (see [`super::guard_problems`]).
 pub fn work_repo_warning(
     profile: &Profile,
     plan: &Plan,
@@ -289,7 +323,11 @@ pub fn check_plan(profile: &Profile, plan: &Plan) -> Result<()> {
     check_issue_destination(plan, default.as_deref())
 }
 
-pub async fn check(profile: &Profile, plan: &Plan) -> Option<Problem> {
+/// The plan check's tracker problems of `plan`: its issue references (see [`check_plan`]), and
+/// for a run that works in no repository (see [`WorkRepos::none`]), whether a task's issues
+/// would be public. A run that works in repositories, or in folders whose repositories are
+/// unknown, gets the privacy guard's errors instead (see [`super::guard_problems`]).
+pub async fn check(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<Problem> {
     if let Err(err) = check_plan(profile, plan) {
         return Some(Problem {
             step: None,
@@ -301,7 +339,7 @@ pub async fn check(profile: &Profile, plan: &Plan) -> Option<Problem> {
             fixes: Vec::new(),
         });
     }
-    if plan.kind != Some(Kind::Task) || plan.track == Some(Track::Off) {
+    if plan.kind != Some(Kind::Task) || plan.track == Some(Track::Off) || !repos.none() {
         return None;
     }
     match Slot::for_plan(profile, plan) {

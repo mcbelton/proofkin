@@ -108,7 +108,7 @@ mod testing;
 pub mod waits;
 
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
-pub(crate) use checking::{admits_step, work_repo};
+pub(crate) use checking::{admits_step, work_folders, work_repo, work_repos};
 pub use controls::{
     HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunMoves, RunPauses,
     StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
@@ -2669,6 +2669,7 @@ mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            quota_refused: false,
         };
         let StepState::Failed { error, .. } =
             StepState::from_delivered("w".into(), &step, delivered(false))

@@ -3,7 +3,8 @@
 // tracker), a one-row plan, a Develop session on a stand-in peer, the chat's kept
 // conversations, one of them archived, and the stand-in's topic, mention names and places. The
 // stand-in peers (peers.json) bring the machine readings, the folders with checks, the offline
-// peer and the Microsoft 365 digital workers; the fake GitHub (gh.cjs) brings the board's items.
+// peer and the Microsoft 365 digital workers; the fake GitHub (gh.cjs) brings the board's items;
+// the Inbox's requests and acme/app's Inbox settings are files start.mjs writes (inboxFiles).
 
 /** A plan whose steps run on the stand-ins: one done, some running or queued, some waiting,
  * and a sign-off. Its names have hyphens, and each step gets an issue on the board: a
@@ -106,6 +107,60 @@ async function seedStandin(agent) {
   await call(agent, "PUT", "/api/standin/listening", STANDIN_LISTENING);
 }
 
+/** The Inbox's files (#2192), which start.mjs writes into the profile before the agent starts:
+ * acme/app connected to the GitHub CLI's account (the profile's own, so nothing else changes),
+ * its Inbox settings, off, so no source looks, and requests already triaged, so triage leaves
+ * them as they are: two waiting for the owner, one asked in two places, one for their
+ * information, graded, and one ignored. `now` is in seconds. Their words have no hyphen. */
+export function inboxFiles(now) {
+  const item = (source, id, ago, sender, where, subject, text, link) => ({
+    source, id, at: now - ago, seen: now, sender, where, ...(link ? { link } : {}), subject, text,
+  });
+  const triage = (verdict, repo, confidence, why, summary, model) => ({
+    verdict, ...(repo ? { repo } : {}), confidence, summary, why, at: now - 60, ...(model ? { model } : {}), revision: 1,
+  });
+  const bob = { id: "bob@example.com", name: "Bob Example" };
+  const ana = { id: "ana@example.com", name: "Ana Example" };
+  return {
+    accounts: { accounts: [{ host: "github.com", slug: "acme/app", account: { kind: "gh-auth", user: "alice" } }] },
+    repos: {
+      repos: [{
+        host: "github.com", slug: "acme/app", on: false, description: "The web app: sign in, accounts and the dashboard",
+        channels: [{ team: "Platform", channel: "General" }], keywords: ["passkeys", "login page"], work: true,
+      }],
+    },
+    requests: {
+      requests: [
+        {
+          id: "1a2b3c4d", state: "waiting", revision: 1,
+          items: [
+            item("mail", "m1", 7200, bob, "Inbox", "Passkey review", "Could you review the passkey sign in before Friday?"),
+            item("github", "n1", 3600, bob, "github.com/acme/app", "Review requested: passkey sign in",
+              "Bob asked for your review.", "https://github.com/acme/app/pull/12"),
+          ],
+          triage: triage("act", "github.com/acme/app", 90, "Bob asks you to review pull request 12 before Friday.", "Review the passkey sign in"),
+        },
+        {
+          id: "2b3c4d5e", state: "waiting", revision: 1,
+          items: [item("teams", "t1", 1800, ana, "19:design@thread.v2", "", "Can the login page ship this week?")],
+          triage: triage("act", null, 60, "A question about when the login page ships.", "When does the login page ship", "copilot"),
+        },
+        {
+          id: "3c4d5e6f", state: "triaged", revision: 1,
+          items: [item("mail", "m2", 86400, ana, "Inbox", "Release notes", "The release notes for 2.4 are out.")],
+          triage: triage("fyi", null, 80, "It tells you something and asks nothing.", "The release notes are out"),
+          grades: [{ at: now - 30, revision: 1, verdict: "fyi", kind_right: true, repo_right: true }],
+        },
+        {
+          id: "4d5e6f7a", state: "ignored", revision: 1,
+          items: [item("mail", "m3", 172800, { id: "news@example.com", name: "Example News" }, "Inbox", "Weekly digest", "This week in the team.")],
+          triage: triage("none", null, 95, "A newsletter.", "A weekly newsletter"),
+        },
+      ],
+    },
+  };
+}
+
 /** Fills the running agent with the content its screens show. What a screen can do without
  * (a step's issue link, the lead's first turn) is waited for a while and said in the agent's
  * log when it doesn't come; `verify` (start.mjs --check) insists on all of it. */
@@ -201,5 +256,9 @@ export async function verify(agent) {
   const listening = standin.listening;
   need(listening.mention_names.length === 2 && listening.chats.length + listening.teams.length + listening.channels.length === 3,
     "the stand-in's mention names and the places it listens in");
+  const inbox = await call(agent, "GET", "/api/inbox");
+  need(inbox.requests.length === 4 && inbox.counts.waiting === 2, "the Inbox's requests, two waiting");
+  const inboxRepos = await call(agent, "GET", "/api/inbox/repos");
+  need(inboxRepos.repos.some((r) => r.name === "github.com/acme/app" && r.connected && r.channels.length), "acme/app's Inbox settings");
   return lines;
 }

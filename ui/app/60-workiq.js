@@ -303,6 +303,8 @@ async function loadTracker() {
     if (!tracker.signed_in) box.append(el("p", { class: "muted small", text: "To track runs on GitHub, sign in to GitHub first (above)." }));
   } else {
     renderTracker(box, tracker.tracker, tracker);
+    const host = trackerInBoards(tracker.tracker) ? "Azure Repos" : tracker.tracker?.host || "its host";
+    box.append(el("p", { class: "muted small", text: `It tracks the runs of the repositories on ${host} that have no tracker of their own. Repository trackers, below, maps a repository to another one.` }));
   }
   if (tracker.tasks) renderTracker(box, tracker.tasks, tracker.tasks, true);
   const other = tracker.other ?? [];
@@ -312,6 +314,8 @@ async function loadTracker() {
   const waiting = other.flatMap((repo) => repo.waiting.map((run) => ({ ...run, repo: repo.repo })));
   if (waiting.length) box.append(waitingRuns(waiting));
   renderGithubScopes();
+  // The repositories that fall to the profile's tracker follow its link.
+  repoSettingsStale();
 }
 
 function renderTracker(box, t, status, tasks = false) {
@@ -1326,6 +1330,14 @@ async function loadAudit() {
     if (e.fix_main) {
       list.append(el("li", { class: "audit-item" },
         el("span", { class: "task-title", text: e.fix_main_text ?? `Fix main first: ${e.repo}#${e.issue} ${e.fix_main}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
+    // Not a task: the Inbox looked at GitHub or Azure DevOps with the owner's account (#2192),
+    // never saying what it read.
+    if (e.inbox_call) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.inbox_call_text ?? `Inbox: ${e.call} on ${e.target}: ${e.outcome}` }),
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }

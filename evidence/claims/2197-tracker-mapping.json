@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-MAP-OWN-GHE",
+      "area": "tracker",
+      "claim": "A repository on a GHE.com host mapped to its own issues (proofkin tracker link own --repo ...) has its runs tracked there, not in the profile's tracker on github.com: the tracker acts with the account connected to that repository on that host (its gh token for that host, not the profile's GitHub account), and the run's issues are assigned to that account. With two accounts on one host, each repository uses its own.",
+      "tests": [
+        "lib::tracker::mapping::own_on_a_ghe_host_tracks_the_run_there_with_that_hosts_account_and_assigns_it"
+      ]
+    },
+    {
+      "id": "TRACKER-MAP-SHARED",
+      "area": "tracker",
+      "claim": "A tracker is defined once and several repositories can map to it: a shared GitHub tracker on a GHE.com host, with its board, tracks the runs of both repositories mapped to it, with the account of the tracker's own repository; tracker list shows it with both repositories, and each repository with its tracker and account. A repository mapped to off isn't tracked, and one mapped to Azure Boards is tracked there.",
+      "tests": [
+        "lib::tracker::mapping::a_shared_tracker_mapped_to_two_repositories_tracks_the_runs_of_both"
+      ]
+    },
+    {
+      "id": "TRACKER-PLAN-HOST",
+      "area": "tracker",
+      "claim": "A plan's tracker: can name host/owner/repo on a GHE.com host: the run is tracked in that repository on that host, ahead of the mapping of the repository it works in, and track: owner/repo#N naming the same repository doesn't conflict with it. Trackers given to tracker link are read strictly: own, off, owner/repo, host/owner/repo (or its URL) or ado:<organization>/<project>.",
+      "tests": [
+        "lib::tracker::mapping::the_plans_tracker_names_a_repository_on_a_ghe_host",
+        "lib::tracker::mapping::trackers_and_repositories_are_read_strictly"
+      ]
+    },
+    {
+      "id": "TRACKER-LINK-UNCHANGED",
+      "area": "tracker",
+      "claim": "The existing tracker link keeps tracking, with the profile's GitHub account, the runs of repositories on its host that have no mapping of their own (such as mcbelton/proofkin) and runs that work in no one repository, as before; a run in a repository on another host with no mapping isn't tracked in it. The link has no exception from the privacy guard: a public repository's run passes it, and a private repository's run is refused for the public link.",
+      "tests": [
+        "lib::tracker::mapping::the_existing_link_keeps_tracking_repositories_on_its_host_with_no_mapping"
+      ]
+    }
+  ]
+}

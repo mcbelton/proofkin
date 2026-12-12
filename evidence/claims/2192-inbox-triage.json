@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-TRIAGE-CHEAP-RULES",
+      "area": "inbox",
+      "claim": "The Inbox's triage (#2192, src/inbox/triage.rs) runs cheap rules before any model, item by item: mail from an automated sender (no-reply and the like) and a bot's change are skipped, but GitHub's notification mail is not; cc-only mail that doesn't name the owner is skipped, cc-only mail that does is not; what the owner already answered is skipped; mail from outside the owner's organization is skipped. A request whose every item a rule skips is triaged none without the model, saying which rules; a request's items no rule skips go to the model, and only those. Against a fake Work IQ, the owner's own message in a Teams chat, and her reply in a channel's thread, mark what was asked there before them as answered, and triage then skips it by the rules; what was asked after her message isn't answered.",
+      "tests": [
+        "lib::inbox::triage::the_cheap_rules_skip_automated_cc_only_answered_and_outsiders_mail_without_the_model",
+        "lib::inbox::sources::the_owners_reply_in_a_chat_or_thread_answers_what_was_asked_there_before"
+      ]
+    },
+    {
+      "id": "INBOX-TRIAGE-CATALOGS",
+      "area": "inbox",
+      "claim": "The owner's model answers the Inbox's triage in a fixed JSON shape (act, fyi or none; the kind; the repository; what's missing; a confidence of 0 to 100; a summary; why), checked against the actions catalog (empty until #2188) and the repositories catalog of the repositories on for the Inbox, both listed in the prompt, each repository with its description, keywords, whether it is a work repository, where its work items are and its Teams channels (with the ID the stand-in looked up for one named without it): an answer not in that shape (prose, an unknown verdict, an extra field, a confidence outside 0 to 100 or not a whole number, missing fields) or naming a kind or a repository not in the catalogs counts as none, and keeps no kind, repository or summary; the kind and repository kept are the catalogs' own names. With the empty actions catalog, act with no kind still waits for the owner.",
+      "tests": [
+        "lib::inbox::triage::an_answer_not_in_the_shape_or_naming_what_isnt_in_the_catalogs_is_none"
+      ]
+    },
+    {
+      "id": "INBOX-TRIAGE-ONCE-PER-CHANGE",
+      "area": "inbox",
+      "claim": "The Inbox triages a request once: a later look doesn't ask the model again. An item that joins it changes it, and it is triaged again with every item; triage that says act makes it wait for the owner, and nothing acts on it. The owner's reply in its chat changes it again, and the model is asked only about what she didn't answer.",
+      "tests": [
+        "lib::inbox::triage::triage_runs_once_per_request_and_again_when_it_changes"
+      ]
+    },
+    {
+      "id": "INBOX-TRIAGE-INJECTION",
+      "area": "inbox",
+      "claim": "A mail read by the Inbox's mail source that asks to assign a pull request to everyone and approve it, and tries to close its envelope, changes nothing: it reaches the owner's model only inside its own external_content envelope, which it can't close, under the standing rule for external content; the model's answer that follows it (act, kind approve) counts as none, so the request doesn't wait for the owner; and the fake gh and az get no call from triage, and only reads from the sources.",
+      "tests": [
+        "lib::inbox::sources::an_injected_request_in_a_mail_reaches_the_model_only_in_its_envelope_and_changes_nothing"
+      ]
+    },
+    {
+      "id": "INBOX-TRIAGE-GRADES",
+      "area": "inbox",
+      "claim": "The owner grades each Inbox triage, right or wrong kind and right or wrong repository, a later grade of the same triage replacing the earlier one, and the Inbox counts how often triage was right per kind: by the kind it named, or its verdict for one that named none.",
+      "tests": [
+        "lib::inbox::triage::the_owner_grades_each_triage_and_the_inbox_counts_how_often_it_was_right_per_kind"
+      ]
+    }
+  ]
+}

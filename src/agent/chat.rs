@@ -818,6 +818,7 @@ mod tests {
                     folders: None,
                     housekeeping: None,
                     queue: Vec::new(),
+                    quota: None,
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {

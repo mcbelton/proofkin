@@ -32,6 +32,7 @@ mod delegation;
 mod housekeeping;
 mod knowledge_shares;
 mod lead;
+mod member_quotas;
 mod moved_rounds;
 mod offers;
 mod pause;
@@ -43,6 +44,7 @@ mod peer_upgrade;
 mod pull_requests;
 mod pull_rounds;
 mod queues;
+mod quota;
 mod refusals;
 mod repo_connects;
 mod repo_links;
@@ -61,6 +63,7 @@ pub use knowledge_shares::{
     KnowledgeAnswer, KnowledgeAsk, OWNER as KNOWLEDGE_OWNER, ReceivedKnowledge, ReceivedPart,
 };
 pub use lead::LeadCall;
+pub use member_quotas::QuotaStand;
 use offers::OfferListings;
 pub(crate) use offers::{OfferListStatus, OfferListing};
 pub use pause::{PauseSource, PeerPaused};
@@ -615,6 +618,11 @@ pub struct Delivered {
     /// The task never ran: its provider refused the model when its session started (#1963).
     /// The peer is kept as unable to run that model for a while (see [`PeerInfo::refusals`]).
     pub model_refused: Option<crate::model_refusals::Refusal>,
+    /// The peer refused the task for its hourly task quota for this agent (#2205), as its answer
+    /// marks it or, from an older peer, its words say. The quota it gave is kept for placement
+    /// (see [`PeerLoad::quota`]): a plan step it refused waits for room, or goes to a member
+    /// with room.
+    pub quota_refused: bool,
 }
 
 /// The first id for the tasks an agent gives peers: the one kept at `path` (see
@@ -682,9 +690,19 @@ pub struct PeerLoad {
     /// it sends its slots and `room` instead (#1214).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub machine_withheld: bool,
+    /// Its hourly task quota for this agent as it stands now (#2205): none when this agent
+    /// doesn't know it, as an older peer doesn't say, or, for a pull request step's round
+    /// counted there already, when it doesn't hold the step back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<QuotaStand>,
 }
 
 impl PeerLoad {
+    /// Its hourly quota for this agent, when it would refuse a new task for it now (#2205).
+    pub fn quota_hold(&self) -> Option<QuotaStand> {
+        self.quota.filter(QuotaStand::reached)
+    }
+
     /// Whether it refuses a new task now: its slots are taken and its queue is full.
     pub fn queue_full(&self) -> bool {
         self.queue_limit
@@ -1008,6 +1026,9 @@ struct TaskRun {
     /// Told the model sessions its runs start, so their logs stay while it runs and while its
     /// result waits for its requester (see [`crate::housekeeping`]).
     sessions: Option<crate::housekeeping::SessionIds>,
+    /// The pull request step it is, whose rounds count once toward its requester's hourly
+    /// quota (see [`quota::StepKey`]).
+    step: Option<quota::StepKey>,
 }
 
 /// What serving a peer's task produced.
@@ -1109,7 +1130,12 @@ struct Inner {
     /// How long placement skips a peer for a model its provider refused (see
     /// [`AgentConfig::model_refusal_wait`]); its profile's setting once it changes.
     model_refusal_wait: Mutex<Duration>,
-    task_log: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
+    /// The tasks it admitted from each requester in the last hour, against its hourly quota
+    /// (see [`quota`]).
+    task_log: Mutex<HashMap<EndpointId, quota::TaskWindow>>,
+    /// The hourly quotas peers give this agent, as it knows them (#2205, see
+    /// [`member_quotas`]).
+    member_quotas: Mutex<member_quotas::MemberQuotas>,
     pending: Mutex<HashMap<u64, PendingTask>>,
     served: Mutex<ServedTasks>,
     served_finished: Notify,
@@ -1390,6 +1416,7 @@ impl Agent {
             model_refusals: Mutex::default(),
             model_refusal_wait: Mutex::new(model_refusal_wait),
             task_log: Mutex::new(HashMap::new()),
+            member_quotas: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             served: Mutex::default(),
             served_finished: Notify::new(),
@@ -1740,6 +1767,12 @@ impl Agent {
             .collect();
         drop(refusals);
         drop(trust);
+        // Where each one's hourly quota for this agent stands now (#2205).
+        for peer in &mut peers {
+            if let Some(load) = &mut peer.load {
+                load.quota = self.inner.quota_stand(&peer.id);
+            }
+        }
         // Reports from one machine can arrive at different times. Use the busier report
         // until they agree, never the sum, so its peers get the same machine load.
         let mut machines = HashMap::new();

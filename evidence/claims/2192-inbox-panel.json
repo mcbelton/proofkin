@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PANEL",
+      "area": "inbox",
+      "claim": "The web UI's Inbox (#2192, ui/inbox.js) is a panel of the Tasks pane listing what people asked the owner for, as GET /api/inbox answers: those waiting for her first, then those not triaged yet, then the rest, and those ignored folded apart, each with what it is about as plain text, who asked, where and when (each place with its link only when it is https), its triage and why, what is missing and her grade. A request offers only Open (in a new tab, saying so), Ignore, Triage again and Grade…, and nothing acts on it: Ignore and Triage again say so while they wait and show a refusal on the row in the agent's words, and focus goes back to the button, or to the panel's heading once the row is folded away. The grade form asks whether its kind and its repository were right, says one not chosen inline and sends nothing, says Saving… while it saves, keeps the choices on a refusal, and once saved shows the grade and how often triage was right per kind. Off with requests it says nothing new comes in and where to turn it on; on and empty it says what fills it; off and empty, or on a digital worker's agent (403), it is hidden without a word; a load that fails says why.",
+      "tests": [
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    },
+    {
+      "id": "INBOX-REPO-ROWS",
+      "area": "inbox",
+      "claim": "Each connected repository's row of the web UI's GitHub card (#2192, ui/inbox.js) shows its Inbox settings in a line: on or off, whether it is a work repository, its description, where its work items are (its own, an Azure Boards project and area paths, or a GitHub repository), its Teams channels and its keywords. A connected repository with no folder here gets a row of its own, and one no longer connected shows what it kept without Inbox settings. Inbox settings opens a dialog with them, which asks inline for an Azure Boards organization and project or an owner/repo, and for a channel's name, keeps a channel's IDs while it is unchanged, sends them with PUT /api/inbox/repos, says Saving… meanwhile, keeps what was typed on a refusal shown in the agent's words, and once saved shows them on the row, loads the panel again and goes back to its button; Escape and Cancel close it sending nothing. On a digital worker's agent no row shows any.",
+      "tests": [
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    }
+  ]
+}

@@ -901,7 +901,7 @@ const planBuilder = (() => {
   function problemLine(p) {
     return el("p", { class: `pb-problem ${problemLevel(p)}` },
       el("strong", { text: p.error ? "Error: " : p.info ? "Info: " : "Warning: " }), p.message.replace(/^line \d+: /, ""),
-      p.fixes?.length ? el("span", { class: "fixes" }, ...p.fixes.map((f) => fixButton(f, editor(), $("#plan-editor-check")))) : null);
+      planCheckFixes(p, (f) => fixButton(f, editor(), $("#plan-editor-check"))));
   }
 
   // ---------- the editor's views ----------

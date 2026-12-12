@@ -422,6 +422,22 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     // The stand-in's log keeps questions for its retention period only: pruned now, then
     // once a day while the agent runs.
     tokio::spawn(proofkin::standin::log::keep_pruned(profile.clone()));
+    // The Inbox's requests are kept no longer than the stand-in log's retention period.
+    tokio::spawn(proofkin::inbox::keep_pruned(profile.clone()));
+    // The Inbox's sources look for what people ask the owner for while a connected repository
+    // is on for it; the agent's log says only how many requests they found.
+    proofkin::inbox::sources::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
+    // The Inbox's triage sorts each request once, and again when it changes: cheap rules,
+    // then the owner's model. Nothing acts on it; the agent's log says only how many.
+    proofkin::inbox::triage::spawn(
+        &profile,
+        executor.clone().map(|e| e as Arc<dyn Executor>),
+        args.bridge.path(),
+        Arc::new(|line: &str| println!("{line}")),
+    );
+    // Each morning, the Inbox's digest of what waits for the owner goes through the profile's
+    // sign-off notices: by mail in full, in Teams only its counts.
+    proofkin::inbox::digest::spawn(&profile, Arc::new(|line: &str| println!("{line}")));
 
     // Audit records go, as they're written, to the sink the owner or the enterprise default
     // names; while it fails, they wait in the audit log.
@@ -983,6 +999,20 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     }
                     _ => Default::default(),
                 };
+                // The privacy guard's errors, with who can read the tracker and the
+                // repositories its run works in read now (#2197).
+                let guarded = match text.as_deref().map(Plan::parse) {
+                    Ok(Ok(plan)) => {
+                        proofkin::tracker::guard_problems(
+                            &profile,
+                            &plan,
+                            &agent.peers(),
+                            &squads_now,
+                        )
+                        .await
+                    }
+                    _ => Vec::new(),
+                };
                 let parsed = text.and_then(|text| {
                     let plan = Plan::parse(&text)?;
                     proofkin::tracker::check_plan(&profile, &plan)?;
@@ -1001,6 +1031,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             step.issue.as_ref().and_then(|issue| issue.repo()).is_some()
                         });
                     if track_plan {
+                        problems.extend(guarded);
                         problems.extend(proofkin::tracker::work_repo_warning(
                             &profile,
                             &plan,
@@ -1033,11 +1064,13 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     }
                     let ready = plan.prepare(&kb, &skills)?;
                     let work = proofkin::plan::work_context(&profile, &plan)?;
-                    Ok((text, plan, ready, work, track_plan))
+                    let repos =
+                        proofkin::tracker::work_repositories(&profile, &plan, &peers, &squads_now);
+                    Ok((text, plan, ready, work, track_plan, repos))
                 });
                 match parsed {
                     Err(e) => eprintln!("{e:#}"),
-                    Ok((text, plan, ready, work, track_plan)) => {
+                    Ok((text, plan, ready, work, track_plan, repos)) => {
                         let doing_work = match agent.try_work(proofkin::agent::WorkKind::PlanRun) {
                             Ok(guard) => guard,
                             Err(error) => {
@@ -1070,6 +1103,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     let info = proofkin::tracker::PlanInfo {
                                         text: Some(text.clone()),
                                         started: Some(started),
+                                        work: repos.one(),
+                                        repos,
                                         ..proofkin::tracker::PlanInfo::default()
                                     };
                                     match proofkin::tracker::start(
@@ -1082,6 +1117,12 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     .await
                                     {
                                         Ok(tracking) => tracking,
+                                        // The privacy guard refused it: none of its steps runs.
+                                        Err(err) if proofkin::tracker::refused(&err).is_some() => {
+                                            eprintln!("The run was refused: {err:#}");
+                                            cancellation.request(proofkin::tracker::REFUSED_BY);
+                                            None
+                                        }
                                         Err(err) => {
                                             eprintln!("The run isn't tracked: {err:#}");
                                             None

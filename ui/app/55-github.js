@@ -2,6 +2,8 @@
 let github = null;
 async function loadGithub() {
   github = await api("/api/github");
+  // The profile's account is the default for new repositories: Repository accounts says so.
+  repoSettingsStale();
   const box = $("#github");
   box.replaceChildren();
   const signedIn = github.account && (github.account.user || github.account.owner);
@@ -11,12 +13,18 @@ async function loadGithub() {
     box.append(el("p", { class: "muted small", text: "Sign in to clone your repositories, let agents work on them on their own branches, and open pull requests." }),
       el("button", { "data-icon": "sign-in", type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"),
       githubCopilotReview());
+    // Repositories connected to another account still have their Inbox settings (#2192).
+    if (typeof inboxRepoRows === "function") inboxRepoRows();
     return;
   }
   box.append(el("p", { class: "small" }, github.account.user
-    ? ["Signed in as ", el("strong", { text: `${github.account.user}@${github.account.host}` }), " ",
+    ? ["Default account for new repositories on ", el("strong", { text: github.account.host }), ": ",
+      el("strong", { text: github.account.user }), " ",
       el("button", { type: "button", class: "btn small", onclick: openGithubLogin }, "Change account")]
     : `Uses ${github.account.owner}'s GitHub account (digital worker)`));
+  if (github.account.user) {
+    box.append(el("p", { class: "muted small", text: "The profile's GitHub account. New repositories on its host are linked with it, and a repository connected to no account is reached with it. Each repository's own account is under Repository accounts, below." }));
+  }
   if (github.account.user) box.append(el("div", { id: "github-scopes" }));
   renderGithubScopes();
   box.append(githubCopilotReview());
@@ -46,6 +54,8 @@ async function loadGithub() {
           title: "Its default branch has no GitHub Actions workflow, so the boss doesn't merge plans' pull requests here by itself: add CI, or let it merge on the checks of the agent that opened them",
           text: "No CI",
         }) : null),
+      // Its Inbox settings (#2192), once it is connected to an account: ui/inbox.js fills it.
+      el("div", { class: "repo-inbox", "data-inbox-repo": `${r.host}/${r.slug}`, hidden: true }),
       el("div", { class: "repo-actions" },
         el("button", { "data-icon": "refresh", type: "button", class: "btn small", onclick: (e) => syncRepo(r, e.currentTarget) }, "Sync"),
         r.no_ci ? addCiButton(r.name) : null,
@@ -69,6 +79,7 @@ async function loadGithub() {
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
     if (list) loadBranchStates(r, list);
   }
+  if (typeof inboxRepoRows === "function") inboxRepoRows();
 }
 
 function githubCopilotReview() {

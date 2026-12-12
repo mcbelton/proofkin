@@ -1,0 +1,462 @@
+//! How the Inbox's requests show (#2192): as JSON for the web UI's API, and as text for
+//! `proofkin inbox list` and `proofkin inbox show`. Both are for the owner only.
+//!
+//! What a request holds came from other people: its subjects, texts, senders and places, and
+//! the model's triage of them. In JSON the page shows them as text; on a terminal each is
+//! cleaned first (see [`plain`]), so no escape sequence or invisible character reaches it. A
+//! link to a request's source shows only when it is an https URL (see [`safe_link`]).
+
+use chrono::{DateTime, TimeZone};
+use serde_json::{Value, json};
+
+use super::{
+    ChannelRef, Grade, InboxRepos, Item, RepoSettings, Request, Source, State, Triage, Verdict,
+    WorkItems,
+};
+use crate::repo_account::RepoAccounts;
+use crate::workiq::notice::clean_to;
+
+/// The most characters of a subject, a summary or a name shown on one line.
+const LINE_CHARS: usize = 200;
+/// The longest link shown.
+const MAX_LINK_CHARS: usize = 2000;
+
+/// A state's name, as the API and the CLI show it.
+pub fn state_name(state: State) -> &'static str {
+    match state {
+        State::New => "new",
+        State::Waiting => "waiting",
+        State::Triaged => "triaged",
+        State::Ignored => "ignored",
+    }
+}
+
+/// A verdict's name, as the API and the CLI show it.
+pub fn verdict_name(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Act => "act",
+        Verdict::Fyi => "fyi",
+        Verdict::None => "none",
+    }
+}
+
+/// `link` if it may be shown as a link to a request's source: an https URL of at most
+/// [`MAX_LINK_CHARS`] characters, with no space or control character.
+pub fn safe_link(link: &str) -> Option<&str> {
+    let https = link
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+    let ok = https
+        && link.len() > 8
+        && link.chars().count() <= MAX_LINK_CHARS
+        && !link.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then_some(link)
+}
+
+/// `text` on one line for a terminal: no control or invisible character, at most `max`
+/// characters.
+pub fn plain(text: &str, max: usize) -> String {
+    clean_to(text, max)
+}
+
+/// `text` for a terminal, its lines kept: each cleaned as [`plain`] does.
+fn plain_lines(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| plain(line, super::MAX_TEXT_CHARS))
+        .collect();
+    lines.join("\n")
+}
+
+/// The order the Inbox lists its states in: what waits for the owner first.
+pub fn state_rank(state: State) -> u8 {
+    match state {
+        State::Waiting => 0,
+        State::New => 1,
+        State::Triaged => 2,
+        State::Ignored => 3,
+    }
+}
+
+/// `requests` as the Inbox lists them: those waiting for the owner first, then those not
+/// triaged yet, then the rest, then those ignored; each group asked last first.
+pub fn sorted(requests: &[Request]) -> Vec<&Request> {
+    let mut sorted: Vec<&Request> = requests.iter().collect();
+    sorted.sort_by_key(|r| (state_rank(r.state), std::cmp::Reverse(r.last_asked())));
+    sorted
+}
+
+/// The newest item of `request`.
+fn newest(request: &Request) -> Option<&Item> {
+    request.items.iter().max_by_key(|item| item.at)
+}
+
+/// What `request` is about, in a line: its triage's summary, or else its newest item's subject,
+/// or else the first line of its text.
+pub fn headline(request: &Request) -> String {
+    let summary = request
+        .triage
+        .as_ref()
+        .map(|triage| triage.summary.trim())
+        .filter(|summary| !summary.is_empty());
+    let text = match summary {
+        Some(summary) => summary.to_owned(),
+        None => newest(request)
+            .map(|item| {
+                let subject = item.subject.trim();
+                if subject.is_empty() {
+                    item.text.lines().next().unwrap_or_default().to_owned()
+                } else {
+                    subject.to_owned()
+                }
+            })
+            .unwrap_or_default(),
+    };
+    plain(&text, LINE_CHARS)
+}
+
+/// The link to `request`'s source: its newest place's that may be shown.
+pub fn link(request: &Request) -> Option<&str> {
+    request
+        .places()
+        .into_iter()
+        .rev()
+        .find_map(|place| place.link.and_then(safe_link))
+}
+
+/// The owner's grade of `request`'s current triage, if they gave one.
+pub fn current_grade(request: &Request) -> Option<&Grade> {
+    let triage = request.triage.as_ref()?;
+    request
+        .grades
+        .iter()
+        .find(|grade| grade.revision == triage.revision)
+}
+
+fn ms(secs: u64) -> u64 {
+    secs.saturating_mul(1000)
+}
+
+fn grade_json(grade: &Grade) -> Value {
+    json!({
+        "at_ms": ms(grade.at),
+        "revision": grade.revision,
+        "verdict": verdict_name(grade.verdict),
+        "kind": grade.kind,
+        "repo": grade.repo,
+        "kind_right": grade.kind_right,
+        "repo_right": grade.repo_right,
+    })
+}
+
+fn triage_json(triage: &Triage, request: &Request) -> Value {
+    json!({
+        "verdict": verdict_name(triage.verdict),
+        "kind": triage.kind,
+        "repo": triage.repo,
+        "missing": triage.missing,
+        "confidence": triage.confidence,
+        "summary": triage.summary,
+        "why": triage.why,
+        "at_ms": ms(triage.at),
+        "model": triage.model,
+        "by": if triage.model.is_some() { "model" } else { "rules" },
+        "current": triage.revision == request.revision,
+    })
+}
+
+fn item_json(item: &Item) -> Value {
+    json!({
+        "source": item.source,
+        "source_name": item.source.name(),
+        "id": item.id,
+        "at_ms": ms(item.at),
+        "sender": { "id": item.sender.id, "name": item.sender.name },
+        "where": item.place,
+        "link": item.link.as_deref().and_then(safe_link),
+        "subject": item.subject,
+        "text": item.text,
+        "cc_only": item.cc_only,
+        "answered": item.answered,
+    })
+}
+
+/// `request` as the API answers it: where each was asked, with the link there, its triage and
+/// why, its state and the owner's grades. With `full`, its items too.
+pub fn request_json(request: &Request, full: bool) -> Value {
+    let places: Vec<Value> = request
+        .places()
+        .iter()
+        .map(|place| {
+            json!({
+                "source": place.source,
+                "source_name": place.source.name(),
+                "where": place.place,
+                "link": place.link.and_then(safe_link),
+                "at_ms": ms(place.at),
+            })
+        })
+        .collect();
+    let refs: Vec<String> = request.refs().iter().map(|r| r.to_string()).collect();
+    let mut value = json!({
+        "id": request.id,
+        "state": state_name(request.state),
+        "revision": request.revision,
+        "asked_ms": ms(request.last_asked()),
+        "headline": headline(request),
+        "from": newest(request).map(|item| item.sender.name.clone()),
+        "item_count": request.items.len(),
+        "places": places,
+        "link": link(request),
+        "refs": refs,
+        "account": request.account().map(|connected| connected.repo.to_string()),
+        "triage": request.triage.as_ref().map(|triage| triage_json(triage, request)),
+        "graded": current_grade(request).map(grade_json),
+        "grades": request.grades.iter().map(grade_json).collect::<Vec<_>>(),
+    });
+    if full {
+        value["items"] = request.items.iter().map(item_json).collect();
+    }
+    value
+}
+
+/// Each connected repository's Inbox settings, as the API and `proofkin inbox repo list
+/// --json` answer them: those it has, or else the defaults (off), then the settings of
+/// repositories no longer connected. `work_items` is what the owner set, `uses` the work items
+/// it uses.
+pub fn repos_json(settings: &InboxRepos, accounts: &RepoAccounts) -> Value {
+    let mut shown: Vec<RepoSettings> = accounts
+        .accounts
+        .iter()
+        .map(|connected| {
+            settings
+                .get(&connected.repo)
+                .cloned()
+                .unwrap_or_else(|| RepoSettings::new(connected.repo.clone()))
+        })
+        .collect();
+    for kept in &settings.repos {
+        if accounts.get(&kept.repo).is_none() {
+            shown.push(kept.clone());
+        }
+    }
+    let repos: Vec<Value> = shown
+        .iter()
+        .map(|repo| {
+            let mut value = serde_json::to_value(repo).unwrap_or(Value::Null);
+            value["name"] = json!(repo.repo.to_string());
+            value["connected"] = json!(accounts.get(&repo.repo).is_some());
+            value["work_items"] = json!(repo.work_items);
+            value["uses"] = repo.work_items().map(|w| json!(w)).unwrap_or(Value::Null);
+            value["channels"] = json!(repo.channels);
+            value["keywords"] = json!(repo.keywords);
+            value["description"] = json!(repo.description);
+            value
+        })
+        .collect();
+    json!(repos)
+}
+
+/// `repo`'s Inbox settings in a line, as `proofkin inbox repo` shows them.
+pub fn describe_repo(repo: &RepoSettings, connected: bool) -> String {
+    let mut parts = vec![if repo.on { "on" } else { "off" }.to_owned()];
+    if !connected {
+        parts.push("not connected any more".to_owned());
+    }
+    if repo.work {
+        parts.push("a work repository".to_owned());
+    }
+    if !repo.description.is_empty() {
+        parts.push(format!("\"{}\"", plain(&repo.description, LINE_CHARS)));
+    }
+    let set = if repo.work_items.is_some() {
+        ""
+    } else {
+        " (its own)"
+    };
+    match repo.work_items() {
+        Ok(WorkItems::AzureBoards {
+            organization,
+            project,
+            area_paths,
+        }) => {
+            let mut text = format!("work items: Azure Boards {organization}/{project}{set}");
+            if !area_paths.is_empty() {
+                text.push_str(&format!(", area paths {}", area_paths.join(", ")));
+            }
+            parts.push(text);
+        }
+        Ok(WorkItems::Github { repo }) => parts.push(format!("work items: issues of {repo}{set}")),
+        Err(e) => parts.push(format!("work items: {e:#}")),
+    }
+    if !repo.channels.is_empty() {
+        let channels: Vec<String> = repo.channels.iter().map(ChannelRef::describe).collect();
+        parts.push(format!("Teams channels: {}", channels.join(", ")));
+    }
+    if !repo.keywords.is_empty() {
+        parts.push(format!("keywords: {}", repo.keywords.join(", ")));
+    }
+    format!("{}: {}", repo.repo, parts.join("; "))
+}
+
+/// `at`, in seconds since the Unix epoch, as a local time in `tz`.
+fn when<Tz: TimeZone>(at: u64, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(time) = i64::try_from(at)
+        .ok()
+        .and_then(|at| DateTime::from_timestamp(at, 0))
+    else {
+        return "?".to_owned();
+    };
+    time.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// What triage said, in a few words: `act review in github.com/x/y`, `fyi`, `not triaged`.
+fn verdict_words(request: &Request) -> String {
+    let Some(triage) = &request.triage else {
+        return "not triaged".to_owned();
+    };
+    let mut words = verdict_name(triage.verdict).to_owned();
+    if let Some(kind) = &triage.kind {
+        words.push(' ');
+        words.push_str(&plain(kind, 60));
+    }
+    if let Some(repo) = &triage.repo {
+        words.push_str(" in ");
+        words.push_str(&plain(repo, 120));
+    }
+    words
+}
+
+/// Where `request` was last asked: `Teams: 19:abc@thread.v2`.
+fn last_place(request: &Request) -> String {
+    match request.places().into_iter().max_by_key(|place| place.at) {
+        Some(place) => format!("{}: {}", place.source.name(), plain(place.place, 80)),
+        None => String::new(),
+    }
+}
+
+/// `request` on one line, as `proofkin inbox list` shows it: its ID, state, what triage said,
+/// when and where it was last asked, and what it is about.
+pub fn line<Tz: TimeZone>(request: &Request, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    format!(
+        "{}  {:<8} {:<10} {}  {}  {}",
+        request.id,
+        state_name(request.state),
+        verdict_words(request),
+        when(request.last_asked(), tz),
+        last_place(request),
+        headline(request),
+    )
+}
+
+/// `request` in full, as `proofkin inbox show` shows it: its state, each place it was asked
+/// with its link, what it is about, its triage and why, the owner's grade, and its items.
+pub fn describe<Tz: TimeZone>(request: &Request, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let state = match request.state {
+        State::New if request.triage.is_none() => "new, not triaged yet",
+        State::New => "new, to be triaged again",
+        State::Waiting => "waiting for you",
+        State::Triaged => "triaged, nothing waits",
+        State::Ignored => "ignored",
+    };
+    let mut text = format!(
+        "request {}: {state} (revision {})\n",
+        request.id, request.revision
+    );
+    text.push_str("asked:\n");
+    for place in request.places() {
+        text.push_str(&format!(
+            "  {}  {} in {}",
+            when(place.at, tz),
+            place.source.name(),
+            plain(place.place, LINE_CHARS)
+        ));
+        if let Some(link) = place.link.and_then(safe_link) {
+            text.push_str(&format!("  {link}"));
+        }
+        text.push('\n');
+    }
+    let refs = request.refs();
+    if !refs.is_empty() {
+        let refs: Vec<String> = refs.iter().map(|r| plain(&r.to_string(), 120)).collect();
+        text.push_str(&format!("about: {}\n", refs.join(", ")));
+    }
+    match &request.triage {
+        None => text.push_str("triage: not yet\n"),
+        Some(triage) => {
+            let by = match &triage.model {
+                Some(model) => format!("by {}", plain(model, 80)),
+                None => "by Proofkin's rules".to_owned(),
+            };
+            let stale = if triage.revision == request.revision {
+                ""
+            } else {
+                ", of an earlier revision"
+            };
+            text.push_str(&format!(
+                "triage: {}, {}% sure ({by}, {}{stale})\n",
+                verdict_words(request),
+                triage.confidence,
+                when(triage.at, tz)
+            ));
+            if !triage.summary.trim().is_empty() {
+                text.push_str(&format!(
+                    "  summary: {}\n",
+                    plain(&triage.summary, super::MAX_TEXT_CHARS)
+                ));
+            }
+            if !triage.why.trim().is_empty() {
+                text.push_str(&format!(
+                    "  why: {}\n",
+                    plain(&triage.why, super::MAX_TEXT_CHARS)
+                ));
+            }
+            for missing in &triage.missing {
+                text.push_str(&format!("  missing: {}\n", plain(missing, LINE_CHARS)));
+            }
+            match current_grade(request) {
+                Some(grade) => text.push_str(&format!(
+                    "  your grade: kind {}, repository {}\n",
+                    if grade.kind_right { "right" } else { "wrong" },
+                    if grade.repo_right { "right" } else { "wrong" },
+                )),
+                None => text.push_str("  your grade: not yet\n"),
+            }
+        }
+    }
+    text.push_str("items:\n");
+    for item in &request.items {
+        let source = match item.source {
+            Source::Mail if item.cc_only => "mail (you on Cc)",
+            source => source.name(),
+        };
+        text.push_str(&format!(
+            "  {}  {source} from {} <{}> in {}{}\n",
+            when(item.at, tz),
+            plain(&item.sender.name, LINE_CHARS),
+            plain(&item.sender.id, LINE_CHARS),
+            plain(&item.place, LINE_CHARS),
+            if item.answered {
+                ", you answered it"
+            } else {
+                ""
+            },
+        ));
+        if !item.subject.trim().is_empty() {
+            text.push_str(&format!("    {}\n", plain(&item.subject, LINE_CHARS)));
+        }
+        for line in plain_lines(&item.text).lines() {
+            text.push_str(&format!("    | {line}\n"));
+        }
+    }
+    text
+}

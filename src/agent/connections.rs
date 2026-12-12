@@ -13,8 +13,8 @@ use super::approvals::ApprovalAsk;
 use super::tasks::clean_stop_reason;
 use super::{
     DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, Inner, Outage,
-    PauseSource, PeerHandle, PeerLoad, RecentResult, SETTLE_WAIT, ServedTask, TaskKey, TaskStop,
-    is_plan_step, lead, peer_control, peer_reviews, peer_upgrade, stopped_on_purpose,
+    PauseSource, PeerHandle, PeerLoad, RecentResult, SETTLE_WAIT, Served, ServedTask, TaskKey,
+    TaskStop, is_plan_step, lead, peer_control, peer_reviews, peer_upgrade, stopped_on_purpose,
 };
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
@@ -1307,6 +1307,7 @@ async fn run_connection(
                             usage: None,
                             round: None,
                             model_refused: None,
+                            quota: inner.answer_quota(&peer_id, None),
                         });
                         continue;
                     };
@@ -1325,46 +1326,8 @@ async fn run_connection(
                         let (result, refused, machine_stop, moved) = inner
                             .serve_task(&peer_id, &from, task_id, task, origin, cancel_rx)
                             .await;
-                        let msg = match result {
-                            Ok(served) => Message::TaskResult {
-                                task_id,
-                                ok: served.ok,
-                                output: served.output,
-                                evidence: Some(Box::new(served.evidence)),
-                                patch: served.patch,
-                                refused: false,
-                                stopped: served.stopped,
-                                model: served.model,
-                                usage: served.usage,
-                                round: None,
-                                model_refused: None,
-                            },
-                            Err(e) => {
-                                // Its provider refused the model at session start (#1963): the
-                                // task never ran, and its requester learns which model.
-                                let model_refused = e
-                                    .downcast_ref::<crate::model_refusals::ModelRefused>()
-                                    .cloned()
-                                    .map(crate::model_refusals::ModelRefused::cleaned);
-                                Message::TaskResult {
-                                    task_id,
-                                    ok: false,
-                                    output: crate::redact::redact(&format!("{e:#}")).0,
-                                    evidence: None,
-                                    patch: None,
-                                    refused: refused || model_refused.is_some(),
-                                    stopped: machine_stop.or_else(|| e.downcast_ref::<crate::github::PushRefused>().map(|e| {
-                                        format!("GitHub refused the push ({}) after retries", e.reason)
-                                    })),
-                                    model: None,
-                                    usage: None,
-                                    // A round in progress its requester stopped to move the step
-                                    // goes with it (#1600).
-                                    round: moved.map(Box::new),
-                                    model_refused,
-                                }
-                            }
-                        };
+                        let msg =
+                            inner.task_answer(&peer_id, task_id, result, refused, machine_stop, moved);
                         let sent = {
                             // Queue the real result before another thread sees this task as
                             // finished and closes the connection (e.g. on standby).
@@ -1433,6 +1396,7 @@ async fn run_connection(
                             usage: None,
                             round: None,
                             model_refused: None,
+                            quota: None,
                         };
                         let _ = tx.send(msg);
                     }
@@ -1510,7 +1474,12 @@ async fn run_connection(
                     usage,
                     round,
                     model_refused,
+                    quota,
                 } => {
+                    // Where its hourly quota for this agent stands, and whether it refused the
+                    // task for it (#2205).
+                    let quota =
+                        inner.quota_answered(peer_id, task_id, refused && !ok, quota, &output);
                     let verified = evidence.as_ref().is_some_and(|e| {
                         e.verify(&peer_id, &output).is_ok()
                             && e.git
@@ -1574,6 +1543,7 @@ async fn run_connection(
                             // Only a stopped task hands on a round in progress (#1600).
                             round: round.filter(|_| !ok),
                             model_refused,
+                            quota_refused: quota.is_some_and(|quota| quota.refused),
                         }),
                     );
                 }
@@ -1606,10 +1576,15 @@ async fn run_connection(
                     folders,
                     housekeeping,
                     queue,
+                    quota,
                 } => {
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
                     {
+                        // Its hourly quota for this agent (#2205).
+                        if let Some(quota) = &quota {
+                            inner.quota_reported(peer_id, quota);
+                        }
                         // An agent that reports its folders' tasks always does (#1286).
                         if folders.is_some() && handle.folders != folders {
                             handle.folders = folders;
@@ -1630,6 +1605,7 @@ async fn run_connection(
                             queue_limit,
                             room,
                             machine_withheld,
+                            quota: None,
                         });
                         let machine = machine.and_then(|mut report| {
                             report.id = machine_id(&report.id)?;
@@ -1880,6 +1856,68 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         usage: None,
         round: None,
         model_refused: None,
+        quota: None,
+    }
+}
+
+impl Inner {
+    /// What this agent answers `peer`'s task `task_id` with once it served it, from what
+    /// [`Inner::serve_task`] gave: its result, and where `peer`'s hourly quota here stands,
+    /// marked as what refused it when it did (#2205).
+    pub(super) fn task_answer(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        result: Result<Served>,
+        refused: bool,
+        machine_stop: Option<String>,
+        moved: Option<crate::pulls::MovedRound>,
+    ) -> Message {
+        let quota = self.answer_quota(peer, result.as_ref().err());
+        match result {
+            Ok(served) => Message::TaskResult {
+                task_id,
+                ok: served.ok,
+                output: served.output,
+                evidence: Some(Box::new(served.evidence)),
+                patch: served.patch,
+                refused: false,
+                stopped: served.stopped,
+                model: served.model,
+                usage: served.usage,
+                round: None,
+                model_refused: None,
+                quota,
+            },
+            Err(e) => {
+                // Its provider refused the model at session start (#1963): the task never ran,
+                // and its requester learns which model.
+                let model_refused = e
+                    .downcast_ref::<crate::model_refusals::ModelRefused>()
+                    .cloned()
+                    .map(crate::model_refusals::ModelRefused::cleaned);
+                Message::TaskResult {
+                    task_id,
+                    ok: false,
+                    output: crate::redact::redact(&format!("{e:#}")).0,
+                    evidence: None,
+                    patch: None,
+                    refused: refused || model_refused.is_some(),
+                    stopped: machine_stop.or_else(|| {
+                        e.downcast_ref::<crate::github::PushRefused>().map(|e| {
+                            format!("GitHub refused the push ({}) after retries", e.reason)
+                        })
+                    }),
+                    model: None,
+                    usage: None,
+                    // A round in progress its requester stopped to move the step goes with it
+                    // (#1600).
+                    round: moved.map(Box::new),
+                    model_refused,
+                    quota,
+                }
+            }
+        }
     }
 }
 
@@ -2319,6 +2357,7 @@ pub(super) mod tests {
                     usage: None,
                     round: None,
                     model_refused: None,
+                    quota: None,
                 },
             );
         }
@@ -2427,6 +2466,7 @@ pub(super) mod tests {
                 usage: None,
                 round: None,
                 model_refused: None,
+                quota: None,
             }
         };
         inner.finish_serving((peer, 1), pull.clone(), result(1, followed));

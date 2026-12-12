@@ -548,7 +548,9 @@ the default profiles.
 
 A connected repository uses a gh auth account, or a token kept only in the OS credential
 store, and its account must reach the repository before it is kept or used; see
-[Repository accounts](docs/repository-accounts.md). A repository on Azure Repos uses an
+[Repository accounts](docs/repository-accounts.md). **Settings › GitHub and the tracker ›
+Repository accounts** and **Repository trackers** show each repository's account and tracker,
+and change them. A repository on Azure Repos uses an
 `az login` account or an Azure DevOps token, and its pull request steps, review rounds and the
 boss's merges go through the Azure CLI; the boss merges only once the pull request's blocking
 branch policies pass, and its build validations are its CI. See
@@ -1170,11 +1172,59 @@ Agents connect with [iroh](https://iroh.computer):
   the [key exchange](#rotating-and-revoking-keys) can move an entry to the key its old key
   names, or drop it.
 - **Delegation rights:** a peer may make your agent run LLM tasks (on your accounts) only if
-  you allowed it with `--delegate`, and at most `--tasks-per-hour` (default 20, or 5 for
-  [another person's peer](#another-persons-peers)) per hour, within the
-  [caps](#peer-usage) you set it per day and per month.
+  you allowed it with `--delegate`, and at most `--tasks-per-hour` in any hour
+  ([the hourly limit](#hourly-limit): by default 60 for [one of your own
+  peers](#your-own-peers), 5 for [another person's peer](#another-persons-peers)), within
+  the [caps](#peer-usage) you set it per day and per month.
 - **Discovery:** connected agents share each other's addresses; an agent auto-dials every
   allowlisted peer at startup and every 30 seconds, so the mesh reforms after restarts.
+
+<a id="hourly-limit"></a>**The hourly limit.** Your agent runs at most `--tasks-per-hour` of
+a peer's tasks in any hour: it counts the tasks it admitted from the peer in the last hour,
+and each frees its place an hour after it was admitted. Unless you name the limit when you
+allow the peer (`peers allow ... --tasks-per-hour N`, or **Change…** in the web UI's
+Allowlist), it gets:
+
+| Peer | Tasks an hour |
+| --- | --- |
+| Marked as [one of your own](#your-own-peers) (`peers allow ... --own`), and the entries `proofkin join` and [digital workers](#digital-workers) make | 60 |
+| [Another person's](#another-persons-peers) (`--other-person`) | 5 |
+| Neither | 20 |
+
+- **A pull request step counts once.** Its CI-fix, review and conflict rounds count as the
+  step's one task: a round of a step your agent admitted in the last hour, on the step's
+  branch, neither counts again nor is refused at the limit. A new step's task counts, as does
+  the same step in another run or on another branch, which is another pull request.
+- **The peer knows where it stands.** With its load and in its answer to each task, admitted
+  or refused, your agent tells the peer its limit, how many of its tasks it admitted in the
+  last hour, when the next one leaves the hour and which of them were pull request steps. A
+  refusal for the limit
+  (`w1 refused the task: boss reached its limit of 20 tasks per hour`) is marked apart from
+  other refusals. A boss uses this to [send no plan step a member would
+  refuse](#plan-hourly-limit).
+- **A change applies while the agent runs.** When the profile's agent is running,
+  `peers allow` asks it to take the peer's new entry. It applies the new limit and grants
+  from the peer's next task (the tasks it admitted in the last hour still count), tells a
+  connected peer its new limit at once, and the command says *The running agent applies it
+  from bob's next task, and tells bob its hourly limit now.* An agent that can't take it,
+  such as one on an older release, leaves the change for its restart, and the command says
+  *The running agent couldn't take it now (…): the change waits for the agent's restart.*
+  Restart the agent to apply it then. A change in the web UI applies at once.
+- **After the upgrade.** Once, when the agent first loads its allowlist, each peer marked as
+  your own whose limit was the old default of 20 gets 60. Another limit you chose stays. If
+  you had chosen 20 for one of your own peers, set it again with
+  `peers allow ... --tasks-per-hour 20`.
+
+`lib::trust::own_peers_get_sixty_tasks_an_hour_by_default_and_a_chosen_limit_stays` checks
+the defaults and the one-time raise (claim HOURLY-QUOTA-OWN-DEFAULT),
+`lib::agent::quota::a_pull_request_steps_rounds_count_once_in_the_hourly_window` that a
+step's rounds count once (claim HOURLY-QUOTA-ROUNDS-ONCE),
+`lib::agent::quota::a_pull_request_task_on_another_branch_counts_as_a_new_task` that a task
+of the step on another branch counts (claim HOURLY-QUOTA-ROUNDS-BRANCH),
+`lib::agent::quota::answers_report_the_hourly_quota_and_mark_a_refusal_for_it` what the peer
+is told (claim HOURLY-QUOTA-REPORT), and
+`lib::agent::quota::a_running_agent_takes_a_changed_quota_from_the_saved_allowlist` that a
+running agent takes a changed limit (claim HOURLY-QUOTA-LIVE-ALLOWLIST).
 
 <a id="peer-usage"></a>**What peers' tasks use of your accounts.** A peer that may delegate
 runs its tasks on your model accounts. Your agent records, per peer and day (this machine's
@@ -1480,7 +1530,7 @@ with `/ticket`.
 | Peers command | Description |
 | --- | --- |
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
-| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the login its owner says it has: it is shown, and flagged when it disagrees with the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask the proven account to review. Without it a login set before is kept |
+| `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--own\|--not-own] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--own` marks it as [one of your own](#your-own-peers), `--not-own` takes that mark back. `--tasks-per-hour` is its [hourly limit](#hourly-limit): 60 by default for one marked as your own, 5 for another person's, 20 otherwise. A running agent takes the change from the peer's next task, or the command says it waits for the agent's restart. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the login its owner says it has: it is shown, and flagged when it disagrees with the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); [pull request steps](#pull-request-steps-opening-the-pull-request-from-the-plan) ask the proven account to review. Without it a login set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share checks <name> --detect [--try] [--yes]`, `share checks <name> --try`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](#evidence-driven-development-with-agents)), the checks their pull requests' CI also runs, the checks their files propose, and trying checks once on the default branch ([Proposed checks](#proposed-checks-and-try-checks)) |
 | `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
 | `proofkin share approve-auto [allowed\|forbidden] --profile P` | Allow or forbid this profile's automatic approvals (`--approve auto`), or show whether they are allowed and what forbids them. `forbidden` turns every `auto` into `ask`. An enterprise forbids them with `PROOFKIN_APPROVE_AUTO=forbidden` or a managed settings file ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)) |
@@ -1788,12 +1838,12 @@ Mark a peer that is another person's machine, not one of yours, with `--other-pe
 (`proofkin peers allow <ticket> --profile P --delegate --other-person`), or tick **This is
 another person's machine** when you add or change it in the web UI's Allowlist. A new entry
 for another person's peer starts with least privilege. Your own peers keep the defaults
-they always had:
+they always had, but for a higher [hourly limit](#hourly-limit):
 
 | | Your own peer | Another person's peer |
 | --- | --- | --- |
 | Access of its tasks (`--access`) | `read-only` | `workspace-write`: may edit files, not run shell commands |
-| Tasks an hour (`--tasks-per-hour`) | 20 | 5 |
+| Tasks an hour (`--tasks-per-hour`) | 60 when marked as yours (`--own`), else 20 | 5 |
 | Upgrades (`peers upgrades`) | off | off |
 | Availability and limits (`peers control`) | off | off |
 | This machine's readings (`peers machine-readings`) | sent | not sent: only free task slots and whether there's room |
@@ -2180,7 +2230,8 @@ Every call to [Work IQ](docs/work-iq.md) (Microsoft 365 work context), whether i
 failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool, purpose (a
 step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
 chat question (`chat-ask`), a chat answer's card (`chat-action`: the read of its item, or its
-change), a sign-off's `notice`, with its run and step when it has them, or the `stand-in`),
+change), a sign-off's `notice`, with its run and step when it has them, the `stand-in`, or
+the [Inbox](docs/inbox.md)'s `inbox`),
 audience (`local` or the peer's name), the query's SHA-256 and length (never its text; for a
 change, its path's), outcome (`ok`, `refused`, or the error's class), the counts of results
 and withheld results and the sensitivity labels seen when known, the request and correlation
@@ -2192,8 +2243,8 @@ A write error only warns.
 Calls are limited to 200 a day (the local date) and 25 per run. A call over a budget is not
 sent: it fails saying which budget is used up and how to raise it, and is recorded as
 `refused` (refused calls don't count). Use comes from the log. The stand-in's calls (purpose
-`stand-in`, like its reads of your automatic replies) have their own budget of 600 a day
-instead, and `workiq usage` leaves them out.
+`stand-in`, like its reads of your automatic replies) and the Inbox's (purpose `inbox`) have
+their own budget of 600 a day instead, and `workiq usage` leaves them out.
 
 ```text
 > proofkin workiq usage --profile alice
@@ -2525,7 +2576,44 @@ report after api,tests @helper Write a one-paragraph status report
   refuse it (*any is built in: every peer on your allowlist*). A squad named `any` in a
   `squads.json` from before keeps working as written; the plan check warns that it hides
   the built-in one, so remove it (`proofkin squad remove any`) to use `#any`.
-- If a squad member turns a step down (it is over your hourly limit, or stopping) or goes
+- <a id="plan-hourly-limit"></a>**Members' hourly limits.** A member runs at most its
+  [hourly limit](#hourly-limit) of the boss's tasks in any hour. The boss keeps each
+  member's limit, and how many of its tasks the member admitted in the last hour, from the
+  member's reports, and between reports counts the tasks it sends there that the member
+  doesn't refuse, a pull request step's CI-fix, review and conflict rounds once, as the
+  member does. It sends no member a step the member would refuse for its limit:
+  - A squad step (`#any` included) goes to a member with room, as it skips one with no free
+    slot, and its card names the member it skipped and when that member frees a task (*on
+    w2: w1 skipped: it reached its hourly limit (20 tasks): it frees one at 23:41*). While
+    every member that could run it is at its limit, it waits at the boss (*waiting for an
+    hourly limit on #devboxes: w1's hourly limit (20 tasks): it frees one at 23:41; w2's
+    hourly limit (5 tasks): it frees one at 23:50*).
+  - A step pinned to a peer, or a pull request step that needs the member holding its
+    branch, waits at the boss for that member, its card saying when the member frees a task
+    (*waiting for w1's hourly limit (20 tasks): it frees one at 23:41*). It starts once a task
+    leaves the member's hour, and steps waiting this way start in the same order as when a
+    slot frees. A pinned step with `or #squad` still moves to its squad after its
+    `move-after=` minutes. A round of a pull request step the member counted already isn't
+    held back, even after the boss restarted, as the member's reports name those steps. A
+    member that restarted counts none of the boss's tasks from before, and the boss counts as
+    it reports.
+  - A refusal for the limit that still comes, say because its owner lowered it, or from a
+    member on an older release that doesn't report it, is handled the same way: the step
+    neither fails nor uses an attempt, and goes back to placement, which now knows the limit
+    from the refusal.
+
+  `lib::plan::placement::a_squad_step_skips_a_member_at_its_hourly_limit_and_a_pinned_step_waits_for_it`,
+  `lib::plan::placement::a_pull_request_step_waits_for_its_branch_holders_hourly_limit` and
+  `lib::plan::running::a_step_pinned_to_a_member_at_its_hourly_limit_waits_and_runs_when_it_frees`
+  check the placement (claim HOURLY-QUOTA-PLACEMENT),
+  `lib::agent::member_quotas::the_boss_counts_its_tasks_between_reports_and_a_counted_rounds_step_isnt_held_back`
+  and `lib::agent::member_quotas::a_restarted_member_or_boss_holds_back_no_step_the_member_would_take`
+  the counting (claim HOURLY-QUOTA-BOSS-KNOWS), and
+  `lib::plan::running::a_quota_refusal_makes_a_step_wait_instead_of_failing` and
+  `lib::agent::member_quotas::a_quota_refusal_gives_the_boss_the_quota_even_from_an_older_member`
+  a refusal (claim HOURLY-QUOTA-REFUSAL-WAITS).
+- If a squad member turns a step down (your tasks reached a [cap](#peer-usage) there, or it
+  is stopping) or goes
   away for good, the step moves to another member that can take it, and its task says
   **moved here** and why. A step on a named `@peer` fails instead. When a member went away
   on purpose and no other can take the step, it waits at the boss for one
@@ -4227,7 +4315,9 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   A plan step pinned to a peer whose queue is full doesn't fail: it waits at the boss
   ("waiting: worker's queue is full, 10 of 10") and goes when the queue has room. A squad
   step never goes to a member whose queue is full ("on w2: w1 skipped: its queue is full,
-  10 of 10"), and waits at the boss while every member's is.
+  10 of 10"), and waits at the boss while every member's is. The same goes for a member at
+  its [hourly limit](#plan-hourly-limit) for the boss ("waiting for w1's hourly limit (20
+  tasks): it frees one at 23:41").
 - **Working**: "the model is working", "attempt 2 of 3: the model is working, told what
   failed (fmt)", "attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed",
   "attempt 2 of 3: the model is working, going on from where its last run stopped",
@@ -5647,7 +5737,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 
 | Plan option (before claims and steps) | What it does |
 | --- | --- |
-| `tracker: owner/repo` or `tracker: ado:organization/project` | Sets the run's [tracking repository](#tracked-work) on the profile's GitHub host, even without a tracker link, or the Azure DevOps project whose [Azure Boards](docs/azure-devops.md#azure-boards) track it. |
+| `tracker: owner/repo`, `tracker: host/owner/repo` or `tracker: ado:organization/project` | Sets the run's [tracking repository](#tracked-work), on the profile's GitHub host or on the host it names (such as a GHE.com one), even without a tracker link, or the Azure DevOps project whose [Azure Boards](docs/azure-devops.md#azure-boards) track it. It maps nothing: the [privacy guard](#the-trackers-privacy-guard) still checks it. |
 | `track: #N`, `track: owner/repo#N`, `track: ado:organization/project#N`, `track: title` or `track: off` | Works on an existing issue, or an existing [Azure Boards work item](docs/azure-devops.md#a-work-item-you-name) (its Tasks go under it), creates a new run issue with a title, or turns off [tracking on GitHub](#tracked-work). |
 | `project: name` | Puts the plan in a [project of several repositories](#projects-an-app-of-several-repositories): its run is tracked in the project's tracker unless `tracker:`, `track: owner/repo#N` or `track: ado:organization/project#N` names another, and its pull requests merge in the project's order. |
 | `retro: off` | Skips the [retrospective](#plans-learn-from-their-runs) for this run. |
@@ -5706,7 +5796,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)), or the time its member runs its checks after its model, which keep their own limits ([check time and timeouts](docs/check-time.md)). A timeout while it merges, or while it runs its checks, runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
-| `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
+| `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot, its [hourly limit](#plan-hourly-limit) or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
 | `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
 
 <a id="checks-that-fail-without-the-change"></a>
@@ -7032,11 +7122,159 @@ request's record is published; other records in the clone stay local.
 
 <a id="tracked-work"></a>
 
-**Tracked work: issues and a GitHub Project.** A run can be tracked in any repository on
-your profile's GitHub host. Set `tracker: owner/repo` in the plan, or use
+**Tracked work: issues and a GitHub Project.** A run can be tracked in a GitHub repository's
+issues on any host you have an account on, such as github.com or a GHE.com host. Set
+`tracker: owner/repo` in the plan (`tracker: host/owner/repo` for a repository on another host
+than your profile's GitHub host, such as `tracker: corp.ghe.com/acme/tracking`), or use
 `track: owner/repo#N` to work on an issue in that repository. You don't need a dedicated
 tracker repository or a tracker link. Link a tracker if you want its repository to be
-used by default. With no link and no repository named for the run, it stays untracked.
+used by default, and map your repositories to trackers of their own (below). A run nothing
+tracks stays untracked.
+
+<a id="trackers-mapped-to-repositories"></a>
+
+**Trackers mapped to repositories (#2197).** A tracker is defined once: a GitHub repository's
+issues on any host you have an account on, with a GitHub Project's board there if you give one,
+or an Azure DevOps project's Azure Boards. Each repository you linked or connected maps to
+exactly one tracker, with `proofkin tracker link <tracker> --repo <repository>`:
+
+- `own` (one to one): its own issues, on its host, with its account. A repository on Azure
+  Repos: its project's Azure Boards;
+- a shared tracker (one to many): a GitHub repository's issues that several repositories map
+  to, such as one repository and board on a GHE.com host for all your work repositories there;
+- `ado:<organization>/<project>`: that Azure DevOps project's Azure Boards;
+- `off`: its runs aren't tracked.
+
+```powershell
+proofkin tracker link own --repo corp.ghe.com/acme/app --profile boss
+proofkin tracker link corp.ghe.com/acme/tracking --project acme/3 --account bob --repo app --profile boss
+proofkin tracker link ado:acme/shop --repo https://dev.azure.com/acme/shop/_git/web --profile boss
+proofkin tracker link off --repo acme/scratch --profile boss
+proofkin tracker list --profile boss
+```
+
+`--repo` takes a linked repository's folder (`app`), `host/owner/repo` (`owner/repo` is on the
+profile's GitHub host) or an Azure Repos URL. The tracker is `own`, `off`, `owner/repo`,
+`host/owner/repo` (or its URL) or `ado:<organization>/<project>`. `--project` gives a GitHub
+tracker its board, for every repository mapped to it. `--account <login>` first connects the
+tracker's repository to that gh auth login on its host, checked as
+[Connect](docs/connect-repository.md) checks it. `--for`, `--work-item-type` and
+`--plan-details` are for the profile's tracker link only. The mappings are kept in the
+profile's `trackers.json`, which holds no secrets; a tracker no repository maps to any more is
+forgotten. `proofkin tracker list` prints each tracker, the profile's links among them, with
+its board, the account it acts as and the repositories mapped to it, then each repository with
+its tracker (`none` when nothing tracks its runs, *no mapping of its own* when the profile's
+link tracks them) and its account. **Settings › GitHub and the tracker** shows and changes the
+same (below).
+
+**Which tracker tracks a run.** The first of these that applies, in order:
+
+1. The tracker the plan names: `tracker:` (`owner/repo`, `host/owner/repo` or
+   `ado:<organization>/<project>`), or `track: owner/repo#N` or
+   `track: ado:<organization>/<project>#N`. `track: off` tracks nothing.
+2. Its project's tracker, for a plan with `project:`.
+3. The tracker the repository the run works in maps to: its own issues, a shared tracker,
+   Azure Boards, or nothing for `off`. The run works in a repository when all its work folders
+   that report one report the same; a run whose folders report several works in no one
+   repository and goes on to rule 4. A folder whose members are all offline reports the
+   repository the profile recorded for it, if any (see
+   [the privacy guard](#the-trackers-privacy-guard)).
+4. The profile's tracker link (the tasks tracker first for `kind: task`), for a run that works
+   in no one repository, or in one on the link's host that has no mapping of its own. A link to
+   Azure Boards tracks runs in repositories on Azure Repos.
+
+So a repository on another host than the linked tracker's, with no mapping of its own, isn't
+tracked: map it (`own`, for one) to track its runs. The existing tracker link keeps tracking
+what it tracked before: the runs of the repositories on its host with no mapping of their own,
+such as every repository on github.com for a link there, and the runs that work in no one
+repository.
+
+**Who a tracker acts as.** Each GitHub tracker acts with the account mapped to its repository
+on its host: the account that repository was connected to (`proofkin repo connect`, Settings'
+**Change**, or `tracker link --account`), else, on the profile's GitHub host, the profile's
+GitHub account. With two accounts on one host, each repository's tracker uses its own. A
+tracker on another host whose repository has no account there isn't used: the run goes on
+untracked, and the error says to connect its repository or map it with `--account`. The run's
+issue and its step issues are made by that account and assigned to it, and it posts their
+comments. Azure Boards act with the account of a repository you connected in that project.
+
+<a id="the-trackers-privacy-guard"></a>
+
+**The privacy guard.** A run is never tracked where more people can read it than can read each
+repository it works in, nor on another host than a repository's unless you mapped that
+repository to that tracker. Who can read is GitHub's visibility of the tracker's repository and
+of each repository (for Azure Boards, the Azure DevOps project's: *organization* counts as
+internal): a public tracker is read by more people than an internal one, an internal one by
+more than a private one. So a public tracker is refused for a private or internal repository,
+and an internal one for a private repository; a private tracker, or the repository's own
+issues, pass. A plan's `tracker:`, `project:` or `track:` maps nothing, and the profile's
+tracker link has no exception. It holds for every plan kind, and for all a run writes: its
+issue, its step issues and their comments, its plan record, and the issues its plan names for
+its steps (`issue=owner/repo#N`). So do the [performance fixes](#performance-tests-perf) you
+file from a run once it ended: they go where the run is tracked, and the guard reads who can
+read again first, refusing them with the error and fixes it would refuse the run with.
+
+- **The plan check** says each problem as an error, with its fixes: track the repository in its
+  own issues (`proofkin tracker link own --repo <repository>`), map it to a tracker
+  (`proofkin tracker link <tracker> --repo <repository>`), or **Don't track this run**, which
+  adds `track: off`. In the web UI's composer, plan editor and Develop, the error also offers
+  **Change its tracker in Settings**, which opens **Repository trackers**. For example, for a
+  plan whose `tracker: alice/tracker` names the profile's host for a repository on a GHE.com
+  host:
+
+  ```text
+  corp.ghe.com/acme/app is on corp.ghe.com, but this run would be tracked in github.com/alice/tracker on github.com, which the repository isn't mapped to. Track it in its own issues (proofkin tracker link own --repo corp.ghe.com/acme/app), map it to a tracker (proofkin tracker link <tracker> --repo corp.ghe.com/acme/app), or add track: off
+  ```
+
+  A plan that names no tracker, for that repository with no mapping of its own, isn't tracked,
+  and the check says so with the same fixes:
+
+  ```text
+  corp.ghe.com/acme/app is on corp.ghe.com, and the profile's tracker github.com/alice/tracker is on github.com, which tracks only the repositories on its host that have no tracker of their own: this run isn't tracked. Track it in its own issues (proofkin tracker link own --repo corp.ghe.com/acme/app), map it to a tracker (proofkin tracker link <tracker> --repo corp.ghe.com/acme/app), or add track: off
+  ```
+
+- **When the run starts**, resumes a stopped run, or goes on after a restart, the guard reads
+  who can read the tracker and the repositories again, so a tracker made public after the
+  check is refused then. A run it refuses doesn't run: its steps are cancelled by *the
+  tracker's privacy guard*, and the feed says *The run was refused: …*. This holds however the
+  run starts: from the web UI, the command line, a schedule or a lead session. When who can
+  read the tracker can't be read then, the run goes on untracked and says why; when who can
+  read a repository can't be read, a tracker that isn't private is refused.
+- **A folder whose members are offline.** The repository a work folder is in is the one the
+  members that hold it report. When none of them is online (at night, say, or as a run goes on
+  after a restart), the guard checks the repository the profile recorded for that folder name:
+  among its linked repositories, its digital workers' (which
+  [Connect](docs/connect-repository.md) clones a repository on) and the copy Connect reads when
+  only your own peers have it. When none of those has it either, the folder's repository is
+  unknown, and the run is tracked only in a private tracker: anywhere else it goes on
+  untracked, as it starts, resumes or goes on after a restart, and the plan check says so as an
+  error, with **Don't track this run**; bringing a member that holds the folder online clears
+  it too. A folder an online member shares with no repository is in none, as before.
+- **Mapping** a repository to a tracker (`tracker link --repo`, or Settings' **Change**) is
+  refused when more people can read the tracker than the repository, when who can read the
+  tracker can't be read, or when who can read the repository can't be read and the tracker
+  isn't private. `own` and `off` need no check.
+- A run that works in no repository keeps the plan check's warning when a task's issues would
+  be public (see [A tracker for tasks](#a-tracker-for-tasks)).
+
+**In Settings.** **Settings › GitHub and the tracker** has a card for each part:
+
+- **GitHub**: the profile's GitHub account, the default for linking new repositories on its
+  host. A repository connected to no account is reached with it; each repository's own account
+  is under Repository accounts.
+- **Repository accounts**: your accounts per host (the GitHub CLI's logins, the tokens kept for
+  repositories, and the Azure CLI's account), side by side when one host has several, each with
+  the repositories mapped to it. Under them, each repository's one account with **Change**,
+  which checks the account reaches the repository again, as Connect does, and says why it
+  refuses one.
+- **Tracker**: the profile's tracker link, which tracks the runs of the repositories on its
+  host that have no tracker of their own.
+- **Repository trackers**: each tracker with the repositories mapped to it, and each
+  repository's tracker with **Change**: its own issues, a shared tracker, Azure Boards or off.
+  When the privacy guard refuses a change, the dialog says why, with **Track it in its own
+  issues** and **Don't track its runs**.
+
+See [Repository accounts](docs/repository-accounts.md#in-settings) for the cards and their API.
 
 **Tracked work in Azure Boards.** A run can be tracked in an Azure DevOps project's Azure
 Boards instead (#1891): set `tracker: ado:organization/project` in the plan, or use
@@ -7072,7 +7310,8 @@ external content
 
 If all work folders that report a repository name the same one on your GitHub host and
 it's different from the tracking repository, the plan check warns and offers to add
-`tracker: owner/repo`. Sign-offs, `@workiq` and team steps, and steps with no named folder
+`tracker: owner/repo`. A repository on another host, which the linked tracker doesn't track,
+gets the [privacy guard](#the-trackers-privacy-guard)'s error instead. Sign-offs, `@workiq` and team steps, and steps with no named folder
 are ignored. The check doesn't suggest a move for `track: off`, a plan that names its
 repository (`tracker:`, or `track: owner/repo#N`), or `kind: task`, which may belong in a
 private tracker. The fix preserves any existing
@@ -7082,8 +7321,9 @@ that repository before accepting the fix, because the issues will contain the pl
 
 When a run is tracked:
 
-- the run gets an **issue**, and each step a **sub-issue** of it, assigned to your GitHub
-  account. A step's issue is *blocked by* the issues of the steps it runs after;
+- the run gets an **issue**, and each step a **sub-issue** of it, assigned to the account the
+  tracker acts as (your GitHub account, or the account of the tracker's repository on its
+  host). A step's issue is *blocked by* the issues of the steps it runs after;
 - the plan's `about:` text is the run issue's **About** section (redacted, at most 6,000
   characters), before *What it must prove* and *Steps*, and its first line titles the
   issue unless `track:` gives a title. With `track: #N`, the text reaches that issue in the
@@ -7144,8 +7384,9 @@ When a run is tracked:
   issues have no label `task`: …*). Issues that were there already keep their own type
   and labels: one you name with `track:` or `issue=`, and a step's sub-issue an earlier
   run left. Without `kind:`, the issues get no label or type, and without `about:` the run's issue has no About section;
-- a run in a linked tracker repository uses that tracker's **board**, if set. A run in
-  another repository uses the main tracker's board if set, and no board otherwise.
+- a run in a linked tracker repository uses that tracker's **board**, if set, and a run in a
+  shared tracker mapped with `--project` that board. A run in another repository uses the main
+  tracker's board if set on the same host, and no board otherwise.
   On the board, each item says which agent does it (an `Agent` text field,
   added if the board has none), and its **Status** follows the run: *In progress* while the
   step runs, *In review* while its commit waits for a pull request (or a sign-off waits for
@@ -7194,6 +7435,8 @@ proofkin tracker add --open --closed --profile boss   # put the repository's exi
 proofkin tracker sync --profile boss     # close run issues whose pull requests have all merged
 ```
 
+<a id="a-tracker-for-tasks"></a>
+
 **A tracker for tasks.** To keep personal or business work out of a code repository,
 link a separate, private repository for `kind: task` plans:
 
@@ -7210,8 +7453,11 @@ check settle both trackers.
 
 Unless the plan names a repository, a `kind: task` plan uses the tasks tracker when
 linked, otherwise the main tracker. Other plans default to the main tracker. The plan
-check warns but doesn't stop a task plan tracked in a public repository. Name a private
-repository with `tracker: owner/repo`, link one for tasks, or add `track: off`.
+check warns but doesn't stop a task plan that works in no repository and is tracked in a
+public repository. Name a private
+repository with `tracker: owner/repo`, link one for tasks, or add `track: off`. A plan that
+works in a repository is held to the [privacy guard](#the-trackers-privacy-guard) instead,
+whatever its kind.
 A restarted or resumed run keeps the issues in its original repository even if that
 repository isn't linked.
 
@@ -8426,9 +8672,14 @@ proofkin playbook show perf --set peer=alice --set folder=shop --set service="th
 - what missed, and the model's analysis.
 
 Tick the analysis's fixes and choose **File issues**: each becomes an enhancement labeled
-`performance` on the profile's tracker. It says what is slow, the cause, where and the fix,
-and names the run, branch and commit it came from. A fix already filed links to its issue
-instead. The charts are SVG
+`performance` in the tracker the run is tracked in: the one its repository maps to, else the
+profile's tracker for a repository on its host. The
+[privacy guard](#the-trackers-privacy-guard) holds them as it holds the run: fixes from a
+private repository aren't filed in a public tracker, nor from a repository on another host
+than the tracker's unless you mapped it there, and the error says why, with its fixes. Nothing
+is filed about a run that isn't tracked, or is tracked in Azure Boards. Each issue says what
+is slow, the cause, where and the fix, and names the run, branch and commit it came from. A
+fix already filed links to its issue instead. The charts are SVG
 images with a text alternative and a title for each bar, so the table and the charts say
 the same thing. The section can be reached with the keyboard, follows the page's theme
 and keeps WCAG AA contrast in both. `GET /api/runs/{id}/perf` returns the reports, and
@@ -8471,7 +8722,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
@@ -8706,8 +8957,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   folders with edit or full access) to set or remove the folder's
   [team plan](#team-steps-handing-work-down-a-level), or have its model write one for each
   team step, approved by you first if you like.
-- **GitHub**: **Sign in to GitHub** with a GitHub CLI account; once signed in, **Change
-  account** next to "Signed in as …" switches to another one (the account in use is
+- **GitHub**: **Sign in to GitHub** with a GitHub CLI account; once signed in, the card shows it
+  as the **default account for new repositories** on its host (a repository connected to no
+  account is reached with it too; each repository's own account is under **Repository
+  accounts**, see [Trackers mapped to repositories](#trackers-mapped-to-repositories)), and
+  **Change account** next to it switches to another one (the account in use is
   preselected), or **Sign in another account** with a code entered on GitHub. The card
   says what each scope of the account's token is for, with **Grant access** when the
   tracker's board needs the `project` scope, and names the GitHub CLI's active account
@@ -8742,7 +8996,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   that on. (API: `GET` and `DELETE /api/workiq`, `POST /api/workiq/sign-in` with
   `{"account", "cli_path"}`, `POST /api/workiq/doctor`, and `PUT /api/workiq/budget` with
   `{"per_day", "per_run"}`.)
-- **Tracker**: link the repository (and project board) your plan runs are tracked on, see
+- **Tracker**: link the repository (and project board) your plan runs are tracked on, by
+  default for the repositories on its host that have no tracker of their own (**Repository
+  trackers**, beside it, maps a repository to another; see
+  [Trackers mapped to repositories](#trackers-mapped-to-repositories)), see
   the board's statuses or why it isn't updated (a missing scope with **Grant access**, and
   the commands to run in a terminal instead; anything else with the command that fixes
   it, to copy),
@@ -9869,7 +10126,9 @@ issue on the board, a one-row plan, a lead session, three
 [chat conversations](#chat-conversations): a question to a stand-in peer whose answer is still
 coming, a private chat, and an archived private chat; and the
 [stand-in](docs/stand-in.md)'s topic (its knowledge added before the agent starts), two mention
-names and three places it listens in.
+names and three places it listens in. Before it starts, it gets the
+Inbox's requests (two waiting, one graded and one ignored, all triaged) and the made-up
+repository connected with its Inbox settings, off, so nothing looks for more.
 
 It opens these screens and dialogs:
 
@@ -9881,7 +10140,9 @@ It opens these screens and dialogs:
   being edited in its card. The test agent has no Work IQ to propose or make them, so the
   page gets that conversation from routes of the check's own
   ([e2e/ux/chat-actions.mjs](e2e/ux/chat-actions.mjs)), in the shape the agent's API gives;
-- Tasks, the running plan's graph and table, and the one-row plan's graph;
+- Tasks, the Inbox panel (its ignored requests shown and a grade form open) and the
+  repository's Inbox settings, the running plan's graph and table, and the one-row plan's
+  graph;
 - Board items, every Settings section, and each tab of the Stand-in dialog: Where it listens
   with its Add a chat, team or channel section open, and Try it with a question's result, which
   a route of the check's own gives ([e2e/ux/standin.mjs](e2e/ux/standin.mjs)), as the test
@@ -12053,6 +12314,23 @@ nothing of the log goes to peers.
   the fields this version doesn't know (inside `topics`, `audience`, `escalation`, `limits`
   and `channels` too), so a later version's settings survive.
 
+## Inbox
+
+Preview ([#2192](https://github.com/mcbelton/proofkin/issues/2192)). The Inbox gathers what
+people ask you for in Teams, your mail, GitHub notifications and Azure Boards into requests.
+It triages each request, with Proofkin's rules first and then your stand-in's model, and lists
+them in the web UI's **Tasks** pane and with `proofkin inbox list`, those that need action
+first. **Nothing acts on a request yet**
+([#2188](https://github.com/mcbelton/proofkin/issues/2188) adds that): you can ignore it, have
+it triaged again, open it where it was asked, and grade its triage. It looks only while a
+connected repository is on for it (`proofkin inbox repo set <repo> --on`, or **Inbox
+settings** on the repository's row under **Settings › GitHub and the tracker**). When you set
+sign-off notices, it sends you a daily digest through them. Its requests stay on your machine,
+for you alone,
+no longer than the stand-in log's retention period. See [docs/inbox.md](docs/inbox.md) for
+its sources and budget, a repository's Inbox settings, triage and its grading, the commands,
+and its data table.
+
 ## Security model
 
 - The web UI link token expires when the agent stops. A tab exchanges it for its own
@@ -13191,7 +13469,7 @@ table covers install, sign-in and connection errors.
 | A button stays busy and then says **The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.** | The browser keeps 6 connections to the agent for all its tabs, and held the request back for a free one ([#2020](https://github.com/mcbelton/proofkin/issues/2020)). Each shown Proofkin tab holds one for its live updates (a hidden tab holds none), as do other pages open on the same address. Close tabs you don't need, then try again. |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
-| `reached its limit of N tasks per hour` | Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. |
+| `reached its limit of N tasks per hour` | Your agent sent the worker more tasks in the last hour than its owner allows you ([the hourly limit](#hourly-limit)). Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. A plan step refused this way doesn't fail: it waits for the worker's hour, or goes to a member with room ([members' hourly limits](#plan-hourly-limit)). |
 | `reached its cap of N tasks a day on <worker>'s accounts` | The worker's owner capped what your tasks may use of its accounts (tasks, tokens or premium requests, per day or month). Wait until the day or month the message names, or ask the owner to raise the cap (`proofkin peers caps <you> ...`). |
 | `GitHub's rate limit for <user>'s token is low` (or `ran out`) | The agent checks pull requests less often until the limit resets, then as before; nothing needs doing. If it happens often, fewer plans with pull requests at once, or another account for some of them, lower the calls ([GitHub's rate limits](#github-rate-limits)). |
 | `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |
@@ -13272,6 +13550,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/standin/sources.rs](src/standin/sources.rs), [src/knowledge/link_source.rs](src/knowledge/link_source.rs) and [src/ui/standin_sources.rs](src/ui/standin_sources.rs): a stand-in topic's sources (files, links and Microsoft 365 searches, each kept as a private knowledge base topic), their limits, refreshes and weekly refresh; fetching a link under its address, redirect, size and time rules; and their web UI API (`/api/standin/topics/{name}/sources`)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
+- [src/inbox.rs](src/inbox.rs) and [src/inbox/](src/inbox): the [Inbox](docs/inbox.md): its items and requests (`inbox/requests.json`, owner-only), each connected repository's Inbox settings, its sources with their checkpoints and budgets, triage and its grades, how requests show, and the daily digest; [src/main/inbox.rs](src/main/inbox.rs): `proofkin inbox`; [src/ui/inbox.rs](src/ui/inbox.rs) and [ui/inbox.js](ui/inbox.js): its API and the Inbox panel
 - [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

@@ -1,0 +1,514 @@
+//! What Settings shows of the owner's repositories (#2197), and its Change:
+//!
+//! - the owner's accounts, per host: the GitHub CLI's logins, the tokens kept for repositories,
+//!   and the Azure CLI's account, each with the repositories mapped to it in
+//!   `repo-accounts.json` (see [`crate::repo_account`]). Several accounts on one host are fine;
+//! - each repository with its one account and its tracker (see [`crate::tracker::list`]);
+//! - each tracker with the repositories mapped to it;
+//! - the profile's GitHub account, as the default for linking new repositories on its host. A
+//!   repository connected to no account is reached with it, but it isn't every repository's.
+//!
+//! Change sets a repository's account once it reaches the repository again, as Connect checks it
+//! ([`change_account`]), and its tracker as `proofkin tracker link <tracker> --repo` maps it,
+//! with the same privacy guard ([`crate::tracker::link_repo`]).
+
+use anyhow::Result;
+use serde::Serialize;
+
+use crate::gh_auth::GhAccount;
+use crate::profile::Profile;
+use crate::repo_account::{
+    AZURE_HOST, Cli, CredentialStore, Reach, RepoAccount, RepoAccounts, RepoHost, RepoRef,
+};
+use crate::tracker::ListedTracker;
+
+/// The profile's GitHub account: the default for linking new repositories on its host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DefaultAccount {
+    pub host: String,
+    pub user: String,
+}
+
+/// One of the owner's accounts on a host, and the repositories mapped to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Account {
+    /// `gh-auth`, `github-token`, `az-login` or `azure-token`.
+    pub kind: &'static str,
+    /// The gh or az login; for a token, the repository it is kept for.
+    pub login: String,
+    /// The account in words.
+    pub label: String,
+    /// Whether the GitHub CLI or the Azure CLI has it signed in on this computer now; none for a
+    /// token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<bool>,
+    /// Whether it is the profile's GitHub account, the default for new repositories on its host.
+    pub default: bool,
+    /// The repositories mapped to it (`host/owner/repo`).
+    pub repos: Vec<String>,
+}
+
+/// The owner's accounts on one host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostAccounts {
+    pub host: String,
+    /// `GitHub` or `Azure DevOps`.
+    pub service: &'static str,
+    pub accounts: Vec<Account>,
+}
+
+/// A repository, its one account and its tracker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoRow {
+    /// `host/owner/repo`.
+    pub repo: String,
+    pub host: String,
+    pub slug: String,
+    /// The folder it is linked as on this profile, if it is linked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The account mapped to it, as Change takes one; none when it is connected to none.
+    pub account: Option<RepoAccount>,
+    /// That account in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    /// Connected to none, it is reached with the profile's GitHub account, on its host.
+    pub by_default: bool,
+    /// Its tracker: `own`, `off`, `host/owner/repo`, `ado:…`, the profile's link it falls to
+    /// (`tracker`), or `none`.
+    pub tracker: String,
+    /// Whether that tracker is a mapping of its own.
+    pub tracker_mapped: bool,
+}
+
+/// What Settings shows of the owner's repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoSettings {
+    pub default: Option<DefaultAccount>,
+    pub hosts: Vec<HostAccounts>,
+    pub repos: Vec<RepoRow>,
+    pub trackers: Vec<ListedTracker>,
+}
+
+/// Whether the owner of `profile` connected a repository on Azure Repos: Settings asks the
+/// Azure CLI who is signed in only then.
+pub fn has_azure(profile: &Profile) -> Result<bool> {
+    let owner = profile.account_profile()?;
+    Ok(RepoAccounts::load(&owner.dir)?
+        .accounts
+        .iter()
+        .any(|c| c.repo.host_kind() == RepoHost::AzureRepos))
+}
+
+fn kind(account: &RepoAccount) -> &'static str {
+    match account {
+        RepoAccount::GhAuth { .. } => "gh-auth",
+        RepoAccount::GithubToken => "github-token",
+        RepoAccount::AzLogin { .. } => "az-login",
+        RepoAccount::AzureToken => "azure-token",
+    }
+}
+
+fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.slug.eq_ignore_ascii_case(&b.slug)
+}
+
+/// The accounts on each host, built up in the order they are met.
+#[derive(Default)]
+struct Hosts(Vec<HostAccounts>);
+
+impl Hosts {
+    /// The account `kind` `login` on `host`, added with `label` if it isn't there yet.
+    fn account(
+        &mut self,
+        host: &str,
+        kind: &'static str,
+        login: &str,
+        label: String,
+    ) -> &mut Account {
+        let at = match self
+            .0
+            .iter()
+            .position(|h| h.host.eq_ignore_ascii_case(host))
+        {
+            Some(at) => at,
+            None => {
+                self.0.push(HostAccounts {
+                    host: host.to_ascii_lowercase(),
+                    service: match RepoHost::of_host(host) {
+                        RepoHost::Github => "GitHub",
+                        RepoHost::AzureRepos => "Azure DevOps",
+                    },
+                    accounts: Vec::new(),
+                });
+                self.0.len() - 1
+            }
+        };
+        let accounts = &mut self.0[at].accounts;
+        let found = accounts
+            .iter()
+            .position(|a| a.kind == kind && a.login.eq_ignore_ascii_case(login));
+        let at = match found {
+            Some(at) => at,
+            None => {
+                accounts.push(Account {
+                    kind,
+                    login: login.to_owned(),
+                    label,
+                    signed_in: None,
+                    default: false,
+                    repos: Vec::new(),
+                });
+                accounts.len() - 1
+            }
+        };
+        &mut accounts[at]
+    }
+}
+
+/// What Settings shows of `profile`'s repositories, with `gh` the accounts the GitHub CLI has
+/// signed in and `az` the Azure CLI's user, if it is signed in.
+pub fn read(profile: &Profile, gh: &[GhAccount], az: Option<&str>) -> Result<RepoSettings> {
+    let owner = profile.account_profile()?;
+    let kept = RepoAccounts::load(&owner.dir)?;
+    let listed = crate::tracker::list(profile)?;
+    let linked = crate::github::RepoStore::load(&profile.repos_path())?.repos;
+    let default = profile
+        .github_account()
+        .map(|(host, user)| DefaultAccount { host, user });
+    let gh_signed_in = |host: &str, login: &str| {
+        gh.iter()
+            .any(|a| a.host.eq_ignore_ascii_case(host) && a.login.eq_ignore_ascii_case(login))
+    };
+
+    let mut hosts = Hosts::default();
+    if let Some(d) = &default {
+        let account = hosts.account(
+            &d.host,
+            "gh-auth",
+            &d.user,
+            format!("gh auth account {} on {}", d.user, d.host),
+        );
+        account.default = true;
+        account.signed_in = Some(gh_signed_in(&d.host, &d.user));
+    }
+    for a in gh {
+        let label = format!("gh auth account {} on {}", a.login, a.host);
+        hosts.account(&a.host, "gh-auth", &a.login, label).signed_in = Some(true);
+    }
+    if let Some(user) = az {
+        let label = format!("az login account {user}");
+        hosts.account(AZURE_HOST, "az-login", user, label).signed_in = Some(true);
+    }
+    for connected in &kept.accounts {
+        let repo = &connected.repo;
+        let label = connected.account.describe(repo);
+        let login = match &connected.account {
+            RepoAccount::GhAuth { user } | RepoAccount::AzLogin { user } => user.clone(),
+            RepoAccount::GithubToken | RepoAccount::AzureToken => repo.to_string(),
+        };
+        let account = hosts.account(&repo.host, kind(&connected.account), &login, label);
+        if account.signed_in.is_none() {
+            account.signed_in = match &connected.account {
+                RepoAccount::GhAuth { user } => Some(gh_signed_in(&repo.host, user)),
+                RepoAccount::AzLogin { user } => Some(az == Some(user.as_str())),
+                RepoAccount::GithubToken | RepoAccount::AzureToken => None,
+            };
+        }
+        account.repos.push(repo.to_string());
+    }
+
+    let repos = listed
+        .repos
+        .into_iter()
+        .map(|row| {
+            let (host, slug) = row.repo.split_once('/').unwrap_or((&row.repo, ""));
+            let repo = RepoRef {
+                host: host.to_owned(),
+                slug: slug.to_owned(),
+            };
+            let account = kept
+                .accounts
+                .iter()
+                .find(|c| same_repo(&c.repo, &repo))
+                .map(|c| c.account.clone());
+            let by_default = account.is_none()
+                && repo.host_kind() == RepoHost::Github
+                && default
+                    .as_ref()
+                    .is_some_and(|d| d.host.eq_ignore_ascii_case(&repo.host));
+            RepoRow {
+                folder: linked
+                    .iter()
+                    .find(|l| {
+                        l.host.eq_ignore_ascii_case(host) && l.slug.eq_ignore_ascii_case(slug)
+                    })
+                    .map(|l| l.name.clone()),
+                account_label: account.as_ref().map(|a| a.describe(&repo)),
+                account,
+                by_default,
+                host: repo.host,
+                slug: repo.slug,
+                repo: row.repo,
+                tracker: row.tracker,
+                tracker_mapped: row.mapped,
+            }
+        })
+        .collect();
+    Ok(RepoSettings {
+        default,
+        hosts: hosts.0,
+        repos,
+        trackers: listed.trackers,
+    })
+}
+
+/// Settings' Change of `repo`'s account (a linked repository's folder, `host/owner/repo`, or an
+/// Azure Repos URL): the account must reach the repository again, as Connect checks it, with
+/// `token` for a token account. One that can't is refused, saying why, and the repository keeps
+/// the account it had. Kept in the `repo-accounts.json` of `profile`'s owner.
+pub async fn change_account(
+    profile: &Profile,
+    repo: &str,
+    account: RepoAccount,
+    token: Option<&str>,
+    store: &dyn CredentialStore,
+    cli: &Cli,
+) -> Result<(RepoRef, Reach)> {
+    let owner = profile.account_profile()?;
+    let default_host = profile.github_account().map_or_else(
+        || crate::github::default_host().to_owned(),
+        |(host, _)| host,
+    );
+    let repo = crate::tracker::parse_repository(profile, repo, &default_host)?;
+    let reach = crate::repo_account::connect(&owner.dir, &repo, account, token, store, cli).await?;
+    Ok((repo, reach))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::profile::GithubAuth;
+    use crate::repo_account::Connected;
+    use crate::tracker::{RepoTrackers, TrackerRef};
+
+    /// A profile signed in to github.com as alice.
+    fn profile(dir: &Path) -> Profile {
+        let mut profile = Profile::open_in(dir, "boss").unwrap();
+        profile.config.github = Some(GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        profile
+    }
+
+    fn repo(host: &str, slug: &str) -> RepoRef {
+        RepoRef {
+            host: host.into(),
+            slug: slug.into(),
+        }
+    }
+
+    fn connect(profile: &Profile, repo: RepoRef, account: RepoAccount) {
+        let mut accounts = RepoAccounts::load(&profile.dir).unwrap();
+        accounts.accounts.push(Connected { repo, account });
+        crate::store::write_atomic(
+            &RepoAccounts::path(&profile.dir),
+            &serde_json::to_vec_pretty(&accounts).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn gh_account(host: &str, login: &str) -> GhAccount {
+        GhAccount {
+            login: login.into(),
+            host: host.into(),
+            active: false,
+            scopes: Vec::new(),
+        }
+    }
+
+    fn account<'a>(settings: &'a RepoSettings, host: &str, login: &str) -> &'a Account {
+        settings
+            .hosts
+            .iter()
+            .find(|h| h.host == host)
+            .and_then(|h| h.accounts.iter().find(|a| a.login == login))
+            .unwrap_or_else(|| panic!("no account {login} on {host}: {settings:#?}"))
+    }
+
+    fn row<'a>(settings: &'a RepoSettings, name: &str) -> &'a RepoRow {
+        settings
+            .repos
+            .iter()
+            .find(|r| r.repo == name)
+            .unwrap_or_else(|| panic!("no repository {name}: {settings:#?}"))
+    }
+
+    /// A store that is never written to: no change here keeps a token.
+    struct NoStore;
+
+    impl CredentialStore for NoStore {
+        fn get(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn set(&self, key: &str, _: &str) -> Result<()> {
+            panic!("nothing should be kept for {key}")
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            panic!("nothing should be deleted for {key}")
+        }
+    }
+
+    /// The tests' fake gh (`tests/fixtures/repo_account_gh.cjs`), which has signed in
+    /// `signed_in` (`{host: {login: token}}`).
+    fn fake_gh(dir: &Path, signed_in: Value) -> Cli {
+        std::fs::write(dir.join("signed-in.json"), signed_in.to_string()).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("repo_account_gh.cjs");
+        Cli::with_program(
+            "node",
+            vec![
+                script.display().to_string(),
+                dir.join("gh.log").display().to_string(),
+            ],
+        )
+    }
+
+    #[test]
+    fn one_account_mapped_to_two_repositories_shows_both_under_it_and_the_default_only_for_new_ones()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir.path().join("profiles"));
+        let bob = RepoAccount::GhAuth { user: "bob".into() };
+        connect(&profile, repo("github.com", "octo/app"), bob.clone());
+        connect(&profile, repo("github.com", "octo/site"), bob.clone());
+        // A repository mapped to a tracker but connected to no account.
+        RepoTrackers::update(&profile, |trackers| {
+            trackers.map(repo("github.com", "octo/scratch"), TrackerRef::Off, None);
+            Ok(())
+        })
+        .unwrap();
+        let gh = [
+            gh_account("github.com", "alice"),
+            gh_account("github.com", "bob"),
+        ];
+
+        let settings = read(&profile, &gh, None).unwrap();
+        assert_eq!(
+            settings.default,
+            Some(DefaultAccount {
+                host: "github.com".into(),
+                user: "alice".into()
+            })
+        );
+        assert_eq!(settings.hosts.len(), 1, "{settings:#?}");
+        let shared = account(&settings, "github.com", "bob");
+        assert_eq!(
+            shared.repos,
+            ["github.com/octo/app", "github.com/octo/site"]
+        );
+        assert_eq!((shared.kind, shared.signed_in), ("gh-auth", Some(true)));
+        assert!(!shared.default);
+        // The profile's account is the default for new repositories, not every repository's.
+        let alice = account(&settings, "github.com", "alice");
+        assert!(alice.default);
+        assert!(alice.repos.is_empty(), "{alice:?}");
+
+        for name in ["github.com/octo/app", "github.com/octo/site"] {
+            let r = row(&settings, name);
+            assert_eq!(r.account.as_ref(), Some(&bob), "{name}");
+            assert_eq!(
+                r.account_label.as_deref(),
+                Some("gh auth account bob on github.com")
+            );
+            assert!(!r.by_default);
+        }
+        let scratch = row(&settings, "github.com/octo/scratch");
+        assert_eq!(scratch.account, None);
+        assert!(scratch.by_default, "reached with the default account");
+        assert_eq!(
+            (scratch.tracker.as_str(), scratch.tracker_mapped),
+            ("off", true)
+        );
+
+        let wire = serde_json::to_value(&settings).unwrap();
+        let app = wire["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["repo"] == "github.com/octo/app")
+            .unwrap();
+        assert_eq!(
+            app["account"],
+            json!({ "kind": "gh-auth", "user": "bob" }),
+            "the account as Change takes it"
+        );
+    }
+
+    #[tokio::test]
+    async fn change_is_refused_for_an_account_without_access_and_keeps_the_one_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir.path().join("profiles"));
+        let gh = fake_gh(
+            dir.path(),
+            json!({ "github.com": { "octo": "gh-octo-token", "mallory": "gh-mallory-token" } }),
+        );
+        let octo = RepoAccount::GhAuth {
+            user: "octo".into(),
+        };
+        let (app, reach) = change_account(&profile, "octo/app", octo.clone(), None, &NoStore, &gh)
+            .await
+            .unwrap();
+        assert_eq!(app, repo("github.com", "octo/app"));
+        assert_eq!(reach.permission, crate::repo_access::RepoPermission::Write);
+
+        // GitHub refuses mallory's token for the repository.
+        let mallory = RepoAccount::GhAuth {
+            user: "mallory".into(),
+        };
+        let err = change_account(&profile, "octo/app", mallory, None, &NoStore, &gh)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("GitHub refused gh auth account mallory on github.com")
+                && err.contains("its token is wrong, expired or revoked"),
+            "{err}"
+        );
+        // gh hasn't signed carol in.
+        let carol = RepoAccount::GhAuth {
+            user: "carol".into(),
+        };
+        let err = change_account(&profile, "github.com/octo/app", carol, None, &NoStore, &gh)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("gh has no token for carol on github.com")
+                && err.contains("gh auth login --hostname github.com"),
+            "{err}"
+        );
+        // An account that can't see the repository at all.
+        let err = change_account(&profile, "octo/other", octo.clone(), None, &NoStore, &gh)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("can't see github.com/octo/other"), "{err}");
+
+        let kept = RepoAccounts::load(&profile.dir).unwrap();
+        assert_eq!(kept.accounts.len(), 1, "{kept:?}");
+        assert_eq!(kept.get(&app), Some(&octo), "it keeps the account it had");
+        let settings = read(&profile, &[], None).unwrap();
+        assert_eq!(row(&settings, "github.com/octo/app").account, Some(octo));
+    }
+}

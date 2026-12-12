@@ -7,7 +7,8 @@
 //!
 //! The log is also where usage comes from: a call counts for the day it was made (the local
 //! date) and for its run. A call over a budget is refused before it is sent. The stand-in's
-//! calls (purpose `stand-in`) count toward its own daily budget instead of the profile's.
+//! calls (purpose `stand-in`), and the Inbox's (purpose `inbox`, see [`crate::inbox::sources`]),
+//! count toward the stand-in's own daily budget instead of the profile's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
@@ -31,6 +32,13 @@ pub const FILE: &str = "workiq-audit.jsonl";
 const LOCAL: &str = "local";
 const REFUSED: &str = "refused";
 const STAND_IN: &str = "stand-in";
+const INBOX: &str = "inbox";
+
+/// Whether the stand-in's own daily budget counts a call of purpose `purpose`, as the audit
+/// file names it: the stand-in's and the Inbox's.
+fn on_standin_budget(purpose: &str) -> bool {
+    purpose == STAND_IN || purpose == INBOX
+}
 
 /// The stand-in's daily Work IQ budget, in calls (docs/stand-in.md): its own, apart from the
 /// profile's budget for plans.
@@ -84,6 +92,10 @@ pub enum Purpose {
     /// The stand-in's calls (docs/stand-in.md): its reads, and its Teams status message. Its
     /// own daily budget counts them, not the profile's.
     StandIn,
+    /// The Inbox's reads of the owner's Teams and mail (see [`crate::inbox::sources`]), and its
+    /// daily digest to the owner (see [`crate::inbox::digest`]): the stand-in's own daily
+    /// budget counts them, the reads within the Inbox's share of it.
+    Inbox,
 }
 
 impl Purpose {
@@ -101,6 +113,7 @@ impl Purpose {
             Purpose::Command => "command",
             Purpose::Notice { .. } => "notice",
             Purpose::StandIn => STAND_IN,
+            Purpose::Inbox => INBOX,
         }
     }
 
@@ -172,7 +185,7 @@ pub struct Entry {
     pub ts_ms: i64,
     pub tool: String,
     /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`,
-    /// `chat-action`, `command`, `notice` or `stand-in`.
+    /// `chat-action`, `command`, `notice`, `stand-in` or `inbox`.
     pub purpose: String,
     /// The run a step (or a plan's sign-off notice) belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -327,7 +340,7 @@ impl Report {
 struct InFlight {
     total: u32,
     per_run: HashMap<String, u32>,
-    /// The stand-in's calls, which its own budget counts.
+    /// The stand-in's and the Inbox's calls, which the stand-in's own budget counts.
     stand_in: u32,
 }
 
@@ -383,7 +396,8 @@ impl Audit {
         &self.budget
     }
 
-    /// The calls made today, and by `run`, without the stand-in's: its own budget counts them.
+    /// The calls made today, and by `run`, without the stand-in's and the Inbox's: the
+    /// stand-in's own budget counts them.
     pub fn usage(&self, run: Option<&str>) -> Usage {
         self.usage_on(self.clock.now().date_naive(), run, false)
     }
@@ -393,7 +407,8 @@ impl Audit {
         self.stand_in_per_day
     }
 
-    /// The stand-in's calls today, with those under way: its own daily budget counts them.
+    /// The stand-in's and the Inbox's calls today, with those under way: the stand-in's own
+    /// daily budget counts them.
     pub fn standin_today(&self) -> u32 {
         let held = self
             .in_flight
@@ -405,14 +420,16 @@ impl Audit {
             .saturating_add(held)
     }
 
-    /// The calls made on `day`, and by `run`: the stand-in's when `stand_in`, else the others.
+    /// The calls made on `day`, and by `run`: those on the stand-in's budget when `stand_in`,
+    /// else the others.
     fn usage_on(&self, day: NaiveDate, run: Option<&str>, stand_in: bool) -> Usage {
         let mut usage = Usage {
             day,
             today: 0,
             run: run.map(|_| 0),
         };
-        let counted = |e: &&Entry| e.outcome != REFUSED && (e.purpose == STAND_IN) == stand_in;
+        let counted =
+            |e: &&Entry| e.outcome != REFUSED && on_standin_budget(&e.purpose) == stand_in;
         for entry in self.entries().iter().filter(counted) {
             if entry_day(entry) == Some(day) {
                 usage.today += 1;
@@ -424,8 +441,8 @@ impl Audit {
         usage
     }
 
-    /// Today's use against the budgets, for `proofkin workiq usage`, without the stand-in's
-    /// calls: its own budget counts them.
+    /// Today's use against the budgets, for `proofkin workiq usage`, without the stand-in's and
+    /// the Inbox's calls: the stand-in's own budget counts them.
     pub fn report(&self) -> Result<Report> {
         let day = self.clock.now().date_naive();
         let mut report = Report {
@@ -434,7 +451,7 @@ impl Audit {
             runs: BTreeMap::new(),
             budget: self.budget.clone(),
         };
-        let counted = |e: &&Entry| e.outcome != REFUSED && e.purpose != STAND_IN;
+        let counted = |e: &&Entry| e.outcome != REFUSED && !on_standin_budget(&e.purpose);
         for entry in read(&self.path)?.iter().filter(counted) {
             if entry_day(entry) == Some(day) {
                 report.today += 1;
@@ -469,7 +486,7 @@ impl Audit {
         let now = self.clock.now();
         let mut entry = Entry::new(now, tool, context, &query_of(arguments));
         let run = context.purpose.run();
-        let stand_in = context.purpose == Purpose::StandIn;
+        let stand_in = matches!(context.purpose, Purpose::StandIn | Purpose::Inbox);
         let refusal = {
             let mut held = self
                 .in_flight

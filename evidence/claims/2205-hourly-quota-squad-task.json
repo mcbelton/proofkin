@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "HOURLY-QUOTA-SQUAD-TASK",
+      "area": "squads",
+      "claim": "A task on its own for a squad never goes to a member at its hourly limit for this agent, which would refuse it (#2205): a member that lets the boss delegate no task an hour is skipped up front, the task goes straight to a member with room, and its card names the member it skipped (\"on m2: m1 skipped: it reached its hourly limit (0 tasks)\").",
+      "tests": [
+        "ui::ui_gives_squad_tasks_to_a_member_with_room_skipping_one_at_its_hourly_limit"
+      ]
+    }
+  ]
+}

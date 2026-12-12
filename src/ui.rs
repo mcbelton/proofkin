@@ -63,6 +63,7 @@ mod idea_check;
 mod idea_preview;
 mod ideas;
 mod images;
+mod inbox;
 mod invites;
 mod kept_tasks;
 mod knowledge_shares;
@@ -84,6 +85,7 @@ mod releases;
 mod repo_connect;
 mod repo_lessons;
 mod repo_links;
+mod repo_settings;
 mod repo_skill;
 mod retro;
 mod running_ui;
@@ -206,6 +208,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/50-health.js"),
     include_str!("../ui/app/52-sharing.js"),
     include_str!("../ui/app/55-github.js"),
+    include_str!("../ui/app/56-repo-accounts.js"),
     include_str!("../ui/app/60-workiq.js"),
     include_str!("../ui/app/62-images.js"),
     include_str!("../ui/app/63-attach.js"),
@@ -243,6 +246,8 @@ const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
 const STANDIN_JS: &str = include_str!("../ui/standin.js");
+/// The Inbox's panel and each connected repository's Inbox settings (#2192).
+const INBOX_JS: &str = include_str!("../ui/inbox.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
@@ -2369,6 +2374,15 @@ async fn start_inner(
         )
         .route("/api/repo-connect/member", post(repo_connect::member))
         .route("/api/repo-connect/{stage}", post(repo_connect::stage))
+        .route("/api/repo-accounts", get(repo_settings::repo_accounts))
+        .route(
+            "/api/repo-accounts/account",
+            post(repo_settings::change_account),
+        )
+        .route(
+            "/api/repo-accounts/tracker",
+            post(repo_settings::change_tracker),
+        )
         .route("/api/start", get(start::state))
         .route("/api/start/machine", put(start::machine))
         .route("/api/start/repos", get(start::repos))
@@ -2558,6 +2572,19 @@ async fn start_inner(
         .route(
             "/api/standin/teams/{team}/channels",
             get(standin_listening::channels),
+        )
+        .route("/api/inbox", get(inbox::list_requests))
+        .route("/api/inbox/requests/{id}", get(inbox::get_request))
+        .route("/api/inbox/requests/{id}/ignore", post(inbox::ignore))
+        .route("/api/inbox/requests/{id}/retriage", post(inbox::retriage))
+        .route("/api/inbox/requests/{id}/grade", post(inbox::grade))
+        .route(
+            "/api/inbox/repos",
+            get(inbox::list_repos).put(inbox::set_repo),
+        )
+        .route(
+            "/api/inbox/digest",
+            get(inbox::get_digest).put(inbox::set_digest),
         )
         .route(
             "/api/connect",
@@ -2852,6 +2879,10 @@ async fn start_inner(
         .route(
             "/standin.js",
             get(|| async { asset("text/javascript; charset=utf-8", STANDIN_JS) }),
+        )
+        .route(
+            "/inbox.js",
+            get(|| async { asset("text/javascript; charset=utf-8", INBOX_JS) }),
         )
         .route(
             "/develop.js",

@@ -16,6 +16,7 @@ use iroh::{Endpoint, endpoint::presets};
 use proofkin::audit::{AuditEntry, AuditLog};
 use proofkin::invite::{self, Invite};
 use proofkin::models::Offered;
+use proofkin::peer_usage::{Caps, UsageBook};
 use proofkin::repo_access::{Own, Permissions, RepoAccess, RepoPermission};
 use proofkin::shares::ShareStore;
 use proofkin::trust::GithubAccount;
@@ -509,6 +510,7 @@ impl ReleasePeer {
             usage: None,
             round: None,
             model_refused: None,
+            quota: None,
         })
         .await;
     }
@@ -10795,12 +10797,18 @@ async fn a_stopped_run_resumes_through_the_api() {
     worker.shutdown().await;
 }
 
-/// A task on its own can go to a squad (`#name`): its least busy member that can run
-/// it, as a plan step would; it moves on to another member when that one refuses it,
-/// and its card names the squad and the member that ran it.
-#[tokio::test]
-async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
-    let home = tempfile::tempdir().unwrap();
+/// The page of agent "boss" with squad `devs` of two connected members that run tasks with
+/// [`Echo`], m1 and m2, and the members. m1 lets the boss delegate `m1_per_hour` tasks an hour
+/// and, with `m1_caps`, caps what the boss may use of its accounts (#1212); m2 lets it delegate
+/// 100.
+async fn squad_page(
+    home: &std::path::Path,
+    m1_per_hour: u32,
+    m1_caps: Option<Caps>,
+) -> (
+    ChatPage,
+    Vec<(Agent, tokio::sync::mpsc::UnboundedReceiver<proofkin::Event>)>,
+) {
     let boss_key = SecretKey::generate();
     let grant = |name: &str, id: iroh::EndpointId, delegate: bool, per_hour: u32| TrustedPeer {
         name: name.into(),
@@ -10822,8 +10830,7 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
     let mut members = Vec::new();
-    // m1 lets the boss delegate 0 tasks an hour, so it refuses them; m2 takes them.
-    for (name, per_hour) in [("m1", 0), ("m2", 100)] {
+    for (name, per_hour) in [("m1", m1_per_hour), ("m2", 100)] {
         let key = SecretKey::generate();
         let mut member = AgentConfig::new(name, key.clone());
         member.network = Network::Local;
@@ -10832,7 +10839,12 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
             .trust
             .allow(grant("boss", boss_key.public(), true, per_hour));
         member.executor = Some(Arc::new(Echo));
-        member.shares = ShareStore::with_data(home.path().join(name));
+        member.shares = ShareStore::with_data(home.join(name));
+        if let Some(caps) = m1_caps.filter(|_| name == "m1") {
+            let usage = home.join("m1-usage.json");
+            proofkin::peer_usage::set_caps(&usage, &boss_key.public(), "boss", caps).unwrap();
+            member.peer_usage = Some(Arc::new(UsageBook::new(usage)));
+        }
         config.trust.allow(grant(name, key.public(), false, 100));
         members.push(Agent::bind(member).await.unwrap());
     }
@@ -10840,19 +10852,16 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
     for (member, _) in &members {
         boss.connect(member.addr()).await.unwrap();
     }
-    tokio::time::timeout(wait(), async {
-        while boss.peers().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    wait_until("the boss is connected to both members", || {
+        boss.peers().len() >= 2
     })
-    .await
-    .unwrap();
+    .await;
     let info = UiInfo {
-        profile: Profile::open_in(home.path(), "boss").unwrap(),
+        profile: Profile::open_in(home, "boss").unwrap(),
         network: Network::Local,
         serving: false,
         access: Access::ReadOnly,
-        workspace: home.path().to_path_buf(),
+        workspace: home.to_path_buf(),
         providers: Vec::new(),
         accounts: Vec::new(),
         workers: None,
@@ -10869,32 +10878,34 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
     let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
     let (port, token) = rest.split_once("/#t=").unwrap();
     let port: u16 = port.parse().unwrap();
-    let host = format!("127.0.0.1:{port}");
-    let post = |path: &'static str, body: &'static str| {
-        let host = host.clone();
-        let token = token.to_owned();
-        async move { request(port, "POST", path, &host, Some(&token), Some(body)).await }
+    let page = ChatPage {
+        agent: boss,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
     };
-    let made = post("/api/squads", r#"{"name":"devs","members":["m1","m2"]}"#).await;
+    let made = page
+        .call(
+            "POST",
+            "/api/squads",
+            Some(json!({ "name": "devs", "members": ["m1", "m2"] })),
+        )
+        .await;
     assert_eq!(made.status, 200, "{}", made.body);
+    (page, members)
+}
 
-    let started = post(
-        "/api/tasks",
-        r##"{"provider":"copilot","target":"#devs","prompt":"count the files"}"##,
-    )
-    .await;
-    assert_eq!(started.status, 200, "{}", started.body);
-    let started = started.json();
-    assert_eq!(
-        (&started["target"], &started["squad"]),
-        (&Value::from("m1"), &Value::from("devs")),
-        "both are idle: the tie goes by name"
-    );
-    let task = tokio::time::timeout(wait(), async {
+/// What `page` answers when asked to run `prompt` with `provider` on `target`.
+async fn start_task(page: &ChatPage, provider: &str, target: &str, prompt: &str) -> Response {
+    let task = json!({ "provider": provider, "target": target, "prompt": prompt });
+    page.call("POST", "/api/tasks", Some(task)).await
+}
+
+/// The first task on `page`, once it no longer runs.
+async fn settled_task(page: &ChatPage) -> Value {
+    tokio::time::timeout(wait(), async {
         loop {
-            let state = request(port, "GET", "/api/state", &host, Some(token), None)
-                .await
-                .json();
+            let state = page.call("GET", "/api/state", None).await.json();
             let task = state["tasks"][0].clone();
             if task["status"] != "running" {
                 return task;
@@ -10903,7 +10914,32 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
         }
     })
     .await
-    .expect("the task finishes");
+    .expect("the task finishes")
+}
+
+/// A task on its own can go to a squad (`#name`): its least busy member that can run
+/// it, as a plan step would; it moves on to another member when that one refuses it,
+/// and its card names the squad and the member that ran it.
+#[tokio::test]
+async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    // m1 refuses every task of the boss's, which the boss can't foresee: it caps what the boss
+    // may use of its accounts at no task a day. m2 takes them.
+    let none = Caps {
+        tasks_per_day: Some(0),
+        ..Caps::default()
+    };
+    let (page, members) = squad_page(home.path(), 100, Some(none)).await;
+
+    let started = start_task(&page, "copilot", "#devs", "count the files").await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    assert_eq!(
+        (&started["target"], &started["squad"]),
+        (&Value::from("m1"), &Value::from("devs")),
+        "both are idle: the tie goes by name"
+    );
+    let task = settled_task(&page).await;
     assert_eq!(task["status"], "done", "{task}");
     assert_eq!(task["target"], "m2", "m1 refused it, so it moved: {task}");
     assert_eq!(task["squad"], "devs");
@@ -10916,22 +10952,14 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
     );
 
     // A squad that doesn't exist, or that nobody in it can run the task for, is refused.
-    let unknown = post(
-        "/api/tasks",
-        r##"{"provider":"copilot","target":"#ops","prompt":"x"}"##,
-    )
-    .await;
+    let unknown = start_task(&page, "copilot", "#ops", "x").await;
     assert_eq!(unknown.status, 400);
     assert!(
         unknown.body.contains("no squad named ops"),
         "{}",
         unknown.body
     );
-    let claude = post(
-        "/api/tasks",
-        r##"{"provider":"claude","target":"#devs","prompt":"x"}"##,
-    )
-    .await;
+    let claude = start_task(&page, "claude", "#devs", "x").await;
     assert_eq!(claude.status, 400);
     assert!(
         claude
@@ -10940,7 +10968,43 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
         "{}",
         claude.body
     );
-    boss.shutdown().await;
+    page.agent.shutdown().await;
+    for (member, _) in members {
+        member.shutdown().await;
+    }
+}
+
+/// Issue #2205: a task on its own for a squad never goes to a member at its hourly limit for
+/// this agent (m1 lets it delegate no task an hour), which would refuse it: it goes straight to
+/// a member with room, and its card names the member it skipped.
+#[tokio::test]
+async fn ui_gives_squad_tasks_to_a_member_with_room_skipping_one_at_its_hourly_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, members) = squad_page(home.path(), 0, None).await;
+    wait_until("the boss learns m1's hourly limit", || {
+        page.agent
+            .peers()
+            .iter()
+            .any(|p| p.name == "m1" && p.load.and_then(|load| load.quota_hold()).is_some())
+    })
+    .await;
+
+    let started = start_task(&page, "copilot", "#devs", "count the files").await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    assert_eq!(
+        (&started["target"], &started["squad"]),
+        (&Value::from("m2"), &Value::from("devs")),
+        "{started}"
+    );
+    assert_eq!(
+        started["progress"]["text"], "on m2: m1 skipped: it reached its hourly limit (0 tasks)",
+        "{started}"
+    );
+    let task = settled_task(&page).await;
+    assert_eq!(task["status"], "done", "{task}");
+    assert_eq!(task["target"], "m2", "it never went to m1: {task}");
+    page.agent.shutdown().await;
     for (member, _) in members {
         member.shutdown().await;
     }
@@ -15423,6 +15487,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/connect.js",
         "/tunnel.js",
         "/standin.js",
+        "/inbox.js",
         "/settings.js",
         "/develop.js",
         "/docs.js",
@@ -32442,6 +32507,34 @@ fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_sta
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2192: the Inbox in the web UI. The Tasks pane's Inbox panel lists each request as
+/// GET /api/inbox answers: those waiting for the owner first, then those not triaged yet, then
+/// the rest, and those ignored folded apart, each with what it is about as plain text, who asked,
+/// where and when (each place with its https link only), its triage and why, what is missing,
+/// and the owner's grade. Each offers only Open (a new tab, saying so), Ignore, Triage again and
+/// Grade…: Ignore and Triage again say so while they wait and show a refusal on the row; the
+/// grade form asks whether its kind and its repository were right, says one missing inline,
+/// says "Saving…", keeps the choices on a refusal, and once saved shows the grade and how often
+/// triage was right per kind. Off with requests it says where to turn it on; off and empty, or
+/// on a digital worker (403), it is hidden without a word. Each connected repository's row of
+/// the GitHub card shows its Inbox settings (those without a folder here get rows of their own,
+/// one no longer connected without Inbox settings), and Inbox settings opens a dialog that
+/// sends them with PUT /api/inbox/repos, asks for what it needs inline, keeps a channel's IDs
+/// while it is unchanged, says "Saving…", keeps what was typed on a refusal, and goes back to
+/// its button (tests/inbox.test.cjs, run in node).
+#[test]
+fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1893: Connect a repository's last stage shows the fit report of
 /// `GET /api/repos/{folder}/fit` for the folder the clone stage found: a row each for Host,
 /// Tracker, CI, Merge rules and Workers, in order, with its status in words (Works fully, Works
@@ -33341,4 +33434,49 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
     };
     assert_eq!(audited, [by("off"), by("on")]);
     page.agent.shutdown().await;
+}
+
+/// Runs one part of tests/repo_settings.test.cjs (#2197) in node: Settings' Repository accounts
+/// and Repository trackers, and the plan check's privacy guard error.
+fn repo_settings_case(part: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/repo_settings.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the Settings repository tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {part}"));
+}
+
+/// Issue #2197: Settings › Repository accounts shows the profile's GitHub account as the default
+/// for new repositories on its host, not every repository's; each host's accounts side by side,
+/// two on one GHE.com host each with its own repository; and each repository's one account with
+/// Change, which offers its host's accounts and a token, says "Checking access…", shows a
+/// refusal inline in the agent's words and changes nothing, and sends Azure Repos by its URL.
+#[test]
+fn settings_shows_each_hosts_accounts_with_their_repositories_and_change_refuses_one_without_access()
+ {
+    repo_settings_case("accounts");
+}
+
+/// Issue #2197: Settings › Repository trackers shows each tracker with the repositories mapped to
+/// it, the profile's link as the tracker of those on its host without their own, and each
+/// repository's tracker with Change; the privacy guard's refusal shows its reason and its fixes
+/// (its own issues, off), which change it in one click.
+#[test]
+fn settings_shows_each_trackers_repositories_and_a_privacy_refusal_with_its_fixes() {
+    repo_settings_case("trackers");
+}
+
+/// Issue #2197: the plan check's privacy guard error shows with its fix and a button that opens
+/// Settings › Repository trackers, in the composer, the plan editor and the Develop screen.
+#[test]
+fn the_plan_checks_tracker_error_shows_its_fixes_and_the_way_to_settings() {
+    repo_settings_case("plan-check");
 }
