@@ -37,7 +37,14 @@ async function api(p, options = {}) {
 const sandbox = Object.assign(loadApp({}), { document, Node, HTMLElement: Element, console, api, setTimeout, clearTimeout });
 Object.assign(sandbox, {
   workerState: { list: [{ name: "builder" }, { name: "tester" }] },
-  state: { squads: [{ name: "devs", members: [{ name: "builder" }, { name: "pat" }] }] },
+  state: {
+    squads: [{ name: "devs", members: [{ name: "builder" }, { name: "pat" }] }],
+    // builder is a digital worker, devbox one of the owner's own peers, carol-pc another person's.
+    trusted: [
+      { name: "builder", own_peer: true }, { name: "devbox", own_peer: true },
+      { name: "carol-pc", own_peer: false, other_person: true },
+    ],
+  },
 });
 vm.runInContext(read("repo-connect.js"), sandbox, { filename: "repo-connect.js" });
 vm.runInContext("initRepoConnect()", sandbox);
@@ -137,11 +144,13 @@ function agent(r) {
 }
 
 (async () => {
-  // Opening: the form, with the owner's digital workers and squads to pick.
+  // Opening: the form, with the owner's digital workers, own peers (#2191) and squads to pick.
   await fire(opener, "click");
   assert.ok($("#repo-connect-dialog").open);
   assert.equal(document.activeElement, url);
-  assert.deepEqual($("#repo-connect-workers").querySelectorAll("input").map((i) => i.value), ["builder", "tester"]);
+  assert.deepEqual($("#repo-connect-workers").querySelectorAll("input").map((i) => i.value), ["builder", "tester", "devbox"]);
+  assert.deepEqual($("#repo-connect-workers").querySelectorAll("label").map((l) => l.textContent),
+    ["builder", "tester", "devbox (your own peer)"]);
   assert.deepEqual($("#repo-connect-squad").querySelectorAll("option").map((o) => o.textContent), ["None", "#devs (2 members)"]);
   assert.equal($("#repo-connect-choices").children.length, 0);
 
@@ -171,7 +180,7 @@ function agent(r) {
 
   // What is missing is said before anything is sent.
   await fire(form, "submit");
-  assert.equal($("#repo-connect-error").textContent, "Pick the digital workers that work on it, or a squad.");
+  assert.equal($("#repo-connect-error").textContent, "Pick the workers that work on it, or a squad.");
   $("#repo-connect-workers").querySelector("input[value=builder]").checked = true;
   await fire(form, "submit");
   assert.equal($("#repo-connect-error").textContent, "Fill in Token.");

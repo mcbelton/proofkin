@@ -24,6 +24,12 @@
 //! 5. [`Stage::Plan`]: a first plan, the `discover` playbook on the first worker's folder,
 //!    saved as one of the owner's playbooks.
 //!
+//! A squad's members (or the workers the owner names) that are the owner's own peers on other
+//! machines get it too (#2191): their own agents clone it with the same account signed in
+//! there and save the checks and the skill (see [`member`]). One that can't is named with
+//! why and what to run there, and the others go on. When only such peers work on it, the
+//! stages after the clone read the owner's own copy of it ([`Connector::reading_copy`]).
+//!
 //! [`recognize`] reads the URL's host: GitHub (github.com or a GitHub Enterprise Server), whose
 //! repositories connect to a gh auth account or a GitHub token, or Azure DevOps (dev.azure.com
 //! or an organization's visualstudio.com), whose repositories connect to an az login account
@@ -53,8 +59,17 @@ use crate::repo_account::{
 use crate::repo_skill::{Draft, FolderSkill};
 use crate::{Access, EndpointId};
 
+pub mod member;
+
+use member::{CloneAsk, MemberAnswer, MemberAsk, Members};
+
 /// The skill the checks stage's model task follows.
 pub const DISCOVERY_SKILL: &str = "build-run-discovery";
+
+/// Where in the owner's profile [`Connector::reading_copy`] keeps its copies.
+const READING_DIR: &str = "repo-connect";
+/// The name of the profile, in [`READING_DIR`], whose folders are the owner's reading copies.
+const READING_PROFILE: &str = "reading";
 
 /// The playbook the first plan comes from.
 const FIRST_PLAN: &str = "discover";
@@ -193,10 +208,10 @@ pub fn cli_for(url: &str) -> Result<Cli> {
 pub struct Request {
     /// The repository's URL (see [`recognize`]).
     pub url: String,
-    /// The owner's digital workers that work on it.
+    /// The owner's digital workers, or own peers, that work on it.
     #[serde(default)]
     pub workers: Vec<String>,
-    /// A squad whose members that are the owner's digital workers work on it.
+    /// A squad whose members that are the owner's digital workers or own peers work on it.
     #[serde(default)]
     pub squad: Option<String>,
     /// The folder it is linked as on each worker (default: the repository's name).
@@ -234,7 +249,7 @@ pub enum Detail {
         private: bool,
         /// Each worker, and the folder it has the repository in (or will).
         workers: Vec<OnWorker>,
-        /// Squad members it can't be cloned on, and why.
+        /// Members it can't be cloned on, and why.
         skipped: Vec<String>,
     },
     Checks {
@@ -284,6 +299,9 @@ pub struct OnWorker {
     pub folder: String,
     /// The repository is linked there already.
     pub linked: bool,
+    /// It is one of the owner's own peers on another machine, not a digital worker.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub peer: bool,
 }
 
 /// A GitHub Actions workflow of the repository.
@@ -533,6 +551,63 @@ pub struct Connector<'a> {
     cli: &'a Cli,
     /// What each worker clones instead of the repository's URL (tests clone a local one).
     clone_from: Option<String>,
+    /// Asks the owner's own peers; `None`: each is named, and left out.
+    members: Option<&'a dyn Members>,
+}
+
+/// Who works on a repository, as a request names them.
+struct Team {
+    workers: Vec<Profile>,
+    /// The owner's own peers on other machines, by name.
+    peers: Vec<String>,
+    /// Squad members it isn't cloned on, and why.
+    skipped: Vec<String>,
+}
+
+/// Who has a repository, for the stages after the clone.
+struct Linked {
+    /// Each digital worker and its clone; or, when only the owner's own peers work on it, the
+    /// owner's reading copy alone (see [`Connector::reading_copy`]).
+    clones: Vec<(Profile, Repo)>,
+    /// The clone is the owner's reading copy, not a worker's.
+    reading: bool,
+    /// The owner's own peers that have it, each with its folder there.
+    peers: Vec<(String, String)>,
+    /// Why each other peer doesn't, a line each.
+    notes: Vec<String>,
+}
+
+impl Linked {
+    /// The clone the stages read.
+    fn first(&self) -> (&Profile, &Repo) {
+        let (profile, clone) = &self.clones[0];
+        (profile, clone)
+    }
+
+    /// The worker the first clone's work goes to, and its folder there: its digital worker,
+    /// or the first peer.
+    fn first_on(&self) -> (&str, &str) {
+        match self.peers.first() {
+            Some((peer, folder)) if self.reading => (peer, folder),
+            _ => (&self.clones[0].0.name, &self.clones[0].1.name),
+        }
+    }
+
+    /// The digital workers' clones: none for a reading copy.
+    fn workers(&self) -> &[(Profile, Repo)] {
+        if self.reading { &[] } else { &self.clones }
+    }
+
+    fn on(&self) -> Vec<OnWorker> {
+        let mut on = on_workers(self.workers());
+        on.extend(self.peers.iter().map(|(peer, folder)| OnWorker {
+            worker: peer.clone(),
+            folder: folder.clone(),
+            linked: true,
+            peer: true,
+        }));
+        on
+    }
 }
 
 impl<'a> Connector<'a> {
@@ -548,7 +623,14 @@ impl<'a> Connector<'a> {
             store,
             cli,
             clone_from: None,
+            members: None,
         }
+    }
+
+    /// Reaches the owner's own peers through `members` (see [`member`]).
+    pub fn with_members(mut self, members: &'a dyn Members) -> Self {
+        self.members = Some(members);
+        self
     }
 
     /// Connects the repository at `url` to `account` (with `token` for a token account), once
@@ -594,7 +676,7 @@ impl<'a> Connector<'a> {
                 self.find_skill(repo, request, model, by, progress).await
             }
             Stage::Ci => self.find_ci(repo, request).await,
-            Stage::Plan => self.find_plan(repo, request),
+            Stage::Plan => self.find_plan(repo, request).await,
         }
     }
 
@@ -606,10 +688,11 @@ impl<'a> Connector<'a> {
             Stage::Clone => (self.apply_clone(repo, request).await?, None),
             Stage::Checks => {
                 let checks = answer.checks.clone().context("say which checks to save")?;
-                (self.apply_checks(&repo, request, checks)?, None)
+                (self.apply_checks(&repo, request, checks).await?, None)
             }
             Stage::Skill => (
-                self.apply_skill(&repo, request, answer.text.as_deref())?,
+                self.apply_skill(&repo, request, answer.text.as_deref())
+                    .await?,
                 None,
             ),
             Stage::Ci => {
@@ -617,7 +700,10 @@ impl<'a> Connector<'a> {
                 (vec![line], Some(url))
             }
             Stage::Plan => (
-                vec![self.apply_plan(repo, request, answer.text.as_deref())?],
+                vec![
+                    self.apply_plan(repo, request, answer.text.as_deref())
+                        .await?,
+                ],
                 None,
             ),
         };
@@ -628,15 +714,22 @@ impl<'a> Connector<'a> {
         crate::repo_account::account_for(&self.owner.dir, repo, self.store, self.cli).await
     }
 
-    /// The owner's digital workers `request` names, by name and through its squad, and the
-    /// squad's members it can't be cloned on, with why.
-    fn workers(&self, request: &Request) -> Result<(Vec<Profile>, Vec<String>)> {
+    /// Who `request` names, by name and through its squad: the owner's digital workers and own
+    /// peers, and the squad's other members, with why they aren't cloned on.
+    fn team(&self, request: &Request) -> Result<Team> {
         let mut names: Vec<String> = request
             .workers
             .iter()
             .map(|w| w.trim().to_owned())
             .filter(|w| !w.is_empty())
             .collect();
+        let trust = self.owner.trust()?;
+        let own = crate::trust::Own::of(self.owner);
+        let own_peer = |name: &str| {
+            trust
+                .get_by_name(name)
+                .is_some_and(|peer| trust.owns(&own, &peer.id))
+        };
         let mut skipped = Vec::new();
         if let Some(squad) = request.squad.as_deref().map(str::trim)
             && !squad.is_empty()
@@ -644,49 +737,111 @@ impl<'a> Connector<'a> {
             let squads = SquadStore::load(&self.owner.squads_path())?;
             let members = match squads.get(squad) {
                 Some(found) => found.members.clone(),
-                None if squad == ANY_SQUAD => self
-                    .owner
-                    .trust()?
-                    .peers
-                    .into_iter()
-                    .map(|p| p.name)
-                    .collect(),
+                None if squad == ANY_SQUAD => trust.peers.iter().map(|p| p.name.clone()).collect(),
                 None => bail!("there is no squad '{squad}' (see proofkin squad list)"),
             };
             for member in members {
-                if crate::workers::worker_of(self.owner, &member).is_ok() {
+                if crate::workers::worker_of(self.owner, &member).is_ok() || own_peer(&member) {
                     names.push(member);
                 } else {
                     skipped.push(format!(
-                        "{member} (squad {squad}) isn't a digital worker of yours, so it isn't \
-                         cloned there: link it on its agent"
+                        "{member} (squad {squad}) isn't a digital worker or one of your own \
+                         peers, so it isn't cloned there: link it on its agent"
                     ));
                 }
             }
         }
-        let mut workers: Vec<Profile> = Vec::new();
+        let (mut workers, mut peers): (Vec<Profile>, Vec<String>) = (Vec::new(), Vec::new());
         for name in names {
-            if workers.iter().any(|w| w.name == name) {
+            if workers.iter().any(|w| w.name == name) || peers.contains(&name) {
                 continue;
             }
-            let worker = crate::workers::worker_of(self.owner, &name).map_err(|_| {
-                anyhow!(
-                    "'{name}' isn't a digital worker of yours: name your workers, or link the \
-                     repository on its agent"
-                )
-            })?;
-            workers.push(worker);
+            match crate::workers::worker_of(self.owner, &name) {
+                Ok(worker) => workers.push(worker),
+                Err(_) if own_peer(&name) => peers.push(name),
+                Err(_) => bail!(
+                    "'{name}' isn't a digital worker or one of your own peers: name your \
+                     workers, or link the repository on its agent"
+                ),
+            }
         }
-        if workers.is_empty() {
-            bail!("name the digital workers that work on it, or a squad with workers of yours");
+        if workers.is_empty() && peers.is_empty() {
+            bail!(
+                "name the digital workers or your own peers that work on it, or a squad with \
+                 them"
+            );
         }
-        Ok((workers, skipped))
+        Ok(Team {
+            workers,
+            peers,
+            skipped,
+        })
     }
 
-    /// Each worker of `request` with its clone of `repo`; an error if one hasn't cloned it.
-    fn linked(&self, repo: &RepoRef, request: &Request) -> Result<Vec<(Profile, Repo)>> {
-        let (workers, _) = self.workers(request)?;
-        workers
+    /// Asks the owner's own peer `peer` (see [`member`]): its answer, or why it can't or didn't.
+    async fn ask_member(&self, peer: &str, ask: MemberAsk) -> Result<MemberAnswer> {
+        let members = self.members.ok_or_else(|| {
+            anyhow!(
+                "Proofkin can't ask your peers from here: connect it from the web UI, or start \
+                 your agent with its web UI first"
+            )
+        })?;
+        members.ask(peer, ask).await?.plain().into_result()
+    }
+
+    /// What a peer is asked to clone `repo` as `folder` with, the account `checked`: the same
+    /// gh auth or az login account (with az's tenant here), as no token is sent to a peer. Why
+    /// not, for a token account.
+    async fn clone_ask(&self, repo: &RepoRef, folder: &str, checked: &Checked) -> Result<CloneAsk> {
+        let tenant = match &checked.account {
+            RepoAccount::GhAuth { .. } => None,
+            RepoAccount::AzLogin { .. } => crate::repo_account::az_account(self.cli)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|(_, tenant)| tenant),
+            RepoAccount::GithubToken | RepoAccount::AzureToken => {
+                let login = match repo.host_kind() {
+                    RepoHost::Github => "gh auth",
+                    RepoHost::AzureRepos => "az login",
+                };
+                bail!(
+                    "{repo} uses {}, which Proofkin doesn't send to other machines: connect it \
+                     with {login} to clone it on your peers",
+                    describe(&checked.account, repo)
+                )
+            }
+        };
+        Ok(CloneAsk {
+            repo: repo.clone(),
+            folder: folder.to_owned(),
+            account: checked.account.clone(),
+            tenant,
+        })
+    }
+
+    /// The folder `request` links `repo` as: the one it names, or the repository's name.
+    fn folder(&self, request: &Request, repo: &RepoRef) -> Result<String> {
+        match request.folder.as_deref().map(str::trim) {
+            Some(folder) if !folder.is_empty() => {
+                validate_name(folder).map_err(|_| {
+                    anyhow!(
+                        "a folder name may only use letters, digits, '-', '_' and '.' (at most \
+                         64)"
+                    )
+                })?;
+                Ok(folder.to_owned())
+            }
+            _ => crate::github::default_name(&repo.slug),
+        }
+    }
+
+    /// Who of `request` has `repo`: each digital worker's clone (an error if one hasn't cloned
+    /// it), and each of the owner's own peers that has it, with why each other one doesn't.
+    /// When only peers work on it, the stages read the owner's reading copy.
+    async fn linked(&self, repo: &RepoRef, request: &Request) -> Result<Linked> {
+        let Team { workers, peers, .. } = self.team(request)?;
+        let mut clones = workers
             .into_iter()
             .map(|worker| {
                 let clone = linked_on(&worker, repo)?.with_context(|| {
@@ -697,32 +852,93 @@ impl<'a> Connector<'a> {
                 })?;
                 Ok((worker, clone))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        let (mut has, mut notes) = (Vec::new(), Vec::new());
+        for peer in peers {
+            let asked = self
+                .ask_member(&peer, MemberAsk::Has { repo: repo.clone() })
+                .await;
+            match asked {
+                Ok(MemberAnswer {
+                    linked: true,
+                    folder: Some(folder),
+                    ..
+                }) => has.push((peer, folder)),
+                Ok(_) => notes.push(format!(
+                    "{peer}: hasn't cloned {repo} yet: OK the clone stage first"
+                )),
+                Err(why) => notes.push(format!("{peer}: {why:#}")),
+            }
+        }
+        let reading = clones.is_empty();
+        if reading {
+            if has.is_empty() {
+                let why = if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", notes.join("; "))
+                };
+                bail!("none of your workers has cloned {repo} yet: OK the clone stage first{why}");
+            }
+            clones.push(self.reading_copy(repo, request).await?);
+        }
+        Ok(Linked {
+            clones,
+            reading,
+            peers: has,
+            notes,
+        })
+    }
+
+    /// The owner's own copy of `repo`, which the stages after the clone read when only the
+    /// owner's own peers work on it, as their clones are on other machines: cloned the first
+    /// time with the repository's account into the owner's profile, and shared with no one.
+    async fn reading_copy(&self, repo: &RepoRef, request: &Request) -> Result<(Profile, Repo)> {
+        let reading = Profile::open_in(&self.owner.dir.join(READING_DIR), READING_PROFILE)?;
+        if let Some(clone) = linked_on(&reading, repo)? {
+            return Ok((reading, clone));
+        }
+        let folder = self.folder(request, repo)?;
+        let checked = self.account(repo).await?;
+        let creds = credentials(&checked, repo);
+        let url = match &self.clone_from {
+            Some(url) => url.clone(),
+            None => clone_url(repo, &creds)?,
+        };
+        let (clone, _) = crate::github::link_url(
+            &reading,
+            &creds,
+            &url,
+            &repo.host,
+            &repo.slug,
+            Some(&folder),
+            Access::ReadOnly,
+            BTreeMap::new(),
+        )
+        .await
+        .with_context(|| format!("cloning {repo} for the stages to read"))?;
+        Ok((reading, clone))
     }
 
     async fn find_clone(&self, repo: RepoRef, request: &Request) -> Result<Found> {
         let checked = self.account(&repo).await?;
         let account = describe(&checked.account, &repo);
-        let (workers, skipped) = self.workers(request)?;
-        let folder = match request.folder.as_deref().map(str::trim) {
-            Some(folder) if !folder.is_empty() => {
-                validate_name(folder).map_err(|_| {
-                    anyhow!(
-                        "a folder name may only use letters, digits, '-', '_' and '.' (at most \
-                         64)"
-                    )
-                })?;
-                folder.to_owned()
-            }
-            _ => crate::github::default_name(&repo.slug)?,
-        };
+        let Team {
+            workers,
+            peers,
+            mut skipped,
+        } = self.team(request)?;
+        let folder = self.folder(request, &repo)?;
         let mut on = Vec::new();
+        // The peers that have a clone of it they don't share with the owner yet.
+        let mut unshared = Vec::new();
         for worker in &workers {
             if let Some(clone) = linked_on(worker, &repo)? {
                 on.push(OnWorker {
                     worker: worker.name.clone(),
                     folder: clone.name,
                     linked: true,
+                    peer: false,
                 });
                 continue;
             }
@@ -741,7 +957,31 @@ impl<'a> Connector<'a> {
                 worker: worker.name.clone(),
                 folder: folder.clone(),
                 linked: false,
+                peer: false,
             });
+        }
+        if !peers.is_empty() {
+            let ask = self.clone_ask(&repo, &folder, &checked).await;
+            for peer in peers {
+                let answer = match &ask {
+                    Ok(ask) => self.ask_member(&peer, MemberAsk::Check(ask.clone())).await,
+                    Err(why) => Err(anyhow!("{why:#}")),
+                };
+                match answer {
+                    Ok(answer) => {
+                        if !answer.linked && !answer.branch.is_empty() {
+                            unshared.push(peer.clone());
+                        }
+                        on.push(OnWorker {
+                            folder: answer.folder.unwrap_or_else(|| folder.clone()),
+                            worker: peer,
+                            linked: answer.linked,
+                            peer: true,
+                        })
+                    }
+                    Err(why) => skipped.push(format!("{peer}: {why:#}")),
+                }
+            }
         }
         let can = match checked.reach.permission {
             RepoPermission::Write => "read and write",
@@ -758,6 +998,18 @@ impl<'a> Connector<'a> {
         for w in &on {
             lines.push(if w.linked {
                 format!("{}: has it already, as folder {}", w.worker, w.folder)
+            } else if unshared.contains(&w.worker) {
+                format!(
+                    "{}: has it already: share it as folder {}, with full access for you and pull \
+                     request steps",
+                    w.worker, w.folder
+                )
+            } else if w.peer {
+                format!(
+                    "{}: clone it there with its {account} and share it as folder {}, with full \
+                     access for you and pull request steps",
+                    w.worker, w.folder
+                )
             } else {
                 format!(
                     "{}: clone it and share it as folder {}, with full access for you and pull \
@@ -793,9 +1045,15 @@ impl<'a> Connector<'a> {
         })
     }
 
+    /// Clones the repository on each worker of `request` that hasn't it: a digital worker here,
+    /// and each of the owner's own peers through its own agent. A peer that can't is named, and
+    /// the others go on; an error only when none could.
     async fn apply_clone(&self, repo: RepoRef, request: &Request) -> Result<Vec<String>> {
         let found = self.find_clone(repo.clone(), request).await?;
-        let Detail::Clone { workers, .. } = &found.detail else {
+        let Detail::Clone {
+            workers, skipped, ..
+        } = &found.detail
+        else {
             unreachable!("the clone stage finds its workers");
         };
         let checked = self.account(&repo).await?;
@@ -805,7 +1063,7 @@ impl<'a> Connector<'a> {
             None => clone_url(&repo, &creds)?,
         };
         let mut lines = Vec::new();
-        for on in workers.iter().filter(|w| !w.linked) {
+        for on in workers.iter().filter(|w| !w.linked && !w.peer) {
             let worker = crate::workers::worker_of(self.owner, &on.worker)?;
             let (clone, _) = crate::github::link_url(
                 &worker,
@@ -830,6 +1088,32 @@ impl<'a> Connector<'a> {
                 on.worker, clone.branch, clone.name
             ));
         }
+        let mut failed = Vec::new();
+        for on in workers.iter().filter(|w| !w.linked && w.peer) {
+            let ask = self.clone_ask(&repo, &on.folder, &checked).await?;
+            match self.ask_member(&on.worker, MemberAsk::Clone(ask)).await {
+                Ok(answer) => {
+                    let folder = answer.folder.as_deref().unwrap_or(&on.folder);
+                    lines.push(if answer.linked {
+                        format!(
+                            "{}: shared its clone of {repo} as folder {folder}.",
+                            on.worker
+                        )
+                    } else {
+                        format!(
+                            "{}: cloned {repo} ({}) and shared it as folder {folder}.",
+                            on.worker, answer.branch
+                        )
+                    })
+                }
+                Err(why) => failed.push(format!("{}: didn't clone it: {why:#}", on.worker)),
+            }
+        }
+        if lines.is_empty() && !failed.is_empty() {
+            bail!("{}", failed.join("; "));
+        }
+        lines.extend(failed);
+        lines.extend(skipped.iter().cloned());
         Ok(lines)
     }
 
@@ -840,8 +1124,8 @@ impl<'a> Connector<'a> {
         model: Option<&Model<'_>>,
         progress: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Found> {
-        let linked = self.linked(&repo, request)?;
-        let (first, clone) = &linked[0];
+        let linked = self.linked(&repo, request).await?;
+        let (first, clone) = linked.first();
         let existing = first
             .shares()?
             .get(&clone.name)
@@ -891,7 +1175,8 @@ impl<'a> Connector<'a> {
         if proposals.is_empty() {
             lines.push("No checks to add: none is proposed that the folder doesn't have".into());
         }
-        let on = on_workers(&linked);
+        lines.extend(linked.notes.iter().cloned());
+        let on = linked.on();
         let ask = (!proposals.is_empty()).then(|| {
             format!(
                 "Save the checks you keep on folder {} of {}?",
@@ -914,7 +1199,10 @@ impl<'a> Connector<'a> {
         })
     }
 
-    fn apply_checks(
+    /// Saves `checks` on each worker's folder: here on a digital worker's (and the owner's
+    /// reading copy), through its own agent on each of the owner's own peers. A peer that can't
+    /// is named, and the others go on.
+    async fn apply_checks(
         &self,
         repo: &RepoRef,
         request: &Request,
@@ -924,8 +1212,9 @@ impl<'a> Connector<'a> {
         if checks.is_empty() {
             bail!("keep at least one check, or leave this stage out");
         }
+        let linked = self.linked(repo, request).await?;
         let mut lines = Vec::new();
-        for (worker, clone) in self.linked(repo, request)? {
+        for (worker, clone) in &linked.clones {
             let (all, _) = worker.update_shares(|shares| {
                 let mut all = shares
                     .get(&clone.name)
@@ -935,6 +1224,9 @@ impl<'a> Connector<'a> {
                 shares.set_checks(&clone.name, all.clone())?;
                 Ok(all)
             })?;
+            if linked.reading {
+                continue;
+            }
             lines.push(format!(
                 "{}: folder {} has the checks {}",
                 worker.name,
@@ -942,6 +1234,19 @@ impl<'a> Connector<'a> {
                 all.keys().cloned().collect::<Vec<_>>().join(", ")
             ));
         }
+        for (peer, _) in &linked.peers {
+            let ask = MemberAsk::Checks {
+                repo: repo.clone(),
+                checks: checks.clone(),
+            };
+            match self.ask_member(peer, ask).await {
+                Ok(answer) => {
+                    lines.extend(answer.lines.iter().map(|line| format!("{peer}: {line}")))
+                }
+                Err(why) => lines.push(format!("{peer}: didn't save the checks: {why:#}")),
+            }
+        }
+        lines.extend(linked.notes);
         Ok(lines)
     }
 
@@ -954,8 +1259,8 @@ impl<'a> Connector<'a> {
         progress: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Found> {
         let started = SystemTime::now();
-        let linked = self.linked(&repo, request)?;
-        let (first, clone) = &linked[0];
+        let linked = self.linked(&repo, request).await?;
+        let (first, clone) = linked.first();
         let saved = first
             .shares()?
             .get(&clone.name)
@@ -971,7 +1276,7 @@ impl<'a> Connector<'a> {
             progress,
         )
         .await?;
-        for (worker, clone) in &linked {
+        for (worker, clone) in &linked.clones {
             crate::repo_skill::save_draft(&worker.dir, &clone.name, &draft)?;
         }
         crate::repo_skill::record(
@@ -982,11 +1287,12 @@ impl<'a> Connector<'a> {
             &self.owner_id.to_string(),
             started,
         );
-        let on = on_workers(&linked);
-        let lines = vec![
+        let on = linked.on();
+        let mut lines = vec![
             crate::repo_skill::activity(&draft, &clone.name, by),
             format!("From: {}", draft.files.join(", ")),
         ];
+        lines.extend(linked.notes.iter().cloned());
         let ask = Some(format!(
             "Save this skill for folder {} on {}? Its model tasks follow it from then on",
             clone.name,
@@ -1004,17 +1310,20 @@ impl<'a> Connector<'a> {
         })
     }
 
-    fn apply_skill(
+    /// Saves the skill `text` (or the draft kept) for each worker's folder: here on a digital
+    /// worker's (and the owner's reading copy), through its own agent on each of the owner's
+    /// own peers. A peer that can't is named, and the others go on.
+    async fn apply_skill(
         &self,
         repo: &RepoRef,
         request: &Request,
         text: Option<&str>,
     ) -> Result<Vec<String>> {
-        let linked = self.linked(repo, request)?;
+        let linked = self.linked(repo, request).await?;
         let text = match text {
             Some(text) => text.to_owned(),
             None => {
-                let (first, clone) = &linked[0];
+                let (first, clone) = linked.first();
                 crate::repo_skill::load_draft(&first.dir, &clone.name)?
                     .context("there is no draft to save: draft the skill first")?
                     .text
@@ -1022,23 +1331,39 @@ impl<'a> Connector<'a> {
         };
         let skill = FolderSkill::new(&text)?;
         let mut lines = Vec::new();
-        for (worker, clone) in &linked {
+        for (worker, clone) in &linked.clones {
             worker.update_shares(|shares| shares.set_skill(&clone.name, Some(skill.clone())))?;
             crate::repo_skill::remove_draft(&worker.dir, &clone.name)?;
+            if linked.reading {
+                continue;
+            }
             lines.push(format!(
                 "{}: saved the skill for folder {}: its model tasks follow it, unless their \
                  steps name skills of their own",
                 worker.name, clone.name
             ));
         }
+        for (peer, _) in &linked.peers {
+            let ask = MemberAsk::Skill {
+                repo: repo.clone(),
+                text: text.clone(),
+            };
+            match self.ask_member(peer, ask).await {
+                Ok(answer) => {
+                    lines.extend(answer.lines.iter().map(|line| format!("{peer}: {line}")))
+                }
+                Err(why) => lines.push(format!("{peer}: didn't save the skill: {why:#}")),
+            }
+        }
+        lines.extend(linked.notes);
         Ok(lines)
     }
 
     /// What the CI stage finds: on GitHub, its GitHub Actions workflows (or Add CI's offer); on
     /// Azure Repos, its Azure Pipelines.
     async fn find_ci(&self, repo: RepoRef, request: &Request) -> Result<Found> {
-        let linked = self.linked(&repo, request)?;
-        let (first, clone) = &linked[0];
+        let linked = self.linked(&repo, request).await?;
+        let (first, clone) = linked.first();
         match repo.host_kind() {
             RepoHost::Github => self.find_ci_github(repo, first, clone),
             RepoHost::AzureRepos => self.find_pipelines(repo, first, clone).await,
@@ -1425,8 +1750,8 @@ impl<'a> Connector<'a> {
         ) {
             bail!("{repo} has CI already, or nothing Add CI can run: there is nothing to add");
         }
-        let linked = self.linked(&repo, request)?;
-        let (first, clone) = &linked[0];
+        let linked = self.linked(&repo, request).await?;
+        let (first, clone) = linked.first();
         let checked = self.account(&repo).await?;
         let creds = credentials(&checked, &repo);
         let (offer, url) = crate::add_ci::open_pull_request_as(first, &clone.name, &creds).await?;
@@ -1495,10 +1820,11 @@ impl<'a> Connector<'a> {
         ))
     }
 
-    fn find_plan(&self, repo: RepoRef, request: &Request) -> Result<Found> {
-        let linked = self.linked(&repo, request)?;
-        let (first, clone) = &linked[0];
-        let playbook = playbook_name(&clone.name);
+    async fn find_plan(&self, repo: RepoRef, request: &Request) -> Result<Found> {
+        let linked = self.linked(&repo, request).await?;
+        let (first, clone) = linked.first();
+        let (on, folder) = linked.first_on();
+        let playbook = playbook_name(folder);
         let description = format!(
             "First plan for {}: learn it into the knowledge base, from Connect a repository",
             repo.slug
@@ -1518,26 +1844,25 @@ impl<'a> Connector<'a> {
         {
             None => {
                 lines.push(format!(
-                    "No first plan yet: folder {} has no checks, and the plan proves its test \
-                     check passes as documented. Save its checks first",
-                    clone.name
+                    "No first plan yet: folder {folder} has no checks, and the plan proves its \
+                     test check passes as documented. Save its checks first"
                 ));
                 None
             }
             Some(test) => {
                 let vars = BTreeMap::from([
-                    ("peer".to_owned(), first.name.clone()),
-                    ("folder".to_owned(), clone.name.clone()),
+                    ("peer".to_owned(), on.to_owned()),
+                    ("folder".to_owned(), folder.to_owned()),
                     ("project".to_owned(), repo.slug.clone()),
                     ("test".to_owned(), test.clone()),
                     ("approver".to_owned(), "me".to_owned()),
                 ]);
                 let plan = crate::playbooks::render(FIRST_PLAN, &vars)?;
                 lines.push(format!(
-                    "The {FIRST_PLAN} playbook on {}'s folder {}: it learns {} into the \
+                    "The {FIRST_PLAN} playbook on {on}'s folder {folder}: it learns {} into the \
                      knowledge base (architecture, how to build and run it, risks, a glossary), \
                      proves the {test} check passes as documented, and asks you to confirm it",
-                    first.name, clone.name, repo.slug
+                    repo.slug
                 ));
                 Some(plan)
             }
@@ -1562,8 +1887,13 @@ impl<'a> Connector<'a> {
         })
     }
 
-    fn apply_plan(&self, repo: RepoRef, request: &Request, text: Option<&str>) -> Result<String> {
-        let found = self.find_plan(repo, request)?;
+    async fn apply_plan(
+        &self,
+        repo: RepoRef,
+        request: &Request,
+        text: Option<&str>,
+    ) -> Result<String> {
+        let found = self.find_plan(repo, request).await?;
         let Detail::Plan {
             playbook,
             description,
@@ -1611,6 +1941,7 @@ fn on_workers(linked: &[(Profile, Repo)]) -> Vec<OnWorker> {
             worker: worker.name.clone(),
             folder: clone.name.clone(),
             linked: true,
+            peer: false,
         })
         .collect()
 }
@@ -1975,7 +2306,7 @@ mod tests {
     use crate::llm::Access as ModelAccess;
 
     /// A credential store a gh auth account never uses.
-    struct NoStore;
+    pub(super) struct NoStore;
 
     impl CredentialStore for NoStore {
         fn get(&self, _key: &str) -> Result<Option<String>> {
@@ -1993,7 +2324,7 @@ mod tests {
 
     /// The tests' fake gh (`tests/fixtures/repo_account_gh.cjs`): gh has signed in octo, and
     /// GitHub has octo/app.
-    fn fake_gh(log: &Path) -> Cli {
+    pub(super) fn fake_gh(log: &Path) -> Cli {
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("fixtures")
@@ -2004,12 +2335,14 @@ mod tests {
         )
     }
 
-    fn git(dir: &Path, args: &[&str]) {
+    pub(super) fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false"])
+            // The files are committed as written, whatever line endings the machine converts.
+            .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
             .args(args)
             .output()
             .unwrap();
@@ -2018,7 +2351,7 @@ mod tests {
 
     /// The repository GitHub has as octo/app: a Makefile with build, test and lint targets, a
     /// README and a CI workflow that runs on pull requests.
-    fn origin(dir: &Path) {
+    pub(super) fn origin(dir: &Path) {
         for (path, text) in [
             ("README.md", "# App\nRun `make build`, then `make test`.\n"),
             (
@@ -2039,7 +2372,7 @@ mod tests {
         git(dir, &["commit", "-q", "-m", "first"]);
     }
 
-    fn quiet() -> impl Fn(String) + Send + Sync {
+    pub(super) fn quiet() -> impl Fn(String) + Send + Sync {
         |_| {}
     }
 
@@ -2367,12 +2700,12 @@ mod tests {
     }
 
     /// The account the fake az has signed in.
-    const AZ_USER: &str = "worker@example.com";
+    pub(super) const AZ_USER: &str = "worker@example.com";
 
     /// The tests' fake Azure CLI (`tests/fixtures/azure_repos_az.cjs`) in `dir`, run with node:
     /// az has signed in [`AZ_USER`], and Azure Repos has acme/app/app. Each call it gets is a
     /// line of `dir/calls.jsonl`.
-    fn fake_az(dir: &Path) -> Cli {
+    pub(super) fn fake_az(dir: &Path) -> Cli {
         std::fs::create_dir_all(dir).unwrap();
         let script = dir.join("fake-az.cjs");
         std::fs::write(

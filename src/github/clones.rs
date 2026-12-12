@@ -24,7 +24,7 @@ use crate::agent::{Agent, PeerInfo};
 use crate::azure_repos::AzureRepos;
 use crate::plan::{Plan, Problem, SquadStore};
 use crate::profile::Profile;
-use crate::repo_account::RepoHost;
+use crate::repo_account::{Cli, RepoHost};
 
 /// How long after a clone's last fetch the boss fetches again before it reads the clone: as
 /// a task does before it starts.
@@ -222,11 +222,12 @@ impl Clones {
 
     /// Brings `repos`' clones up to date one at a time, each with the account of its host
     /// as a task's is ([`crate::pulls::ProfilePulls`]): one on Azure Repos with the account
-    /// its owner connected it to, any other with the profile's GitHub account, which is asked
-    /// for its token only when such a clone is to be updated. One a task works in is read as
-    /// it is when `say_in_use`, else left out. In a task of its own, so a caller that stops
-    /// waiting (a page closed while its plan is checked) doesn't stop git halfway through
-    /// moving a clone, which could leave the clone's locks behind.
+    /// its owner connected it to; one on GitHub with the account its owner connected it to
+    /// (see [`crate::repo_account::github_for`]), any other with the profile's GitHub account,
+    /// which is asked for its token only when such a clone is to be updated. One a task works
+    /// in is read as it is when `say_in_use`, else left out. In a task of its own, so a caller
+    /// that stops waiting (a page closed while its plan is checked) doesn't stop git halfway
+    /// through moving a clone, which could leave the clone's locks behind.
     async fn update(&self, repos: Vec<&Repo>, say_in_use: bool) -> Updated {
         let this = self.clone();
         let repos: Vec<Repo> = repos.into_iter().cloned().collect();
@@ -252,14 +253,29 @@ impl Clones {
                 };
                 result.map_err(|e| format!("{e:#}"))
             } else {
-                let creds = account
-                    .get_or_insert_with(|| self.profile.github().map_err(|e| format!("{e:#}")));
+                let creds =
+                    match crate::repo_account::kept_github(&self.profile, &repo.host, &repo.slug) {
+                        Ok(Some(_)) => crate::repo_account::github_for(
+                            &self.profile,
+                            &repo.host,
+                            &repo.slug,
+                            &Cli::gh(),
+                        )
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                        Ok(None) => account
+                            .get_or_insert_with(|| {
+                                self.profile.github().map_err(|e| format!("{e:#}"))
+                            })
+                            .clone(),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
                 match creds {
                     Ok(creds) => creds
                         .update_clone(repo, MAX_AGE)
                         .await
                         .map_err(|e| format!("{e:#}")),
-                    Err(why) => Err(why.clone()),
+                    Err(why) => Err(why),
                 }
             };
             match result {

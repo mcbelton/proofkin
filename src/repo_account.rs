@@ -31,7 +31,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::profile::{INHERITED_CREDENTIAL_VARS, Profile};
+use crate::github::GithubCredentials;
+use crate::profile::{GithubAuth, INHERITED_CREDENTIAL_VARS, Profile};
 use crate::repo_access::RepoPermission;
 
 /// The profile's file of which repository uses which account (no secrets).
@@ -531,6 +532,7 @@ impl CredentialStore for OsCredentialStore {
 /// The command line tool an account signs in with: the GitHub CLI (`PROOFKIN_GH` overrides
 /// it, see [`crate::github::gh_program`]), or the Azure CLI (`PROOFKIN_AZ` overrides it, see
 /// [`az_program`]). Tests run a script in its place.
+#[derive(Clone)]
 pub struct Cli {
     program: PathBuf,
     /// Arguments before the tool's own (tests run a script through its interpreter).
@@ -726,6 +728,78 @@ pub async fn kept_account(
     Ok((account, token))
 }
 
+/// The GitHub account the repository `slug` on `host` was connected to, as the
+/// `repo-accounts.json` of `profile` (a digital worker's owner's) keeps it: `None` when it was
+/// connected to none, and the profile's GitHub account reaches it.
+pub fn kept_github(profile: &Profile, host: &str, slug: &str) -> Result<Option<Connected>> {
+    let owner = profile.account_profile()?;
+    Ok(RepoAccounts::load(&owner.dir)?
+        .accounts
+        .into_iter()
+        .find(|kept| {
+            kept.repo.host.eq_ignore_ascii_case(host) && kept.repo.slug.eq_ignore_ascii_case(slug)
+        })
+        .filter(|kept| kept.account.host() == RepoHost::Github))
+}
+
+/// The GitHub account the linked repository `slug` on `host` is reached with, as git and the
+/// GitHub CLI take it (#2191): the one it was connected to ([`kept_github`]), on its own host,
+/// its token from gh (`cli`) or the OS credential store; else the profile's GitHub account
+/// ([`Profile::github`]). A pull request step's pushes, pull request and rounds, its clone's
+/// updates and the boss's merges take it, as a repository on Azure Repos takes the account it
+/// was connected to.
+pub async fn github_for(
+    profile: &Profile,
+    host: &str,
+    slug: &str,
+    cli: &Cli,
+) -> Result<GithubCredentials> {
+    let owner = profile.account_profile()?;
+    let Some(kept) = kept_github(&owner, host, slug)? else {
+        return profile_github(&owner, cli).await;
+    };
+    let token = token(
+        &kept.repo,
+        &kept.account,
+        &OsCredentialStore::new(owner),
+        cli,
+    )
+    .await?;
+    Ok(GithubCredentials {
+        user: kept.account.login(),
+        host: kept.repo.host,
+        token,
+    })
+}
+
+/// The profile's own GitHub account ([`Profile::github`], a digital worker's owner's), its
+/// token from gh (`cli`).
+pub(crate) async fn profile_github(profile: &Profile, cli: &Cli) -> Result<GithubCredentials> {
+    let owner = profile.account_profile()?;
+    match &owner.config.github {
+        Some(GithubAuth::Gh { user, host }) => Ok(GithubCredentials {
+            user: user.clone(),
+            host: host.clone(),
+            token: gh_auth_token(cli, host, user).await?,
+        }),
+        None => owner.github(),
+    }
+}
+
+/// Who [`github_for`] reaches the repository `slug` on `host` with, without its token: the
+/// host and login (`x-access-token` for a token, as git names its user). `None`: it was
+/// connected to none, and the profile isn't signed in to GitHub.
+pub fn github_account_for(
+    profile: &Profile,
+    host: &str,
+    slug: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(match kept_github(profile, host, slug)? {
+        Some(kept) => Some((kept.repo.host, kept.account.login())),
+        None => profile.github_account(),
+    })
+}
+
 /// Forgets `repo`'s account and deletes its token. Whether it had one.
 pub fn disconnect(profile_dir: &Path, repo: &RepoRef, store: &dyn CredentialStore) -> Result<bool> {
     let before = RepoAccounts::update(profile_dir, |accounts| accounts.remove(repo))?;
@@ -760,17 +834,85 @@ pub async fn token(
 /// The user the Azure CLI signed in on this machine (`az account show`), if it has: the
 /// account Connect a repository offers for a repository on Azure Repos.
 pub async fn az_signed_in(cli: &Cli) -> Option<String> {
+    az_account(cli).await.ok()?.map(|(user, _)| user)
+}
+
+/// The user the Azure CLI signed in on this machine and its tenant (`az account show`):
+/// `None` when it isn't signed in; an error when az doesn't run.
+pub async fn az_account(cli: &Cli) -> Result<Option<(String, Option<String>)>> {
     let mut cmd = cli.command(&["account", "show", "--output", "json"]);
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), cli.run(&mut cmd))
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| anyhow!("the Azure CLI didn't answer in 60 s"))??;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
-    let shown: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let user = shown["user"]["name"].as_str()?.trim();
-    azure_user_ok(user).then(|| user.to_owned())
+    let Ok(shown) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Ok(None);
+    };
+    let Some(user) = shown["user"]["name"].as_str().map(str::trim) else {
+        return Ok(None);
+    };
+    if !azure_user_ok(user) {
+        return Ok(None);
+    }
+    let tenant = shown["tenantId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| tenant_ok(t))
+        .map(str::to_owned);
+    Ok(Some((user.to_owned(), tenant)))
+}
+
+/// Whether `tenant` can be a Microsoft Entra tenant, as `az account show` gives it (an id, or
+/// a domain such as `contoso.onmicrosoft.com`): safe to show in a command to run.
+pub(crate) fn tenant_ok(tenant: &str) -> bool {
+    !tenant.is_empty()
+        && tenant.len() <= 100
+        && !tenant.starts_with(['-', '.'])
+        && tenant
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+}
+
+/// Checks that `account`, an account gh or az signed in on this machine, reaches `repo` now,
+/// keeping nothing (see [`keep_login`]). A token account is refused: its token is kept where
+/// it was given.
+pub async fn check_login(repo: &RepoRef, account: RepoAccount, cli: &Cli) -> Result<Checked> {
+    account.validate(repo)?;
+    let token = match &account {
+        RepoAccount::GhAuth { user } => gh_auth_token(cli, &repo.host, user).await?,
+        RepoAccount::AzLogin { user } => az_login_token(cli, user).await?,
+        RepoAccount::GithubToken | RepoAccount::AzureToken => {
+            bail!("a token account isn't signed in on a machine: it keeps its token")
+        }
+    };
+    let reach = reach(cli, repo, &account, &token).await?;
+    Ok(Checked {
+        account,
+        reach,
+        token,
+    })
+}
+
+/// Keeps `account`, a gh auth or az login account [`check_login`] checked, as `repo`'s account
+/// in the profile's `repo-accounts.json`, deleting a token it used before from `store`.
+pub fn keep_login(
+    profile_dir: &Path,
+    repo: &RepoRef,
+    account: RepoAccount,
+    store: &dyn CredentialStore,
+) -> Result<()> {
+    if account.keeps_token() {
+        bail!("a token account is connected with its token");
+    }
+    let before = RepoAccounts::update(profile_dir, |accounts| accounts.set(repo, account))?;
+    if before.as_ref().is_some_and(RepoAccount::keeps_token) {
+        store
+            .delete(&token_key(repo))
+            .with_context(|| format!("deleting the token {repo} used before"))?;
+    }
+    Ok(())
 }
 
 /// An Azure DevOps token for `user`, whom the Azure CLI must have signed in (`az login`).

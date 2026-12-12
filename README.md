@@ -3329,7 +3329,8 @@ do under them, and the pull requests held one by one.
   step's card in Tasks.
 
 With automatic merges on, the boss
-uses its own profile's GitHub account, not the folder agent's, and only merges once the
+uses its own GitHub account for the repository (the one it connected the repository to, else
+its profile's), not the folder agent's, and only merges once the
 plan's sign-offs are approved, but for those that run after the pull request step, directly
 or through other steps: they start only once it is merged, so they don't hold it (#1510).
 While a sign-off holds a ready pull request, its step names it in place of who merges it,
@@ -4596,7 +4597,9 @@ ship after ok pr @alice:shop
 - The folder's agent first checks that the branch is work it did for you, as it was done:
   the branch's head is the commit the step's signed record names, and the commit's record
   (its git note) is its own, signed for you. It then pushes the branch and opens the pull
-  request with its owner's GitHub account. The pull request closes the issues the work is
+  request with its owner's GitHub account: the one its owner connected the repository to,
+  else the profile's ([Repository accounts](docs/repository-accounts.md#after-it-is-connected)).
+  The pull request closes the issues the work is
   for (`Closes #N`, on a [tracked run](#tracked-work)), carries the commit's
   [proof](#pull-request-proof), and says who asked for it and who did the work (#1208):
   - **who asked**: the asking agent, by the name the folder's allowlist has for it, with the
@@ -4621,7 +4624,8 @@ ship after ok pr @alice:shop
   and `agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged`.
 - **Commits by the folder's owner, marked as an AI agent's.** Task commits, and the commits
   the step's rounds push (CI fixes, review fixes, merges of the base and conflict
-  resolutions), are authored and committed by the folder owner's GitHub account, never as
+  resolutions), are authored and committed by the folder owner's GitHub account (the one the
+  folder's repository was connected to, else the profile's), never as
   `proofkin@localhost`, so commit-email rules accept them. The email is the owner's git
   `user.email` when GitHub verified it for the account, else the account's public email,
   else its `ID+login@users.noreply.github.com` address, which GitHub links to the account
@@ -5450,7 +5454,8 @@ ship after ok pr @alice:shop
   watching both stay in the recorded repository.
 - Run again, for example when [the run goes on after a restart](#plan-resume), the step
   follows the same pull request.
-- If no peer can take over, the boss watches with its own GitHub account (on Azure Repos, the
+- If no peer can take over, the boss watches with its own GitHub account for the repository
+  (the one it connected the repository to, else its profile's; on Azure Repos, the
   account its owner connected the repository to:
   [A pull request whose agent is gone](docs/azure-devops.md#a-pull-request-whose-agent-is-gone)),
   without pushing
@@ -6801,7 +6806,9 @@ the new repository (see
 
 **Connect a repository** (`proofkin repo connect`) brings an existing GitHub or Azure DevOps
 repository in: it is cloned on your digital workers with the repository's account (gh auth or a
-GitHub token; az login or an Azure DevOps token), Proofkin finds how to build, test and lint it,
+GitHub token; az login or an Azure DevOps token), and on your own peers on other machines (dev
+boxes, Cloud PCs) by their own agents, with the same gh or az account signed in there.
+Proofkin finds how to build, test and lint it,
 drafts its skill, finds its CI (GitHub Actions, or Azure Pipelines on Azure DevOps) and offers a
 first plan, and each stage asks for your OK before it changes anything. In the web UI,
 **Connect a repository** on Settings › GitHub takes you through the same stages. See

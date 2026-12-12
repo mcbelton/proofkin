@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "REPO-CONNECT-OWN-PEERS-AZURE",
+      "area": "connect a repository",
+      "claim": "Connect a repository's clone stage reaches a squad's members that are the owner's own peers on other machines (#2191): each peer's own agent clones the Azure DevOps repository with the az login account it uses, signed in there as the same user (az account show), keeps it as the repository's account there, and shares the clone with the owner at full access with pull request steps. A peer whose az isn't signed in is named with `az login --allow-no-subscriptions --tenant <tenant>` to run there, an offline one and another person's peer are named too, and the others go on. The checks kept and the skill saved are saved on the peer's folder, read from the owner's own copy when no digital worker has it, naming the tools the checks lack there with their fix. Connecting again clones it only on the peers that hadn't it; the others keep their folder.",
+      "tests": [
+        "lib::repo_connect::member::a_squad_of_own_peers_clones_an_azure_devops_repository_where_az_is_signed_in_and_names_the_others"
+      ]
+    },
+    {
+      "id": "REPO-CONNECT-OWN-PEERS-GITHUB",
+      "area": "connect a repository",
+      "claim": "Workers named for Connect a repository may be digital workers or the owner's own peers (#2191): on GitHub the digital worker clones it as before, and the own peer whose gh has the same account signed in on the repository's host clones it there. A peer whose gh hasn't is named with `gh auth login --hostname <host>` to run there, and one that gives the owner less than full access with the command that does. A peer that has the repository already, as a folder it doesn't share with the owner, isn't taken as having it: the clone stage shares that folder with the owner instead of cloning it again. The stages after the clone read the digital worker's clone and save the checks on each worker's own folder.",
+      "tests": [
+        "lib::repo_connect::member::named_workers_clone_a_github_repository_on_a_digital_worker_and_an_own_peer_with_the_same_gh_account"
+      ]
+    },
+    {
+      "id": "REPO-CONNECT-OWN-PEERS-UI",
+      "area": "connect a repository",
+      "claim": "Connect a repository's dialog offers the owner's own peers to pick beside their digital workers, each marked as their own peer, and not another person's peers (#2191).",
+      "tests": [
+        "ui::connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for"
+      ]
+    },
+    {
+      "id": "REPO-CONNECT-OWN-PEERS-WIRE",
+      "area": "network",
+      "claim": "An agent's hello says whether it clones a repository Connect a repository connects for its owner's own peer (repo_connects: on when it serves peers' tasks); an older peer's hello reads as not, so it isn't asked and is named with what to run there.",
+      "tests": [
+        "lib::protocol::hello_with_addresses_round_trips"
+      ]
+    }
+  ]
+}

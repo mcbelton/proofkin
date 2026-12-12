@@ -1456,7 +1456,8 @@ impl Inner {
                 &tip.commit,
             )
             .await?;
-            wt.commit_as_owner(self.commit_author.as_deref()).await;
+            wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
+                .await;
             let _workspace = self.workspaces.worktree(&wt.path, leftovers);
             if let Some(failures) = failures {
                 let (merged, base_commit) =
@@ -1928,7 +1929,8 @@ impl Inner {
                 &conflict.head_commit,
             )
             .await?;
-            wt.commit_as_owner(self.commit_author.as_deref()).await;
+            wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
+                .await;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
             let Some(mut merge) = wt.merge_base(&fetched).await? else {
                 return Ok(None);

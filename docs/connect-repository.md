@@ -1,14 +1,14 @@
 # Connect a repository
 
 **Connect a repository** (issue #1396) brings an existing repository into Proofkin: it is
-cloned on the digital workers that work on it, and Proofkin learns how to build, test and lint
-it, drafts its skill, finds its CI and offers a first plan. It takes GitHub repositories
-(github.com or a GitHub Enterprise Server) and Azure DevOps repositories on Azure Repos, whose
-pull requests' build validations are their CI.
+cloned on the digital workers and your own peers that work on it, and Proofkin learns how to
+build, test and lint it, drafts its skill, finds its CI and offers a first plan. It takes GitHub
+repositories (github.com or a GitHub Enterprise Server) and Azure DevOps repositories on Azure
+Repos, whose pull requests' build validations are their CI.
 
 It takes the repository's URL, the account it uses (see
-[Repository accounts](repository-accounts.md)) and the digital workers or squad that work on
-it:
+[Repository accounts](repository-accounts.md)) and the digital workers, own peers or squad that
+work on it:
 
 - **GitHub**: `https://github.com/owner/repo`, `git@github.com:owner/repo.git` or
   `owner/repo`, with an account the GitHub CLI signed in (gh auth) or a GitHub token.
@@ -19,8 +19,10 @@ it:
   `azure-devops` extension. [Azure DevOps](azure-devops.md) lists the permissions the account
   needs, and the branch policies Proofkin waits for.
 
-A token goes to the OS credential store, never to the profile's files. A squad's members that
-aren't your digital workers are named and left out: link the repository on their agents.
+A token goes to the OS credential store, never to the profile's files. A squad's members, and
+the workers you name, that are your own peers on other machines get it too (see
+[On your own peers' machines](#on-your-own-peers-machines)); a squad's other members are named
+and left out: link the repository on their agents.
 
 [Use Proofkin on your repository in 10 minutes](get-started.md) walks through it from
 installing Proofkin, with adding a digital worker first. To start from a new repository
@@ -35,7 +37,9 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
    clones it with that account and shares it as a folder (`--as` names it, default the
    repository's name), with full access for you and pull request steps, as a
    [new repository on a worker](../README.md#new-repository-starting-an-app) is. A worker that
-   has it already keeps its folder.
+   has it already keeps its folder. Your own peers clone it on their machines with the same
+   account signed in there; one that can't is named with why and what to run there, and the
+   others go on.
 2. **Find how to build, test and lint it.** Proofkin proposes checks from its build files (see
    `proofkin share checks --detect`). Then a model task that follows the `build-run-discovery`
    skill starts from those checks and from what
@@ -69,6 +73,84 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
    documented, and asks you to confirm. Your OK saves it as your playbook `connect-<folder>`,
    which Plan mode lists. A folder without checks gets no plan.
 
+## On your own peers' machines
+
+Your build squad may be all your own peers on other machines, such as dev boxes and Cloud PCs,
+rather than digital workers (issue #2191). For a squad, or the workers you name, each member
+that is one of your own peers (allowlisted as [your own](../README.md#your-own-peers), sharing
+with you at full access) gets the repository too: your agent asks the peer's own agent, which
+makes each change on its machine.
+
+- **Clone it.** The peer clones it with your repository's account, signed in on its machine as
+  the same user: on Azure DevOps, the Azure CLI, checked with `az account show`; on GitHub, the
+  `gh` account signed in on the repository's host. It keeps that account as the repository's
+  account there, and shares the clone with you as the folder, with full access and pull request
+  steps, as a digital worker does. The folder's pull request steps then push, open and follow
+  its pull requests, and author its commits, with that account on the repository's host,
+  whatever GitHub account the peer's profile signs in with for its other repositories (see
+  [Repository accounts](repository-accounts.md#after-it-is-connected)). No token is sent to a
+  peer: a repository connected with a token is cloned only on your digital workers, so connect
+  it with gh auth or az login to reach your peers.
+- **The checks and the skill.** The checks you keep (beside the ones the folder has) and the
+  skill you save are saved on each peer's folder too. A peer names each tool the checks need
+  that it lacks or has too old there, which checks will fail without it, and its fix.
+- **A peer that can't** is named with why and what to run on that machine, and the others go
+  on. When no one could clone it, the clone stage fails, so you can try it again.
+- **Connecting again finishes what's left.** A peer that has the folder keeps it, and only the
+  others are asked to clone it. A peer that has the repository already, as a folder it doesn't
+  share with you, shares that folder instead of cloning it again.
+
+When only your peers work on it, the stages after the clone read your own copy of the
+repository instead of a worker's: it is cloned once, with the repository's account, into your
+profile (`repo-connect/reading`), and shared with no one. The first plan runs on the first
+peer's folder.
+
+### What each peer needs
+
+- Its agent running with `--serve`, on a Proofkin release that clones a repository for you.
+- Your allowlist marks it as your own, and its allowlist marks you as its owner's own and gives
+  you full access.
+- **GitHub**: the GitHub CLI, signed in on the repository's host as the same account
+  (`gh auth login --hostname <host>`).
+- **Azure DevOps**: the Azure CLI with its `azure-devops` extension, signed in as the same user
+  (`az login --allow-no-subscriptions --tenant <tenant>`; see
+  [Azure DevOps](azure-devops.md#on-your-own-peers-machines)).
+- The account reaches the repository from there.
+- No folder of that name yet (pick another with `--as`, or the dialog's **Folder name**).
+- The toolchains the checks need, such as Node, Python or the .NET SDK. A peer that lacks one
+  still gets the folder and the checks, and names the tool with its fix.
+
+### Why a peer can't, and what to run there
+
+Each line names the peer, why, and what to do, most often what to run there, then *Connect
+again*:
+
+```text
+devbox2: az isn't signed in as alice@example.com: run `az login --allow-no-subscriptions --tenant <tenant>` there, then Connect again
+laptop: gh isn't signed in to github.com as alice: run `gh auth login --hostname github.com` there as alice, then Connect again
+devbox3: it is offline: start its agent there, then Connect again
+```
+
+| Why | What to run there |
+| --- | --- |
+| It is offline | Start its agent. |
+| It doesn't clone a repository for you: an older Proofkin release, or its agent runs without `--serve` | Start its agent with `--serve`, upgrading an older release. |
+| It didn't answer in time (2 minutes, or 10 for the clone) | Check its agent. |
+| Its allowlist doesn't mark you as its owner's own | `proofkin peers own <your name> on --profile <its profile>` |
+| It gives you less than full access | `proofkin peers allow <your id> --profile <its profile> --delegate --access full` |
+| az isn't signed in as your user, or is signed in as another | `az login --allow-no-subscriptions --tenant <tenant>`, as your user |
+| The Azure CLI doesn't run there | Install it with its `azure-devops` extension, then `az login --allow-no-subscriptions --tenant <tenant>`. |
+| gh isn't signed in to the host as your account | `gh auth login --hostname <host>`, as your account |
+| The GitHub CLI doesn't run there | Install it, then `gh auth login --hostname <host>`, as your account. |
+| The account can't reach the repository from there | Fix what the line says, such as `az extension add --name azure-devops`, or the account's access to the repository. |
+| It already has a folder by that name | Nothing there: pick another folder name (`--as`, or **Folder name**). |
+| The repository uses a token | Nothing there: connect it with gh auth or az login instead. |
+
+The line gives the real names: your name and id on its allowlist, its profile, your az sign-in's
+tenant, and the host. `proofkin repo connect` also names each peer with
+`` start the agent with `--ui --profile <your profile>` `` when your agent's web UI isn't
+running ([From the command line](#from-the-command-line)).
+
 ## In the web UI
 
 **Connect a repository** on Settings › GitHub opens the flow. Give the repository's URL, and
@@ -76,7 +158,8 @@ the dialog shows the accounts the agent offers for its host: for GitHub, an acco
 CLI signed in on that host (picked from those it has), or a token; for Azure DevOps, the
 account the Azure CLI signed in on this computer, or an Azure DevOps token. A token goes to the
 OS credential store. The account the repository uses already comes first, to keep. Pick your
-digital workers, or a squad, and **Connect and review…** connects the account. Then the dialog
+digital workers and your own peers (each marked *your own peer*), or a squad, and **Connect and
+review…** connects the account. Then the dialog
 lists the stages and shows each one's findings with its question. **OK** makes the change (its
 button says what: Clone it, Save the checks, and so on). **Skip: change nothing** goes on
 without it. The checks stage shows each proposed check to keep, edit or drop, the skill and
@@ -104,7 +187,9 @@ proofkin repo connect https://dev.azure.com/acme/shop/_git/shop --worker builder
 `--token` asks for a token on a hidden prompt (or reads it from stdin): a GitHub token, or an
 Azure DevOps token for an Azure DevOps repository. It is kept in the OS credential store.
 Without any of them, the repository uses the account it was connected to before. `--using`
-picks the provider whose model runs the tasks.
+picks the provider whose model runs the tasks. `--squad` and `--worker` take your own peers too
+([On your own peers' machines](#on-your-own-peers-machines)): it asks them through your agent's
+running web UI, and names each one that can't, as the web UI does.
 
 Once the stages are through, it prints the [fit report](#how-well-proofkin-fits-it).
 `proofkin repo show` prints it again at any time, for the folder the repository is linked as
@@ -272,7 +357,12 @@ The web UI uses these endpoints:
   starter pipeline it offers (its `path`, `yaml`, `branch`, `committed`, and `may`, with
   `why_not` when the account may not add it); its confirm adds it only with `text`, the YAML
   shown, and `committed`, whether it was on the branch already, as the stage showed them. The
-  checks and skill stages' progress comes as `repo-connect` events.
+  checks and skill stages' progress comes as `repo-connect` events. Members that are your own
+  peers are asked through the agent, and each one's result is a line of `found` or `done`.
+- `POST /api/repo-connect/member` with `{peer, ask}` asks your own peer `peer` (by its name on
+  your allowlist) what a stage asks it, and answers its `answer`, or `{"error": ...}` when it
+  can't be asked (it isn't your own, it is offline, or it doesn't clone a repository for you).
+  `proofkin repo connect` uses it.
 - `GET /api/repos/{folder}/fit` answers the [fit report](#how-well-proofkin-fits-it) of the
   repository linked as `folder` on the agent's profile or one of its digital workers, changing
   nothing: its `folder`, `repo` (`host/slug`, such as `github.com/acme/shop`), `url` and

@@ -91,12 +91,12 @@ function openRepoConnect(e) {
   $("#repo-connect-run").hidden = true;
   $("#repo-connect-error").textContent = "";
   $("#repo-connect-choices").replaceChildren();
-  const workers = typeof workerState === "undefined" ? [] : workerState.list ?? [];
+  const workers = repoConnectWorkers();
   $("#repo-connect-workers").replaceChildren(...(workers.length
     ? workers.map((w) => el("label", { class: "check" },
       el("input", { type: "checkbox", name: "repo-connect-worker", value: w.name }),
-      el("span", { text: w.name })))
-    : [el("span", { class: "muted small", text: "You have no digital workers yet: add one under Workers, or pick a squad." })]));
+      el("span", { text: w.peer ? `${w.name} (your own peer)` : w.name })))
+    : [el("span", { class: "muted small", text: "You have no digital workers or own peers yet: add a digital worker under Workers, or pick a squad." })]));
   const squads = typeof state === "undefined" ? [] : state.squads ?? [];
   $("#repo-connect-squad").replaceChildren(el("option", { value: "" }, "None"),
     ...squads.map((s) => {
@@ -105,6 +105,16 @@ function openRepoConnect(e) {
     }));
   $("#repo-connect-dialog").showModal();
   $("#repo-connect-url").focus();
+}
+
+/** Who may work on it, to pick: the owner's digital workers, then their own peers on other
+ * machines (#2191), which clone it there with the same account signed in. */
+function repoConnectWorkers() {
+  const workers = typeof workerState === "undefined" ? [] : workerState.list ?? [];
+  const trusted = typeof state === "undefined" ? [] : state.trusted ?? [];
+  const names = new Set(workers.map((w) => w.name));
+  const peers = trusted.filter((t) => t.own_peer && !t.other_person && !names.has(t.name));
+  return [...workers.map((w) => ({ name: w.name, peer: false })), ...peers.map((t) => ({ name: t.name, peer: true }))];
 }
 
 /** The id of the input for field `name` of account choice `kind`. */
@@ -222,7 +232,7 @@ async function submitRepoConnect(e) {
     return;
   }
   if (!request.workers.length && !request.squad) {
-    error.textContent = "Pick the digital workers that work on it, or a squad.";
+    error.textContent = "Pick the workers that work on it, or a squad.";
     return;
   }
   const button = $("#repo-connect-submit");

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-ACCOUNT-GITHUB-USED-AFTER-CONNECT",
+      "area": "connect a repository",
+      "claim": "A GitHub repository connected to an account of its own (#2191: one member, one repository per account) is reached with that account on its own host after the clone, not with the profile's GitHub account: a pull request step's pushes (git's credentials header scoped to the repository's host), pull request and rounds, its clone's updates and the commits' author in its folder take it, and the boss merges with the account it connected the repository to, refusing to go on once that account changes. A repository connected to none, such as one on github.com beside it, still takes the profile's GitHub account.",
+      "tests": [
+        "lib::pulls::a_repository_connected_to_its_own_github_account_is_pushed_opened_merged_and_committed_with_it"
+      ]
+    }
+  ]
+}

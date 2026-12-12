@@ -153,7 +153,8 @@ use repo_links::{
 pub use running_ui::{
     approvals_in_running_ui, check_health, freeze_merges_in_running_ui, hold_pull_in_running_ui,
     idea_in_running_ui, merge_pull_in_running_ui, move_step_in_running_ui,
-    pause_plan_in_running_ui, retry_pull_in_running_ui, running_link,
+    pause_plan_in_running_ui, repo_connect_member_in_running_ui, retry_pull_in_running_ui,
+    running_link,
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, list_runs,
@@ -2361,6 +2362,7 @@ async fn start_inner(
             "/api/repo-connect/account",
             post(repo_connect::connect_account),
         )
+        .route("/api/repo-connect/member", post(repo_connect::member))
         .route("/api/repo-connect/{stage}", post(repo_connect::stage))
         .route("/api/start", get(start::state))
         .route("/api/start/machine", put(start::machine))

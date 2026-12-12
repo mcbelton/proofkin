@@ -1,9 +1,11 @@
-//! Who a task's commits are by (#1208). They are authored as the folder's owner on GitHub:
-//! with their git's email if GitHub verified it for their account, else the account's public
+//! Who a task's commits are by (#1208). They are authored as the folder's owner on GitHub, with
+//! the account the folder's repository was connected to, else the owner's own (#2191): with
+//! their git's email if GitHub verified it for that account, else the account's public
 //! email, else its `ID+login@users.noreply.<host>` address; never a made-up one. Trailers say
 //! which AI agent and model made the change, and the commits are signed when the owner's git
 //! is set to sign (`commit.gpgsign`, or `gpg.format=ssh` with `user.signingkey`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -12,8 +14,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::github::{Repo, RepoStore};
 use crate::llm::Provider;
 use crate::profile::{INHERITED_CREDENTIAL_VARS, Profile};
+use crate::repo_account::{Cli, Connected, RepoAccount};
 
 /// The git settings that decide who a commit is by and whether it is signed.
 const SETTINGS: &str = r"^(user\.name|user\.email|user\.signingkey|commit\.gpgsign|gpg\.format)$";
@@ -316,37 +320,114 @@ pub(crate) fn host_ok(host: &str) -> bool {
 pub trait OwnerAccount: Send + Sync {
     /// The account as far as it can be read now; None when the owner has none.
     async fn github(&self) -> Option<GithubUser>;
+
+    /// The account for the commits of a task in folder `share`: the one its linked repository
+    /// was connected to, when it was (#2191, see [`crate::repo_account::github_for`]), else
+    /// [`OwnerAccount::github`]'s.
+    async fn github_for(&self, share: &str) -> Option<GithubUser> {
+        let _ = share;
+        self.github().await
+    }
 }
 
-/// [`OwnerAccount`] of a profile's GitHub account, read from GitHub with its token, and kept
-/// for a while.
+/// [`OwnerAccount`] of a profile's GitHub accounts, each read from GitHub with its token and
+/// kept for a while: the one a folder's linked repository was connected to, else the
+/// profile's own.
 pub struct ProfileAccount {
     profile: Profile,
-    read: Mutex<Option<(Instant, Option<GithubUser>)>>,
+    /// The GitHub CLI asked for an account's token; `None`: [`Cli::gh`].
+    gh: Option<Cli>,
+    /// What was read of each account, and when.
+    read: Mutex<HashMap<Whose, (Instant, Option<GithubUser>)>>,
+}
+
+/// Whose GitHub account a folder's commits are by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Whose {
+    /// Account `login` on `host`.
+    Login { host: String, login: String },
+    /// The token the repository `slug` on `host` was connected to: GitHub says whose it is.
+    Token { host: String, slug: String },
 }
 
 impl ProfileAccount {
     pub fn new(profile: Profile) -> Self {
         Self {
             profile,
-            read: Mutex::new(None),
+            gh: None,
+            read: Mutex::default(),
         }
     }
 
-    async fn look_up(&self) -> Option<GithubUser> {
-        let profile = self.profile.clone();
-        let (account, creds) = tokio::task::spawn_blocking(move || {
-            let profile = profile.reload().unwrap_or(profile);
-            (profile.github_account(), profile.github().ok())
-        })
-        .await
-        .ok()?;
-        let (host, login) = account?;
-        if !crate::github::login_ok(&login) || !host_ok(&host) {
+    /// With `gh` asked for an account's token.
+    #[cfg(test)]
+    pub(crate) fn with_gh(profile: Profile, gh: Cli) -> Self {
+        Self {
+            gh: Some(gh),
+            ..Self::new(profile)
+        }
+    }
+
+    /// Whose account the commits in folder `share` (none: no folder) are by, with the
+    /// repository the folder is linked to: the account that repository was connected to, else
+    /// the profile's. None when there is none.
+    fn whose(profile: &Profile, share: Option<&str>) -> Option<(Whose, Option<Repo>)> {
+        let repo = share.and_then(|share| {
+            RepoStore::load(&profile.repos_path())
+                .ok()?
+                .get(share)
+                .ok()
+                .cloned()
+        });
+        let kept = match &repo {
+            Some(repo) => crate::repo_account::kept_github(profile, &repo.host, &repo.slug).ok()?,
+            None => None,
+        };
+        let whose = match kept {
+            Some(Connected {
+                repo: kept,
+                account: RepoAccount::GhAuth { user },
+            }) => Whose::Login {
+                host: kept.host,
+                login: user,
+            },
+            Some(Connected { repo: kept, .. }) => Whose::Token {
+                host: kept.host,
+                slug: kept.slug,
+            },
+            None => {
+                let (host, login) = profile.github_account()?;
+                Whose::Login { host, login }
+            }
+        };
+        Some((whose, repo))
+    }
+
+    /// What GitHub says of `whose` account, read with its token, `repo`'s (none: the
+    /// profile's).
+    async fn look_up(
+        &self,
+        profile: &Profile,
+        whose: &Whose,
+        repo: Option<&Repo>,
+    ) -> Option<GithubUser> {
+        let (host, login) = match whose {
+            Whose::Login { host, login } => (host.as_str(), Some(login.as_str())),
+            Whose::Token { host, .. } => (host.as_str(), None),
+        };
+        if !host_ok(host) || login.is_some_and(|login| !crate::github::login_ok(login)) {
             return None;
         }
-        let Some(creds) = creds else {
-            return Some(GithubUser::from_api(&host, &login, None, None));
+        let gh = self.gh.clone().unwrap_or_else(Cli::gh);
+        let creds = match repo {
+            Some(repo) => {
+                crate::repo_account::github_for(profile, &repo.host, &repo.slug, &gh).await
+            }
+            None => crate::repo_account::profile_github(profile, &gh).await,
+        };
+        let Ok(creds) = creds else {
+            // A token's account is GitHub's to say.
+            return login.map(|login| GithubUser::from_api(host, login, None, None));
         };
         let api = crate::tracker::GhApi::new(creds);
         let read = async {
@@ -362,19 +443,35 @@ impl ProfileAccount {
         let (user, emails) = tokio::time::timeout(LOOKUP_WAIT, read)
             .await
             .unwrap_or_default();
+        let login = match login {
+            Some(login) => login.to_owned(),
+            None => user
+                .as_ref()
+                .and_then(|user| user["login"].as_str())
+                .filter(|login| crate::github::login_ok(login))?
+                .to_owned(),
+        };
         Some(GithubUser::from_api(
-            &host,
+            host,
             &login,
             user.as_ref(),
             emails.as_ref(),
         ))
     }
-}
 
-#[async_trait]
-impl OwnerAccount for ProfileAccount {
-    async fn github(&self) -> Option<GithubUser> {
-        if let Some((at, user)) = self.read.lock().unwrap().as_ref() {
+    /// The account for the commits in folder `share` (none: the profile's), as last read
+    /// while that is recent enough.
+    async fn account(&self, share: Option<&str>) -> Option<GithubUser> {
+        let profile = self.profile.clone();
+        let share = share.map(str::to_owned);
+        let (profile, (whose, repo)) = tokio::task::spawn_blocking(move || {
+            let profile = profile.reload().unwrap_or(profile);
+            let whose = Self::whose(&profile, share.as_deref())?;
+            Some((profile, whose))
+        })
+        .await
+        .ok()??;
+        if let Some((at, user)) = self.read.lock().unwrap().get(&whose) {
             let keep = if user.as_ref().is_some_and(|user| user.id.is_some()) {
                 KEEP
             } else {
@@ -384,9 +481,23 @@ impl OwnerAccount for ProfileAccount {
                 return user.clone();
             }
         }
-        let user = self.look_up().await;
-        *self.read.lock().unwrap() = Some((Instant::now(), user.clone()));
+        let user = self.look_up(&profile, &whose, repo.as_ref()).await;
+        self.read
+            .lock()
+            .unwrap()
+            .insert(whose, (Instant::now(), user.clone()));
         user
+    }
+}
+
+#[async_trait]
+impl OwnerAccount for ProfileAccount {
+    async fn github(&self) -> Option<GithubUser> {
+        self.account(None).await
+    }
+
+    async fn github_for(&self, share: &str) -> Option<GithubUser> {
+        self.account(Some(share)).await
     }
 }
 

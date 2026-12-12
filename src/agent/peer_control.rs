@@ -68,6 +68,13 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             });
             false
         }
+        Message::RepoConnectRequest { request_id, ask: _ } => {
+            let _ = tx.send(Message::RepoConnectAnswer {
+                request_id: *request_id,
+                answer: Box::new(crate::repo_connect::member::MemberAnswer::refused(STANDBY)),
+            });
+            false
+        }
         Message::ControlRequest {
             request_id: _,
             state: _,

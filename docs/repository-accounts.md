@@ -38,6 +38,18 @@ Which repository uses which account is kept in the profile's `repo-accounts.json
 holds no secrets. [Connect a repository](connect-repository.md) takes the account first, then
 clones the repository with it.
 
+## After it is connected
+
+The repository is then reached with its account, on its own host (issue #2191): a pull request
+step's pushes (git gets the token as an HTTP header for that host only), its pull request and
+review and CI-fix rounds, its clone's updates, the author of the commits made in its folder
+(see [pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)),
+and the boss's merges, which stop if the account changes meanwhile. So one profile can work on
+repositories of several accounts and hosts, such as one on github.com with its own GitHub
+account and one on a GHE.com host with another. A digital worker reaches a repository with the
+account its owner connected it to. A GitHub repository connected to none uses the profile's
+GitHub account (`proofkin github login`), a digital worker's its owner's.
+
 ## The reach check
 
 Before an account is kept for a repository, and again before it is used, Proofkin asks

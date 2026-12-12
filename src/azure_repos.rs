@@ -1633,7 +1633,7 @@ impl MergeHost for AzureRepos {
         format!("Azure DevOps account {}", self.account.login())
     }
 
-    fn confirm_account(&self, profile: &Profile) -> Result<()> {
+    fn confirm_account(&self, profile: &Profile, _slug: &str) -> Result<()> {
         let owner = profile.account_profile()?;
         let kept = RepoAccounts::load(&owner.dir)?;
         if kept.get(&self.azure.repo_ref()) != Some(&self.account) {

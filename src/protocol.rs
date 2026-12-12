@@ -82,6 +82,11 @@ pub enum Message {
         /// (`repo_link_request`); older peers don't, and aren't asked.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repo_links: bool,
+        /// The sender clones a repository Connect a repository connects, and saves its checks
+        /// and skill, for its owner's own peer that asks (`repo_connect_request`, #2191); older
+        /// peers don't, and aren't asked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repo_connects: bool,
         /// The sender's runners take the images sent with a turn or task (#1401), carried in
         /// its `task_request` ([`LlmTask::images`]); older peers don't, and aren't sent any.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -481,6 +486,19 @@ pub enum Message {
     RepoLinkAnswer {
         request_id: u64,
         answer: Box<crate::repo_new::LinkAnswer>,
+    },
+    /// Asks the receiver, one of the sender's owner's own peers, to clone a repository Connect
+    /// a repository connects, or save its checks or skill there (#2191, see
+    /// [`crate::repo_connect::member::serve`]); answered with `repo_connect_answer`. Older
+    /// peers ignore it.
+    RepoConnectRequest {
+        request_id: u64,
+        ask: Box<crate::repo_connect::member::MemberAsk>,
+    },
+    /// What the receiver of a `repo_connect_request` did, or why it didn't.
+    RepoConnectAnswer {
+        request_id: u64,
+        answer: Box<crate::repo_connect::member::MemberAnswer>,
     },
     /// A message type from a newer version; ignored so mixed versions keep working.
     #[serde(other)]
@@ -2854,6 +2872,7 @@ mod tests {
             lead_turns: true,
             check_runs: true,
             repo_links: true,
+            repo_connects: true,
             images: true,
             ranks: true,
             reviews: Vec::new(),
@@ -2879,6 +2898,7 @@ mod tests {
             .replace(r#","lead_turns":true"#, "")
             .replace(r#","check_runs":true"#, "")
             .replace(r#","repo_links":true"#, "")
+            .replace(r#","repo_connects":true"#, "")
             .replace(r#","images":true"#, "")
             .replace(r#","ranks":true"#, "")
             .replace(r#","os":"linux""#, "")
@@ -2900,6 +2920,7 @@ mod tests {
             lead_turns,
             check_runs,
             repo_links,
+            repo_connects,
             images,
             ranks,
             version,
@@ -2922,6 +2943,7 @@ mod tests {
                 && !lead_turns
                 && !check_runs
                 && !repo_links
+                && !repo_connects
                 && !images
                 && !ranks
                 && version.is_none()
