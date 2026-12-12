@@ -630,6 +630,15 @@ run 3f2a9c1e of its eval cases passed 7 of 10 (70%), under the 80% it needs to s
 then each failed case ("Failed: "When does it ship?": it should answer it, and it took a
 message."). `proofkin standin place list` says the same. Going live again forgets it.
 
+**Removing a case.** A case is kept until the owner removes it, past the log's retention, with
+no end, and no command removes one: to drop a case, such as a question the owner decides
+shouldn't be kept, the owner deletes its line, the one with its `id`, from
+`standin/cases.jsonl`. It then no longer counts in the place's score, and doesn't run again.
+Its question stays in the log for the log's retention; in the runs that ran it, until 500
+newer runs replace them, unless the owner deletes their lines from `standin/eval-runs.jsonl`
+too; and, where it failed in the run that sent its place back, in `sent_back`, until the
+place goes live again (see [Data handling and retention](#data-handling-and-retention)).
+
 ## Configuration
 
 The configuration is stored in the owner's profile, in `standin.json`, and changed with
@@ -2633,6 +2642,8 @@ Kept, on the owner's machine only:
 | The Teams status message the stand-in set (`standin-status.json`): its own text, when it set it and its expiry; never the owner's presence or own message | Clearing it on return only if it is still the stand-in's own | Owner-only file in the owner's profile | Until it is cleared, or found changed or gone | The owner |
 | Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model, its calls by step and what they used, and the time; for an answer, its confidence score with how each signal counted and the thresholds that applied, a draft held for the owner with what they did with it, and the owner's right or wrong mark | Accountability for every decision, the digest, and the history signal of the topic's next scores | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner, some with the stand-in's draft answer | The owner answers them when back, or sends, edits or discards the draft | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
+| The eval cases (`standin/cases.jsonl`): for each answer the owner graded where the stand-in practices, the question as the log keeps it and its ID, when it was graded, the place, the topic, the decision expected, the gist of the answer as edited (one line, at most 120 characters, secrets redacted) or, for a wrong one, "Wrong" and the gist of the owner's note, if any, and the grade | A place's score for going live, and the runs that check, after a topic changes, that it still decides as graded | Owner-only file in the owner's profile | Until the owner removes it, even past the log's retention period, with no end (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)) | The owner |
+| The eval runs (`standin/eval-runs.jsonl`): for each run of a place's eval cases after a topic changed, when it ran, the changed topics, the place, its name and its status then, each case's ID, question, decision expected and made, the topic it was routed to and why it was decided so, how many passed against the share, how many cases the place had, and whether it sent the place back to Practice; for a place it sent back, why, in `standin.json` (`sent_back`): the run, its share passed and each failed case with its question | Showing the runs in Try it and `proofkin standin place evals`, and why a place went back to Practice | Owner-only file in the owner's profile; why a place went back, in `standin.json` | The last 500 runs: each new one past them drops the oldest. Why a place went back, until it goes live again | The owner |
 | A checkpoint per chat and channel: IDs and times only, and each watched channel's delta link; when polling started, when the away period started and when the owner came back | Finding new questions, and never reading in an away-only chat what was sent while the owner was back | The owner's profile | While the stand-in is on; deleted when it is turned off, or when the owner is back and it answers nowhere always | The owner |
 | The poll times (`standin-polls.json`): when the agent last polled and whether it ran as the sign-in service, when the next poll is due, the chats and channels the polls read (IDs and kinds, never names) and when, and when the agent wasn't running when polls were due | Saying in `show`, the web UI and the digest when the stand-in last ran, where it read, and when it didn't | Owner-only file in the owner's profile | The last poll until the next replaces it; the chats and channels read (at most 50) and the times it wasn't running (at most 100) for the log's retention period, also after the stand-in is turned off | The owner |
 | The digest's times (`standin-digest.json`): when the away period in progress started, the last one's start and end, when the last daily digest went, and the last digest's period and where it went (or the kind of failure); never a digest's text, which is built again from the log | Sending the digest once, and showing the last one | Owner-only file in the owner's profile | Until the next digest replaces it | The owner |
@@ -2644,9 +2655,9 @@ thread, in the agent's memory only, while it is decided; see
 [The thread as context](#the-thread-as-context)), the members of chats, channels and teams
 (only whether they are all in the organization, as above), anything from chats that didn't ask
 the owner something (except their checkpoint), and anything from `proofkin standin ask`,
-`proofkin standin calibrate` or the try-it box, including the
-[images](../README.md#attachments-in-a-message) attached to a try-it question, which go to the
-stand-in's model only.
+`proofkin standin calibrate` or the try-it box (except the eval runs that go through it, as
+above), including the [images](../README.md#attachments-in-a-message) attached to a try-it
+question, which go to the stand-in's model only.
 
 Nothing leaves the owner's machine except:
 
