@@ -1339,7 +1339,8 @@ impl Inner {
             .await
             .context("creating the task's worktree")?;
             // Its commits are by the folder's owner, signed when their git signs (#1208).
-            wt.commit_as_owner(self.commit_author.as_deref()).await;
+            wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
+                .await;
             // If the task stops before its work is committed (it is cancelled, or this agent
             // stops), what the model changed stays on the task's branch.
             let (subject, own) = commit_subject(task);

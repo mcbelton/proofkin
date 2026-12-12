@@ -32,7 +32,7 @@ use crate::github::{
     PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::protocol::ReadyPullRequest;
-use crate::repo_account::RepoHost;
+use crate::repo_account::{Cli, RepoHost};
 use crate::tracker::Api;
 use retry::PullRef;
 use reviews::DeclineAnswer;
@@ -1855,14 +1855,17 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
 }
 
 /// [`PullRequests`] with a profile's linked repositories (a folder is the repository linked
-/// under its name), on the host each is on: GitHub with the profile's GitHub account, or
-/// Azure Repos with the account its owner connected the repository to (see
-/// [`crate::azure_repos`]).
+/// under its name), on the host each is on, with the account its owner connected it to:
+/// GitHub with that account on the repository's host, else with the profile's GitHub account
+/// (see [`crate::repo_account::github_for`]), or Azure Repos (see [`crate::azure_repos`]).
 pub struct ProfilePulls {
     profile: crate::Profile,
     /// The jobs of a repository's workflows that call another, by repository and head, read
     /// once for a head with a cancelled check run (#1717, see [`GithubCredentials::head_jobs`]).
     calls: std::sync::Mutex<BTreeMap<(String, String), Vec<Call>>>,
+    /// The GitHub CLI asked for a GitHub account's token; `None`: [`Cli::gh`], as the process
+    /// names it each time.
+    gh: Option<Cli>,
 }
 
 impl ProfilePulls {
@@ -1870,7 +1873,21 @@ impl ProfilePulls {
         Self {
             profile,
             calls: Default::default(),
+            gh: None,
         }
+    }
+
+    /// With `gh` asked for a GitHub account's token.
+    #[cfg(test)]
+    pub(crate) fn with_gh(profile: crate::Profile, gh: Cli) -> Self {
+        Self {
+            gh: Some(gh),
+            ..Self::new(profile)
+        }
+    }
+
+    fn gh(&self) -> Cli {
+        self.gh.clone().unwrap_or_else(Cli::gh)
     }
 
     fn linked_repo(profile: &crate::Profile, share: &str) -> Result<Option<Repo>> {
@@ -1885,9 +1902,17 @@ impl ProfilePulls {
             .with_context(|| format!("folder '{share}' isn't a linked GitHub repository"))
     }
 
-    fn linked(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
+    /// Folder `share`'s linked repository, with the GitHub account it is reached with.
+    async fn linked(&self, share: &str) -> Result<(Repo, GithubCredentials)> {
         let profile = self.profile.reload()?;
-        Ok((Self::repository(&profile, share)?, profile.github()?))
+        let repo = Self::repository(&profile, share)?;
+        let creds = self.github_for(&profile, &repo).await?;
+        Ok((repo, creds))
+    }
+
+    /// The GitHub account `profile`'s linked repository `repo` is reached with.
+    async fn github_for(&self, profile: &crate::Profile, repo: &Repo) -> Result<GithubCredentials> {
+        crate::repo_account::github_for(profile, &repo.host, &repo.slug, &self.gh()).await
     }
 
     /// Whether folder `share` is a repository linked on Azure Repos (by its host).
@@ -1973,7 +1998,7 @@ impl PullRequests for ProfilePulls {
             let profile = self.profile.reload()?;
             return azure.open(&profile, ask, issues, asked).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds.clone());
         if let Some(found) = opened_from(&api, &repo, ask).await? {
             return Ok(found);
@@ -2022,7 +2047,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.find(&ask.branch, &ask.commit).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         opened_from(&crate::tracker::GhApi::new(creds), &repo, ask).await
     }
 
@@ -2030,7 +2055,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.status(number).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         let reply = creds.pull_request_state(&repo.slug, number).await?;
         let pr = &reply.data["repository"]["pullRequest"];
         let state = pr["state"].as_str().with_context(|| {
@@ -2098,7 +2123,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.merged_builds(number, branch).await.map(Some);
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds);
         ci::merged_checks(&api, &repo.slug, number, branch)
             .await
@@ -2115,7 +2140,7 @@ impl PullRequests for ProfilePulls {
             let threads = azure.review_threads(azure_number(id)?, history).await?;
             return Ok(Some(threads));
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         Ok(Some(reviews::read(&repo.slug, &creds, id, history).await?))
     }
 
@@ -2131,7 +2156,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.failed_build(number).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         ci::failed_check(&repo, creds, number, head, labels).await
     }
 
@@ -2147,7 +2172,7 @@ impl PullRequests for ProfilePulls {
                 azure.failed_build(number).await?.into_iter().collect(),
             ));
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         ci::failed_checks(&repo, creds, number, head, labels).await
     }
 
@@ -2156,7 +2181,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.build_log(check).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         check.log(&repo, &creds).await
     }
 
@@ -2164,7 +2189,7 @@ impl PullRequests for ProfilePulls {
         if self.on_azure(share) {
             return Ok(0);
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         ci::cancel_runs(&repo, creds, head).await
     }
 
@@ -2175,7 +2200,7 @@ impl PullRequests for ProfilePulls {
                 "Azure Repos runs no GitHub Actions jobs".to_owned(),
             ));
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         creds.rerun_job(&repo.slug, run, job).await
     }
 
@@ -2183,7 +2208,7 @@ impl PullRequests for ProfilePulls {
         if self.on_azure(share) {
             return Ok(true);
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         creds.workflow_run_finished(&repo.slug, run).await
     }
 
@@ -2194,7 +2219,7 @@ impl PullRequests for ProfilePulls {
         if self.on_azure(share) {
             return Ok(false);
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         Ok(!creds.workflow_files(&repo.slug).await?.is_empty())
     }
 
@@ -2209,7 +2234,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.ci_not_started(number, head, waited, wait).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         creds.ci_not_started(&repo.slug, head, waited, wait).await
     }
 
@@ -2229,7 +2254,7 @@ impl PullRequests for ProfilePulls {
         if self.on_azure(share) {
             return Ok(None);
         }
-        let (repo, _) = self.linked(share)?;
+        let (repo, _) = self.linked(share).await?;
         crate::github::actions_status(&repo.host).await
     }
 
@@ -2246,7 +2271,7 @@ impl PullRequests for ProfilePulls {
         }
         let profile = self.profile.reload()?;
         let repo = Self::repository(&profile, share)?;
-        copilot::update(&profile, &repo, number, head, boss_asks).await
+        copilot::update(&profile, &repo, &self.gh(), number, head, boss_asks).await
     }
 
     async fn copilot_reviewed(
@@ -2258,7 +2283,7 @@ impl PullRequests for ProfilePulls {
         if self.on_azure(share) {
             bail!("Copilot doesn't review Azure Repos' pull requests");
         }
-        let (_, creds) = self.linked(share)?;
+        let (_, creds) = self.linked(share).await?;
         copilot::submitted(&crate::tracker::GhApi::new(creds), id, review).await
     }
 
@@ -2266,7 +2291,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.mark_ready(azure_number(id)?).await;
         }
-        let (_, creds) = self.linked(share)?;
+        let (_, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds);
         let reply = api.graphql(
             "mutation MarkPullRequestReady($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
@@ -2284,7 +2309,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.reply_to_review(thread, body).await;
         }
-        let (_, creds) = self.linked(share)?;
+        let (_, creds) = self.linked(share).await?;
         reviews::reply(&crate::tracker::GhApi::new(creds), thread, body).await
     }
 
@@ -2292,7 +2317,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.resolve_review(thread).await;
         }
-        let (_, creds) = self.linked(share)?;
+        let (_, creds) = self.linked(share).await?;
         reviews::resolve(&crate::tracker::GhApi::new(creds), thread).await
     }
 
@@ -2300,14 +2325,14 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return Ok(azure.merge_repository().await);
         }
-        self.linked(share)
+        self.linked(share).await
     }
 
     async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
         if let Some(azure) = self.azure(share).await? {
             return azure.comment(azure_number(id)?, body).await;
         }
-        let (_, creds) = self.linked(share)?;
+        let (_, creds) = self.linked(share).await?;
         creds.comment_on_pull_request(id, body).await
     }
 
@@ -2321,7 +2346,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.set_commit_status(commit, state, description).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         set_maintenance_status(
             &crate::tracker::GhApi::new(creds),
             &repo.slug,
@@ -2357,7 +2382,7 @@ impl PullRequests for ProfilePulls {
             }
             return reviews;
         }
-        let (repo, creds) = match self.linked(share) {
+        let (repo, creds) = match self.linked(share).await {
             Ok(linked) => linked,
             Err(e) => {
                 let why = format!("{e:#}");
@@ -2392,7 +2417,7 @@ impl PullRequests for ProfilePulls {
         if let Some(azure) = self.azure(share).await? {
             return azure.add_labels(number, labels).await;
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         let endpoint = format!("repos/{}/issues/{number}/labels", repo.slug);
         let answer = crate::tracker::GhApi::new(creds)
             .rest("POST", &endpoint, Some(&json!({ "labels": labels })))
@@ -2437,7 +2462,7 @@ impl PullRequests for ProfilePulls {
         if self.on_azure(share) {
             return Ok(None);
         }
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds);
         approvals::read_policy(&api, &repo.slug, number, base)
             .await
@@ -2445,7 +2470,7 @@ impl PullRequests for ProfilePulls {
     }
 
     async fn approval_reviews(&self, share: &str, number: u64) -> Result<approvals::PullReviews> {
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         approvals::read_reviews(&crate::tracker::GhApi::new(creds), &repo.slug, number).await
     }
 
@@ -2455,7 +2480,7 @@ impl PullRequests for ProfilePulls {
         number: u64,
         reviewer: &approvals::Reviewer,
     ) -> Result<()> {
-        let (repo, creds) = self.linked(share)?;
+        let (repo, creds) = self.linked(share).await?;
         approvals::request(
             &crate::tracker::GhApi::new(creds),
             &repo.slug,
@@ -2474,7 +2499,8 @@ impl PullRequests for ProfilePulls {
             let azure = AzureRepos::for_linked(&profile, repo).await?;
             return azure.update(max_age).await;
         }
-        profile.github()?.update_clone(&repo, max_age).await
+        let creds = self.github_for(&profile, &repo).await?;
+        creds.update_clone(&repo, max_age).await
     }
 
     async fn task_base(&self, share: &str, base: &str) -> Result<TaskBase> {
@@ -2486,7 +2512,8 @@ impl PullRequests for ProfilePulls {
             let azure = AzureRepos::for_linked(&profile, repo).await?;
             return azure.task_base(base).await;
         }
-        profile.github()?.task_base(&repo, base).await
+        let creds = self.github_for(&profile, &repo).await?;
+        creds.task_base(&repo, base).await
     }
 
     /// Slower while GitHub's rate limit for the profile's token runs low (#1212).
@@ -2519,8 +2546,9 @@ pub(crate) enum BatchCi {
 }
 
 /// Where the boss merges a pull request step's pull request for its owner (see
-/// [`merge_host`]): GitHub through gh with the owner's GitHub account, or Azure Repos through
-/// az with the account the owner connected the repository to. Its fallbacks go through it too
+/// [`merge_host`]): GitHub through gh with the account the owner connected the repository to,
+/// else their GitHub account, or Azure Repos through az with the account the owner connected
+/// the repository to. Its fallbacks go through it too
 /// (#1894): bringing a queued pull request up to date when the folder's agent doesn't,
 /// following one whose folder's agent is gone, and reviewing the threads a round declined. So
 /// do the merge queue's batches (#1174, #1894): building a batch branch, running CI on it and
@@ -2539,8 +2567,9 @@ pub(crate) trait MergeHost: Send + Sync {
         None
     }
 
-    /// Fails when `profile` (the boss's, as it is now) no longer merges with this account.
-    fn confirm_account(&self, profile: &crate::Profile) -> Result<()>;
+    /// Fails when `profile` (the boss's, as it is now) no longer merges repository `slug` with
+    /// this account.
+    fn confirm_account(&self, profile: &crate::Profile, slug: &str) -> Result<()>;
 
     /// Waits while the ready pull request `ready` of repository `slug` on `host` can't be
     /// merged yet, from step branch `branch`: what it found, with the ID to merge it by. With
@@ -2677,13 +2706,9 @@ impl MergeHost for GithubCredentials {
         Some(self)
     }
 
-    fn confirm_account(&self, profile: &crate::Profile) -> Result<()> {
-        if profile.account_profile()?.config.github
-            != Some(crate::profile::GithubAuth::Gh {
-                user: self.user.clone(),
-                host: self.host.clone(),
-            })
-        {
+    fn confirm_account(&self, profile: &crate::Profile, slug: &str) -> Result<()> {
+        let now = crate::repo_account::github_account_for(profile, &self.host, slug)?;
+        if now != Some((self.host.clone(), self.user.clone())) {
             bail!("the boss's GitHub account changed while it was checking the pull request");
         }
         Ok(())
@@ -2815,16 +2840,29 @@ impl MergeHost for GithubCredentials {
 }
 
 /// Where the boss merges the pull requests of repository `slug` on `host`, picked by the host:
-/// with `profile`'s GitHub account, or on Azure Repos with the account its owner connected
-/// the repository to.
+/// on GitHub with the account `profile`'s owner connected the repository to, else with
+/// `profile`'s GitHub account, or on Azure Repos with the account its owner connected the
+/// repository to.
 pub(crate) async fn merge_host(
     profile: &crate::Profile,
     host: &str,
     slug: &str,
 ) -> Result<Box<dyn MergeHost>> {
+    merge_host_with(profile, host, slug, &Cli::gh()).await
+}
+
+/// [`merge_host`], asking `gh` for a GitHub account's token.
+async fn merge_host_with(
+    profile: &crate::Profile,
+    host: &str,
+    slug: &str,
+    gh: &Cli,
+) -> Result<Box<dyn MergeHost>> {
     Ok(match RepoHost::of_host(host) {
         RepoHost::AzureRepos => Box::new(AzureRepos::for_boss(profile, host, slug).await?),
-        RepoHost::Github => Box::new(profile.github()?),
+        RepoHost::Github => {
+            Box::new(crate::repo_account::github_for(profile, host, slug, gh).await?)
+        }
     })
 }
 
@@ -3684,5 +3722,157 @@ mod tests {
         assert_eq!(duration_words(Duration::from_secs(45)), "45 seconds");
         assert_eq!(duration_words(Duration::from_millis(1)), "1 second");
         assert_eq!(duration_words(Duration::ZERO), "0 seconds");
+    }
+
+    /// The tests' fake gh (`tests/fixtures/repo_account_gh.cjs`) in `dir`, with `signed_in`
+    /// (host to login to token).
+    fn gh_in(dir: &Path, signed_in: serde_json::Value) -> Cli {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("signed-in.json"), signed_in.to_string()).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("repo_account_gh.cjs");
+        let log = dir.join("gh.jsonl");
+        Cli::with_program(
+            "node",
+            vec![script.display().to_string(), log.display().to_string()],
+        )
+    }
+
+    /// A profile named `name` under `root`, signed in to GitHub as alice on github.com.
+    fn signed_in_as_alice(root: &Path, name: &str) -> crate::Profile {
+        let mut profile = crate::Profile::open_in(root, name).unwrap();
+        profile.config.github = Some(crate::profile::GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        profile
+    }
+
+    /// One repository per account (#2191): a member signed in to GitHub as alice on github.com
+    /// has a repository on a GHE.com host that it cloned with octo, kept as that repository's
+    /// account. Its pull request step pushes, opens the pull request and runs its rounds with
+    /// octo on that host, and its commits there are octo's; the boss, signed in as alice too,
+    /// merges with octo, the account it connected the repository to, and stops once that
+    /// changes. Their repository on github.com still takes alice.
+    #[tokio::test]
+    async fn a_repository_connected_to_its_own_github_account_is_pushed_opened_merged_and_committed_with_it()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = gh_in(
+            &tmp.path().join("gh"),
+            json!({
+                "github.com": {"alice": "gh-alice-token"},
+                "octo-corp.ghe.com": {"octo": "gh-octo-token"},
+            }),
+        );
+        let profiles = tmp.path().join("profiles");
+        let member = signed_in_as_alice(&profiles, "laptop");
+        let linked = |name: &str, host: &str, slug: &str| Repo {
+            name: name.into(),
+            slug: slug.into(),
+            host: host.into(),
+            path: tmp.path().join(name),
+            branch: "main".into(),
+        };
+        crate::github::RepoStore {
+            repos: vec![
+                linked("app", "octo-corp.ghe.com", "octo/app"),
+                linked("proofkin", "github.com", "mcbelton/proofkin"),
+            ],
+        }
+        .save(&member.repos_path())
+        .unwrap();
+        let repo = crate::repo_account::RepoRef {
+            host: "octo-corp.ghe.com".into(),
+            slug: "octo/app".into(),
+        };
+        let octo = crate::repo_account::RepoAccount::GhAuth {
+            user: "octo".into(),
+        };
+        let store = crate::repo_account::OsCredentialStore::new(member.clone());
+        crate::repo_account::keep_login(&member.dir, &repo, octo.clone(), &store).unwrap();
+
+        // Its pull request step and rounds push and call GitHub with octo, on its host.
+        let pulls = ProfilePulls::with_gh(member.clone(), gh.clone());
+        let (_, creds) = pulls.merge_repository("app").await.unwrap();
+        assert_eq!(
+            (
+                creds.user.as_str(),
+                creds.host.as_str(),
+                creds.token.as_str()
+            ),
+            ("octo", "octo-corp.ghe.com", "gh-octo-token")
+        );
+        let header = (
+            "GIT_CONFIG_KEY_0".to_owned(),
+            "http.https://octo-corp.ghe.com/.extraheader".to_owned(),
+        );
+        assert!(creds.git_env().contains(&header));
+        let (_, creds) = pulls.merge_repository("proofkin").await.unwrap();
+        assert_eq!(
+            (
+                creds.user.as_str(),
+                creds.host.as_str(),
+                creds.token.as_str()
+            ),
+            ("alice", "github.com", "gh-alice-token")
+        );
+
+        // Its commits are octo's on that host, and alice's in its other folder. (gh has no
+        // token for them here, so GitHub isn't asked about them.)
+        use crate::authorship::OwnerAccount;
+        let nobody = gh_in(&tmp.path().join("gh-nobody"), json!({}));
+        let authors = crate::authorship::ProfileAccount::with_gh(member.clone(), nobody);
+        let author = |user: crate::authorship::GithubUser| {
+            crate::authorship::GitSettings::default().identity(Some(&user))
+        };
+        let octo_author = author(authors.github_for("app").await.unwrap());
+        assert_eq!(
+            (octo_author.name.as_str(), octo_author.email.as_str()),
+            ("octo", "octo@users.noreply.octo-corp.ghe.com")
+        );
+        let alice_author = author(authors.github_for("proofkin").await.unwrap());
+        assert_eq!(alice_author.email, "alice@users.noreply.github.com");
+
+        // The boss merges with the account it connected the repository to.
+        let boss = signed_in_as_alice(&profiles, "boss");
+        let boss_store = crate::repo_account::OsCredentialStore::new(boss.clone());
+        crate::repo_account::connect(&boss.dir, &repo, octo, None, &boss_store, &gh)
+            .await
+            .unwrap();
+        let merges = merge_host_with(&boss, "octo-corp.ghe.com", "octo/app", &gh)
+            .await
+            .unwrap();
+        let github = merges.github().unwrap();
+        assert_eq!(
+            (
+                github.user.as_str(),
+                github.host.as_str(),
+                github.token.as_str()
+            ),
+            ("octo", "octo-corp.ghe.com", "gh-octo-token")
+        );
+        assert_eq!(merges.account_words(), "GitHub account octo");
+        merges.confirm_account(&boss, "octo/app").unwrap();
+        let own = merge_host_with(&boss, "github.com", "mcbelton/proofkin", &gh)
+            .await
+            .unwrap();
+        assert_eq!(own.github().unwrap().user, "alice");
+        own.confirm_account(&boss, "mcbelton/proofkin").unwrap();
+
+        // Connected to another account meanwhile, it no longer merges with octo.
+        let hubot = crate::repo_account::RepoAccount::GhAuth {
+            user: "hubot".into(),
+        };
+        crate::repo_account::keep_login(&boss.dir, &repo, hubot, &boss_store).unwrap();
+        let changed = merges.confirm_account(&boss, "octo/app").unwrap_err();
+        assert!(
+            format!("{changed:#}").contains("account changed"),
+            "{changed:#}"
+        );
+        own.confirm_account(&boss, "mcbelton/proofkin").unwrap();
     }
 }

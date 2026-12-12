@@ -2381,7 +2381,8 @@ impl Inner {
             &tip.commit,
         )
         .await?;
-        wt.commit_as_owner(self.commit_author.as_deref()).await;
+        wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
+            .await;
         let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
         // A try that a failure stopped after the model's checked work goes on with that work,
         // without running the model again (#1588).

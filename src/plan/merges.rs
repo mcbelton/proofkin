@@ -1928,7 +1928,7 @@ async fn try_review(
         fresh.config.delegate_signoffs,
         "delegated sign-offs were turned off during the review"
     );
-    creds.confirm_account(&fresh)?;
+    creds.confirm_account(&fresh, &slug)?;
     let upheld = answers
         .iter()
         .filter(|answer| answer.decision == DeclineDecision::Uphold)
@@ -2492,7 +2492,7 @@ impl MergeFor<'_> {
         if current.config.plan_merge != PlanMerge::Auto {
             bail!("automatic merges were turned off");
         }
-        self.creds.confirm_account(&current)?;
+        self.creds.confirm_account(&current, self.slug)?;
         if self.cancelled.requested()
             || self.stopped.is_some_and(RunCancellation::requested)
             || self.agent.standby()
@@ -2971,7 +2971,7 @@ impl BatchLead {
         current.config.plan_merge == PlanMerge::Auto
             && current.config.plan_merge_queue == PlanMergeQueue::Strict
             && current.config.plan_merge_freeze.is_none()
-            && creds.confirm_account(&current).is_ok()
+            && creds.confirm_account(&current, &self.batch.slug).is_ok()
             && !self.cancelled.requested()
             && !self.agent.standby()
     }

@@ -85,9 +85,12 @@ makes each change on its machine.
   the same user: on Azure DevOps, the Azure CLI, checked with `az account show`; on GitHub, the
   `gh` account signed in on the repository's host. It keeps that account as the repository's
   account there, and shares the clone with you as the folder, with full access and pull request
-  steps, as a digital worker does. No token is sent to a peer: a repository connected with a
-  token is cloned only on your digital workers, so connect it with gh auth or az login to reach
-  your peers.
+  steps, as a digital worker does. The folder's pull request steps then push, open and follow
+  its pull requests, and author its commits, with that account on the repository's host,
+  whatever GitHub account the peer's profile signs in with for its other repositories (see
+  [Repository accounts](repository-accounts.md#after-it-is-connected)). No token is sent to a
+  peer: a repository connected with a token is cloned only on your digital workers, so connect
+  it with gh auth or az login to reach your peers.
 - **The checks and the skill.** The checks you keep (beside the ones the folder has) and the
   skill you save are saved on each peer's folder too. A peer names each tool the checks need
   that it lacks or has too old there, which checks will fail without it, and its fix.

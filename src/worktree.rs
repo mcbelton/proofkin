@@ -899,12 +899,12 @@ impl Worktree {
     }
 
     /// Has its commits authored and committed as the folder's owner (see
-    /// [`crate::authorship`]): with their GitHub account's email when `account` has one, else
-    /// their git identity; signed when their git signs.
-    pub async fn commit_as_owner(&mut self, account: Option<&dyn OwnerAccount>) {
+    /// [`crate::authorship`]): with the email of the GitHub account `account` has for folder
+    /// `share` when it has one, else their git identity; signed when their git signs.
+    pub async fn commit_as_owner(&mut self, account: Option<&dyn OwnerAccount>, share: &str) {
         let settings = git_settings(&self.path).await;
         let github = match account {
-            Some(account) => account.github().await,
+            Some(account) => account.github_for(share).await,
             None => None,
         };
         self.identity = Some(settings.identity(github.as_ref()));
@@ -3282,7 +3282,7 @@ pub(crate) mod tests {
         let mut wt = Worktree::create(repo.path(), root.path(), branch)
             .await
             .unwrap();
-        wt.commit_as_owner(Some(&Octo)).await;
+        wt.commit_as_owner(Some(&Octo), "app").await;
         std::fs::write(wt.path.join("a.txt"), "task\n").unwrap();
         let (record, _) = wt.commit("Task work").await.unwrap();
         drop(wt);
@@ -3302,7 +3302,7 @@ pub(crate) mod tests {
         let mut round = Worktree::for_pull_request(repo.path(), root.path(), branch, &head)
             .await
             .unwrap();
-        round.commit_as_owner(Some(&Octo)).await;
+        round.commit_as_owner(Some(&Octo), "app").await;
         std::fs::write(round.path.join("a.txt"), "round\n").unwrap();
         git(&round.path, &hooks, &["add", "-A"]).await.unwrap();
         let tree = round.resolution_tree().await.unwrap();
@@ -3318,14 +3318,14 @@ pub(crate) mod tests {
 
         // Set not to sign: neither is signed.
         config("commit.gpgsign", "false".into()).await;
-        round.commit_as_owner(Some(&Octo)).await;
+        round.commit_as_owner(Some(&Octo), "app").await;
         let unsigned = round.commit_pull_changes(&tree, "Fix CI: test").await;
         assert!(!made(unsigned.unwrap()).await.contains("gpgsig"));
         drop(round);
         let mut wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2-1")
             .await
             .unwrap();
-        wt.commit_as_owner(Some(&Octo)).await;
+        wt.commit_as_owner(Some(&Octo), "app").await;
         std::fs::write(wt.path.join("b.txt"), "task\n").unwrap();
         let (record, _) = wt.commit("Task work").await.unwrap();
         let task = made(record.commit.unwrap()).await;
@@ -3389,7 +3389,7 @@ pub(crate) mod tests {
         let mut wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2134-1")
             .await
             .unwrap();
-        wt.commit_as_owner(Some(&Octo)).await;
+        wt.commit_as_owner(Some(&Octo), "app").await;
         std::fs::write(wt.path.join("a.txt"), "one\nfixed\n").unwrap();
         git(&wt.path, &wt.hooks, &["add", "-A"]).await.unwrap();
         model_commits(&wt, "The model's fix").await;

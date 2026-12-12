@@ -12,6 +12,7 @@ use tokio::process::Command;
 use super::reviews::{Author, Page, confirmed};
 use crate::Profile;
 use crate::github::{GithubCredentials, Repo};
+use crate::repo_account::Cli;
 use crate::tracker::{Api, GhApi};
 
 /// Kept across attempts of a step so it keeps waiting for a review it requested,
@@ -47,6 +48,7 @@ impl CopilotReview {
 pub(super) async fn update(
     profile: &Profile,
     repo: &Repo,
+    gh: &Cli,
     number: u64,
     pushed: Option<&str>,
     boss_asks: bool,
@@ -62,7 +64,8 @@ pub(super) async fn update(
         Err(error) => return Err(error).context("reading the last Copilot request"),
     };
     // This profile's own switch covers every pull request it opens; its boss's covers those
-    // of its plans, when the boss is its owner's own (#1282). It asks with its own account.
+    // of its plans, when the boss is its owner's own (#1282). It asks with its own account for
+    // the repository (see [`crate::repo_account::github_for`]).
     let asks = profile.config.copilot_review || boss_asks;
     let Some(head) = pushed.filter(|head| asks && previous.can_ask_at(head)) else {
         return Ok((previous, None));
@@ -75,7 +78,8 @@ pub(super) async fn update(
     let retry = || CopilotReview::TryNextPush {
         head: head.to_owned(),
     };
-    let (review, notice) = match request(&profile.github()?, &repo.slug, number).await {
+    let creds = crate::repo_account::github_for(profile, &repo.host, &repo.slug, gh).await?;
+    let (review, notice) = match request(&creds, &repo.slug, number).await {
         Ok(200..=299) => (pending(Some(start)), None),
         Ok(409) => (pending(None), None),
         Ok(code @ (403 | 422)) => (
