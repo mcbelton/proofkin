@@ -3237,6 +3237,9 @@ details.form-section { display: block; }
 .standin-digest { display: flex; flex-direction: column; gap: 6px; }
 .standin-digest h4 { margin: 4px 0 0; font-size: 12.5px; }
 .standin-digest p { margin: 0; }
+/* A knowledge gap's questions: each a line of its own, wrapping as text, not a row of the list. */
+.standin-gap-questions li, .list .standin-gap-questions li { display: list-item; padding: 0; overflow-wrap: anywhere; }
+.list .standin-gap-questions li:hover { background: none; }
 .list li.standin-entry { display: flex; flex-direction: column; align-items: stretch; gap: 4px; border: 1px solid var(--border); }
 .standin-entry p { margin: 0; overflow-wrap: anywhere; }
 .standin-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; overflow-wrap: anywhere; }

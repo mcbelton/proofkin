@@ -29,12 +29,12 @@ use serde::{Deserialize, Serialize};
 use super::channels::Thread;
 use super::confidence::{Applied, Confidence};
 use super::drafts::Draft;
-use super::listening::Listed;
+use super::listening::{Listed, OffSubject};
 use super::practice::{Graded, Practice};
 use super::reactions::{Reacted, Reaction};
 use super::writing::Writing;
 use super::{
-    DAY_SECS, Decision, Judgment, ModelUse, Posted, Question, Source, StandIn, answers,
+    DAY_SECS, Decision, Judgment, Lacking, ModelUse, Posted, Question, Source, StandIn, answers,
     duration_secs, indented,
 };
 use crate::audit::AuditLog;
@@ -222,6 +222,18 @@ pub struct Entry {
     /// (see [`super::practice`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub practice: Option<Practice>,
+    /// For a question off the subject of the place the owner listed where it was asked: what
+    /// the stand-in did with it there, staying quiet or taking a message (see
+    /// [`Judgment::off_subject`]); none for any other entry, and in entries logged before the
+    /// log kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_subject: Option<OffSubject>,
+    /// For a message taken, what the stand-in lacked to answer it, when the owner can add it
+    /// (see [`Lacking`]): the digest groups those no source covered as knowledge gaps (see
+    /// [`super::digest`]). None for any other entry, and in entries logged before the log kept
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacking: Option<Lacking>,
 }
 
 /// The owner's mark on an answer the stand-in gave (see [`mark`]).
@@ -337,6 +349,8 @@ impl Entry {
             writing: judged.writing.clone().map(redacted_writing),
             reaction: None,
             practice: None,
+            off_subject: judged.off_subject,
+            lacking: judged.lacking,
         }
     }
 

@@ -2400,6 +2400,32 @@
     </form>
   </dialog>
 
+  <dialog id="standin-gap-dialog" aria-labelledby="standin-gap-h" aria-describedby="standin-gap-intro">
+    <form id="standin-gap-form" class="tool-form standin-form" novalidate>
+      <h2 id="standin-gap-h">Answer and save as FAQ</h2>
+      <p class="muted small" id="standin-gap-intro">One answer for the questions of this knowledge gap that still wait for you. It is saved once to the topic as an FAQ entry, so the <span class="whole-word">stand-in</span> answers from it next time, and each question is marked done. Nothing is sent to the askers.</p>
+      <p class="small" id="standin-gap-shown"></p>
+      <ul class="plain-list small standin-gap-questions" id="standin-gap-questions" aria-labelledby="standin-gap-shown"></ul>
+      <div class="field">
+        <label for="standin-gap-text">Your answer</label>
+        <textarea id="standin-gap-text" rows="5" maxlength="4000" aria-describedby="standin-gap-text-hint standin-gap-text-error"></textarea>
+        <span class="muted small" id="standin-gap-text-hint">In your own words, at most 4000 characters. The FAQ entry asks the oldest question.</span>
+        <p class="form-error field-error" id="standin-gap-text-error" role="alert"></p>
+      </div>
+      <div class="field">
+        <label for="standin-gap-topic">Topic</label>
+        <select id="standin-gap-topic" aria-describedby="standin-gap-topic-hint standin-gap-topic-error"></select>
+        <span class="muted small" id="standin-gap-topic-hint">Its knowledge gets the FAQ entry. First comes the topic most of the questions were routed to.</span>
+        <p class="form-error field-error" id="standin-gap-topic-error" role="alert"></p>
+      </div>
+      <p class="form-error field-error" id="standin-gap-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="standin-gap-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="standin-gap-submit" data-icon="book">Save as FAQ</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="standin-draft-dialog" aria-labelledby="standin-draft-h" aria-describedby="standin-draft-intro">
     <form id="standin-draft-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-draft-h">Edit the stand-in's answer</h2>

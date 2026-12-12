@@ -187,6 +187,70 @@ pub async fn answer(
     log::record_answer(profile, &entry.id, answered)
 }
 
+/// The most questions of a knowledge gap one answer may take (see [`answer_gap`]).
+pub const MAX_GAP_QUESTIONS: usize = 200;
+
+/// Answers the questions `ids` of a knowledge gap of the digest (see
+/// [`super::digest::KnowledgeGap`]), each waiting in `profile`'s queue at `now`, with one
+/// answer `text`, saved once as an FAQ entry for the oldest of them to the stand-in topic
+/// `save_to`: each records the answer, saved there, and is marked done. Nothing is sent to
+/// the askers. Fails with a [`Refused`] for an answer that can't be taken as given, changing
+/// nothing. Returns the entries as changed, oldest first.
+pub fn answer_gap(
+    profile: &Profile,
+    ids: &[String],
+    text: &str,
+    save_to: &str,
+    now: u64,
+) -> Result<Vec<Entry>> {
+    if ids.is_empty() {
+        return Err(Refused::error(
+            "ids",
+            "no question of the gap waits for you",
+        ));
+    }
+    if ids.len() > MAX_GAP_QUESTIONS {
+        return Err(Refused::error(
+            "ids",
+            format!("one answer takes at most {MAX_GAP_QUESTIONS} questions"),
+        ));
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    for id in ids {
+        let entry =
+            log::waiting(profile, id, now).map_err(|e| Refused::error("ids", format!("{e:#}")))?;
+        if !entries.iter().any(|known| known.id == entry.id) {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by_key(|entry| entry.at);
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Refused::error("text", "write your answer first"));
+    }
+    if text.chars().count() > MAX_ANSWER {
+        return Err(Refused::error(
+            "text",
+            format!("the answer is longer than {MAX_ANSWER} characters: shorten it"),
+        ));
+    }
+    let saved = save_target(profile, save_to)?;
+    let faq = faq_entry(&entries[0].question, text, &owner_name(profile), now);
+    save(profile, &saved.knowledge, &faq)?;
+    entries
+        .iter()
+        .map(|entry| {
+            let answered = OwnerAnswer {
+                at: now,
+                text: text.to_owned(),
+                sent: None,
+                saved: Some(saved.clone()),
+            };
+            log::record_answer(profile, &entry.id, answered)
+        })
+        .collect()
+}
+
 /// Where sending the owner's answer to a question posts it: in a Teams chat, quoting the
 /// question, or in the thread of a watched Teams channel the question was asked in.
 #[derive(Debug, Clone, PartialEq, Eq)]

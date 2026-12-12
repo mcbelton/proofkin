@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -16,7 +16,7 @@ const { app, loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "try", "try-missing", "try-place", "log",
-  "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
+  "digest", "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
   "practice", "going-live", "evals", "learning", "learning-stop"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
@@ -55,11 +55,11 @@ const sandbox = Object.assign(loadApp({}), {
 });
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "standin-answer-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
-for (const id of ["#standin-dialog", "#standin-answer-dialog", "#standin-draft-dialog", "#standin-grade-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
+for (const id of ["#standin-dialog", "#standin-answer-dialog", "#standin-gap-dialog", "#standin-draft-dialog", "#standin-grade-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
 for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guardDialog($(id));
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
@@ -846,8 +846,14 @@ async function logCases() {
     "3 questions: 1 answered, 1 message taken, 1 skipped. 1 still waits for you.";
   assert.ok(digest.startsWith(head), digest);
   assert.deepEqual($("#standin-digest").querySelectorAll("h4").map((h) => h.textContent),
-    ["Answered", "Taken messages that still wait for you"]);
-  assert.deepEqual(shown("#standin-digest ul"), ["a1a1a1a1"]);
+    ["By place", "Answered", "Taken messages that still wait for you"]);
+  // No place is listed: every question counts in the section for everywhere else, which has
+  // no status.
+  assert.deepEqual($("#standin-digest").querySelectorAll("li.standin-digest-place").map(words),
+    ["Everywhere else: 1:1 chats, chats you don't list and peers 3 questions: 1 answered (33%), 1 message taken, 0 stayed quiet, 1 skipped."]);
+  assert.equal($("#standin-digest li.standin-digest-place .badge"), null);
+  assert.deepEqual($("#standin-digest").querySelectorAll("li.standin-entry[data-id]").map((li) => li.dataset.id),
+    ["a1a1a1a1", "b2b2b2b2"]);
   const gist = words($('#standin-digest li[data-id="a1a1a1a1"]'));
   for (const part of ["Adele Vance (adele@contoso.com)", `Asked ${stamp(answered.at_ms)} · topic payments-release`,
     answered.question, "Payments release plan · Dates", "Runbook (javascript:alert(1))"]) {
@@ -945,6 +951,129 @@ async function logCases() {
   S.standinState.log = { ...S.standinState.log, log: [] };
   S.renderStandinLog();
   assert.equal(textOf("#standin-log"), "No questions yet: what the stand-in decides for each question from Teams and peers shows here.");
+}
+
+// ---------- the digest's places and knowledge gaps (#1848) ----------
+// tests/ui.rs seeds alice's log as for the log cases, plus three questions in the last hours:
+// f1f1f1f1 and f2f2f2f2 taken because no source covered them, both about ingestion lag on the
+// EU cluster, and f3f3f3f3 off the subject of Design review, where it stayed quiet. Alice is
+// away since four hours ago, with the topic payments-release, and lists Design review (in
+// practice), Payments crew (live) and Old project (paused).
+async function digestCases() {
+  const { audit } = auditing();
+  const gapPath = "/api/standin/digest/gaps/answer";
+  await S.loadStandin();
+  const { digest } = (await raw("GET", "/api/standin/digest")).body;
+  const box = $("#standin-digest");
+  assert.deepEqual(box.querySelectorAll("h4").map((h) => h.textContent),
+    ["By place", "Answered", "Taken messages that still wait for you", "Knowledge gaps: messages taken because no source covered them"]);
+
+  // A section per place, in the order listed, with its status now and what the stand-in
+  // decided there; one without questions says so. Nothing was asked anywhere else.
+  const places = box.querySelectorAll("li.standin-digest-place");
+  const expected = [
+    ["Practice", "3 questions: 0 answered (0%), 2 messages taken, 1 stayed quiet, 0 skipped."],
+    ["Live", "3 questions: 1 answered (33%), 1 message taken, 0 stayed quiet, 1 skipped."],
+    ["Paused", "No questions."],
+  ];
+  assert.equal(places.length, expected.length, JSON.stringify(digest.places));
+  for (const [i, li] of places.entries()) {
+    const place = digest.places[i];
+    const [status, counts] = expected[i];
+    assert.equal(words(li), `${place.name.charAt(0).toUpperCase()}${place.name.slice(1)} ${status} ${counts}`);
+    assert.equal(li.querySelector(".badge").textContent, status);
+  }
+  assert.ok(digest.places[0].name.includes("Design review"), digest.places[0].name);
+
+  // The knowledge gap: what it is, the topic its questions were routed to, each question with
+  // whether it waits, what its buttons do, Add a source… and Answer and save as FAQ….
+  const [gap] = digest.gaps;
+  assert.equal(digest.gaps.length, 1, JSON.stringify(digest.gaps));
+  assert.deepEqual(gap.waiting, ["f1f1f1f1", "f2f2f2f2"]);
+  const gapItem = () => $("#standin-digest li.standin-digest-gap");
+  const sourceButton = () => gapItem().querySelector(".standin-gap-source");
+  const answerButton = () => gapItem().querySelector(".standin-gap-answer");
+  assert.equal(words(gapItem().querySelector(".standin-entry-head")), `${gap.shown.charAt(0).toUpperCase()}${gap.shown.slice(1)}`);
+  assert.equal(gap.shown, "2 questions about ingestion lag EU cluster had no source");
+  assert.ok(words(gapItem()).includes("Routed to the topic payments-release"), words(gapItem()));
+  const questions = () => gapItem().querySelectorAll(".standin-gap-questions li");
+  assert.deepEqual(questions().map((li) => li.dataset.id), ["f1f1f1f1", "f2f2f2f2"]);
+  for (const [i, li] of questions().entries()) {
+    const q = gap.questions[i];
+    assert.equal(words(li), `${q.asker.name} (${q.asker.id}), ${stamp(q.at)}: ${q.gist} (waits for you)`);
+  }
+  const hint = () => words($(`#${sourceButton().getAttribute("aria-describedby")}`));
+  assert.equal(hint(), "Add a source… opens the sources of the topic payments-release. Answer and save as FAQ… saves one answer to a topic and marks the 2 questions that wait done, sending nothing to the askers.");
+  assert.equal(answerButton().getAttribute("aria-describedby"), sourceButton().getAttribute("aria-describedby"));
+  assert.equal(sourceButton().textContent, "Add a source…");
+  assert.equal(answerButton().textContent, "Answer and save as FAQ…");
+  assert.ok(!answerButton().disabled);
+  audit(card);
+
+  // Add a source…: Set up… on Topics, changing payments-release, with A Microsoft 365 search
+  // picked and shown, its subject as the search's words, focus on them; closing it gives focus
+  // back.
+  await fire(sourceButton(), "click");
+  assert.ok(dialog.open, "Set up… opens");
+  assert.equal($("#standin-tab-topics").getAttribute("aria-selected"), "true");
+  assert.equal($("#standin-topic-name").value, "payments-release");
+  assert.ok(!$("#standin-sources-body").hidden, "its sources show");
+  assert.ok(document.querySelectorAll('input[name="standin-source-kind"]').find((r) => r.value === "search").checked);
+  assert.ok(!$("#standin-source-query-field").hidden, "the search's words show");
+  assert.equal($("#standin-source-add").textContent, "Add search");
+  assert.equal($("#standin-source-query").value, gap.subject);
+  assert.equal(document.activeElement, $("#standin-source-query"));
+  await fire($("#standin-close"), "click");
+  assert.ok(!dialog.open);
+  assert.equal(document.activeElement, sourceButton());
+
+  // Answer and save as FAQ…: what the gap is, the questions that wait, the topic its questions
+  // were routed to; an empty answer is refused in the server's words by the field, keeping
+  // the dialog open; Cancel gives focus back to the button.
+  const answering = $("#standin-gap-dialog");
+  await fire(answerButton(), "click");
+  assert.ok(answering.open);
+  assert.equal(textOf("#standin-gap-shown"), `${gap.shown.charAt(0).toUpperCase()}${gap.shown.slice(1)}. The 2 that wait for you:`);
+  assert.deepEqual($("#standin-gap-questions").children.map((li) => li.dataset.id), ["f1f1f1f1", "f2f2f2f2"]);
+  assert.deepEqual(optionsOf("#standin-gap-topic"), [["payments-release", "payments-release"]]);
+  assert.equal($("#standin-gap-topic").value, "payments-release");
+  assert.equal(document.activeElement, $("#standin-gap-text"));
+  audit(answering);
+  const empty = await refusal("POST", gapPath, { ids: gap.waiting, text: "", topic: "payments-release" }, "text");
+  assert.equal(await submit("#standin-gap-form", "#standin-gap-submit", "Saving…"), 1);
+  shownAt("standin-gap-text", empty, answering);
+  assert.ok(answering.open);
+  await fire($("#standin-gap-cancel"), "click");
+  assert.ok(!answering.open);
+  assert.equal(document.activeElement, answerButton());
+
+  // Saved: one request with the questions that wait, the answer and the topic. The dialog
+  // closes, the questions leave the queue, the gap says they no longer wait, Answer and save
+  // as FAQ… is off and focus is on Add a source….
+  await fire(answerButton(), "click");
+  assert.equal($("#standin-gap-text").value, "", "a new answer starts empty");
+  const text = "Restart the EU ingestion workers: the runbook has the steps.";
+  await type("#standin-gap-text", text);
+  const sent = requests.length;
+  await submit("#standin-gap-form", "#standin-gap-submit", "Saving…");
+  assert.deepEqual(requests[sent], { method: "POST", path: gapPath });
+  assert.deepEqual(bodies[sent], { ids: ["f1f1f1f1", "f2f2f2f2"], text, topic: "payments-release" });
+  assert.ok(!answering.open);
+  const queue = (await raw("GET", "/api/standin/queue")).body.queue.map((entry) => entry.id);
+  assert.ok(!queue.includes("f1f1f1f1") && !queue.includes("f2f2f2f2"), JSON.stringify(queue));
+  assert.deepEqual($("#standin-queue").children.map((li) => li.dataset.id), queue);
+  for (const li of questions()) assert.ok(words(li).endsWith("(no longer waits)"), words(li));
+  assert.ok(answerButton().disabled, "nothing of the gap waits");
+  assert.ok(hint().endsWith("None of these questions waits for you now."), hint());
+  assert.equal(document.activeElement, sourceButton());
+  assert.equal(lastToast(), "Saved your answer to the topic payments-release as an FAQ entry and marked 2 questions done");
+  const logged = (await raw("GET", "/api/standin/log")).body.log.filter((e) => e.id.startsWith("f"));
+  for (const id of ["f1f1f1f1", "f2f2f2f2"]) {
+    const entry = logged.find((e) => e.id === id);
+    assert.equal(entry.answers[0].text, text, id);
+    assert.ok($(`#standin-log li[data-id="${id}"]`), `${id} shows in the log`);
+  }
+  audit(card);
 }
 
 // ---------- answering from the queue ----------
@@ -3432,7 +3561,7 @@ async function learningStopCases() {
 const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
-  "try-place": tryPlaceCases, log: logCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
+  "try-place": tryPlaceCases, log: logCases, digest: digestCases, answer: answerCases, listening: listeningCases, accessibility: accessibilityCases,
   confidence: confidenceCases, thresholds: thresholdsCases, label: labelCases, drafts: draftsCases, marks: marksCases,
   sources: sourcesCases, writing: writingCases, practice: practiceCases, "going-live": goingLiveCases, evals: evalsCases,
   learning: learningCases, "learning-stop": learningStopCases,

@@ -1122,7 +1122,8 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
 **Stand-in** (designed, not built yet): a personal AI assistant that answers for you in
 Microsoft Teams while you're away, from knowledge topics you choose, always labeled as an AI
 acting for you, or tells people their question is saved for you. When you're back, a digest
-shows what it answered and what's waiting. It runs on your own agent, with your own Microsoft
+shows what it answered, how it did in each place, the questions no source covered, and what's
+waiting. It runs on your own agent, with your own Microsoft
 365 sign-in. See [docs/stand-in.md](docs/stand-in.md), tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824). A last model step writes each reply
 the asker sees from the checked answer and the facts it may state only, in the tone you set
@@ -11677,9 +11678,18 @@ its title says how many questions wait (none shows when none do):
   the answer) or **Wrong** (with an optional note), and for Good or Small edits, **Save to
   topic**. **Save grade** grades it and marks it done.
 - **Digest of your time away**: the digest, as `standin digest` prints it (see **Digest**
-  below): the counts by decision, each answered question with who asked, its gist, topic and
-  sources, its confidence score (folded) and your mark, the taken messages that still wait
-  (saying when a draft of the answer waits for you), the replies whose post failed, the
+  below): the counts by decision; **By place**, a section for each chat, team and channel you
+  list (and one for everywhere else, when questions came from there) with its status now
+  (practice, live or paused) and its questions answered (with the share answered), taken as
+  messages, stayed quiet and skipped; each answered question with who asked, its gist, topic
+  and sources, its confidence score (folded) and your mark, the taken messages that still wait
+  (saying when a draft of the answer waits for you); the **Knowledge gaps**, the messages taken
+  because no source covered them, one group per subject ("2 questions about ingestion lag had
+  no source") with each question and whether it still waits, **Add a source…** (opens **Set
+  up…** on the topic's sources with **A Microsoft 365 search** picked, its subject as the
+  search's words) and **Answer and
+  save as FAQ…** (one answer, saved once to a topic as an FAQ entry, marks the questions that
+  wait done and sends nothing to the askers); the replies whose post failed, the
   times the agent wasn't running and the days the stand-in's Work IQ budget ran out; then
   where it goes and where the last one went. With no time away yet, it says so.
 - **Log**: the decisions, as `standin log` keeps them but newest first, 20 at a time
@@ -11757,8 +11767,13 @@ answer as `standin mark` does and gives it (`marked`), refusing a question it di
 with field `id`. `GET /api/standin/digest` gives the digest as `standin digest` does
 (`{"period", "digest", "last", "daily", "notices", "shown"}`: `period` is `away`, `last`,
 `since` or null, `notices` the sign-off notices setting or null, times in milliseconds; each
-answered question has its `confidence` and `mark`, each waiting one `draft_held`), with
-`?since=7d` of that time; `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
+answered question has its `confidence` and `mark`, each waiting one `draft_held`; `places`
+has each place's `name`, `status`, `counts` and `share` answered, and `gaps` each knowledge
+gap's `subject`, `topic`, `count`, `questions` and the IDs that still wait, `waiting`), with
+`?since=7d` of that time; `POST /api/standin/digest/gaps/answer` with `{"ids", "text",
+"topic"}` answers a gap's waiting questions with one answer saved once as an FAQ entry of the
+topic, marks each done and sends nothing, giving them (`answered`) and the `queue`;
+`PUT /api/standin` with `digest_daily` (`true` or `false`) changes
 the daily digest. `GET` and `PUT /api/standin/listening` read and save where the stand-in
 listens (the watched channels among it, as `standin channel` changes them), with each listed
 place's `topics`, `off_subject`, `brief`, `post_at`, `draft_at` and `status`, refusing a topic the
@@ -12021,19 +12036,30 @@ nothing of the log goes to peers.
   most 120 characters, secrets redacted), the topic and the sources, whether its reply was
   only a dry run, its confidence score with each signal's points, and your right or wrong
   mark, with the command that marks one (`standin mark`); each taken message that still waits
-  in the queue, and whether a draft of its answer waits for you; the replies whose post
-  failed; the times the agent wasn't running when a poll was due (its machine off or asleep,
-  from `standin-polls.json`); and the days the stand-in's daily Work IQ budget was spent. It
-  goes through the profile's sign-off notices (`proofkin workiq notices`): by mail to your own
+  in the queue, and whether a draft of its answer waits for you; a section for each chat, team
+  and channel you list, in your order, with its status now (practice, live or paused), and
+  one for everywhere else (1:1 chats, chats you don't list and peers) when questions came from
+  there, each counting the questions asked there, answered (where it practices, those it
+  would have answered) with the share answered, taken as messages, stayed quiet and skipped;
+  the knowledge gaps, the messages taken because no source covered them, grouped by subject
+  without the model ("2 questions about ingestion lag had no source"), each with the topic its
+  questions were routed to and each question with whether it still waits, and the commands
+  that fill one (`standin source add`, `standin queue answer --save-to`; on the Stand-in card,
+  **Add a source…** and **Answer and save as FAQ…**); the replies whose post failed; the times
+  the agent wasn't running when a poll was due (its machine off or asleep, from
+  `standin-polls.json`); and the days the stand-in's daily Work IQ budget was spent. It goes
+  through the profile's sign-off notices (`proofkin workiq notices`): by mail to your own
   address in full, or in the chosen Teams chat with only the counts and the command for the
-  details (the chat may have other members), sent once and never retried (a failure is
-  recorded, and the agent logs only its kind). With no notices set, it is in the web UI's
-  Stand-in card and `standin digest` only. With `away auto`, coming back is noticed on a fresh
-  read of your automatic replies, not a stale one. With `digest daily on`, the agent also
-  sends one each morning at the start of your working hours (read from your Outlook settings
-  with `fetch /me/mailboxSettings` once a day; Monday to Friday from 08:00 when they can't be
-  read) while you are away, covering the time since the last one, with every message that
-  still waits. Its Work IQ calls count toward the stand-in's own daily budget. Proofkin keeps
+  details (the chat may have other members: never a question's text, an asker, a place's name
+  or a gap's subject, only how many messages taken had no source), sent once and never
+  retried (a failure is recorded, and the agent logs only its kind). With no notices set, it
+  is in the web UI's Stand-in card and `standin digest` only. With `away auto`, coming back is
+  noticed on a fresh read of your automatic replies, not a stale one. With `digest daily on`,
+  the agent also sends one each morning at the start of your working hours (read from your
+  Outlook settings with `fetch /me/mailboxSettings` once a day; Monday to Friday from 08:00
+  when they can't be read) while you are away, covering the time since the last one, with
+  every message that still waits. Its Work IQ calls count toward the stand-in's own daily
+  budget. Proofkin keeps
   only the digest's times and where each went, in the profile's owner-only
   `standin-digest.json`; the digest itself is built again from the log when shown, so it keeps
   nothing the log doesn't. The agent logs where each digest went ("stand-in: you are back: the

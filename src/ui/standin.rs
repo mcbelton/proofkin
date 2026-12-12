@@ -1249,6 +1249,43 @@ pub(super) async fn queue_answer(
     })))
 }
 
+/// Answers the questions of a knowledge gap of the digest (its `waiting` IDs) with one answer,
+/// `{"ids", "text", "topic"}`: saves it once to the stand-in topic `topic` as an FAQ entry
+/// for the oldest of them, and marks each done, recording the answer (see
+/// [`answers::answer_gap`]). Nothing is sent to the askers. Refuses what can't be done as
+/// asked, in its words, naming the field (`ids`, `text` or `topic`), changing nothing.
+/// Answers the entries as changed (`answered`) and the queue now.
+pub(super) async fn gap_answer(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("answer", &body)?;
+    only("answer", body, &["ids", "text", "topic"])?;
+    let ids = match body.get("ids") {
+        Some(Value::Array(ids)) => ids
+            .iter()
+            .map(|id| self::text("ids", id))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(refused("ids", "ids is a list of the gap's question IDs")),
+    };
+    let text = match body.get("text") {
+        Some(given) => self::text("text", given)?,
+        None => String::new(),
+    };
+    let topic = match body.get("topic") {
+        None | Some(Value::Null) => String::new(),
+        Some(topic) => self::text("topic", topic)?,
+    };
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entries = answers::answer_gap(&profile, &ids, &text, &topic, now).map_err(refusal_of)?;
+    let answered: Vec<Value> = entries.iter().map(|entry| entry_of(entry, now)).collect();
+    Ok(Json(json!({
+        "answered": answered,
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
 /// The refusal of a change to a held draft, or of an answer, as the API answers it: in its
 /// words, naming its field; a send that failed (and was logged) is answered 502.
 fn refusal_of(e: anyhow::Error) -> ApiError {
