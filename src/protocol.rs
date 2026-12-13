@@ -697,6 +697,53 @@ pub struct MachineInfo {
     /// send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<OwnerLimits>,
+    /// For an agent in WSL: the machine ID of the Windows that hosts it, which that Windows'
+    /// agents report and confirm by naming it among their `guests` (#2268). A boss counts it
+    /// with them then (see [`crate::machine_link`]). Older agents send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The agents in WSL on this machine that link to it, by endpoint ID: those registered in
+    /// its Proofkin home (#2268). Older agents send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guests: Vec<String>,
+    /// What moving a profile's work folders here (`proofkin setup work-drive`) changed of the
+    /// processors antivirus keeps busy while checks run, once checks since measured it, for a
+    /// day (#2268). Older agents send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<WorkMove>,
+    /// In a boss's list of its peers, a guest it counts with its host (#2268): the machine ID
+    /// the guest reported, its own Proofkin home's, while `id` is its host's. Never sent.
+    #[serde(skip)]
+    pub joined_from: Option<String>,
+}
+
+/// What moving a profile's work folders changed of what antivirus uses of a machine's
+/// processors while checks run (#2268, see [`crate::work_folders::antivirus`]): before the
+/// move and since, in numbers only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkMove {
+    /// When the work folders moved, in Unix milliseconds: which move it is.
+    pub at_ms: u64,
+    /// The machine's task budget while the checks since the move ran, which a higher one
+    /// starts from: none when it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<u32>,
+    pub before: ChecksUse,
+    pub after: ChecksUse,
+}
+
+/// What antivirus and the checks themselves kept busy of a machine's processors while a
+/// profile's checks ran, in thousandths of a processor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChecksUse {
+    /// How many checks it measured.
+    pub checks: u32,
+    /// The processors antivirus kept busy for each check running at once, on average.
+    pub antivirus: u32,
+    /// The processors a check kept busy itself, on average, where they were measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own: Option<u32>,
 }
 
 /// An agent's owner's limits, and how far a controlling boss may change them.
@@ -2282,6 +2329,10 @@ mod tests {
                 ..ResourceLimits::default()
             },
             owner: None,
+            host: None,
+            guests: Vec::new(),
+            moved: None,
+            joined_from: None,
         };
         let json = serde_json::to_value(&machine).unwrap();
         assert_eq!(
@@ -2511,6 +2562,10 @@ mod tests {
             check_slots: None,
             limits: ResourceLimits::default(),
             owner: None,
+            host: None,
+            guests: Vec::new(),
+            moved: None,
+            joined_from: None,
         };
         assert_eq!(machine.under_floor(), None);
         // The worktrees' volume, 30% free, is scarcer than memory (37.5%) or processors (65%).

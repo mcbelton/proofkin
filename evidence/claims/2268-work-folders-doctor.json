@@ -1,0 +1,58 @@
+{
+  "claims": [
+    {
+      "id": "DOCTOR-WORK-FOLDERS-2268",
+      "area": "setup",
+      "claim": "proofkin doctor checks each profile's work folders for the OS it runs on, or only the named profile's with --profile: its worktrees (~/.proofkin-worktrees/<profile>), its clones (~/.proofkin-repos/<profile>) and the toolchains' caches that exist (CARGO_HOME, RUSTUP_HOME and other ecosystems' package caches, such as npm's, where their variables or defaults put them), where junctions and symbolic links lead. Each problem is a MISS line that says what it costs the checks and how to fix it, pointing to proofkin setup work-drive --profile P; what is as it should be is an OK line, and what doctor couldn't tell, or Proofkin can't change, a NOTE. Antivirus's share of the processors comes from what Proofkin kept of the profile's last checks. These lines cost the checks time, not function, so they don't make the machine unready. The OS's facts come through a trait the tests fake, so no test runs an OS tool (issue #2268).",
+      "tests": [
+        "lib::setup::doctor_checks_a_profiles_work_folders_with_antivirus_during_its_last_checks"
+      ]
+    },
+    {
+      "id": "DOCTOR-WORK-FOLDERS-WINDOWS-2268",
+      "area": "setup",
+      "claim": "On Windows, while fsutil devdrv query says Dev Drives are allowed, doctor groups the work folders by the volume that holds them (where a junction leads, or for a folder not made yet, the nearest folder above it), asks fsutil devdrv query <volume> once per volume, and reports each volume that isn't a Dev Drive as MISS: Defender scans every file the builds write there in line with the write, with Defender's share of the processors during the profile's last checks, and the fix is proofkin setup work-drive --profile P. A volume that isn't ReFS isn't a Dev Drive even when fsutil can't open it unelevated. A Dev Drive Windows doesn't trust is MISS too, with fsutil devdrv trust; a trusted one is OK; a ReFS volume fsutil couldn't open is a NOTE that asks for an elevated prompt. Where Dev Drives aren't allowed, that is a NOTE, not a problem. A separate antivirus line gives Defender's share (MsMpEng, MsSense, MpDlpService and SenseNdr) of the processors during the profile's last checks, on average and by process, beside what the checks themselves used: MISS from 10%, with the fix that fits (the setup, or asking the machine's administrators to allow Dev Drives), OK below that or when no Defender process ran, and a NOTE before any check was measured. Work folders all on trusted Dev Drives, with Defender taking little, are clean and aren't offered the setup (issue #2268).",
+      "tests": [
+        "lib::work_folders::windows_names_work_folders_off_dev_drives_with_defenders_share_and_the_setup_fix",
+        "lib::work_folders::windows_is_clean_when_the_work_folders_are_on_trusted_dev_drives",
+        "lib::work_folders::windows_says_untrusted_dev_drives_disallowed_ones_and_what_fsutil_couldnt_tell"
+      ]
+    },
+    {
+      "id": "DOCTOR-WORK-FOLDERS-WSL-2268",
+      "area": "setup",
+      "claim": "In WSL, doctor reports the work folders under /mnt/ (Windows' file system, which WSL reaches over 9P), where links lead, as MISS: builds there run many times slower than on the distribution's own file system, and proofkin setup work-drive --profile P moves them there. Work folders on the distribution's own file system are OK. It runs no tool (issue #2268).",
+      "tests": [
+        "lib::work_folders::wsl_names_work_folders_under_mnt_and_is_clean_on_its_own_file_system"
+      ]
+    },
+    {
+      "id": "DOCTOR-WORK-FOLDERS-MACOS-2268",
+      "area": "setup",
+      "claim": "On macOS, doctor reports the work folders Spotlight indexes (mdutil -s, asked once per volume, says the volume's indexing is enabled, and no folder on the path is named *.noindex or holds .metadata_never_index) and those Time Machine backs up (tmutil destinationinfo names a backup disk, and tmutil isexcluded marks neither the folder nor one above it excluded), each as MISS with what it costs the checks and the fix: proofkin setup work-drive --profile P adds the exclusions. With indexing off and no backup disk, or with the folders kept out of both, the Spotlight and Time Machine lines are OK (issue #2268).",
+      "tests": [
+        "lib::work_folders::macos_names_build_folders_spotlight_indexes_or_time_machine_backs_up",
+        "lib::work_folders::macos_is_clean_without_indexing_or_backups_of_the_work_folders"
+      ]
+    },
+    {
+      "id": "DOCTOR-WORK-FOLDERS-LINUX-2268",
+      "area": "setup",
+      "claim": "On Linux, doctor reports an endpoint agent's share of the processors (such as Defender for Endpoint's wdavdaemon) during the profile's last checks, on average and by process, beside what the checks themselves used: MISS from 10% of the processors, with what it costs and that what it scans is the organization's security decision, which Proofkin never changes, naming the work folders to ask the machine's administrators to leave out; OK below that or when no endpoint agent ran; a NOTE before any check was measured. It runs no tool (issue #2268).",
+      "tests": [
+        "lib::work_folders::linux_reports_an_endpoint_agents_share_of_the_profiles_last_checks"
+      ]
+    },
+    {
+      "id": "CHECKS-ANTIVIRUS-SHARE-2268",
+      "area": "checks",
+      "claim": "While a check runs, the proofkin program reads the processor time of the antivirus's processes (Defender's on Windows; endpoint agents' such as wdavdaemon on Linux and in WSL) as the check starts and as it ends: two looks at the process list, nothing in between. What they used meanwhile (all the time of one that started meanwhile; one that ended still counts as seen), with the check's own processor time and the machine's processors, is kept for each profile whose worktrees, clones or shared folders hold the check's folder, its last 10 checks, in check-slots/antivirus.json of the Proofkin home, which forgets profiles that are gone. A check outside every profile's folders keeps nothing, and macOS has nothing to watch. The process list knows a process by its Windows image name with .exe in any case, or its Linux name cut to 15 bytes (issue #2268).",
+      "tests": [
+        "lib::work_folders::antivirus::a_checks_antivirus_use_is_kept_for_the_profile_whose_folders_hold_it",
+        "lib::work_folders::antivirus::each_profile_keeps_its_last_checks_in_its_folders_and_forgets_removed_ones",
+        "lib::work_folders::the_process_list_knows_antivirus_processes_as_each_os_names_them",
+        "lib::work_folders::the_system_process_list_finds_a_running_process_with_its_processor_time"
+      ]
+    }
+  ]
+}

@@ -247,13 +247,14 @@ repository are built in the tests with test keys.
 | Run Copilot tasks | Copilot CLI: `winget install GitHub.Copilot` (or `npm install -g @github/copilot`) and a GitHub account with Copilot |
 | Sign agents in to GitHub accounts easily | GitHub CLI: `winget install GitHub.cli`, then `gh auth login` per account |
 | Run Claude or Codex tasks | Node.js 18+, then `proofkin setup` (installs the Claude Agent SDK and Codex SDK into `~/.proofkin/bridge`; add `--registry <mirror>` if public npm is blocked) |
+| Builds that run fast on a worker | `proofkin setup work-drive --profile <name>`, after `proofkin doctor --profile <name>` shows where its work folders cost the checks time: a Dev Drive on Windows, off `/mnt/` in WSL, out of Spotlight and Time Machine on macOS ([work drive](docs/work-drive.md)) |
 | Only delegate tasks to others | Nothing else |
 
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
@@ -263,8 +264,11 @@ proofkin --name me --providers copilot --serve --ui     # same, in a browser UI 
 ```
 
 See [Internet P2P](#internet-p2p) for how peers find each other, [Web UI](#web-ui) for the browser app, and
-[Accounts and profiles](#accounts-and-profiles) for sign-in options. Building from source
-is described in the rest of this README.
+[Accounts and profiles](#accounts-and-profiles) for sign-in options. A worker's checks build in
+its profile's work folders, and `proofkin doctor` says what a bad place for them costs on your
+OS and how to fix it ([what doctor says](docs/doctor-work-folders.md)); `proofkin setup
+work-drive --profile <name>` moves them where builds run fast ([work drive](docs/work-drive.md)).
+Building from source is described in the rest of this README.
 
 > **Renamed from p2pagents.** The program is now `proofkin`, and the repository moved from
 > `mcbelton/p2pagents` to `mcbelton/proofkin` (old links, clones and installers are
@@ -778,7 +782,9 @@ report can lag behind another's: it doesn't place a squad or `#any` step on any 
 machine with no free slot while a member on another machine can take it, and doesn't move
 one there, nor a pull request step's round. A queued step or round that no member with room
 can take waits where it is for the first free slot, its card saying so
-([squads and plans](#squads-and-plans)).
+([squads and plans](#squads-and-plans)). An agent in WSL counts with its Windows host's agents,
+against the budget they report, once they confirm it runs on their machine
+([WSL and its host](docs/wsl-host.md)).
 
 <a id="limits-per-agent"></a>**Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
 ceiling, task budget, task slots and queue; options set them in its profile:
@@ -980,7 +986,7 @@ the leads are told to:
 - say in the plan's `about:` why work goes where it does.
 
 The boss reviews its peers' machines every minute. It proposes a change at most once an
-hour per peer, in two cases:
+hour per peer, in three cases:
 - **Pressure.** Work on a machine waited for memory, disk or the processors 3 times in the
   last hour, or 2 of its checks are running past twice their usual time. The boss proposes
   a machine task budget one less than the most tasks that ran at once under that pressure
@@ -991,6 +997,14 @@ hour per peer, in two cases:
   its agents' slots, leaving out paused agents. A machine under pressure gets no slot more.
 - **The hourly review.** A peer's tasks waited for its slots in at least half of 10 or more
   looks while its machine stayed within its limits. The boss proposes one slot more.
+- **After a move of work folders.** Once 3 checks ran where `proofkin setup work-drive` moved
+  a profile's work folders, the boss looks once at what the move freed, while the machine
+  stays within its limits. Where antivirus keeps enough fewer processors busy for each check
+  that more tasks fit at the machine's task budget, it proposes a higher one, at most double.
+  It proposes none for a machine without a task budget, or when the move freed less than a
+  task's processors ([after the move](docs/work-drive.md#after-the-move)). An agent in WSL
+  is reviewed with its Windows host's agents, as one machine ([WSL and its
+  host](docs/wsl-host.md)).
 
 Each proposal comes with its evidence, for example *the machine of w1 and w2: memory went
 under 2 GiB 4 times in the last hour while 3 tasks ran at once; suggest a machine task
@@ -1018,6 +1032,24 @@ it: the [stand-in](#stand-in)'s replies, its default label, its digest and Try i
 it. It isn't the profile's name, so it renames nothing. `proofkin profile set name ""` clears
 it: then they use the display name of your Work IQ account, or else the profile's name. The
 web UI sets it in **Settings › This agent › Your name**.
+
+`proofkin profile set work-dir D:\proofkin --profile P` puts the profile's worktrees and clones
+in a [work folder](docs/work-folder.md), on a Dev Drive say, with no junction:
+`<folder>/worktrees/<profile>` and `<folder>/repos/<profile>`. It moves them there, and their
+shared folders and linked repositories follow; not while the profile's agent or one of its
+tasks runs. `PROOFKIN_WORK_DIR` sets the work folder of the profiles that set none; the
+profile's own setting wins. `work-dir ""` goes back to the variable, else the default.
+
+`proofkin setup work-drive --profile P` puts the profile's work folders where its builds run
+fast, as `proofkin doctor --profile P` checks them ([what doctor
+says](docs/doctor-work-folders.md)): on Windows it makes a Dev Drive and moves the worktrees,
+clones and toolchain caches onto it; in WSL it moves the worktrees and clones off `/mnt/`; on
+macOS it keeps Spotlight and Time Machine out of them; on Linux it changes nothing. It shows
+each step and asks first (`--dry-run` shows them and changes nothing), and not while the
+profile's agent runs. On Windows, Windows asks for elevation once, for the Dev Drive and the
+scheduled task that mounts it when Windows starts. It copies gently (one thread at low
+priority, pausing while the processors are 80% busy), compares each copy and removes the
+originals last, and never changes antivirus exclusions ([work drive](docs/work-drive.md)).
 
 Your name is also your display name wherever people read who did something (#1890):
 - **Pull requests**: one a worker opens for your plan's step names your agent by the name
@@ -1844,6 +1876,17 @@ On retry, join fast-forwards the prepared clones when it can, as before a task.
 The profile must still have no peers and only those folders, at their original paths. A different
 invite can't reuse that setup.
 
+**Where the worker's builds run.** `proofkin doctor --profile <name>` also checks the profile's
+work folders (its worktrees, clones and toolchain caches) for the worker's OS, and
+`proofkin setup work-drive --profile <name>` moves them where builds run fast: onto a Dev Drive
+on Windows, off `/mnt/` in WSL, out of Spotlight and Time Machine on macOS ([what doctor
+says](docs/doctor-work-folders.md), [work drive](docs/work-drive.md)). Run the setup once
+`proofkin join` has finished and before the worker starts: it refuses while the profile's agent
+runs, so not with `--start`. A script that joins workers, such as the kit's `join-worker.ps1`,
+is the place to offer it ([from a worker's join
+script](docs/work-drive.md#from-a-workers-join-script)). A worker whose agent runs in WSL is
+counted with its Windows host's agents ([WSL and its host](docs/wsl-host.md)).
+
 In the boss's web UI, use **Allowlist → Invite a machine…** to create an invite, copy
 its one-time join command, or revoke an open invite under **Open invites**.
 The boss's activity feed reports the join or refusal. Run `proofkin invite --list --profile boss`
@@ -2474,7 +2517,10 @@ report after api,tests @helper Write a one-paragraph status report
   in `machine-id` there; the ID is never a host name or address. The web UI's **Peers**
   list and `/peers` show which connected peers share a machine and its running tasks,
   checks using slots, and checks waiting for slots. When machine load changes which peer
-  would have been picked by task count alone, the step's progress says why.
+  would have been picked by task count alone, the step's progress says why. An agent in WSL
+  keeps a Proofkin home of its own, and so a machine ID of its own, but a boss counts it on its
+  Windows host's machine once the host's agents confirm it ([WSL and its
+  host](docs/wsl-host.md)).
   The machine report also gives the machine's resources, as numbers only (never paths or
   host names): its logical processors and their use over the last minute, total and
   available memory, free and total space on the volume of the Proofkin home and on each
@@ -6098,7 +6144,8 @@ review @alice:app verify=test Check the change:
   repository (1 file had conflicts, which it resolved)".
 - <a id="worktrees"></a>**Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
   its own branch `p2p/<peer>/<task>-<time>` in its own worktree under
-  `~/.proofkin-worktrees/<profile>`, with git hooks disabled. The work is committed there and
+  `~/.proofkin-worktrees/<profile>` (in the profile's [work folder](docs/work-folder.md) when it
+  has one), with git hooks disabled. The work is committed there and
   returned as a patch whose hash is signed. Your checkout is never touched and the tasks'
   checkouts stay separate. Review or merge the branch (`git log p2p/boss/...`) when you're
   happy. Removed worktrees keep their branch, until the agent's housekeeping deletes it once
@@ -6897,7 +6944,8 @@ the editor. Common messages and what to do about them are in
 <a id="github-repositories"></a>
 
 **GitHub repositories.** Sign a profile in with one of your GitHub CLI accounts, then link
-repositories. Each is cloned with that account into `~/.proofkin-repos/<profile>/<name>` and
+repositories. Each is cloned with that account into `~/.proofkin-repos/<profile>/<name>` (in the
+profile's [work folder](docs/work-folder.md) when it has one) and
 shared as a folder with a worktree per task. Peers you share it with see its repository in
 `/peers` and in the web UI's folder choices, as `owner/repo` (with the host in front if it
 isn't github.com). Other peers don't see it, and unlinked folders don't report a repository.
@@ -6905,7 +6953,8 @@ The token is fetched from `gh` when needed.
 It reaches git only as an HTTP header in the environment: never on a command line or in
 the clone's config. A worker builds in its clone and worktrees with the Rust toolchain
 rustup picks there. `proofkin doctor --profile <name>` shows it for each folder whose checks
-run Cargo, in the folder and in the profile's worktree root (`~/.proofkin-worktrees/<profile>`,
+run Cargo, in the folder and in the profile's worktree root (`~/.proofkin-worktrees/<profile>`, or
+its work folder's `worktrees/<profile>`,
 for a folder shared with worktrees): the toolchain; where it comes from (the default, a
 directory override, `RUSTUP_TOOLCHAIN` or `rust-toolchain.toml`); `rustc`'s version against
 the repository's `rust-version` (the package's, else the workspace's); and, when a check
@@ -8942,8 +8991,10 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
-(and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
+(and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
+clones of the profiles that set no [work folder](docs/work-folder.md) of their own.
+`PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
 [Cancelling tasks](#cancelling-tasks)). For tests only, `PROOFKIN_TEST_WORKIQ_URL` and
@@ -13704,7 +13755,7 @@ the file and line, and omit dependency debug information, to use less disk space
 faster. To step through code with its variables in a debugger, restore full debug information
 for one build with `cargo build --config 'profile.dev.debug=true' --config 'profile.dev.package."*".debug=true'`
 (`profile.test` for `cargo test`). To set up a Windows worker so this repository's checks run
-faster (a Defender exclusion, sccache, rust-lld), see
+faster (a Defender exclusion or a Dev Drive, sccache, rust-lld), see
 [Faster builds on a Windows worker](docs/troubleshooting.md#faster-builds-on-a-windows-worker).
 
 Every behavior Proofkin promises is written down as a **claim**, with the evidence that
@@ -13803,8 +13854,9 @@ declarations, not `const` arrows, which the loader doesn't see.
 
 ## Troubleshooting
 
-For plan steps, resumes, pull requests, workers that can't build, slow Windows builds, slow
-work and plan check messages, see [docs/troubleshooting.md](docs/troubleshooting.md). This
+For plan steps, resumes, pull requests, workers that can't build, slow builds (where a worker's
+work folders are, and the setup of a Windows worker), slow work and plan check messages, see
+[docs/troubleshooting.md](docs/troubleshooting.md). This
 table covers install, sign-in and connection errors.
 
 | Symptom | Fix |
@@ -13907,6 +13959,10 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/bridge.rs](src/llm/bridge.rs): client for the Node bridge (multiplexed JSON lines over stdio)
 - [bridge/index.mjs](bridge/index.mjs): Node bridge calling the Claude Agent SDK and Codex SDK
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
+- [src/work_folders.rs](src/work_folders.rs) and [src/work_folders/](src/work_folders): where a profile's checks build and what that costs on its OS: its work folders (worktrees, clones, toolchain caches), `proofkin doctor`'s lines on them for Windows, WSL, macOS and Linux behind a trait the tests fake, and what antivirus took of the processors while the profile's checks ran (see [docs/doctor-work-folders.md](docs/doctor-work-folders.md))
+- [src/work_dir.rs](src/work_dir.rs): the work folder, where a profile's worktrees and clones live: `proofkin profile set work-dir`, `PROOFKIN_WORK_DIR`, the move and its refusals, and the check as an agent starts (see [docs/work-folder.md](docs/work-folder.md))
+- [src/work_drive.rs](src/work_drive.rs) and [src/work_drive/](src/work_drive): `proofkin setup work-drive`, which puts a profile's work folders where its builds run fast for its OS, and the gentle copy it moves them with (see [docs/work-drive.md](docs/work-drive.md))
+- [src/machine_link.rs](src/machine_link.rs): an agent in WSL and its Windows host: the host's machine ID read through WSL's interop, the guests a machine's Proofkin home confirms, and a boss counting a confirmed guest with its host (see [docs/wsl-host.md](docs/wsl-host.md))
 - [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256; and each topic or skill of the owner's a plan step shared with a peer, by name, size and SHA-256
 - [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's images, their thumbnails and the full-size view (see [Attachments in a message](#attachments-in-a-message)); [src/attachments.rs](src/attachments.rs) and [src/attachments/](src/attachments): the documents, knowledge topics, links and Microsoft 365 files attached to a message, read into text, cut, redacted and given to its runner as external content, and saving one as a knowledge topic; [src/ui/attach.rs](src/ui/attach.rs) and [ui/app/63-attach.js](ui/app/63-attach.js): the **+** menu and its API
@@ -13972,8 +14028,9 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-timeline.md](docs/plan-timeline.md): the plan view's Timeline ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a row per step grouped by part, bars from start to end or now by status, waits apart from work, the line for now, and what the steps not started wait for
 - [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
-- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space, and how to set up a Windows worker for faster builds
+- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space or its builds run slow, and how to set up a Windows worker for faster builds
 - [docs/housekeeping.md](docs/housekeeping.md), [src/housekeeping.rs](src/housekeeping.rs) and [src/agent/housekeeping.rs](src/agent/housekeeping.rs): what an agent's work keeps on disk (its worktrees and their build caches, its task branches, the model's session logs), what its housekeeping removes and when, what it never removes, the four limits only its owner sets, `proofkin worktrees --clean [--dry-run]`, and each peer's footprint and last cleanup on the Peers list
+- [docs/doctor-work-folders.md](docs/doctor-work-folders.md), [docs/work-folder.md](docs/work-folder.md), [docs/work-drive.md](docs/work-drive.md) and [docs/wsl-host.md](docs/wsl-host.md): where a worker's builds run ([#2268](https://github.com/mcbelton/proofkin/issues/2268)): what `proofkin doctor` says about a profile's work folders on Windows, WSL, macOS and Linux and what each problem costs; the work folder setting; `proofkin setup work-drive`, with its consent, dry run, elevation, gentle copy and the antivirus settings it never changes, and what the boss's capacity check suggests after a move; and an agent in WSL counted with its Windows host
 - [docs/avatars.md](docs/avatars.md) and [ui/avatars.js](ui/avatars.js): avatars, the corner mark that says what each agent is (the boss, another person's peer, a digital worker, a custom agent, a squad) and how the page knows, and the machine's mark beside the names of the agents on one machine
 - [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; that the model has no `gh` or GitHub credentials; and the fix of the claims a round makes when CI's claims gate alone failed, checked with the claims gate against the tests CI ran ([src/pulls/ci/evidence.rs](src/pulls/ci/evidence.rs), [src/pulls/claims.rs](src/pulls/claims.rs))
 - [docs/cancelled-checks.md](docs/cancelled-checks.md), [src/github/jobs.rs](src/github/jobs.rs) and [src/pulls/reruns.rs](src/pulls/reruns.rs): cancelled check runs ([#1717](https://github.com/mcbelton/proofkin/issues/1717)): the job a check run runs, directly or through a calling job; a cancelled run that another run of its job replaced counts for nothing, and one that none replaced holds the merge; the step re-runs its job once, saves the re-run on the pull request, and waits for a person, whose Retry re-runs it, if the re-run is cancelled too or GitHub refuses it

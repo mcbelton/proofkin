@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "WORK-DIR-SETTING-2268",
+      "area": "profiles",
+      "claim": "A profile's worktrees and clones live in its work folder, <folder>/worktrees/<profile> and <folder>/repos/<profile>, with no junction: the folder is the profile's own setting (proofkin profile set work-dir <folder> --profile P, saved in profile.json), which wins, else PROOFKIN_WORK_DIR for the profiles of the Proofkin home the program runs with (not a profile opened elsewhere, such as a test's or a reading copy), else nothing moves: they stay at ~/.proofkin-worktrees/<profile> and ~/.proofkin-repos/<profile>, as before. A setting that isn't an absolute path counts as none. Every path to a worktree or clone goes through Profile::worktrees_dir and Profile::repos_dir, and so do doctor's work-folder lines, which say what set the folder and whether the agent can use it, and the antivirus measure, which counts a check in a worktree there for the profile. proofkin profile set work-dir \"\" goes back to PROOFKIN_WORK_DIR, else the default (issue #2268).",
+      "tests": [
+        "lib::work_dir::the_work_folder_is_the_profiles_own_else_proofkin_work_dir_else_next_to_the_profiles",
+        "lib::work_dir::doctor_and_the_antivirus_measure_go_through_the_work_folder",
+        "work_dir::proofkin_work_dir_applies_to_the_homes_profiles_and_the_profiles_own_setting_wins"
+      ]
+    },
+    {
+      "id": "WORK-DIR-REFUSALS-2268",
+      "area": "profiles",
+      "claim": "A work folder must be an absolute path with no '..', which Proofkin can make and write in, whose worktrees and clones aren't in or around the profile's worktrees and clones where they are now, one of its shared folders, or a folder tasks may not use; anything else is refused with a message that says why, changing nothing. The change is refused too while the profile's agent runs, while a task or check works in one of its worktrees, or while a proofkin join of it waits to finish. An agent refuses to start with a saved work folder it can't use, saying what set it and how to fix it, and makes one that isn't there yet (issue #2268).",
+      "tests": [
+        "lib::work_dir::an_invalid_work_folder_is_refused_and_changes_nothing",
+        "lib::work_dir::a_change_is_refused_while_the_agent_a_task_or_a_join_uses_the_folders",
+        "work_dir::proofkin_work_dir_applies_to_the_homes_profiles_and_the_profiles_own_setting_wins"
+      ]
+    },
+    {
+      "id": "WORK-DIR-MOVE-2268",
+      "area": "profiles",
+      "claim": "Changing a profile's work folder moves its worktrees, with their build caches and those a stopped agent left behind, and its clones to the new folder (renamed on the same drive; on another drive copied whole beside their new place, keeping files' contents, modification times, read-only marks and links, and the original removed once the change is saved). Its shared folders and linked repositories point at the new paths, and git worktree repair fixes the links between each clone and its worktrees, so git works in the moved worktrees and the next task takes the next number beside them; moving back to the default works the same. A move that fails puts back what it moved, with the records that point at it, and keeps the setting as it was, so no task is left pointing at a folder that is gone (issue #2268).",
+      "tests": [
+        "lib::work_dir::the_clones_worktrees_and_their_links_still_work_after_a_move",
+        "lib::work_dir::a_move_that_fails_puts_back_what_moved_and_keeps_the_setting",
+        "lib::work_dir::a_copy_to_another_drive_keeps_the_files_their_times_and_the_repository",
+        "work_dir::proofkin_work_dir_applies_to_the_homes_profiles_and_the_profiles_own_setting_wins"
+      ]
+    }
+  ]
+}

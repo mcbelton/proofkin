@@ -26,7 +26,9 @@ use crate::llm::Provider;
 use crate::pulls::peer_approve::{AutoApprove, AutoPolicy};
 
 /// Inherited credential/config variables that must not leak into an agent's
-/// provider processes; each agent sets its own instead.
+/// provider processes; each agent sets its own instead. Its work folder (`PROOFKIN_WORK_DIR`,
+/// see [`WORK_DIR_VAR`]) stays its own too, so the tests a check runs never put their profiles'
+/// worktrees in it.
 pub const INHERITED_CREDENTIAL_VARS: &[&str] = &[
     "COPILOT_GITHUB_TOKEN",
     "GH_TOKEN",
@@ -42,7 +44,36 @@ pub const INHERITED_CREDENTIAL_VARS: &[&str] = &[
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "CODEX_HOME",
+    WORK_DIR_VAR,
 ];
+
+/// The variable that names the work folder of the profiles that set none of their own (see
+/// [`Profile::work_dir`]).
+pub const WORK_DIR_VAR: &str = "PROOFKIN_WORK_DIR";
+
+/// The folder of a profile's worktrees, in its work folder (see [`Profile::work_dir`]), and
+/// next to the profiles folder as `.proofkin-worktrees`.
+pub const WORKTREES: &str = "worktrees";
+/// The folder of a profile's clones of its linked repositories: `repos` in its work folder,
+/// `.proofkin-repos` next to the profiles folder.
+pub const REPOS: &str = "repos";
+
+/// The folder a profile's worktrees and clones live in (#2268, see [`crate::work_dir`]):
+/// `<path>/worktrees/<profile>` and `<path>/repos/<profile>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkDir {
+    pub path: PathBuf,
+    pub from: WorkDirFrom,
+}
+
+/// What set a profile's [`WorkDir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkDirFrom {
+    /// The profile's own setting (`proofkin profile set work-dir`), which wins.
+    Profile,
+    /// `PROOFKIN_WORK_DIR`, for the profiles of the Proofkin home that set none.
+    Env,
+}
 
 /// Where profile secrets (identity key, tokens, API keys) are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -801,6 +832,12 @@ pub struct ProfileConfig {
     /// reaches it.
     #[serde(default, skip_serializing_if = "HonorPriority::is_own")]
     pub honor_priority: HonorPriority,
+    /// The folder this profile's worktrees and clones live in (`proofkin profile set
+    /// work-dir`, #2268): `<work_dir>/worktrees/<profile>` and `<work_dir>/repos/<profile>`.
+    /// It wins over `PROOFKIN_WORK_DIR`; none: that, else next to the profiles folder (see
+    /// [`Profile::work_dir`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<PathBuf>,
 }
 
 impl ProfileConfig {
@@ -993,6 +1030,16 @@ fn data_root_in(home: Option<&OsStr>) -> Result<PathBuf> {
 fn default_data_root() -> Result<PathBuf> {
     let (current, legacy) = standard_data_roots()?;
     Ok(current_or_legacy(current, legacy))
+}
+
+/// Whether the Proofkin home this program runs with is the account's own: `PROOFKIN_HOME` is
+/// unset, or names the folder it would be without it (as the sign-in service sets it), not
+/// another, as each test's does.
+pub fn home_is_the_accounts() -> bool {
+    match home_setting() {
+        None => true,
+        Some(home) => default_data_root().is_ok_and(|own| same_folder(Path::new(&home), &own)),
+    }
 }
 
 fn standard_data_roots() -> Result<(PathBuf, PathBuf)> {
@@ -2552,9 +2599,15 @@ impl Profile {
     }
 
     /// Where this profile's linked repositories are cloned: next to the data folder,
-    /// outside the profiles folder, like task worktrees.
+    /// outside the profiles folder, like task worktrees, or in its work folder (see
+    /// [`Profile::work_dir`]): `<work folder>/repos/<profile>`, else `~/.proofkin-repos/<profile>`.
     pub fn repos_dir(&self) -> PathBuf {
-        self.outside_folder("repos").join(&self.name)
+        self.repos_dir_with(self.work_dir_env().as_deref())
+    }
+
+    /// [`Profile::repos_dir`] with `env` as `PROOFKIN_WORK_DIR`.
+    pub fn repos_dir_with(&self, env: Option<&OsStr>) -> PathBuf {
+        self.work_folder_with(REPOS, env)
     }
 
     /// The profile as saved now (another process or the web UI may have changed it).
@@ -2655,9 +2708,82 @@ impl Profile {
     }
 
     /// Where per-task git worktrees are created: outside the profiles folder (like
-    /// the data folder), since providers deny tasks access to profiles.
+    /// the data folder), since providers deny tasks access to profiles; in its work folder (see
+    /// [`Profile::work_dir`]): `<work folder>/worktrees/<profile>`, else
+    /// `~/.proofkin-worktrees/<profile>`.
     pub fn worktrees_dir(&self) -> PathBuf {
-        self.outside_folder("worktrees").join(&self.name)
+        self.worktrees_dir_with(self.work_dir_env().as_deref())
+    }
+
+    /// [`Profile::worktrees_dir`] with `env` as `PROOFKIN_WORK_DIR`.
+    pub fn worktrees_dir_with(&self, env: Option<&OsStr>) -> PathBuf {
+        self.work_folder_with(WORKTREES, env)
+    }
+
+    /// The folder this profile's worktrees and clones live in, and what set it: its own
+    /// setting, which wins, else `PROOFKIN_WORK_DIR` (as [`Profile::work_dir_env`] says it
+    /// applies). None: next to the profiles folder, as they always were. A setting that isn't
+    /// an absolute path counts as none: an agent refuses to start with it (see
+    /// [`crate::work_dir::ready`]).
+    pub fn work_dir(&self) -> Option<WorkDir> {
+        self.work_dir_with(self.work_dir_env().as_deref())
+    }
+
+    /// [`Profile::work_dir`] with `env` as `PROOFKIN_WORK_DIR`.
+    pub fn work_dir_with(&self, env: Option<&OsStr>) -> Option<WorkDir> {
+        self.work_dir_setting_with(env)
+            .filter(|set| set.path.is_absolute())
+    }
+
+    /// What sets this profile's work folder, as it sets it, an absolute path or not: its own
+    /// setting, else `env` as `PROOFKIN_WORK_DIR`.
+    pub fn work_dir_setting_with(&self, env: Option<&OsStr>) -> Option<WorkDir> {
+        match &self.config.work_dir {
+            Some(path) => Some(WorkDir {
+                path: path.clone(),
+                from: WorkDirFrom::Profile,
+            }),
+            None => env.map(|env| WorkDir {
+                path: PathBuf::from(env),
+                from: WorkDirFrom::Env,
+            }),
+        }
+    }
+
+    /// `PROOFKIN_WORK_DIR`, unless unset or empty, where it applies to this profile: to the
+    /// profiles of the Proofkin home the program runs with, not to one opened elsewhere (the
+    /// reading copies Connect a repository keeps in its owner's profile, a test's).
+    pub fn work_dir_env(&self) -> Option<OsString> {
+        let env = std::env::var_os(WORK_DIR_VAR).filter(|env| !env.is_empty())?;
+        let profiles = profiles_root().ok()?;
+        self.dir
+            .parent()
+            .is_some_and(|parent| same_folder(parent, &profiles))
+            .then_some(env)
+    }
+
+    /// This profile's folder of `kind` ([`WORKTREES`], [`REPOS`]): in its work folder with
+    /// `env` as `PROOFKIN_WORK_DIR`, else next to the profiles folder.
+    pub fn work_folder_with(&self, kind: &str, env: Option<&OsStr>) -> PathBuf {
+        match self.work_dir_with(env) {
+            Some(work) => work.path.join(kind).join(&self.name),
+            None => self.default_work_folder(kind),
+        }
+    }
+
+    /// This profile's folder of `kind` without a work folder: `.proofkin-<kind>/<profile>` next
+    /// to the profiles folder.
+    pub fn default_work_folder(&self, kind: &str) -> PathBuf {
+        self.outside_folder(kind).join(&self.name)
+    }
+
+    /// Saves `dir` as this profile's work folder (none clears it). It moves nothing: see
+    /// [`crate::work_dir::set`], which moves its worktrees and clones there first.
+    pub(crate) fn save_work_dir(&self, dir: Option<&Path>) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.work_dir = dir.map(Path::to_path_buf);
+        profile.write_config()
     }
 
     /// The profile's data folder: the built-in read-only `data` share.
@@ -2757,6 +2883,27 @@ impl Profile {
     /// Takes this profile's [`InstanceLock`]; fails while an agent runs with it. The
     /// process that takes it records itself (see [`Self::instance_process`]).
     pub fn lock_instance(&self) -> Result<InstanceLock> {
+        let Some(lock) = self.hold_instance()? else {
+            bail!(
+                "profile '{}' is already running in another proofkin agent",
+                self.name
+            );
+        };
+        // Without the record, the owner's agent can't take this one over (see
+        // `instance_process`), but it runs all the same.
+        if let Some(json) = InstanceProcess::current().and_then(|me| serde_json::to_vec(&me).ok())
+            && let Err(error) = crate::store::write_atomic(&self.instance_process_path(), &json)
+        {
+            eprintln!("could not record this agent's process: {error:#}");
+        }
+        Ok(lock)
+    }
+
+    /// Takes this profile's [`InstanceLock`] without recording this process, as its work
+    /// folders move (see [`crate::work_dir::set`]): no agent starts with the profile
+    /// meanwhile, and no owner's agent ends this process to start one. None while an agent runs
+    /// with it.
+    pub fn hold_instance(&self) -> Result<Option<InstanceLock>> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
         let file = std::fs::OpenOptions::new()
@@ -2766,22 +2913,8 @@ impl Profile {
             .open(self.instance_lock_path())
             .with_context(|| format!("opening {}", self.instance_lock_path().display()))?;
         match file.try_lock() {
-            Ok(()) => {
-                // Without the record, the owner's agent can't take this one over (see
-                // `instance_process`), but it runs all the same.
-                if let Some(json) =
-                    InstanceProcess::current().and_then(|me| serde_json::to_vec(&me).ok())
-                    && let Err(error) =
-                        crate::store::write_atomic(&self.instance_process_path(), &json)
-                {
-                    eprintln!("could not record this agent's process: {error:#}");
-                }
-                Ok(InstanceLock { file })
-            }
-            Err(std::fs::TryLockError::WouldBlock) => bail!(
-                "profile '{}' is already running in another proofkin agent",
-                self.name
-            ),
+            Ok(()) => Ok(Some(InstanceLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("locking profile '{}'", self.name))
             }

@@ -109,6 +109,10 @@ pub(super) fn machine_with(
         check_slots: None,
         limits: Default::default(),
         owner: None,
+        host: None,
+        guests: Vec::new(),
+        moved: None,
+        joined_from: None,
     }
 }
 
