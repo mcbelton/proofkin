@@ -303,7 +303,10 @@ log:
   log tells this too.
 
 A round with any other failure, such as a failed test or `clippy`, fixes its checks as before,
-and so does a round of several failed checks when any of them failed otherwise.
+and so does a round of several failed checks when any of them failed otherwise. A fix of the
+claims runs on the smallest capable model the peer offers, at low effort, and any other CI fix
+on the strongest coding model, at high
+([pull request rounds](model-policy.md#pull-request-rounds)).
 
 The prompt of a fix of the claims says that CI ran every test and none failed, so the check
 failed only on the claims gate (or that the gate stopped at the claims' ids, before it ran any

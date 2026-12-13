@@ -11,6 +11,7 @@
 //! shared: README.md, docs/**
 //! steps: 3-5
 //! pr_labels: windows
+//! models: docs claude-sonnet-5.5 high, design max
 //! ---
 //! - Each step runs only the tests it adds or changes.
 //! - A change gets steps that each change one area, then an independent review, then its
@@ -22,10 +23,13 @@
 //! overlapping` makes a plan wait for the plans running here that have started and the open
 //! pull requests that change the same files (`wait:` lines), `shared:` the shared docs, as
 //! CODEOWNERS patterns (README.md and CHANGELOG.md without it), `steps:` how many steps a
-//! change gets (`N`: at most N, `M-N`: M to N), and `pr_labels:` the labels each pull request
+//! change gets (`N`: at most N, `M-N`: M to N), `pr_labels:` the labels each pull request
 //! step there adds to the pull request it opens, with its own (`labels=`), so that a workflow
-//! that runs on a label runs before the merge. The text after the front matter is the rest,
-//! in the repository's words.
+//! that runs on a label runs before the merge, and `models:` the model and reasoning effort
+//! the owner gives kinds of work there (#2269, see [`crate::models::policy::Work`]), which
+//! hold over the model policy's picks: a plan's `model:` and `effort:`, and a step's own
+//! `model=` and `effort=`, hold over them in turn. The text after the front matter is the
+//! rest, in the repository's words.
 //!
 //! An overlap only in shared docs holds no plan: every plan's docs change README.md, and
 //! updating a pull request's branch resolves conflicts there. Nor does a plan that hasn't
@@ -38,7 +42,8 @@
 //! [`crate::github::clones`]), tells the model them, and applies them to every
 //! plan it drafts ([`Linked::apply`]): steps in a folder of a repository with conventions
 //! get its squad (unless the owner's words name the peer or squad they are on), its
-//! `verify=` checks, and the plan its `checks:` and `wait:` lines. The plan check warns
+//! `verify=` checks, and the plan its `checks:` and `wait:` lines. The model writes each
+//! step's `model=` and `effort=` from its `models:`, as it is told them. The plan check warns
 //! where a plan written by hand departs from them ([`Linked::departures`],
 //! [`Linked::overlap_problems`]), and runs it anyway. Their `pr_labels:` hold for every plan:
 //! the boss gives them to each pull request step of the repository's folders as it sends it,
@@ -48,13 +53,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use super::parsing::{check_labels, continuation_after};
 use super::waits::{self, OpenPull, Overlap, Running, Wait};
 use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target};
 use crate::agent::PeerInfo;
 use crate::github::RepoStore;
+use crate::models::policy::Work;
 use crate::profile::{PlanChecks, Profile, validate_name};
 use crate::pulls::approvals::path_matches;
 
@@ -124,6 +130,64 @@ fn steps(n: usize) -> String {
     }
 }
 
+/// The model and reasoning effort plan conventions give a kind of work (`models:`), one or
+/// both: what it leaves out, the model policy picks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkModel {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl WorkModel {
+    /// The options a step's line takes for it: `model=claude-sonnet-5.5 effort=high`.
+    pub fn options(&self) -> String {
+        let model = self.model.iter().map(|m| format!("model={m}"));
+        let effort = self.effort.iter().map(|e| format!("effort={e}"));
+        model.chain(effort).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Reads `models:`, each item a kind of work (with a colon after it or not), then its model,
+/// its reasoning effort or both, in either order: `docs claude-sonnet-5.5 high`, `design max`.
+fn parse_models(values: &[String]) -> Result<BTreeMap<Work, WorkModel>> {
+    let mut models = BTreeMap::new();
+    for item in values {
+        let mut words = item.split_whitespace();
+        let Some(first) = words.next() else { continue };
+        let name = first.strip_suffix(':').unwrap_or(first);
+        let Some(work) = Work::parse(name) else {
+            bail!(
+                "models: {name:?} isn't a kind of work ({})",
+                Work::ALL.map(Work::name).join(", ")
+            );
+        };
+        let mut given = WorkModel::default();
+        for word in words {
+            let twice = if crate::models::check_effort(word).is_ok() {
+                given.effort.replace(word.to_ascii_lowercase()).is_some()
+            } else {
+                crate::models::check_name(word).map_err(|_| {
+                    anyhow!("models: {word:?} isn't a model's name or a reasoning effort")
+                })?;
+                given.model.replace(word.to_owned()).is_some()
+            };
+            if twice {
+                bail!("models: {name} takes one model and one reasoning effort");
+            }
+        }
+        if given == WorkModel::default() {
+            bail!(
+                "models: {name} needs a model, a reasoning effort or both after it, e.g. \
+                 `models: {name} claude-sonnet-5.5 high`"
+            );
+        }
+        if models.insert(work, given).is_some() {
+            bail!("models: {name} is given twice");
+        }
+    }
+    Ok(models)
+}
+
 /// One repository's plan conventions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Conventions {
@@ -143,6 +207,9 @@ pub struct Conventions {
     /// The labels each pull request step of its folders adds to the pull request it opens
     /// (`pr_labels:`), after the step's own (see [`Linked::pr_labels`]).
     pub pr_labels: Vec<String>,
+    /// The model and reasoning effort it gives kinds of work (`models:`), over the model
+    /// policy's picks (see [`crate::models::policy`]).
+    pub models: BTreeMap<Work, WorkModel>,
     /// The rest, after the front matter.
     pub text: String,
 }
@@ -206,13 +273,30 @@ impl Conventions {
                     check_labels("pr_labels:", &values)?;
                     conventions.pr_labels = values;
                 }
+                "models" => conventions.models = parse_models(&values)?,
                 other => bail!(
                     "{other}: isn't a plan convention (squad, checks, verify, wait, shared, steps, \
-                     pr_labels)"
+                     pr_labels, models)"
                 ),
             }
         }
         Ok(conventions)
+    }
+
+    /// Its `models:` line, as conventions write it: `docs claude-sonnet-5.5 high, design max`.
+    pub fn models_line(&self) -> String {
+        let each: Vec<String> = self
+            .models
+            .iter()
+            .map(|(work, given)| {
+                let named = given.model.iter().chain(&given.effort);
+                std::iter::once(work.name())
+                    .chain(named.map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        each.join(", ")
     }
 
     /// The patterns of the shared docs: those `shared:` names, else README.md and
@@ -472,6 +556,23 @@ impl Linked {
                     if c.pr_labels.len() == 1 { "" } else { "s" },
                     c.pr_labels.join("`, `"),
                     c.pr_labels.join(", ")
+                );
+            }
+            if !c.models.is_empty() {
+                let each: Vec<String> = c
+                    .models
+                    .iter()
+                    .map(|(work, given)| format!("{}: `{}`", work.name(), given.options()))
+                    .collect();
+                text += &format!(
+                    "- Its model steps take these options for their kind of work over their \
+                     target's picks in the Models section, keeping the picks' other options: {} \
+                     (`models: {}`). Where a step's target doesn't offer one of them, it takes \
+                     the target's pick. A model or effort the owner names holds over them: in \
+                     the goal, or as a plan's `model:` and `effort:` lines or a step's own \
+                     `model=` and `effort=` in a plan to change.\n",
+                    each.join("; "),
+                    c.models_line()
                 );
             }
             if !c.text.is_empty() {
@@ -760,10 +861,12 @@ impl Linked {
     /// convention it is about as the conventions write it (`(squad: devs)`): a step there on
     /// another peer or squad than the conventions' squad (one the profile has), unless it is
     /// a sign-off, a team or availability step or falls back to that squad; a model step
-    /// without their `verify=` checks; the plan's checks running elsewhere than their
-    /// `checks:` says (with no `checks:` line, where the profile's `default_checks` runs
-    /// them); and a change (see [`changes`]) of more or fewer steps than their `steps:`.
-    /// Their `wait:` is in [`Self::overlap_problems`].
+    /// without their `verify=` checks; a model step that names no model or effort, as its own
+    /// (`model=`, `effort=`) or its plan's (`model:`, `effort:`), where they give kinds of
+    /// work their own (`models:`), with a fix for each kind; the plan's checks running
+    /// elsewhere than their `checks:` says (with no `checks:` line, where the profile's
+    /// `default_checks` runs them); and a change (see [`changes`]) of more or fewer steps than
+    /// their `steps:`. Their `wait:` is in [`Self::overlap_problems`].
     pub fn departures(
         &self,
         plan: &Plan,
@@ -831,6 +934,38 @@ impl Linked {
                             option,
                         }],
                     }],
+                ));
+            }
+            // A plan's or a step's own model and effort hold over `models:` (#2269).
+            let names_one = step.model.is_some()
+                || step.effort.is_some()
+                || plan.model.is_some()
+                || plan.effort.is_some();
+            if step.runs_model() && !c.models.is_empty() && !names_one {
+                let fixes = c
+                    .models
+                    .iter()
+                    .map(|(work, given)| Fix {
+                        label: format!("Add {} ({} work)", given.options(), work.name()),
+                        edits: given
+                            .options()
+                            .split(' ')
+                            .map(|option| Edit::Add {
+                                step: step.id.clone(),
+                                option: option.to_owned(),
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                found.push(warn(
+                    Some(&step.id),
+                    format!(
+                        "names no model= or effort=, nor does the plan (model:, effort:), but {} \
+                         give kinds of work their own (models: {})",
+                        of_all(&[repo]),
+                        c.models_line()
+                    ),
+                    fixes,
                 ));
             }
         }
@@ -1235,6 +1370,7 @@ mod tests {
                 shared: None,
                 steps: Some(StepsPerChange { min: 2, max: 5 }),
                 pr_labels: vec!["windows".into(), "ci: slow".into()],
+                models: BTreeMap::new(),
                 text: "- Each step runs only the tests it adds or changes.".into(),
             }
         );
@@ -1269,6 +1405,137 @@ mod tests {
             let error = format!("{:#}", Conventions::parse(text).unwrap_err());
             assert!(error.contains(said), "{error}");
         }
+    }
+
+    /// Issue #2269: `models:` gives kinds of work their own model, reasoning effort or both, in
+    /// either order, on one line or as a list, a kind in any case and with a colon after it or
+    /// not. It refuses a kind of work it doesn't know, a kind with neither or with two of
+    /// either, a word that is neither a model's name nor an effort, and a kind given twice. A
+    /// YAML map, whose values front matter leaves out, is refused with the form that works.
+    #[test]
+    fn models_give_kinds_of_work_their_own_model_and_effort_and_refuse_what_they_cant_use() {
+        let read = |text: &str| Conventions::parse(&format!("---\n{text}\n---\n"));
+        let models = |text: &str| read(text).unwrap().models;
+        let given = |model: Option<&str>, effort: Option<&str>| WorkModel {
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+        };
+        assert_eq!(
+            models("models: docs claude-sonnet-5.5 high, Design: MAX, mechanical low o9"),
+            BTreeMap::from([
+                (Work::Mechanical, given(Some("o9"), Some("low"))),
+                (Work::Docs, given(Some("claude-sonnet-5.5"), Some("high"))),
+                (Work::Design, given(None, Some("max"))),
+            ])
+        );
+        let list = models("models:\n  - code: claude-opus-5.5 xhigh\n  - docs high");
+        assert_eq!(
+            list,
+            BTreeMap::from([
+                (Work::Docs, given(None, Some("high"))),
+                (Work::Code, given(Some("claude-opus-5.5"), Some("xhigh"))),
+            ])
+        );
+        assert_eq!(
+            list[&Work::Code].options(),
+            "model=claude-opus-5.5 effort=xhigh"
+        );
+        let both = read("models: design max, docs claude-sonnet-5.5 high").unwrap();
+        assert_eq!(
+            both.models_line(),
+            "docs claude-sonnet-5.5 high, design max"
+        );
+        assert_eq!(read("models:").unwrap().models, BTreeMap::new());
+        let kinds = "mechanical, docs, code, design";
+        for (text, said) in [
+            (
+                "models: tests o9",
+                format!("models: \"tests\" isn't a kind of work ({kinds})"),
+            ),
+            (
+                "models: docs",
+                "models: docs needs a model, a reasoning effort or both after it".to_owned(),
+            ),
+            (
+                "models:\n  docs: claude-sonnet-5.5 high",
+                "e.g. `models: docs claude-sonnet-5.5 high`".to_owned(),
+            ),
+            (
+                "models: docs high low",
+                "models: docs takes one model and one reasoning effort".to_owned(),
+            ),
+            (
+                "models: code o9 claude-opus-5.5",
+                "models: code takes one model and one reasoning effort".to_owned(),
+            ),
+            (
+                "models: docs `o9`",
+                "models: \"`o9`\" isn't a model's name or a reasoning effort".to_owned(),
+            ),
+            (
+                "models: docs high, docs: max",
+                "models: docs is given twice".to_owned(),
+            ),
+        ] {
+            let error = format!("{:#}", read(text).unwrap_err());
+            assert!(error.contains(&said), "{text}: {error}");
+        }
+    }
+
+    /// Issue #2269: where folder app's plan conventions give kinds of work their own model and
+    /// effort (`models:`), a plan's `model:` or `effort:` and a step's own `model=` or
+    /// `effort=` hold over them, so the plan check leaves those steps be. A model step that
+    /// names neither, in a plan that names neither, is warned that it doesn't take them, with a
+    /// fix for each kind of work; steps in another folder, and steps no model runs, aren't.
+    #[test]
+    fn a_plans_or_steps_own_model_or_effort_holds_over_models_and_one_naming_neither_is_warned() {
+        let linked = linked_app(
+            "---\nmodels: docs claude-sonnet-5.5 high, design max\n---\n",
+            Vec::new(),
+        );
+        let squads = SquadStore::default();
+        let departures = |text: &str| {
+            linked.departures(&Plan::parse(text).unwrap(), &[], &squads, PlanChecks::Local)
+        };
+        let own = "a @w1:app model=gpt-5.5 Write the docs\n\
+                   b @w1:app effort=low Fix the parser\n\
+                   c @w1:web Fix the web app\n\
+                   ok after a approve @me Check it\n\
+                   ship after b pr @w1:app";
+        assert_eq!(departures(own), Vec::new());
+        for header in ["model: gpt-5.5", "effort: low"] {
+            let text = format!("{header}\nd @w1:app Fix the parser");
+            assert_eq!(departures(&text), Vec::new(), "{header}");
+        }
+        let warned = departures("d @w1:app Fix the parser");
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        assert_eq!(
+            (warned[0].step.as_deref(), warned[0].error, warned[0].code),
+            (Some("d"), false, Some(CODE))
+        );
+        assert_eq!(
+            warned[0].message,
+            "names no model= or effort=, nor does the plan (model:, effort:), but the plan \
+             conventions of app (acme/app) give kinds of work their own (models: docs \
+             claude-sonnet-5.5 high, design max)"
+        );
+        let add = |option: &str| Edit::Add {
+            step: "d".into(),
+            option: option.into(),
+        };
+        assert_eq!(
+            warned[0].fixes,
+            [
+                Fix {
+                    label: "Add model=claude-sonnet-5.5 effort=high (docs work)".into(),
+                    edits: vec![add("model=claude-sonnet-5.5"), add("effort=high")],
+                },
+                Fix {
+                    label: "Add effort=max (design work)".into(),
+                    edits: vec![add("effort=max")],
+                },
+            ]
+        );
     }
 
     /// Issue #1646: folder app's repository, acme/app, gives its pull requests the label

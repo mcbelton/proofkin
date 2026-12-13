@@ -2894,9 +2894,9 @@
     {
       "id": "MDL-3",
       "area": "models",
-      "claim": "A task chooses its model: a plan step's model= option (given once, a model's name, not on sign-offs, team steps or @workiq steps; a step with agent= and no model= takes the agent's model), /ask and /delegate --model right after the target, the web UI's Run task form (a Model list of what the chosen peer or this agent lets you pick, see MDL-10) and the model argument of the MCP and A2A delegate; the plan editor and builder read and write model=. The step's task carries it, the plan check warns when every peer a step may go to says it doesn't allow the model, the worker refuses a task asking for a model its owner doesn't allow (a refusal naming the allowed ones) and runs an allowed one, and the result, get_task and the A2A metadata name the model that did the work.",
+      "claim": "A task chooses its model: a plan step's model= option (given once, a model's name, not on sign-offs, team steps or @workiq steps; a step with agent= and no model= takes the agent's model), /ask and /delegate --model right after the target, the web UI's Run task form (a Model list of what the chosen peer or this agent lets you pick, see MDL-10) and the model argument of the MCP and A2A delegate; the plan editor and builder read and write model=. The step's task carries it, the plan check refuses a step when no peer it may go to offers the model (its owner doesn't allow it, or its Copilot model list doesn't have it), the worker refuses a task asking for a model its owner doesn't allow (a refusal naming the allowed ones) and runs an allowed one, and the result, get_task and the A2A metadata name the model that did the work.",
       "tests": [
-        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
+        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_refuses_one_no_peer_offers",
         "lib::models::a_task_runs_on_the_model_it_asks_for_if_allowed_else_the_default",
         "bin::agent::delegated_tasks_may_name_their_model_right_after_the_target",
         "agents::owners_set_the_default_model_and_which_ones_tasks_may_ask_for",
@@ -3354,11 +3354,11 @@
     {
       "id": "MDL-11",
       "area": "models",
-      "claim": "A plan can set model: and effort: once each for its model steps. A step's own model= or effort= wins; sign-off, pull request, team and @workiq steps don't inherit either. The parser refuses duplicate or invalid settings and a model: line with mixed providers. The check warns when a step would be refused or when no step uses a setting. In Plan mode and the editor, labeled Model and Reasoning choices read and write those lines beside Run plan. The model menu offers what the steps' peers allow in common and names their shared default; only reasoning is selectable with mixed providers. The Builder keeps the lines and names the inherited choices, and each dispatched task and signed result use the effective settings.",
+      "claim": "A plan can set model: and effort: once each for its model steps. A step's own model= or effort= wins; sign-off, pull request, team and @workiq steps don't inherit either. The parser refuses duplicate or invalid settings and a model: line with mixed providers. The check refuses a step whose model or effort, its own or the plan's, no peer it may go to offers, and warns when no step uses a setting. In Plan mode and the editor, labeled Model and Reasoning choices read and write those lines beside Run plan. The model menu offers what the steps' peers allow in common and names their shared default; only reasoning is selectable with mixed providers. The Builder keeps the lines and names the inherited choices, and each dispatched task and signed result use the effective settings.",
       "tests": [
         "lib::plan::parsing::plan_model_defaults_apply_only_to_model_steps_and_each_override_wins",
         "lib::plan::parsing::plan_model_headers_reject_duplicates_bad_values_and_models_for_mixed_providers",
-        "lib::plan::checking::plan_check_warns_about_refused_and_unused_model_defaults",
+        "lib::plan::checking::plan_check_refuses_model_defaults_no_peer_offers_and_warns_of_unused_ones",
         "lib::plan::parsing::the_format_reference_names_every_step_kind_and_option_the_parser_takes",
         "agents::plan_defaults_reach_the_worker_and_its_signed_result",
         "ui::the_plan_editor_keeps_plans_valid",
@@ -3374,7 +3374,7 @@
         "lib::models::a_task_works_at_the_effort_it_asks_for_else_the_default_fitted_to_its_model",
         "lib::models::what_copilot_says_about_a_model_is_read_leniently",
         "lib::llm::copilot::the_models_that_answered_come_from_the_agents_own_usage_events",
-        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
+        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_refuses_one_no_peer_offers",
         "lib::protocol::hello_with_addresses_round_trips",
         "bin::agent::delegated_tasks_may_name_their_model_right_after_the_target",
         "agents::tasks_work_at_the_owners_reasoning_effort_unless_they_ask_for_another",
@@ -3602,11 +3602,11 @@
     {
       "id": "MDL-7",
       "area": "models",
-      "claim": "A profile's owner chooses the reasoning efforts tasks may ask a provider for (proofkin models allow <provider> --efforts <levels>|any, with or without models; the web UI's Models dialog), kept least to most in profile.json (all six is any, and left out). The default effort must be one of them, and the list keep it. A task asking for another is refused before it runs, naming the allowed ones; one asking for none works at the default, else the least allowed. Peers learn the list from the hello (a hello without one reads as any), cleaned of names that aren't efforts; a squad step with effort= goes first to members that allow it, and the plan check warns when every peer the step may go to says it doesn't.",
+      "claim": "A profile's owner chooses the reasoning efforts tasks may ask a provider for (proofkin models allow <provider> --efforts <levels>|any, with or without models; the web UI's Models dialog), kept least to most in profile.json (all six is any, and left out). The default effort must be one of them, and the list keep it. A task asking for another is refused before it runs, naming the allowed ones; one asking for none works at the default, else the least allowed. Peers learn the list from the hello (a hello without one reads as any), cleaned of names that aren't efforts; a squad step with effort= goes first to members that allow it, and the plan check refuses the step when no peer it may go to allows it.",
       "tests": [
         "lib::models::a_task_may_ask_only_for_the_reasoning_efforts_its_agent_allows",
         "lib::protocol::hello_with_addresses_round_trips",
-        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it",
+        "lib::plan::checking::steps_name_their_model_or_take_their_agents_and_the_check_refuses_one_no_peer_offers",
         "lib::plan::placement::squad_steps_pick_the_least_busy_capable_member",
         "agents::workers_allow_only_some_efforts_and_tell_peers_the_models_they_offer",
         "bin::models::models_allow_takes_the_models_the_efforts_or_both"

@@ -1062,6 +1062,15 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             p.message
                         );
                     }
+                    // Each model step's model, effort and premium requests, and the plan's
+                    // (#2269).
+                    let estimate = proofkin::plan::estimate(&plan, &peers, &squads_now, &skills);
+                    for step in &estimate.steps {
+                        println!("  model step {}", step.text);
+                    }
+                    if !estimate.text.is_empty() {
+                        println!("  {}", estimate.text);
+                    }
                     if problems.iter().any(|p| p.error) {
                         bail!("the plan was not started: fix the errors above");
                     }

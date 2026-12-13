@@ -301,7 +301,9 @@ pub(super) fn tools_list() -> Vec<Value> {
             "name": "check_plan",
             "description": "Check a plan as Run plan does before running it: its syntax, and \
                             whether the peers, folders, checks, squads, skills and knowledge \
-                            it uses are there. Lists each problem and how to fix it.",
+                            it uses are there. Lists each problem and how to fix it, then in \
+                            estimate each model step's model, reasoning effort and premium \
+                            requests, and the plan's total.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "plan": text("The plan text.") },

@@ -80,6 +80,7 @@ mod away;
 mod checking;
 mod controls;
 pub mod conventions;
+mod estimate;
 mod finished_runs;
 mod forecast;
 mod holder_waits;
@@ -113,6 +114,7 @@ pub use controls::{
     HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunMoves, RunPauses,
     StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
 };
+pub use estimate::{Estimate, StepEstimate, estimate};
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
 pub(crate) use parsing::parse_timeout;

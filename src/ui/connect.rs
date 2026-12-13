@@ -736,7 +736,7 @@ fn tools() -> Value {
             json!({ "task_id": task_id }),
             &["task_id"], false),
         tool("check_plan", "Check a plan",
-            "Check a plan before running it: its syntax, and whether the peers, folders, checks, squads, skills and knowledge it uses are there. Lists each problem (and how to fix it).",
+            "Check a plan before running it: its syntax, and whether the peers, folders, checks, squads, skills and knowledge it uses are there. Lists each problem (and how to fix it), then in estimate each model step's model, reasoning effort and premium requests, and the plan's total.",
             json!({ "plan": text("The plan text") }),
             &["plan"], true),
         tool("draft_plan", "Draft a plan",

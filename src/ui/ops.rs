@@ -259,11 +259,14 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     problems.extend(clones.problems());
     // Its info notes come at the end, after what it may want to change (#2034).
     problems.sort_by_key(|p| p.info);
+    // Each model step's model, effort and premium requests, and the plan's (#2269).
+    let estimate = crate::plan::estimate(&plan, &peers, &squads, &profile.skills());
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
         "steps": plan.steps.len(),
         "claims": plan.claims.len(),
+        "estimate": estimate,
     })
 }
 

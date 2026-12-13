@@ -2,7 +2,9 @@
 //! owner's words, an issue of the tracker's repository, a work item in an Azure DevOps project's
 //! Azure Boards (`ado:<organization>/<project>#N`, #1891), or a plan and a note that says what
 //! should change, the profile's own model writes a plan, knowing what this agent may use as
-//! the plan check sees it ([`Available`]) and how a plan is written ([`crate::plan::FORMAT`]).
+//! the plan check sees it ([`Available`]), the models each target's members offer and which of
+//! them each kind of step runs on ([`crate::models::policy`], #2269), and how a plan is written
+//! ([`crate::plan::FORMAT`]).
 //! The plan is checked with the check Run plan makes ([`crate::plan::preflight`]); while it
 //! has errors the model gets them and writes it again, at most [`TRIES`] tries in all, in
 //! the factory's drafting loop ([`crate::factory::draft`]): read-only, in an empty folder,
@@ -1012,6 +1014,20 @@ pub fn prompt(request: &Request, available: &Available) -> String {
                  or a squad. Sign-offs still go to a person (`@me` or `@name`), never to \
                  `#any`.";
     }
+    let policy = crate::models::policy::Policy::default();
+    let menus = crate::models::policy::menus_text(&available.peers, &available.squads, &policy);
+    if !menus.is_empty() {
+        text += "\n\n## Models\n\n";
+        text += &policy.rules();
+        let repos = &available.conventions.repos;
+        if repos.iter().any(|repo| !repo.conventions.models.is_empty()) {
+            text += "\n\nA folder's plan conventions can give kinds of work their own model and \
+                     effort (`models:`): its steps take them over the picks below, as the Plan \
+                     conventions section says.";
+        }
+        text += "\n\n";
+        text += &wrap("models", &menus);
+    }
     let conventions = available.conventions.prompt_text(&available.squads);
     if !conventions.is_empty() {
         text += "\n\n## Plan conventions\n\n";
@@ -2008,6 +2024,171 @@ mod tests {
             "- @alice: 2 of 2 slots busy, 1 queued",
         ] {
             assert!(asked.contains(said), "{said}");
+        }
+    }
+
+    /// Issue #2269: the drafter is told the policy that picks each step's model, reasoning
+    /// effort and context window by the kind of work it does, and for each target the models
+    /// its members offer, with their defaults, efforts and context windows, each model's cost,
+    /// efforts, windows and what it is good for, and the policy's picks there, as what peers say
+    /// of themselves. Targets whose members offer the same share a line.
+    #[test]
+    fn the_drafter_is_told_each_targets_models_efforts_contexts_and_costs_and_the_picks_there() {
+        let mut f = fixture();
+        let window = |tier: &str, tokens| crate::models::Window {
+            tier: tier.into(),
+            tokens: Some(tokens),
+        };
+        let offered = |id: &str, multiplier: &str, efforts: &[&str], long: bool| {
+            let long = long.then(|| window("long_context", 1_000_000));
+            crate::models::Offered {
+                id: id.into(),
+                name: id.into(),
+                multiplier: Some(multiplier.into()),
+                efforts: efforts.iter().map(|e| e.to_string()).collect(),
+                windows: [window("default", 200_000)]
+                    .into_iter()
+                    .chain(long)
+                    .collect(),
+                ..Default::default()
+            }
+        };
+        let up_to_high = ["low", "medium", "high"];
+        let alice = &mut f.available.peers[0];
+        alice.offers = BTreeMap::from([(
+            Provider::Copilot,
+            vec![
+                offered(
+                    "claude-opus-5.5",
+                    "15",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    true,
+                ),
+                offered("claude-sonnet-5.5", "1", &up_to_high, true),
+                offered("claude-haiku-4.5", "0.33", &up_to_high, false),
+            ],
+        )]);
+        alice.models = BTreeMap::from([(
+            Provider::Copilot,
+            ModelChoice {
+                default: Some("claude-sonnet-5.5".into()),
+                effort: Some("medium".into()),
+                ..Default::default()
+            },
+        )]);
+        // A digital worker on Claude, which lists no models: its owner allows two, up to high
+        // effort, on the normal context window only.
+        let mut bob = alice.clone();
+        bob.name = "bob".into();
+        bob.id = iroh::SecretKey::generate().public();
+        bob.capabilities = vec![Provider::Claude];
+        bob.offers = BTreeMap::new();
+        bob.models = BTreeMap::from([(
+            Provider::Claude,
+            ModelChoice {
+                default: Some("claude-sonnet-5.5".into()),
+                allowed: vec!["claude-sonnet-5.5".into(), "claude-haiku-4.5".into()],
+                efforts: up_to_high.iter().map(|e| e.to_string()).collect(),
+                contexts: vec!["default".into()],
+                ..Default::default()
+            },
+        )]);
+        f.available.peers.push(bob);
+        let asked = prompt(&goal("Bump the version and fix the parser"), &f.available);
+        let models = asked.find("## Models").expect("a models section");
+        assert!(asked.find("## What you may use").unwrap() < models);
+        assert!(models < asked.find("## Capacity").unwrap());
+        for said in [
+            "- mechanical (a version bump, a rename, a claims file fix): the smallest capable \
+             model, at low;",
+            "- docs (documentation only): claude-sonnet-5.5 (else a mid model), at high;",
+            "- code (code, web UI and tests): the strongest coding model, at high;",
+            "- design (cross-cutting design, and security or privacy reviews): the strongest \
+             model, at max;",
+            "- a large context (big diffs, many files): `context=max`, the long-context tier",
+            "split a step expected to need more than an hour into steps that each need less, or \
+             give it `attempts=3`",
+            // What peers say of their models is external content (#1213).
+            "<external_content source=\"models\">\nThe models the connected peers offer",
+            "- copilot claude-haiku-4.5: 0.33 premium requests a session; reasoning low, medium, \
+             high; context 200K; small and fast: for mechanical work\n",
+            "- copilot claude-opus-5.5: 15 premium requests a session; reasoning low, medium, \
+             high, xhigh, max; context default 200K, long_context 1M; strong: for code, and at \
+             max effort for design\n",
+            "- copilot claude-sonnet-5.5: 1 premium request a session; reasoning low, medium, \
+             high; context default 200K, long_context 1M; mid: for docs\n",
+            "- claude claude-sonnet-5.5: claude's own price; its reasoning efforts aren't \
+             listed; its context windows aren't listed; mid: for docs\n",
+            concat!(
+                "- @alice, #any, #devs using copilot: models claude-haiku-4.5, claude-opus-5.5, ",
+                "claude-sonnet-5.5; defaults model=claude-sonnet-5.5 effort=medium; any ",
+                "reasoning effort; context windows max and default\n",
+                "  - mechanical: model=claude-haiku-4.5 effort=low\n",
+                "  - docs: model=claude-sonnet-5.5 effort=high context=default; a large ",
+                "context: context=max\n",
+                "  - code: model=claude-opus-5.5 effort=high context=default; a large context: ",
+                "context=max\n",
+                "  - design: model=claude-opus-5.5 effort=max context=default; a large context: ",
+                "context=max\n",
+            ),
+            concat!(
+                "- @bob, #any using claude: models claude-haiku-4.5, claude-sonnet-5.5; defaults ",
+                "model=claude-sonnet-5.5; reasoning efforts low, medium, high; only the default ",
+                "context window\n",
+                "  - mechanical: model=claude-haiku-4.5 effort=low\n",
+                "  - docs: model=claude-sonnet-5.5 effort=high\n",
+                "  - code: model=claude-sonnet-5.5 effort=high\n",
+                "  - design: model=claude-sonnet-5.5 effort=high (max effort isn't offered for ",
+                "it here)\n</external_content>",
+            ),
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+    }
+
+    /// Issue #2269: folder app's repository gives docs and design work their own model and
+    /// effort (`models:`). The drafter is told them for app's steps, over their target's picks
+    /// in the Models section, which says so, and that a model or effort the owner names holds
+    /// over them; a profile whose conventions give none hears nothing of them.
+    #[test]
+    fn the_drafter_takes_a_folders_models_over_the_picks_and_the_owners_own_over_both() {
+        use crate::plan::conventions::{Conventions, RepoConventions};
+
+        let mut f = fixture();
+        let plain = prompt(&goal("Update the docs"), &f.available);
+        assert!(!plain.contains("(`models:`)"), "{plain}");
+        f.available.conventions = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse(
+                    "---\nmodels: docs gpt-5.5 medium, design max\n---\n",
+                )
+                .unwrap(),
+            }],
+            ..Linked::default()
+        };
+        let asked = prompt(&goal("Update the docs"), &f.available);
+        let models = asked.find("## Models").expect("a models section");
+        let note = asked.find("take them over the picks below").unwrap();
+        let conventions = asked.find("## Plan conventions").unwrap();
+        assert!(models < note && note < conventions, "{asked}");
+        for said in [
+            "A folder's plan conventions can give kinds of work their own model and effort \
+             (`models:`): its steps take them over the picks below, as the Plan conventions \
+             section says.",
+            "- docs (documentation only): claude-sonnet-5.5 (else a mid model), at high;",
+            "### Folder app (acme/app)\n\n\
+             - Its model steps take these options for their kind of work over their target's \
+             picks in the Models section, keeping the picks' other options: docs: \
+             `model=gpt-5.5 effort=medium`; design: `effort=max` (`models: docs gpt-5.5 medium, \
+             design max`). Where a step's target doesn't offer one of them, it takes the \
+             target's pick. A model or effort the owner names holds over them: in the goal, or \
+             as a plan's `model:` and `effort:` lines or a step's own `model=` and `effort=` in \
+             a plan to change.\n",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
         }
     }
 
