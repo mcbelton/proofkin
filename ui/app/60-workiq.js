@@ -1251,10 +1251,15 @@ async function loadAudit() {
         release: `Merge hold released by ${by}`,
         freeze: `All merges held by ${by}`,
         thaw: `All merges released by ${by}; pull requests held one by one stay held`,
+        step_hold: `Step held by ${by}`,
       }[e.merge_hold] ?? `Merge ${e.merge_hold} by ${by}`;
+      // A hold a resumed run carried over names the run it came from, and its plan (#2454).
+      const carried = e.carried
+        ? `, carried over from ${e.carried.plan != null ? `plan ${e.carried.plan}'s run` : "run"} ${e.carried.run}`
+        : "";
       const where = e.step ? ` · step ${e.step}${e.run ? ` of run ${e.run}` : ""}` : "";
       list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text }),
+        el("span", { class: "task-title", text: `${text}${carried}` }),
         el("div", { class: "task-meta" }, `${stamp(e.ts_ms)}${where}`,
           e.pull ? " · " : null, e.pull ? externalLink(e.pull, "pull request", "Its pull request on GitHub") : null)));
       continue;

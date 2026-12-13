@@ -70,6 +70,15 @@ const action = {
   conversation: "fedcba9876543210", action: "0123456789abcdef",
   chat_action_text: "Chat action 0123456789abcdef (teams_reply) in conversation fedcba9876543210: create_entity /chats/19:launch@thread.v2/messages, done",
 };
+// The holds a resumed run carried over (#2454), as GET /api/audit has them: a merge hold and a
+// step hold, each naming the run it came from, and its plan when it had one.
+const carriedMerge = {
+  ts_ms: 10, merge_hold: "hold", by: "you", from: "web_ui", run: "run-2", step: "ship",
+  carried: { run: "run-1", plan: 1953 },
+};
+const carriedStep = {
+  ts_ms: 11, merge_hold: "step_hold", by: "you", run: "run-2", step: "ok", carried: { run: "run-1" },
+};
 
 async function check() {
   entries = [signoff, merge, { ...merge, automatic_merge: undefined, ts_ms: 7 }, task];
@@ -116,6 +125,19 @@ async function check() {
   assert.deepEqual(made.children.map((n) => n.textContent), [action.chat_action_text, "at 9"]);
   assert.ok(!/chars|Part of|undefined/.test(made.textContent), made.textContent);
   assert.ok(after.textContent.includes(`Part of ${task.origin} on worker2`), after.textContent);
-  console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, and chat conversations and chat actions in words");
+
+  // A carried hold says it was carried over, from which plan's run; a step hold says so.
+  entries = [carriedMerge, carriedStep];
+  await page.loadAudit();
+  const [mergeHold, stepHold] = items();
+  assert.deepEqual(mergeHold.children.map((n) => n.textContent), [
+    "Merge held by you from the web UI, carried over from plan 1953's run run-1",
+    "at 10 · step ship of run run-2",
+  ]);
+  assert.deepEqual(stepHold.children.map((n) => n.textContent), [
+    "Step held by you, carried over from run run-1",
+    "at 11 · step ok of run run-2",
+  ]);
+  console.log("ok: the audit log folds sign-off notes and shows automatic merges as merges, chat conversations and chat actions in words, and carried holds with the run they came from");
 }
 check().catch((error) => { console.error(error); process.exit(1); });

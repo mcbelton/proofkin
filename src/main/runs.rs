@@ -394,6 +394,14 @@ async fn resume_run(
             return Err(e);
         }
     };
+    // Nothing on this terminal could release the holds it carries over (#2454).
+    if let Some(held) = ready.carried.needs_web_ui() {
+        agent.shutdown().await;
+        bail!(
+            "run {id} was not resumed: it would hold {held}, which only the web UI releases. \
+             Resume it there (Runs, Resume…): its cards release them"
+        );
+    }
     let resumed = &ready.resumed;
     let listed = |steps: &[String]| match steps {
         [] => "none".to_owned(),

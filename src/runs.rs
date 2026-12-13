@@ -142,6 +142,12 @@ pub struct RunRecord {
     /// run that resumes it carries that too. Local only, as [`RunRecord::plan`] is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_watch: bool,
+    /// Its merge holds and step holds when it ended (#2454), which the run that resumes it
+    /// holds again, and its plan's pause. Local only, as [`RunRecord::plan`] is. Kept (`{}`)
+    /// when it held nothing; none only for a run saved before #2454 (see
+    /// [`crate::plan::RunHolds::audited`]) and a team run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<crate::plan::RunHolds>,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -422,6 +428,7 @@ impl RunRecord {
             plan: None,
             resumes_plan: None,
             by_watch: false,
+            holds: None,
             steps: plan
                 .steps
                 .iter()

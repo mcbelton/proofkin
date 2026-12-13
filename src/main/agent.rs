@@ -23,6 +23,12 @@ fn automatic_resumes(profile: &Profile, agent: &Agent) -> proofkin::resume::auto
         agent.clone(),
         profile.clone(),
         move |retries, ready| {
+            // Without the web UI nothing could release what it carries over (#2454).
+            if let Some(held) = ready.carried.needs_web_ui() {
+                anyhow::bail!(
+                    "it would hold {held}, which only the web UI releases: resume it there"
+                );
+            }
             let agent = work_agent.clone();
             let runs = runs.clone();
             tokio::spawn(async move {
@@ -1233,6 +1239,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 run.id = run_id;
                                 run.peer_ids = proofkin::runs::peer_ids(&agent);
                                 run.workiq = ctx.work_log.records();
+                                run.holds = Some(proofkin::plan::RunHolds::of(&ctx.pauses.now()));
                                 if let Some(tracking) = tracking {
                                     let tracked = tracking.finish(&run).await;
                                     for line in tracked.describe() {

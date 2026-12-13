@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-KEEPS-HOLDS",
+      "area": "plans",
+      "claim": "A run that resumes a stopped one keeps the merge holds and step holds the stopped run had on the steps it reuses or runs again, with the same who, from where and since when (#2454). This is true of the automatic resume after a member stops, the owner's Resume and a lead session's resume_run. With CI green, the boss doesn't merge a carried merge hold's pull request until a person releases the hold from the new run's card, which shows it as soon as the card appears, and doesn't start a carried held step until it is resumed. Each carried hold is audited, naming the earlier plan's run it carried over from, in `proofkin audit`, the activity and the web UI's audit log.",
+      "tests": [
+        "lib::resume::a_resumed_run_carries_over_its_merge_and_step_holds_as_they_were",
+        "lib::audit::a_carried_hold_is_audited_naming_the_earlier_plans_run",
+        "pull_updates::an_automatic_resume_keeps_a_merge_hold_until_it_is_released",
+        "pull_updates::a_resumed_run_keeps_a_step_hold_until_the_step_is_resumed",
+        "pull_reviews::the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card",
+        "lib::ui::develop::changes::a_leads_resume_run_keeps_the_runs_step_hold_and_audits_where_it_came_from",
+        "lib::ui::develop::changes::a_resumed_runs_cards_show_the_holds_it_carries_over_from_the_start",
+        "ui::the_audit_log_folds_sign_off_notes_and_shows_automatic_merges"
+      ]
+    },
+    {
+      "id": "RESUME-HOLDS-FROM-AUDIT",
+      "area": "plans",
+      "claim": "A stopped run whose record kept no holds, because it was saved before #2454, carries over to the run that resumes it the merge holds its audit log says it had at its end: each hold of its steps that no release followed, with the same who, from where and since when, and what merge=hold held. Holds and releases audited with no run (the web UI's, a lead's, proofkin pr's and the API's before #2454) count when they are of the pull request its receipt says for the step. Another run's holds, holds of another pull request, holds of every merge and holds a resume carried over don't count. The boss doesn't merge such a pull request until a person releases the hold. Step holds weren't audited, so they don't carry over from such a run.",
+      "tests": [
+        "lib::plan::controls::a_run_saved_without_its_holds_has_the_merge_holds_its_audit_log_says",
+        "pull_updates::a_run_saved_without_its_holds_keeps_the_merge_hold_its_audit_log_says"
+      ]
+    },
+    {
+      "id": "RESUME-HOLD-FALLBACK",
+      "area": "plans",
+      "claim": "When a hold of the stopped run can't be carried over, for example because the plan no longer has its step, each pull request step the resumed run runs holds its merge itself, as merge=hold does (#2454). Its card and audit say which hold couldn't be carried over and from which run. The boss doesn't merge it until a person releases it, and the holds that can be carried still are.",
+      "tests": [
+        "lib::resume::a_hold_that_cant_be_carried_over_holds_each_resumed_pull_request_steps_merge",
+        "pull_updates::a_hold_that_cant_be_carried_over_holds_the_resumed_merge_until_released"
+      ]
+    }
+  ]
+}

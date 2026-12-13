@@ -3837,6 +3837,19 @@ while, for example during a release (#1125):
   release it (#1198). A hold is kept with the run, so it survives restarts of the boss
   and of the step's agent; `merge=hold` holds the step once per run, so a released step
   stays released after a restart.
+- **Holds survive a resume.** A run that resumes a stopped one, whether resumed
+  automatically after its member stopped, by **Resume…** or by a lead's `resume_run`, keeps
+  the merge holds and step holds of the steps it reuses or runs again, with the same who,
+  from where and since when. Its card shows **Release hold…** as before, and the audit says
+  each hold **carried over from plan N's run R** (#2454). If a hold can't be carried over,
+  for example because the plan no longer has its step, each pull request step the new run
+  runs holds its merge itself, saying why, until you release it. A paused plan stays paused.
+  A run saved before #2454, which kept no holds, carries the merge holds the audit log says
+  it had, including those the web UI audited for its step's pull request; its step holds
+  weren't audited, so they don't carry over. `proofkin runs resume`, and an automatic resume
+  on an agent without its web UI, refuse a run that would carry a hold only the web UI
+  releases: resume it there. A lead's hold that carried over isn't released by its review
+  round: release it yourself.
 - **Hold every merge.** Turn on **Hold all merges** in Settings › Merging, or run
   `proofkin plans merge freeze --profile boss`. No plan's pull request merges; each open pull
   request step's card says **All merges held**, by whom and since when. Turning the switch

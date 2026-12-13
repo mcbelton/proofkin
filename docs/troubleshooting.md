@@ -239,6 +239,35 @@ A run is resumed once. A second resume is refused:
 - `every step of run <id> is done: there is nothing to resume`
 - `run <id> is another agent's: only the agent that ran it resumes it`
 
+### Holds on a resumed run
+
+A resumed run keeps the merge holds and step holds of the steps it reuses or runs again
+(#2454), with the same who, from where and since when. It does the same on all three ways in:
+the automatic resume after a member stopped (hibernation, an upgrade, a lost connection),
+**Resume…**, and a lead session's `resume_run`.
+
+- The new run's card shows **Merge held** and **Release hold…** as the old run's did, from the
+  moment the card appears. The boss merges the pull request only once a person releases the
+  hold there.
+- The audit, in `proofkin audit` and the web UI's audit log, says each hold carried over, for
+  example `Merge held by you from the web UI: step ship of run <new id>, carried over from
+  plan 1953's run <old id>`. A step hold reads `Step held by …` the same way.
+- If a hold can't be carried over (the plan no longer has its step, or the step isn't a pull
+  request step now), each pull request step the new run runs holds its merge itself, and its
+  hold says why: `step <id>'s merge hold (the plan has no step <id>) couldn't be carried over
+  from run <old id>`. Release it as any merge hold.
+- A paused plan stays paused on the new run: it doesn't go on or merge until you resume it.
+- A run saved before #2454 kept no holds with its record. It carries the merge holds the audit
+  log says it had at its end, each with its who, from where and since when: its own, and those
+  the web UI, a lead or `proofkin pr` audited without a run for its step's pull request. Its
+  step holds weren't audited, so they don't carry over: pause those steps again on the new
+  run's cards. A lead's hold that carried over isn't released by its review round: release it
+  yourself.
+- `proofkin runs resume`, and an automatic resume on an agent without its web UI, can't
+  release a hold. They refuse a run that would carry a merge hold someone took, a step hold or
+  the plan's pause, naming each: `run <id> was not resumed: it would hold step ship's merge
+  (held by you), which only the web UI releases`. Resume it in the web UI.
+
 ### A pull request that merged just before its peer stopped
 
 If the pull request merged, or closed, before its peer stopped, there is nothing left to

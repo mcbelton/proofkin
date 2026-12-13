@@ -116,7 +116,8 @@ often it comes. A run that resumes a stopped one (`proofkin runs resume`, **Resu
 from that run's ledger, so the steps it reuses keep their history, and the steps it runs again
 add theirs: what each run recorded stays under its id (`run` of each execution and event, and
 `time` and `runs` by run), so nothing the earlier run counted counts again. The earlier run's
-own ledger stays as it was.
+own ledger stays as it was. The new run also keeps the earlier run's merge holds and step
+holds of those steps ([holds on a resumed run](troubleshooting.md#holds-on-a-resumed-run)).
 
 ## Reading it
 

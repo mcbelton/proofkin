@@ -1388,6 +1388,114 @@ mod tests {
         f.agent.shutdown().await;
     }
 
+    /// Issue #2454: a lead's resume_run starts a run that holds what the run it resumes held,
+    /// as the owner's Resume does: the held sign-off waits, unasked, until it is resumed, and
+    /// the audit says the hold carried over from the earlier plan's run.
+    #[tokio::test]
+    async fn a_leads_resume_run_keeps_the_runs_step_hold_and_audits_where_it_came_from() {
+        use crate::audit::{AuditLog, AuditRecord, MergeHoldFrom};
+
+        let f = fixture(false).await;
+        let s = f.shared();
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let run = stopped_run(&s, "retro: off\nok approve @me Approve the release").await;
+        let runs = s.info.profile.runs_dir();
+        let mut earlier = crate::runs::RunRecord::load(&runs, &run).unwrap();
+        let earlier_plan = earlier.plan.expect("a run of the web UI keeps its plan");
+        let held = crate::plan::Pause {
+            by: "you".into(),
+            at: 1_765_000_000,
+            from: Some(MergeHoldFrom::Lead),
+        };
+        earlier.holds = Some(crate::plan::RunHolds {
+            steps: [("ok".to_owned(), held.clone())].into(),
+            ..Default::default()
+        });
+        earlier.save(&runs).unwrap();
+        f.script(vec![vec![("resume_run", json!({ "run": run }))], vec![]]);
+        let _ = f.ask(&id, "Run it again here").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let tool = &session["messages"][1]["tools"][0];
+        assert_eq!(tool["error"], false, "{tool}");
+        let resumed: Value = serde_json::from_str(tool["result"].as_str().unwrap()).unwrap();
+        let plan = resumed["result"]["plan"].as_u64().unwrap();
+        let new_run = resumed["result"]["run"].as_str().unwrap().to_owned();
+        let pauses = s.plans.lock().unwrap()[&plan].pauses.clone();
+        assert_eq!(pauses.now().steps, [("ok".to_owned(), held)].into());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            s.agent.approvals().is_empty(),
+            "a held sign-off isn't asked"
+        );
+        let carried: Vec<String> = AuditLog::read_records(&s.info.profile.audit_path(), 100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::MergeHold(hold) if hold.carried.is_some() => Some(hold.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            carried,
+            [format!(
+                "Step held by you from the lead tools: step ok of run {new_run}, carried over \
+                 from plan {earlier_plan}'s run {run}"
+            )]
+        );
+        assert!(pauses.resume_step("ok"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("resumed, the sign-off is asked");
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #2454: a resumed run's cards show the holds it carries over as they are added,
+    /// before the run itself goes on (this test's runtime runs one task at a time), so the
+    /// held step's card offers to resume it, and a held merge's Release hold…, from the start.
+    #[tokio::test]
+    async fn a_resumed_runs_cards_show_the_holds_it_carries_over_from_the_start() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let run = stopped_run(&s, "retro: off\nok approve @me Approve the release").await;
+        let runs = s.info.profile.runs_dir();
+        let mut earlier = crate::runs::RunRecord::load(&runs, &run).unwrap();
+        let held = crate::plan::Pause {
+            by: "you".into(),
+            at: 1_765_000_000,
+            from: None,
+        };
+        earlier.holds = Some(crate::plan::RunHolds {
+            steps: [("ok".to_owned(), held)].into(),
+            ..Default::default()
+        });
+        earlier.save(&runs).unwrap();
+        let squads = s.squads.lock().unwrap().clone();
+        let ask = crate::resume::Ask::default();
+        let ready =
+            crate::resume::start_with(&s.agent, &s.info.profile, squads, &run, &ask).unwrap();
+        let started = crate::ui::plan_runs::start_resumed(&s, ready, None).unwrap();
+        let card = s
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == started.steps["ok"])
+            .map(|t| t.paused.clone())
+            .unwrap();
+        assert_eq!(
+            card.step,
+            Some(crate::ui::PauseView {
+                by: "you".into(),
+                at_ms: 1_765_000_000_000,
+            })
+        );
+        f.agent.shutdown().await;
+    }
+
     /// A step a lead cancels says the lead session cancelled it, by its title, as the feed does.
     #[tokio::test]
     async fn a_step_a_lead_cancels_says_its_lead_session_cancelled_it() {
