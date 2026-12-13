@@ -1,13 +1,16 @@
 //! What Fix main first reads and changes on GitHub, through the GitHub CLI's REST API with the
-//! profile's account: a repository's open `P0` issues, an issue's labels, whether an issue's
-//! author can push, a workflow's runs on the default branch, a re-run of a run's failed jobs,
-//! comments and labels.
+//! profile's account: a repository's open `P0` issues, an issue's labels and comments, whether
+//! an issue's author can push, a workflow's runs on the default branch and a run's attempts, a
+//! re-run of a run's failed jobs, comments and labels.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::github::GithubCredentials;
 use crate::tracker::GhApi;
+
+/// The most pages of an issue's comments read, 100 a page.
+const COMMENT_PAGES: u32 = 10;
 
 /// An issue as GitHub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +24,18 @@ pub(super) struct OpenIssue {
     /// Its author is an app's bot, as a workflow's `GITHUB_TOKEN` is (`github-actions[bot]`).
     pub(super) bot: bool,
     pub(super) open: bool,
+}
+
+/// A comment on an issue, as GitHub lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Comment {
+    pub(super) id: u64,
+    pub(super) author: String,
+    pub(super) body: String,
+    /// When GitHub says it was posted, and last changed (Unix milliseconds): none when it
+    /// doesn't say.
+    pub(super) created_ms: Option<u64>,
+    pub(super) updated_ms: Option<u64>,
 }
 
 /// A GitHub Actions workflow run.
@@ -72,6 +87,16 @@ impl Run {
             url: text("html_url"),
         })
     }
+}
+
+/// What GitHub did when asked to re-run a run's failed jobs (see [`Github::rerun_failed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rerun {
+    /// It re-runs them, as the run's next attempt.
+    Started,
+    /// It refused because the run is running again: another agent or a person re-ran it first
+    /// (HTTP 403 "This workflow is already running").
+    AlreadyRunning,
 }
 
 /// GitHub's REST API with the profile's account.
@@ -138,6 +163,17 @@ impl Github {
         }
     }
 
+    /// Attempt `attempt` of workflow run `id` of `repo`.
+    pub(super) async fn attempt(&self, repo: &str, id: u64, attempt: u32) -> Result<Run> {
+        let run = self
+            .get(&format!(
+                "repos/{repo}/actions/runs/{id}/attempts/{attempt}"
+            ))
+            .await?;
+        Run::of(&run)
+            .with_context(|| format!("GitHub didn't give attempt {attempt} of run {id} of {repo}"))
+    }
+
     /// The completed runs of `run`'s workflow on its branch, newest first.
     pub(super) async fn runs_like(&self, repo: &str, run: &Run) -> Result<Vec<Run>> {
         let listed = self
@@ -157,28 +193,97 @@ impl Github {
         Ok(runs)
     }
 
-    /// Re-runs the failed jobs of run `id` of `repo` (`gh run rerun ID --failed`).
-    pub(super) async fn rerun_failed(&self, repo: &str, id: u64) -> Result<()> {
-        self.api
+    /// Re-runs the failed jobs of run `id` of `repo` (`gh run rerun ID --failed`). GitHub
+    /// refusing because the run is running again is [`Rerun::AlreadyRunning`]; any other
+    /// refusal fails.
+    pub(super) async fn rerun_failed(&self, repo: &str, id: u64) -> Result<Rerun> {
+        let rerun = self
+            .api
             .rest(
                 "POST",
                 &format!("repos/{repo}/actions/runs/{id}/rerun-failed-jobs"),
+                None,
+            )
+            .await;
+        match rerun {
+            Ok(_) => Ok(Rerun::Started),
+            Err(e) if already_running(&format!("{e:#}")) => Ok(Rerun::AlreadyRunning),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Comments `body` on issue `number` of `repo`.
+    pub(super) async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        self.post_comment(repo, number, body).await.map(drop)
+    }
+
+    /// Comments `body` on issue `number` of `repo`: the comment's id.
+    pub(super) async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<u64> {
+        let posted = self
+            .api
+            .rest(
+                "POST",
+                &format!("repos/{repo}/issues/{number}/comments"),
+                Some(&json!({ "body": body })),
+            )
+            .await?;
+        posted["id"]
+            .as_u64()
+            .with_context(|| format!("GitHub didn't give the id of the comment on {repo}#{number}"))
+    }
+
+    /// Changes comment `id` of `repo`'s issues to `body`.
+    pub(super) async fn edit_comment(&self, repo: &str, id: u64, body: &str) -> Result<()> {
+        self.api
+            .rest(
+                "PATCH",
+                &format!("repos/{repo}/issues/comments/{id}"),
+                Some(&json!({ "body": body })),
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Deletes comment `id` of `repo`'s issues.
+    pub(super) async fn delete_comment(&self, repo: &str, id: u64) -> Result<()> {
+        self.api
+            .rest(
+                "DELETE",
+                &format!("repos/{repo}/issues/comments/{id}"),
                 None,
             )
             .await
             .map(drop)
     }
 
-    /// Comments `body` on issue `number` of `repo`.
-    pub(super) async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
-        self.api
-            .rest(
-                "POST",
-                &format!("repos/{repo}/issues/{number}/comments"),
-                Some(&json!({ "body": body })),
-            )
-            .await
-            .map(drop)
+    /// The comments on issue `number` of `repo`, oldest first, all of them: an issue with more
+    /// than [`COMMENT_PAGES`] pages of them fails, as one GitHub doesn't list fails.
+    pub(super) async fn comments(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
+        let mut comments = Vec::new();
+        for page in 1..=COMMENT_PAGES {
+            let listed = self
+                .get(&format!(
+                    "repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
+                ))
+                .await?;
+            let listed = listed
+                .as_array()
+                .with_context(|| format!("GitHub didn't list the comments on {repo}#{number}"))?;
+            comments.extend(listed.iter().filter_map(comment_of));
+            if listed.len() < 100 {
+                comments.sort_by_key(|comment| comment.id);
+                return Ok(comments);
+            }
+        }
+        bail!(
+            "{repo}#{number} has more than {} comments, and the boss reads that many at most",
+            COMMENT_PAGES * 100
+        )
+    }
+
+    /// The login of the account the comments are posted with.
+    pub(super) fn login(&self) -> &str {
+        &self.creds.user
     }
 
     /// Adds label `label` to issue `number` of `repo`.
@@ -259,6 +364,32 @@ fn issue_of(v: &Value) -> Option<OpenIssue> {
     })
 }
 
+/// A comment as GitHub's REST API gives it.
+fn comment_of(v: &Value) -> Option<Comment> {
+    let at = |key: &str| {
+        let at = chrono::DateTime::parse_from_rfc3339(v[key].as_str()?).ok()?;
+        u64::try_from(at.timestamp_millis()).ok()
+    };
+    Some(Comment {
+        id: v["id"].as_u64()?,
+        author: v
+            .pointer("/user/login")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        body: v["body"].as_str().unwrap_or_default().to_owned(),
+        created_ms: at("created_at"),
+        updated_ms: at("updated_at"),
+    })
+}
+
+/// Whether `said`, GitHub's refusal of a re-run as the GitHub CLI reports it, is because the
+/// run is running already: HTTP 403 with "This workflow is already running". Another 403, or
+/// another status, is a refusal of its own.
+fn already_running(said: &str) -> bool {
+    said.contains("(HTTP 403)") && said.to_ascii_lowercase().contains("already running")
+}
+
 /// The pull request a commit's message says it merged: `Merge pull request #12 from …`, or a
 /// squash merge's first line that ends in `(#12)`.
 fn merged_pull(message: &str) -> Option<u64> {
@@ -268,4 +399,34 @@ fn merged_pull(message: &str) -> Option<u64> {
         None => first.strip_suffix(')')?.rsplit_once("(#")?.1,
     };
     number.parse().ok().filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #2347: of GitHub's refusals of a re-run, as the GitHub CLI reports them, only a
+    /// 403 that says the run is already running means another re-run runs: not another 403,
+    /// nor another status that says so.
+    #[test]
+    fn only_a_403_saying_the_run_is_already_running_means_another_rerun_runs() {
+        let refused = |message: &str, status: u16| {
+            format!(
+                "POST repos/acme/app/actions/runs/100/rerun-failed-jobs: {message} ({message} \
+                 (HTTP {status}))"
+            )
+        };
+        assert!(already_running(&refused(
+            "This workflow is already running",
+            403
+        )));
+        assert!(!already_running(&refused(
+            "Resource not accessible by integration",
+            403
+        )));
+        assert!(!already_running(&refused(
+            "This workflow is already running",
+            422
+        )));
+    }
 }

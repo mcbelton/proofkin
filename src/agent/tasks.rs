@@ -1377,9 +1377,10 @@ impl Inner {
             None
         };
         // Earlier work that no longer applies as it is (the repository moved on since it was
-        // made) is merged onto the worktree's commit, its conflicts left for the model.
+        // made) is merged onto the worktree's commit, its conflicts left for the model. It may
+        // change the files in `.proofkin/` the task's step names, as its model may.
         let applied = match (&task.patch, &worktree) {
-            (Some(patch), Some(wt)) => wt.apply(patch).await?,
+            (Some(patch), Some(wt)) => wt.apply_for_step(patch, &task.changes).await?,
             _ => crate::worktree::Applied::default(),
         };
         // The step's kept work that applies without conflicts is its first attempt's work, as it

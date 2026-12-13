@@ -1246,7 +1246,6 @@ async fn run_plan_here(
         retro: crate::retro::Trace::new(&plan),
         lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
-        by_watch,
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).
         images: crate::plan::StepImages::new(

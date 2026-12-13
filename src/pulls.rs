@@ -2598,6 +2598,16 @@ pub(crate) trait MergeHost: Send + Sync {
     /// [`crate::github::MergeRefusal`].
     async fn merge(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()>;
 
+    /// The paths the ready pull request `ready` of repository `slug` on `host` changes at its
+    /// ready head, a renamed file's old path too: all of them, or why not (#1814, #2300). The
+    /// boss leaves the merge of one that changes `.proofkin/` to its owner.
+    async fn changed_paths(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<String>>;
+
     /// Comments on the pull request with ID `id`.
     async fn comment(&self, id: &str, body: &str) -> Result<()>;
 
@@ -2736,6 +2746,15 @@ impl MergeHost for GithubCredentials {
 
     async fn merge(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()> {
         self.merge_plan_pull(slug, id, ready).await
+    }
+
+    async fn changed_paths(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<String>> {
+        self.plan_pull_paths(host, slug, ready).await
     }
 
     async fn comment(&self, id: &str, body: &str) -> Result<()> {

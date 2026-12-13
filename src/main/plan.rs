@@ -112,16 +112,20 @@ pub(super) enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Fix main first (on by default): the boss takes the open P0 issues of its linked
-    /// repositories as urgent work, re-runs a failed run once to tell a flaky test from a real
-    /// break, and drafts and starts the plan that fixes it; while main is really failing, it
-    /// merges only the pull requests that fix it. Off, it does none of it.
+    /// Fix main first (on by default for an agent that runs plans for its owner: it has squads,
+    /// workers it delegates to or plan runs of its own; off for a worker): the boss takes the
+    /// open P0 issues of its linked repositories as urgent work, re-runs a failed run once to
+    /// tell a flaky test from a real break, and drafts and starts the plan that fixes it; while
+    /// main is really failing, it merges only the pull requests that fix it. Off, it does none
+    /// of it. One of your agents acts on each issue.
     FixMainFirst {
+        /// on or off, whatever the default; without it, shows whether it is on for this agent,
+        /// and why.
         #[arg(value_enum)]
-        setting: Switch,
+        setting: Option<Switch>,
         /// How many minutes after main really broke, with no fix merged, the boss proposes
         /// reverting the pull request that broke it (default 120). It asks you first.
-        #[arg(long, value_name = "MINUTES")]
+        #[arg(long, value_name = "MINUTES", requires = "setting")]
         revert_after: Option<u32>,
         #[command(flatten)]
         profile: ProfileArg,
@@ -529,7 +533,15 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
             println!("Automatic plan resumes are {state} for '{}'.", profile.name);
         }
         PlanCommand::FixMainFirst {
-            setting,
+            setting: None,
+            profile,
+            ..
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            println!("{}", fix_main_first_shown(&profile));
+        }
+        PlanCommand::FixMainFirst {
+            setting: Some(setting),
             revert_after,
             profile,
         } => {
@@ -651,4 +663,33 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What `proofkin plans fix-main-first` without on or off says (#2347): whether Fix main first
+/// is on for `profile`'s agent, as its owner set it or by default (see
+/// [`proofkin::fix_main::on`]), and how to change it.
+fn fix_main_first_shown(profile: &Profile) -> String {
+    let name = &profile.name;
+    let on = proofkin::fix_main::on(profile);
+    let why = match profile.config.fix_main_first() {
+        Some(_) => "as you set it",
+        None if on => {
+            "by default: it runs plans for you (it has squads, workers it delegates to or plan \
+             runs of its own)"
+        }
+        None => "by default: it runs no plans for you, so it leaves P0 issues to its boss",
+    };
+    if on {
+        let after = profile.config.fix_main_revert_after().as_secs() / 60;
+        format!(
+            "Fix main first is on for '{name}', {why}. If no fix merged within {after} minutes \
+             of main really breaking, it asks you to approve reverting what broke main. Turn it \
+             off with: proofkin plans fix-main-first off --profile {name}"
+        )
+    } else {
+        format!(
+            "Fix main first is off for '{name}', {why}. Turn it on with: proofkin plans \
+             fix-main-first on --profile {name}"
+        )
+    }
 }

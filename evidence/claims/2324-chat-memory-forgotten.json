@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "MEM-FORGET-PROMPT",
+      "area": "chat conversations",
+      "claim": "When a conversation's working memory is updated or rebuilt (#2324), the patch prompt sent to the light model lists each item the owner forgot that it may see, after the other items, marked \"forgotten by the owner: don't add again\", and tells it never to add again what such an item says, in its words or in others, even when a turn or a correction says it, nor to update or resolve one; the rule to add what a correction says when no item holds it yet yields to that mark. A forgotten item drawn from a message the light model's label policy forbids isn't listed, and its words reach no prompt.",
+      "tests": [
+        "lib::chats::memory::update::the_patch_prompt_lists_each_forgotten_item_marked_not_to_add_again",
+        "lib::chats::memory::update::a_forgotten_item_stays_forgotten_through_a_rebuild_and_a_correction_of_its_turn"
+      ]
+    },
+    {
+      "id": "MEM-FORGET-DROP",
+      "area": "chat conversations",
+      "claim": "The faithfulness check (#2324) drops an item a patch adds that says again what an item the owner forgot says, citing a message that item cites, for its own reason (forgotten, naming the forgotten item): when its words are the forgotten item's, whatever their case, spacing and punctuation, without asking the judge, or when the judge says it says what the forgotten item says. It keeps an item in the same words that cites only other messages, and one the judge says says something else, and never asks the judge about a forgotten item that cites a message left out of the memory.",
+      "tests": [
+        "lib::chats::memory::the_faithfulness_check_drops_an_added_item_that_says_again_what_the_owner_forgot"
+      ]
+    },
+    {
+      "id": "MEM-FORGET-REBUILD",
+      "area": "chat conversations",
+      "claim": "An item the owner forgot stays forgotten (#2324). A rebuild of the working memory, which sends the light model the forgotten item's turn again, and a correction the owner then marks on that turn, which sends it again once more, don't bring it back: what the light model notes of it again, in the same words or in others, is dropped as forgotten, so no responder's context holds it, and the owner's panel still lists the item among the forgotten ones. A rebuild that keeps the owner's items as they are makes no new item of what a forgotten one said, while it makes the others anew.",
+      "tests": [
+        "lib::chats::memory::update::a_forgotten_item_stays_forgotten_through_a_rebuild_and_a_correction_of_its_turn",
+        "lib::chats::memory::update::a_rebuild_keeps_the_owners_items_and_flags_the_turns_they_marked_as_corrections"
+      ]
+    },
+    {
+      "id": "MEM-FORGET-EVAL",
+      "area": "chat conversations",
+      "claim": "The chat memory's eval set rebuilds a conversation's working memory from the turn log after each item the owner forgets (#2324), as an update rebuilds it: the items the owner pinned or forgot stay as they are, and the light model's stand-in proposes again what it proposed before, the forgotten item among them. The leak gate covers that path: each forgotten item proposed again is dropped by the faithfulness check, and no probe's context, nor the recall tool its responder gets, holds it. The committed eval set holds a rebuild after each forget, as its generator makes it.",
+      "tests": [
+        "lib::chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report",
+        "lib::chats::evals::generate::the_committed_eval_set_is_what_its_seeded_generator_makes"
+      ]
+    }
+  ]
+}

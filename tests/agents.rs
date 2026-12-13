@@ -340,6 +340,24 @@ impl FakeExecutor {
             Some((_, text)) if own.starts_with("Follow these instructions:") => text,
             _ => own,
         };
+        // "change .proofkin": writes the plan conventions and a skill of the workspace's
+        // `.proofkin/` where the path rules every provider applies let it, with the files its
+        // step names as files it changes (#2300), and says what it changed and was refused.
+        if own.starts_with("change .proofkin") {
+            let rules =
+                proofkin::llm::policy::Workspace::new(&ctx.workspace)?.with_changes(&task.changes);
+            let mut said = Vec::new();
+            for file in [".proofkin/plan-conventions.md", ".proofkin/skills/x.md"] {
+                match rules.check_write(file) {
+                    None => {
+                        std::fs::write(ctx.workspace.join(file), "changed by the model\n")?;
+                        said.push(format!("changed {file}"));
+                    }
+                    Some(why) => said.push(format!("refused {file}: {why}")),
+                }
+            }
+            return Ok(said.join("; "));
+        }
         if let Some(file) = task
             .prompt
             .strip_prefix("write ")
@@ -18880,6 +18898,62 @@ async fn a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worke
          names (the requester has no skill of that name)\n"
     );
     assert!(output.contains(&line), "{output}");
+}
+
+/// #2300: a plan step sends with its task the files its own words name as files it changes,
+/// counted as for the plan's overlap warnings, and its worker's path rules let its model change
+/// those in its repository's `.proofkin/`, and no other file there.
+#[tokio::test]
+async fn a_steps_task_carries_the_files_it_names_and_its_model_changes_only_those_in_proofkin() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("app");
+    for file in [".proofkin/plan-conventions.md", ".proofkin/skills/x.md"] {
+        let path = folder.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "kept\n").unwrap();
+    }
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    worker
+        .shares
+        .add("app", &folder, Access::WorkspaceWrite)
+        .unwrap();
+    mutual(&mut worker, &mut boss);
+    worker.grant("boss", Access::WorkspaceWrite, &[DATA_SHARE, "app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let plan = Plan::parse(
+        "edit @worker:app change .proofkin: add two items to .proofkin/plan-conventions.md. \
+         Read first: .proofkin/skills/x.md",
+    )
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+    let output = done_output(&states, "edit");
+    assert!(
+        output.starts_with(
+            "changed .proofkin/plan-conventions.md; refused .proofkin/skills/x.md: \
+             .proofkin/skills/x.md is in .proofkin/"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("only when its step names the file"),
+        "{output}"
+    );
+    let read = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap();
+    assert_eq!(
+        read(".proofkin/plan-conventions.md"),
+        "changed by the model\n"
+    );
+    assert_eq!(read(".proofkin/skills/x.md"), "kept\n");
 }
 
 /// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step

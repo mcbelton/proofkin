@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "LAT-ONCE",
+      "area": "chat conversations",
+      "claim": "A normal test run measures the chat memory's eval harness once for all its gates (#2324): one test builds the eval set's conversations, working memories and probe contexts, writes the eval report, and checks every gate on that one measure (the leak gate, the recall gate and the latency gate's ceiling), saying what each gate that fails found. nextest runs each test in a process of its own, so a test for each gate used to run the whole harness again for each. The strict latency gate measures only when asked.",
+      "tests": [
+        "lib::chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report"
+      ]
+    },
+    {
+      "id": "LAT-REPORT",
+      "area": "chat conversations",
+      "claim": "In the normal test run, a debug build timed among the whole suite's tests, the chat memory evals' context build p95 is report-only (#2324). The eval report under target/ has the p95, the number of builds, the build it was timed in, the 2 s ceiling and the strict gate's 150 ms. The run fails only when the p95 is above 2 s, a regression whatever the machine's load: a p95 of 400 ms or of 2 s passes, and one of 2.001 s fails, saying the p95 and the slowest build.",
+      "tests": [
+        "lib::chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report",
+        "lib::chats::evals::the_normal_runs_latency_is_report_only_and_fails_only_above_2_s"
+      ]
+    },
+    {
+      "id": "LAT-STRICT",
+      "area": "chat conversations",
+      "claim": "The chat memory's strict latency gate, a probe's context built in under 150 ms at p95 (#2324), measures only when PROOFKIN_STRICT_LATENCY is set, an env flag rather than #[ignore], which the claims gate counts as unproven. CI's latency job in ci.yml, for every pull request and push to main, sets it and runs that test alone, by its exact name, in a release build, reading the repository only. Nothing else sets the flag: no other job of any workflow, nor scripts/evidence.py, its nextest profile or cargo's config, so the test job's run of the whole suite never checks the strict gate.",
+      "tests": [
+        "build_profiles::the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own",
+        "lib::chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings"
+      ]
+    }
+  ]
+}

@@ -2118,7 +2118,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans model-refusal <minutes> --profile P` | For how long placement skips a peer for a model its provider refused when a step's session started there (30 minutes by default; [more](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)) |
-| `proofkin plans fix-main-first off --profile P` | Stop the boss taking `P0` issues, triaging them and starting their plans ([Fix main first](docs/fix-main-first.md), on by default); use `on` to turn it back on |
+| `proofkin plans fix-main-first off --profile P` | Stop the boss taking `P0` issues, triaging them and starting their plans ([Fix main first](docs/fix-main-first.md), on by default for an agent that runs plans, off for a worker); use `on` to turn it on, or neither to see whether it is on for that agent and why |
 | `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
@@ -3035,7 +3035,9 @@ waits for one of a running plan's open pull requests (`wait: #1082`) doesn't cou
 files that pull request changes as shared with that plan, even where that plan's commits
 changed them, unless the text of that plan's steps names them, as those steps may still
 change them. The plan drafter writes what a step changes apart from what it reads, so its
-plans count right.
+plans count right. The same count decides which files of a repository's `.proofkin/` a step's
+model may change, and which paths the plan check refuses a step for
+([What tasks may do](#what-tasks-may-do)).
 The plan check lists each overlap, for example *This plan changes ui/app.js, like plan
 175 (open pull request #1082)*, with **Run after it**, or, when the files come only from
 the running plan's open pull requests, with **Wait for #N** for each of them first, such
@@ -3522,9 +3524,9 @@ Automatic resumes are on by default. Change this in the **Plans** card or with
 `resume: off` to its text. Manual resumes are still available. How to tell that a resume
 happened, or is still to come: [Did it resume?](docs/troubleshooting.md#did-it-resume)
 
-**Fix main first** (#1879, on by default): the boss takes the open issues labeled `P0` of
-the repositories it links as urgent work, triages them, starts the plan that fixes main and
-holds other merges until it passes; see [Fix main first](#fix-main-first) below.
+**Fix main first** (#1879, on by default for a boss): the boss takes the open issues labeled
+`P0` of the repositories it links as urgent work, triages them, starts the plan that fixes main
+and holds other merges until it passes; see [Fix main first](#fix-main-first) below.
 
 The boss can also [answer your plan sign-offs](#squads-and-plans) when you turn on **delegated
 sign-offs** in the **Plans** card or run `proofkin plans delegate on --profile boss`.
@@ -3558,6 +3560,18 @@ for example **ready to merge once sign-off `ok` is approved**. The boss checks G
 and pins the merge to the ready head commit. If it can't merge, the step says why and waits
 for you. The boss tries each ready head once; a later commit can be tried when it is ready.
 It comments on automatic merges and records them in the feed and audit log.
+
+**Changes to `.proofkin/` wait for you** (#2300). The boss never merges on its own a pull
+request that changes the repository's `.proofkin/` (its skills and plan conventions: a file in
+it, or one moved out of it), whoever started the run and though its step doesn't say
+`merge=owner`. A person merges it, as one merges the boss's
+[lessons pull requests](docs/skills.md#development-lessons). Before a ready pull request joins
+its merge queue or is merged, the boss reads the files its ready head changes, on GitHub or
+Azure DevOps, again within a minute when the host fails for a moment. When one is in
+`.proofkin/`, or it can't read them all, it leaves the merge to you: the step's card says *the
+boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own*,
+naming the file, and the step waits for you. Merge it, close it, or use **Try the merge again**
+to have the boss merge it anyway.
 
 **When GitHub refuses a merge** (#1132):
 
@@ -3595,9 +3609,10 @@ to date with main and merges only after its CI passes again: slower, but two pul
 can't break main together. Off, each merges as soon as its CI passes: faster, but pull
 requests that pass at the same time can conflict or break main.
 
-- A ready pull request (the sign-offs that hold it approved, its CI passed) joins its
-  repository's queue, in the order the pull requests became ready. The others wait while
-  the first one merges, or while a batch is tested.
+- A ready pull request (the sign-offs that hold it approved, its CI passed, and none of the
+  files it changes in `.proofkin/`: [those wait for you](#what-the-boss-does-by-itself))
+  joins its repository's queue, in the order the pull requests became ready. The others
+  wait while the first one merges, or while a batch is tested.
 - **Batches.** When two or more pull requests of a repository are ready, the boss tests up
   to 4 of them together, from the front of the queue: it builds a branch
   `proofkin/queue/<n>` from main with each one merged in, in queue order, and CI runs on it
@@ -3739,10 +3754,19 @@ the plan that fixes it, and holds other merges until main passes. The details:
   each issue once, across restarts too, comments on it that it took it and what it will do,
   and says so in the feed and the audit log. It takes a `P0` issue a person opened only when
   its author can push to the repository.
+- **One agent per issue.** Your agents share your GitHub account, so the take comment ends with
+  a hidden marker naming the agent's endpoint id. An agent leaves an issue another of your
+  agents took to that one, posting no take comment of its own, and takes it over only once that
+  agent hasn't acted on it for an hour (the one that took it refreshes its marker every 20
+  minutes). [More](docs/fix-main-first.md#one-agent-per-issue).
 - **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
-  links a run of the repository that failed on main, the boss first looks for a newer run of
-  that workflow on main that passed. Without one, it re-runs the run's failed jobs once
-  (`gh run rerun RUN --failed`) and waits for the result.
+  links a run of the repository that failed on main: if another of your agents or a person
+  already re-ran that run, its newer attempt answers it, and the boss re-runs nothing and waits
+  for that attempt's result. Else the boss looks for a newer run of that workflow on main that
+  passed. Without one, it re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
+  waits for the result; if GitHub refuses because a re-run already runs (HTTP 403, *This
+  workflow is already running*), it waits for that one. Neither is a verdict by itself: the
+  issue is judged from that attempt's result, flaky if it passed and real if it failed.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
@@ -3784,10 +3808,16 @@ the plan that fixes it, and holds other merges until main passes. The details:
   failing, *main is failing (#7): plan 41, 2 pull requests held*, and one for each flaky issue
   whose plan hasn't ended, *flaky: #8*, each linking its issue. A plan drafted from a `P0`
   issue links it first on its card, as *P0 issue #7*.
-- **The setting.** On by default. Turn it off or on in **Settings › GitHub and the tracker ›
-  Fix main first**, with `proofkin plans fix-main-first off|on --profile boss`, or with
-  `PUT /api/plans/fix-main-first` (`{"enabled": false}`). When it is off, nothing happens: the
-  boss takes no issue, re-runs nothing, drafts no plan, holds no merge and proposes no revert.
+- **The setting.** Only a boss runs Fix main first by default. An agent is a boss when it runs
+  plans for you: it has squads, workers on its allowlist that it delegates to (peers it doesn't
+  let delegate to it), or plan runs of its own. A worker, which only runs the tasks its boss
+  delegates to it, has it off by default and leaves `P0` issues to its boss. Your choice
+  overrides the default, for a boss or a worker: `proofkin plans fix-main-first on|off
+  --profile NAME`, **Settings › GitHub and the tracker › Fix main first** (it shows *On* or
+  *Off* as it stands for the agent, set or by default, as `proofkin plans fix-main-first
+  --profile NAME` without `on` or `off` does, with why), or `PUT /api/plans/fix-main-first`
+  (`{"enabled": false}`). When it is off, nothing happens: the agent takes no issue, re-runs
+  nothing, drafts no plan, holds no merge and proposes no revert.
 
 **Priority labels.** A repository's priority labels set how soon a plan for one of its issues
 runs, in the priorities of [plan priority](#plan-priority). They need no setting.
@@ -3927,6 +3957,12 @@ so it can use the parent in `track:`.
 When an issue calls for adding a Rust crate or changing a Cargo dependency, the drafter
 puts `deps` first in the `verify=` list of the step that edits `Cargo.toml`, rather than
 asking the model to run Cargo in a separate step.
+The drafter is told the paths no task may touch (credential files, tool configuration that
+could run code, and paths outside the step's folder) and that the plan check refuses a step
+that asks to change one, so a step names such a path only to read it (after *Read first*,
+*Follow* or *see*). It is told too that a step changes a repository's `.proofkin/` files only
+by naming each one, and that the boss then leaves its pull request for you to merge
+([What tasks may do](#what-tasks-may-do)).
 
 The drafter is told what each target (each connected peer, `#any` and each squad) offers: the
 models its members let a step ask for, their defaults, the reasoning efforts they allow, the
@@ -3965,7 +4001,9 @@ folders, so a goal needs no conventions note. The plan check warns, without refu
 where a plan you write by hand departs from them, naming the convention
 ([docs/plan-conventions.md](docs/plan-conventions.md)). Their `pr_labels:` go on the pull
 request steps of their folders in plans you write by hand too: the boss adds them when it
-sends the step ([labels](#pull-request-labels)).
+sends the step ([labels](#pull-request-labels)). A plan changes `.proofkin/plan-conventions.md`
+only through a step that names it, and its pull request waits for you to merge
+([changing them with a plan](docs/plan-conventions.md#changing-them-with-a-plan)).
 
 With `wait: overlapping`, a drafted plan waits for the plans running here that have started
 and the open pull requests that change the same files. An overlap only in the repository's
@@ -5717,7 +5755,9 @@ ship after ok pr @alice:shop
   other run of its job replaced it, it leaves the merge to you and says why. It does the same
   if after 30 minutes no check has started, the checks are still running or GitHub still
   doesn't call the pull request clean and mergeable, for
-  example **GitHub checks on `abc1234` didn't finish in 30 minutes**. Older
+  example **GitHub checks on `abc1234` didn't finish in 30 minutes**. It also leaves the
+  merge to you when the pull request changes `.proofkin/`, with or without `merge=owner`
+  ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)). Older
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
   or `merge=hold` (**Start with its merge held**) to start it with its merge
@@ -5762,7 +5802,9 @@ ship after ok pr @alice:shop
   without pushing
   to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
   confirms the pull request is clean, the head is green (at least one check other than
-  `proofkin` ran and the checks passed) and there are no open review threads. As for a pull
+  `proofkin` ran and the checks passed), there are no open review threads and no file it
+  changes is in `.proofkin/`
+  ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)). As for a pull
   request its peer follows, the merge waits only for the plan's sign-offs that don't run
   after the step, which the step names (**ready to merge once sign-off `ok` is approved**);
   the boss checks the pull request again as soon as one is approved (#1517). Until a check
@@ -5984,7 +6026,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). |
 | `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
-| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). Needs edit access in a `--worktrees` folder. |
+| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). A change in that work to a file in the repository's `.proofkin/` applies only if this step's own words name the file as one it changes ([What tasks may do](#what-tasks-may-do)). Needs edit access in a `--worktrees` folder. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt; a skill of your own only within its [sharing scope](docs/knowledge-sharing.md). See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
@@ -6087,7 +6129,8 @@ review @alice:app verify=test Check the change:
   the CLI. A worker also writes it in the signed output's summary
   (``**Model** `claude-sonnet-5.5` (copilot)``), so the record vouches for it.
 - An `apply=` patch may not create symlinks or touch files the model itself may not write
-  (credentials, git and editor config, agent settings).
+  (credentials, git and editor config, agent settings, and files in the repository's
+  `.proofkin/` that the step's own words don't name as files it changes).
 - **Earlier work on a repository that moved on**: a step that starts from earlier work (an
   earlier step's, `apply=`; an earlier run's, `base=` and **Build on it…**; its own when a
   sign-off asks for changes) starts from your repository as it is now. When the work's patch
@@ -6541,7 +6584,9 @@ to date before it checks the plan or starts the run
 (built in, profile, plugin, repository) and which one wins: [docs/skills.md](docs/skills.md).
 The repository's development skill (named `dev` or ending in `-dev`, else its only one) also
 gets [development lessons](docs/skills.md#development-lessons) from its merged plan pull
-requests, proposed by a pull request a person merges.
+requests, proposed by a pull request a person merges. A task may read the repository's skills
+but changes one only when its plan step names the file, and the boss leaves such a pull
+request for you to merge ([rules for repository skills](docs/skills.md#rules-for-repository-skills)).
 
 #### Agents
 
@@ -6877,7 +6922,10 @@ with you.
   (a squad of your own named `any` hides `#any`, and the check warns);
 - knowledge topics, skills and agents;
 - the models and reasoning efforts the members of each step's target offer: a step whose
-  model or effort none of them offers is refused.
+  model or effort none of them offers is refused;
+- the paths its model steps ask to change: a step that asks to change one no task may change
+  (a credential file, tool configuration that could run code, or a path outside its folder)
+  is refused, with the reason its task would get ([What tasks may do](#what-tasks-may-do)).
 
 Before the plan starts, the check also shows each model step's model, reasoning effort and
 the premium requests a session on its model costs, as its members' Copilot accounts list it,
@@ -10065,8 +10113,9 @@ ranking with bm25's. See [Recall](docs/chat-index.md#recall) and
   changes its words. **Pin** sends it with each question as a pinned item, to the responders
   that may see what it cites. An item you edited or pinned is never merged or dropped for room.
 - **Forget** archives an item: no question takes it, it takes no room, and no update changes
-  it, until **Restore** (on the line that says it was forgotten, or under **Show forgotten
-  items**) brings it back as it was. Forgetting and restoring each write an audit line, by ids.
+  it or notes it again (not a rebuild, nor a correction you mark on its turn), until
+  **Restore** (on the line that says it was forgotten, or under **Show forgotten items**)
+  brings it back as it was. Forgetting and restoring each write an audit line, by ids.
   Its words stay in `memory.json` until you delete a message it cites, or the conversation.
 - **Mark as correction**, under each answer while the panel shows, has the next update read
   that answer's turn again as a correction, so the light model updates or resolves the items
@@ -10081,8 +10130,9 @@ ranking with bm25's. See [Recall](docs/chat-index.md#recall) and
 - **Worth keeping**: a long conversation (20 turns or more, no answer coming in it) offers its
   corrections and procedures to keep. Offering them keeps nothing: you choose where each goes.
 - **The evals**: an eval set of long synthetic conversations holds what a question carries to
-  gates that run with every test run: no context leaks what it must never hold, recall@3 is at
-  least 0.9, and a context is built in under 150 ms at p95, without embeddings. See
+  gates: in every test run, no context leaks what it must never hold and recall@3 is at least
+  0.9; and a context is built in under 150 ms at p95, without embeddings, a gate CI runs on its
+  own in a release build. See
   [The eval set](docs/conversation-memory.md#the-eval-set), which says how to run it.
 
 **Microsoft 365 content stays on your agent.** A conversation holds Microsoft 365 content once
@@ -11602,29 +11652,25 @@ on everything the boss runs, whoever started it, and keeps it going between your
 request (the boss merges); answer a sign-off (cancelling a sign-off step, or a step of a plan
 whose sign-off waits, is refused: it tells you what it found in the diff and the evidence
 instead); change `.proofkin/` (a plan that names it is refused, and so is a review that names
-it or comments on a file in it, which a pull request step's round would change); or act on a
-peer you don't own (running a plan on it, moving a step to or from it, pausing a step or
-cancelling a task on it, resuming a step its squad may send there, upgrading it, or running
-its own turns there). The code that runs its tools refuses these, saying why, before you are
-asked or anything is made, and checks again when you approve one and when a plan it kept
-(`run_plan_after`) starts: a change that has become one of these meanwhile (a sign-off now
-waits, a step is now on another person's peer, a squad now has one) is refused, and the
+it or comments on a file in it, which a pull request step's round would be asked to change);
+or act on a peer you don't own (running a plan on it, moving a step to or from it, pausing a
+step or cancelling a task on it, resuming a step its squad may send there, upgrading it, or
+running its own turns there). The code that runs its tools refuses these, saying why, before
+you are asked or anything is made, and checks again when you approve one and when a plan it
+kept (`run_plan_after`) starts: a change that has become one of these meanwhile (a sign-off
+now waits, a step is now on another person's peer, a squad now has one) is refused, and the
 activity says so. Under **Act on its own**, the release tools
 and `remember`, `update` and `forget` still ask you first, as in any session. A plan that
 would run on another person's peer, which other sessions ask you about first, is refused
 outright for the session keeping watch.
 
-A plan can change `.proofkin/` without naming it ("add a convention to the plan conventions
-file"), so the boss also checks what the work changes: it doesn't merge on its own a pull
-request that changes `.proofkin/` (a file in it, or one moved out of it) in a run the session
-keeping watch started or resumed, or in a run that resumes one of those, whoever resumes it,
-whatever the plan said. Before such a pull request joins its merge queue or is merged, the
-boss reads the files its ready head changes on GitHub; when one is in `.proofkin/`, or it
-can't read them all, it leaves the merge to you. The step's card says *the boss left the
-merge to you: it changes .proofkin/, which a session keeping watch never changes*, naming the
-file, and the step waits for a person: merge it on GitHub, close it, or use **Try the merge
-again** to have the boss merge it anyway. The same plan started from the Plan tab merges as
-before.
+A plan can still change `.proofkin/` without naming it ("add a convention to the plan
+conventions file"): the path rules refuse a step's file tools and patches there unless it
+names the file, but they can't see what a shell command or Codex writes
+([limits](#the-shell-sandbox-full)). So the boss also checks what the work changes: it never
+merges on its own a pull request that changes `.proofkin/` (a file in it, or one moved out
+of it), whatever the plan said, in a run the session keeping watch started or resumed as in
+any other ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)).
 
 **Its budgets**:
 
@@ -13036,17 +13082,44 @@ A fleet set up before v0.55.1 keeps working (claims in
 
 Always enforced, at every level and for local tasks too:
 
-- **No file access outside the workspace.** Paths are resolved (`..`, symlinks, junctions)
-  before checking, so `../`, absolute paths and links pointing outside are refused. The one
+- **No file access outside the workspace.** Paths are resolved (`..`, symlinks, junctions, and
+  a leading `~` as the home folder, as file tools read it) before checking, so `../`, `~/`,
+  absolute paths and links pointing outside are refused. The one
   exception is read-only: at `full`, a Copilot model may read the sources of its project's
   dependencies in Cargo's home (see [the shell sandbox](#the-shell-sandbox-full)).
 - **No credential files**, even inside the workspace: `.env`/`.env.*` (templates such as
   `.env.example` are fine), `*.pem`, `*.key`, `*.pfx`, `*.p12`, SSH keys (`id_rsa`,
   `id_ed25519`, ...), `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials*`,
   `secrets.*`, and anything under `.ssh`, `.aws`, `.azure`, `.kube`, `.docker`, `.gnupg`,
-  `.proofkin` (and `.proofkin`), `.copilot`.
+  `.p2pagents`, `.copilot`.
+- **Never Proofkin's profiles**: `~/.proofkin`, `PROOFKIN_HOME` and the profiles folder are
+  refused by their own paths, however a path reaches them (`..`, `~`, a symlink or junction,
+  another letter case), even in a workspace that holds them, such as a share of the home
+  folder. A workspace that lies in one itself, as worktrees, clones and the data folder do
+  when `PROOFKIN_HOME` is set, still works on its own files.
+- **A repository's `.proofkin/` is read, and changed only when the step says so**: a task may
+  read the plan conventions and skills there, which tell every later step what to do, and may
+  change a file there only when its plan step names that file as one it changes, counted as
+  for the [overlap warnings](#squads-and-plans) (not a path after *Read first*, *Follow* or
+  *see*). Earlier work a step applies (`apply=`, `base=`) follows the same rule, so a review
+  step that applies such a change names the file too. Credential files there stay refused,
+  named or not. Other tasks (**Run task**, a pull request step's review and CI-fix rounds)
+  and steps sent by a boss from before this rule change nothing there. A worker from before
+  this rule, and a Claude bridge from before it (`proofkin setup` installs the current one),
+  refuse everything there, reads too. The boss never merges a pull request that changes
+  `.proofkin/` on its own
+  ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)).
 - **No writes that would run code later**: `.git/` (hooks, config), `.vscode/`, `.idea/`,
   `.claude/`, `.codex/`, `.copilot/`, `.cursor/`, `.github/hooks/`, `.mcp.json`, `.gitmodules`.
+- **Plans are checked for these paths before they run**: the plan check refuses a model step
+  that asks to change a path no task may change, a credential file or tool configuration
+  above, or a path outside its folder, with an error for each that names the path and the
+  reason its task would get ([Plan check messages](docs/troubleshooting.md#plan-check-messages)).
+  It counts the files a step changes as the
+  [overlap warnings](#squads-and-plans) do, so name a path the step only reads or mentions
+  (a test that `.proofkin/x.pem` stays refused) after *Read first*, *Follow* or *see*. A
+  step that names the `.proofkin/` files it changes passes. The
+  [plan drafter](#drafting-a-plan-with-a-model) is told these paths, from the same rules.
 - **No web, memory or sub-agents**: web fetch/search, Copilot memory, sub-agents and skills
   are not offered to the model at all. MCP servers are offered only when the folder's owner
   defines them (see [MCP servers](#mcp-servers-owner-controlled-tools-for-peers-tasks)); a
@@ -13636,6 +13709,12 @@ Limits to know:
 - **Searches see the whole workspace.** A `grep` over the workspace folder is approved as one
   request, so it can return lines from a `.env` inside it. Keep secrets out of the workspace
   you serve (or out of Git-ignored files in it).
+- **The `.proofkin/` rule binds the file tools and patches, not the shell or Codex.** At
+  `full`, a shell command may write any file in the workspace, as its sandbox allows: the
+  scan of its text refuses URLs, credential files and paths outside the workspace that it
+  names, but can't tell what it writes, and Codex writes under its own sandbox. However a
+  change got there, the boss leaves you the merge of a pull request that changes
+  `.proofkin/`: check what it changed there before you merge it.
 - **Codex** confines writes and network with its own sandbox, but its sandbox does not stop
   reads outside the workspace (and on Windows the sandbox is limited). Serve Codex only to
   peers you trust, or run that agent under a separate OS account or in a container.
@@ -13872,7 +13951,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/trust.rs](src/trust.rs): allowlist (`peers.json`) and `p2pa1...` tickets
 - [src/llm/mod.rs](src/llm/mod.rs): `Provider`, `Access`, `LlmTask`, the `Executor` trait and `SdkExecutor`
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`, and the developer prompt's MSVC environment its model's shell gets on Windows), with per-access tool allowlists and the path-checking permission handler
-- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker and C compiler with their developer prompt's environment, the Windows SDK and Node.js, and the model's temp folder
+- [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, Proofkin's profile folders, the files of a repository's `.proofkin/` a step may change (and the plan check's rule for a file a step asks to change, and the paths no task may touch that the plan drafter is told), shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker and C compiler with their developer prompt's environment, the Windows SDK and Node.js, and the model's temp folder
 - [src/changed_tests.rs](src/changed_tests.rs): the built-in [`changed` check](#the-changed-check): the Rust tests a change adds or edits and the unit tests of the source files it changes, each run by name, and checked again on the commit the step started from when they fail
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach
@@ -13958,7 +14037,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/skills.md](docs/skills.md): where skills live (built in, profile, plugin, a repository's `.proofkin/skills/`) and which one a step follows, and the development lessons proposed to a repository's development skill
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share
 - [docs/owner-decisions.md](docs/owner-decisions.md), [src/knowledge/decisions.rs](src/knowledge/decisions.rs), [src/ui/develop/remember.rs](src/ui/develop/remember.rs) and [src/ui/decisions.rs](src/ui/decisions.rs): your decisions (`owner-decisions`): the topic, who reads it first and why it stays private, a lead's `remember`, `update` and `forget`, which always ask you first, and your edits and deletes on the Knowledge page
-- [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
+- [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them, how the plan check warns where a plan departs from them, and how a plan changes them
 - [docs/model-policy.md](docs/model-policy.md) and [src/models/policy.rs](src/models/policy.rs): the model policy ([#2269](https://github.com/mcbelton/proofkin/issues/2269)): the model, reasoning effort and context window each kind of plan step runs on, picked from what its target's members offer, what the plan drafter is told of each target's models, their costs and the picks there, the owner's own models in plan conventions (`models:`), and the plan check's refusal of a model or effort no member offers and its estimate of each step's premium requests; and the model and effort a pull request step's CI-fix and review rounds pick by what each is about ([src/pulls/round_model.rs](src/pulls/round_model.rs))
 - [docs/usual-absences.md](docs/usual-absences.md), [src/presence.rs](src/presence.rs) and [src/plan/absences.rs](src/plan/absences.rs): how the boss learns when each peer is usually away, how long it expects a step to take, how it places squad steps around those absences, and what the Peers pane gets of them
 - [docs/pull-request-branch-holder.md](docs/pull-request-branch-holder.md), [src/plan/holder_waits.rs](src/plan/holder_waits.rs), [src/plan/remakes.rs](src/plan/remakes.rs) and [src/agent/upgrade_holds.rs](src/agent/upgrade_holds.rs): a pull request step that waits for the member holding its branch while it is away or restarts onto an upgrade, a resume that ships it from the kept work on another member while that member stays away, and the boss holding back that member's upgrade until the step has taken the branch

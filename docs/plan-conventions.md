@@ -6,6 +6,10 @@ steps a change gets, the labels its pull requests get, and the model and reasoni
 each kind of work runs on. These are its **plan
 conventions**. They live with its code in `.proofkin/plan-conventions.md`, beside its
 [skills](skills.md) (`.proofkin/skills/`), so they are versioned and reviewed like the code.
+A plan's steps may read them; a step changes the file only when it names
+`.proofkin/plan-conventions.md` as a file it changes, and the boss then leaves the merge of
+its pull request to you, even with automatic merges on
+([changing them with a plan](#changing-them-with-a-plan)).
 
 When the profile's model [drafts a plan](../README.md#drafting-a-plan-with-a-model), the
 drafter applies them to every plan for the repository's folders. Your goal needs no
@@ -353,6 +357,29 @@ shared docs fold into one info note at the end of the check, which ends with the
 line, `(shared: README.md, CHANGELOG.md)` for a file without one. One with a plan that
 hasn't started ends with `(wait: overlapping)`.
 
+## Changing them with a plan
+
+What `.proofkin/` holds tells every later step what to do, so a plan changes it only on
+purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
+
+- **A step names each file it changes.** A task may read the conventions and the skills
+  there. Its model may change a file there only when its step's own words name the file as
+  one it changes (`Add a rule to .proofkin/plan-conventions.md`), counted as for the plan's
+  [overlap warnings](../README.md#squads-and-plans): a path after *Read first*, *Follow* or
+  *see* is only read. Its file tools, and the earlier work it applies (`apply=`, `base=`),
+  are refused any other file there, saying why, so a review step that applies such a
+  change names the file too. Other tasks, such as a pull request step's review and CI-fix
+  rounds, change nothing there, and a credential file there stays refused even when named
+  ([What tasks may do](../README.md#what-tasks-may-do)).
+- **The plan check and the drafter know it.** The plan check refuses a model step that asks
+  to change a path no task may change, with the reason its task would be given, and passes
+  one that names the `.proofkin/` files it changes
+  ([Plan check messages](troubleshooting.md#plan-check-messages)). The drafter is told those
+  paths too, and that a step changes `.proofkin/` files only by naming each one.
+- **A person merges the pull request.** The boss leaves it to you, as it does the
+  [lessons pull requests](skills.md#development-lessons), with automatic merges on too
+  ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+
 ## This repository's conventions
 
 Proofkin's own plans follow these rules (`.proofkin/plan-conventions.md`):
@@ -377,5 +404,6 @@ wait: overlapping
 ```
 
 Like skills, plan conventions are trusted like code. A peer never approves a pull request
-that touches `.proofkin/**` on its own, and a model's file tools can't change them. People
-change them and commit them.
+that touches `.proofkin/**` on its own, the boss never merges one on its own, and a model's
+file tools change them only as [a plan step names them](#changing-them-with-a-plan). People
+review and merge every change to them.

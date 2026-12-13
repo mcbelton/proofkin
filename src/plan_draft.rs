@@ -859,6 +859,24 @@ const STEP_FILES: &str = "## The files a step changes and reads\n\n\
     counts only the files a step changes: not those after \"Read first\", \"Follow\" or \
     \"see\", nor `as ui/x.js does`.";
 
+/// What the prompt's part on the files a step changes and reads says of the paths no task may
+/// touch, as the policy's own rules list them ([`crate::llm::policy::off_limits`]), and of a
+/// repository's `.proofkin/` (#2300): the plan check refuses a step that asks to change one.
+fn off_limits_part() -> String {
+    format!(
+        "A task may not touch these paths, wherever its step runs, and the plan check refuses \
+         a step that asks to change one:\n\n{}\n\n\
+         A step that only reads or mentions one, such as a test that `.proofkin/x.pem` stays \
+         refused, names it after \"Read first:\", \"Follow\" or \"see\". A step may change a \
+         repository's `.proofkin/` files, its plan conventions (`{}`) and skills (`{}/`), only \
+         by naming each one it changes, as above: its task may change no other file there, \
+         and the boss then leaves its pull request for the owner to merge.",
+        crate::llm::policy::off_limits(),
+        crate::plan::conventions::FILE,
+        crate::repository_skills::DIR,
+    )
+}
+
 /// What the drafter does with the owner's decisions, which it reads pinned first, ahead of the
 /// lessons (see [`crate::knowledge::decisions`]).
 const DECISIONS: &str = "The owner decided these, each on its date and where it says: they \
@@ -1005,6 +1023,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     text += PRIORITY;
     text += "\n\n";
     text += STEP_FILES;
+    text += "\n\n";
+    text += &off_limits_part();
     text += "\n\n## What you may use\n\n";
     text += &wrap("what this agent may use", &available.text());
     if available.squads.is_any(ANY_SQUAD) {
@@ -1925,6 +1945,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["ui/app.css"]
         );
+    }
+
+    /// #2300: in its part on the files a step changes and reads, the drafter is told the paths
+    /// no task may touch, as the policy's own rules list them, that a step only mentioning one
+    /// names it as read, and that a step changes a repository's `.proofkin/` files only by
+    /// naming them, its pull request then left for the owner to merge.
+    #[test]
+    fn the_drafter_knows_the_paths_no_task_may_change_and_how_a_step_changes_proofkin() {
+        let f = fixture();
+        let prompt = prompt(&Request::default(), &f.available);
+        let start = prompt.find(STEP_FILES).expect("the part on a step's files");
+        let part = &prompt[start..];
+        let part = &part[..part.find("\n## ").unwrap_or(part.len())];
+        let rules = crate::llm::policy::off_limits();
+        for said in [
+            rules.as_str(),
+            "`.ssh`",
+            "`*.pem`",
+            "`.env.example`",
+            "`.vscode`",
+            "`.github/hooks/`",
+            "`.mcp.json`",
+            "Anything outside the folder its step works in",
+            "the plan check refuses a step that asks to change one",
+            "names it after \"Read first:\", \"Follow\" or \"see\"",
+            "`.proofkin/plan-conventions.md`",
+            "only by naming each one it changes",
+            "the boss then leaves its pull request for the owner to merge",
+        ] {
+            assert!(part.contains(said), "{said:?} in {part}");
+        }
     }
 
     #[test]

@@ -1474,14 +1474,22 @@ impl Worktree {
         self.handover = Some(to);
     }
 
+    /// Applies `patch` to the worktree's files, as [`Self::apply_for_step`] does for a task whose
+    /// step names no file it changes.
+    pub async fn apply(&self, patch: &str) -> Result<Applied> {
+        self.apply_for_step(patch, &[]).await
+    }
+
     /// Applies `patch` to the worktree's files. Refused if it would create a symlink
     /// or write any file a task's model may not write (credentials, git hooks and
-    /// config, editor tasks, agent settings), so a peer can't plant them by patch.
+    /// config, editor tasks, agent settings, and files in a repository's `.proofkin/` but
+    /// those among `changes`, the files the task's step names as files it changes), so a peer
+    /// can't plant them by patch.
     /// A patch that doesn't apply as it is (the repository moved on since its work was made)
     /// is merged onto the worktree's commit with git's three-way merge, from the versions of
     /// the files it was made on: files that don't merge cleanly keep conflict markers, and
     /// are listed.
-    pub async fn apply(&self, patch: &str) -> Result<Applied> {
+    pub async fn apply_for_step(&self, patch: &str, changes: &[String]) -> Result<Applied> {
         if patch.lines().any(|l| {
             let l = l.trim_end();
             (l.starts_with("new file mode ") || l.starts_with("new mode ")) && l.ends_with("120000")
@@ -1499,7 +1507,7 @@ impl Worktree {
             )
             .await
             .context("reading the patch from the earlier step")?;
-            let workspace = Workspace::new(&self.path)?;
+            let workspace = Workspace::new(&self.path)?.with_changes(changes);
             for path in numstat_paths(&listing) {
                 if let Some(reason) = workspace.check_write(&path) {
                     bail!("the patch may not change {path}: {reason}");
@@ -2868,6 +2876,40 @@ pub(crate) mod tests {
         assert_eq!(
             numstat_paths("0\t0\t\0old.rs\0new.rs\0"),
             ["old.rs", "new.rs"]
+        );
+    }
+
+    /// #2300: earlier work applied to a task's worktree may change the files in `.proofkin/`
+    /// that the task's step names as files it changes, as its model may, and no other.
+    #[tokio::test]
+    async fn a_patch_changes_the_proofkin_files_its_tasks_step_names_and_no_other() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let conventions = ".proofkin/plan-conventions.md";
+        fs::create_dir_all(wt.path.join(".proofkin")).unwrap();
+        fs::write(wt.path.join(conventions), "- Steps of about an hour.\n").unwrap();
+        let (_, patch) = wt.commit("task 1").await.unwrap();
+        let patch = patch.unwrap();
+        drop(wt);
+
+        let other = Worktree::create(repo.path(), root.path(), "p2p/boss/2-1")
+            .await
+            .unwrap();
+        for named in [Vec::new(), vec![".proofkin/skills/x.md".to_owned()]] {
+            let err = other.apply_for_step(&patch, &named).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(conventions), "{err}");
+            assert!(err.contains("its step names the file"), "{err}");
+            assert!(!other.path.join(".proofkin").exists());
+        }
+        let named = [conventions.to_owned()];
+        other.apply_for_step(&patch, &named).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(other.path.join(conventions)).unwrap(),
+            "- Steps of about an hour.\n"
         );
     }
 

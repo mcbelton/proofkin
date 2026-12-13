@@ -233,11 +233,14 @@ without an open review thread, and that every required policy passed:
   DevOps refuses when the head moved meanwhile, and the boss never bypasses a policy. Its
   merge record, and its comment on the pull request, name the Azure DevOps account.
 
-In a run a session keeping watch started or resumed, the boss leaves an Azure Repos pull
-request's merge to you: it merges no change to `.proofkin/` there, and reads the files a ready
-head changes on GitHub only (*the boss left the merge to you: it couldn't read the files it
-changes (the boss reads them on GitHub only, not on dev.azure.com), …*). Complete it in Azure
-DevOps, or use **Try the merge again** on the step's card to have the boss merge it anyway.
+The boss never completes on its own a pull request that changes `.proofkin/` (#2300; see
+[changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)). Before it
+merges, it reads the files the ready head changes: those Azure DevOps' commit diff lists of the
+head since its common commit with the base it last merged it with, a renamed file's old path
+too, 100 at a time, up to 3,000. When one is in `.proofkin/`, or Azure DevOps doesn't list them
+all, it leaves the pull request to you (*the boss left the merge to you: it changes .proofkin/,
+a change the boss never merges on its own (…)*). Complete it in Azure DevOps, or use **Try the
+merge again** on the step's card to have the boss merge it anyway.
 
 ## Reviewers and tags
 

@@ -10,18 +10,25 @@
 //!   across a restart too: the profile's `fix-main.json` keeps what it took ([`State`]). It
 //!   comments on the issue that it took it and what it will do, and the feed and the audit log
 //!   say so. It takes a person's issue only when its author can push to the repository.
+//! - **One agent per issue.** The owner's agents share the owner's GitHub account, so the take
+//!   comment ends with a hidden marker naming the agent's endpoint id. An agent leaves an issue
+//!   another agent took to that one, posting no take comment of its own, and takes it over only
+//!   once that agent hasn't acted on it for [`TAKE_OVER_AFTER`] (see [`takers`]).
 //! - **Triage.** An issue a workflow opened about a failed run (its author is a bot and its text
 //!   names the run) is triaged, and so is a person's issue that names a run of the repository
-//!   that failed on its default branch: a newer run of that workflow on the same branch that
-//!   passed answers it; else the boss re-runs the run's failed jobs once
-//!   (`gh run rerun RUN --failed`) and waits for the result. Passed, the issue is **flaky**: the
-//!   boss says so on it with the run, labels it `flaky`, removes `P0`, and drafts a plan at
-//!   priority high that makes each failing test deterministic, finding why it fails without a
-//!   change, never raising a timeout or adding a retry. Failed again, it is a **real** break:
-//!   the boss drafts an urgent plan that names the failing tests, the failing commit, the last
-//!   commit main passed on and the pull requests merged between; its first step finds the merge
-//!   that broke main by testing the merges in that range, then it fixes the break forward. A
-//!   person's issue that names no failed run on the default branch skips the triage: it is
+//!   that failed on its default branch. An attempt of the run later than the one it failed on
+//!   answers it, whoever started it: the boss re-runs nothing, and waits while it runs. Else a
+//!   newer run of that workflow on the same branch that passed answers it; else the boss
+//!   re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and waits for the result.
+//!   GitHub refusing that re-run because another already runs (HTTP 403, "This workflow is
+//!   already running") is no verdict: the boss waits for that one. Passed, the issue is
+//!   **flaky**: the boss says so on it with the run, labels it `flaky`, removes `P0`, and drafts
+//!   a plan at priority high that makes each failing test deterministic, finding why it fails
+//!   without a change, never raising a timeout or adding a retry. Failed again, it is a **real**
+//!   break: the boss drafts an urgent plan that names the failing tests, the failing commit, the
+//!   last commit main passed on and the pull requests merged between; its first step finds the
+//!   merge that broke main by testing the merges in that range, then it fixes the break forward.
+//!   A person's issue that names no failed run on the default branch skips the triage: it is
 //!   **urgent** work, its plan is urgent, and it holds no merge, since `P0` also means a release
 //!   or the boss is blocked.
 //! - **One plan per break.** Each plan works on its issue (`issue=` on the step that fixes it),
@@ -43,9 +50,10 @@
 //!   proposes reverting the pull request the plan found broke main, and asks its owner first,
 //!   always (see [`revert`]).
 //!
-//! The profile setting Fix main first (on by default, `proofkin plans fix-main-first on|off`,
+//! The profile setting Fix main first (`proofkin plans fix-main-first on|off`,
 //! `PUT /api/plans/fix-main-first`) lets the boss act on its own for the triage and the plan;
-//! off, it takes no issue and does none of it.
+//! off, it takes no issue and does none of it. Unset, it is on only for an agent that runs plans
+//! for its owner ([`on`]): a worker leaves `P0` issues to its boss.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -53,6 +61,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, FixMainEvent, FixMainRecord};
@@ -62,8 +71,11 @@ use crate::profile::Profile;
 mod github;
 pub mod hold;
 pub mod revert;
+mod takers;
 
-use github::{Github, OpenIssue, Run};
+use github::{Github, OpenIssue, Rerun, Run};
+use takers::Claim;
+pub use takers::TakenByOther;
 
 /// The label of the issues the boss takes.
 pub const P0: &str = "P0";
@@ -75,6 +87,9 @@ pub const FIRST_LOOK: Duration = Duration::from_secs(60);
 pub const TICK: Duration = Duration::from_secs(5 * 60);
 /// How often it looks while a re-run's result, or the owner's answer to a revert, is awaited.
 pub const SOON: Duration = Duration::from_secs(60);
+/// How long the agent that took a `P0` issue may go without acting on it before another agent
+/// of the owner may take it over (see [`takers`]).
+pub const TAKE_OVER_AFTER: Duration = Duration::from_secs(60 * 60);
 /// How long a plan that couldn't be drafted or started waits before the boss tries again.
 const RETRY_MS: u64 = 30 * 60 * 1000;
 /// Who drafts and starts the plans, as the activity and the audit say.
@@ -216,7 +231,9 @@ pub struct Taken {
     /// A flaky issue is labeled `flaky`, without `P0`.
     #[serde(default)]
     pub labeled: bool,
-    /// The attempt of its run whose failed jobs the boss re-ran.
+    /// The attempt its run failed on, once that attempt's failed jobs were re-run: by this
+    /// agent, or first by another agent or a person, as when GitHub refused this agent's re-run
+    /// as already running. The run's next attempt answers the triage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,13 +256,24 @@ pub struct Taken {
     /// request that broke main.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_told: bool,
+    /// Its take comment, whose marker names this agent (see [`takers`]): none before it is
+    /// posted, and for an issue taken before the markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<u64>,
+    /// When this agent last showed on the issue that it acts on it (Unix milliseconds): it
+    /// took it, or refreshed its marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_ms: Option<u64>,
 }
 
-/// The `P0` issues the boss took in a repository, by number.
+/// The `P0` issues the boss took in a repository, by number, and the open ones another agent of
+/// the owner took.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issues {
     #[serde(default)]
     pub issues: BTreeMap<u64, Taken>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub others: BTreeMap<u64, TakenByOther>,
 }
 
 /// The priority label a waiting or running plan's issue had at the last look.
@@ -304,6 +332,21 @@ impl State {
             .into_iter()
             .find(|(_, taken)| taken.verdict == Some(Verdict::Real))
             .map(|(number, _)| number)
+    }
+
+    /// Stops watching the issues taken, with Fix main first off: they hold no merge and the
+    /// Health card shows none, until a look with it on reads them again. True when that
+    /// changed anything.
+    fn unwatch(&mut self) -> bool {
+        let mut changed = false;
+        for taken in self
+            .repos
+            .values_mut()
+            .flat_map(|issues| issues.issues.values_mut())
+        {
+            changed |= std::mem::replace(&mut taken.open, false);
+        }
+        changed
     }
 }
 
@@ -390,6 +433,59 @@ fn linked(profile: &Profile) -> Result<Vec<(String, String)>> {
     Ok(linked)
 }
 
+/// Whether Fix main first is on for `profile` (#2347): as its owner set it (`proofkin plans
+/// fix-main-first on|off`, `PUT /api/plans/fix-main-first`), else only when its agent runs plans
+/// for its owner ([`runs_plans`]): a worker leaves `P0` issues to its boss.
+pub fn on(profile: &Profile) -> bool {
+    profile
+        .config
+        .fix_main_first()
+        .unwrap_or_else(|| runs_plans(profile))
+}
+
+/// Whether `profile`'s agent runs plans for its owner, as a boss does: it has squads, workers on
+/// its allowlist that it delegates to, or plan runs of its own. A worker has none of these. What
+/// can't be read counts as none.
+pub fn runs_plans(profile: &Profile) -> bool {
+    let squads = crate::plan::SquadStore::load(&profile.squads_path())
+        .is_ok_and(|squads| !squads.squads.is_empty());
+    squads || delegates(profile) || ran_plans(profile)
+}
+
+/// Whether `profile`'s allowlist has a worker it delegates to: a peer it doesn't let delegate to
+/// it, by the grants its owner gave it (also while the peer is held). A boss allowlists its
+/// workers so, while a worker's allowlist lets its boss delegate to it.
+fn delegates(profile: &Profile) -> bool {
+    profile.trust().is_ok_and(|trust| {
+        trust.peers.iter().any(|peer| {
+            trust
+                .unheld(&peer.id)
+                .is_some_and(|peer| !peer.can_delegate)
+        })
+    })
+}
+
+/// Whether `profile` has plan runs of its own: one that waits or runs (kept for a restart), or
+/// one saved with its plan's id (see [`crate::runs::RunRecord::plan`]), which a team run a lead
+/// ran for another agent doesn't have.
+fn ran_plans(profile: &Profile) -> bool {
+    #[derive(Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        plan: Option<u64>,
+    }
+    let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let going = entries(profile.runs_in_progress_dir())
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"));
+    going
+        || entries(profile.runs_dir()).any(|entry| {
+            std::fs::read(entry.path().join("run.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
+                .is_some_and(|run| run.plan.is_some())
+        })
+}
+
 /// What a look did: whether to look again [`SOON`], and what it couldn't do.
 #[derive(Debug, Default)]
 pub struct Looked {
@@ -398,19 +494,19 @@ pub struct Looked {
 }
 
 /// One look (see the module's docs): the open `P0` issues of the repositories `profile` links
-/// when Fix main first is on, each taken once, triaged and given its plan as far as it can go
-/// now; then the priority labels of the issues of the plans that wait or run.
+/// when Fix main first is on ([`on`]), each taken once by one of the owner's agents, triaged and
+/// given its plan as far as it can go now; then the priority labels of the issues of the plans
+/// that wait or run. With it off, the issues it took are no longer watched.
 pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
-    let state = State::load(profile)?;
-    let repos = if profile.config.fix_main_first_off {
-        Vec::new()
-    } else {
-        linked(profile)?
-    };
+    let mut state = State::load(profile)?;
+    let acting = on(profile);
+    if !acting && state.unwatch() {
+        state.save(profile)?;
+    }
+    let repos = if acting { linked(profile)? } else { Vec::new() };
     let live = boss.plans();
     let mut looked = Looked::default();
     if repos.is_empty() && !live.iter().any(|p| p.issue.is_some()) {
-        let mut state = state;
         if !state.labeled.is_empty() {
             state.labeled.clear();
             state.save(profile)?;
@@ -424,6 +520,7 @@ pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
         boss,
         state,
         live,
+        me: profile.identity()?.public(),
     };
     for (repo, branch) in &repos {
         if let Err(e) = intake.repo(repo, branch, &mut looked.problems).await {
@@ -454,6 +551,8 @@ struct Intake<'a> {
     boss: &'a dyn Boss,
     state: State,
     live: Vec<LivePlan>,
+    /// This agent's endpoint id, which its take comments' markers name.
+    me: EndpointId,
 }
 
 impl Intake<'_> {
@@ -516,8 +615,8 @@ impl Intake<'_> {
     /// taken one as far as it can go.
     async fn repo(&mut self, repo: &str, branch: &str, problems: &mut Vec<String>) -> Result<()> {
         let open = self.gh.open_p0(repo).await?;
-        let issues = &mut self.state.repos.entry(key(repo)).or_default().issues;
-        for (number, taken) in issues.iter_mut() {
+        let issues = self.state.repos.entry(key(repo)).or_default();
+        for (number, taken) in &mut issues.issues {
             match open.iter().find(|issue| issue.number == *number) {
                 Some(issue) => {
                     taken.open = true;
@@ -526,13 +625,19 @@ impl Intake<'_> {
                 None => taken.open = false,
             }
         }
+        // Another agent's issue that closed, or lost its P0, is no one's to act on any more.
+        issues
+            .others
+            .retain(|number, _| open.iter().any(|issue| issue.number == *number));
         let new: Vec<OpenIssue> = open
             .into_iter()
-            .filter(|issue| !issues.contains_key(&issue.number))
+            .filter(|issue| !issues.issues.contains_key(&issue.number))
             .collect();
         self.save()?;
         for issue in &new {
-            self.take(repo, branch, issue).await?;
+            if let Err(e) = self.take(repo, branch, issue).await {
+                problems.push(format!("{repo}#{}: {e:#}", issue.number));
+            }
         }
         let numbers: Vec<u64> = self
             .state
@@ -548,11 +653,15 @@ impl Intake<'_> {
         Ok(())
     }
 
-    /// Takes `issue` of `repo`, once: kept before anything else, then commented on, said in
-    /// the feed and kept in the audit log. A person's issue is taken only when its author can
-    /// push to `repo` (else it is left alone, and looked at again next time); it is triaged when
-    /// it names a run of `repo` that failed on `branch`, the default branch, else it is urgent.
+    /// Takes `issue` of `repo`, once, unless another agent of the owner took it and still acts
+    /// on it (see [`takers`]): kept before anything else, then commented on, said in the feed and
+    /// kept in the audit log. A person's issue is taken only when its author can push to `repo`
+    /// (else it is left alone, and looked at again next time); it is triaged when it names a run
+    /// of `repo` that failed on `branch`, the default branch, else it is urgent.
     async fn take(&mut self, repo: &str, branch: &str, issue: &OpenIssue) -> Result<()> {
+        if self.left(repo, issue.number) {
+            return Ok(());
+        }
         let source = match run_named(&issue.body) {
             Some(run) if issue.bot => Source::Workflow { run },
             _ => {
@@ -565,6 +674,12 @@ impl Intake<'_> {
                 }
             }
         };
+        let (mine, over) = match self.claim(repo, issue.number).await? {
+            Claim::Other(other) => return self.leave(repo, issue.number, &issue.title, other),
+            Claim::Mine(mark) => (Some(mark), None),
+            Claim::Idle(other) => (None, Some(other)),
+            Claim::Free => (None, None),
+        };
         let urgent = matches!(source, Source::Person { run: None, .. });
         let taken = Taken {
             title: issue.title.clone(),
@@ -573,7 +688,8 @@ impl Intake<'_> {
             source,
             open: true,
             labels: issue.labels.clone(),
-            commented: false,
+            // Its take comment is this agent's already, as after its fix-main.json was lost.
+            commented: mine.is_some(),
             verdict: urgent.then_some(Verdict::Urgent),
             answer: urgent
                 .then(|| "a person opened it, labeled P0, naming no failed run on main".to_owned()),
@@ -590,62 +706,47 @@ impl Intake<'_> {
             real_ms: None,
             revert: None,
             overdue_told: false,
+            comment: mine.as_ref().map(|mark| mark.comment),
+            acted_ms: mine.as_ref().map(|mark| mark.updated_ms),
         };
-        let will = will_do(&taken);
-        self.state
-            .repos
-            .entry(key(repo))
-            .or_default()
-            .issues
-            .insert(issue.number, taken);
+        let issues = self.state.repos.entry(key(repo)).or_default();
+        issues.others.remove(&issue.number);
+        issues.issues.insert(issue.number, taken);
         self.save()?;
-        self.boss.tell(
-            "info",
-            &format!(
-                "Fix main first: took P0 issue {repo}#{} ({}): {will}",
-                issue.number,
-                crate::runs::one_line(&issue.title)
-            ),
-        );
-        self.audit(FixMainEvent::Taken, repo, issue.number, None);
-        self.comment_taken(repo, issue.number).await
-    }
-
-    /// Comments on issue `number` that the boss took it and what it will do.
-    async fn comment_taken(&mut self, repo: &str, number: u64) -> Result<()> {
-        let Some(taken) = self.taken(repo, number) else {
+        if mine.is_some() {
             return Ok(());
-        };
-        let body = format!(
-            "Proofkin's boss took this issue (Fix main first): {}",
-            will_do(&taken)
-        );
-        self.gh.comment(repo, number, &body).await?;
-        self.change(repo, number, |t| t.commented = true)
+        }
+        self.post_take(repo, issue.number, over).await
     }
 
     /// The run of `repo` that a person's issue text `body` names, if it failed on `branch`, the
-    /// default branch: the break the issue shows. None when it names none, or one GitHub
-    /// doesn't have or that didn't fail there.
+    /// default branch: the break the issue shows, also once its failed jobs were re-run since
+    /// (see [`Intake::failed_attempt`]). None when it names none, or one GitHub doesn't have or
+    /// that didn't fail there.
     async fn failed_run(&self, repo: &str, branch: &str, body: &str) -> Result<Option<u64>> {
         let Some(id) = run_of_repo_named(body, repo) else {
             return Ok(None);
         };
-        let run = self.gh.run_if_any(repo, id).await?;
-        Ok(run
-            .filter(|run| run.branch == branch && run.failed())
-            .map(|run| run.id))
+        let Some(run) = self
+            .gh
+            .run_if_any(repo, id)
+            .await?
+            .filter(|run| run.branch == branch)
+        else {
+            return Ok(None);
+        };
+        Ok(self.failed_attempt(repo, &run).await?.map(|_| run.id))
     }
 
-    /// Takes taken issue `number` of `repo` as far as it can go now: its triage, its verdict
-    /// told, and its plan drafted and started.
+    /// Takes taken issue `number` of `repo` as far as it can go now, while this agent acts on it
+    /// (see [`takers`]): its triage, its verdict told, and its plan drafted and started.
     async fn advance(&mut self, repo: &str, number: u64) -> Result<()> {
+        if !self.holds(repo, number).await? {
+            return Ok(());
+        }
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
         };
-        if !taken.commented {
-            self.comment_taken(repo, number).await?;
-        }
         if taken.plan.is_some() {
             // No fix merged within the limit: the boss proposes a revert, once its owner
             // approves it.
@@ -690,8 +791,12 @@ impl Intake<'_> {
     }
 
     /// Triages issue `number`, a workflow's or a person's about a run that failed on the
-    /// default branch: a newer run of its workflow that passed answers it; else its run's failed
-    /// jobs are re-run once, and the re-run answers it once it ends.
+    /// default branch. An attempt of the run later than the one it failed on answers it,
+    /// whoever started it (this agent, another or a person): once it ends, passed is flaky and
+    /// failed is real; while it runs, the boss waits. Else a newer run of its workflow that
+    /// passed answers it; else the run's failed jobs are re-run once, and the re-run answers
+    /// it. GitHub refusing that re-run because one already runs is no verdict: that one
+    /// answers.
     async fn triage(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -701,8 +806,22 @@ impl Intake<'_> {
             return Ok(());
         };
         let run = self.gh.run(repo, id).await?;
-        let found = match taken.rerun {
-            None => {
+        // The attempt the run failed on: kept once its failed jobs were re-run, else as GitHub
+        // says.
+        let failed = match taken.rerun {
+            Some(attempt) => Some(attempt),
+            None => self.failed_attempt(repo, &run).await?,
+        };
+        let found = match failed {
+            Some(attempt) if run.attempt > attempt => {
+                if !run.completed() && taken.rerun.is_none() {
+                    self.rerun_elsewhere(repo, number, &run, attempt)?;
+                }
+                run.completed().then(|| rerun_answer(&run))
+            }
+            // Its failed jobs were re-run, and GitHub doesn't show that attempt yet.
+            _ if taken.rerun.is_some() => None,
+            _ => {
                 let runs = self.gh.runs_like(repo, &run).await?;
                 if let Some(newer) = runs.iter().find(|r| r.id > run.id && r.passed()) {
                     Some((
@@ -712,55 +831,14 @@ impl Intake<'_> {
                             run.workflow, run.branch, newer.id, newer.url
                         ),
                     ))
-                } else if !run.completed() {
-                    None
+                } else if failed == Some(run.attempt) {
+                    self.rerun_once(repo, number, &run).await?
                 } else {
-                    match self.gh.rerun_failed(repo, id).await {
-                        Ok(()) => {
-                            self.change(repo, number, |t| t.rerun = Some(run.attempt))?;
-                            self.boss.tell(
-                                "info",
-                                &format!(
-                                    "Fix main first: re-running the failed jobs of run {id} of \
-                                     {repo} once, to tell a flaky test from a real break \
-                                     ({repo}#{number}): {}",
-                                    run.url
-                                ),
-                            );
-                            None
-                        }
-                        Err(e) => Some((
-                            Verdict::Real,
-                            format!(
-                                "GitHub didn't re-run the failed jobs of [run {id}]({}) ({}), \
-                                 so the boss takes it as a real break",
-                                run.url,
-                                crate::runs::one_line(&format!("{e:#}"))
-                            ),
-                        )),
-                    }
+                    // Its first attempt still runs, or none failed: it has no failed job to
+                    // re-run.
+                    None
                 }
             }
-            Some(attempt) if run.attempt > attempt && run.completed() => {
-                let how = if run.passed() {
-                    "passed"
-                } else {
-                    "failed again"
-                };
-                let verdict = if run.passed() {
-                    Verdict::Flaky
-                } else {
-                    Verdict::Real
-                };
-                Some((
-                    verdict,
-                    format!(
-                        "the re-run of the failed jobs of [run {id}]({}) {how} (attempt {})",
-                        run.url, run.attempt
-                    ),
-                ))
-            }
-            Some(_) => None,
         };
         let Some((verdict, answer)) = found else {
             return Ok(());
@@ -780,6 +858,74 @@ impl Intake<'_> {
                 t.real_ms = Some(now_ms());
             }
         })
+    }
+
+    /// The attempt `run` of `repo`, as GitHub gives it at its latest attempt, failed on: its
+    /// first attempt that ended failing, none while none did.
+    async fn failed_attempt(&self, repo: &str, run: &Run) -> Result<Option<u32>> {
+        for attempt in 1..run.attempt {
+            if self.gh.attempt(repo, run.id, attempt).await?.failed() {
+                return Ok(Some(attempt));
+            }
+        }
+        Ok(run.failed().then_some(run.attempt))
+    }
+
+    /// Re-runs the failed jobs of `run`, which failed on its latest attempt, for issue
+    /// `number`: its next attempt answers the triage once it ends, also when GitHub refuses
+    /// the re-run because one that another agent or a person started already runs. Any other
+    /// refusal answers it now: a real break.
+    async fn rerun_once(
+        &mut self,
+        repo: &str,
+        number: u64,
+        run: &Run,
+    ) -> Result<Option<(Verdict, String)>> {
+        match self.gh.rerun_failed(repo, run.id).await {
+            Ok(Rerun::Started) => {
+                self.change(repo, number, |t| t.rerun = Some(run.attempt))?;
+                self.boss.tell(
+                    "info",
+                    &format!(
+                        "Fix main first: re-running the failed jobs of run {} of {repo} once, to \
+                         tell a flaky test from a real break ({repo}#{number}): {}",
+                        run.id, run.url
+                    ),
+                );
+                Ok(None)
+            }
+            Ok(Rerun::AlreadyRunning) => {
+                self.rerun_elsewhere(repo, number, run, run.attempt)?;
+                Ok(None)
+            }
+            Err(e) => Ok(Some((
+                Verdict::Real,
+                format!(
+                    "GitHub didn't re-run the failed jobs of [run {}]({}) ({}), so the boss takes \
+                     it as a real break",
+                    run.id,
+                    run.url,
+                    crate::runs::one_line(&format!("{e:#}"))
+                ),
+            ))),
+        }
+    }
+
+    /// Keeps that the failed jobs of `run`, which failed on attempt `failed`, are re-run by
+    /// another agent or a person, whose attempt answers the triage of issue `number`, and says
+    /// in the feed that the boss waits for it.
+    fn rerun_elsewhere(&mut self, repo: &str, number: u64, run: &Run, failed: u32) -> Result<()> {
+        self.change(repo, number, |t| t.rerun = Some(failed))?;
+        self.boss.tell(
+            "info",
+            &format!(
+                "Fix main first: run {} of {repo} is being re-run already, by another agent or a \
+                 person, so the boss waits for that attempt's result to tell a flaky test from a \
+                 real break ({repo}#{number}): {}",
+                run.id, run.url
+            ),
+        );
+        Ok(())
     }
 
     /// The last commit `run`'s workflow passed on before it, and the pull requests merged
@@ -1085,15 +1231,30 @@ impl Intake<'_> {
     }
 }
 
+/// What `run`'s latest attempt, which ended after a re-run of its failed jobs, answers: passed,
+/// the issue is flaky; else it is a real break.
+fn rerun_answer(run: &Run) -> (Verdict, String) {
+    let (verdict, how) = if run.passed() {
+        (Verdict::Flaky, "passed")
+    } else {
+        (Verdict::Real, "failed again")
+    };
+    let answer = format!(
+        "the re-run of the failed jobs of [run {}]({}) {how} (attempt {})",
+        run.id, run.url, run.attempt
+    );
+    (verdict, answer)
+}
+
 /// What the boss says it will do with `taken`, as it takes it.
 fn will_do(taken: &Taken) -> String {
     let triage = |run: u64| {
         format!(
             "it re-runs the failed jobs of run {run} once, unless a newer run of that workflow \
-             already passed, to tell a flaky test from a real break. Flaky, it labels this issue \
-             `{FLAKY}` and drafts a plan at priority high to make the failing tests \
-             deterministic. Real, it drafts an urgent plan that finds the merge that broke main \
-             and fixes it forward."
+             already passed or someone else re-ran them, to tell a flaky test from a real break. \
+             Flaky, it labels this issue `{FLAKY}` and drafts a plan at priority high to make \
+             the failing tests deterministic. Real, it drafts an urgent plan that finds the \
+             merge that broke main and fixes it forward."
         )
     };
     match &taken.source {

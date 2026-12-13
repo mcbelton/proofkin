@@ -69,6 +69,44 @@ assert.equal(pathRefusal(ws, ".git/config"), null);
 assert.match(pathRefusal(ws, ".git/hooks/pre-commit", true), /could run code/);
 assert.match(pathRefusal(ws, ".vscode/tasks.json", true), /could run code/);
 
+// #2300: a repository's .proofkin/ (its plan conventions and skills) is readable; a file there
+// may be written only when the task's step names it as one it changes, and a credential file
+// there never. Proofkin's profile folders stay refused by their own paths, in any case.
+mkdirSync(join(ws, ".proofkin", "skills"), { recursive: true });
+writeFileSync(join(ws, ".proofkin", "plan-conventions.md"), "");
+writeFileSync(join(ws, ".proofkin", "skills", "x.md"), "");
+for (const doc of [".proofkin/plan-conventions.md", ".proofkin/skills/x.md", join(ws, ".proofkin", "skills", "x.md")]) {
+  assert.equal(pathRefusal(ws, doc), null, doc);
+  assert.equal(toolRefusal(ws, "full", "Bash", { command: `cat ${doc}` }), null, doc);
+}
+const named = [".proofkin/plan-conventions.md"];
+const edit = (path, changes) => toolRefusal(ws, "workspace-write", "Edit", { file_path: path }, {}, false, [], changes);
+assert.equal(edit(".proofkin/plan-conventions.md", named), null);
+assert.equal(edit(join(ws, ".proofkin", "plan-conventions.md"), [".\\.proofkin\\plan-conventions.md"]), null);
+assert.match(edit(".proofkin/plan-conventions.md", []), /only when its step names the file/);
+assert.match(edit(".proofkin/skills/x.md", named), /only when its step names the file/);
+assert.match(pathRefusal(ws, ".proofkin/x.pem"), /credentials/);
+assert.match(edit(".proofkin/x.pem", [".proofkin/x.pem"]), /credentials/);
+process.env.PROOFKIN_HOME = join(ws, "pk");
+mkdirSync(join(ws, "pk", "profiles", "me"), { recursive: true });
+writeFileSync(join(ws, "pk", "profiles", "me", "profile.json"), "{}");
+const tokens = ["pk", "pk/profiles/me/profile.json", "src/../pk/profiles/me/new.json"];
+if (process.platform === "win32") tokens.push("PK\\Profiles\\ME\\profile.json");
+for (const token of tokens) {
+  assert.match(pathRefusal(ws, token), /credentials/, token);
+  assert.match(edit(token, [token]), /credentials/, token);
+}
+delete process.env.PROOFKIN_HOME;
+assert.equal(pathRefusal(ws, "pk/profiles/me/profile.json"), null);
+// Claude's file tools read `~` as the home folder, so `~/.proofkin` is the profile, not the
+// workspace's own `~` folder.
+const tilde = ["~/.proofkin", "~/.proofkin/profiles/me/profile.json", "~\\.proofkin\\profiles\\me\\profile.json"];
+for (const path of tilde) {
+  assert.match(pathRefusal(ws, path), /outside the workspace/, path);
+  assert.match(toolRefusal(ws, "read-only", "Read", { file_path: path }), /outside the workspace/, path);
+  assert.match(edit(path, [path]), /outside the workspace/, path);
+}
+
 const read = (tool, input) => toolRefusal(ws, "read-only", tool, input);
 assert.equal(read("Read", { file_path: "src/main.rs" }), null);
 assert.equal(read("Grep", { pattern: "x" }), null);
