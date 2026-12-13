@@ -161,7 +161,7 @@ pub use running_ui::{
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, list_runs,
-    open_run_pull_request, run_details, run_file, run_links,
+    open_run_pull_request, run_details, run_file, run_links, runs_stats,
 };
 use schedules::{
     ToggleBody, add_schedule, edit_schedule, list_schedules, preview_when, remove_project,
@@ -2272,6 +2272,8 @@ async fn start_inner(
         .route("/api/schedules/{name}/run", post(run_schedule))
         .route("/api/schedule-preview", post(preview_when))
         .route("/api/runs", get(list_runs))
+        // Where the runs' time and premium requests went, from their ledgers (#2267).
+        .route("/api/runs/stats", get(runs_stats))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/file", get(run_file))
         .route("/api/runs/{id}/e2e", get(checks::run_e2e))

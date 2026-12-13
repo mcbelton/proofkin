@@ -1627,6 +1627,9 @@ pub struct RunContext {
     pub notices: Option<Arc<Notifier>>,
     /// Output-free facts for a retrospective once the run ends.
     pub retro: crate::retro::Trace,
+    /// Where each step's time, tokens, premium requests and retries go, kept beside the run's
+    /// record as it goes (#2267, see [`crate::run_ledger`]); none for a run that isn't saved.
+    pub ledger: crate::run_ledger::Ledger,
     /// The development facts its steps' peers told, for development lessons from its merged
     /// pull requests once the run ends (see [`crate::repo_lessons`]).
     pub lessons: crate::repo_lessons::Trace,

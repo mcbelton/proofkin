@@ -11,6 +11,10 @@ When the profile's model [drafts a plan](../README.md#drafting-a-plan-with-a-mod
 drafter applies them to every plan for the repository's folders. Your goal needs no
 conventions note, and drafting from an issue works the same way.
 
+What to write in them comes from the plans' runs: each run's
+[bottleneck flags](#what-a-runs-bottleneck-flags-suggest) say where it waited, or spent premium
+requests it needn't have, and which conventions would have helped.
+
 ## The file
 
 The file is Markdown with front matter, like a skill:
@@ -352,6 +356,131 @@ started, shows as a note with no fix
 shared docs fold into one info note at the end of the check, which ends with the `shared:`
 line, `(shared: README.md, CHANGELOG.md)` for a file without one. One with a plan that
 hasn't started ends with `(wait: overlapping)`.
+
+## What a run's bottleneck flags suggest
+
+Issue [#2267](https://github.com/mcbelton/proofkin/issues/2267). The boss keeps a
+[ledger of each plan run](run-ledger.md), `runs/<id>/metrics.json`: where each step's time went
+(the plan's waits, a free slot, its member, its model, each check, the pull request's CI), how
+often it was placed, moved or cancelled, and what its tasks used. It never holds a prompt or an
+output. From a run's ledger the boss finds the run's **bottlenecks**: where it waited, tried a
+step again or spent premium requests that a different plan would have saved. Each is a
+**flag**. It has its evidence (the step, round, member, model, check or wait it is about, its
+numbers and the threshold they passed), says what it found in words (`says`) and gives the
+change that would have helped (`fix`), in the plan's own terms. `proofkin runs stats` prints a
+run's flags under it, the web UI's **Performance** view shows them, and `GET /api/runs/stats`
+answers them as `runs[].bottlenecks` ([Stats](run-ledger.md#stats)).
+
+What a flag suggests is what a repository's conventions decide: how large a step is, how many
+attempts it gets, which model each kind of step runs on, where checks run and how much capacity
+its squad has. The flags say which of them cost a run most. People write the conventions.
+
+### They go to the retrospective as facts
+
+When a plan finishes without being cancelled, the boss gives its
+[retrospective](../README.md#plans-learn-from-their-runs) the run's flags with the other facts
+about the run: `bottlenecks`, each flag with its evidence, `says` and `fix`, or `null` for a run
+that kept no ledger. A flag keeps only names, counts and times, and words of the boss's own:
+never a prompt, an output or what a person said. The model is asked to learn from the flags the
+conventions plans should follow: how large a step is, how many attempts it gets, and which
+model each kind of step runs on. Its lessons go to the `plan-lessons` topic, and the drafter
+reads up to 20 of them as advice for the plans it writes: pinned lessons first, then the most
+confirmed, then the newest. With `retro: off` in a plan, or `proofkin plans retro off`, there is
+no retrospective, so no model gets the flags; they still show in the stats.
+
+A flag changes no plan and no conventions file, and a lesson doesn't change the plan check.
+Conventions are written by people: a flag that keeps coming back in `proofkin runs stats`, or a
+lesson that later runs keep confirming, is what to write in `.proofkin/plan-conventions.md`,
+so that the drafter applies it to every plan it writes for the repository's folders.
+
+### What each flag finds
+
+A run's flags come from what its ledger says the run recorded itself, not from the runs it
+resumes, in this order. Each threshold is a named constant in `src/run_bottlenecks.rs`.
+
+| Flag | Raised when | Its evidence |
+|---|---|---|
+| `placed_often` ([#2266](https://github.com/mcbelton/proofkin/issues/2266)) | A step, or the rounds of its pull request once it is open, was placed on a member more than 3 times within 10 minutes: the busiest 10 minutes of its placements count. A sign-off isn't placed on a member. | `step`; `rounds`, whether they were its pull request's rounds; `members`, in the order placed; `placements` and `within_ms`; the `moves` and `refusals` between them; `more_than` (3) and `window_ms` (10 minutes) |
+| `many_cancellations` | 3 or more of the run's tasks were cancelled by their step's timeout or by a pause. Cancelling the run isn't counted. | `cancellations`, `by_timeout` and `by_pause`; `steps`, the most cancelled first; `at_least` (3) |
+| `model_time_cap` | A task's model ran into the cap on one model run, 1 hour, in an attempt, and the task went on in another attempt or ran out of them. The attempt ran at least 55 minutes before its model timed out: a model that timed out sooner (its provider's request timing out, or a provider without the cap) didn't run into it. A pull request's rounds try again their own way and aren't counted. | `step`, `member` and `model`; `attempts`, those used, and `capped`, those the cap stopped; `finished`; `cap_ms` (1 hour) |
+| `suite_in_round` ([#2246](https://github.com/mcbelton/proofkin/issues/2246)) | A round of a pull request step ran the folder's whole test suite on its member, its `test` check or the claims gate's `claims`, though the pull request's CI runs the checks: a CI-fix round of the step shows it does. | `step`, `round`, `round_kind`, `member` and `model`; `check`, `runs` (how often it ran in the round) and `ms` |
+| `member_wait` ([#2260](https://github.com/mcbelton/proofkin/issues/2260)) | A step waited for its member, away, paused or reconnecting, more than its grace, 15 minutes, in all. A sign-off doesn't wait for a member, nor does an availability step that waits for its peer to finish its work. | `step`; `member`, the one it waited for most once placed there (`null` when it waited at the boss); `waited_ms`; `grace_ms` (15 minutes) |
+| `slot_waits` | The run's steps waited 30 minutes or more in all for free slots or hourly limits. | `waited_ms`; `places`, each member they waited at (`null` for the boss) with its `ms`, the longest first; `at_least_ms` (30 minutes) |
+| `slow_check` | A check took more than 2 times its member's median for it, and at least 5 minutes more. The median is of the member's last 5 passing runs of the check in other runs, in the 14 days before this one started, and needs 3 of them: a check with fewer isn't flagged. A step's slowest run of the check on a member counts. | `step`, `round` (when it ran in a pull request's round), `member` and `model`; `check`, `passed` and `ms`; `median_ms` and `earlier_runs`, the runs it is of; `times` (2), `margin_ms` (5 minutes) and `needs_runs` (3) |
+| `docs_on_costly_model` | A model step changed only documentation on the run's most expensive model: the one whose tasks report the most premium requests per attempt in the run, when that is more than 1, a standard model's. A run whose tasks report no premium requests has none. | `step`, `member` and `model`; `files_changed`; `premium_requests`, the step's; `premium_per_attempt`, the model's in the run; `more_than` (1) |
+
+### What they suggest
+
+**Step size.** One Copilot model run stops after an hour, and its step goes on only in another
+attempt ([model picks](model-policy.md#the-policy)). `model_time_cap` says a task ran into that
+cap, and suggests splitting the step into smaller steps whose model each finishes within the
+hour. `many_cancellations` suggests the same for steps whose `timeout=` cancelled their tasks:
+smaller steps that each finish within it. In the conventions, `steps: M-N` sets how many steps
+a change gets, so a change cut into smaller steps needs room for more of them, and the text
+after the front matter can say when to split (*a step that needs more than an hour of its
+model's time is split*).
+
+**Attempts and time limits.** A model run that stops at the cap uses up an attempt, and the next
+one goes on from what it changed. `model_time_cap` suggests one more attempt than the task
+used, `attempts=3` for a task that used 2, up to the 5 a step may have; a task that used 5 is
+only told to split the step. `many_cancellations` suggests a longer `timeout=` where timeouts
+cancelled at least as many tasks as pauses did and, where pauses cancelled more, holding the
+steps before they start with a sign-off (`approve`) or a `wait:` line, rather than pausing them
+while they run: each pause cancels its task. No key sets attempts or time limits. The text
+after the front matter can say which steps get how many (*a step whose model needs more than an
+hour gets `attempts=3`*), and the drafter follows it. Proofkin doesn't enforce it.
+
+**Models for each kind of step.** `docs_on_costly_model` suggests a cheaper model for a step that
+changed only documentation: the cheapest the run used, else `model=claude-sonnet-5.5`. That is
+a kind of work `models:` gives its own model. `models: docs claude-sonnet-5.5 high` has the
+drafter give every documentation step in the folder that model and effort, and the review and
+CI-fix rounds of its pull requests take it too, unless the goal, a plan's own `model:` or a
+step's `model=` names another ([The owner's models](#the-owners-models)). The same line gives
+`mechanical`, `code` and `design` work theirs.
+
+**Where checks run.** `suite_in_round` suggests leaving the suite to the pull request's CI:
+`checks: ci`, so that the review and CI-fix rounds of the repository's pull requests run only
+the tests they add or change, and `verify=fmt,clippy,changed` on the step that makes the
+branch, which a `verify: fmt, clippy, changed` convention adds to each model step of the folder
+(with the folder's own names for its checks). A folder's owner says which of its checks the
+pull request's CI also runs (`proofkin share checks <folder> --ci claims,test`), and `checks: ci`
+leaves those to it. `slow_check` suggests running the step where the check runs at its usual
+speed, on another member of its squad (`#squad:<folder>`) than the slow one, or leaving the
+check to CI the same way.
+
+**Capacity.** `slot_waits` says where adding capacity helps most. Where the steps waited longest
+at a member: raise its machine's task budget (`proofkin agent limits --machine-tasks`) or its
+hourly limit for this boss, or add a member on another machine to the squads the steps run on.
+Where they waited at the boss, for a member with a free slot: add members to the squads, or
+raise their machines' budgets. `placed_often` suggests keeping the step on one member, pinned
+there (`@w2:<folder>`, or `pr @w2:<folder>` for a pull request step), so that it waits for a
+free slot instead of moving back and forth, or the same added capacity. `member_wait` suggests a
+fallback squad (`or #squad` after who runs the step) or a shorter `move-after=`, without
+`pin=strict`, so that a step whose member stays away moves. A pull request step waits for the
+member that holds its branch, so the steps whose work it ships should run on members that stay
+connected until its pull request opens ([when the member holding a pull request's branch is
+away](pull-request-branch-holder.md)). The `squad:` convention is where a repository names the
+squad its steps run on, and where a pinned step moves to ([Steps that need their
+machine](#steps-that-need-their-machine)). A member's budget and limits are its owner's to set
+([A member at its hourly limit](#a-member-at-its-hourly-limit)): the flag says where they would
+help.
+
+### Writing down what they teach
+
+A repository whose runs kept raising these flags might write:
+
+```markdown
+---
+squad: devboxes
+checks: ci
+verify: fmt, clippy, changed
+steps: 4-6
+models: docs claude-sonnet-5.5 high
+---
+- A step whose model needs more than an hour is split into steps that each finish within it,
+  or gets `attempts=3`.
+- Steps whose work goes to a pull request run on members that stay connected until it opens.
+```
 
 ## This repository's conventions
 

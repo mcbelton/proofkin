@@ -5,6 +5,33 @@ pub(super) struct AuditQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct StatsQuery {
+    /// How far back to look, as `--since` takes it (`7d`); none: all runs.
+    #[serde(default)]
+    since: Option<String>,
+    /// Only the runs of the plan with this ID.
+    #[serde(default)]
+    plan: Option<String>,
+}
+
+/// Where this boss's plan runs' time and premium requests went, from their ledgers (#2267):
+/// per run, largest first, with its bottleneck flags, and per day and per member, as
+/// `proofkin runs stats --json` prints them, for the Performance view. Read off the server's
+/// workers: a runs folder of many runs takes a while.
+pub(super) async fn runs_stats(
+    State(s): State<AppState>,
+    Query(query): Query<StatsQuery>,
+) -> Result<Json<crate::run_stats::Stats>, ApiError> {
+    let (since, plan) = (query.since.as_deref(), query.plan.as_deref());
+    let filter = crate::run_stats::Filter::of_query(since, plan).map_err(bad_request)?;
+    let dir = s.info.profile.runs_dir();
+    tokio::task::spawn_blocking(move || crate::run_stats::gather(&dir, &filter))
+        .await
+        .map(Json)
+        .map_err(internal)
+}
+
 #[derive(Serialize)]
 struct ResumingRun {
     id: String,

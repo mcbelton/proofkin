@@ -64,6 +64,7 @@ use crate::llm::LlmTask;
 use crate::protocol::{
     ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress, Rank, Waiting,
 };
+use crate::run_ledger::{Reason, TaskEnd};
 use crate::workiq::changes;
 use crate::workiq::context::WorkContext;
 use crate::workiq::notice::{Notifier, SignOff};
@@ -184,6 +185,8 @@ impl ReadyRun {
             work_log: WorkLog::default(),
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.plan),
+            // Where its steps' time, tokens and retries go, kept beside its record (#2267).
+            ledger: crate::run_ledger::Ledger::open(&self.profile.runs_dir(), &run_id, None),
             owner_profile: Some(self.profile.clone()),
             cancellation,
             // Its tasks wait in their members' queues at its priority (#1839).
@@ -195,6 +198,9 @@ impl ReadyRun {
             ),
             ..RunContext::default()
         };
+        if let Some(t) = &tracking {
+            ctx.ledger.tracked(&t.tracked);
+        }
         let states = run_plan_with(agent, &self.squads, &self.ready, &ctx, |step, state| {
             if let Some(t) = &tracking {
                 t.update(step, state);
@@ -224,6 +230,7 @@ impl ReadyRun {
         if let Err(e) = run.save(&self.profile.runs_dir()) {
             eprintln!("could not save the run: {e:#}");
         }
+        ctx.ledger.finish(&run);
         save_knowledge(
             &self.kb,
             &with_actual_labels(&self.plan, &ctx.work_log),
@@ -493,6 +500,11 @@ impl MachineWait {
         self.since.is_some() && self.mover.is_some()
     }
 
+    /// Whether the boss took the step back from its member, to move it.
+    fn taken(&self) -> bool {
+        self.mover.is_none()
+    }
+
     /// Whether to look for another member now: after [`RESOURCE_WAIT_MOVE`], then at most
     /// once a minute while none can take it.
     fn due(&mut self, now: std::time::Instant) -> bool {
@@ -651,6 +663,60 @@ fn quota_refused(result: &Result<Delivered>) -> bool {
     result
         .as_ref()
         .is_ok_and(|delivered| delivered.refused && delivered.quota_refused)
+}
+
+/// How a step's task on `peer` ended, for the run's ledger (#2267): `taken` says whether its
+/// owner (true) or the boss (false) took it back from its peer to move it, and `approve` whether
+/// the step is a sign-off, which finishes once it is answered, whatever the answer.
+fn ledger_end(
+    agent: &Agent,
+    peer: &str,
+    result: &Result<Delivered>,
+    taken: Option<bool>,
+    approve: bool,
+) -> (TaskEnd, Option<Reason>) {
+    if result.is_err()
+        && let Some(by_owner) = taken
+    {
+        let by = if by_owner {
+            Reason::Owner
+        } else {
+            Reason::Boss
+        };
+        return (TaskEnd::Moved, Some(by));
+    }
+    match result {
+        Err(error) if error.is::<StepStopped>() => (TaskEnd::Paused, Some(Reason::Paused)),
+        Err(error) if error.is::<super::step_clock::TimedOut>() => {
+            (TaskEnd::TimedOut, Some(Reason::Timeout))
+        }
+        Err(error) if error.is::<StepMoved>() => (TaskEnd::Moved, Some(Reason::Owner)),
+        Err(error) if error.is::<PeerPaused>() => (TaskEnd::Refused, Some(Reason::PeerPaused)),
+        Err(error) if error.is::<PeerGone>() => (TaskEnd::Lost, None),
+        Err(_) => (TaskEnd::Error, None),
+        Ok(delivered) if delivered.model_refused.is_some() => {
+            (TaskEnd::Refused, Some(Reason::ModelRefused))
+        }
+        Ok(delivered) if delivered.refused => {
+            let output = &delivered.output;
+            let reason = if delivered.quota_refused {
+                Reason::HourlyLimit
+            } else if crate::agent::queue_full_in(output).is_some() {
+                Reason::QueueFull
+            } else if crate::agent::installing_upgrade(output) {
+                Reason::Upgrading
+            } else if PeerPaused::from_refusal(agent, peer, output).is_some() {
+                Reason::PeerPaused
+            } else {
+                Reason::Other
+            };
+            (TaskEnd::Refused, Some(reason))
+        }
+        Ok(_) if approve => (TaskEnd::Finished, None),
+        Ok(delivered) if delivered.stopped.is_some() => (TaskEnd::Stopped, None),
+        Ok(delivered) if delivered.ok => (TaskEnd::Finished, None),
+        Ok(_) => (TaskEnd::Failed, None),
+    }
 }
 
 fn wait_for_peer(
@@ -922,6 +988,12 @@ pub(crate) async fn run_plan_reporting(
     legacy_review_progress: bool,
     mut on_update: impl FnMut(&str, &StepState, Option<&ReviewRound>),
 ) -> BTreeMap<String, StepState> {
+    // The run's ledger takes in every state its steps go through (#2267).
+    let ledger = ctx.ledger.clone();
+    let mut on_update = move |id: &str, state: &StepState, review: Option<&ReviewRound>| {
+        ledger.state(id, state);
+        on_update(id, state, review);
+    };
     let sections = ctx.journal.is_some();
     // A run a restart would lose holds this agent busy from start to end, as a plan run.
     let mut section = Some(if sections {
@@ -1090,6 +1162,8 @@ pub(crate) async fn run_plan_reporting(
             })
             .collect(),
     );
+    // From here, the run's ledger keeps where each step's time goes (#2267).
+    ctx.ledger.begin(plan, &ctx.pauses);
     for step in &plan.steps {
         on_update(&step.id, &states[&step.id], None);
     }
@@ -1213,6 +1287,8 @@ pub(crate) async fn run_plan_reporting(
     let minute = ctx.fallback_minute.unwrap_or(Duration::from_secs(60));
     let mut move_changes = ctx.moves.subscribe();
     'run: loop {
+        // Its plan's pauses and waits may have changed what its waiting steps' time goes to.
+        ctx.ledger.tick();
         // Its owner's squads as saved now (#1943): see [`LiveSquads`].
         let live_squads = live.now();
         let squads: &SquadStore = &live_squads;
@@ -1479,7 +1555,9 @@ pub(crate) async fn run_plan_reporting(
                     on_update(&id, &state, None);
                     states.insert(id.clone(), state);
                     ctx.retro.started(&id, &peer);
+                    ctx.ledger.placed(&id, &peer, Some(sent.task_id));
                     let report = ctx.retro.clone().reporting(id.clone(), progress_tx.clone());
+                    let report = ctx.ledger.watching(&id, report);
                     let agent = agent.clone();
                     let ctx = ctx.clone();
                     let step = step.clone();
@@ -1568,11 +1646,14 @@ pub(crate) async fn run_plan_reporting(
                     let rejoined =
                         matches!(sent.work, SentWork::Task { .. }).then_some(sent.task_id);
                     let at_peer = rejoined.is_some() && sent.peer_id.is_some();
+                    // The ledger goes on with the same work as it was (#2267).
+                    let sent_task = sent.task_id;
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
                         &progress_tx,
                         &ctx.retro,
+                        &ctx.ledger,
                         &step.id,
                         approval_steps,
                         review,
@@ -1620,6 +1701,7 @@ pub(crate) async fn run_plan_reporting(
                     let id = step.id.clone();
                     ctx.retro.started(&id, &peer_name);
                     ctx.retro.resumed(&id);
+                    ctx.ledger.placed(&id, &peer_name, Some(sent_task));
                     let work: Work = if stops_to_move(step) {
                         let (stop, stopped) = tokio::sync::oneshot::channel();
                         stops.insert(id.clone(), stop);
@@ -1681,6 +1763,8 @@ pub(crate) async fn run_plan_reporting(
                 // The section the boss's own work holds while it runs, which a restart would
                 // cut short, until the run takes its result in (#1800).
                 let mut holds: Option<RunSection> = None;
+                // The id of its task or sign-off, for the run's ledger (#2267).
+                let mut sent_task: Option<u64> = None;
                 let (peer_name, work): (
                     String,
                     std::pin::Pin<Box<dyn Future<Output = Result<Delivered>> + Send>>,
@@ -1766,6 +1850,7 @@ pub(crate) async fn run_plan_reporting(
                             let changes = round < step.changes.unwrap_or(DEFAULT_CHANGE_ROUNDS)
                                 && !redoable(plan, step, &states).is_empty();
                             let task_id = agent.new_task_id();
+                            sent_task = Some(task_id);
                             let sent_back_for =
                                 sent_back.get(&step.id).cloned().unwrap_or_default();
                             if let Some(journal) = &ctx.journal {
@@ -1859,6 +1944,7 @@ pub(crate) async fn run_plan_reporting(
                         .retro
                         .clone()
                         .reporting(step.id.clone(), progress_tx.clone());
+                    let report = ctx.ledger.watching(&step.id, report);
                     let step = step.clone();
                     (
                         "you".to_owned(),
@@ -2695,6 +2781,7 @@ pub(crate) async fn run_plan_reporting(
                         }
                     };
                     line.sent(&step.id, delegation.task_id(), rank);
+                    sent_task = Some(delegation.task_id());
                     shares.audit(ctx, &step.id, &peer.name, &peer.id, &carried);
                     if let Some(route) = routes.get_mut(&step.id) {
                         route.kept = None;
@@ -2744,6 +2831,7 @@ pub(crate) async fn run_plan_reporting(
                         .retro
                         .clone()
                         .reporting(step.id.clone(), progress_tx.clone());
+                    let progress = ctx.ledger.watching(&step.id, progress);
                     // Its timeout counts from when its member says its task runs (#1629).
                     clock = StepClock::at_member(step.timeout);
                     let progress = clock.clone().reporting(progress);
@@ -2819,6 +2907,7 @@ pub(crate) async fn run_plan_reporting(
                 states.insert(step.id.clone(), state);
                 let id = step.id.clone();
                 ctx.retro.started(&id, &peer_name);
+                ctx.ledger.placed(&id, &peer_name, sent_task);
                 let label = step.is_workiq().then(|| {
                     let run = ctx
                         .run_id
@@ -3257,6 +3346,18 @@ pub(crate) async fn run_plan_reporting(
                 let Some(Ok((id, peer, result, _taken_in))) = joined else {
                     continue;
                 };
+                // How its task ended, and who took it back from its peer to move it, if anyone
+                // did, for the run's ledger (#2267).
+                let taken = match moving.get(&id) {
+                    Some((_, _, by_owner)) => Some(*by_owner),
+                    None => machine_waits
+                        .get(&id)
+                        .filter(|wait| wait.taken())
+                        .map(|_| false),
+                };
+                let approve = plan.steps.iter().any(|step| step.id == id && step.approve);
+                let (end, reason) = ledger_end(agent, &peer, &result, taken, approve);
+                ctx.ledger.task_ended(&id, &peer, &result, end, reason);
                 machine_waits.remove(&id);
                 line.ended(&id);
                 // Its task taken up again after this agent restarted (#1991).
@@ -4578,5 +4679,84 @@ mod tests {
         );
         run.abort();
         agent.shutdown().await;
+    }
+
+    /// Issue #2267: a run keeps its ledger beside its record as it goes, through the run's own
+    /// hooks: its step's placement on its member, the model and the usage its result names, and
+    /// a wall time that adds up; never the step's prompt or its result's output.
+    #[tokio::test]
+    async fn a_run_keeps_its_ledger_beside_its_record_without_the_prompt_or_the_output() {
+        use crate::run_ledger::{Ledger, RunLedger, StepEnd};
+        let agent = boss_with(
+            r#"{ "name": "w1", "trust": { "own": true },
+                 "hello": { "capabilities": ["copilot"],
+                            "shares": [{ "name": "app", "access": "workspace-write" }] },
+                 "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }],
+                 "steps": { "build": { "result": {
+                     "output": "OUTPUT-c0ffee: the change is in",
+                     "model": "claude-opus-5.5 (high reasoning)",
+                     "usage": { "input_tokens": 1200, "cached_input_tokens": 800,
+                                "output_tokens": 300, "premium_requests": 15.0 } } } } }"#,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let text = "build @w1:app PROMPT-decaf: change the thing";
+        let plan = Plan::parse(text).unwrap();
+        let ctx = RunContext {
+            run_id: Some("run-1".into()),
+            ledger: Ledger::open(dir.path(), "run-1", None),
+            ..RunContext::default()
+        };
+        let states = run_plan_with(&agent, &SquadStore::default(), &plan, &ctx, |_, _| {}).await;
+        assert!(
+            matches!(states["build"], StepState::Done { .. }),
+            "{states:?}"
+        );
+        let kept = RunLedger::load(dir.path(), "run-1").expect("kept as the run went");
+        assert_eq!(kept.steps["build"].ended, Some(StepEnd::Done));
+        let mut record =
+            crate::runs::RunRecord::new("boss", &agent.id().to_string(), text, &plan, &states, 0);
+        record.id = "run-1".into();
+        record.save(dir.path()).unwrap();
+        ctx.ledger.finish(&record);
+        agent.shutdown().await;
+
+        let file = std::fs::read_to_string(RunLedger::path(dir.path(), "run-1")).unwrap();
+        assert!(
+            !file.contains("PROMPT-decaf") && !file.contains("OUTPUT-c0ffee"),
+            "{file}"
+        );
+        assert!(dir.path().join("run-1").join("run.json").is_file());
+        let ledger = RunLedger::load(dir.path(), "run-1").unwrap();
+        assert!(ledger.finished_unix_ms.is_some());
+        let build = &ledger.steps["build"];
+        let [execution] = build.executions.as_slice() else {
+            panic!("{:?}", build.executions);
+        };
+        assert_eq!(
+            (execution.member.as_str(), execution.end),
+            ("w1", Some(crate::run_ledger::TaskEnd::Finished))
+        );
+        assert!(execution.task.is_some());
+        assert_eq!(
+            (execution.model.as_deref(), execution.effort.as_deref()),
+            (Some("claude-opus-5.5"), Some("high"))
+        );
+        let usage = execution.usage.clone().unwrap_or_default();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens,
+                usage.premium_requests,
+                usage.cost_usd
+            ),
+            (Some(1_200), Some(800), Some(300), Some(15.0), None)
+        );
+        assert_eq!(ledger.totals.usage, usage);
+        for split in [&build.time["run-1"], &execution.split, &ledger.totals.time] {
+            assert!(split.adds_up(), "{split:?}");
+        }
+        assert_eq!(build.time["run-1"], ledger.totals.time);
     }
 }

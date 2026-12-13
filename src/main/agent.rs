@@ -1168,6 +1168,11 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     work_context: work,
                                     notices: proofkin::plan::notices(&profile, &plan),
                                     retro: proofkin::retro::Trace::new(&plan),
+                                    // Where its steps' time, tokens and retries go, kept
+                                    // beside its record (#2267).
+                                    ledger: proofkin::run_ledger::Ledger::open(
+                                        &runs_dir, &run_id, None,
+                                    ),
                                     owner_profile: Some(profile.clone()),
                                     cancellation,
                                     // Its tasks wait in their members' queues at its
@@ -1180,6 +1185,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     ),
                                     ..Default::default()
                                 };
+                                if let Some(tracking) = &tracking {
+                                    ctx.ledger.tracked(&tracking.tracked);
+                                }
                                 let states =
                                     run_plan_with(&agent, &squads, &ready, &ctx, |step, state| {
                                         print_step(step, state);
@@ -1227,6 +1235,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 {
                                     eprintln!("{e}");
                                 }
+                                ctx.ledger.finish(&run);
                                 let knowledge = proofkin::plan::save_knowledge(
                                     &kb,
                                     &proofkin::plan::with_actual_labels(&plan, &ctx.work_log),

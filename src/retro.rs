@@ -87,9 +87,9 @@ fn clean(text: &str) -> String {
 /// An observation by the runtime, without the command or what it printed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Check {
-    name: String,
-    millis: u64,
-    passed: bool,
+    pub(crate) name: String,
+    pub(crate) millis: u64,
+    pub(crate) passed: bool,
     exit_code: Option<i32>,
 }
 
@@ -251,7 +251,7 @@ fn waits_for_slot(progress: &Progress) -> bool {
 
 /// A model as a peer names it (see [`crate::models::with_effort`]): the model and the
 /// reasoning effort.
-fn model_and_effort(text: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn model_and_effort(text: &str) -> (Option<String>, Option<String>) {
     if let Some((model, effort)) = text
         .strip_suffix(" reasoning)")
         .and_then(|text| text.rsplit_once(" ("))
@@ -755,7 +755,11 @@ fn retrospective_prompt(facts: &Value, lessons: &[(String, String)]) -> String {
          run below. Each step's kind and meaning say what its time measures: a pull_request \
          step's time is GitHub CI, review and merge, and it has no checks of its own; its \
          rounds say how often CI failed (with the failing checks), its branch conflicted with \
-         the base branch, or reviews asked for changes.\n\n\
+         the base branch, or reviews asked for changes. The bottlenecks are flags the boss \
+         found in the run's ledger where its time or premium requests went to waste, each \
+         with its evidence and numbers (says) and the plan change that would have helped \
+         (fix): learn from them the conventions plans should follow, such as how large a step \
+         is, how many attempts it gets and which model each kind of step runs on.\n\n\
          Give zero to {MAX_LESSONS} new lessons a future plan can act on: step size and \
          order, which peers or squads take the steps, models and reasoning effort, checks, \
          attempts and time limits, and sign-offs. One plain-text line each, supported by the \
@@ -1349,7 +1353,16 @@ async fn finish_inner(
             .collect();
     }
     let models = profile.models();
-    let (facts, labels) = facts(run, plan, trace);
+    let (mut facts, labels) = facts(run, plan, trace);
+    // Where the run's ledger shows its time or premium requests went to waste, and the plan
+    // changes that would have helped (#2267): null when it kept no ledger. Read off the
+    // runtime's threads: its checks' medians read the ledgers of the runs before it.
+    let (runs_dir, id) = (profile.runs_dir(), run.id.clone());
+    let bottlenecks =
+        tokio::task::spawn_blocking(move || crate::run_bottlenecks::of_run(&runs_dir, &id))
+            .await
+            .context("reading the run's bottleneck flags")?;
+    facts["bottlenecks"] = json!(bottlenecks);
     let learned = if let Some(executor) = executor.filter(|e| e.providers().contains(&provider)) {
         ask(executor, &models, provider, &facts, &shown).await?
     } else {
@@ -1949,6 +1962,130 @@ mod tests {
         assert_eq!(ship["resumed_after_restart"], 1);
         assert_eq!(facts["resumes_an_earlier_run"], true);
         assert_eq!(facts["automatic_resume_try"], 2);
+    }
+
+    /// Issue #2267: the retrospective gets the run's bottleneck flags, read from its ledger, as
+    /// facts: each with its evidence, what it says and the plan change it suggests, and the
+    /// model is told to learn plan conventions from them (step size, attempts, the model for
+    /// each kind of step). They hold no prompt or output. A run that kept no ledger has none:
+    /// null, not an empty list.
+    #[tokio::test]
+    async fn the_retro_gets_the_runs_bottleneck_flags_as_facts() {
+        use crate::run_ledger::{RunLedger, StepLedger, TaskEnd, VERSION};
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let text = concat!(
+            "build @bob:app verify=test attempts=2 RAW-PROMPT Build it\n",
+            "docs after build @bob:app RAW-PROMPT Document it",
+        );
+        let plan = Plan::parse(text).unwrap();
+        let done = |output: &str| StepState::Done {
+            peer: "bob".into(),
+            output: output.into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let states = BTreeMap::from([
+            ("build".to_owned(), done("RAW-BUILD-OUTPUT")),
+            ("docs".to_owned(), done("RAW-DOCS-OUTPUT")),
+        ]);
+        // Its ledger: build's model ran into the hour's cap on bob in its first attempt, an hour
+        // of its work, and the task went on in its second.
+        let attempt = |n, end| crate::run_ledger::Attempt {
+            n,
+            end: Some(end),
+            ..crate::run_ledger::Attempt::default()
+        };
+        let hour = crate::run_ledger::Split {
+            wall_ms: 3_600_000,
+            model_ms: 3_600_000,
+            ..crate::run_ledger::Split::default()
+        };
+        let capped = crate::run_ledger::Attempt {
+            split: hour,
+            ..attempt(1, AttemptEnd::ModelTimedOut)
+        };
+        let built = crate::run_ledger::Execution {
+            run: "run-1".into(),
+            task: Some(1),
+            member: "bob".into(),
+            model: Some("claude-opus-5.5".into()),
+            end: Some(TaskEnd::Finished),
+            attempts: vec![capped, attempt(2, AttemptEnd::Finished)],
+            ..crate::run_ledger::Execution::default()
+        };
+        let build = StepLedger {
+            executions: vec![built],
+            ..StepLedger::default()
+        };
+        let ledger = RunLedger {
+            version: VERSION,
+            run: "run-1".into(),
+            steps: BTreeMap::from([("build".to_owned(), build)]),
+            ..RunLedger::default()
+        };
+        let path = RunLedger::path(&profile.runs_dir(), "run-1");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let facts_of = |sent: &str| -> Value {
+            let facts = sent
+                .split_once("<external_content source=\"plan run facts\">\n")
+                .unwrap()
+                .1
+                .split_once("\n</external_content>")
+                .unwrap()
+                .0;
+            serde_json::from_str(facts).unwrap()
+        };
+
+        for (id, kept) in [("run-1", true), ("run-2", false)] {
+            let mut run = RunRecord::new("boss", "key", text, &plan, &states, 1);
+            run.id = id.into();
+            let fake = Scripted::new(&[r#"{"lessons": ["Split long steps."]}"#.into()]);
+            finish_inner(
+                Some(&fake),
+                &profile,
+                &plan,
+                &Trace::new(&plan),
+                &mut run,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let sent = fake.asked()[0].0.prompt.clone();
+            assert!(!sent.contains("RAW-"), "{sent}");
+            assert!(
+                sent.contains("The bottlenecks are flags the boss found in the run's ledger")
+                    && sent.contains("how many attempts it gets and which model each kind of step"),
+                "{sent}"
+            );
+            let facts = facts_of(&sent);
+            if !kept {
+                assert!(facts["bottlenecks"].is_null(), "{facts}");
+                continue;
+            }
+            let flags = crate::run_bottlenecks::of_run(&profile.runs_dir(), id).unwrap();
+            assert_eq!(facts["bottlenecks"], json!(flags));
+            let flag = &facts["bottlenecks"][0];
+            assert_eq!(flag["flag"], "model_time_cap");
+            assert_eq!(
+                (&flag["step"], &flag["member"], &flag["model"]),
+                (&json!("build"), &json!("bob"), &json!("claude-opus-5.5"))
+            );
+            assert_eq!(
+                (&flag["capped"], &flag["attempts"]),
+                (&json!([1]), &json!(2))
+            );
+            assert_eq!(flag["cap_ms"], 3_600_000);
+            let fix = flag["fix"].as_str().unwrap();
+            assert!(
+                fix.contains("Split step build") && fix.contains("`attempts=3`"),
+                "{fix}"
+            );
+        }
     }
 
     #[tokio::test]

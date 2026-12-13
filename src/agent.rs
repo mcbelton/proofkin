@@ -117,7 +117,7 @@ pub const STEP_REPLAY_GRACE: Duration = Duration::from_secs(120);
 /// slow restart, so a named step that is never sent again doesn't run forever.
 pub const STEP_NAMED_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long a requester waits for a peer running its plan step, in awake time.
-const STEP_TASK_GRACE: Duration = Duration::from_secs(900);
+pub(crate) const STEP_TASK_GRACE: Duration = Duration::from_secs(900);
 
 /// Maximum number of recipients in a single private message.
 pub const MAX_PRIVATE_CHAT_PEERS: usize = 64;

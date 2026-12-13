@@ -1244,6 +1244,17 @@ async fn run_plan_here(
             },
         ),
         retro: crate::retro::Trace::new(&plan),
+        // Where its steps' time, tokens and retries go, kept beside its record: going on after
+        // a restart, or from the run it resumes (#2267).
+        ledger: {
+            let earlier = resuming.as_ref().map(|r| r.run.as_str());
+            let ledger = crate::run_ledger::Ledger::open(&runs_dir, &run_id, earlier)
+                .with_plan(Some(plan_id));
+            if let Some(t) = &tracking {
+                ledger.tracked(&t.tracked);
+            }
+            ledger
+        },
         lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
         by_watch,
@@ -1449,6 +1460,7 @@ async fn run_plan_here(
             Err(problem)
         }
     };
+    ctx.ledger.finish(&run);
     // Saved, or not: it isn't ending any more. Dropped before its steps' cards change below,
     // which wakes the plans that wait for it.
     drop(ending);
