@@ -392,22 +392,31 @@ examples:
     #[command(subcommand)]
     Profile(ProfileCommand),
     /// Install the Claude/Codex bridge (Node packages) into ~/.proofkin/bridge.
-    /// Not needed for Copilot-only agents.
+    /// Not needed for Copilot-only agents. `proofkin setup work-drive --profile P` puts a
+    /// profile's work folders where its builds run fast.
+    #[command(args_conflicts_with_subcommands = true)]
     Setup {
+        #[command(subcommand)]
+        command: Option<SetupCommand>,
         /// npm registry/mirror to install from (default: your npm config, usually registry.npmjs.org).
         #[arg(long)]
         registry: Option<String>,
     },
-    /// Check this machine for everything agents need (CLIs, bridge, internet relay, profiles).
-    /// With --profile, also the Rust toolchain of its folders whose checks run Cargo, its
-    /// self-hosted relays, and GitHub's answers about its linked repositories (access, SAML
-    /// single sign-on, IP allow list, enterprise boundary).
+    /// Check this machine for everything agents need (CLIs, bridge, internet relay, profiles),
+    /// and where each profile's work folders are for this OS. With --profile, also the Rust
+    /// toolchain of its folders whose checks run Cargo, its self-hosted relays, and GitHub's
+    /// answers about its linked repositories (access, SAML single sign-on, IP allow list,
+    /// enterprise boundary).
     Doctor {
         #[command(flatten)]
         bridge: BridgeArg,
         /// Also check the Rust toolchain rustup picks for this profile's shared folders and
         /// task worktrees, where their checks run Cargo (version, clippy, rustfmt), its
-        /// relays, and whether GitHub lets its account push to its linked repositories.
+        /// relays, and whether GitHub lets its account push to its linked repositories; and
+        /// check only this profile's work folders (its worktrees, clones and toolchain caches:
+        /// on Windows off a Dev Drive, in WSL under /mnt/, on macOS indexed by Spotlight or
+        /// backed up by Time Machine, and antivirus's share of the processors during its last
+        /// checks).
         #[arg(long)]
         profile: Option<String>,
     },
@@ -488,10 +497,18 @@ enum ProfileCommand {
     /// Change a profile's setting. `name`: your name, as people should read it, like "Belton
     /// Albert". The stand-in's replies, its default label, its digest and Try it call you by
     /// it. Empty clears it: then they use the display name of your Work IQ account, or else
-    /// the profile's name. It doesn't rename the profile.
+    /// the profile's name. It doesn't rename the profile. `work-dir`: the folder the profile's
+    /// worktrees and clones live in, <folder>/worktrees/<profile> and <folder>/repos/<profile>,
+    /// on a Dev Drive say: an absolute path Proofkin can make and write in. It wins over
+    /// PROOFKIN_WORK_DIR, which applies to the profiles that set none. Setting it moves the
+    /// worktrees and clones there, and their shared folders and linked repositories follow; not
+    /// while the profile's agent runs or a task or check works in them. Empty goes back to
+    /// PROOFKIN_WORK_DIR, else to the folders next to the profiles folder.
     #[command(after_help = r#"examples:
   proofkin profile set name "Belton Albert" --profile boss
-  proofkin profile set name "" --profile boss      (back to your Work IQ display name, or the profile's name)"#)]
+  proofkin profile set name "" --profile boss      (back to your Work IQ display name, or the profile's name)
+  proofkin profile set work-dir D:\proofkin --profile worker
+  proofkin profile set work-dir "" --profile worker      (back to PROOFKIN_WORK_DIR, or next to the profiles folder)"#)]
     Set {
         #[arg(value_enum)]
         setting: ProfileSetting,
@@ -507,6 +524,54 @@ enum ProfileCommand {
 enum ProfileSetting {
     /// Your name, as people should read it.
     Name,
+    /// The folder the profile's worktrees and clones live in.
+    WorkDir,
+}
+
+#[derive(Subcommand)]
+enum SetupCommand {
+    /// Put a profile's work folders (its worktrees, clones and toolchain caches) where its
+    /// builds run fast, as `proofkin doctor --profile P` checks them. Windows: on a Dev Drive,
+    /// which Defender scans in performance mode; it makes one (a dynamic VHDX, asking where and
+    /// how large, and a scheduled task that only mounts it at start-up, asking for elevation
+    /// once), points the profile's work folder at it and the caches' variables (CARGO_HOME,
+    /// RUSTUP_HOME…) for your account. WSL: onto the distribution's own file system. macOS: out
+    /// of Spotlight and Time Machine. Linux: it changes nothing, and says why. It shows each
+    /// step and acts only once you agree; not while the profile's agent, a task or a check
+    /// runs. Copies go gently (one thread, low priority, pausing while the processors are
+    /// busy), are compared with their originals before the originals go, and a setup that
+    /// stops goes on where it stopped when run again. It never changes antivirus exclusions.
+    #[command(after_help = r#"examples:
+  proofkin setup work-drive --profile worker --dry-run      (show the steps, change nothing)
+  proofkin setup work-drive --profile worker
+  proofkin setup work-drive --profile worker --vhdx D:\dev\work.vhdx --size 200
+  proofkin setup work-drive --profile worker --to E:\proofkin      (a Dev Drive you have already)"#)]
+    WorkDrive {
+        #[command(flatten)]
+        profile: ProfileArg,
+        /// Show the steps, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Windows: the Dev Drive's file, a VHDX (default: %ProgramData%\Proofkin\work-drive.vhdx).
+        #[arg(long, value_name = "FILE")]
+        vhdx: Option<PathBuf>,
+        /// Windows: how large the Dev Drive may grow, in GB (default 100, at least 50).
+        #[arg(long, value_name = "GB")]
+        size: Option<u64>,
+        /// The work folder to move to instead: in WSL, a folder on the distribution's own file
+        /// system (default ~/proofkin-work); on Windows, a folder on a Dev Drive you have.
+        #[arg(long, value_name = "FOLDER", conflicts_with_all = ["vhdx", "size"])]
+        to: Option<PathBuf>,
+    },
+    /// The steps of `setup work-drive` that need elevation, in the elevated process it starts.
+    #[command(hide = true)]
+    WorkDriveElevated {
+        /// Where it writes what each step said.
+        #[arg(long)]
+        report: PathBuf,
+        /// The steps.
+        batch: String,
+    },
 }
 
 /// On or off.
@@ -767,6 +832,7 @@ impl HousekeepingArgs {
 async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     proofkin::resources::hold_work_for_resources();
+    proofkin::work_folders::antivirus::watch_checks();
     if let Some(version) = cli.upgrade {
         run_upgrade(version, false).await?;
         return Ok(ExitCode::SUCCESS);
@@ -924,7 +990,60 @@ async fn main() -> Result<ExitCode> {
             }
             Ok(())
         }
-        Some(Command::Setup { registry }) => {
+        Some(Command::Profile(ProfileCommand::Set {
+            setting: ProfileSetting::WorkDir,
+            value,
+            profile,
+        })) => {
+            let profile = Profile::open(&profile.name)?;
+            if !profile.exists()? {
+                bail!("there is no profile '{}'", profile.name);
+            }
+            let value = value.trim();
+            let dir = (!value.is_empty()).then(|| PathBuf::from(value));
+            let change = proofkin::work_dir::set(&profile, dir.as_deref())?;
+            for line in change.lines() {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        Some(Command::Setup {
+            command:
+                Some(SetupCommand::WorkDrive {
+                    profile,
+                    dry_run,
+                    vhdx,
+                    size,
+                    to,
+                }),
+            ..
+        }) => {
+            let profile = Profile::open(&profile.name)?;
+            if !profile.exists()? {
+                bail!("there is no profile '{}'", profile.name);
+            }
+            let options = proofkin::work_drive::Options {
+                dry_run,
+                vhdx,
+                size_gb: size,
+                to,
+            };
+            proofkin::work_drive::run(&profile, &options)?;
+            Ok(())
+        }
+        Some(Command::Setup {
+            command: Some(SetupCommand::WorkDriveElevated { report, batch }),
+            ..
+        }) => {
+            if !proofkin::work_drive::run_elevated_batch(&batch, &report)? {
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(())
+        }
+        Some(Command::Setup {
+            command: None,
+            registry,
+        }) => {
             let script = proofkin::setup::install_bridge(registry.as_deref())?;
             println!("bridge installed: {}", script.display());
             println!(
@@ -1042,6 +1161,51 @@ mod tests {
     fn cli_definition_is_valid() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// #2268: `proofkin setup` still installs the bridge, and `proofkin setup work-drive` is a
+    /// command of its own that takes none of the bridge's options, nor --to with a VHDX's.
+    #[test]
+    fn setup_installs_the_bridge_or_sets_up_a_work_drive() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["proofkin", "setup"].iter().chain(args));
+        let bridge = parse(&["--registry", "https://npm.example.com"]).unwrap();
+        assert!(matches!(
+            bridge.command,
+            Some(Command::Setup {
+                command: None,
+                registry: Some(_)
+            })
+        ));
+        let drive = parse(&["work-drive", "--profile", "w", "--dry-run", "--size", "60"]).unwrap();
+        assert!(matches!(
+            drive.command,
+            Some(Command::Setup {
+                command: Some(SetupCommand::WorkDrive {
+                    dry_run: true,
+                    size: Some(60),
+                    to: None,
+                    ..
+                }),
+                registry: None,
+            })
+        ));
+        assert!(parse(&["--registry", "r", "work-drive", "--profile", "w"]).is_err());
+        assert!(
+            parse(&[
+                "work-drive",
+                "--profile",
+                "w",
+                "--to",
+                "E:\\p",
+                "--size",
+                "60"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&["work-drive", "--dry-run"]).is_err(),
+            "it needs a profile"
+        );
     }
 
     #[test]

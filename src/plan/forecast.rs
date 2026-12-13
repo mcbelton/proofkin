@@ -405,6 +405,10 @@ mod tests {
             check_slots: None,
             limits: Default::default(),
             owner: None,
+            host: None,
+            guests: Vec::new(),
+            moved: None,
+            joined_from: None,
         });
         assert_eq!(
             learned(&step, &mixed, &squads, &history, &busy),

@@ -2,7 +2,8 @@
 // checks run on (`root`), how a person gets there, and any assertions of its own (`measure`,
 // run in the page on its root). `plans` are the test agent's plan ids (seed.mjs): the running
 // plan and the one-row plan; `conversations` its chat conversations' ids: the Ask an agent one,
-// the private one and the archived one.
+// the private one and the archived one; `runs` the ids of the earlier runs whose ledgers it has
+// (seed.mjs, runLedgers): the flagged one, the older one and the broken one.
 import { expect } from "@playwright/test";
 import { machineReadings } from "./readings.mjs";
 import { aboutLayout, sessionRow } from "./develop.mjs";
@@ -13,6 +14,7 @@ import { NEXT_STEPS, openNextSteps } from "./chat-actions.mjs";
 import { MEMORY, memoryItem, openMemory } from "./chat-memory.mjs";
 import { STANDIN_TRIAL, standinLayout } from "./standin.mjs";
 import { boardItemsFlow } from "./board-items.mjs";
+import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
 
 /** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
 async function showPane(page, tab, pane) {
@@ -378,6 +380,148 @@ export const SCREENS = [
     open: async (page, { plans }) => {
       await openTasks(page, plans);
       await expect(page.locator(`#plan-${plans.oneRow}`)).toBeVisible();
+    },
+  },
+  {
+    name: "Run performance",
+    root: "#run-stats-dialog",
+    open: async (page, { plans, runs }) => {
+      // Performance, under Evidence runs (#2267): each run's time and premium requests, largest
+      // first, from its ledger. Plan 612's earlier run was held up three ways, each flag with its
+      // evidence and the plan change it suggests; plan 609's tasks reported no premium requests;
+      // and a ledger that can't be read is noted, never what it says.
+      await openTasks(page, plans);
+      await openRunStats(page);
+      await expect(page.locator("#run-stats-tab-runs")).toHaveAttribute("aria-selected", "true");
+      const run = runCard(page, runs.flagged);
+      await expect(run.locator("h3")).toHaveText(`Plan 612 · run ${runs.flagged}`);
+      const [time, premium] = [run.locator("table").nth(0), run.locator("table").nth(1)];
+      await expect(time.locator("caption")).toHaveText("Time: 5 h 1 min in all, its steps' times added up");
+      await expect(time.locator("tbody th")).toHaveText(["Model", "CI", "Slot and hourly-limit waits", "Plan's waits",
+        "Check test", "Check lint", "Check build", "Other"]);
+      await expect(time.locator("tbody td:last-child")).toHaveText(["55%", "14%", "13%", "9%", "5%", "2%", "2%", "1%"]);
+      await expect(premium.locator("caption")).toHaveText("Premium requests: 47 in all");
+      await expect(premium.locator("tbody th")).toHaveText(["wire-passkey-sign-in", "write-release-notes", "add-session-store",
+        "draft-login-form", "ship-passkey-sign-in"]);
+      const flags = run.locator(".run-stats-flag");
+      await expect(flags.locator(".badge")).toHaveText(["Model time cap", "Long waits for slots", "Docs on a costly model"]);
+      await expect(flags.nth(0)).toContainText("Step wire-passkey-sign-in's model ran into the 1 h cap");
+      await expect(flags.nth(0).locator(".run-stats-fix code")).toHaveText("attempts=3");
+      await expect(flags.nth(1).locator("dd")).toHaveText(["40 min", "on builder-two (25 min), at the boss (11 min), on builder-one (4 min)",
+        "at least 30 min"]);
+      await expect(flags.nth(2).locator(".run-stats-fix code")).toHaveText("model=claude-sonnet-5.5");
+      const older = runCard(page, runs.older);
+      await expect(older).toContainText("Premium requests: none reported.");
+      await expect(older).toContainText("No bottleneck flagged.");
+      await expect(page.locator("#run-stats-panel-runs .run-stats-skipped li")).toHaveText(
+        `Run ${runs.broken}: its ledger isn't valid JSON (line 1, column 3)`);
+      // Shown from plan 612's run: the test agent's own runs, newer, come first.
+      await run.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Run performance: per day",
+    root: "#run-stats-dialog",
+    open: async (page, { plans, runs }) => {
+      // Its Per day tab: the tasks the runs placed each day (UTC), newest first, those done and
+      // cancelled, their premium requests and their model's and checks' hours. The day of plan
+      // 609's run has its two tasks alone: one its timeout cancelled, and no premium requests.
+      await openTasks(page, plans);
+      await openRunStats(page);
+      await page.locator("#run-stats-tab-days").click();
+      await expect(page.locator("#run-stats-panel-days")).toBeVisible();
+      await expect(page.locator("#run-stats-panel-runs")).toBeHidden();
+      const day = page.locator("#run-stats-panel-days tbody tr")
+        .filter({ has: page.locator(`time[datetime="${runDay(runs.older)}"]`) });
+      await expect(day.locator("td")).toHaveText(["2", "1", "1", "not reported", "0.70", "0.05"]);
+    },
+  },
+  {
+    name: "Run performance: per member, by keyboard",
+    root: "#run-stats-dialog",
+    open: async (page, { plans, runs }) => {
+      // With the keyboard: Enter on Performance opens it, focus in Since, and Escape closes it,
+      // focus back on Performance. Tab goes from Since through Plan and Show runs to the open
+      // tab; the arrow keys and End move along the tabs, each opening its panel, and Tab goes on
+      // into it: Per member, each member's tasks for these runs.
+      await openTasks(page, plans);
+      const opener = page.locator("#runs-stats-btn");
+      await opener.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#run-stats-since")).toBeFocused();
+      await expect(runCard(page, runs.flagged)).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#run-stats-dialog")).toBeHidden();
+      await expect(opener).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#run-stats-since")).toBeFocused();
+      await expect(page.locator("#run-stats-submit")).toBeEnabled();
+      for (const next of ["#run-stats-plan", "#run-stats-submit", "#run-stats-tab-runs"]) {
+        await page.keyboard.press("Tab");
+        await expect(page.locator(next)).toBeFocused();
+      }
+      await page.keyboard.press("ArrowRight");
+      await expect(page.locator("#run-stats-tab-days")).toBeFocused();
+      await expect(page.locator("#run-stats-panel-days")).toBeVisible();
+      await page.keyboard.press("End");
+      const tab = page.locator("#run-stats-tab-members");
+      await expect(tab).toBeFocused();
+      await expect(tab).toHaveAttribute("aria-selected", "true");
+      const panel = page.locator("#run-stats-panel-members");
+      await expect(panel).toBeVisible();
+      await expect(page.locator("#run-stats-panel-days")).toBeHidden();
+      for (const name of ["builder-one", "builder-two", "review-bot-3"]) {
+        await expect(panel.locator("tbody th").filter({ hasText: name })).toHaveCount(1);
+      }
+      await page.keyboard.press("Tab");
+      await expect(panel).toBeFocused();
+    },
+  },
+  {
+    name: "Run performance: filters",
+    root: "#run-stats-dialog",
+    open: async (page, { plans, runs }) => {
+      // The command's --since and --plan, typed and sent with Enter. A duration without its unit
+      // is refused in the agent's words, under the form, Since marked and focused, what was typed
+      // kept; then the last day of plan 612 keeps its run alone, the request saying both.
+      await openTasks(page, plans);
+      await openRunStats(page);
+      const since = page.locator("#run-stats-since");
+      const plan = page.locator("#run-stats-plan");
+      await since.fill("7");
+      await since.press("Enter");
+      await expect(page.locator("#run-stats-error")).toHaveText('a duration is a number and a unit (m, h or d), like 7d, not "7"');
+      await expect(since).toHaveAttribute("aria-invalid", "true");
+      await expect(since).toBeFocused();
+      await expect(since).toHaveValue("7");
+      await since.fill("1d");
+      await plan.fill("612");
+      const asked = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/runs/stats");
+      await plan.press("Enter");
+      const query = new URL((await asked).url()).searchParams;
+      expect([query.get("since"), query.get("plan")]).toEqual(["1d", "612"]);
+      await expect(page.locator("#run-stats-said")).toContainText("Plan 612's runs in the last 1d");
+      await expect(page.locator("#run-stats-panel-runs .run-stats-run")).toHaveCount(1);
+      await expect(runCard(page, runs.flagged)).toBeVisible();
+      await expect(page.locator("#run-stats-error")).toBeHidden();
+      await expect(since).not.toHaveAttribute("aria-invalid", "true");
+    },
+  },
+  {
+    name: "Run performance: no ledgers",
+    root: "#run-stats-dialog",
+    open: async (page, { plans }) => {
+      // While no run has a ledger, what fills the view takes its tabs' place, and the runs left
+      // out are counted. The test agent's runs have ledgers: a route of the check's own answers
+      // as an agent whose two runs are from before ledgers were kept.
+      await page.route((url) => url.pathname === "/api/runs/stats", (route) => route.fulfill({ json: NO_LEDGERS }));
+      await openTasks(page, plans);
+      await openRunStats(page);
+      await expect(page.locator("#run-stats-tabs")).toBeHidden();
+      await expect(page.locator("#run-stats-panel-runs")).toBeHidden();
+      await expect(page.locator("#run-stats-empty")).toHaveText(/^No run has a ledger yet\. Run a Plan: the boss keeps a ledger/);
+      await expect(page.locator("#run-stats-said")).toHaveText(
+        "Plan runs, from their ledgers: 0 runs. Left out: 2 runs without a ledger, from before ledgers were kept or not plan runs.");
     },
   },
   {

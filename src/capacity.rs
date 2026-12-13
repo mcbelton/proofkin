@@ -5,7 +5,9 @@
 //!
 //! The boss also reviews its peers' machines with it (see [`review`]): hourly, and when a
 //! machine stays under pressure (repeated waits for memory, disk or processors, or checks
-//! taking twice their usual time), it proposes changes to their limits with the evidence.
+//! taking twice their usual time), it proposes changes to their limits with the evidence; and
+//! once more after a machine's work folders moved (see [`after_moves`]). A WSL agent its
+//! Windows host confirms is on the host's machine (see [`crate::machine_link`]).
 //! It applies one itself only within the owner's ranges and with automatic limits on (see
 //! [`act`]); otherwise the peer's owner gets it, to apply on the peer's own page.
 
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, PeerInfo};
 use crate::check_history::{TypicalCost, span};
-use crate::protocol::{MachineInfo, MachineSample, ResourceLimits};
+use crate::protocol::{MachineInfo, MachineSample, ResourceLimits, WorkMove};
 use crate::resources::{CPU_CEILING, gib, memory_floor};
 use crate::telemetry::{HISTORY_MS, crossed};
 
@@ -326,7 +328,7 @@ pub fn review(observed: &Observed, hourly: bool) -> Vec<LimitProposal> {
     }
     let mut proposals = Vec::new();
     for (id, peers) in machines {
-        let info = peers[0].machine.as_ref().expect("grouped by machine");
+        let info = host_report(&peers);
         let samples = observed.history.get(id).map_or(&[][..], Vec::as_slice);
         let hour = last_hour(samples, &info.limits, observed.now_ms);
         let long: Vec<&LongCheck> = observed
@@ -362,12 +364,40 @@ fn machine_label(peers: &[&PeerInfo]) -> String {
     }
 }
 
-/// A lower task budget for a machine under pressure, proposed to the agent on it the boss
-/// may change the limits of (else its first): one less than the most tasks that ran at once
-/// under that pressure, so that it would have run fewer. None when at most one task ran at
-/// once (a single task's pressure is the task's, not the budget's), or when that budget is
-/// no lower than the one the machine works within: its own, else its agents' slots but a
-/// paused agent's (as in `room`), else the most tasks it ran at once in the hour.
+/// The report of the machine `peers` share (grouped by it): one of its own agents', rather
+/// than a WSL guest's (#2268, see [`crate::machine_link`]), whose limits are the guest's.
+fn host_report<'a>(peers: &[&'a PeerInfo]) -> &'a MachineInfo {
+    let reports = || peers.iter().filter_map(|peer| peer.machine.as_ref());
+    reports()
+        .find(|machine| machine.joined_from.is_none())
+        .or_else(|| reports().next())
+        .expect("grouped by machine")
+}
+
+/// The agent of `peers`' machine that a change to its task budget goes to: one of the
+/// machine's own agents that lets the boss change its limits, else the first of them. None
+/// when all of `peers` are WSL guests (#2268): their host is the boss's own machine, and a
+/// guest's budget counts only its own tasks.
+fn budget_holder<'a>(peers: &[&'a PeerInfo]) -> Option<&'a PeerInfo> {
+    let hosts = || {
+        peers.iter().copied().filter(|peer| {
+            peer.machine
+                .as_ref()
+                .is_some_and(|machine| machine.joined_from.is_none())
+        })
+    };
+    hosts()
+        .find(|peer| peer.can_control && peer.control_scope.limits)
+        .or_else(|| hosts().next())
+}
+
+/// A lower task budget for a machine under pressure, proposed to the agent on it that holds
+/// its budget (see [`budget_holder`]): one less than the most tasks that ran at once under
+/// that pressure, so that it would have run fewer. None when at most one task ran at once (a
+/// single task's pressure is the task's, not the budget's), when that budget is no lower than
+/// the one the machine works within: its own, else its agents' slots but a paused agent's (as
+/// in `room`), else the most tasks it ran at once in the hour; and when none of `peers` holds
+/// its budget.
 fn pressure(
     peers: &[&PeerInfo],
     info: &MachineInfo,
@@ -476,10 +506,7 @@ fn pressure(
         }
         None => format!("without a task budget, {agents} run up to {current} tasks"),
     });
-    let target = peers
-        .iter()
-        .find(|peer| peer.can_control && peer.control_scope.limits)
-        .unwrap_or(&peers[0]);
+    let target = budget_holder(peers)?;
     Some(LimitProposal {
         peer: target.name.clone(),
         limits: ResourceLimits {
@@ -532,6 +559,145 @@ fn more_slots(peer: &PeerInfo, observed: &Observed, hour: &LastHour) -> Option<L
         ),
         evidence,
     })
+}
+
+/// A boss's look at a machine whose work folders moved (#2268): which machine and move, and
+/// the higher task budget it suggests, if the move freed processors for more tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveLook {
+    pub machine: String,
+    pub at_ms: u64,
+    pub proposal: Option<LimitProposal>,
+}
+
+/// The boss's look at each machine whose work folders moved (`proofkin setup work-drive`),
+/// once checks there since measured it again (#2268): what antivirus kept busy of its
+/// processors for each check running, before the move and since (see [`raise`]). A machine
+/// that waited for memory, disk or its processors in the last hour, or whose checks run long,
+/// gets no look until it is calm again, as it gets no slot more.
+pub fn after_moves(observed: &Observed) -> Vec<MoveLook> {
+    let mut machines: BTreeMap<&str, Vec<&PeerInfo>> = BTreeMap::new();
+    for peer in observed.peers {
+        if let Some(machine) = &peer.machine {
+            machines.entry(machine.id.as_str()).or_default().push(peer);
+        }
+    }
+    let mut looks = Vec::new();
+    for (id, peers) in machines {
+        let info = host_report(&peers);
+        let Some(moved) = info.moved else {
+            continue;
+        };
+        let samples = observed.history.get(id).map_or(&[][..], Vec::as_slice);
+        let hour = last_hour(samples, &info.limits, observed.now_ms);
+        let long = observed
+            .long_checks
+            .iter()
+            .filter(|check| peers.iter().any(|peer| peer.name == check.peer))
+            .count();
+        if hour.memory_waits + hour.disk_waits + hour.cpu_waits > 0 || long >= LONG_CHECKS {
+            continue;
+        }
+        looks.push(MoveLook {
+            machine: id.to_owned(),
+            at_ms: moved.at_ms,
+            proposal: raise(&peers, info, &moved),
+        });
+    }
+    looks
+}
+
+/// The higher task budget for the machine of `peers`, as `info` reports it, after its work
+/// folders `moved`. The processors the move freed, at the budget the checks since ran under
+/// (what antivirus kept busy for each check running before the move, less what it keeps busy
+/// since, times that budget), make room for as many more tasks, each taking what a check keeps
+/// busy itself with antivirus's share since (or, where the checks' own use wasn't measured, its
+/// share of the machine's processors at that budget), at least one processor: up to double the
+/// budget. None when that is no task, for a machine without a task budget, when its budget
+/// changed since to below that one or to the one suggested or more, and when no agent of
+/// `peers` holds its budget (see [`budget_holder`]).
+fn raise(peers: &[&PeerInfo], info: &MachineInfo, moved: &WorkMove) -> Option<LimitProposal> {
+    let holder = budget_holder(peers)?;
+    let base = moved.budget?;
+    let current = info.task_budget?;
+    let (before, after) = (moved.before, moved.after);
+    let each = before.antivirus.saturating_sub(after.antivirus);
+    let freed = u64::from(each) * u64::from(base);
+    let processors = info.resources.as_ref().and_then(|r| r.processors);
+    let (per_task, task) = match (after.own, processors) {
+        (Some(own), _) => (
+            u64::from(own) + u64::from(after.antivirus),
+            format!(
+                "a check keeps {} processors busy itself, and antivirus {} more",
+                thousandths(own.into()),
+                thousandths(after.antivirus.into())
+            ),
+        ),
+        (None, Some(processors)) => {
+            let share = u64::from(processors) * 1000 / u64::from(base.max(1));
+            (
+                share,
+                format!(
+                    "its {processors} processors shared by {base} tasks are {} each",
+                    thousandths(share)
+                ),
+            )
+        }
+        (None, None) => return None,
+    };
+    let more = u32::try_from(freed / per_task.max(1000))
+        .unwrap_or(u32::MAX)
+        .min(base);
+    let budget = base.saturating_add(more);
+    if more == 0 || current < base || current >= budget {
+        return None;
+    }
+    let mut evidence = vec![
+        format!(
+            "before its work folders moved, antivirus kept {} processors busy for each check \
+             running ({} checks)",
+            thousandths(before.antivirus.into()),
+            before.checks
+        ),
+        format!(
+            "since, {} ({} checks): {} fewer for each",
+            thousandths(after.antivirus.into()),
+            after.checks,
+            thousandths(each.into())
+        ),
+        format!(
+            "at its task budget of {base}, the move freed {} processors",
+            thousandths(freed)
+        ),
+        task,
+        format!(
+            "{more} more {} in what it freed: a budget of {budget}",
+            if more == 1 { "task fits" } else { "tasks fit" }
+        ),
+    ];
+    if current != base {
+        evidence.push(format!("its task budget is {current} now"));
+    }
+    Some(LimitProposal {
+        peer: holder.name.clone(),
+        limits: ResourceLimits {
+            machine_tasks: Some(budget),
+            ..ResourceLimits::default()
+        },
+        text: format!(
+            "{}: since its work folders moved, antivirus keeps {} fewer processors busy at its \
+             task budget of {base}; suggest a machine task budget of {budget}",
+            machine_label(peers),
+            thousandths(freed)
+        ),
+        evidence,
+    })
+}
+
+/// `n` thousandths of a processor, to a tenth: "2.8".
+fn thousandths(n: u64) -> String {
+    let tenths = n.saturating_add(50) / 100;
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 /// Whether the boss may apply `proposal` to `peer` itself: automatic limits are on (`auto`),
@@ -678,7 +844,9 @@ worktree or a build cache); stagger heavy steps (long or memory-hungry checks, b
 mod tests {
     use super::*;
     use crate::agent::PeerLoad;
-    use crate::protocol::{Bounds, ControlScope, DiskSpace, MachineResources, OwnerLimits};
+    use crate::protocol::{
+        Bounds, ChecksUse, ControlScope, DiskSpace, MachineResources, OwnerLimits,
+    };
 
     const GIB: u64 = 1 << 30;
     const MACHINE: &str = "6c1d2f3a-0000-4000-8000-000000000001";
@@ -742,6 +910,10 @@ mod tests {
                     ),
                     set_by: None,
                 }),
+                host: None,
+                guests: Vec::new(),
+                moved: None,
+                joined_from: None,
             }),
             models: Default::default(),
             offers: Default::default(),
@@ -1261,5 +1433,185 @@ mod tests {
         );
         assert!(!text.contains(MACHINE));
         assert_eq!(prompt_text(&[]), "- none: no peer is connected\n");
+    }
+
+    const GUEST: &str = "6c1d2f3a-0000-4000-8000-000000000002";
+    const ELSEWHERE: &str = "6c1d2f3a-0000-4000-8000-000000000003";
+
+    /// #2268: a WSL agent its Windows host confirms is on the host's machine: its capacity
+    /// counts both agents' tasks against the host's task budget, so it has no room while they
+    /// fill it, though a slot of its own is free; and the boss reviews the two as one machine,
+    /// proposing its budget to the host's agent, which holds it, though only the guest lets the
+    /// boss change its limits. When the host is the boss's own machine, the guest gets no
+    /// proposal for the budget it doesn't hold. An agent on another machine keeps its own room
+    /// and review.
+    #[test]
+    fn a_wsl_agent_and_its_windows_host_get_one_budget_and_one_capacity_check() {
+        let mut win = peer("w1", 2, 2, 0);
+        win.can_control = false;
+        let mut wsl = peer("w2", 3, 2, 0);
+        let guest = wsl.machine.as_mut().unwrap();
+        guest.id = GUEST.into();
+        guest.host = Some(MACHINE.into());
+        guest.task_budget = None;
+        win.machine.as_mut().unwrap().guests = vec![wsl.id.to_string()];
+        let mut other = peer("w3", 2, 0, 0);
+        other.machine.as_mut().unwrap().id = ELSEWHERE.into();
+        let (host, mut alone) = (win.machine.clone().unwrap(), [wsl.clone()]);
+        let mut peers = [win, wsl, other];
+        crate::machine_link::merge(&mut peers, None);
+
+        let history = pressured();
+        let joined = of(&peers[1], &peers, &history, Vec::new(), NOW);
+        let machine = joined.machine.unwrap();
+        assert_eq!(
+            (machine.tasks_running, machine.task_budget),
+            (4, Some(4)),
+            "2 tasks of each, of the host's budget"
+        );
+        assert_eq!(machine.shared_with, ["w1"]);
+        assert!(!joined.room.now, "its host's budget is full");
+        assert_eq!(joined.last_hour.unwrap().memory_waits, 4);
+        assert!(of(&peers[2], &peers, &history, Vec::new(), NOW).room.now);
+
+        let looks = BTreeMap::new();
+        let proposals = review(
+            &Observed {
+                peers: &peers,
+                history: &history,
+                looks: &looks,
+                long_checks: &[],
+                now_ms: NOW,
+            },
+            false,
+        );
+        assert_eq!(proposals.len(), 1, "{proposals:?}");
+        assert_eq!(proposals[0].peer, "w1");
+        assert_eq!(
+            proposals[0].text,
+            "the machine of w1 and w2: memory went under 2 GiB 4 times in the last hour while 3 \
+             tasks ran at once; suggest a machine task budget of 2"
+        );
+
+        crate::machine_link::merge(&mut alone, Some(&host));
+        assert_eq!(alone[0].machine.as_ref().unwrap().id, MACHINE);
+        let proposals = review(
+            &Observed {
+                peers: &alone,
+                history: &history,
+                looks: &looks,
+                long_checks: &[],
+                now_ms: NOW,
+            },
+            true,
+        );
+        assert!(proposals.is_empty(), "{proposals:?}");
+    }
+
+    /// #2268: once checks since `proofkin setup work-drive` moved a machine's work folders
+    /// measured it again, the boss looks at it: antivirus kept 1.5 processors busy for each
+    /// check running before the move and 0.2 since, so at its budget of 4 the move freed 5.2
+    /// processors, room for 2 more tasks of a check's 2.0 and antivirus's 0.2: it suggests a
+    /// budget of 6, to the machine's agent that holds it. It suggests nothing when antivirus
+    /// keeps the processors about as busy as before, without a task budget, or once the
+    /// budget changed since to less, or to 6 or more; and it doesn't look while the machine is
+    /// under pressure, nor at a machine whose work folders didn't move.
+    #[test]
+    fn a_move_that_freed_processors_gets_a_higher_budget_and_one_that_didnt_gets_none() {
+        let moved = WorkMove {
+            at_ms: NOW - 2 * HISTORY_MS,
+            budget: Some(4),
+            before: ChecksUse {
+                checks: 8,
+                antivirus: 1_500,
+                own: Some(2_100),
+            },
+            after: ChecksUse {
+                checks: 3,
+                antivirus: 200,
+                own: Some(2_000),
+            },
+        };
+        let on = |moved: Option<WorkMove>, budget: Option<u32>| {
+            let mut peers = [peer("w1", 2, 0, 0), peer("w2", 2, 0, 0)];
+            for machine in peers.iter_mut().filter_map(|p| p.machine.as_mut()) {
+                machine.moved = moved;
+                machine.task_budget = budget;
+            }
+            peers
+        };
+        let calm = BTreeMap::from([(MACHINE.to_owned(), vec![sample(5, 8, 1, 1)])]);
+        let looks = BTreeMap::new();
+        let look = |peers: &[PeerInfo], history: &BTreeMap<String, Vec<MachineSample>>| {
+            after_moves(&Observed {
+                peers,
+                history,
+                looks: &looks,
+                long_checks: &[],
+                now_ms: NOW,
+            })
+        };
+        let looked = look(&on(Some(moved), Some(4)), &calm);
+        assert_eq!(looked.len(), 1, "{looked:?}");
+        assert_eq!(
+            (looked[0].machine.as_str(), looked[0].at_ms),
+            (MACHINE, moved.at_ms)
+        );
+        let proposal = looked[0].proposal.as_ref().unwrap();
+        assert_eq!(proposal.peer, "w1");
+        assert_eq!(proposal.limits.machine_tasks, Some(6));
+        assert_eq!(
+            proposal.text,
+            "the machine of w1 and w2: since its work folders moved, antivirus keeps 5.2 fewer \
+             processors busy at its task budget of 4; suggest a machine task budget of 6"
+        );
+        assert_eq!(
+            proposal.evidence,
+            [
+                "before its work folders moved, antivirus kept 1.5 processors busy for each \
+                 check running (8 checks)",
+                "since, 0.2 (3 checks): 1.3 fewer for each",
+                "at its task budget of 4, the move freed 5.2 processors",
+                "a check keeps 2.0 processors busy itself, and antivirus 0.2 more",
+                "2 more tasks fit in what it freed: a budget of 6",
+            ]
+        );
+        // Raised to 5 since, it still suggests 6; where the checks' own use wasn't measured, a
+        // task takes its share of the 8 processors.
+        let unmeasured = WorkMove {
+            after: ChecksUse {
+                own: None,
+                ..moved.after
+            },
+            ..moved
+        };
+        let looked = look(&on(Some(unmeasured), Some(5)), &calm);
+        let proposal = looked[0].proposal.as_ref().unwrap();
+        assert_eq!(proposal.limits.machine_tasks, Some(6));
+        assert_eq!(
+            proposal.evidence[3..],
+            [
+                "its 8 processors shared by 4 tasks are 2.0 each",
+                "2 more tasks fit in what it freed: a budget of 6",
+                "its task budget is 5 now",
+            ]
+        );
+
+        let same = WorkMove {
+            after: ChecksUse {
+                antivirus: 1_300,
+                ..moved.after
+            },
+            ..moved
+        };
+        let nothing = look(&on(Some(same), Some(4)), &calm);
+        assert_eq!(nothing.len(), 1, "{nothing:?}");
+        assert_eq!(nothing[0].proposal, None, "0.8 processors freed: no task's");
+        for budget in [None, Some(3), Some(6)] {
+            let looked = look(&on(Some(moved), budget), &calm);
+            assert_eq!(looked[0].proposal, None, "{budget:?}");
+        }
+        assert!(look(&on(Some(moved), Some(4)), &pressured()).is_empty());
+        assert!(look(&on(None, Some(4)), &calm).is_empty());
     }
 }

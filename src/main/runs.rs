@@ -13,6 +13,36 @@ pub(super) enum RunsCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Where the profile's plan runs' time and premium requests went, from their ledgers
+    /// (runs/<id>/metrics.json): each run's, largest first, with its totals and its bottleneck
+    /// flags; and per day and per member, the tasks, those done and cancelled, premium
+    /// requests, model and check hours.
+    #[command(after_help = "\
+examples:
+  proofkin runs stats --profile boss
+  proofkin runs stats --since 7d --profile boss
+  proofkin runs stats --plan 12 --json --profile boss
+A run without a ledger (from before ledgers were kept, or not a plan run) is left out and
+counted, and a ledger that can't be read is skipped with a note. Each bottleneck flag (a
+step placed over and over, many cancellations, a model that ran into the hour's cap, a
+round that ran the whole suite where CI runs it, a long wait for a member or for slots, a
+slow check, a docs-only step on the most expensive model) gives its evidence and the plan
+change that would have helped. --json prints what the web UI's GET /api/runs/stats
+answers, with the same field names.")]
+    Stats {
+        /// Only the runs that went on within this time, and of their tasks those placed in
+        /// it: a number and a unit (m, h or d), like 7d. Default: all runs.
+        #[arg(long, value_name = "DURATION", value_parser = proofkin::run_stats::parse_since)]
+        since: Option<proofkin::run_stats::Since>,
+        /// Only the runs of the plan with this ID (the number on its card in the web UI).
+        #[arg(long, value_name = "N")]
+        plan: Option<u64>,
+        /// Print the stats as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Re-check every signature in a run, from its run.json alone; exits 1 if any fails.
     #[command(after_help = "\
 Works on a run from someone else too: a run folder they copied
@@ -184,6 +214,21 @@ pub(super) async fn run_runs(command: RunsCommand) -> Result<()> {
                 for (step, place) in places {
                     println!("- step {step}: {place}");
                 }
+            }
+        }
+        RunsCommand::Stats {
+            since,
+            plan,
+            json,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let filter = proofkin::run_stats::Filter { since, plan };
+            let stats = proofkin::run_stats::gather(&profile.runs_dir(), &filter);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                print!("{}", proofkin::run_stats::render(&stats));
             }
         }
         RunsCommand::Verify {

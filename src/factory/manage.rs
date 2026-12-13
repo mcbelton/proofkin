@@ -293,6 +293,7 @@ async fn host(
             profile.name
         )
     })?;
+    crate::work_dir::ready(profile)?;
     let key = profile.identity()?;
     let mut config = AgentConfig::new(profile.name.clone(), key.clone());
     config.network = Network::Local;
@@ -851,6 +852,7 @@ pub(crate) async fn peer_agent(
             profile.name
         )
     })?;
+    crate::work_dir::ready(profile)?;
     let mut config = AgentConfig::new(profile.name.clone(), profile.identity()?);
     config.network = network;
     config.services = profile.network_services();

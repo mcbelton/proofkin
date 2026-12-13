@@ -1,6 +1,6 @@
 //! What a check's processes use, where the platform can measure it (issue #1112): on
-//! Windows a job object holds them and keeps their peak memory and processor time, and
-//! stopping the check ends them all through it (#2348); on Linux the check's process group is
+//! Windows a job object holds them, keeps their peak memory and processor time and ends them
+//! all when the check is cancelled or times out (#2348); on Linux the check's process group is
 //! read from `/proc` every half second. Elsewhere nothing is measured and the check's evidence
 //! leaves its cost out.
 
@@ -114,8 +114,10 @@ mod windows {
             (assigned != 0).then_some(Self(job))
         }
 
-        /// Ends every process in the job at once, the check's and all they started, even one
-        /// whose parent already exited, without waiting for them. Whether it could.
+        /// Ends every process in the job at once, without waiting for them: the check's and all
+        /// they started, even one whose parent already exited or that was started after a walk
+        /// of the check's process tree (`taskkill /T`) looked, which would run on and keep the
+        /// check's output pipes open. The job still says what they used. Whether it could.
         pub(crate) fn end(&self) -> bool {
             // SAFETY: The job handle is valid for the call.
             unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) != 0 }

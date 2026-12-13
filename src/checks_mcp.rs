@@ -105,6 +105,12 @@ pub fn server(
     if let Ok(floors) = std::env::var(crate::resources::FLOORS_ENV) {
         env.insert(crate::resources::FLOORS_ENV.to_owned(), floors);
     }
+    // Its checks count for the profile whose work folder holds them (#2268), though the
+    // provider doesn't pass the variable on (see INHERITED_CREDENTIAL_VARS).
+    let work_dir = crate::profile::WORK_DIR_VAR;
+    if let Some(dir) = std::env::var(work_dir).ok().filter(|dir| !dir.is_empty()) {
+        env.insert(work_dir.to_owned(), dir);
+    }
     let limits = crate::resources::check_limits();
     if !limits.is_empty() {
         env.insert(

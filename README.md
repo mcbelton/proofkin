@@ -247,13 +247,14 @@ repository are built in the tests with test keys.
 | Run Copilot tasks | Copilot CLI: `winget install GitHub.Copilot` (or `npm install -g @github/copilot`) and a GitHub account with Copilot |
 | Sign agents in to GitHub accounts easily | GitHub CLI: `winget install GitHub.cli`, then `gh auth login` per account |
 | Run Claude or Codex tasks | Node.js 18+, then `proofkin setup` (installs the Claude Agent SDK and Codex SDK into `~/.proofkin/bridge`; add `--registry <mirror>` if public npm is blocked) |
+| Builds that run fast on a worker | `proofkin setup work-drive --profile <name>`, after `proofkin doctor --profile <name>` shows where its work folders cost the checks time: a Dev Drive on Windows, off `/mnt/` in WSL, out of Spotlight and Time Machine on macOS ([work drive](docs/work-drive.md)) |
 | Only delegate tasks to others | Nothing else |
 
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary)
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
@@ -263,8 +264,11 @@ proofkin --name me --providers copilot --serve --ui     # same, in a browser UI 
 ```
 
 See [Internet P2P](#internet-p2p) for how peers find each other, [Web UI](#web-ui) for the browser app, and
-[Accounts and profiles](#accounts-and-profiles) for sign-in options. Building from source
-is described in the rest of this README.
+[Accounts and profiles](#accounts-and-profiles) for sign-in options. A worker's checks build in
+its profile's work folders, and `proofkin doctor` says what a bad place for them costs on your
+OS and how to fix it ([what doctor says](docs/doctor-work-folders.md)); `proofkin setup
+work-drive --profile <name>` moves them where builds run fast ([work drive](docs/work-drive.md)).
+Building from source is described in the rest of this README.
 
 > **Renamed from p2pagents.** The program is now `proofkin`, and the repository moved from
 > `mcbelton/p2pagents` to `mcbelton/proofkin` (old links, clones and installers are
@@ -778,7 +782,9 @@ report can lag behind another's: it doesn't place a squad or `#any` step on any 
 machine with no free slot while a member on another machine can take it, and doesn't move
 one there, nor a pull request step's round. A queued step or round that no member with room
 can take waits where it is for the first free slot, its card saying so
-([squads and plans](#squads-and-plans)).
+([squads and plans](#squads-and-plans)). An agent in WSL counts with its Windows host's agents,
+against the budget they report, once they confirm it runs on their machine
+([WSL and its host](docs/wsl-host.md)).
 
 <a id="limits-per-agent"></a>**Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
 ceiling, task budget, task slots and queue; options set them in its profile:
@@ -980,7 +986,7 @@ the leads are told to:
 - say in the plan's `about:` why work goes where it does.
 
 The boss reviews its peers' machines every minute. It proposes a change at most once an
-hour per peer, in two cases:
+hour per peer, in three cases:
 - **Pressure.** Work on a machine waited for memory, disk or the processors 3 times in the
   last hour, or 2 of its checks are running past twice their usual time. The boss proposes
   a machine task budget one less than the most tasks that ran at once under that pressure
@@ -991,6 +997,14 @@ hour per peer, in two cases:
   its agents' slots, leaving out paused agents. A machine under pressure gets no slot more.
 - **The hourly review.** A peer's tasks waited for its slots in at least half of 10 or more
   looks while its machine stayed within its limits. The boss proposes one slot more.
+- **After a move of work folders.** Once 3 checks ran where `proofkin setup work-drive` moved
+  a profile's work folders, the boss looks once at what the move freed, while the machine
+  stays within its limits. Where antivirus keeps enough fewer processors busy for each check
+  that more tasks fit at the machine's task budget, it proposes a higher one, at most double.
+  It proposes none for a machine without a task budget, or when the move freed less than a
+  task's processors ([after the move](docs/work-drive.md#after-the-move)). An agent in WSL
+  is reviewed with its Windows host's agents, as one machine ([WSL and its
+  host](docs/wsl-host.md)).
 
 Each proposal comes with its evidence, for example *the machine of w1 and w2: memory went
 under 2 GiB 4 times in the last hour while 3 tasks ran at once; suggest a machine task
@@ -1018,6 +1032,24 @@ it: the [stand-in](#stand-in)'s replies, its default label, its digest and Try i
 it. It isn't the profile's name, so it renames nothing. `proofkin profile set name ""` clears
 it: then they use the display name of your Work IQ account, or else the profile's name. The
 web UI sets it in **Settings › This agent › Your name**.
+
+`proofkin profile set work-dir D:\proofkin --profile P` puts the profile's worktrees and clones
+in a [work folder](docs/work-folder.md), on a Dev Drive say, with no junction:
+`<folder>/worktrees/<profile>` and `<folder>/repos/<profile>`. It moves them there, and their
+shared folders and linked repositories follow; not while the profile's agent or one of its
+tasks runs. `PROOFKIN_WORK_DIR` sets the work folder of the profiles that set none; the
+profile's own setting wins. `work-dir ""` goes back to the variable, else the default.
+
+`proofkin setup work-drive --profile P` puts the profile's work folders where its builds run
+fast, as `proofkin doctor --profile P` checks them ([what doctor
+says](docs/doctor-work-folders.md)): on Windows it makes a Dev Drive and moves the worktrees,
+clones and toolchain caches onto it; in WSL it moves the worktrees and clones off `/mnt/`; on
+macOS it keeps Spotlight and Time Machine out of them; on Linux it changes nothing. It shows
+each step and asks first (`--dry-run` shows them and changes nothing), and not while the
+profile's agent runs. On Windows, Windows asks for elevation once, for the Dev Drive and the
+scheduled task that mounts it when Windows starts. It copies gently (one thread at low
+priority, pausing while the processors are 80% busy), compares each copy and removes the
+originals last, and never changes antivirus exclusions ([work drive](docs/work-drive.md)).
 
 Your name is also your display name wherever people read who did something (#1890):
 - **Pull requests**: one a worker opens for your plan's step names your agent by the name
@@ -1844,6 +1876,17 @@ On retry, join fast-forwards the prepared clones when it can, as before a task.
 The profile must still have no peers and only those folders, at their original paths. A different
 invite can't reuse that setup.
 
+**Where the worker's builds run.** `proofkin doctor --profile <name>` also checks the profile's
+work folders (its worktrees, clones and toolchain caches) for the worker's OS, and
+`proofkin setup work-drive --profile <name>` moves them where builds run fast: onto a Dev Drive
+on Windows, off `/mnt/` in WSL, out of Spotlight and Time Machine on macOS ([what doctor
+says](docs/doctor-work-folders.md), [work drive](docs/work-drive.md)). Run the setup once
+`proofkin join` has finished and before the worker starts: it refuses while the profile's agent
+runs, so not with `--start`. A script that joins workers, such as the kit's `join-worker.ps1`,
+is the place to offer it ([from a worker's join
+script](docs/work-drive.md#from-a-workers-join-script)). A worker whose agent runs in WSL is
+counted with its Windows host's agents ([WSL and its host](docs/wsl-host.md)).
+
 In the boss's web UI, use **Allowlist → Invite a machine…** to create an invite, copy
 its one-time join command, or revoke an open invite under **Open invites**.
 The boss's activity feed reports the join or refusal. Run `proofkin invite --list --profile boss`
@@ -2474,7 +2517,10 @@ report after api,tests @helper Write a one-paragraph status report
   in `machine-id` there; the ID is never a host name or address. The web UI's **Peers**
   list and `/peers` show which connected peers share a machine and its running tasks,
   checks using slots, and checks waiting for slots. When machine load changes which peer
-  would have been picked by task count alone, the step's progress says why.
+  would have been picked by task count alone, the step's progress says why. An agent in WSL
+  keeps a Proofkin home of its own, and so a machine ID of its own, but a boss counts it on its
+  Windows host's machine once the host's agents confirm it ([WSL and its
+  host](docs/wsl-host.md)).
   The machine report also gives the machine's resources, as numbers only (never paths or
   host names): its logical processors and their use over the last minute, total and
   available memory, free and total space on the volume of the Proofkin home and on each
@@ -3836,7 +3882,11 @@ which automatic try it is). It never sees step output, check output or Microsoft
 Failure reasons are redacted and limited to 300 characters; notes from sign-offs on marked
 work are left out. The model is asked for lessons a plan can act on (step size and order,
 peers, models and effort, checks, attempts and time limits, sign-offs), not about CI's own
-speed.
+speed. It also gets the run's [bottleneck flags](#run-bottleneck-flags) from the
+run's ledger: where its time or premium requests went to waste, each with its evidence and the
+plan change that would have helped. It is asked to learn plan conventions from them: how large
+a step is, how many attempts it gets, and which model each kind of step runs on
+([what each flag suggests](docs/plan-conventions.md#what-a-runs-bottleneck-flags-suggest)).
 
 The model also sees the lessons the drafter reads, with their ids, and says which ones the
 run confirms or contradicts. Each lesson keeps those counts after its id
@@ -3955,8 +4005,11 @@ folders, so a goal needs no conventions note. The plan check warns, without refu
 where a plan you write by hand departs from them, naming the convention
 ([docs/plan-conventions.md](docs/plan-conventions.md)). Their `pr_labels:` go on the pull
 request steps of their folders in plans you write by hand too: the boss adds them when it
-sends the step ([labels](#pull-request-labels)). A plan changes `.proofkin/plan-conventions.md`
-only through a step that names it, and its pull request waits for you to merge
+sends the step ([labels](#pull-request-labels)). What to write in them comes from the runs:
+each run's [bottleneck flags](docs/plan-conventions.md#what-a-runs-bottleneck-flags-suggest)
+say where it waited, or spent premium requests it needn't have, and what a plan and its
+conventions could do about it. A plan changes `.proofkin/plan-conventions.md` only through a
+step that names it, and its pull request waits for you to merge
 ([changing them with a plan](docs/plan-conventions.md#changing-them-with-a-plan)).
 
 With `wait: overlapping`, a drafted plan waits for the plans running here that have started
@@ -6098,7 +6151,8 @@ review @alice:app verify=test Check the change:
   repository (1 file had conflicts, which it resolved)".
 - <a id="worktrees"></a>**Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
   its own branch `p2p/<peer>/<task>-<time>` in its own worktree under
-  `~/.proofkin-worktrees/<profile>`, with git hooks disabled. The work is committed there and
+  `~/.proofkin-worktrees/<profile>` (in the profile's [work folder](docs/work-folder.md) when it
+  has one), with git hooks disabled. The work is committed there and
   returned as a patch whose hash is signed. Your checkout is never touched and the tasks'
   checkouts stay separate. Review or merge the branch (`git log p2p/boss/...`) when you're
   happy. Removed worktrees keep their branch, until the agent's housekeeping deletes it once
@@ -6292,7 +6346,10 @@ review @alice:app verify=test Check the change:
 | ⏳ pending | The run was cancelled before its steps finished |
 
 A run **passes** only if every claim is proven. Runs are saved in the boss's profile under
-`runs/<id>/`: `run.json`, a Markdown `report.md`, and `<step>.patch` for each commit.
+`runs/<id>/`: `run.json`, a Markdown `report.md`, and `<step>.patch` for each commit. A plan
+run also keeps `metrics.json` there as it goes: its [performance
+ledger](#the-run-performance-ledger), which says where its time and premium requests went. It
+holds times, counts and names, never a prompt or an output.
 
 A plan that relies on pull request CI can leave out `claim:` lines. If its pull request
 is merged by the boss or by a person and the required checks pass (all checks if none are
@@ -6315,6 +6372,7 @@ proofkin runs verify <id> --profile boss     # re-check every signature and patc
 proofkin runs verify --dir \\share\runs\<id> # ... from a run folder anyone sent you
 proofkin runs verify --file <id>.json        # ... from a run.json saved from the web UI
 proofkin runs resume <id> --profile boss     # go on from a run that stopped (see above)
+proofkin runs stats --profile boss           # where the plan runs' time and premium requests went
 ```
 
 Share a run folder with your team as the evidence for a change (or just its `run.json`:
@@ -6341,6 +6399,143 @@ priority (Below Normal on Windows, niceness 10 or lower priority on Unix), so bu
 tests leave CPU time for the agent's connections. Each check may run for up to 30 minutes,
 and on a timeout or cancellation everything it started is killed: on Windows the job object
 that holds all of its processes ends them, even one whose parent has already exited.
+
+#### The run performance ledger
+
+A run's record says how each step ended and what proves it, not where the run's time and
+premium requests went ([#2267](https://github.com/mcbelton/proofkin/issues/2267)). So the boss
+also keeps a **ledger** for every plan run, `runs/<id>/metrics.json`, beside its `run.json`. It
+writes it as the run goes, each time a step is placed on a member, an attempt or a pull
+request's round ends, or a task's result comes (and at most every 15 seconds otherwise), as a
+whole file put in place at once. A run that goes on after the boss restarted continues the same
+ledger, and a run that [resumes](#run-resume) another starts from that run's ledger, each
+run's figures staying under its own id. A run from before ledgers were kept has none, nor has
+a task you ran on its own, though that is saved as a one-step run too.
+
+For each step, each placement of it on a member (its task), each model attempt and each round
+of a pull request step, the ledger keeps:
+
+- **Who ran it:** the member, and the model and reasoning effort.
+- **Where its time went:** the wall time, split into parts that add up to it: the plan's waits
+  (its `wait:` lines, pauses and sign-offs), waits for a free slot or for the member's hourly
+  limit, waits for the member (away, paused or reconnecting), the model's work, each check by
+  name, and the pull request's CI, reviews and merge.
+- **How it ended:** how each attempt ended (finished, checks failed, model stopped, model timed
+  out, conflict markers left, no changes, interrupted), as the retrospective has it, and each
+  move, cancellation and refusal, with its time, member and reason.
+- **What it did:** its model's tool calls and edits, how many files it changed, and whether
+  they were only documentation.
+- **What it used:** the tokens, premium requests and cost its task's result reports, and no
+  figure the result doesn't give.
+
+It adds them up per step, per run and per issue. **It never holds a prompt or an output**, nor
+a tool's arguments, a file's contents or path, a command, a branch or commit, the text of an
+error, or a pull request round's report: only times, counts, ids, and the names of members,
+models and checks, and nothing of other people's tasks beyond what the boss keeps anyway.
+[The run performance ledger](docs/run-ledger.md) has every field and where each comes from.
+
+**`proofkin runs stats`** reads the ledgers and says where the plan runs' time and premium
+requests went. It reads the profile's runs folder itself, so the agent needn't be running:
+
+```powershell
+proofkin runs stats --profile boss                   # every plan run that has a ledger
+proofkin runs stats --since 7d --profile boss        # the runs that went on in the last 7 days
+proofkin runs stats --plan 12 --profile boss         # plan 12's runs (the number on its card)
+proofkin runs stats --plan 12 --json --profile boss  # plan 12's runs, as JSON
+```
+
+- **Per run**, newest first: its time split into where it went, largest first (the plan's
+  waits, slot and hourly-limit waits, member waits, the model, each check by name, the pull
+  request's CI); its premium requests by step, largest first; its totals (tasks, how many are
+  done and cancelled, attempts, rounds, moves, refusals, tokens and cost); and its
+  [bottleneck flags](#run-bottleneck-flags), if it has any.
+- **Per day** (UTC) and **per member**: the tasks the runs placed that day or on that member,
+  how many are done and cancelled, their premium requests, and their model and check hours.
+  Only this boss's runs count, and each task counts once, on the day it was placed: a run that
+  resumes another doesn't count that run's tasks again.
+- `--since` takes a number and a unit, `m`, `h` or `d` (`90m`, `12h`, `7d`), and keeps the runs
+  that went on in that time, each with all its totals; per day and per member count only their
+  tasks placed in it. `--plan N` keeps the runs of plan N, the number on its card in the web
+  UI. `--json` prints what the web UI's `GET /api/runs/stats` answers, with the same field
+  names; a figure no task reported (premium requests, tokens, cost) is `null`, never 0
+  ([the fields](docs/run-ledger.md#stats)).
+- A run without a ledger is left out and counted. A ledger that is malformed, larger than 16 MB,
+  of more than 250,000 values or names another run is skipped with a note that says where it
+  went wrong, never what it says, and the stats go on with the others.
+
+For a run whose `build` step's model ran into the hour's cap, and whose `docs` step changed
+only documentation on the model that cost the run most, it prints:
+
+```text
+Plan runs, from their ledgers: 1 run
+
+Run 20261210-141200-412a7 · plan 12 · acme/app#101 · started 2026-12-10 14:12:00 UTC · finished 2026-12-10 17:14:00 UTC
+  Time: 3 h 2 min in all, its steps' times added up
+    model                          1 h 51 min   61%
+    CI                                 31 min   17%
+    plan's waits                       20 min   11%
+    check test                          9 min    5%
+    check lint                          5 min    3%
+    slot and hourly-limit waits         4 min    2%
+    other                               2 min    1%
+  Premium requests: 37 in all
+    build        24
+    docs         10
+    ship          3
+  Tasks: 3 (3 done, 0 cancelled) · 4 attempts · 1 round · 0 moves · 0 refusals · tokens 810000 in, 53000 out
+  Bottlenecks: 2
+    - Step build's model ran into the 1 h cap on one run in attempt 1 on w1 (claude-opus-5.5), so its task used 2 attempts.
+      Fix: Split step build into smaller steps whose model each finishes within 1 h, or give it more attempts (`attempts=3`) so it goes on past the cap.
+    - Step docs changed only documentation (2 files) on w2 with claude-opus-5.5, the run's most expensive model: 11.33 premium requests per attempt, more than 1.
+      Fix: Give step docs a cheaper model, such as `model=claude-sonnet-5.5`: documentation doesn't need claude-opus-5.5.
+
+Per day (UTC, each task on the day it was placed):
+  day          tasks    done  cancelled   premium   model h   check h
+  2026-12-10       3       3          0        37      1.85      0.23
+
+Per member:
+  member   tasks    done  cancelled   premium   model h   check h
+  w1           2       2          0        27      1.67      0.23
+  w2           1       1          0        10      0.18      0.00
+```
+
+**The Performance view** shows the same in the web UI: **Performance**, under **Evidence
+runs**, opens **Run performance**. It asks `GET /api/runs/stats` (with the page's access token,
+like the rest of the page's API) and infers none of it.
+
+- **Since** and **Plan** are the command's `--since` and `--plan`; leave one empty for every
+  run or every plan. **Show runs** asks again, and says *Showing…* while it does, the answer
+  shown staying until the new one comes. A filter the agent refuses is said under the form in
+  the agent's words, with its field marked and focused and what you typed kept.
+- **Runs** has a card for each run, newest first: its plan and id, with **Open evidence run**
+  for one the page lists, its issue, the run it resumes, when it started and finished, and its
+  totals; a table of where its time went, each part with its share of the whole, and one of its
+  premium requests by step, largest first; and its flags, each with a name, what it found, its
+  evidence (the step, round, member, model, check or wait, its numbers and the threshold they
+  passed) and the fix it suggests. **Per day** and **Per member** are the command's two tables.
+- The line above the tabs says what the runs are of, how many runs were left out for having no
+  ledger and how many ledgers were skipped; the skipped ones are listed under the runs, each
+  with why. While no run has a ledger, the view says so and what to do (run a plan); while
+  none matches the filters, it says so, and **Show every run** clears them.
+- It follows [the UX guidelines](docs/ux-guidelines.md). With the keyboard, Enter on
+  **Performance** opens it with focus in **Since**, Tab goes on through **Plan** and **Show
+  runs** to the open tab and into its panel, the arrow keys, Home and End move along the tabs,
+  and Escape closes it, focus back on **Performance**. Its tables have captions and headed rows
+  and columns, and [the UX check](#the-ux-check) opens it in both themes.
+
+<a id="run-bottleneck-flags"></a>**Bottleneck flags.** Each run's stats name what held it up,
+or spent premium requests where a cheaper model would do. A flag has its evidence (the step,
+round, member, model, check or wait, its numbers and the threshold they passed), says what it
+found, and gives the plan change that would have helped. There are eight: a step placed over and
+over in a few minutes; many tasks cancelled by a timeout or a pause; a model that ran into the
+hour's cap and went on in another attempt; a pull request's round that ran the whole test suite
+where its CI runs it; a step that waited for its member past its grace; long waits for free
+slots; a check much slower than its member's median; and a step that changed only documentation
+on the run's most expensive model. When a plan finishes without being cancelled, its
+[retrospective](#plans-learn-from-their-runs) gets the flags as facts.
+[Plan conventions](docs/plan-conventions.md#what-a-runs-bottleneck-flags-suggest) says what
+triggers each, with its threshold and evidence, and what it suggests for step size, attempts,
+the model of each kind of step, where checks run and capacity.
 
 #### Proposed checks and Try checks
 
@@ -6899,7 +7094,8 @@ the editor. Common messages and what to do about them are in
 <a id="github-repositories"></a>
 
 **GitHub repositories.** Sign a profile in with one of your GitHub CLI accounts, then link
-repositories. Each is cloned with that account into `~/.proofkin-repos/<profile>/<name>` and
+repositories. Each is cloned with that account into `~/.proofkin-repos/<profile>/<name>` (in the
+profile's [work folder](docs/work-folder.md) when it has one) and
 shared as a folder with a worktree per task. Peers you share it with see its repository in
 `/peers` and in the web UI's folder choices, as `owner/repo` (with the host in front if it
 isn't github.com). Other peers don't see it, and unlinked folders don't report a repository.
@@ -6907,7 +7103,8 @@ The token is fetched from `gh` when needed.
 It reaches git only as an HTTP header in the environment: never on a command line or in
 the clone's config. A worker builds in its clone and worktrees with the Rust toolchain
 rustup picks there. `proofkin doctor --profile <name>` shows it for each folder whose checks
-run Cargo, in the folder and in the profile's worktree root (`~/.proofkin-worktrees/<profile>`,
+run Cargo, in the folder and in the profile's worktree root (`~/.proofkin-worktrees/<profile>`, or
+its work folder's `worktrees/<profile>`,
 for a folder shared with worktrees): the toolchain; where it comes from (the default, a
 directory override, `RUSTUP_TOOLCHAIN` or `rust-toolchain.toml`); `rustc`'s version against
 the repository's `rust-version` (the package's, else the workspace's); and, when a check
@@ -8942,10 +9139,12 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin invite`, `proofkin join`,
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
-`proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume`, `proofkin kb list|show|add|remove|search|learn`,
+`proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume|stats`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`. `PROOFKIN_HOME` moves the profiles folder
-(and uses a separate credential store namespace). `PROOFKIN_SCHEDULE_TICK_SECS` sets how
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
+(and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
+clones of the profiles that set no [work folder](docs/work-folder.md) of their own.
+`PROOFKIN_SCHEDULE_TICK_SECS` sets how
 often an agent looks for due schedules (default 30), and `PROOFKIN_TASK_GRACE_SECS` how long
 ordinary tasks wait for a peer that dropped off to come back (default 60, see
 [Cancelling tasks](#cancelling-tasks)). For tests only, `PROOFKIN_TEST_WORKIQ_URL` and
@@ -9703,7 +9902,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (`workiq=`) or asked it (`@workiq`) shows where its work context came from: how many
   results were kept, with their labels (*no label information* for those Work IQ gave
   none, such as an answer without citations), and withheld, and each source's title, kind,
-  label and link, never what it said.
+  label and link, never what it said. **Performance**, beside the list's count, opens **Run
+  performance**: where the plan runs' time and premium requests went, and what held each run
+  up ([the run performance ledger](#the-run-performance-ledger)).
 - <a id="web-ui-resume"></a>**Resume…**: a plan whose run stopped (a step failed, was
   cancelled or didn't run) has **Resume…** on its card in **Tasks** and in its evidence
   run ([resuming a run](#run-resume)). Its dialog lists the steps it reuses and those that
@@ -10408,7 +10609,9 @@ names and three places it listens in. Before it starts, it gets the
 Inbox's requests (two waiting, one graded and one ignored, all triaged), the made-up
 repository connected with its Inbox settings, off, so nothing looks for more, and two Inbox
 handlers: one off, and one whose run left a practice draft, a sign-off and a change made, and
-whose follow looks next an hour later.
+whose follow looks next an hour later. It also gets the ledgers of two earlier plan runs, and
+a file that isn't a ledger, in the profile's runs folder (`runLedgers` in
+[e2e/agent/seed.mjs](e2e/agent/seed.mjs)), for Run performance.
 
 It opens these screens and dialogs:
 
@@ -10432,6 +10635,15 @@ It opens these screens and dialogs:
   with a request, a practice draft's grade form and a sign-off's edit form open), the
   repository's Inbox settings, a handler's form under Settings › Inbox, the running plan's
   graph and table, and the one-row plan's graph;
+- Run performance ([#2267](https://github.com/mcbelton/proofkin/issues/2267)), opened with
+  **Performance** under **Evidence runs**: the runs' time and premium requests, largest first,
+  with the three bottlenecks flagged in plan 612's earlier run (a model that ran into the
+  hour's cap, long waits for slots, documentation on the most expensive model) and a ledger
+  that can't be read, noted; its **Per day** tab; its **Per member** tab, reached with the
+  keyboard (Enter, the arrow keys, End and Escape); its filters (a duration without its unit
+  refused in the agent's words, then plan 612's last day); and its empty state, which a route
+  of the check's own gives, as the test agent's runs have ledgers
+  ([e2e/ux/run-stats.mjs](e2e/ux/run-stats.mjs));
 - Board items, every Settings section, and each tab of the Stand-in dialog: Where it listens
   with its Add a chat, team or channel section open, and Try it with a question's result, which
   a route of the check's own gives ([e2e/ux/standin.mjs](e2e/ux/standin.mjs)), as the test
@@ -13706,7 +13918,7 @@ the file and line, and omit dependency debug information, to use less disk space
 faster. To step through code with its variables in a debugger, restore full debug information
 for one build with `cargo build --config 'profile.dev.debug=true' --config 'profile.dev.package."*".debug=true'`
 (`profile.test` for `cargo test`). To set up a Windows worker so this repository's checks run
-faster (a Defender exclusion, sccache, rust-lld), see
+faster (a Defender exclusion or a Dev Drive, sccache, rust-lld), see
 [Faster builds on a Windows worker](docs/troubleshooting.md#faster-builds-on-a-windows-worker).
 
 Every behavior Proofkin promises is written down as a **claim**, with the evidence that
@@ -13805,8 +14017,9 @@ declarations, not `const` arrows, which the loader doesn't see.
 
 ## Troubleshooting
 
-For plan steps, resumes, pull requests, workers that can't build, slow Windows builds, slow
-work and plan check messages, see [docs/troubleshooting.md](docs/troubleshooting.md). This
+For plan steps, resumes, pull requests, workers that can't build, slow builds (where a worker's
+work folders are, and the setup of a Windows worker), slow work and plan check messages, see
+[docs/troubleshooting.md](docs/troubleshooting.md). This
 table covers install, sign-in and connection errors.
 
 | Symptom | Fix |
@@ -13909,6 +14122,10 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/bridge.rs](src/llm/bridge.rs): client for the Node bridge (multiplexed JSON lines over stdio)
 - [bridge/index.mjs](bridge/index.mjs): Node bridge calling the Claude Agent SDK and Codex SDK
 - [src/setup.rs](src/setup.rs): `setup` (installs the embedded bridge) and `doctor`
+- [src/work_folders.rs](src/work_folders.rs) and [src/work_folders/](src/work_folders): where a profile's checks build and what that costs on its OS: its work folders (worktrees, clones, toolchain caches), `proofkin doctor`'s lines on them for Windows, WSL, macOS and Linux behind a trait the tests fake, and what antivirus took of the processors while the profile's checks ran (see [docs/doctor-work-folders.md](docs/doctor-work-folders.md))
+- [src/work_dir.rs](src/work_dir.rs): the work folder, where a profile's worktrees and clones live: `proofkin profile set work-dir`, `PROOFKIN_WORK_DIR`, the move and its refusals, and the check as an agent starts (see [docs/work-folder.md](docs/work-folder.md))
+- [src/work_drive.rs](src/work_drive.rs) and [src/work_drive/](src/work_drive): `proofkin setup work-drive`, which puts a profile's work folders where its builds run fast for its OS, and the gentle copy it moves them with (see [docs/work-drive.md](docs/work-drive.md))
+- [src/machine_link.rs](src/machine_link.rs): an agent in WSL and its Windows host: the host's machine ID read through WSL's interop, the guests a machine's Proofkin home confirms, and a boss counting a confirmed guest with its host (see [docs/wsl-host.md](docs/wsl-host.md))
 - [src/start.rs](src/start.rs): Get started's steps (each done or what's missing) and `proofkin start`; [src/ui/start.rs](src/ui/start.rs): its API (`/api/start`); [ui/start.js](ui/start.js): its page in the web UI (see [Web UI](#web-ui) and [docs/get-started.md](docs/get-started.md))
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256; and each topic or skill of the owner's a plan step shared with a peer, by name, size and SHA-256
 - [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's images, their thumbnails and the full-size view (see [Attachments in a message](#attachments-in-a-message)); [src/attachments.rs](src/attachments.rs) and [src/attachments/](src/attachments): the documents, knowledge topics, links and Microsoft 365 files attached to a message, read into text, cut, redacted and given to its runner as external content, and saving one as a knowledge topic; [src/ui/attach.rs](src/ui/attach.rs) and [ui/app/63-attach.js](ui/app/63-attach.js): the **+** menu and its API
@@ -13934,6 +14151,9 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/evidence.rs](src/evidence.rs): signed evidence records, owner-defined checks (run with a timeout, process tree killed) and retry prompts
 - [src/worktree.rs](src/worktree.rs): per-task git worktrees and branches, commits and patches, the unfinished work a stopped task keeps, and the work a pull request round hands on when its step moves
 - [src/runs.rs](src/runs.rs): evidence runs: verdict per claim, Markdown reports, offline signature re-verification
+- [src/run_ledger.rs](src/run_ledger.rs): a plan run's performance ledger (`runs/<id>/metrics.json`): where each step's time, tokens, premium requests and retries go, kept as the run goes (see [docs/run-ledger.md](docs/run-ledger.md))
+- [src/run_stats.rs](src/run_stats.rs): where the plan runs' time and premium requests went, read from their ledgers, per run, per day and per member: `proofkin runs stats` and `GET /api/runs/stats` (see [docs/run-ledger.md](docs/run-ledger.md#stats))
+- [src/run_bottlenecks.rs](src/run_bottlenecks.rs): each run's bottleneck flags, read from its ledger (and, for check medians, earlier ledgers), with their evidence, thresholds and the plan change each suggests, for the run stats and the plan retrospective (see [docs/run-ledger.md](docs/run-ledger.md#bottleneck-flags))
 - [src/knowledge.rs](src/knowledge.rs): the knowledge base (topics, context for prompts, troubleshooting guides); [src/knowledge/scope.rs](src/knowledge/scope.rs): the sharing scopes of topics and profile skills; [src/plan/sharing.rs](src/plan/sharing.rs): what a step's prompt takes of them to the peer that gets it, its approvals and audit lines; [src/agent/knowledge_shares.rs](src/agent/knowledge_shares.rs): those approvals, and what a peer holds of other people's knowledge for its owner (see [docs/knowledge-sharing.md](docs/knowledge-sharing.md))
 - [src/playbooks.rs](src/playbooks.rs) and [playbooks/](playbooks): bootstrap, discover, sdlc, learn, spec, design, implement-spec, implement-speckit, rehearse, brief, agent-factory, release and develop-sdlc plan templates, and the playbooks a profile saves; [src/spec_import.rs](src/spec_import.rs): Spec Kit and OpenSpec specs, and spec documents from SharePoint or OneDrive, as claims, knowledge and plans; [src/docx.rs](src/docx.rs): a Word document's text as Markdown (headings, lists, tables), read with size limits
 - [src/spec.rs](src/spec.rs) and [spec-starter/](spec-starter): the built-in spec checks (`spec:spec`, `spec:api`, `spec:ux`, `spec:trace`) and the `spec init` starter package
@@ -13974,8 +14194,9 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-timeline.md](docs/plan-timeline.md): the plan view's Timeline ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a row per step grouped by part, bars from start to end or now by status, waits apart from work, the line for now, and what the steps not started wait for
 - [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
-- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space, and how to set up a Windows worker for faster builds
+- [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space or its builds run slow, and how to set up a Windows worker for faster builds
 - [docs/housekeeping.md](docs/housekeeping.md), [src/housekeeping.rs](src/housekeeping.rs) and [src/agent/housekeeping.rs](src/agent/housekeeping.rs): what an agent's work keeps on disk (its worktrees and their build caches, its task branches, the model's session logs), what its housekeeping removes and when, what it never removes, the four limits only its owner sets, `proofkin worktrees --clean [--dry-run]`, and each peer's footprint and last cleanup on the Peers list
+- [docs/doctor-work-folders.md](docs/doctor-work-folders.md), [docs/work-folder.md](docs/work-folder.md), [docs/work-drive.md](docs/work-drive.md) and [docs/wsl-host.md](docs/wsl-host.md): where a worker's builds run ([#2268](https://github.com/mcbelton/proofkin/issues/2268)): what `proofkin doctor` says about a profile's work folders on Windows, WSL, macOS and Linux and what each problem costs; the work folder setting; `proofkin setup work-drive`, with its consent, dry run, elevation, gentle copy and the antivirus settings it never changes, and what the boss's capacity check suggests after a move; and an agent in WSL counted with its Windows host
 - [docs/avatars.md](docs/avatars.md) and [ui/avatars.js](ui/avatars.js): avatars, the corner mark that says what each agent is (the boss, another person's peer, a digital worker, a custom agent, a squad) and how the page knows, and the machine's mark beside the names of the agents on one machine
 - [docs/ci-fix-logs.md](docs/ci-fix-logs.md) and [src/pulls/ci/excerpt.rs](src/pulls/ci/excerpt.rs): what a CI-fix round shows its model of CI: the failed check's whole log, or an excerpt of its first errors, each once, and its last lines; the whole log, and the text files of the run's small artifacts ([src/pulls/ci/artifacts.rs](src/pulls/ci/artifacts.rs)), it saves for the model to search, naming the artifacts and files it skipped; that the model has no `gh` or GitHub credentials; and the fix of the claims a round makes when CI's claims gate alone failed, checked with the claims gate against the tests CI ran ([src/pulls/ci/evidence.rs](src/pulls/ci/evidence.rs), [src/pulls/claims.rs](src/pulls/claims.rs))
 - [docs/cancelled-checks.md](docs/cancelled-checks.md), [src/github/jobs.rs](src/github/jobs.rs) and [src/pulls/reruns.rs](src/pulls/reruns.rs): cancelled check runs ([#1717](https://github.com/mcbelton/proofkin/issues/1717)): the job a check run runs, directly or through a calling job; a cancelled run that another run of its job replaced counts for nothing, and one that none replaced holds the merge; the step re-runs its job once, saves the re-run on the pull request, and waits for a person, whose Retry re-runs it, if the re-run is cancelled too or GitHub refuses it

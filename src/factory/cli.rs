@@ -1735,6 +1735,7 @@ async fn evaluate(
             profile.name
         )
     })?;
+    crate::work_dir::ready(profile)?;
     let _running = store.lock_evaluation()?;
     let key = profile.identity()?;
     // The owner's agent, on this machine only: it gives the runs to its evaluation worker.

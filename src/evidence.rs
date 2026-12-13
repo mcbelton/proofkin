@@ -999,12 +999,20 @@ async fn run_check_with_output(
     match admission {
         Ok((history, slot)) => {
             progress(CheckProgress::Starting);
+            let home = slots.ok().map(|slots| slots.home.as_path());
+            // What antivirus uses while it runs, for the profile whose folder it runs in.
+            let watch = crate::work_folders::antivirus::Watch::begin(home, dir).await;
             let check = run_check_command(name, command, dir, timeout, keep, options);
             let (result, overrun) = if slot.is_none() {
                 history.watch_quick(check).await
             } else {
                 (check.await, None)
             };
+            if let Some(watch) = watch {
+                watch
+                    .end(result.cost.as_ref().and_then(|cost| cost.cpu_millis))
+                    .await;
+            }
             let waited = slot.and_then(|slot| slot.waited);
             history
                 .record(result.millis, result.exit_code.is_some(), overrun)
@@ -2310,5 +2318,42 @@ mod tests {
         );
         let _ = bystander.kill();
         let _ = bystander.wait();
+    }
+
+    /// On Windows a cancelled check's job ends every process it started, even one whose
+    /// parent already ended, which a walk of its process tree (`taskkill /T`) can't reach:
+    /// left running, it would keep the check's output pipes open, and the runtime reading them
+    /// couldn't shut down until it ended.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cancelled_check_ends_even_a_process_whose_parent_already_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, held) = (dir.path().join("started.txt"), dir.path().join("held.txt"));
+        // The inner shell starts a ping in the background, holding held.txt open, and ends.
+        let slow = "cmd /D /C start /b ping -n 60 127.0.0.1 >held.txt \
+            & echo started>started.txt & ping -n 60 127.0.0.1 >NUL";
+        let check = run_check("slow", slow, dir.path(), Duration::from_secs(120));
+        let marker = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // The check is cancelled (dropped) once its background ping has started.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                r = check => panic!("the slow check ended: {r:?}"),
+                () = marker => {}
+            }
+        })
+        .await
+        .expect("the slow check starts its background ping");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = std::fs::remove_file(&held) {
+            assert!(
+                Instant::now() < deadline,
+                "the check's background ping still holds held.txt: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

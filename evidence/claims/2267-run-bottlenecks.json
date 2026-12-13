@@ -1,0 +1,104 @@
+{
+  "claims": [
+    {
+      "id": "RUN-BOTTLENECKS-1",
+      "area": "evidence",
+      "claim": "A run's bottleneck flags (#2267) flag a step placed more than 3 times within 10 minutes, or its pull request's rounds once the pull request was open (#2266), with the members it went to in order, the moves and refusals between them, and both thresholds. The fix pins the step to the member it ended on (`@member:<folder>`, or `pr @member:<folder>`), or adds a member on another machine to its squad, or raises the machine's task budget. Three placements within 10 minutes aren't flagged, nor are four spread over more than 10 minutes, a sign-off's rounds, or an earlier run's placements of a step that the run resumes.",
+      "tests": [
+        "lib::run_bottlenecks::placed_often_flags_a_step_or_its_rounds_placed_more_than_three_times_in_ten_minutes",
+        "lib::run_bottlenecks::placed_often_is_not_flagged_for_three_placements_or_more_spread_over_ten_minutes"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-2",
+      "area": "evidence",
+      "claim": "A run whose tasks were cancelled 3 or more times by their step's timeout or a pause is flagged (#2267), with how many by each and the steps, the most cancelled first. The fix gives the steps a longer timeout= or smaller steps when timeouts cancelled most, else holds them before they start with a sign-off or a wait: line. Two such cancellations aren't flagged, and neither is the run's own cancellation.",
+      "tests": [
+        "lib::run_bottlenecks::many_cancellations_flags_three_tasks_cancelled_by_their_timeout_or_a_pause",
+        "lib::run_bottlenecks::many_cancellations_is_not_flagged_for_two_or_for_the_runs_own_cancellation"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-3",
+      "area": "evidence",
+      "claim": "A task whose model ran into the 1-hour cap on one model run (TASK_TIMEOUT) in an attempt, and went on in another attempt or ran out of attempts with it, is flagged (#2267) with its step, member, model, the attempts it used and those the cap stopped. The fix splits the step into steps whose model each finishes within the hour, or gives it one more attempt (attempts=N), up to the 5 a step may have. An attempt counts only when it ran at least 55 minutes before its model timed out: a model that timed out sooner (its provider's request timing out, or a provider without the cap) didn't run into the cap and isn't flagged. Attempts that ended otherwise, a model run within the hour, and an earlier run's task aren't flagged.",
+      "tests": [
+        "lib::run_bottlenecks::model_time_cap_flags_a_task_that_went_on_past_its_models_hour_or_ran_out_of_attempts",
+        "lib::run_bottlenecks::model_time_cap_is_not_flagged_for_attempts_that_ended_otherwise",
+        "lib::run_bottlenecks::model_time_cap_is_not_flagged_for_a_model_that_timed_out_well_within_the_hour"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-4",
+      "area": "evidence",
+      "claim": "A pull request's round that ran the folder's whole test suite (its test check, or the claims gate's claims) on its member, where a CI round shows that the pull request's CI runs the checks (#2246), is flagged (#2267) with its step, round, kind, member, model, check, runs and time. The fix runs only fmt and clippy and the tests the round changes on the worker, and leaves the suite to CI (checks: ci, verify=fmt,clippy,changed). A CI fix that ran the failing tests by name isn't flagged, nor is a round of a pull request whose CI never failed, nor a step's own checks outside its rounds.",
+      "tests": [
+        "lib::run_bottlenecks::suite_in_round_flags_a_round_that_ran_the_whole_test_check_where_ci_runs_the_checks",
+        "lib::run_bottlenecks::suite_in_round_is_not_flagged_for_failing_tests_by_name_or_without_a_ci_round"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-5",
+      "area": "evidence",
+      "claim": "A step that waited for its member (away, paused or reconnecting) longer than its grace in all, STEP_TASK_GRACE's 15 minutes (#2260), is flagged (#2267) with the member it waited for most, or none when it waited at the boss. The fix gives a model step a fallback squad (or #squad) or a shorter move-after=, without pin=strict, and tells a pull request step's plan to run the steps whose work it ships on members that stay connected. A wait within the grace isn't flagged, and an earlier run's waits count in that run only. An availability step that waits for its peer to finish its work before it changes it (offline when idle) isn't waiting for an away member: its ledger counts that time as other, not member waits, and it isn't flagged.",
+      "tests": [
+        "lib::run_bottlenecks::member_wait_flags_a_step_that_waited_for_its_member_past_its_grace",
+        "lib::run_bottlenecks::member_wait_is_not_flagged_within_the_grace",
+        "lib::run_ledger::an_availability_steps_wait_for_its_peer_to_go_idle_is_not_a_member_wait"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-6",
+      "area": "evidence",
+      "claim": "A run whose steps waited 30 minutes or more in all for free slots or hourly limits is flagged (#2267) with where they waited, longest first: each member, and the boss before a member had a free slot. The fix adds capacity where they waited longest: that member's machine task budget or hourly limit for this boss, or another member on another machine, or more members in the squads when they waited at the boss. Waits under 30 minutes in all aren't flagged, and an earlier run's waits count in that run only.",
+      "tests": [
+        "lib::run_bottlenecks::slot_waits_flags_long_waits_for_free_slots_and_where_capacity_would_help_most",
+        "lib::run_bottlenecks::slot_waits_is_not_flagged_under_half_an_hour"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-7",
+      "area": "evidence",
+      "claim": "A check that took more than 2 times its member's median for it, and at least 5 minutes more, is flagged (#2267), in a step or in a pull request's round, with the median and how many runs it is of. The median is of the member's last 5 passing runs of the check in other runs' ledgers that started in the 14 days before the run, and needs at least 3 of them. A check within either threshold isn't flagged, nor is one without such a median: fewer earlier runs on that member, runs older than 14 days, runs after the run started, or the run's own runs of it. The run stats read the ledgers these medians need even when they were last written before --since, so a run's flags don't depend on the time the stats look back to.",
+      "tests": [
+        "lib::run_bottlenecks::slow_check_flags_a_check_over_twice_its_members_median_of_earlier_runs",
+        "lib::run_bottlenecks::slow_check_is_not_flagged_near_its_median_or_without_enough_earlier_runs",
+        "lib::run_stats::a_runs_bottlenecks_show_in_its_stats_whatever_time_they_look_back_to"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-8",
+      "area": "evidence",
+      "claim": "A model step that changed only documentation on the run's most expensive model is flagged (#2267): the model whose tasks report the most premium requests per attempt in the run, when that is more than a standard model's 1. The flag names its member, model, files changed and premium requests, and the fix names a cheaper model, the cheapest the run used, else model=claude-sonnet-5.5. A docs-only step on a cheaper model isn't flagged, nor is a step on that model that changed code, a run whose most expensive model costs 1 per attempt, or a run whose tasks report no premium requests.",
+      "tests": [
+        "lib::run_bottlenecks::docs_on_costly_model_flags_a_docs_only_step_on_the_runs_most_expensive_model",
+        "lib::run_bottlenecks::docs_on_costly_model_is_not_flagged_for_code_a_cheaper_model_or_a_standard_rate"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-9",
+      "area": "web UI",
+      "claim": "proofkin runs stats prints each run's bottleneck flags under it, each with what it found and its fix. --json and GET /api/runs/stats give them in runs[].bottlenecks, each with its kind (flag), evidence, says and fix, the same in both (#2267).",
+      "tests": [
+        "lib::run_stats::a_runs_bottlenecks_show_in_its_stats_whatever_time_they_look_back_to",
+        "ui::runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-10",
+      "area": "evidence",
+      "claim": "A plan run's retrospective gets its bottleneck flags from its ledger as facts (bottlenecks; null for a run without a ledger), each with its evidence, says and fix, and its model is asked to learn plan conventions from them: step size, attempts and the model for each kind of step (#2267). The facts hold no prompt or output.",
+      "tests": [
+        "lib::retro::the_retro_gets_the_runs_bottleneck_flags_as_facts"
+      ]
+    },
+    {
+      "id": "RUN-BOTTLENECKS-11",
+      "area": "security",
+      "claim": "A malformed ledger's figures, however large (times of u64::MAX milliseconds), are flagged as any others are and said in words as the longest time the stats say, without overflowing, so such a ledger fails neither the run stats, the API nor the retrospective that read its flags (#2267).",
+      "tests": [
+        "lib::run_bottlenecks::a_malformed_ledgers_largest_figures_are_flagged_without_overflowing"
+      ]
+    }
+  ]
+}
