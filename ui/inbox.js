@@ -623,7 +623,7 @@ function inboxFollowNode(f, view = "panel") {
     ...when,
   ].join(" · ");
   const failed = f.failures ? `${f.failures === 1 ? "Its last look" : `Its last ${f.failures} looks`} failed: ${f.missed ?? ""}` : "";
-  const listens = following && f.listening && !f.listening.on && f.listening.why ? `It looks instead of listening: ${f.listening.why}` : "";
+  const listens = following ? f.looks_instead ?? "" : "";
   // On its handler's card, the handler goes without saying.
   const what = view === "panel" ? `${f.handler} follows ${f.what} until ${f.until_shown}` : `${inboxCapital(f.what)}, until ${f.until_shown}`;
   const button = (name, text, attrs) => el("button", {

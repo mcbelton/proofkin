@@ -40,6 +40,13 @@ The folder's agent does what it does on GitHub:
   (`az repos pr update --draft false`). Its maintenance comments are threads closed at once, so
   they leave nothing to resolve.
 
+A pull request's ID is unique in its organization only. Wherever Proofkin reads a pull request
+with `az repos pr show` (pull request steps, and the Inbox's reviews, approvals and follows), it
+checks that the pull request is in the organization, project and repository it expects, not by
+the repository's name alone, so another project's repository of the same name can't be
+mistaken for it. A pull request in another one, or whose project Azure DevOps doesn't report,
+is refused, saying where it is instead.
+
 The titles, descriptions and comments Proofkin writes reach az in files (`--title=@<file>`,
 `--in-file`), never on its command line.
 

@@ -378,14 +378,8 @@ impl AzureRepos {
                 self.repo.slug
             );
         }
-        if pr["repository"]["name"]
-            .as_str()
-            .is_some_and(|name| !name.eq_ignore_ascii_case(&self.azure.repository))
-        {
-            bail!(
-                "pull request {number} isn't in {}: it is in another repository",
-                self.repo.slug
-            );
+        if let Err(why) = self.azure.holds_pull_request(&pr) {
+            bail!("pull request {number} isn't in {}: {why}", self.repo.slug);
         }
         Ok(pr)
     }

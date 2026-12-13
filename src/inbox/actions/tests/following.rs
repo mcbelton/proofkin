@@ -902,3 +902,191 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
     assert!(!listener.listening(&done.id));
     assert_eq!(model.prompts().len(), 2);
 }
+
+/// Alice's review handler, following until a pull request merges, and her requests to review
+/// widgets' pull requests `numbers`, each run once: what the fake gh serves of widgets, its
+/// open pull requests `numbers` and its forward's `webhooks`, then the requests' follows.
+async fn widgets_followed(acts: &Acts, numbers: &[u64], webhooks: Value) -> Vec<Followed> {
+    let alice = &acts.alice;
+    alice.connect(WIDGETS, octo());
+    let pulls: serde_json::Map<String, Value> = numbers
+        .iter()
+        .map(|&number| {
+            let pull = json!({ "head": head(number, false), "state": "open", "merged": false });
+            (format!("contoso-labs/widgets#{number}"), pull)
+        })
+        .collect();
+    github(
+        alice,
+        json!({
+            "repos": { "contoso-labs/widgets": { "private": true } },
+            "pulls": pulls,
+            "webhooks": { "contoso-labs/widgets": webhooks },
+        }),
+    );
+    let bounds = bounded(Until::PullRequestMerged, 10, 72, 5);
+    let review = following("review", ActionKind::Review, Policy::Practice, bounds);
+    handlers::add(&alice.profile, review, &[]).unwrap();
+    let requests: Vec<String> = numbers
+        .iter()
+        .map(|&number| {
+            let asked = notified(WIDGETS, number, NOW + number);
+            alice.ask(asked, Verdict::Act, Some("review"), Some(WIDGETS))
+        })
+        .collect();
+    let proposed = json!([propose("review", "T1", None, "It needs a test.")]);
+    let model = Model::new(
+        numbers
+            .iter()
+            .map(|_| proposing(proposed.clone()))
+            .collect(),
+    );
+    let looked = acts.look(&model).await;
+    assert_eq!(looked.followed, numbers.len(), "{looked:?}");
+    requests
+        .iter()
+        .map(|id| follow_of(&alice.profile, id))
+        .collect()
+}
+
+/// The follow `id` of `profile`, as kept.
+fn kept(profile: &Profile, id: &str) -> Followed {
+    Follows::load(profile).unwrap().get(id).unwrap().clone()
+}
+
+/// How many times the fake gh ran `gh webhook forward`.
+fn forwards(alice: &Alice) -> usize {
+    let forward = |args: &Vec<String>| args.first().is_some_and(|first| first == "webhook");
+    gh_log(alice)
+        .iter()
+        .filter(|(args, _)| forward(args))
+        .count()
+}
+
+/// FWD-1 (#2384): GitHub may let a repository have only one webhook forward, so the follows of
+/// one repository's pull requests share one `gh webhook forward`, which counts them: both
+/// subscribe through it and read their pull requests, and an event it prints wakes only the
+/// follow it is about. Once one stops, the other listens on through it, with no new forward;
+/// once the last stops, it ends.
+#[tokio::test]
+async fn two_follows_on_one_repository_share_one_webhook_forward_until_the_last_stops() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let submitted = json!({
+        "action": "submitted",
+        "review": { "state": "commented", "user": { "login": "ben" } },
+        "pull_request": { "number": 13 },
+    });
+    let webhooks = json!([{ "after": "reviewed", "events": [submitted], "stay": true }]);
+    let followed = widgets_followed(&acts, &[12, 13], webhooks).await;
+    let (first, second) = (followed[0].id.clone(), followed[1].id.clone());
+    let pulls = || {
+        let pull =
+            |number: u64| reads(alice, &format!("repos/contoso-labs/widgets/pulls/{number}"));
+        (pull(12), pull(13))
+    };
+    let shared = |id: &str| {
+        let listening = kept(&alice.profile, id).listening.unwrap();
+        (listening.on, listening.connects, listening.shared)
+    };
+    let model = Model::new(Vec::new());
+
+    // Both subscribe through one forward, which counts them both, and read their pull requests.
+    let mut listener = listener();
+    alice.at(NOW + 2 * MINUTE);
+    let watched = follow(&acts, &model, &mut listener).await;
+    assert_eq!(watched.looks, 2, "{watched:?}");
+    assert_eq!(forwards(alice), 1);
+    assert_eq!(pulls(), (1, 1));
+    assert_eq!(
+        (shared(&first), shared(&second)),
+        ((true, 1, 2), (true, 1, 2))
+    );
+
+    // A review of pull request 13 comes: only its follow reads its pull request again.
+    signal(alice, "reviewed");
+    let mut heard = Watched::default();
+    for _ in 0..400 {
+        heard = follow(&acts, &model, &mut listener).await;
+        if heard.looks > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(heard.looks, 1, "{heard:?}");
+    assert_eq!(pulls(), (1, 2));
+
+    // The first stops: the other listens on through the same forward, which counts it alone.
+    follows::stop(&alice.profile, &first, NOW + 3 * MINUTE).unwrap();
+    alice.at(NOW + 3 * MINUTE);
+    let watched = follow(&acts, &model, &mut listener).await;
+    assert_eq!(watched, Watched::default());
+    assert_eq!(forwards(alice), 1);
+    assert!(!listener.listening(&first));
+    assert!(listener.listening(&second));
+    assert_eq!(shared(&second), (true, 1, 1));
+
+    // The last stops: the forward ends with it.
+    follows::stop(&alice.profile, &second, NOW + 4 * MINUTE).unwrap();
+    alice.at(NOW + 4 * MINUTE);
+    let watched = follow(&acts, &model, &mut listener).await;
+    assert_eq!(watched, Watched::default());
+    assert!(listener.state(&second).is_none());
+    assert_eq!(forwards(alice), 1);
+    assert!(model.prompts().is_empty());
+}
+
+/// FWD-2 (#2384): a follow whose forward can't run falls back to looking, and says so and why:
+/// gh without its webhook extension ends `gh webhook forward` at once, so the follow looks
+/// every 10 minutes instead, and the web UI's API (its card) and `proofkin inbox action follows
+/// list` say that it does, and that gh has no webhook extension. Once it didn't connect three
+/// times in a row, they say it tries again in a day.
+#[tokio::test]
+async fn a_follow_whose_forward_fails_says_it_looks_instead_and_why() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    widgets_followed(&acts, &[12], json!([{ "fail": true }])).await;
+    let model = Model::new(Vec::new());
+    let mut listener = listener();
+    let dropped = |_: &Watched, follow: &Followed| {
+        follow
+            .listening
+            .as_ref()
+            .is_some_and(|listening| !listening.on)
+    };
+    let no_extension = "gh has no webhook extension (gh extension install cli/gh-webhook)";
+    let instead = |why: &str| {
+        format!(
+            "It looks every 10 minutes instead of listening to its pull request's events: {why}"
+        )
+    };
+
+    // It subscribes, and gh ends at once: it looks instead, and says why.
+    alice.at(NOW + 2 * MINUTE);
+    until(&acts, &model, &mut listener, dropped).await;
+    let fell_back = the_follow(&alice.profile);
+    let said = instead(no_extension);
+    assert_eq!(fell_back.looks_instead().as_deref(), Some(said.as_str()));
+    let json = crate::inbox::view::follow_json(&fell_back);
+    assert_eq!(json["looks_instead"], json!(said));
+    let listed = crate::inbox::view::describe_follow(&fell_back, NOW, &chrono::Utc);
+    assert!(listed.contains(&format!("listening  {said}\n")), "{listed}");
+
+    // It subscribes again a minute later, then five, and gh ends each time: it tries again in
+    // a day.
+    for at in [NOW + 3 * MINUTE, NOW + 8 * MINUTE] {
+        alice.at(at);
+        let listened = |_: &Watched, follow: &Followed| !dropped(&Watched::default(), follow);
+        until(&acts, &model, &mut listener, listened).await;
+        until(&acts, &model, &mut listener, dropped).await;
+    }
+    assert_eq!(forwards(alice), 3);
+    let in_a_day = format!(
+        "{no_extension}; it didn't connect {} times in a row, so it tries again in a day",
+        follows::listen::MAX_TRIES
+    );
+    let said = instead(&in_a_day);
+    let json = crate::inbox::view::follow_json(&the_follow(&alice.profile));
+    assert_eq!(json["looks_instead"], json!(said));
+    assert!(model.prompts().is_empty());
+}

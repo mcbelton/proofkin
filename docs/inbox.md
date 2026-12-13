@@ -694,7 +694,7 @@ Every handler, and every action it takes, keeps the stand-in's rules
 | `comment` | Comments on a GitHub issue or an Azure Boards work item the request names | Deletes the comment |
 | `review` | Comments on a pull request the request names, in a thread of its own: a review on GitHub, a thread to resolve on Azure Repos | Deletes its comment on Azure Repos. GitHub keeps a review once it is posted |
 | `approve` | Approves a pull request the request names, at the head commit its host reported when the change was drafted: an APPROVE review on GitHub, or the account's vote with a comment on Azure Repos (see [Approvals](#approvals)) | Withdraws it: dismisses the review on GitHub (which needs the permission to dismiss reviews there), or resets the vote and deletes the comment on Azure Repos |
-| `plan` | Drafts a plan with your model for the repository triage named, or for an issue or a work item the request names, and starts it on your peers, as Run plan does. The agent's web UI drafts and starts it, so it must be running. The plan works in that repository alone, as the members that may run its steps report their folders: one that works in another repository too, or in a folder no member reports, isn't drafted, and isn't started, even signed off after an edit. The assigned-work handler's plans also run only on the members you allow, with a pull request step, and reply on their issue or work item once they start ([Its plans](#its-plans)) | None: stop the plan from its card |
+| `plan` | Drafts a plan with your model for the repository triage named, or for an issue or a work item the request names, and starts it on your peers, as Run plan does. The agent's web UI drafts and starts it, so it must be running. The plan works in that repository alone, as the members that may run its steps report their folders: one that works in another repository too, or in a folder no member reports, isn't drafted, and isn't started, even signed off after an edit. The drafter's goal is in Proofkin's own words; what the handler's model asked the plan to do, which can repeat the request, reaches the drafter only quoted as external content, as a request to weigh that never adds steps, repositories or permissions you didn't ask for. The plan's description ends with a **From the Inbox** part that says where it came from. The assigned-work handler's plans also run only on the members you allow, with a pull request step, and reply on their issue or work item once they start ([Its plans](#its-plans)) | None: stop the plan from its card |
 | `file` | Files an issue in the repository triage named on GitHub, or a work item of its project's backlog type in Azure Boards, with the title and text its model wrote, or as you edited them | Closes the issue as not planned (GitHub doesn't delete issues), or deletes the work item to the project's recycle bin |
 
 ### Undo
@@ -738,7 +738,8 @@ it started: a follow setting you change counts for the follows it starts next.
   sign-in for mail and Teams. It reads facts only:
   - a pull request's state, head and base, whether it is a draft, approved or has changes
     requested, how many reviews others submitted, whether it conflicts, and on GitHub and
-    GHE.com how its head's checks went;
+    GHE.com how its head's checks went (on Azure Repos, only a pull request in the follow's
+    organization, project and repository counts, as in every Azure Repos pull request check);
   - an issue's state and why it was closed, or a work item's state and its category;
   - whether you answered a mail or Teams thread, and how many replies others wrote.
 
@@ -753,12 +754,19 @@ it started: a follow setting you change counts for the follows it starts next.
   state or head changed, a check suite completed, or its base branch moved (which can make it
   conflict) wakes the follow, which reads the pull request again. What an event says is never
   kept nor given to a model.
+  - A repository has one forward, which all its follows share: GitHub may allow only one at a
+    time. It counts the follows that use it, and stops when the last of them ends or is
+    stopped. An event wakes only the follows it is about.
   - The subscription is renewed every 24 hours. When it ends, it connects again a minute
-    later, and if it ends again soon, five minutes later. After each connect, the follow
-    reads the pull request again, for what it missed.
-  - When it can't connect 3 times in a row (gh has no webhook extension, or the account can't
-    manage the repository's webhooks), the follow looks every so often instead, as on GHE.com
-    and Azure Repos, and tries again a day later.
+    later, and if it ends again soon, five minutes later. After each connect, its follows
+    read their pull requests again, for what they missed.
+  - While it doesn't run, its follows look every so often instead, as on GHE.com and Azure
+    Repos. A follow's card, `proofkin inbox action follows list` and the API (`looks_instead`)
+    say so and why: *It looks every 10 minutes instead of listening to its pull request's
+    events: gh has no webhook extension (gh extension install cli/gh-webhook)*. Other reasons
+    are gh not installed, the account unable to manage the repository's webhooks, or gh's own
+    last words when the forward ended.
+  - When it can't connect 3 times in a row, it tries again a day later, and says so.
 - **For and max runs** (`for_hours`: 1 hour to 14 days, 3 days by default; `max_runs`: 1 to
   100, 10 by default). Past its deadline, or at a change once it has made all its runs, the
   follow stops and hands the request over to you:
@@ -861,7 +869,11 @@ proofkin inbox action add pr-review --builtin pr-review --profile alice
   says the kind covers. The pull requests are those its items link to:
   `https://github.com/<owner>/<repo>/pull/<n>`, and on Azure Repos
   `https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>`, or the same on
-  `https://<org>.visualstudio.com/`.
+  `https://<org>.visualstudio.com/`. A pull request ID is unique in its organization only, so
+  on Azure Repos the handler reads the pull request and checks that it is in the repository
+  its link names, by organization, project and repository, not by the repository's name alone:
+  another project's repository of the same name holds other pull requests. One that isn't, or
+  whose project Azure DevOps doesn't report, is refused, with where it is instead.
 - **It starts in practice**: every thread, approval and reply it would make is drafted for you
   to grade, and nothing is posted, until you take it live (**Live** in its form, or
   `proofkin inbox action set pr-review --mode live`). **Its actions**, once it is live: `reply`

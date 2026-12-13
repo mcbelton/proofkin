@@ -9,13 +9,20 @@
 //! which can make it conflict. What an event says is never kept nor given to a model: it only
 //! wakes the follow.
 //!
+//! A repository has one subscription, which all its follows share (#2384): GitHub may let a
+//! repository have only one forward at a time. It counts the follows that use it, and ends
+//! once the last of them stops listening. Each event it prints wakes each of those follows it is
+//! about.
+//!
 //! A subscription is renewed every 24 hours ([`RENEW_SECS`]), and one that ends is connected
-//! again, after a minute and then five; after each connect, the follow reads the pull request
-//! again, for what it may have missed meanwhile. One that can't connect ([`MAX_TRIES`] times in
-//! a row: gh has no webhook extension, the account may not manage the repository's webhooks)
-//! looks every so often instead, as on GHE.com and Azure Repos, and tries again a day later.
+//! again, after a minute and then five; after each connect, its follows read their pull
+//! requests again, for what they may have missed meanwhile. While it doesn't run, its follows
+//! look every so often instead, as on GHE.com and Azure Repos, and say why (see
+//! [`super::Followed::looks_instead`]). One that can't connect ([`MAX_TRIES`] times in a row:
+//! gh isn't installed or has no webhook extension, the account may not manage the repository's
+//! webhooks) tries again a day later.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -45,16 +52,23 @@ const MAX_EVENT_BYTES: usize = 1 << 20;
 const MAX_WHY_CHARS: usize = 300;
 /// Why a follow reads its pull request after it subscribed again once its subscription ended.
 const RECONNECTED: &str = "it subscribed again after its subscription ended";
+/// Why a follow reads its pull request once it subscribed to its events.
+const SUBSCRIBED: &str = "it subscribed to the pull request's events";
+/// What gh says when it has no webhook extension.
+const NO_EXTENSION: &str = "unknown command \"webhook\"";
 
 /// The subscriptions of the follows that listen, while the agent runs.
 pub struct Listener {
     /// Told when an event comes, so the agent looks sooner.
     wake: Arc<Notify>,
+    /// Each repository's subscription, by the repository (`host/slug`, in lowercase).
     subs: HashMap<String, Sub>,
 }
 
-/// A follow's subscription.
+/// A repository's subscription, which its follows share.
 struct Sub {
+    /// The follows that use it, by ID: it ends once there are none.
+    follows: BTreeSet<String>,
     /// The `gh webhook forward` that runs it: killed when dropped.
     child: Option<Child>,
     heard: mpsc::UnboundedReceiver<Heard>,
@@ -73,6 +87,10 @@ struct Sub {
     /// Why it doesn't run.
     why: Option<String>,
 }
+
+/// A repository's follows that listen, as one sync finds them: the repository as the first of
+/// them names it, and each follow with its pull request's number.
+type Users<'a> = (&'a str, Vec<(&'a Followed, u64)>);
 
 /// What a subscription's reader tells the listener.
 enum Heard {
@@ -200,27 +218,33 @@ impl Listener {
         }
     }
 
-    /// Whether follow `id` listens now: its subscription runs.
+    /// The subscription follow `id` uses, if any.
+    fn of(&self, id: &str) -> Option<&Sub> {
+        self.subs.values().find(|sub| sub.follows.contains(id))
+    }
+
+    /// Whether follow `id` listens now: its repository's subscription runs.
     pub fn listening(&self, id: &str) -> bool {
-        self.subs.get(id).is_some_and(|sub| sub.open)
+        self.of(id).is_some_and(|sub| sub.open)
     }
 
     /// Whether follow `id` listens, as it is kept with the follow.
     pub fn state(&self, id: &str) -> Option<Listening> {
-        let sub = self.subs.get(id)?;
+        let sub = self.of(id)?;
         Some(Listening {
             on: sub.open,
             since: (sub.connects > 0).then_some(sub.since),
             connects: sub.connects,
+            shared: u32::try_from(sub.follows.len()).unwrap_or(u32::MAX),
             why: if sub.open { None } else { sub.why.clone() },
         })
     }
 
-    /// Subscribes the follows of `follows` that listen to their pull requests' events, through
-    /// `gh` with each repository's account (read with `az` and `store` as an action reads it),
-    /// renews each subscription a day old, connects again one that ended, and ends those of
-    /// follows that don't listen any more, at `now`; returns the follows to read now, each with
-    /// why: an event about its pull request, or a connect.
+    /// Subscribes the follows of `follows` that listen to their pull requests' events, one
+    /// subscription per repository, through `gh` with each repository's account (read with `az`
+    /// and `store` as an action reads it), renews each subscription a day old, connects again
+    /// one that ended, and ends those no follow listens with any more, at `now`; returns the
+    /// follows to read now, each with why: an event about its pull request, or a connect.
     pub async fn sync(
         &mut self,
         profile: &Profile,
@@ -228,39 +252,52 @@ impl Listener {
         follows: &[&Followed],
         now: u64,
     ) -> BTreeMap<String, Vec<&'static str>> {
-        let listening: Vec<&Followed> = follows
-            .iter()
-            .copied()
-            .filter(|follow| follow.following() && follow.thing.listens())
-            .collect();
-        self.subs
-            .retain(|id, _| listening.iter().any(|follow| follow.id == *id));
-        let mut wakes: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
-        for follow in listening {
+        let mut repos: BTreeMap<String, Users> = BTreeMap::new();
+        for follow in follows {
+            if !follow.following() || !follow.thing.listens() {
+                continue;
+            }
             let Thing::PullRequest { repo, number } = &follow.thing else {
                 continue;
             };
-            let mut woke = |why: &'static str| {
-                let whys = wakes.entry(follow.id.clone()).or_default();
-                if !whys.contains(&why) {
-                    whys.push(why);
-                }
-            };
-            let Some(sub) = self.subs.get_mut(&follow.id) else {
-                let sub = self
+            let (_, users) = repos
+                .entry(repo.to_ascii_lowercase())
+                .or_insert_with(|| (repo.as_str(), Vec::new()));
+            users.push((follow, *number));
+        }
+        self.subs.retain(|key, _| repos.contains_key(key));
+        let mut wakes: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+        let mut woke = |id: &str, why: &'static str| {
+            let whys = wakes.entry(id.to_owned()).or_default();
+            if !whys.contains(&why) {
+                whys.push(why);
+            }
+        };
+        for (key, (repo, users)) in repos {
+            let ids: BTreeSet<String> = users.iter().map(|(f, _)| f.id.clone()).collect();
+            let Some(sub) = self.subs.get_mut(&key) else {
+                let mut sub = self
                     .connect(profile, (gh, az, store), repo, now, None)
                     .await;
                 if sub.open {
-                    woke("it subscribed to the pull request's events");
+                    ids.iter().for_each(|id| woke(id, SUBSCRIBED));
                 }
-                self.subs.insert(follow.id.clone(), sub);
+                sub.follows = ids;
+                self.subs.insert(key, sub);
                 continue;
             };
+            if sub.open {
+                ids.difference(&sub.follows)
+                    .for_each(|id| woke(id, SUBSCRIBED));
+            }
+            sub.follows = ids;
             while let Ok(heard) = sub.heard.try_recv() {
                 match heard {
                     Heard::Event(event) => {
-                        if let Some(why) = event.about(*number, follow.seen.as_ref()) {
-                            woke(why);
+                        for (follow, number) in &users {
+                            if let Some(why) = event.about(*number, follow.seen.as_ref()) {
+                                woke(&follow.id, why);
+                            }
                         }
                     }
                     Heard::Ended(why) if sub.open => {
@@ -284,8 +321,8 @@ impl Listener {
                 sub.off_until = Some(now + RENEW_SECS);
                 let why = sub.why.take().unwrap_or_default();
                 sub.why = Some(format!(
-                    "its subscription to the pull request's events didn't connect {MAX_TRIES} \
-                     times ({why}), so it looks every so often instead, and tries again in a day"
+                    "{why}; it didn't connect {MAX_TRIES} times in a row, so it tries again in \
+                     a day"
                 ));
                 None
             } else {
@@ -294,18 +331,19 @@ impl Listener {
             let Some(why) = why else {
                 continue;
             };
-            let mut old = self.subs.remove(&follow.id).expect("it has a subscription");
+            let mut old = self.subs.remove(&key).expect("it has a subscription");
             old.child = None;
             if why != RECONNECTED {
                 old.tries = 0;
             }
-            let sub = self
+            let mut sub = self
                 .connect(profile, (gh, az, store), repo, now, Some(&old))
                 .await;
             if sub.open {
-                woke(why);
+                old.follows.iter().for_each(|id| woke(id, why));
             }
-            self.subs.insert(follow.id.clone(), sub);
+            sub.follows = old.follows;
+            self.subs.insert(key, sub);
         }
         wakes
     }
@@ -322,6 +360,7 @@ impl Listener {
     ) -> Sub {
         let (tx, heard) = mpsc::unbounded_channel();
         let mut sub = Sub {
+            follows: BTreeSet::new(),
             child: None,
             heard,
             open: false,
@@ -333,7 +372,12 @@ impl Listener {
             why: None,
         };
         let spawned = match Repository::reached(profile, gh, az, store, repo).await {
-            Ok(repository) => spawn(gh, &repository).map_err(|e| format!("{e:#}")),
+            Ok(repository) => spawn(gh, &repository).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    "gh isn't installed, so gh webhook forward can't run".to_owned()
+                }
+                _ => format!("gh webhook forward didn't start: {e}"),
+            }),
             Err(why) => Err(why),
         };
         match spawned {
@@ -409,20 +453,24 @@ async fn hear(
         }
     };
     let err = async {
-        let mut last = None;
+        let (mut last, mut no_extension) = (None, false);
         if let Some(stderr) = stderr {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let line = line.trim();
+                no_extension |= line.contains(NO_EXTENSION);
                 if !line.is_empty() {
                     last = Some(line.to_owned());
                 }
             }
         }
-        last
+        (last, no_extension)
     };
-    let ((), last) = tokio::join!(out, err);
+    let ((), (last, no_extension)) = tokio::join!(out, err);
     let why = match last {
+        _ if no_extension => {
+            "gh has no webhook extension (gh extension install cli/gh-webhook)".to_owned()
+        }
         Some(said) => {
             let said = crate::redact::redact(&said).0;
             format!("gh webhook forward ended: {}", crate::runs::one_line(&said))

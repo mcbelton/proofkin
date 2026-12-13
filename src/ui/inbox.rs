@@ -719,10 +719,12 @@ pub(super) async fn set_assigned_work(
 
 /// The plans of the owner's Inbox handlers, which this agent's web UI drafts and starts while
 /// it runs (see [`Planner`]): drafted by the profile's own model as Plan › Draft drafts one,
-/// and started as Run plan starts one, from the Inbox. An issue or a work item a handler read
-/// already goes to the drafter as it read it, as data, and isn't read again. The repositories a
-/// plan works in are those its folders are in, as the members that may run its steps report
-/// them, as the plan check reads them.
+/// for a request in the Inbox, so what the handler's model asked for reaches the drafter only
+/// as quoted external content and the plan's description says it came from the Inbox (see
+/// [`crate::plan_draft::FromInbox`]), and started as Run plan starts one, from the Inbox. An
+/// issue or a work item a handler read already goes to the drafter as it read it, as data, and
+/// isn't read again. The repositories a plan works in are those its folders are in, as the
+/// members that may run its steps report them, as the plan check reads them.
 struct Plans(Weak<Shared>);
 
 /// Why a plan isn't drafted or started once the web UI stopped.
@@ -733,13 +735,17 @@ impl Planner for Plans {
     async fn draft(
         &self,
         goal: &str,
+        asked: Option<&str>,
         issue: Option<&str>,
         read: Option<&ItemText>,
     ) -> Result<String, String> {
         let s = self.0.upgrade().ok_or(STOPPED)?;
-        let ask: crate::plan_draft::Ask =
+        let mut ask: crate::plan_draft::Ask =
             serde_json::from_value(json!({ "goal": goal, "issue": issue }))
                 .map_err(|e| format!("{e}"))?;
+        ask.inbox = Some(crate::plan_draft::FromInbox {
+            asked: asked.unwrap_or_default().to_owned(),
+        });
         let by = format!("{} (from the Inbox)", super::factory::owner(&s));
         let read = read.map(|read| crate::tracker::IssueForDraft {
             text: read.text.clone(),

@@ -188,6 +188,18 @@ const kept = (changed, n) => {
   assert.equal(chip(ended), "Done");
   assert.deepEqual(lines(ended), ["2 of 10 runs · 4 looks · ended at 3000", "What it waited for came.", "What showed it: approved: yes."]);
   assert.deepEqual(buttons(ended), [], "an ended follow can't be stopped or extended");
+  // FWD-2 (#2384): one that falls back to looking says so and why, in the agent's words; one
+  // that listens says that instead of when it looks next.
+  const followNode = vm.runInContext("inboxFollowNode", sandbox);
+  const noExtension = "gh has no webhook extension (gh extension install cli/gh-webhook)";
+  const instead = `It looks every 15 minutes instead of listening to its pull request's events: ${noExtension}`;
+  const fellBack = followNode({ ...follow, listening: { on: false, connects: 1, shared: 1, why: noExtension }, looks_instead: instead });
+  assert.deepEqual(lines(fellBack), [
+    "1 of 10 runs · 3 looks · looks next at 5000 · last looked at 4000 · stops by at 2000000",
+    `${instead}.`,
+  ]);
+  const listens = followNode({ ...follow, listening: { on: true, since: 1, connects: 1, shared: 2 }, looks_instead: null });
+  assert.deepEqual(lines(listens), ["1 of 10 runs · 3 looks · listens to its events · last looked at 4000 · stops by at 2000000"]);
 
   // ---------- its runs ----------
   // A run: its handler, when it ran and how it ended, its summary and why, its model and calls,
