@@ -20,6 +20,10 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
 - A step that only changes docs (Markdown in `docs/`, `README.md` and other `.md` files) runs
   with `model=claude-sonnet-5.5`. Steps that change code, the web UI or tests, and review steps,
   keep the default model: each claude-opus-5.5 run costs 15 premium requests.
+- This repository has no CHANGELOG.md, and no step adds one: release notes are written from the
+  merged pull requests and their issues (`proofkin release notes`). A docs step changes `README.md`
+  and the pages in `docs/`. (`shared:` still names CHANGELOG.md so that plans drafted before this
+  rule don't wait on each other.)
 - Each step is sized to finish within about an hour of the model's time: one Copilot run stops
   after an hour and goes on in another attempt, which costs again. Split a large change into
   steps by area or by part, and give a step that may still run longer `attempts=3`.
@@ -32,6 +36,6 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   pull requests run as separate chains side by side, each with its own pull request. Within
   one pull request the steps stay a chain, since `apply=` takes one step, until #2309 lets a
   step apply several.
-- An overlap only in shared files (`shared:`: README.md, CHANGELOG.md, the docs in `docs/`, and
+- An overlap only in shared files (`shared:`: README.md, the docs in `docs/`, and
   `tests/settings.test.cjs`, whose dialog list every web UI change adds to) holds no plan: updating
   a pull request's branch resolves conflicts there, so plans don't wait hours for each other's docs.
