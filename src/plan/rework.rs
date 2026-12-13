@@ -127,16 +127,17 @@ pub(super) fn rework_progress(rework: &Rework) -> String {
 }
 
 /// The step whose work `step` applied (`apply=`), if `step` made no work of its own (a
-/// review): its patch is that step's, or it has none.
+/// review): its patch is that step's, or it has none. A fan-in, which joins the work of
+/// several (#2309), has work of its own.
 pub(crate) fn applied_only<'a>(
     plan: &'a Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
 ) -> Option<&'a Step> {
-    let source = plan
-        .steps
-        .iter()
-        .find(|s| Some(&s.id) == step.apply.as_ref())?;
+    let [applied] = step.apply.as_slice() else {
+        return None;
+    };
+    let source = plan.steps.iter().find(|s| &s.id == applied)?;
     let (
         Some(StepState::Done { patch: own, .. }),
         Some(StepState::Done {

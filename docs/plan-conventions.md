@@ -71,25 +71,45 @@ tool. A step follows the conventions of the repository its folder is linked to. 
 repository its peer (or each connected member of its squad) reports for the folder, or else
 the linked repository with the folder's name.
 
-The boss brings each of these clones up to its repository's latest commit before it reads
-them, as a task's agent does before a task starts, so a draft follows the conventions the
-repository has now, with no `repo sync`. Before a draft it updates the clone of every linked
-repository; before the plan check, the clone of each repository the plan's folders use; and
-while it runs, every linked clone every 10 minutes. An update reuses a fetch from the last
-minute, so a plan checked as you type doesn't fetch each time. A clone on Azure Repos is
-updated with the account its repository was connected with, as a task's is.
+Before it drafts, the boss fetches each of these clones, as a task's agent does before a task
+starts, and the drafter reads the file as the repository's default branch has it on origin
+(`origin/main`), at the commit the fetch brought: not from the clone's working copy, which
+may be behind, have local changes or have another branch checked out
+([#2277](https://github.com/mcbelton/proofkin/issues/2277)). So a draft follows the
+conventions the repository has now, with no `repo sync`. The draft's first lines name the
+commit it read, one line for each repository whose conventions it read:
+
+```text
+// Drafted by copilot (claude-opus-5.5): Export the orders as CSV
+// Drafted with the plan conventions of acme/shop at 1a2b3c4 (origin/main)
+```
+
+If the fetch fails, the line names the commit `origin/main` was last fetched at, and the
+draft's problems warn about the clone (below). A clone with no `origin/main` is read at its
+own `main`, and its line ends with `(main)`; a linked folder that isn't a repository of its
+own is read from its files, as before, with no commit to name.
+
+The boss brings each of these clones up to date before it reads them: it fetches the
+repository's branch and moves the clone up to it where that is safe. Before a draft it
+updates the clone of every linked repository; before the plan check, the clone of each
+repository the plan's folders use; and while it runs, every linked clone every 10 minutes.
+An update reuses a fetch from the last minute, so a plan checked as you type doesn't fetch
+each time. A clone on Azure Repos is updated with the account its repository was connected
+with, as a task's is.
 
 It never moves a clone whose update would overwrite local changes, that has another branch
 checked out, or whose branch has commits the repository's hasn't, nor one a task works in.
-Such a clone, or one it can't fetch, is read as it is. The draft's problems and the plan
-check then warn once for the clone, naming it, its commit, how long ago that was made, and
-why, and the feed says so once:
+Such a clone, or one it can't fetch, is read as it is wherever its working copy is read,
+such as by the plan check; the drafter reads origin's branch as above. The draft's problems
+and the plan check warn once for the clone, naming it, its commit, how long ago that was
+made, and why, and the feed says so once:
 
 ```text
 Reading an old copy of folder 'shop' (acme/shop): its clone in /home/alice/.proofkin-repos/alice/shop stays at commit 1a2b3c4, made 3 days ago, not brought up to date with its repository: it has branch fix-login checked out, not main
 ```
 
-It is a warning: the plan still runs, with the conventions of the clone as it is. See
+It is a warning: the plan still runs, and the plan check compares it with the conventions of
+the clone as it is. See
 [the boss's linked clones](../README.md#linked-clones).
 
 ## How the drafter applies them
@@ -126,6 +146,8 @@ It is a warning: the plan still runs, with the conventions of the clone as it is
      with its own, as those steps may still change them.
    - A comment says which conventions changed the plan:
      `// Plan conventions of proofkin (mcbelton/proofkin, .proofkin/plan-conventions.md) applied`.
+     The commit they were read at is named in the draft's first lines
+     ([where the drafter finds them](#where-the-drafter-finds-them)).
 
 The plan is still yours to change before **Run plan**. Conventions only shape the draft,
 except `checks: ci`, which also guides the review rounds and CI fixes of the repository's
@@ -549,6 +571,11 @@ wait: overlapping
   `ui/`, the docs), then an independent review against its issue's **Done when**, on
   another peer than the one that did the work, then its pull request.
 ```
+
+The drafter lays out steps that need nothing of each other's work, such as areas that don't
+depend on each other, in parallel, and joins their work in a
+[fan-in step](../README.md#fan-in-steps) before the review; steps that build on each other's
+work stay in order. The pull request after the review opens one pull request with all of it.
 
 Like skills, plan conventions are trusted like code. A peer never approves a pull request
 that touches `.proofkin/**` on its own, the boss never merges one on its own, and a model's

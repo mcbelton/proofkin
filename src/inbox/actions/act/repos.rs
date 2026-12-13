@@ -11,6 +11,18 @@
 //! [`crate::pulls::peer_approve::AUTOMATED`]). On Azure Repos, it is the account's vote, with a
 //! comment that carries the AI label.
 //!
+//! A review or an approval a built-in's own rules made from a review of the pull request
+//! (#2189, see [`crate::inbox::actions::pr_review`]) acts on the head reviewed, and only while
+//! the pull request is still there: a review then posts its threads on the lines they are
+//! about (comments of a review of that head on GitHub, threads with their file and line on
+//! Azure Repos), each with the AI label, and an approval is made only once the required checks
+//! passed on that head (see [`Repository::required_checks`]). Once the head moved, or while
+//! the checks run, nothing is posted, and the handler runs on the request again (see
+//! [`Made::Again`]), reviewing the new head first. Such an approval, which its policy would
+//! make on its own, asks the owner instead unless the pull request's base branch drops an
+//! approval once the pull request moves (see [`Repository::drops_approvals`]): else it would
+//! still count for a later head that no review saw.
+//!
 //! Undoing deletes a comment (a work item's, an issue's, a pull request thread's), withdraws
 //! an approval (its vote reset on Azure Repos, its review dismissed on GitHub), deletes a filed
 //! work item (to the project's recycle bin) and closes a filed issue, as not planned: GitHub
@@ -18,6 +30,7 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -36,12 +49,36 @@ use crate::repo_account::{
 /// The longest gh takes to answer.
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 /// The version of Azure DevOps' Git REST API, for a pull request's threads.
-const GIT_VERSION: &str = "7.1";
+pub(in crate::inbox::actions) const GIT_VERSION: &str = "7.1";
 /// The version of Azure Boards' work item tracking REST API, for a work item's comments and
 /// its process's types, which it serves as a preview.
 const WIT_VERSION: &str = "7.1-preview";
 /// The category whose default work item type is a process's backlog type.
 const REQUIREMENTS: &str = "Microsoft.RequirementCategory";
+/// GitHub's GraphQL mutation that resolves a pull request's review thread.
+const RESOLVE_THREAD: &str = "mutation ResolveReviewThread($id: ID!) { resolveReviewThread(input: \
+                              {threadId: $id}) { thread { isResolved } } }";
+/// Why the approval of a head a review found clean asks instead where its base branch keeps an
+/// approval once the pull request moves (see [`Repository::drops_approvals`]).
+pub const KEEPS_APPROVALS: &str = "its base branch keeps an approval once the pull request moves \
+    (GitHub doesn't dismiss stale approvals there on a push, or Azure Repos has no required \
+    reviewers policy that resets votes on a push), so an approval made on its own would still \
+    count for a later head no review saw: it asks you";
+
+/// A call of Azure DevOps' REST API through `az devops invoke` (see [`Repository::rest`]).
+pub(in crate::inbox::actions) struct Rest<'a> {
+    /// Its area: `git`, `wit`…
+    pub area: &'a str,
+    pub resource: &'a str,
+    /// Its API version: [`GIT_VERSION`], or a preview's.
+    pub version: &'a str,
+    /// Its route's parameters, after its project's (and its repository's, for Git's).
+    pub route: &'a [(&'a str, String)],
+    /// Its query's parameters, each `name=value`.
+    pub query: &'a [String],
+    pub method: &'a str,
+    pub body: Option<&'a Value>,
+}
 
 /// Comments on a GitHub issue, or an Azure Boards work item (see the module's documentation).
 pub struct Comment;
@@ -173,16 +210,45 @@ impl Action for Review {
         ActionKind::Review
     }
 
-    /// `{"repo", "pull"}`, with the label.
+    /// `{"repo", "pull"}`, with the label; for a review a built-in's own rules made (see
+    /// [`Proposal::at`]), the `head` it reviewed and its `threads`, each on a line it changes:
+    /// `{"path", "line", "text"}`; with the review's own earlier threads it `answer`s and
+    /// `resolve`s (see [`Answer`]), and `"answers_only": true` when it posts only those.
     async fn draft(&self, acting: &Acting<'_>, proposal: &Proposal) -> Result<Draft, String> {
         let (repo, number) = pull_of(proposal)?;
+        let mut at = json!({ "repo": repo, "pull": number, "label": label(acting.profile) });
+        if let Some(head) = proposal.at.get("head").and_then(Value::as_str) {
+            if !commit_ok(head) {
+                return Err(format!("{head:?} isn't a commit's ID"));
+            }
+            at["head"] = json!(head);
+            at["threads"] =
+                Value::Array(threads_of(&proposal.at).iter().map(Thread::json).collect());
+            for key in ["answer", "resolve"] {
+                let answers = answers_of(&proposal.at, key);
+                if !answers.is_empty() {
+                    at[key] = Value::Array(answers.iter().map(Answer::json).collect());
+                }
+            }
+            if proposal.at.get("answers_only") == Some(&Value::Bool(true)) {
+                at["answers_only"] = json!(true);
+            }
+        }
         Ok(Draft {
-            at: json!({ "repo": repo, "pull": number, "label": label(acting.profile) }),
+            at,
             title: None,
             text: proposal.text.trim().to_owned(),
         })
     }
 
+    /// A review on its own, as a COMMENT review on GitHub or a thread to resolve on Azure Repos.
+    /// One with the head it reviewed is posted only while the pull request is still at that head,
+    /// its threads on their lines: a review of GitHub with a comment for each (on that head), and
+    /// on Azure Repos its text as a note, then a thread to resolve for each. Then it answers its
+    /// earlier threads it says still hold, in their threads, and resolves those it says were
+    /// fixed, saying so there first. One that only answers and resolves them posts nothing else.
+    /// When its host refuses an answer or a resolution after it posted something, it is made in
+    /// part (see [`Made::Partly`]): what it posted is kept, so that it is known as its own.
     async fn make(&self, acting: &Acting<'_>, change: &Change, _automatic: bool) -> Made {
         let Some(number) = change.at_u64("pull") else {
             return Made::Failed("it names no pull request".to_owned());
@@ -191,20 +257,41 @@ impl Action for Review {
             Ok(repository) => repository,
             Err(why) => return Made::Failed(why),
         };
-        let text = labeled(&label_of(acting.profile, change), &change.text);
-        if repository.on_github() {
-            let endpoint = format!("repos/{}/pulls/{number}/reviews", repository.repo.slug);
-            let body = json!({ "event": "COMMENT", "body": text });
-            return match repository.github("POST", &endpoint, Some(&body)).await {
-                Ok(posted) => github_made(&posted, "review", posted["id"].as_u64()),
-                Err(why) => Made::Failed(why),
-            };
+        let reviewed = change.at_str("head");
+        if let Some(reviewed) = reviewed {
+            match repository.head(number).await {
+                Ok(head) if head.eq_ignore_ascii_case(reviewed) => {}
+                Ok(head) => {
+                    return Made::Again(format!(
+                        "the pull request moved since its review: its head is {}, not {}, so its \
+                         review wasn't posted",
+                        short(&head),
+                        short(reviewed)
+                    ));
+                }
+                Err(why) => return Made::Failed(why),
+            }
         }
-        match repository.thread(number, &text, "active").await {
-            Ok((azure, thread, comment)) => Made::Done {
-                link: Some(azure.pull_request_url(number)),
-                made: json!({ "thread": thread, "comment": comment }),
-            },
+        let label = label_of(acting.profile, change);
+        let answers = answers_of(&change.at, "answer");
+        let resolves = answers_of(&change.at, "resolve");
+        let quiet = change.at.get("answers_only") == Some(&Value::Bool(true))
+            && (!answers.is_empty() || !resolves.is_empty());
+        let (link, mut made) = if quiet {
+            (None, json!({}))
+        } else {
+            match post_review(&repository, number, change, &label).await {
+                Made::Done { link, made } => (link, made),
+                other => return other,
+            }
+        };
+        let answered =
+            answer_threads(&repository, number, &label, &answers, &resolves, &mut made).await;
+        // What it posted before a failure stays: it is kept, so that it is known as its own.
+        let posted = !quiet || made.as_object().is_some_and(|made| !made.is_empty());
+        match answered {
+            Ok(()) => Made::Done { link, made },
+            Err(why) if posted => Made::Partly { link, made, why },
             Err(why) => Made::Failed(why),
         }
     }
@@ -214,13 +301,13 @@ impl Action for Review {
         if on_github {
             return Err("GitHub keeps a review once it is posted: it can't be deleted".to_owned());
         }
-        match (made_u64(made, "thread"), made_u64(made, "comment")) {
-            (Some(_), Some(_)) => Ok(()),
-            _ => Err("Azure DevOps didn't say which comment it made".to_owned()),
+        if comments_of(made).is_empty() {
+            return Err("Azure DevOps didn't say which comment it made".to_owned());
         }
+        Ok(())
     }
 
-    /// Deletes its comment in the pull request's thread, on Azure Repos.
+    /// Deletes its comments in the pull request's threads, on Azure Repos.
     async fn undo(&self, acting: &Acting<'_>, change: &Change, made: &Value) -> Made {
         if let Err(why) = self.undoable(change, made) {
             return Made::Failed(why);
@@ -232,7 +319,192 @@ impl Action for Review {
             Ok(repository) => repository,
             Err(why) => return Made::Failed(why),
         };
-        undone(repository.delete_comment(number, made).await)
+        undone(repository.delete_comments(number, made).await)
+    }
+}
+
+/// Posts `change`'s review of pull request `number` of `repository`, labeled `label` (see
+/// [`Review::make`]): on GitHub, a COMMENT review, of the head it reviewed with a comment on
+/// each of its threads' lines; on Azure Repos, its text as a note, then a thread to resolve on
+/// each of its threads' lines, or its text alone as a thread to resolve. What it made: the
+/// review's ID, or each thread's and its comment's.
+async fn post_review(repository: &Repository, number: u64, change: &Change, label: &str) -> Made {
+    let text = labeled(label, &change.text);
+    let threads = threads_of(&change.at);
+    if repository.on_github() {
+        let endpoint = format!("repos/{}/pulls/{number}/reviews", repository.repo.slug);
+        let mut body = json!({ "event": "COMMENT", "body": text });
+        if let Some(reviewed) = change.at_str("head") {
+            body["commit_id"] = json!(reviewed);
+        }
+        if !threads.is_empty() {
+            let comments = threads.iter().map(|thread| {
+                json!({
+                    "path": thread.path, "line": thread.line, "side": "RIGHT",
+                    "body": labeled(label, &thread.text),
+                })
+            });
+            body["comments"] = Value::Array(comments.collect());
+        }
+        return match repository.github("POST", &endpoint, Some(&body)).await {
+            Ok(posted) => github_made(&posted, "review", posted["id"].as_u64()),
+            Err(why) => Made::Failed(why),
+        };
+    }
+    if threads.is_empty() {
+        return match repository.thread(number, &text, "active", None).await {
+            Ok((azure, thread, comment)) => Made::Done {
+                link: Some(azure.pull_request_url(number)),
+                made: json!({ "thread": thread, "comment": comment }),
+            },
+            Err(why) => Made::Failed(why),
+        };
+    }
+    let mut posted: Vec<Value> = Vec::new();
+    let mut link = None;
+    let note = (!change.text.trim().is_empty()).then(|| (text.clone(), "closed", None));
+    let lines = threads.iter().map(|thread| {
+        let context = json!({
+            "filePath": format!("/{}", thread.path),
+            "rightFileStart": { "line": thread.line, "offset": 1 },
+            "rightFileEnd": { "line": thread.line, "offset": 1 },
+        });
+        (labeled(label, &thread.text), "active", Some(context))
+    });
+    for (text, status, context) in note.into_iter().chain(lines) {
+        match repository
+            .thread(number, &text, status, context.as_ref())
+            .await
+        {
+            Ok((azure, thread, comment)) => {
+                link = Some(azure.pull_request_url(number));
+                posted.push(json!({ "thread": thread, "comment": comment }));
+            }
+            Err(why) => {
+                // Without all of its threads, the review would say less than it found.
+                let made = json!({ "threads": posted });
+                let _ = repository.delete_comments(number, &made).await;
+                return Made::Failed(why);
+            }
+        }
+    }
+    Made::Done {
+        link,
+        made: json!({ "threads": posted }),
+    }
+}
+
+/// Answers, in their threads on pull request `number` of `repository`, each of `answers` (a
+/// review's earlier threads that still hold, or the replies on them), and resolves each of
+/// `resolves`, saying why in its thread first, labeled `label`: on GitHub, a reply to its first
+/// comment, then for one to resolve, GitHub's resolveReviewThread; on Azure Repos, a comment in
+/// its thread, then for one to resolve, its status `fixed`. Adds what it made to `made`, what
+/// its review made, as it goes: on GitHub, each reply's ID (`replies`) and each thread resolved
+/// (`resolved`); on Azure Repos, each comment with its thread (`threads`, which undoing
+/// deletes) and each thread resolved. Fails at the first answer or resolution its host
+/// refuses, saying what was made before, which `made` keeps.
+async fn answer_threads(
+    repository: &Repository,
+    number: u64,
+    label: &str,
+    answers: &[Answer],
+    resolves: &[Answer],
+    made: &mut Value,
+) -> Result<(), String> {
+    if answers.is_empty() && resolves.is_empty() {
+        return Ok(());
+    }
+    let failed = |why: String, done: usize| {
+        let before = match done {
+            0 => String::new(),
+            n => format!(" ({n} of its answers and resolutions were made before)"),
+        };
+        format!("{why}{before}")
+    };
+    let all = answers.iter().map(|a| (a, false));
+    let all = all.chain(resolves.iter().map(|a| (a, true)));
+    // `done`: the answers and resolutions made before this one.
+    for (done, (answer, resolve)) in all.enumerate() {
+        let text = labeled(label, &answer.text);
+        let resolved = if repository.on_github() {
+            let (Some(comment), Some(node)) = (answer.at.comment, answer.at.node.as_deref()) else {
+                return Err(failed("a thread names no comment".to_owned(), done));
+            };
+            let slug = &repository.repo.slug;
+            let endpoint = format!("repos/{slug}/pulls/{number}/comments/{comment}/replies");
+            let body = json!({ "body": text });
+            let replied = repository.github("POST", &endpoint, Some(&body)).await;
+            let replied = replied.map_err(|why| failed(why, done))?;
+            push(made, "replies", replied["id"].clone());
+            if resolve {
+                repository
+                    .resolve_github(node)
+                    .await
+                    .map_err(|why| failed(why, done))?;
+                Some(json!(node))
+            } else {
+                None
+            }
+        } else {
+            let Some(thread) = answer.at.thread else {
+                return Err(failed("a thread names no thread".to_owned(), done));
+            };
+            let azure = repository.azure().map_err(|why| failed(why, done))?;
+            let route = [
+                ("pullRequestId", number.to_string()),
+                ("threadId", thread.to_string()),
+            ];
+            let body = json!({ "parentCommentId": 1, "content": text, "commentType": "text" });
+            let posted = repository
+                .invoke(
+                    &azure,
+                    "git",
+                    "pullRequestThreadComments",
+                    &route,
+                    "POST",
+                    Some(&body),
+                )
+                .await
+                .map_err(|why| failed(why, done))?;
+            let comment = posted["id"].clone();
+            push(
+                made,
+                "threads",
+                json!({ "thread": thread, "comment": comment }),
+            );
+            if resolve {
+                let body = json!({ "status": "fixed" });
+                repository
+                    .invoke(
+                        &azure,
+                        "git",
+                        "pullRequestThreads",
+                        &route,
+                        "PATCH",
+                        Some(&body),
+                    )
+                    .await
+                    .map_err(|why| failed(why, done))?;
+                Some(json!(thread))
+            } else {
+                None
+            }
+        };
+        if let Some(resolved) = resolved {
+            push(made, "resolved", resolved);
+        }
+    }
+    Ok(())
+}
+
+/// Adds `value` to the list at `key` of `made`, an object.
+fn push(made: &mut Value, key: &str, value: Value) {
+    if !made.is_object() {
+        *made = json!({});
+    }
+    match made.get_mut(key).and_then(Value::as_array_mut) {
+        Some(list) => list.push(value),
+        None => made[key] = json!([value]),
     }
 }
 
@@ -243,9 +515,23 @@ impl Action for Approve {
     }
 
     /// `{"repo", "pull", "head"}`: the head it approves, as its host reports it now, of a pull
-    /// request still open; with the label.
+    /// request still open; with the label. One a built-in's own rules made from their review
+    /// (see [`Proposal::at`]) approves the head reviewed, and only that one: `"reviewed": true`.
     async fn draft(&self, acting: &Acting<'_>, proposal: &Proposal) -> Result<Draft, String> {
         let (repo, number) = pull_of(proposal)?;
+        if let Some(head) = proposal.at.get("head").and_then(Value::as_str) {
+            if !commit_ok(head) {
+                return Err(format!("{head:?} isn't a commit's ID"));
+            }
+            return Ok(Draft {
+                at: json!({
+                    "repo": repo, "pull": number, "head": head, "label": label(acting.profile),
+                    "reviewed": true,
+                }),
+                title: None,
+                text: proposal.text.trim().to_owned(),
+            });
+        }
         let repository = Repository::named(acting, repo).await?;
         let head = repository.head(number).await?;
         Ok(Draft {
@@ -257,18 +543,53 @@ impl Action for Approve {
         })
     }
 
+    /// The approval of a head a built-in's review found clean (`"reviewed": true`, #2189) asks
+    /// instead unless its pull request's base branch drops an approval once the pull request
+    /// moves, as its host says now (see [`Repository::drops_approvals`]): else, made on its own,
+    /// it would still count for a later head that no review saw.
+    async fn asks_instead(&self, acting: &Acting<'_>, change: &Change) -> Option<String> {
+        if change.at.get("reviewed").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let number = change.at_u64("pull")?;
+        let drops = match Repository::of(acting, change).await {
+            Ok(repository) => repository.drops_approvals(number).await,
+            Err(why) => Err(why),
+        };
+        match drops {
+            Ok(true) => None,
+            Ok(false) => Some(KEEPS_APPROVALS.to_owned()),
+            Err(why) => Some(format!(
+                "Proofkin couldn't read whether its base branch drops an approval once the pull \
+                 request moves ({why}): it asks you"
+            )),
+        }
+    }
+
     /// Approves the pull request once its head is still the one drafted: on GitHub, an APPROVE
-    /// review of that head; on Azure Repos, a comment, then the account's vote.
+    /// review of that head; on Azure Repos, a comment, then the account's vote. One of the head
+    /// a review found clean is made only once its required checks passed there: while they run,
+    /// or once its head moved, its handler runs on the request again, and reviews a new head
+    /// first.
     async fn make(&self, acting: &Acting<'_>, change: &Change, automatic: bool) -> Made {
         let (Some(number), Some(drafted)) = (change.at_u64("pull"), change.at_str("head")) else {
             return Made::Failed("it names no pull request and head".to_owned());
         };
+        let reviewed = change.at.get("reviewed").and_then(Value::as_bool) == Some(true);
         let repository = match Repository::of(acting, change).await {
             Ok(repository) => repository,
             Err(why) => return Made::Failed(why),
         };
         match repository.head(number).await {
             Ok(head) if head.eq_ignore_ascii_case(drafted) => {}
+            Ok(head) if reviewed => {
+                return Made::Again(format!(
+                    "the pull request moved since its review: its head is {}, not {}, so nothing \
+                     was approved",
+                    short(&head),
+                    short(drafted)
+                ));
+            }
             Ok(head) => {
                 return Made::Failed(format!(
                     "the pull request changed since this approval was drafted: its head is {}, \
@@ -278,6 +599,30 @@ impl Action for Approve {
                 ));
             }
             Err(why) => return Made::Failed(why),
+        }
+        if reviewed {
+            match repository.required_checks(number, drafted).await {
+                Ok(Checks::Passed(_)) => {}
+                Ok(Checks::Pending(why)) => {
+                    return Made::Again(format!(
+                        "its required checks haven't passed on {} yet: {why}, so nothing was \
+                         approved",
+                        short(drafted)
+                    ));
+                }
+                Ok(Checks::Failed(why)) => {
+                    return Made::Failed(format!(
+                        "its required checks failed on {}: {why}, so nothing was approved",
+                        short(drafted)
+                    ));
+                }
+                Err(why) => {
+                    return Made::Failed(format!(
+                        "Proofkin couldn't read its required checks: {why}, so nothing was \
+                         approved"
+                    ));
+                }
+            }
         }
         let owner = crate::standin::owner_name(acting.profile);
         let words = if automatic {
@@ -300,14 +645,15 @@ impl Action for Approve {
                 Err(why) => Made::Failed(why),
             };
         }
-        let (azure, thread, comment) = match repository.thread(number, &text, "closed").await {
+        let (azure, thread, comment) = match repository.thread(number, &text, "closed", None).await
+        {
             Ok(posted) => posted,
             Err(why) => return Made::Failed(why),
         };
         let posted = json!({ "thread": thread, "comment": comment });
         if let Err(why) = repository.vote(number, "approve").await {
             // Without the vote, its comment would say it approved.
-            let _ = repository.delete_comment(number, &posted).await;
+            let _ = repository.delete_comments(number, &posted).await;
             return Made::Failed(why);
         }
         Made::Done {
@@ -347,7 +693,7 @@ impl Action for Approve {
         if let Err(why) = repository.vote(number, "reset").await {
             return Made::Failed(why);
         }
-        undone(repository.delete_comment(number, made).await)
+        undone(repository.delete_comments(number, made).await)
     }
 }
 
@@ -654,6 +1000,41 @@ impl Repository {
             .map_err(|e| format!("{e:#}"))
     }
 
+    /// The data GitHub's GraphQL API answers `query` with `variables`, on the repository's
+    /// host, with its account; or why it failed, in words, its own errors too.
+    pub(in crate::inbox::actions) async fn graphql(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<Value, String> {
+        let body = json!({ "query": query, "variables": variables });
+        let answer = self.github("POST", "graphql", Some(&body)).await?;
+        let errors = answer["errors"]
+            .as_array()
+            .filter(|errors| !errors.is_empty());
+        if let Some(errors) = errors {
+            let said: Vec<&str> = errors
+                .iter()
+                .filter_map(|error| error["message"].as_str())
+                .collect();
+            let said = crate::redact::redact(&said.join("; ")).0;
+            return Err(format!(
+                "GitHub's GraphQL API refused it: {}",
+                crate::runs::one_line(&said)
+            ));
+        }
+        Ok(answer["data"].clone())
+    }
+
+    /// Resolves the review thread `node` of a pull request on GitHub.
+    async fn resolve_github(&self, node: &str) -> Result<(), String> {
+        let data = self.graphql(RESOLVE_THREAD, json!({ "id": node })).await?;
+        if data["resolveReviewThread"]["thread"]["isResolved"].as_bool() != Some(true) {
+            return Err("GitHub didn't say the thread was resolved".to_owned());
+        }
+        Ok(())
+    }
+
     /// Azure DevOps' answer to `method` on `resource` of the REST API `area` at `route` (its
     /// project first, and its repository for Git's), with `body`, through `az devops invoke`.
     pub(in crate::inbox::actions) async fn invoke(
@@ -665,23 +1046,42 @@ impl Repository {
         method: &str,
         body: Option<&Value>,
     ) -> Result<Value, String> {
-        let files = AzFiles::new().map_err(|e| format!("{e:#}"))?;
         let version = if area == "wit" {
             WIT_VERSION
         } else {
             GIT_VERSION
         };
+        let rest = Rest {
+            area,
+            resource,
+            version,
+            route,
+            query: &[],
+            method,
+            body,
+        };
+        self.rest(azure, &rest).await
+    }
+
+    /// Azure DevOps' answer to `rest`, through `az devops invoke`: its project first in its
+    /// route, and its repository for Git's.
+    pub(in crate::inbox::actions) async fn rest(
+        &self,
+        azure: &AzureRepo,
+        rest: &Rest<'_>,
+    ) -> Result<Value, String> {
+        let files = AzFiles::new().map_err(|e| format!("{e:#}"))?;
         let mut args: Vec<String> = [
             "devops",
             "invoke",
             "--area",
-            area,
+            rest.area,
             "--resource",
-            resource,
+            rest.resource,
             "--api-version",
-            version,
+            rest.version,
             "--http-method",
-            method,
+            rest.method,
             "--output",
             "json",
         ]
@@ -690,11 +1090,19 @@ impl Repository {
         args.push(format!("--organization={}", azure.organization_url()));
         args.push("--route-parameters".to_owned());
         args.push(format!("project={}", azure.project));
-        if area == "git" {
+        if rest.area == "git" {
             args.push(format!("repositoryId={}", azure.repository));
         }
-        args.extend(route.iter().map(|(name, value)| format!("{name}={value}")));
-        if let Some(body) = body {
+        args.extend(
+            rest.route
+                .iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+        if !rest.query.is_empty() {
+            args.push("--query-parameters".to_owned());
+            args.extend(rest.query.iter().cloned());
+        }
+        if let Some(body) = rest.body {
             let path = files
                 .write("body.json", &body.to_string())
                 .map_err(|e| format!("{e:#}"))?;
@@ -706,7 +1114,7 @@ impl Repository {
     }
 
     /// The head commit of pull request `number`, as its host reports it now, while it is open.
-    async fn head(&self, number: u64) -> Result<String, String> {
+    pub(in crate::inbox::actions) async fn head(&self, number: u64) -> Result<String, String> {
         let (open, head) = if self.on_github() {
             let endpoint = format!("repos/{}/pulls/{number}", self.repo.slug);
             let pull = self.github("GET", &endpoint, None).await?;
@@ -751,19 +1159,24 @@ impl Repository {
     }
 
     /// Posts `text` in a thread of its own on pull request `number` on Azure Repos, `active`
-    /// for a review to resolve or `closed` for a note: the repository, and the IDs of its
-    /// thread and its comment.
+    /// for a review to resolve or `closed` for a note, on the lines `context` names (Azure
+    /// DevOps' thread context: its file and its lines in the new version) or on the whole pull
+    /// request: the repository, and the IDs of its thread and its comment.
     async fn thread(
         &self,
         number: u64,
         text: &str,
         status: &str,
+        context: Option<&Value>,
     ) -> Result<(AzureRepo, u64, u64), String> {
         let azure = self.azure()?;
-        let body = json!({
+        let mut body = json!({
             "comments": [{ "parentCommentId": 0, "content": text, "commentType": "text" }],
             "status": status,
         });
+        if let Some(context) = context {
+            body["threadContext"] = context.clone();
+        }
         let route = [("pullRequestId", number.to_string())];
         let posted = self
             .invoke(
@@ -783,28 +1196,216 @@ impl Repository {
         }
     }
 
-    /// Deletes the comment `made` names (its `thread` and `comment`) on pull request `number`
-    /// on Azure Repos.
-    async fn delete_comment(&self, number: u64, made: &Value) -> Result<Value, String> {
-        let (Some(thread), Some(comment)) = (made_u64(made, "thread"), made_u64(made, "comment"))
-        else {
+    /// Deletes the comments `made` names (its `thread` and `comment`, or each of its
+    /// `threads`'), on pull request `number` on Azure Repos: all it can, then the first failure.
+    async fn delete_comments(&self, number: u64, made: &Value) -> Result<Value, String> {
+        let comments = comments_of(made);
+        if comments.is_empty() {
             return Err("Azure DevOps didn't say which comment it made".to_owned());
-        };
+        }
         let azure = self.azure()?;
-        let route = [
-            ("pullRequestId", number.to_string()),
-            ("threadId", thread.to_string()),
-            ("commentId", comment.to_string()),
+        let mut failed = None;
+        for (thread, comment) in comments {
+            let route = [
+                ("pullRequestId", number.to_string()),
+                ("threadId", thread.to_string()),
+                ("commentId", comment.to_string()),
+            ];
+            let deleted = self
+                .invoke(
+                    &azure,
+                    "git",
+                    "pullRequestThreadComments",
+                    &route,
+                    "DELETE",
+                    None,
+                )
+                .await;
+            if let Err(why) = deleted {
+                failed.get_or_insert(why);
+            }
+        }
+        failed.map_or(Ok(Value::Null), Err)
+    }
+
+    /// How the required checks of pull request `number` stand on its head `head`, as its host
+    /// reports them now (see [`Checks`]). On GitHub, those its base branch requires, by its
+    /// protection and its rulesets, each a check run or a commit status of that name; when it
+    /// requires none, every check reported on the head. On Azure Repos, its blocking build
+    /// validations and status checks, as its branch policies' evaluations say.
+    pub(in crate::inbox::actions) async fn required_checks(
+        &self,
+        number: u64,
+        head: &str,
+    ) -> Result<Checks, String> {
+        if !commit_ok(head) {
+            return Err(format!("{head:?} isn't a commit's ID"));
+        }
+        if self.on_github() {
+            return self.github_checks(number, head).await;
+        }
+        let evaluations = self.policy_evaluations(number).await?;
+        let mut states = Vec::new();
+        for evaluation in &evaluations {
+            let config = &evaluation["configuration"];
+            if !crate::azure_repos::blocking(config) || !is_check_policy(config) {
+                continue;
+            }
+            let expired = evaluation["context"]["isExpired"].as_bool() == Some(true);
+            let state = match evaluation["status"].as_str() {
+                Some("approved" | "notApplicable") if !expired => Check::Passed,
+                Some("rejected" | "broken") => Check::Failed,
+                _ => Check::Pending,
+            };
+            let name = config["settings"]["displayName"]
+                .as_str()
+                .or(config["settings"]["statusName"].as_str())
+                .or(config["type"]["displayName"].as_str())
+                .unwrap_or("a branch policy");
+            states.push((name.to_owned(), state));
+        }
+        Ok(Checks::of(&states, None))
+    }
+
+    /// The evaluations of the branch policies of pull request `number` on Azure Repos, as
+    /// `az repos pr policy list` lists them, each with its policy's configuration.
+    async fn policy_evaluations(&self, number: u64) -> Result<Vec<Value>, String> {
+        let azure = self.azure()?;
+        let (id, organization) = (
+            format!("--id={number}"),
+            format!("--organization={}", azure.organization_url()),
+        );
+        let args = [
+            "repos",
+            "pr",
+            "policy",
+            "list",
+            &id,
+            &organization,
+            "--output",
+            "json",
         ];
-        self.invoke(
-            &azure,
-            "git",
-            "pullRequestThreadComments",
-            &route,
-            "DELETE",
-            None,
-        )
-        .await
+        match self.az(&args).await? {
+            Value::Array(evaluations) => Ok(evaluations),
+            _ => Err("Azure DevOps didn't list the pull request's policy evaluations".to_owned()),
+        }
+    }
+
+    /// Whether the base branch of pull request `number` drops an approval once the pull request
+    /// moves, as its host says now. On GitHub, when its rulesets or its branch protection
+    /// dismiss stale approvals on a push: a protection its account can't read, as only the
+    /// repository's administrators may, drops nothing. On Azure Repos, when a blocking minimum
+    /// number of reviewers policy applies to it that resets approval votes on a push, as its
+    /// policy evaluations say.
+    pub(in crate::inbox::actions) async fn drops_approvals(
+        &self,
+        number: u64,
+    ) -> Result<bool, String> {
+        if !self.on_github() {
+            let evaluations = self.policy_evaluations(number).await?;
+            return Ok(evaluations.iter().any(|evaluation| {
+                let config = &evaluation["configuration"];
+                crate::azure_repos::blocking(config)
+                    && is_reviewers_policy(config)
+                    && config["settings"]["resetOnSourcePush"] == true
+            }));
+        }
+        let slug = &self.repo.slug;
+        let pull = self
+            .github("GET", &format!("repos/{slug}/pulls/{number}"), None)
+            .await?;
+        let base = pull["base"]["ref"]
+            .as_str()
+            .filter(|base| crate::worktree::branch_name_ok(base))
+            .ok_or("GitHub didn't say its base branch")?;
+        let branch = crate::pulls::approvals::branch_path(base);
+        let mut policy = crate::pulls::approvals::Policy::default();
+        let endpoint = format!("repos/{slug}/rules/branches/{branch}");
+        if let Ok(rules) = self.github("GET", &endpoint, None).await {
+            crate::pulls::approvals::add_rules(&mut policy, &rules);
+        }
+        let endpoint = format!("repos/{slug}/branches/{branch}/protection");
+        if let Ok(protection) = self.github("GET", &endpoint, None).await {
+            crate::pulls::approvals::add_protection(&mut policy, &protection);
+        }
+        Ok(policy.dismiss_stale)
+    }
+
+    /// [`Self::required_checks`] on GitHub.
+    async fn github_checks(&self, number: u64, head: &str) -> Result<Checks, String> {
+        let slug = &self.repo.slug;
+        let pull = self
+            .github("GET", &format!("repos/{slug}/pulls/{number}"), None)
+            .await?;
+        let base = pull["base"]["ref"]
+            .as_str()
+            .filter(|base| crate::worktree::branch_name_ok(base))
+            .ok_or("GitHub didn't say its base branch")?;
+        let branch = self
+            .github("GET", &format!("repos/{slug}/branches/{base}"), None)
+            .await
+            .map_err(|why| format!("GitHub didn't say what its base branch requires: {why}"))?;
+        let protected = &branch["protection"]["required_status_checks"];
+        let mut required: Vec<String> = Vec::new();
+        let named = protected["contexts"].as_array().into_iter().flatten();
+        let checked = protected["checks"].as_array().into_iter().flatten();
+        let contexts = named.chain(checked.map(|check| &check["context"]));
+        required.extend(contexts.filter_map(Value::as_str).map(str::to_owned));
+        // Rulesets, where the host has them; one that doesn't adds none.
+        let rules = self
+            .github("GET", &format!("repos/{slug}/rules/branches/{base}"), None)
+            .await
+            .unwrap_or(Value::Null);
+        for rule in rules.as_array().into_iter().flatten() {
+            if rule["type"] != "required_status_checks" {
+                continue;
+            }
+            let listed = rule["parameters"]["required_status_checks"].as_array();
+            let contexts = listed.into_iter().flatten().map(|check| &check["context"]);
+            required.extend(contexts.filter_map(Value::as_str).map(str::to_owned));
+        }
+        required.sort();
+        required.dedup();
+        let endpoint = format!("repos/{slug}/commits/{head}/check-runs?per_page=100");
+        let runs = self.github("GET", &endpoint, None).await?;
+        let endpoint = format!("repos/{slug}/commits/{head}/status");
+        let statuses = self.github("GET", &endpoint, None).await?;
+        let mut states: Vec<(String, Check, u64)> = Vec::new();
+        for run in runs["check_runs"].as_array().into_iter().flatten() {
+            let Some(name) = run["name"].as_str() else {
+                continue;
+            };
+            let state = if run["status"] != "completed" {
+                Check::Pending
+            } else if matches!(
+                run["conclusion"].as_str(),
+                Some("success" | "neutral" | "skipped")
+            ) {
+                Check::Passed
+            } else {
+                Check::Failed
+            };
+            states.push((name.to_owned(), state, run["id"].as_u64().unwrap_or(0)));
+        }
+        for status in statuses["statuses"].as_array().into_iter().flatten() {
+            let Some(name) = status["context"].as_str() else {
+                continue;
+            };
+            let state = match status["state"].as_str() {
+                Some("success") => Check::Passed,
+                Some("pending") => Check::Pending,
+                _ => Check::Failed,
+            };
+            states.push((name.to_owned(), state, 0));
+        }
+        // A check run again keeps its name: its latest run counts.
+        states.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
+        states.dedup_by(|later, kept| later.0 == kept.0);
+        let states: Vec<(String, Check)> = states
+            .into_iter()
+            .map(|(name, state, _)| (name, state))
+            .collect();
+        Ok(Checks::of(&states, Some(&required)))
     }
 
     /// Sets the account's vote on pull request `number` on Azure Repos: `approve`, or `reset`.
@@ -957,4 +1558,248 @@ fn commit_ok(commit: &str) -> bool {
 /// The first 12 characters of a commit's ID.
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
+}
+
+/// The most threads one review posts.
+pub(in crate::inbox::actions) const MAX_THREADS: usize = 20;
+/// The most characters of a thread's text.
+pub(in crate::inbox::actions) const MAX_THREAD_CHARS: usize = 2000;
+/// Azure DevOps' type of branch policy that requires a status check.
+const STATUS_POLICY: &str = "cbdc66da-9728-4af8-aada-9a5a32e4a226";
+/// Azure DevOps' type of branch policy that requires a minimum number of reviewers.
+const REVIEWERS_POLICY: &str = "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
+
+/// A review's thread on a line a pull request changes: its file, relative to the repository's
+/// root, and its line in the new version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::inbox::actions) struct Thread {
+    pub path: String,
+    pub line: u64,
+    pub text: String,
+}
+
+impl Thread {
+    /// As a change keeps it: `{"path", "line", "text"}`.
+    pub(in crate::inbox::actions) fn json(&self) -> Value {
+        json!({ "path": self.path, "line": self.line, "text": self.text })
+    }
+}
+
+/// Where one of a review's own threads is on its host (#2189): on GitHub, its first comment's
+/// ID, which a reply answers, and its node ID, which resolving it names; on Azure Repos, its ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadAt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<u64>,
+}
+
+/// One of a review's own threads that a later review answers or resolves (#2189): where its
+/// host has it, its file and line, and what it says there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    #[serde(flatten)]
+    pub at: ThreadAt,
+    pub path: String,
+    pub line: u64,
+    pub text: String,
+}
+
+impl Answer {
+    /// As a change keeps it: `{"comment", "node"}` or `{"thread"}`, with `"path"`, `"line"`
+    /// and `"text"`.
+    pub(in crate::inbox::actions) fn json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// Whether `node` is a node ID as GitHub gives one.
+fn node_ok(node: &str) -> bool {
+    (1..=200).contains(&node.len())
+        && node
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '='))
+}
+
+/// The answers or resolutions at `key` where a change acts (`at["answer"]`,
+/// `at["resolve"]`): those whose thread its host can find, on a file and a line, at most
+/// [`MAX_THREADS`], each text cut to [`MAX_THREAD_CHARS`].
+pub(in crate::inbox::actions) fn answers_of(at: &Value, key: &str) -> Vec<Answer> {
+    let listed = at.get(key).and_then(Value::as_array);
+    listed
+        .into_iter()
+        .flatten()
+        .filter_map(|answer| serde_json::from_value::<Answer>(answer.clone()).ok())
+        .filter(|answer| {
+            let at = &answer.at;
+            let github = at.comment.is_some() && at.node.as_deref().is_some_and(node_ok);
+            (github || at.thread.is_some())
+                && thread_path_ok(&answer.path)
+                && answer.line > 0
+                && !answer.text.trim().is_empty()
+        })
+        .map(|answer| Answer {
+            text: crate::inbox::cut(answer.text.trim(), MAX_THREAD_CHARS),
+            ..answer
+        })
+        .take(MAX_THREADS)
+        .collect()
+}
+
+/// Whether `path` names a file in a repository as a review's thread is on it: relative, of
+/// parts that aren't empty nor `..`, without backslashes or control characters.
+pub(in crate::inbox::actions) fn thread_path_ok(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1000
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|part| part.is_empty() || part == "..")
+}
+
+/// The threads where a change acts (`at["threads"]`), those that are each on a file and a line
+/// and say something, at most [`MAX_THREADS`], each text cut to [`MAX_THREAD_CHARS`].
+fn threads_of(at: &Value) -> Vec<Thread> {
+    let listed = at.get("threads").and_then(Value::as_array);
+    listed
+        .into_iter()
+        .flatten()
+        .filter_map(|thread| {
+            let path = thread["path"]
+                .as_str()
+                .filter(|path| thread_path_ok(path))?;
+            let line = thread["line"].as_u64().filter(|line| *line > 0)?;
+            let text = thread["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())?;
+            Some(Thread {
+                path: path.to_owned(),
+                line,
+                text: crate::inbox::cut(text, MAX_THREAD_CHARS),
+            })
+        })
+        .take(MAX_THREADS)
+        .collect()
+}
+
+/// The comments a change made on Azure Repos, each its thread's and its own ID: its `thread`
+/// and `comment`, or each of its `threads`'.
+fn comments_of(made: &Value) -> Vec<(u64, u64)> {
+    let one = |made: &Value| Some((made_u64(made, "thread")?, made_u64(made, "comment")?));
+    match made.get("threads").and_then(Value::as_array) {
+        Some(threads) => threads.iter().filter_map(one).collect(),
+        None => one(made).into_iter().collect(),
+    }
+}
+
+/// Whether a branch policy's configuration on Azure Repos is a check: a build validation, or
+/// a status check.
+fn is_check_policy(config: &Value) -> bool {
+    crate::azure_repos::is_build_policy(config)
+        || config["type"]["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(STATUS_POLICY))
+        || config["type"]["displayName"].as_str() == Some("Status")
+}
+
+/// Whether a branch policy's configuration on Azure Repos requires a minimum number of
+/// reviewers.
+fn is_reviewers_policy(config: &Value) -> bool {
+    config["type"]["id"]
+        .as_str()
+        .is_some_and(|id| id.eq_ignore_ascii_case(REVIEWERS_POLICY))
+        || config["type"]["displayName"].as_str() == Some("Minimum number of reviewers")
+}
+
+/// How a check stands on a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Passed,
+    Pending,
+    Failed,
+    /// A required check that hasn't reported on it yet.
+    Missing,
+}
+
+/// How a pull request's required checks stand on its head (see
+/// [`Repository::required_checks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::inbox::actions) enum Checks {
+    /// They passed, as it says.
+    Passed(String),
+    /// Some run, or haven't reported yet, as it says.
+    Pending(String),
+    /// Some failed, as it says.
+    Failed(String),
+}
+
+impl Checks {
+    /// How the checks of `states`, each by its name, stand: those `required` names (a check
+    /// it doesn't have hasn't reported yet), or when it names none, all of them.
+    fn of(states: &[(String, Check)], required: Option<&[String]>) -> Self {
+        let required = required.filter(|required| !required.is_empty());
+        let counted: Vec<(String, Check)> = match required {
+            Some(required) => required
+                .iter()
+                .map(|name| {
+                    let found = states.iter().find(|(named, _)| named == name);
+                    (
+                        name.clone(),
+                        found.map_or(Check::Missing, |(_, state)| *state),
+                    )
+                })
+                .collect(),
+            None => states.to_vec(),
+        };
+        let named = |wanted: Check| -> Vec<&str> {
+            let found = counted.iter().filter(|(_, state)| *state == wanted);
+            found.map(|(name, _)| name.as_str()).collect()
+        };
+        let failed = named(Check::Failed);
+        if !failed.is_empty() {
+            return Self::Failed(format!("{} failed", listed(&failed)));
+        }
+        let (running, missing) = (named(Check::Pending), named(Check::Missing));
+        if !running.is_empty() || !missing.is_empty() {
+            let mut said = Vec::new();
+            if !running.is_empty() {
+                let verb = if running.len() == 1 { "is" } else { "are" };
+                said.push(format!("{} {verb} still running", listed(&running)));
+            }
+            if !missing.is_empty() {
+                let verb = if missing.len() == 1 {
+                    "hasn't"
+                } else {
+                    "haven't"
+                };
+                said.push(format!("{} {verb} reported yet", listed(&missing)));
+            }
+            return Self::Pending(said.join(", and "));
+        }
+        let passed = named(Check::Passed);
+        Self::Passed(match (required, passed.is_empty()) {
+            (Some(_), _) => format!("its required checks passed: {}", listed(&passed)),
+            (None, true) => "none is required, and none reported on it".to_owned(),
+            (None, false) => format!(
+                "none is required, and its checks passed: {}",
+                listed(&passed)
+            ),
+        })
+    }
+}
+
+/// `names` in words: "build", "build and test", "build, lint and test".
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("`{one}`"),
+        [rest @ .., last] => {
+            let rest: Vec<String> = rest.iter().map(|name| format!("`{name}`")).collect();
+            format!("{} and `{last}`", rest.join(", "))
+        }
+    }
 }

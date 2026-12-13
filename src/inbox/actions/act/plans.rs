@@ -39,8 +39,9 @@ use crate::repo_account::{AzureRepo, RepoHost};
 use crate::tracker::WorkRepos;
 
 /// Why there is no plan without the web UI.
-const NO_PLANNER: &str = "plans are drafted and started by the agent's web UI, which isn't \
-                          running: start the agent with its web UI";
+pub(in crate::inbox::actions) const NO_PLANNER: &str = "plans are drafted and started by the \
+                                                        agent's web UI, which isn't running: \
+                                                        start the agent with its web UI";
 
 /// The planners the agents' web UIs serve, by their profile's folder (see [`serve`]).
 static SERVED: Mutex<Vec<(PathBuf, Arc<dyn Planner>)>> = Mutex::new(Vec::new());
@@ -153,7 +154,7 @@ pub fn serve(profile: &Profile, planner: Arc<dyn Planner>) {
 }
 
 /// The planner that serves `profile`'s handlers, if one does.
-fn served(profile: &Profile) -> Option<Arc<dyn Planner>> {
+pub(in crate::inbox::actions) fn served(profile: &Profile) -> Option<Arc<dyn Planner>> {
     let served = SERVED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -56,6 +56,7 @@ impl Inner {
             );
         }
         if task.patch.is_some()
+            || task.fan_in.is_some()
             || task.team.is_some()
             || task.pull_request.is_some()
             || task.lead.is_some()

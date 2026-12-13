@@ -64,8 +64,13 @@ pub struct GraphStep {
     pub checks: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub apply: Option<String>,
+    /// The steps whose work it starts from: one step's name, or a list for a fan-in that
+    /// applies several (#2309).
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::plan::applied::serialize"
+    )]
+    pub apply: Vec<String>,
     /// "waiting", "paused", "running", "done", "failed", "skipped" or "cancelled".
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -713,7 +718,7 @@ impl RunRecord {
             checks: task.checks.clone(),
             attempts: task.attempts,
             claims: claims.iter().map(|c| c.id.clone()).collect(),
-            apply: None,
+            apply: Vec::new(),
             approve: false,
             delegate_off: false,
             context: Vec::new(),
@@ -1118,8 +1123,16 @@ impl RunRecord {
                 step_verdict(s, |s| self.ci_gate(s)).label()
             );
         }
-        if let Some(apply) = &step.apply {
-            md += &format!("- Applied the commit of step {apply}\n");
+        if let Some((first, others)) = step.apply.split_first() {
+            md += &format!("- Applied the commit of step {first}");
+            if !others.is_empty() {
+                md += &format!(
+                    ", with the work of step{} {} merged onto it",
+                    if others.len() == 1 { "" } else { "s" },
+                    others.join(" and ")
+                );
+            }
+            md += "\n";
         }
         if let Some(note) = s.state.note() {
             md += &format!("- Note: {note}\n");
@@ -1960,7 +1973,11 @@ mod tests {
                     g.kind,
                     g.status,
                     g.after.join(","),
-                    g.apply.as_deref().unwrap_or("-"),
+                    if g.apply.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        g.apply.join(",")
+                    },
                 )
             })
             .collect();
@@ -1984,6 +2001,44 @@ mod tests {
         assert_eq!(json["kind"], "squad");
         assert_eq!(json["apply"], "impl");
         assert_eq!(json["checks"], serde_json::json!(["test"]));
+    }
+
+    /// Issue #2309: the page's graph of a run gives a fan-in step every step whose work it
+    /// applies, in order, as a list (one step's stays its name), and the run's report says it
+    /// started from the first one's commit with the others' work merged onto it.
+    #[test]
+    fn a_runs_graph_and_report_give_every_step_a_fan_in_applies() {
+        let text = "core @worker:app Write the core\n\
+                    tests @worker:app Write the tests\n\
+                    docs @worker:app Write the docs\n\
+                    join after core,tests,docs @worker:app apply=core,tests,docs Join them\n\
+                    review after join @worker:app apply=join Review it";
+        let plan = Plan::parse(text).unwrap();
+        let states = BTreeMap::new();
+        let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+        let graph = run.graph();
+        let json = |id: &str| {
+            let step = graph.iter().find(|g| g.id == id).unwrap();
+            serde_json::to_value(step).unwrap()
+        };
+        assert_eq!(
+            json("join")["apply"],
+            serde_json::json!(["core", "tests", "docs"])
+        );
+        assert_eq!(json("review")["apply"], "join");
+        assert_eq!(json("core").get("apply"), None);
+        let report = run.render_markdown();
+        assert!(
+            report.contains(
+                "- Applied the commit of step core, with the work of steps tests and docs merged \
+                 onto it\n"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains("- Applied the commit of step join\n"),
+            "{report}"
+        );
     }
 
     #[test]

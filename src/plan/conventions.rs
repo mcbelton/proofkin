@@ -37,9 +37,11 @@
 //! as the same check ([`Linked::overlap_waits`]) gives a plan that reaches its start a wait
 //! for each overlapping plan that started before it.
 //!
-//! The plan drafter ([`crate::plan_draft`]) reads them from the clones of the profile's
-//! linked repositories ([`Linked::load`]), brought up to date first (see
-//! [`crate::github::clones`]), tells the model them, and applies them to every
+//! The plan drafter ([`crate::plan_draft`]) reads them as each linked repository's branch has
+//! them, at its commit on `origin/<branch>` once the clones were fetched (see
+//! [`crate::github::clones`]), not from a working copy that may be behind
+//! ([`Linked::load_fetched`], #2277), tells the model them, names that commit in the draft's
+//! first lines, and applies them to every
 //! plan it drafts ([`Linked::apply`]): steps in a folder of a repository with conventions
 //! get its squad (unless the owner's words name the peer or squad they are on), its
 //! `verify=` checks, and the plan its `checks:` and `wait:` lines. The model writes each
@@ -51,6 +53,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -344,6 +347,85 @@ impl Conventions {
         let text = std::fs::read_to_string(&path).context("reading it")?;
         Self::parse(text.trim_start_matches('\u{feff}')).map(Some)
     }
+
+    /// The conventions at `commit` of the repository cloned at `root`, if it has them there
+    /// (#2277): as [`Self::read`] reads a working copy, links aren't followed.
+    pub async fn read_at(root: &Path, commit: &str) -> Result<Option<Self>> {
+        // `<mode> <type> <object> <size>\t<path>`, or nothing where the commit has no such path.
+        let entry = |listed: String| -> Option<(String, String, String, String)> {
+            let (about, _) = listed.trim_end().split_once('\t')?;
+            let mut about = about.split_whitespace().map(str::to_owned);
+            Some((about.next()?, about.next()?, about.next()?, about.next()?))
+        };
+        let folder = git(root, &["ls-tree", "-l", commit, "--", ".proofkin"]).await?;
+        match entry(folder) {
+            None => return Ok(None),
+            Some((_, kind, _, _)) if kind == "tree" => {}
+            Some(_) => bail!(".proofkin isn't a folder (links aren't followed)"),
+        }
+        let Some((mode, kind, object, size)) =
+            entry(git(root, &["ls-tree", "-l", commit, "--", FILE]).await?)
+        else {
+            return Ok(None);
+        };
+        if kind != "blob" || mode == "120000" {
+            bail!("it isn't a file (links aren't followed)");
+        }
+        if size.parse::<u64>().is_ok_and(|size| size > MAX_BYTES) {
+            bail!("it is over 16 KB; conventions go into prompts, keep them short");
+        }
+        let text = git(root, &["cat-file", "blob", &object])
+            .await
+            .context("reading it")?;
+        Self::parse(text.trim_start_matches('\u{feff}')).map(Some)
+    }
+}
+
+/// `git -C dir <args>` (local operations only: no credentials, no prompts); its output.
+async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.quotepath=off"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    for var in crate::profile::INHERITED_CREDENTIAL_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().await.context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The branch of `repo` whose conventions the drafter reads (#2277), and its commit: the
+/// repository's branch as the clone last fetched it (`origin/<branch>`), else the clone's own
+/// branch; none when its clone has neither, or isn't a repository of its own (git would find
+/// one its folder is in).
+async fn branch_head(repo: &crate::github::Repo) -> Option<(String, String)> {
+    if !repo.path.join(".git").exists() {
+        return None;
+    }
+    for (name, reference) in [
+        (
+            format!("origin/{}", repo.branch),
+            format!("refs/remotes/origin/{}", repo.branch),
+        ),
+        (repo.branch.clone(), format!("refs/heads/{}", repo.branch)),
+    ] {
+        let commit = format!("{reference}^{{commit}}");
+        if let Ok(full) = git(&repo.path, &["rev-parse", "--verify", "--quiet", &commit]).await {
+            return Some((name, full.trim().to_owned()));
+        }
+    }
+    None
 }
 
 /// The one value of front matter key `key`.
@@ -365,6 +447,19 @@ pub struct RepoConventions {
     pub conventions: Conventions,
 }
 
+/// Where the drafter read a linked repository's plan conventions (#2277): at a commit of the
+/// repository's branch, which a draft's first lines name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadAt {
+    /// `owner/repo`.
+    pub repo: String,
+    /// The branch read: `origin/main` as the clone last fetched it, or the clone's own `main`
+    /// when it has no `origin/main`.
+    pub branch: String,
+    /// Its commit, abbreviated.
+    pub commit: String,
+}
+
 /// The plan conventions of a profile's linked repositories, and what drafting needs to
 /// apply their waits: the plans running here, those of them that haven't started, and the
 /// open pull requests of the repositories whose plans wait on overlapping work.
@@ -373,6 +468,9 @@ pub struct Linked {
     pub repos: Vec<RepoConventions>,
     /// The conventions files that couldn't be used, with why.
     pub left_out: Vec<String>,
+    /// Where each of [`Self::repos`] was read, when it was read at a commit of its
+    /// repository's branch ([`Self::load_fetched`]) rather than from its clone's working copy.
+    pub read_at: Vec<ReadAt>,
     pub running: Vec<Running>,
     /// The plans of [`Self::running`] that haven't started: their waits hold them, and they
     /// haven't passed the check at their start ([`Self::overlap_waits`]). They hold no other
@@ -420,6 +518,46 @@ impl Linked {
                     host: repo.host.clone(),
                     conventions,
                 }),
+                Ok(None) => {}
+                Err(e) => linked
+                    .left_out
+                    .push(format!("{} ({}): {FILE}: {e:#}", repo.name, repo.slug)),
+            }
+        }
+        linked
+    }
+
+    /// The conventions of the repositories linked in `store`, as each repository's branch has
+    /// them (#2277): at its commit on `origin/<branch>` as the clone last fetched it (see
+    /// [`crate::github::clones::Clones::update_all`]), not from the clone's working copy, which
+    /// may be behind it, have local changes or another branch checked out. A clone without
+    /// `origin/<branch>` is read at its own branch, and one with neither, or a folder that isn't
+    /// a repository of its own, as its working copy is. [`Self::read_at`] says the commit each
+    /// was read at.
+    pub async fn load_fetched(store: &RepoStore) -> Self {
+        let mut linked = Self::default();
+        for repo in &store.repos {
+            let at = branch_head(repo).await;
+            let read = match &at {
+                Some((_, commit)) => Conventions::read_at(&repo.path, commit).await,
+                None => Conventions::read(&repo.path),
+            };
+            match read {
+                Ok(Some(conventions)) => {
+                    if let Some((branch, commit)) = at {
+                        linked.read_at.push(ReadAt {
+                            repo: repo.slug.clone(),
+                            branch,
+                            commit: commit.chars().take(7).collect(),
+                        });
+                    }
+                    linked.repos.push(RepoConventions {
+                        folder: repo.name.clone(),
+                        repo: repo.slug.clone(),
+                        host: repo.host.clone(),
+                        conventions,
+                    });
+                }
                 Ok(None) => {}
                 Err(e) => linked
                     .left_out

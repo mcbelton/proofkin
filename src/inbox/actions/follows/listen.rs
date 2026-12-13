@@ -1,12 +1,13 @@
 //! Listening on github.com (#2188): a pull request follow there listens to the pull request's
 //! events instead of looking. Its subscription is `gh webhook forward` (gh's webhook extension,
 //! `gh extension install cli/gh-webhook`) for the repository's `pull_request`,
-//! `pull_request_review`, `check_suite` and `push` events, run with the repository's account,
-//! which prints each event while it runs. An event wakes the follow, which reads the pull
-//! request again (see [`super::read`]) when it is about it: a review submitted, its state
-//! changed (closed, merged, reopened, a draft or ready), its head changed, a check suite of its
-//! head completed, or its base branch moved, which can make it conflict. What an event says is
-//! never kept nor given to a model: it only wakes the follow.
+//! `pull_request_review`, `pull_request_review_comment`, `check_suite` and `push` events, run
+//! with the repository's account, which prints each event while it runs. An event wakes the
+//! follow, which reads the pull request again (see [`super::read`]) when it is about it: a review
+//! submitted, a comment on its lines, its state changed (closed, merged, reopened, a draft or
+//! ready), its head changed, a check suite of its head completed, or its base branch moved,
+//! which can make it conflict. What an event says is never kept nor given to a model: it only
+//! wakes the follow.
 //!
 //! A subscription is renewed every 24 hours ([`RENEW_SECS`]), and one that ends is connected
 //! again, after a minute and then five; after each connect, the follow reads the pull request
@@ -30,7 +31,8 @@ use crate::repo_account::{Cli, CredentialStore};
 /// The host whose pull requests a follow listens to.
 pub const HOST: &str = "github.com";
 /// The repository events a subscription asks for.
-pub const EVENTS: &str = "pull_request,pull_request_review,check_suite,push";
+pub const EVENTS: &str =
+    "pull_request,pull_request_review,pull_request_review_comment,check_suite,push";
 /// How long a subscription lasts before it is renewed: 24 hours.
 pub const RENEW_SECS: u64 = 24 * 60 * 60;
 /// The connects in a row that end soon before a follow looks instead.
@@ -83,6 +85,8 @@ enum Heard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Review,
+    /// A comment on a pull request's lines: a review's, or a reply in one of its threads.
+    Comment,
     PullRequest,
     CheckSuite,
     Push,
@@ -115,6 +119,8 @@ impl Event {
             Kind::Review
         } else if payload.get("check_suite").is_some() {
             Kind::CheckSuite
+        } else if payload.get("comment").is_some() && payload.get("pull_request").is_some() {
+            Kind::Comment
         } else if payload.get("pull_request").is_some() {
             Kind::PullRequest
         } else if payload.get("ref").is_some() && payload.get("before").is_some() {
@@ -153,6 +159,9 @@ impl Event {
         let fact = |name: &str| seen.and_then(|seen| seen.fact(name));
         match self.kind {
             Kind::Review if ours && self.action == "submitted" => Some("a review was submitted"),
+            Kind::Comment if ours && self.action == "created" => {
+                Some("someone commented on its lines")
+            }
             Kind::PullRequest if ours => match self.action.as_str() {
                 "closed" | "reopened" | "converted_to_draft" | "ready_for_review" => {
                     Some("its state changed")
@@ -431,10 +440,11 @@ mod tests {
     use super::*;
 
     /// Each event a subscription prints is read for what it is about only: a review submitted
-    /// on the pull request, its state or head changed, a check suite of it or of its head
-    /// completed, and a push to its base branch wake its follow; the same events about another
-    /// pull request, another branch's push, a review edited, and what isn't an event don't. A
-    /// payload wrapped with its headers counts as the payload alone.
+    /// on the pull request, a comment made on its lines, its state or head changed, a check
+    /// suite of it or of its head completed, and a push to its base branch wake its follow; the
+    /// same events about another pull request, another branch's push, a review or a comment
+    /// edited, and what isn't an event don't. A payload wrapped with its headers counts as the
+    /// payload alone.
     #[test]
     fn an_event_wakes_a_follow_only_when_it_is_about_its_pull_request() {
         let seen = Seen {
@@ -453,6 +463,10 @@ mod tests {
             json!({ "action": action, "review": { "state": "approved" },
                     "pull_request": { "number": number } })
         };
+        let comment = |action: &str, number: u64| {
+            json!({ "action": action, "comment": { "in_reply_to_id": 7 },
+                    "pull_request": { "number": number } })
+        };
         let suite = |numbers: &[u64], head: &str| {
             let pulls: Vec<Value> = numbers.iter().map(|n| json!({ "number": n })).collect();
             json!({ "action": "completed",
@@ -463,6 +477,10 @@ mod tests {
         assert_eq!(
             woken(review("submitted", 12)),
             Some("a review was submitted")
+        );
+        assert_eq!(
+            woken(comment("created", 12)),
+            Some("someone commented on its lines")
         );
         assert_eq!(woken(pull("closed", 12)), Some("its state changed"));
         assert_eq!(woken(pull("synchronize", 12)), Some("its head changed"));
@@ -479,6 +497,8 @@ mod tests {
         for other in [
             review("submitted", 13),
             review("edited", 12),
+            comment("created", 13),
+            comment("edited", 12),
             pull("closed", 13),
             pull("labeled", 12),
             suite(&[13], "fff"),

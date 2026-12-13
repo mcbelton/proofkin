@@ -1,0 +1,56 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-FAN-IN-APPLY-2309",
+      "area": "plans",
+      "claim": "A plan step can apply the work of several earlier steps (a fan-in): apply=a,b names them in order, while apply=step names one, as before, and is still given once. The plan check refuses a step that doesn't run after each step it applies (after a,b), naming the step it misses. base= still doesn't go with apply=, and a @workiq apply= step makes the Microsoft 365 changes of one step only.",
+      "tests": [
+        "lib::plan::parsing::apply_names_several_steps_in_order_and_one_as_before",
+        "lib::plan::parsing::a_step_that_doesnt_run_after_each_step_it_applies_is_refused"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-MERGE-2309",
+      "area": "plans",
+      "claim": "A fan-in step starts only once each step it applies is done. Its worker starts from the first one's work and merges the others' onto it in the order apply= names them, committing none of it before the model runs. Work they share from an earlier step (one both build on, or an earlier run's both start from) is merged once: each goes with the part already there, and only what it adds is merged. A conflict is left in its worktree for its model, whose prompt names the conflicting files and how the work came together; its result says so too, and its commit has all the work. Another step's work merged into a fan-in may change the files in .proofkin/ that the fan-in's step names as files it changes, as the first step's work may (#2300), and no other. A fan-in goes only to peers whose release merges that work (llm::FAN_IN_SINCE, 0.56.17: 0.56.16 shipped without it): the plan check refuses an older one, and a squad leaves it out. A failed fan-in, resumed, sends its work back to each step it applies that made work, or to the one that left none to apply.",
+      "tests": [
+        "lib::plan::fan_in::a_fan_in_starts_from_the_first_steps_work_and_merges_the_others_in_order",
+        "lib::worktree::another_steps_work_merges_onto_the_first_and_work_they_share_merges_once",
+        "lib::worktree::a_conflicting_merge_of_another_steps_work_is_left_with_markers_and_listed",
+        "lib::worktree::a_fan_ins_merged_work_changes_the_proofkin_files_its_step_names_and_no_other",
+        "lib::plan::checking::a_fan_in_goes_only_to_peers_that_merge_the_work_of_each_step_it_applies",
+        "lib::resume::a_failed_fan_in_sends_its_work_back_to_the_steps_it_applies",
+        "agents::a_fan_in_step_waits_for_each_step_it_applies_and_merges_their_work_in_order",
+        "agents::a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-PR-2309",
+      "area": "plans",
+      "claim": "A pull request step after a fan-in opens one pull request with all the work the fan-in joins: from the fan-in's branch, closing the issue of each step. When a pull request step's work in its folder is on separate branches, the plan check refuses it and suggests a step that joins that work (join after a,b <place> apply=a,b ..., named so no step has its name) with the pull request step after it; a fan-in that joins them, or a step that builds on it, makes one branch, and the plan checks out.",
+      "tests": [
+        "lib::plan::parsing::the_plan_check_suggests_a_fan_in_for_work_on_separate_branches_but_not_after_one",
+        "agents::a_pull_request_step_after_a_fan_in_opens_one_pull_request_with_all_the_work"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-API-2309",
+      "area": "plans",
+      "claim": "Where the API gives a plan's steps to the web UI (a run's graph, and a plan step's card shape), apply is one step's name, as before, or for a fan-in the list of every step it applies, in order; a run's report says a fan-in applied the first one's commit with the others' work merged onto it. A step's apply= is saved as one name or a list, and either reads back, so older agents read single applies as before.",
+      "tests": [
+        "lib::runs::a_runs_graph_and_report_give_every_step_a_fan_in_applies",
+        "lib::ui::kept_tasks::a_fan_in_steps_card_carries_every_step_it_applies_and_keeps_them_saved",
+        "lib::plan::fan_in::apply_is_saved_as_one_name_or_a_list_and_reads_back_either_way"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-VIEW-2309",
+      "area": "plans",
+      "claim": "The plan view shows which steps run in parallel and the fan-in that joins them, in the plan editor's Graph tab, a running plan's View graph and an evidence run's report: the steps a fan-in joins are stacked in one layer, each card saying which of them runs in parallel with it, the fan-in's card naming each step it applies, in order, with a solid arrow from each, and the table marking each (applies); the legend and How to read this say what a fan-in's arrows are only when the plan has one. A plan without a fan-in looks as it did. Deleting, renaming or unlinking a step a fan-in applies, in the Graph tab or the Builder, takes it out of (or renames it in) the fan-in's apply= and keeps the others.",
+      "tests": [
+        "ui::the_plan_view_shows_parallel_steps_and_the_fan_in_that_joins_them",
+        "ui::each_graph_edit_rewrites_the_plan_text_and_keeps_its_comments"
+      ]
+    }
+  ]
+}

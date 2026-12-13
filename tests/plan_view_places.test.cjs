@@ -32,7 +32,13 @@
 // - `fit`: a one-row plan's graph in the dialog (#1395): its canvas as tall as its drawing, which
 //   is as tall as its row, though the dialog has more room, at 1024 × 768, in a window too short
 //   for it, and at 1440 × 900; and laid out for the dialog's own width from its first drawing,
-//   never for the width it takes while the dialog is closed (#1676).
+//   never for the width it takes while the dialog is closed (#1676);
+// - `fanin`: a plan whose steps run in parallel, joined by a fan-in (`apply=a,b`, #2309), in the
+//   plan editor's Graph tab, a running plan's View graph and an evidence run's report: the steps
+//   it joins stacked in one layer, each card saying which run in parallel with it, the fan-in's
+//   card naming each step it applies, a solid arrow from each, in the table, the legend and how
+//   to read the view; joined to one step again in the Builder, it looks as a plan without a
+//   fan-in does.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -1447,9 +1453,170 @@ async function fitCases() {
   assert.ok(!dialog.open);
 }
 
+/// A plan whose core and docs run in parallel, joined by a fan-in (#2309): join applies the work
+/// of both, core's first, review builds on join's, and ship opens one pull request with all of it.
+const FAN_IN = [
+  "core @w1:app verify=test Change src/export.rs.",
+  "docs @w2:app Change docs/export.md.",
+  "join after core,docs @w1:app apply=core,docs Join the work of core and docs.",
+  "review after join @w1:app apply=join Review the whole change.",
+  "ship after review pr @w1:app",
+].join("\n");
+
+/// What the legend says of a fan-in's arrows, in full and in short.
+const FAN_IN_LEGEND = "Solid arrows into one step: a fan-in, which joins the work of the steps they come from (apply=a,b)";
+const FAN_IN_KEY = "Joins their work (fan-in)";
+
+async function fanInCases() {
+  // The plan editor holds the plan; its owner chooses its Graph tab.
+  answer = (url) => {
+    assert.equal(url, "/api/plans/check");
+    return { ok: true, problems: [], steps: 5, claims: 0 };
+  };
+  $("#plan-editor-text").value = FAN_IN;
+  $("#plan-editor").showModal();
+  const tab = (name) => $("#plan-view").querySelectorAll('[role="radio"]').find((b) => b.textContent === name);
+  await fire(tab("Graph"), "click");
+  await settle();
+  const box = $("#plan-editor-graph");
+  const view = viewOf(box);
+
+  // core and docs run in parallel: stacked in one layer, each card saying which step runs in
+  // parallel with it. join, the fan-in, comes after them, a solid arrow from each step whose work
+  // it applies, and its card names them, in the order it applies them.
+  assert.deepEqual([...view.cards].map(([id, c]) => [id, c.lines]), [
+    ["core", { name: "core", title: "Change src/export.rs.", kind: "Model step · @w1:app", parallel: "In parallel with docs", checks: "Checks: test" }],
+    ["docs", { name: "docs", title: "Change docs/export.md.", kind: "Model step · @w2:app", parallel: "In parallel with core" }],
+    ["join", {
+      name: "join", title: "Join the work of core and docs.", kind: "Model step · @w1:app",
+      "fan-in": "Fan-in: joins the work of core and docs",
+    }],
+    ["review", { name: "review", title: "Review the whole change.", kind: "Model step · @w1:app" }],
+    ["ship", { name: "ship", kind: "Pull request step · @w1:app" }],
+  ]);
+  const place = (id) => view.cards.get(id).el.getAttribute("transform").match(/^translate\(([\d.]+) ([\d.]+)\)$/).slice(1).map(Number);
+  assert.ok(place("core")[0] === place("docs")[0] && place("docs")[1] > place("core")[1], "core and docs are stacked in one layer");
+  assert.ok(place("join")[0] > place("core")[0], "join comes after them");
+  assert.deepEqual(view.arrows, ["core->join apply", "docs->join apply", "join->review apply", "review->ship after"]);
+  // Their names say it too: the fan-in's says the steps it joins once.
+  assert.equal(view.cards.get("join").name,
+    "join, Join the work of core and docs, Model step · @w1:app, Fan-in: joins the work of core and docs, after core, docs. Edit it");
+  assert.equal(view.cards.get("core").name, "core, Change src/export.rs, Model step · @w1:app, In parallel with docs, Checks: test. Edit it");
+  assert.equal(view.cards.get("review").name, "review, Review the whole change, Model step · @w1:app, after join, applies the work of join. Edit it");
+  // The legend says what the arrows into a fan-in are, in full and in short, and How to read
+  // this what its card and theirs say.
+  assert.deepEqual(view.legend.slice(0, 3), [
+    "Solid arrow: builds on the work of the step it comes from (apply)", FAN_IN_LEGEND, "Dotted arrow: runs after the step it comes from",
+  ]);
+  const key = () => box.querySelectorAll(".pg-key li").map((li) => li.textContent);
+  assert.deepEqual(key().slice(0, 3), ["Builds on its work (apply)", FAN_IN_KEY, "Runs after it"]);
+  const intro = () => box.querySelector(".pg-intro").textContent;
+  assert.ok(intro().includes("Steps that can run at the same time are stacked in one column. A fan-in joins the work of several steps, a"
+    + " solid arrow from each: its card names them, and each of them that runs in parallel with another says which."), intro());
+  // The table marks each step whose work the fan-in applies.
+  await fire(viewChoice(box, "Table"), "click");
+  const heads = box.querySelectorAll(".pg-table thead th").map((th) => th.textContent);
+  const dependsOn = (id) => box.querySelectorAll(".pg-table tbody tr").find((r) => r.getAttribute("data-step") === id)
+    .children[heads.indexOf("Depends on")].textContent;
+  assert.deepEqual(["core", "docs", "join", "review", "ship"].map(dependsOn),
+    ["—", "—", "core (applies), docs (applies)", "join (applies)", "review"]);
+  await fire(viewChoice(box, "Graph"), "click");
+
+  // In the Builder, join no longer waits for docs: it no longer applies docs's work either, and
+  // keeps core's. Drawn again, the plan has no fan-in, and looks as such a plan always has: no
+  // step says what runs in parallel with it, and the legend and How to read this say nothing of
+  // fan-ins. The Builder's cards use a select's options and toggleAttribute, as the browser has
+  // them, which the fake page doesn't.
+  Object.defineProperty(Element.prototype, "options", { configurable: true, get() { return this.querySelectorAll("option"); } });
+  Element.prototype.toggleAttribute ??= function toggleAttribute(name, force) {
+    const on = force === undefined ? !this.hasAttribute(name) : Boolean(force);
+    if (on) this.setAttribute(name, "");
+    else this.removeAttribute(name);
+    return on;
+  };
+  await fire(tab("Builder"), "click");
+  await settle();
+  // Its Start from shows the fan-in's list, in order, read-only: one choice would drop the others.
+  const startFrom = $("#plan-builder").querySelector('[data-key="s2-apply"]');
+  assert.equal(startFrom.localName, "input");
+  assert.equal(startFrom.value, "core, docs");
+  assert.ok(startFrom.hasAttribute("readonly"));
+  const waits = $("#plan-builder").querySelector('[data-key="s2-after-docs"]');
+  assert.equal(waits.checked, true);
+  waits.checked = false;
+  await fire(waits, "change");
+  assert.equal($("#plan-editor-text").value.split("\n")[2], "join after core @w1:app apply=core Join the work of core and docs.");
+  await fire(tab("Graph"), "click");
+  await settle();
+  const joined = viewOf(box);
+  // docs leads to no pull request now: it is in the part after the last one.
+  assert.deepEqual([...joined.cards].map(([id, c]) => [id, c.lines["fan-in"], c.lines.parallel]),
+    ["core", "join", "review", "ship", "docs"].map((id) => [id, undefined, undefined]));
+  assert.deepEqual(joined.arrows, ["core->join apply", "join->review apply", "review->ship after"]);
+  assert.equal(joined.cards.get("join").name,
+    "join, Join the work of core and docs, Model step · @w1:app, after core, applies the work of core. Edit it");
+  assert.deepEqual(joined.legend.slice(0, 2), ["Solid arrow: builds on the work of the step it comes from (apply)", "Dotted arrow: runs after the step it comes from"]);
+  assert.ok(!joined.legend.includes(FAN_IN_LEGEND) && !key().includes(FAN_IN_KEY));
+  assert.ok(!intro().includes("fan-in"), intro());
+  $("#plan-editor").close();
+
+  // A plan card's View graph, as the plan runs: core done, docs running, join waiting for it.
+  // Each step's task gives the steps whose work it applies (its shape's apply: a list for the
+  // fan-in).
+  tasksAre([
+    step(9, 40, "core", "done", { finished_ms: ago(30), shape: { checks: ["test"] }, card: { peer: "w1", started_ms: ago(45) } }),
+    step(9, 41, "docs", "running", {
+      target: "w2", progress: { phase: "running", text: "editing docs/export.md" }, card: { peer: "w2", started_ms: ago(20) },
+    }),
+    step(9, 42, "join", "waiting", { after: ["core", "docs"], shape: { apply: ["core", "docs"] } }),
+    step(9, 43, "review", "waiting", { after: ["join"], shape: { apply: "join" } }),
+    step(9, 44, "ship", "waiting", { after: ["review"], pull_request: true }),
+  ]);
+  const live = viewOf(await viewGraph(9));
+  assert.equal(live.label, "Plan 9: 5 steps");
+  assert.deepEqual([...live.cards].map(([id, c]) => [id, c.lines.status, c.lines["fan-in"], c.lines.parallel]), [
+    ["core", "Done on w1 in 15 min", undefined, "In parallel with docs"],
+    ["docs", "Running on w2 for 20 min", undefined, "In parallel with core"],
+    ["join", "Waiting for docs to finish", "Fan-in: joins the work of core and docs", undefined],
+    ["review", "Waiting for join to finish", undefined, undefined],
+    ["ship", "Waiting for review to finish", undefined, undefined],
+  ]);
+  assert.deepEqual(live.arrows, ["core->join apply", "docs->join apply", "join->review apply", "review->ship after"]);
+  assert.ok(live.legend.includes(FAN_IN_LEGEND), live.legend.join(" | "));
+  await press("Escape");
+  assert.ok(!$("#graph-dialog").open);
+
+  // An evidence run's report, as GET /api/runs/ID gives its steps: the fan-in's apply a list.
+  const graph = [
+    { id: "core", kind: "model", target: "@w1:app", checks: ["test"], after: [], status: "done" },
+    { id: "docs", kind: "model", target: "@w2:app", after: [], status: "done" },
+    { id: "join", kind: "model", target: "@w1:app", after: ["core", "docs"], apply: ["core", "docs"], status: "done" },
+    { id: "review", kind: "model", target: "@w1:app", after: ["join"], apply: "join", status: "done" },
+    { id: "ship", kind: "pr", target: "@w1:app", after: ["review"], status: "failed" },
+  ];
+  answer = (url) => {
+    assert.equal(url, "/api/runs/r9");
+    return {
+      verdict: "Not proven: step ship failed", summary: { passed: false }, signatures: [], previews: [], documents: 0,
+      pull_requests: [], workiq: [], e2e: 0, perf: 0, report: "# The run", graph,
+    };
+  };
+  await sandbox.openRun("r9");
+  const run = viewOf($("#run-graph-view"));
+  assert.deepEqual([...run.cards].map(([id, c]) => [id, c.status, c.lines["fan-in"], c.lines.parallel]), [
+    ["core", "done", undefined, "In parallel with docs"],
+    ["docs", "done", undefined, "In parallel with core"],
+    ["join", "done", "Fan-in: joins the work of core and docs", undefined],
+    ["review", "done", undefined, undefined],
+    ["ship", "failed", undefined, undefined],
+  ]);
+  assert.deepEqual(run.arrows, ["core->join apply", "docs->join apply", "join->review apply", "review->ship after"]);
+  $("#run-dialog").close();
+}
+
 const sections = {
   editor: editorCases, dialog: dialogCases, live: liveCases, playbook: playbookCases, run: runCases, room: roomCases, help: helpCases,
-  table: tableCases, fit: fitCases,
+  table: tableCases, fit: fitCases, fanin: fanInCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);

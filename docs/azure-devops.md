@@ -174,6 +174,16 @@ policies** is usually the **Project Administrators**'. A token needs scopes that
 those calls and read the account's permissions: when Azure DevOps doesn't answer, the stage says
 it couldn't read what the account may do, and offers nothing.
 
+### For the Inbox's pull request reviews
+
+The [Inbox](inbox.md)'s [pull request reviews](inbox.md#pull-request-reviews)
+([#2189](https://github.com/mcbelton/proofkin/issues/2189)) read a pull request someone asks
+you to review with the repository's account: the pull request, then the files and lines it
+changes (Read, token scope Code (Read)). In between, they ask Azure DevOps (its security API)
+whether the account has **Contribute to pull requests** on the repository, and leave a pull
+request it may not review to you, saying why. When Azure DevOps doesn't answer, the handler
+says it couldn't read whether you may review it.
+
 ### For Azure Boards
 
 Tracking runs in the project's [Azure Boards](#azure-boards) also needs **View work items in
@@ -740,11 +750,14 @@ project, which needs Work Items (Read) there. A work item the agent can't read i
 before any model is asked: **Describe** says why next to the field, in the agent's words, and
 keeps what you typed (*Couldn't read work item 42 of acme/shop: no repository of Azure DevOps
 project acme/shop is connected …*). `POST /api/plans/draft` then answers HTTP 400 with
-`"field": "issue"`.
+`"field": "issue"`. Otherwise it answers the plan with its `questions`: what none of your
+goal, the work item's text and your decisions settles, which **Describe** shows with a field
+for each answer (it takes your `answers` with the next draft, as for an issue: [Drafting a
+plan with a model](../README.md#drafting-a-plan-with-a-model)).
 
 A lead's `draft_plan` drafts with its session's provider and model, in the background (see
 [Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)): its end wakes the lead with
-the plan and its problems, not the work item's text.
+the plan, its problems and the questions the draft leaves open, not the work item's text.
 
 ### Work items assigned to you, in the Inbox
 

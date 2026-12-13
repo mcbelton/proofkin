@@ -1,0 +1,69 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-NO-PLACEHOLDER-2277",
+      "area": "plans",
+      "claim": "A drafted plan carries no placeholder (to confirm, to be confirmed, TBD or TBC standing in for a value) for what the goal, the issue or the owner's decisions settle. The drafter's prompt asks for none: under Not included, the concrete things the goal names as left out, or no such part; what none of them settles is asked of the owner in a questions block after the plan's, never in its text. Its example description shows no placeholder. A goal that names everything drafts in one try with no placeholder and an empty questions list. A draft with a placeholder goes back to the model once, naming where it is and what to write there instead, and the fixed draft is returned. Placeholders are found where they stand in for a value (alone, after a label or a list marker, in emphasis or in brackets), not where text names the words (in a sentence, in backticks or in quotes).",
+      "tests": [
+        "lib::plan_draft::a_goal_that_names_everything_drafts_with_no_placeholder",
+        "lib::plan_draft::a_draft_with_a_placeholder_the_goal_settles_is_fixed_before_it_is_returned",
+        "lib::plan_draft::tidy::placeholders_are_found_where_they_stand_in_for_a_value_not_where_text_names_them",
+        "lib::plan_draft::the_prompt_asks_for_the_kind_and_an_about_text_with_headings_by_kind"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-QUESTIONS-2277",
+      "area": "plans",
+      "claim": "POST /api/plans/draft answers with questions beside the plan: what the plan needs that none of the goal, the issue and the owner's decisions settles, empty when nothing is open. They are the questions the model asked in its questions block after the plan's (never read as part of the plan, and asked of the model again in a try that fixes the plan), then one for each placeholder still left after the draft's one retry: it is taken out of the plan's text, with its line or its part when nothing else is left there. One under Not included is dropped instead, with the part when nothing else is left. The request takes the owner's answers (answers, each {question, answer}): the redraft's prompt gives the answered ones as the owner's decisions, as external content, and leaves out unanswered ones; with a plan to change, the answers stand for the note. An answer without its question, or more than 20, is refused before anything is read or a model is asked. A lead's draft_plan, which drafts in the background (#2326), wakes its lead with the questions after what the check found and before the plan, to ask the owner and draft the plan again with their answers; the most questions a draft returns, each as long as one may be, still leave the longest plan the lead is given whole.",
+      "tests": [
+        "lib::plan_draft::a_question_nothing_settles_comes_back_in_the_questions_list_not_in_the_plan",
+        "lib::plan_draft::the_owners_answers_reach_the_redraft_as_their_decisions",
+        "lib::ui::develop::drafts::a_drafts_questions_wake_the_lead_before_its_plan_to_ask_the_owner"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-DIALOG-2277",
+      "area": "plans",
+      "claim": "Plan › Draft with a model… shows the questions POST /api/plans/draft answers beside the drafted plan, in Describe above What should change?, under The model's questions, each with a labelled field for its answer, the first one focused, the drafted plan in the editor. Draft plan sends the plan with what the owner answered (each with its question as the draft asked it, unanswered ones left out) and any note, asking nothing before the plan changes; answers alone stand for the note. The questions the redraft leaves open show again; once none is left, the plan shows in the view it is edited in. What was answered stays through a refusal and while the editor closes and opens on the same plan; another plan, or none, drops the questions. A draft that asks nothing, or an agent that answers no questions list, leaves the dialog as it was: no questions, no answers sent, and Replace the plan in the editor? asked before a draft without a note replaces it.",
+      "tests": [
+        "ui::plan_draft_shows_the_drafts_questions_and_sends_the_answers_with_the_redraft",
+        "ui::plan_draft_with_no_questions_works_as_before"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-TIDY-2277",
+      "area": "plans",
+      "claim": "A draft with no claims goes back to the model once with that named, and only once, in the same one retry as its placeholders: in the try that fixes its errors if it has any, else in a try of its own after those (one past the three when they first show in the last), whose plan is kept only if it has no more errors. A draft that still has none comes back as it is, with a no_claims warning. Then, without the model, each word in a step's text that the plan check reads as an option (attempts=3., model=.), found as its warning finds it, goes in backticks, with sentence punctuation after it left outside; the step's options and its text already in backticks stay as they are, and the draft has no such warning.",
+      "tests": [
+        "lib::plan_draft::a_draft_with_no_claims_goes_back_to_the_model_once_and_only_once",
+        "lib::plan_draft::option_shaped_words_in_a_steps_text_come_back_in_backticks",
+        "lib::plan_draft::tidy::option_shaped_words_in_a_steps_text_go_in_backticks_and_nothing_else_changes"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-CONVENTIONS-2277",
+      "area": "plans",
+      "claim": "The drafter reads a linked repository's plan conventions at the commit of origin's default branch as its clone has it after the fetch drafting starts with, not from the clone's working copy, which may be behind; when the fetch fails, the draft goes on with the commit origin's branch was last fetched at. The draft follows those conventions, and its first lines name that commit: // Drafted with the plan conventions of owner/repo at <commit> (origin/<branch>). A redraft leaves those lines out of what its model reads. A linked folder that isn't a repository of its own is read as its working copy, as before.",
+      "tests": [
+        "lib::plan_draft::the_conventions_come_from_origins_default_branch_when_the_working_copy_is_behind"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-RELATED-2309",
+      "area": "plans",
+      "claim": "The drafter's prompt lists the tracker's open issues it is given (the owner's drafts in the Plan box read them) that no plan running here works on, and asks the model to take into the plan those that change the same area or files as its work or build on it, each named with issue= on the step that does its work, and to leave the others out. An issue a running plan works on (named in the tracker's repository or as owner/repo#N) and the issue the plan is for are left out of the list, and a plan that goes back to a peer's model gets no such section. When the model is unsure an issue belongs, it asks the owner in the questions block, and that question comes back in the questions list, not in the plan.",
+      "tests": [
+        "lib::plan_draft::the_prompt_lists_the_open_issues_no_running_plan_works_on_and_leaves_out_those_one_does",
+        "lib::plan_draft::a_question_about_an_open_issue_the_model_is_unsure_of_comes_back_in_the_questions"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-PARALLEL-2309",
+      "area": "plans",
+      "claim": "The drafter's plan format gives apply=a,b (a fan-in) where it gave apply= one step, and its prompt asks for parts of the work that don't need each other's work as steps with no after between them, joined by one fan-in step on a light model (after and apply= naming each, its target's mechanical pick at low effort) before the review, which applies the fan-in's work, with the pull request step after the review. The prompt's example parses with that fan-in at low effort, and a draft laid out that way checks out with no errors and no suggestion to join work on separate branches: its pull request goes from one branch.",
+      "tests": [
+        "lib::plan_draft::the_prompt_lays_out_independent_steps_in_parallel_joined_by_a_light_fan_in"
+      ]
+    }
+  ]
+}

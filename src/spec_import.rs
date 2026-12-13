@@ -1361,7 +1361,7 @@ mod tests {
         assert_eq!(impl_.context, ["spec-001-photo-albums"]);
         assert_eq!(impl_.claims, ["US-1", "US-2", "FR-001", "FR-002", "FR-003"]);
         assert!(impl_.prompt.contains("tasks.md in order") && impl_.prompt.contains("empty album"));
-        assert_eq!(plan.steps[1].apply.as_deref(), Some("impl"));
+        assert_eq!(plan.steps[1].apply, ["impl"]);
         assert!(plan.steps[2].approve && plan.steps[2].claims == ["SC-001", "SC-002"]);
         assert!(text.contains("// Warning: spec.md has 1 open question"));
     }

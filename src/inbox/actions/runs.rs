@@ -1,11 +1,11 @@
 //! The handlers' runs (#2188): `inbox/runs.json` in the owner's profile, owner-only. Each run
 //! of a handler on a request is kept: the request and the triage it ran on, how it ended, what
 //! the model proposed (each action with what it acts on, its repository and the policy that
-//! applied there, its title and its text, secrets redacted and cut), what the engine dropped
-//! of the model's answer and what Proofkin's rules left out of the request, each with why, the
-//! model and the calls it used. A handler runs once on each triage of a request (see
-//! [`Runs::ran`]). The file also keeps each handler's calls today, against its daily budget
-//! (see [`Used`]).
+//! applied there, its title and its text, secrets redacted and cut, and the texts it would post
+//! on a pull request's lines, secrets redacted), what the engine dropped of the model's answer
+//! and what Proofkin's rules left out of the request, each with why, the model and the calls it
+//! used. A handler runs once on each triage of a request (see [`Runs::ran`]). The file also
+//! keeps each handler's calls today, against its daily budget (see [`Used`]).
 //!
 //! Each proposal also keeps what Proofkin did with it by its policy (see [`Acted`] and
 //! [`super::policies`]): nothing, for one whose action was off; the exact change its action
@@ -56,7 +56,9 @@ pub enum Outcome {
     Proposed,
     /// The model proposed nothing the handler may take.
     Nothing,
-    /// Proofkin's rules left nothing to act for: no model was asked.
+    /// Proofkin's rules left nothing to act for, or its built-in handler's own declined it (see
+    /// [`super::Declined`]): no model was asked. A built-in's decline may propose its polite
+    /// reply.
     Refused,
     /// The model's answer wasn't the JSON asked for.
     Failed,
@@ -110,6 +112,11 @@ pub struct Proposal {
     pub title: Option<String>,
     /// What it would post or do, in plain text.
     pub text: String,
+    /// Where exactly its built-in handler's own rules said it acts, for its action's draft (see
+    /// [`super::Ruling`]): the threads a review posts on the head it reviewed, or the head an
+    /// approval approves (#2189). Null for the model's proposals.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub at: Value,
     /// What Proofkin did with it by its policy: none until it acts on it, and for an action it
     /// can't take yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +308,12 @@ pub struct Run {
     /// follow follows, or to hand its request over to the owner. None for a run on a triage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<String>,
+    /// When a change it proposed found that what it acts on had moved since (see
+    /// [`super::act::Made::Again`]), such as a pull request whose head moved since its review,
+    /// in seconds since the Unix epoch: it no longer counts as its handler's run on the
+    /// request's triage, so its handler runs on the request again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<u64>,
 }
 
 /// A handler's calls on a day, against its daily budget.
@@ -430,11 +443,13 @@ impl Runs {
     }
 
     /// Whether the handler of the kind `handler` ran on the revision `revision` of request
-    /// `request`, triaged at `triaged`: a follow's runs don't count.
+    /// `request`, triaged at `triaged`: a follow's runs don't count, nor one whose handler runs
+    /// again (see [`Run::again`]).
     pub fn ran(&self, handler: &str, request: &str, revision: u32, triaged: u64) -> bool {
         self.runs.iter().any(|run| {
             run.handler.eq_ignore_ascii_case(handler)
                 && run.follow.is_none()
+                && run.again.is_none()
                 && run.request == request
                 && run.revision == revision
                 && run.triaged == triaged
@@ -524,8 +539,9 @@ impl Runs {
         self.set_used(handler, used);
     }
 
-    /// Keeps `run`, with a new ID, its texts' secrets redacted, and each cut; returns its ID. A
-    /// run on a triage ends its request's wait for its handler (see [`Unread`]).
+    /// Keeps `run`, with a new ID, its texts' secrets redacted, those it would post on a pull
+    /// request's lines too (see [`redacted_at`]), and each cut; returns its ID. A run on a
+    /// triage ends its request's wait for its handler (see [`Unread`]).
     pub fn record(&mut self, run: Run) -> String {
         let id = self.new_id();
         if run.follow.is_none() {
@@ -551,6 +567,7 @@ impl Runs {
                     .map(|title| cut(&redacted(&title), MAX_TITLE_CHARS)),
                 text: cut(&redacted(&proposal.text), MAX_TEXT_CHARS),
                 target: cut(&redacted(&proposal.target), MAX_NOTE_CHARS),
+                at: redacted_at(proposal.at),
                 ..proposal
             })
             .collect();
@@ -597,4 +614,23 @@ pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> Result<usize> 
         return Ok(0);
     }
     Runs::update(profile, |runs| Ok(runs.prune(now, retention_secs)))
+}
+
+/// `at`, where a proposal or its change acts (see [`Proposal::at`]), with the secrets of the
+/// texts it posts on a pull request redacted: those of a review's threads, and of its answers
+/// to its earlier threads and its resolutions of them (#2189).
+pub(super) fn redacted_at(mut at: Value) -> Value {
+    if !at.is_object() {
+        return at;
+    }
+    for key in ["threads", "answer", "resolve"] {
+        let listed = at.get_mut(key).and_then(Value::as_array_mut);
+        for thread in listed.into_iter().flatten() {
+            let text = thread.get("text").and_then(Value::as_str).map(redacted);
+            if let Some(text) = text {
+                thread["text"] = Value::String(text);
+            }
+        }
+    }
+    at
 }

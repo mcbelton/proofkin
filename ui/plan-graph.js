@@ -13,16 +13,19 @@
 // progress and its pull request, that folds and opens it, and Expand all. Only the arrows no
 // other path implies are drawn, solid where a step builds on another's work (apply) and dotted
 // where it only runs after it; the implied ones are counted, shown while their step is hovered
-// or focused, and all of them with Show every dependency. Hovering or focusing a card lights
-// up the steps it waits for and those that wait for it. Tab goes through the steps in plan
-// order, the arrow keys follow the arrows (onto wrapped rows too), Enter opens a step, and +,
-// − and 0 zoom (never below 100%). A legend in short says what its arrows and statuses are,
-// on one line under the toolbar while it fits; How to read this, a button of the toolbar, opens
-// what the view shows, the legend in full, what each card says and the keys, which are the
-// drawing's description too, so the drawing takes the room (#1539). A table lists the same
-// steps and links (docs/plan-table.md), what each depends on in one column (the step whose work
-// it applies marked so), each step's model and effort as they resolve where a step has one, in a
-// box of its own that scrolls with its Step column kept in view, no step name broken inside.
+// or focused, and all of them with Show every dependency. A fan-in, a step that joins the work
+// of several steps (apply=a,b, #2309), has a solid arrow from each and names them on its card;
+// each step it joins that runs in parallel with another of them says which. Hovering or
+// focusing a card lights up the steps it waits for and those that wait for it. Tab goes
+// through the steps in plan order, the arrow keys follow the arrows (onto wrapped rows too),
+// Enter opens a step, and +, − and 0 zoom (never below 100%). A legend in short says what its
+// arrows and statuses are, on one line under the toolbar while it fits; How to read this, a
+// button of the toolbar, opens what the view shows, the legend in full, what each card says
+// and the keys, which are the drawing's description too, so the drawing takes the room
+// (#1539). A table lists the same steps and links (docs/plan-table.md), what each depends on
+// in one column (each step whose work it applies marked so), each step's model and effort as
+// they resolve where a step has one, in a box of its own that scrolls with its Step column
+// kept in view, no step name broken inside.
 // Over a running plan's graph, its summary strip (ui/plan-summary.js) has a
 // segment per step, colored by its status, that goes to its step and opens its part, the
 // steps counted by status, the running ones, the plan's wait: lines, and when it started or
@@ -145,10 +148,15 @@ const planGraph = (() => {
   /// `text` cut to `most` characters, ending with "…" when it was longer.
   const clip = (text, most) => ([...text].length > most ? `${[...text].slice(0, most - 1).join("")}…` : text);
 
+  /// The steps whose work a step applies (its apply=: one step's name, or a list of them for a
+  /// fan-in, #2309), each once, in the order it applies them.
+  const appliedOf = (apply) => [...new Set([].concat(apply ?? []).filter((id) => id != null && id !== "").map(String))];
+
   /// The graph of `list` (steps in plan order): its nodes, and an arrow to each from each
   /// step it runs after. A step that applies the work of one it runs after has one arrow
-  /// from it, an "apply" one; an apply of a step further back has its own. A node of a running
-  /// plan (`live`) also has what its card says of its run (see fromTasks).
+  /// from it, an "apply" one; an apply of a step further back has its own. A fan-in, which
+  /// applies the work of several (`apply` a list), has an "apply" arrow from each. A node of a
+  /// running plan (`live`) also has what its card says of its run (see fromTasks).
   function graphOf(list) {
     const nodes = list.map((n, index) => ({
       index,
@@ -156,7 +164,6 @@ const planGraph = (() => {
       model: null,
       modelOf: null,
       effortOf: null,
-      apply: null,
       todo: "",
       title: "",
       status: null,
@@ -173,6 +180,7 @@ const planGraph = (() => {
       waited: [],
       ...n,
       after: [...new Set(n.after ?? [])],
+      apply: appliedOf(n.apply),
       checks: n.checks ?? [],
       checkResults: n.checkResults ?? [],
       checkLive: n.checkLive ?? [],
@@ -184,10 +192,61 @@ const planGraph = (() => {
       if (first.has(from) && from !== n.id) edges.push({ from, to: n.id, kind, source: first.get(from), target: n.index });
     };
     for (const n of nodes) {
-      for (const a of n.after) arrow(a, n, a === n.apply ? "apply" : "after");
-      if (n.apply && !n.after.includes(n.apply)) arrow(n.apply, n, "apply");
+      for (const a of n.after) arrow(a, n, n.apply.includes(a) ? "apply" : "after");
+      for (const a of n.apply) if (!n.after.includes(a)) arrow(a, n, "apply");
     }
     return { nodes, edges };
+  }
+
+  /// The fan-ins of `graph` (#2309): each step that applies the work of several of its steps
+  /// joins them, and `joins` has, by its index, those it joins, in the order it applies them;
+  /// each step a fan-in joins that runs in parallel with another it joins (neither runs after
+  /// the other, directly or through other steps) has, in `parallel` by its index, those it runs
+  /// in parallel with, in plan order. Both are empty for a plan without a fan-in.
+  function fanInsOf(graph) {
+    const nodes = graph.nodes;
+    const first = new Map();
+    for (const n of nodes) if (!first.has(n.id)) first.set(n.id, n.index);
+    const next = nodes.map(() => []);
+    for (const n of nodes) {
+      for (const id of new Set([...(n.after ?? []), ...appliedOf(n.apply)])) {
+        if (first.has(id) && first.get(id) !== n.index) next[first.get(id)].push(n.index);
+      }
+    }
+    const reach = new Map();
+    /// Whether step `to` runs after step `from`, directly or through other steps.
+    const runsAfter = (to, from) => {
+      if (!reach.has(from)) {
+        const seen = new Set();
+        const todo = [from];
+        while (todo.length) {
+          for (const w of next[todo.pop()]) {
+            if (!seen.has(w)) {
+              seen.add(w);
+              todo.push(w);
+            }
+          }
+        }
+        reach.set(from, seen);
+      }
+      return reach.get(from).has(to);
+    };
+    const joins = new Map();
+    const parallel = new Map();
+    for (const n of nodes) {
+      const joined = appliedOf(n.apply).filter((id) => first.has(id) && id !== n.id);
+      if (joined.length < 2) continue;
+      joins.set(n.index, joined);
+      for (const a of joined) {
+        for (const b of joined) {
+          const [i, j] = [first.get(a), first.get(b)];
+          if (i === j || runsAfter(i, j) || runsAfter(j, i)) continue;
+          (parallel.get(i) ?? parallel.set(i, new Set()).get(i)).add(j);
+        }
+      }
+    }
+    const inPlanOrder = (at) => [...at].sort((x, y) => x - y).map((v) => nodes[v].id);
+    return { joins, parallel: new Map([...parallel].map(([v, at]) => [v, inPlanOrder(at)])) };
   }
 
   /// The graph of a parsed plan (planText.parsePlan): a step that runs a model names the
@@ -211,7 +270,7 @@ const planGraph = (() => {
         effortOf: chosen("effort", plan.effort),
         checks: planText.valuesOf(s, "verify"),
         after: s.after,
-        apply: planText.valuesOf(s, "apply")[0] ?? null,
+        apply: planText.valuesOf(s, "apply"),
         todo,
         title: firstSentence(todo),
       };
@@ -220,7 +279,8 @@ const planGraph = (() => {
 
   const fromText = (text) => fromPlan(planText.parsePlan(text));
 
-  /// The graph of a saved run's steps (GET /api/runs/ID's `graph`).
+  /// The graph of a saved run's steps (GET /api/runs/ID's `graph`: a step's `apply` is one
+  /// step's name, or a list for a fan-in).
   function fromSteps(steps) {
     return graphOf(steps.map((s) => ({
       id: s.id,
@@ -246,10 +306,11 @@ const planGraph = (() => {
 
   /// The graph of a plan's steps as the page has them (GET /api/tasks), live: each node with
   /// its status and activity, and its task, issue and pull request (with how it stands, its
-  /// card's `pull`); and what its card says of its run (docs/plan-view-data.md): the peer it
-  /// runs or ran on, its attempt, when it started and ended, why it failed, what it waits for
-  /// and the waits its card recorded (`waited`, for the Timeline), its checks as they go and
-  /// end, and its model and effort as they resolve. Its `run` is the
+  /// card's `pull`), and the steps whose work it applies (its shape's `apply`: one step's name,
+  /// or a list for a fan-in); and what its card says of its run (docs/plan-view-data.md): the
+  /// peer it runs or ran on, its attempt, when it started and ended, why it failed, what it
+  /// waits for and the waits its card recorded (`waited`, for the Timeline), its checks as
+  /// they go and end, and its model and effort as they resolve. Its `run` is the
   /// plan's, for its summary strip: when it started (else when its first step's task did, as
   /// its card says) and ended, and its wait: lines. `resumedIn(t)` names the plan that resumes
   /// step `t`, if one does.
@@ -488,13 +549,15 @@ const planGraph = (() => {
 
   /// What node `n`'s accessible name says after its card's lines: its pull request, which a
   /// running plan's pull request step links to apart from its card, and what it runs after and
-  /// whose work it applies, which only its arrows show.
-  function unshown(n) {
+  /// whose work it applies, which only its arrows show (a fan-in's card names the steps it
+  /// joins: `joins`).
+  function unshown(n, joins = false) {
     const pull = n.live && n.kind === "pr" && n.pull?.url ? pullText(n).replace(" · ", ", ") : null;
+    const applied = appliedOf(n.apply);
     return [
       pull ? `${pull.charAt(0).toLowerCase()}${pull.slice(1)}` : null,
       n.after.length ? `after ${n.after.join(", ")}` : null,
-      n.apply ? `applies the work of ${n.apply}` : null,
+      applied.length && !joins ? `applies the work of ${andList(applied)}` : null,
     ].filter(Boolean);
   }
 
@@ -567,9 +630,11 @@ const planGraph = (() => {
   /// What node `n`'s card says under its name, title, kind and status: what it is doing now
   /// (under its status's words), why the boss sent it there and what became of it when the boss
   /// restarted, the change a model suggests (`mark`), the plan check's
-  /// `problems` with it, its checks, its model and effort, and its issue and pull request (a
-  /// running plan's pull request step says when it has none yet).
-  function cardLines(n, problems, mark) {
+  /// `problems` with it, the steps it joins as a fan-in (`fan.joins`) and those it runs in
+  /// parallel with before a fan-in joins them (`fan.parallel`, see fanInsOf), its checks, its
+  /// model and effort, and its issue and pull request (a running plan's pull request step says
+  /// when it has none yet).
+  function cardLines(n, problems, mark, fan = {}) {
     const checks = checksWords(n);
     const model = modelWords(n).join(" · ");
     return [
@@ -578,6 +643,8 @@ const planGraph = (() => {
       n.status && n.status !== "resumed" && n.restart ? { role: "restart", text: n.restart, indent: true } : null,
       mark ? { role: "mark", text: MARKS[mark].line } : null,
       ...problems.map((p) => ({ role: p.error ? "error" : "warning", text: `${p.error ? "Error" : "Warning"}: ${p.message}` })),
+      fan.joins?.length ? { role: "fan-in", text: `Fan-in: joins the work of ${andList(fan.joins)}` } : null,
+      fan.parallel?.length ? { role: "parallel", text: `In parallel with ${andList(fan.parallel)}` } : null,
       checks ? { role: "checks", text: `Checks: ${checks}` } : null,
       model ? { role: "model", text: `${model.charAt(0).toUpperCase()}${model.slice(1)}` } : null,
       ...linksOf(n).map((l) => ({ role: l.role, text: l.text })),
@@ -624,15 +691,17 @@ const planGraph = (() => {
   /// The layout of `graph` (planLayout's, ui/plan-layout.js) for a view `width` CSS pixels
   /// wide, as of `now` (ms): each card with what its step does (on TITLE_LINES lines at most),
   /// its kind and who runs it, its status line, what it is doing now, the change a model
-  /// suggests (`marks`), the plan check's `problems` with it, its checks, model and effort, and
+  /// suggests (`marks`), the plan check's `problems` with it, the steps a fan-in joins and
+  /// those each of them runs in parallel with, its checks, model and effort, and
   /// its issue and pull request; each part header with its number and title, progress and pull
   /// request. `open` and `expandAll` say which parts the user opened or folded. Its `headings`
-  /// keep each header's name, progress and pull request step, and `timed` says whether a card
-  /// says how long something has gone on.
+  /// keep each header's name, progress and pull request step, `timed` says whether a card
+  /// says how long something has gone on, and `fanIns` whether the plan has a fan-in.
   function layout(graph, { width = WIDTH, open = null, expandAll = false, problems = null, marks = null, now = Date.now() } = {}) {
     const byStep = new Map();
     for (const p of problems ?? []) if (p.step) (byStep.get(p.step) ?? byStep.set(p.step, []).get(p.step)).push(p);
     const headings = new Map();
+    const { joins, parallel } = fanInsOf(graph);
     let timed = false;
     const laid = planLayout.layout(graph.nodes.map((n) => {
       const status = n.status ? statusLine(n, now) : null;
@@ -647,11 +716,12 @@ const planGraph = (() => {
         pr: n.kind === "pr",
         status: n.status,
         statusText: status?.text ?? "",
-        lines: cardLines(n, byStep.get(n.id) ?? [], markOf(marks, n.id)),
+        lines: cardLines(n, byStep.get(n.id) ?? [], markOf(marks, n.id), { joins: joins.get(n.index), parallel: parallel.get(n.index) }),
       };
     }), { width, measure, open, expandAll, titleLines: TITLE_LINES, heading: (part) => heading(graph, part, headings) });
     laid.headings = headings;
     laid.timed = timed;
+    laid.fanIns = joins.size > 0;
     laid.height = drawnHeight(laid);
     return laid;
   }
@@ -961,6 +1031,8 @@ const planGraph = (() => {
     now: "pg-line pg-now",
     placed: "pg-line pg-placed",
     restart: "pg-line pg-restart",
+    "fan-in": "pg-line pg-fan-in",
+    parallel: "pg-line pg-parallel",
     checks: "pg-line pg-checks",
     model: "pg-line pg-model",
     "pull-state": "pg-line pg-pull-state",
@@ -1213,7 +1285,7 @@ const planGraph = (() => {
     const action = st.opts.onActivate ? st.opts.actionLabel ?? "Show it" : null;
     const mark = markOf(st.opts.marks, n.id);
     const own = c.lines.filter((l) => !LINKED.has(l.role));
-    const name = [linesSaid(own), ...unshown(n)].join(", ");
+    const name = [linesSaid(own), ...unshown(n, own.some((l) => l.role === "fan-in"))].join(", ");
     const task = String(n.todo ?? "").trim();
     // The card's description, by reference: hidden, so it is read only as its description.
     const descId = task ? `${st.id}-desc-${c.index}` : null;
@@ -1481,16 +1553,17 @@ const planGraph = (() => {
     .map((part) => (/^\S{1,48}$/.test(part) ? html("span", { class: "pg-whole", text: part }) : part));
 
   /// What node `n` depends on, for its cell of the table (#1539): the steps it runs after, and
-  /// the step whose work it builds on marked "(applies)" ("account (applies)"), last where it
-  /// doesn't run after it too. Each name and the mark are whole on one line, the cell wrapping
-  /// between them; "—" for none.
+  /// each step whose work it builds on marked "(applies)" ("account (applies)"; a fan-in's
+  /// several, #2309), last where it doesn't run after it too. Each name and the mark are whole
+  /// on one line, the cell wrapping between them; "—" for none.
   function dependsOn(n) {
-    const ids = n.apply && !n.after.includes(n.apply) ? [...n.after, n.apply] : n.after;
+    const applied = appliedOf(n.apply);
+    const ids = [...n.after, ...applied.filter((id) => !n.after.includes(id))];
     if (!ids.length) return ["—"];
     return ids.flatMap((id, i) => [
       ...(i ? [", "] : []),
       html("span", { class: "pg-whole", text: id }),
-      ...(id === n.apply ? [" ", html("span", { class: "pg-whole pg-applies", text: "(applies)" })] : []),
+      ...(applied.includes(id) ? [" ", html("span", { class: "pg-whole pg-applies", text: "(applies)" })] : []),
     ]);
   }
 
@@ -1562,17 +1635,23 @@ const planGraph = (() => {
   }
 
   /// What the lines, statuses and marks mean: in full in How to read this, and the arrows and
-  /// the statuses in short under the toolbar.
+  /// the statuses in short under the toolbar. A plan with a fan-in has its solid arrows that
+  /// join in one step in them too.
   function drawLegend(st) {
     const line = (kind) => svg("svg", { viewBox: "0 0 28 10", "aria-hidden": "true" },
       svg("line", { x1: 1, y1: 5, x2: 27, y2: 5, class: `pg-edge pg-edge-${kind}` }));
+    // Two solid arrows that join in one: a fan-in.
+    const joined = () => svg("svg", { viewBox: "0 0 28 10", "aria-hidden": "true" },
+      svg("path", { d: "M1 1 L14 5 M1 9 L14 5 L27 5", class: "pg-edge pg-edge-apply" }));
     const icon = (s) => svg("svg", { class: "pg-icon", "data-status": s, viewBox: "0 0 12 12", "aria-hidden": "true" }, svg("path", { d: ICONS[s] }));
     const nodes = st.graph.nodes;
     const statuses = Object.keys(STATUSES).filter((s) => nodes.some((n) => n.status === s));
     const marks = Object.keys(MARKS).filter((m) => nodes.some((n) => markOf(st.opts.marks, n.id) === m));
     const implied = st.laid.implied.length > 0;
+    const fanIns = st.laid.fanIns;
     st.legend.replaceChildren(...[
       html("li", {}, line("apply"), "Solid arrow: builds on the work of the step it comes from (apply)"),
+      fanIns ? html("li", {}, joined(), "Solid arrows into one step: a fan-in, which joins the work of the steps they come from (apply=a,b)") : null,
       html("li", {}, line("after"), "Dotted arrow: runs after the step it comes from"),
       implied ? html("li", {}, line("implied"), "Dashed arrow: an implied dependency, which a path of other arrows already makes it wait for") : null,
       ...statuses.map((s) => html("li", {}, icon(s), STATUSES[s])),
@@ -1582,6 +1661,7 @@ const planGraph = (() => {
     ].filter(Boolean));
     st.key.replaceChildren(...[
       html("li", {}, line("apply"), "Builds on its work (apply)"),
+      fanIns ? html("li", {}, joined(), "Joins their work (fan-in)") : null,
       html("li", {}, line("after"), "Runs after it"),
       implied ? html("li", {}, line("implied"), "Implied") : null,
       ...statuses.map((s) => html("li", {}, icon(s), STATUSES[s])),
@@ -1589,13 +1669,15 @@ const planGraph = (() => {
   }
 
   /// What the view shows, in a few sentences, first in How to read this: its cards (with their
-  /// status, once its steps have one), its arrows and its parts, and over a running plan's
-  /// graph its strip and its Timeline.
+  /// status, once its steps have one), its arrows, its fan-ins and the steps they join, and its
+  /// parts, and over a running plan's graph its strip and its Timeline.
   function introOf(st) {
     const live = st.graph.nodes.some((n) => n.status);
+    const fanIns = fanInsOf(st.graph).joins.size > 0;
     return [
       `Each step is a card with ${live ? "its status, " : ""}its kind and who runs it.`,
       "A solid arrow goes to a step that builds on another's work, a dotted one to a step that only runs after it; arrows another path already implies are hidden.",
+      fanIns ? "Steps that can run at the same time are stacked in one column. A fan-in joins the work of several steps, a solid arrow from each: its card names them, and each of them that runs in parallel with another says which." : "",
       "A plan with several pull requests is shown in parts, one per pull request, each folding to its header.",
       st.graph.run ? "Over the graph, a strip has a segment per step, in its status's color, that goes to the step. The Timeline shows when each step ran, its waits apart from its work, and what the steps not started wait for." : "",
     ].filter(Boolean).join(" ");

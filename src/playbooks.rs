@@ -326,9 +326,17 @@ pub fn outline_of(name: &str, text: &str, given: &BTreeMap<String, String>) -> R
                 line += &format!(", following the {} skill", step.skills.join(" and "));
             }
             line += &format!(": {}", first_sentence(&step.prompt));
-            if let Some(apply) = &step.apply {
+            if let Some((first, others)) = step.apply.split_first() {
                 line +=
-                    &format!(" It first applies the commit of step {apply} in its own worktree.");
+                    &format!(" It first applies the commit of step {first} in its own worktree");
+                if !others.is_empty() {
+                    line += &format!(
+                        ", and merges the work of step{} {} onto it",
+                        if others.len() == 1 { "" } else { "s" },
+                        others.join(" and ")
+                    );
+                }
+                line += ".";
             }
             if !step.checks.is_empty() {
                 let (built_in, own): (Vec<&String>, Vec<&String>) = step
@@ -365,7 +373,7 @@ pub fn outline_of(name: &str, text: &str, given: &BTreeMap<String, String>) -> R
                 );
                 checks.extend(own.into_iter().cloned());
             }
-            if step.apply.is_some() {
+            if !step.apply.is_empty() {
                 builds_on = true;
             }
             if let Some(topic) = &step.save {
@@ -888,7 +896,7 @@ mod tests {
         }
         let sdlc = Plan::parse(&render("sdlc", &all).unwrap()).unwrap();
         let verify = sdlc.steps.iter().find(|s| s.id == "verify").unwrap();
-        assert_eq!(verify.apply.as_deref(), Some("impl"));
+        assert_eq!(verify.apply, ["impl"]);
         assert_eq!(verify.target, crate::plan::Target::Squad("qa".into()));
         let discover = Plan::parse(&render("discover", &all).unwrap()).unwrap();
         assert!(

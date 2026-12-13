@@ -8098,6 +8098,47 @@ fn a_drafted_plans_work_item_shows_in_its_tracking_choice_as_an_issue_does() {
     tracker_boards_case("workitem");
 }
 
+/// Runs one section of the cases for the questions a plan's draft leaves open
+/// (tests/plan_draft_questions.test.cjs, #2277) in node: Plan › Draft with a model…'s Describe
+/// view from ui/index.html, with app.js's own functions (tests/app-loader.cjs), on the small
+/// fake page of tests/fake-page.cjs.
+fn plan_draft_questions_case(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/plan_draft_questions.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan draft's questions' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+/// Issue #2277: Plan › Draft with a model… shows the questions POST /api/plans/draft answers
+/// beside the drafted plan, in Describe above What should change?, each with a field for its
+/// answer, the first one focused. Draft plan sends the plan with what the owner answered (each
+/// with its question as the draft asked it) and any note, asking nothing before the plan
+/// changes, and the questions the redraft leaves open show again. What was answered stays
+/// through a refusal and while the editor closes and opens on the same plan; another plan, or
+/// none, drops them.
+#[test]
+fn plan_draft_shows_the_drafts_questions_and_sends_the_answers_with_the_redraft() {
+    plan_draft_questions_case("questions");
+}
+
+/// Issue #2277: a draft that asks nothing, or an agent that answers no questions list, leaves
+/// Plan › Draft with a model… as it was: no questions and no answers in the next request, the
+/// plan shown in the view it is edited in, and Replace the plan in the editor? asked before a
+/// draft without a note replaces it.
+#[test]
+fn plan_draft_with_no_questions_works_as_before() {
+    plan_draft_questions_case("none");
+}
+
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
 /// folder's pull request CI also runs go: local by default, each mode saved to the profile,
 /// a bad one refused.
@@ -16814,6 +16855,17 @@ fn view_graphs_table_fits_plan_698_in_a_1024_px_window_without_scrolling_sideway
 #[test]
 fn view_graph_fits_a_one_row_plans_canvas_to_its_drawing() {
     plan_view_places_cases("fit");
+}
+
+/// Issue #2309: a plan whose steps run in parallel, joined by a fan-in (`apply=a,b`), in the
+/// plan editor's Graph tab, a running plan's View graph and an evidence run's report: the steps
+/// it joins stacked in one layer, each card saying which runs in parallel with it, the fan-in's
+/// card naming each step it applies, in order, with a solid arrow from each, and the table, the
+/// legend and How to read this saying so. Joined to one step again in the Builder, the plan
+/// looks as a plan without a fan-in does.
+#[test]
+fn the_plan_view_shows_parallel_steps_and_the_fan_in_that_joins_them() {
+    plan_view_places_cases("fanin");
 }
 
 /// Runs one section of the plan view layout's cases (tests/plan_layout.test.cjs, #1399) in
@@ -33617,17 +33669,27 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
 }
 
 /// Issue #2188: Settings › Inbox › Inbox actions lists the owner's handlers as GET
-/// /api/inbox/actions answers, each with its kind, whether it is on, what it covers, its actions
-/// with their policies, when auto acts, its follow, instructions, skills, tools and budget, and
-/// Change…, Turn off (or on) and Remove (which asks first). Add a handler… opens a dialog with the
-/// skills and read-only MCP tools to pick as a stand-in topic's (from GET /api/standin's offer),
-/// each action to tick with its policy, approving at ask and acting on its own only in a
-/// connected repository named, which warns that an organization may require a human reviewer,
-/// and never while automatic approvals are forbidden (one already opted in keeps it); when auto
-/// acts; and a follow until a built-in condition or one of the owner's own, every so many minutes
-/// for so many hours and runs. It asks inline for what it needs, sends the handler with POST (or
-/// PUT, to change one), says "Saving…", shows a refusal under the field the agent names keeping
-/// what was typed, and once saved shows the agent's notice of approving on its own. A digital
+/// /api/inbox/actions answers, each with its kind, whether it is on, whether it practices or is
+/// live, where it takes requests, what it covers, its actions with their policies, when auto
+/// acts, its follow, instructions, skills, tools and budget, and Change…, Turn off (or on) and
+/// Remove (which asks first). Add a handler… opens a dialog with the places it takes requests in
+/// (all of them ticked, everywhere; none ticked is said inline), practice or live, the skills and
+/// read-only MCP tools to pick as a stand-in topic's (from GET /api/standin's offer), each action
+/// to tick with its policy, approving at ask and acting on its own only in a connected repository
+/// named, which warns that an organization may require a human reviewer, and never while
+/// automatic approvals are forbidden (one already opted in keeps it); when auto acts; and a
+/// follow until a built-in condition or one of the owner's own, every so many minutes for so many
+/// hours and runs. It asks inline for what it needs, sends the handler with POST (or PUT, to
+/// change one), says "Saving…", shows a refusal under the field the agent names keeping what was
+/// typed, and once saved shows the agent's notice of approving on its own. Issue #2189: Start
+/// from pr-review brings what a handler made from it starts with (in practice, replying and
+/// reviewing on its own and approving at ask once live, its follow) and its own settings at their
+/// defaults: the size limit, reviews of a pull request a day, the reply's tone and the squad,
+/// each sent as null at its default, a missing number said inline and the agent's refusal under
+/// them; Change… shows them over their defaults, and its card says them in the agent's words.
+/// Each handler's card lists what it follows now (not what ended, nor another handler's), each
+/// with where it stands, its next look and its deadline: Extend… gives it more time, and Stop
+/// asks first, shows a refusal in the agent's words, then drops it from the card. A digital
 /// worker's agent has no Inbox, and the card says so (tests/inbox_actions.test.cjs, run in node).
 #[test]
 fn inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows() {

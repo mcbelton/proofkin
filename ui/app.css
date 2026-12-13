@@ -1536,6 +1536,11 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .inbox-handler-about { margin: 0; overflow-wrap: anywhere; }
 .inbox-handler-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+/* What a handler follows now, under its buttons (#2189): each follow a card as under a request. */
+.inbox-handler-follows { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.inbox-handler-follows-h { margin: 0; font-size: 12.5px; font-weight: 600; }
+.inbox-handler-follows .inbox-follow p { margin: 0; }
+.inbox-handler-follows .btn.small { margin-top: 0; align-self: center; }
 /* The assigned-work handler's settings (#2193), after the handlers: Change… at the end of its
    head, its settings as facts, then each plan it follows through, a card as under a request. */
 .inbox-assigned { gap: 6px; margin-top: 8px; padding: 12px 14px; }
@@ -2591,6 +2596,9 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .plan-describe h3 { font-size: 15px; margin: 0; }
 .plan-describe p { margin: 0; }
 .plan-describe textarea { resize: vertical; }
+/* The questions a draft leaves open for the owner (#2277), each over the field for its answer. */
+.draft-questions-list { display: flex; flex-direction: column; gap: 10px; }
+.draft-questions-list label { overflow-wrap: break-word; }
 /* Graph: the plan's steps drawn from its text (ui/plan-graph.js), with the check's problems below. */
 .pg-view { display: none; }
 .editor-body[data-view="graph"] { grid-template-columns: minmax(0, 1fr); }

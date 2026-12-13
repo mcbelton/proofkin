@@ -949,12 +949,14 @@ fn prepare_with(
         {
             return Err(e);
         }
-        // A step that runs applies the work of a reused one: that run must have kept it.
-        if let Some(source) = &step.apply
-            && !reused
-            && !running.contains(source)
-            && committed(states.get(source))
-            && patch_of(source).is_none()
+        // A step that runs applies the work of a reused one: that run must have kept it (each
+        // one's, for a fan-in).
+        if !reused
+            && let Some(source) = step.apply.iter().find(|source| {
+                !running.contains(source.as_str())
+                    && committed(states.get(source.as_str()))
+                    && patch_of(source.as_str()).is_none()
+            })
         {
             bail!(
                 "step {source} of run {id} doesn't check out: run {id} kept no patch of its work, which step {} applies",
@@ -1073,9 +1075,15 @@ fn place_of(step: &Step) -> String {
 }
 
 /// The model steps to redo with a later step's result and the owner's note, in plan order.
-/// If the work was missing, redo the step that needed to supply it without an earlier patch.
+/// If the work was missing, redo the step that needed to supply it without an earlier patch:
+/// for a fan-in (#2309), the step it applies that left none, though the others made theirs.
 pub fn send_back_to(plan: &Plan, step: &Step, states: &BTreeMap<String, StepState>) -> Vec<String> {
     if matches!(states.get(&step.id), Some(StepState::Failed { .. })) {
+        if step.fans_in()
+            && let Some(missing) = missing_source(plan, step, states)
+        {
+            return vec![missing];
+        }
         let made = committed_sources(plan, step, states);
         if !made.is_empty() {
             return made;
@@ -1089,40 +1097,52 @@ fn missing_source(
     step: &Step,
     states: &BTreeMap<String, StepState>,
 ) -> Option<String> {
-    let source = if let Some(applied) = &step.apply
-        && step.runs_model()
-    {
-        plan.steps
+    // Each model step whose work it applies (several, for a fan-in), or its branch's.
+    let sources: Vec<&Step> = if !step.apply.is_empty() && step.runs_model() {
+        step.apply
             .iter()
-            .find(|s| &s.id == applied && s.runs_model())?
+            .filter_map(|applied| {
+                plan.steps
+                    .iter()
+                    .find(|s| &s.id == applied && s.runs_model())
+            })
+            .collect()
     } else if step.pr {
         let sources = plan::pr_branch_sources(plan, step);
         let [source] = sources.as_slice() else {
             return None;
         };
-        *source
+        vec![*source]
     } else {
         return None;
     };
-    let source_state = states.get(&source.id)?;
-    let rerun = match states.get(&step.id)? {
-        StepState::Failed { .. } => {
-            matches!(source_state, StepState::Done { .. }) && !committed(Some(source_state))
+    let state = states.get(&step.id)?;
+    let rerun = |source: &Step| {
+        let Some(source_state) = states.get(&source.id) else {
+            return false;
+        };
+        match state {
+            StepState::Failed { .. } => {
+                matches!(source_state, StepState::Done { .. }) && !committed(Some(source_state))
+            }
+            StepState::Skipped { .. } => matches!(
+                source_state,
+                StepState::Failed { error, .. }
+                    if error.starts_with(crate::evidence::NO_CHANGES)
+                        || error.rsplit_once("\n\n").is_some_and(|(_, reason)| {
+                            reason.starts_with(crate::evidence::NO_CHANGES)
+                        })
+            ),
+            _ => false,
         }
-        StepState::Skipped { .. } => matches!(
-            source_state,
-            StepState::Failed { error, .. }
-                if error.starts_with(crate::evidence::NO_CHANGES)
-                    || error.rsplit_once("\n\n").is_some_and(|(_, reason)| {
-                        reason.starts_with(crate::evidence::NO_CHANGES)
-                    })
-        ),
-        _ => false,
     };
-    rerun.then(|| source.id.clone())
+    sources
+        .into_iter()
+        .find(|source| rerun(source))
+        .map(|source| source.id.clone())
 }
 
-/// The step it applies, following applied-only steps, or the nearest model step that
+/// Each step it applies, following applied-only steps, or the nearest model step that
 /// committed along each line of steps before it.
 fn committed_sources(
     plan: &Plan,
@@ -1130,37 +1150,38 @@ fn committed_sources(
     states: &BTreeMap<String, StepState>,
 ) -> Vec<String> {
     let made_work = |s: &Step| s.runs_model() && committed(states.get(&s.id));
-    if let Some(applied) = &failed.apply {
-        let Some(mut source) = plan.steps.iter().find(|s| &s.id == applied) else {
-            return Vec::new();
-        };
-        let mut seen = BTreeSet::new();
-        while let Some(made) = plan::applied_only(plan, source, states) {
-            if !seen.insert(made.id.as_str()) {
-                break;
-            }
-            source = made;
-        }
-        return if made_work(source) {
-            vec![source.id.clone()]
-        } else {
-            Vec::new()
-        };
-    }
     let mut found = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    let mut todo: Vec<&str> = failed.after.iter().map(String::as_str).collect();
-    while let Some(id) = todo.pop() {
-        if !seen.insert(id) {
-            continue;
+    if !failed.apply.is_empty() {
+        for applied in &failed.apply {
+            let Some(mut source) = plan.steps.iter().find(|s| &s.id == applied) else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            while let Some(made) = plan::applied_only(plan, source, states) {
+                if !seen.insert(made.id.as_str()) {
+                    break;
+                }
+                source = made;
+            }
+            if made_work(source) {
+                found.insert(source.id.as_str());
+            }
         }
-        let Some(step) = plan.steps.iter().find(|s| s.id == id) else {
-            continue;
-        };
-        if made_work(step) {
-            found.insert(id);
-        } else {
-            todo.extend(step.after.iter().map(String::as_str));
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<&str> = failed.after.iter().map(String::as_str).collect();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(step) = plan.steps.iter().find(|s| s.id == id) else {
+                continue;
+            };
+            if made_work(step) {
+                found.insert(id);
+            } else {
+                todo.extend(step.after.iter().map(String::as_str));
+            }
         }
     }
     plan.steps
@@ -2613,6 +2634,61 @@ review after impl @w:app apply=impl check it";
             assert_eq!(start.redo["impl"].note, "leave a patch");
             assert_eq!(start.redo["impl"].patch, None);
         }
+    }
+
+    /// Issue #2309: a failed fan-in sends its work back to each step it applies that made work,
+    /// in plan order; when one of them left no work to apply, to that one, which it needs.
+    #[test]
+    fn a_failed_fan_in_sends_its_work_back_to_the_steps_it_applies() {
+        let key = iroh::SecretKey::generate().public();
+        let made = |id: &str| {
+            let mut evidence = crate::evidence::Evidence::new(EvidenceKind::Task, "w", key, key, 1);
+            evidence.git = Some(GitCommit {
+                branch: format!("p2p/boss/{id}"),
+                base: "base".into(),
+                commit: Some(format!("c-{id}")),
+                files: vec![format!("{id}.rs")],
+                patch_sha256: None,
+                merged: None,
+                left_out: Vec::new(),
+            });
+            let state = StepState::Done {
+                peer: "w".into(),
+                output: format!("made {id}"),
+                evidence: Some(evidence),
+                verified: true,
+                patch: Some(format!("the work of {id}")),
+                model: None,
+                note: None,
+            };
+            (id.to_owned(), state)
+        };
+        let plan = Plan::parse(
+            "core @w:app Write it\n\
+             docs @w:app Document it\n\
+             join after core,docs @w:app apply=docs,core Join them",
+        )
+        .unwrap();
+        let join = &plan.steps[2];
+        let failed = StepState::failed(Some("w".into()), "the tests fail".into());
+        let states = BTreeMap::from([made("core"), made("docs"), ("join".into(), failed)]);
+        assert_eq!(send_back_to(&plan, join, &states), ["core", "docs"]);
+        let empty = StepState::Done {
+            peer: "w".into(),
+            output: "made nothing".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+        };
+        let missing = StepState::failed(None, "step docs left no patch to apply".into());
+        let states = BTreeMap::from([
+            made("core"),
+            ("docs".into(), empty),
+            ("join".into(), missing),
+        ]);
+        assert_eq!(send_back_to(&plan, join, &states), ["docs"]);
     }
 
     /// Of the places a failed step that checks a reused step's work (`apply=`) can run again

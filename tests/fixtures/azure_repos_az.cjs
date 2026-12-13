@@ -92,6 +92,16 @@
 // repository's pull requests of any status (`az repos pr list --status all`, each with its
 // `description`).
 //
+// Their pull request reviews (#2189) read who opened a pull request (`createdBy`) and what it
+// changes, without the local repository: Git's commit diffs list the `changes` of the pull
+// request whose head (`lastMergeSourceCommit`) is the target commit, each `{ path, changeType,
+// originalPath, folder }`, at most `$top` of them, since its common commit (its `commonCommit`,
+// else the base commit asked about); and Git's file diffs (a preview) give each file's blocks of
+// lines, from that change's `added`, `deleted` and `edited` lines, and Git's items its text at
+// the head or the common commit, from its `content` (`{ head, base }`). They read its threads'
+// comments, post its findings as threads with a `threadContext` (its file and lines), and read
+// its blocking build validations and status checks from its policies' evaluations (`policies`).
+//
 // Calls run one at a time, as Azure DevOps applies each request on its own (#1878), though a
 // boss's and a worker's agent call it at the same time: a call is recorded in calls.jsonl, then
 // holds state.lock (which holds its process ID) from before it reads state.json until it exits.
@@ -433,12 +443,92 @@ function invokeDiffs(query) {
   };
 }
 
-// A REST call of Git's items API: a file's text at a commit, with its metadata.
+// The pull request whose head is `commit`, for the Inbox's pull request reviews (#2189).
+function pullAt(commit) {
+  const pr = (state.prs || []).find((p) => p.lastMergeSourceCommit?.commitId === commit);
+  if (!pr) {
+    fail(`TF401175: The version descriptor <Commit: ${commit}> could not be resolved to a version in the repository 'app'.`);
+  }
+  return pr;
+}
+
+// A REST call of Git's diffs API without the local repository (see above): the `changes` of
+// the pull request whose head is `targetVersion`, at most `$top` of them.
+function pullDiffs(query) {
+  if (query.baseVersionType !== "commit" || query.targetVersionType !== "commit") fail("unexpected version types");
+  if (query.diffCommonCommit !== "true") fail("unexpected diff of the base itself");
+  const pr = pullAt(query.targetVersion);
+  const all = pr.changes || [];
+  const top = Number(query.$top || 100);
+  const changes = all.slice(0, top).map((change) => ({
+    item: change.folder
+      ? { gitObjectType: "tree", isFolder: true, path: change.path }
+      : { gitObjectType: "blob", path: change.path },
+    changeType: change.changeType || "edit",
+    ...(change.originalPath ? { originalPath: change.originalPath } : {}),
+  }));
+  return {
+    allChangesIncluded: all.length <= top,
+    baseCommit: query.baseVersion,
+    targetCommit: query.targetVersion,
+    commonCommit: pr.commonCommit || query.baseVersion,
+    changes,
+  };
+}
+
+// A REST call of Git's file diffs API (a preview), without the local repository (see above): each
+// file's blocks of added, deleted and edited lines, compared from the pull request's common
+// commit.
+function invokeFileDiffs(body) {
+  const pr = pullAt(body.targetVersionCommit);
+  if (body.baseVersionCommit !== (pr.commonCommit || pr.lastMergeTargetCommit.commitId)) {
+    fail("unexpected base of the file diffs");
+  }
+  const value = body.fileDiffParams.map((params) => {
+    const change = (pr.changes || []).find((c) => !c.folder && c.path === params.path);
+    if (!change) fail(`TF401174: The item '${params.path}' could not be found in the repository 'app'.`);
+    const blocks = [];
+    const block = (changeType, original, modified) =>
+      blocks.push({
+        changeType,
+        originalLineNumberStart: original ? 1 : 0,
+        originalLinesCount: original,
+        modifiedLineNumberStart: modified ? 1 : 0,
+        modifiedLinesCount: modified,
+      });
+    if (change.added) block("add", 0, change.added);
+    if (change.deleted) block("delete", change.deleted, 0);
+    if (change.edited) block("edit", change.edited, change.edited);
+    return { path: params.path, originalPath: params.originalPath, lineDiffBlocks: blocks };
+  });
+  return { count: value.length, value };
+}
+
+// A REST call of Git's items API without the local repository (see invokeItems): the text of the
+// file at `path` of the pull request whose head (or common commit) is `commit`, from its change's
+// `content`.
+function pullItem(commit, path) {
+  const pr = (state.prs || []).find(
+    (p) => p.lastMergeSourceCommit?.commitId === commit || (p.commonCommit || p.lastMergeTargetCommit?.commitId) === commit,
+  );
+  const change = pr && (pr.changes || []).find((c) => !c.folder && (c.path === path || c.originalPath === path));
+  const side = pr && pr.lastMergeSourceCommit?.commitId === commit ? "head" : "base";
+  const content = change?.content?.[side];
+  if (content === undefined) {
+    fail(`TF401174: The item '${path}' could not be found in the repository 'app' at the version specified by '<Commit: ${commit}>'.`);
+  }
+  return { path, commitId: commit, gitObjectType: "blob", content, contentMetadata: { isBinary: false } };
+}
+
+// A REST call of Git's items API: a file's text at a commit, with its metadata. Without the
+// local repository, the Inbox's pull request reviews (#2189) read it from the `content` of the
+// change of the pull request whose head, or common commit, is that commit: `{ head, base }`.
 function invokeItems(query) {
   if (query["versionDescriptor.versionType"] !== "commit" || query.includeContent !== "true") {
     fail("unexpected item request");
   }
   const commit = query["versionDescriptor.version"];
+  if (!state.origin) return pullItem(commit, query.path);
   const file = (query.path || "").replace(/^\//, "");
   let content;
   try {
@@ -810,10 +900,11 @@ function invokePushes(body) {
 function invoke() {
   inOrganization();
   if (flag("area") === "wit") return invokeWit(routeParameters());
-  // Pull request labels (tags) and Git's merges API are offered only as previews.
+  // Pull request labels (tags), Git's merges API and its file diffs are offered only as previews.
   const merges = flag("area") === "git" && flag("resource") === "merges";
   const labels = flag("resource") === "pullRequestLabels";
-  const version = labels ? "7.1-preview.1" : merges ? "7.1-preview" : "7.1";
+  const fileDiffs = flag("area") === "git" && flag("resource") === "fileDiffs";
+  const version = labels || fileDiffs ? "7.1-preview.1" : merges ? "7.1-preview" : "7.1";
   if (flag("api-version") !== version) fail("unexpected API version");
   if (flag("area") === "build") return invokeBuild(routeParameters());
   if (flag("area") === "security") return invokeSecurity(routeParameters(), queryParameters());
@@ -830,7 +921,8 @@ function invoke() {
   if (route.repositoryId !== "app") fail("TF401019: no such repository");
   if (resource === "refs" && method === "POST") return invokeRefs(body);
   if (resource === "pushes" && method === "POST") return invokePushes(body);
-  if (resource === "diffs" && method === "GET") return invokeDiffs(query);
+  if (resource === "diffs" && method === "GET") return state.origin ? invokeDiffs(query) : pullDiffs(query);
+  if (resource === "fileDiffs" && method === "POST") return invokeFileDiffs(body);
   if (resource === "items" && method === "GET") return invokeItems(query);
   if (resource === "statuses") return invokeStatuses(method, route, body);
   const pr = pullRequest(route.pullRequestId);

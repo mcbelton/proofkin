@@ -95,7 +95,9 @@ pub async fn undo(
             let text = format!("Undone, at your ask, but {why}");
             (Status::Undone, Ended::new(now, &text))
         }
-        Made::Failed(why) => (Status::Done, Ended::new(now, &format!("Not undone: {why}"))),
+        Made::Failed(why) | Made::Again(why) => {
+            (Status::Done, Ended::new(now, &format!("Not undone: {why}")))
+        }
         Made::Uncertain(why) => {
             let text = format!("Whether it was undone isn't known ({why}): check it");
             (Status::Done, Ended::new(now, &text))

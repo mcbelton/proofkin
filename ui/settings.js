@@ -342,14 +342,14 @@ function settingsProvider(p) {
 }
 
 /// The Inbox's handlers in words (ui/inbox.js keeps them): how many, by their kinds, those
-/// off said so; none on a digital worker's agent, which has no Inbox.
+/// off or in practice said so; none on a digital worker's agent, which has no Inbox.
 function inboxActionsValue(inbox) {
   if (!inbox) return null;
   if (!inbox.available) return "Not for digital workers: their owner's agent has the Inbox";
   const handlers = inbox.handlers?.handlers;
   if (!handlers) return inbox.handlersError ? "Couldn't be read" : null;
   if (!handlers.length) return "No handlers yet";
-  const kinds = handlers.map((h) => (h.on ? h.kind : `${h.kind} (off)`));
+  const kinds = handlers.map((h) => (!h.on ? `${h.kind} (off)` : h.mode === "practice" ? `${h.kind} (practice)` : h.kind));
   return `${settingsCount(handlers.length, "handler")}: ${kinds.join(", ")}`;
 }
 

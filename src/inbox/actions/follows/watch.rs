@@ -45,7 +45,7 @@ use super::read::{self, Missed, Read, Reading};
 use super::{FollowStatus, Followed, Follows, HOUR, Seen, Thing, Through, note};
 use crate::audit::InboxRunRecord;
 use crate::inbox::actions::assigned_work::through;
-use crate::inbox::actions::builtin::Material;
+use crate::inbox::actions::builtin::{BuiltIn, Material, Round};
 use crate::inbox::actions::engine::{FollowUp, Ran, Tools, run_followed};
 use crate::inbox::actions::handlers::{ActionKind, Handler, Handlers, Policy, Until};
 use crate::inbox::actions::policies::{self, Tally, seconds};
@@ -135,10 +135,13 @@ struct Pending {
     read: Read,
     /// What it read, as the next baseline.
     seen: Seen,
-    /// What changed since the last look that counted: empty on the first look.
+    /// What changed since the last look that counted: empty on the first look, unless its
+    /// handler's built-in runs on what it first read (see [`BuiltIn::round`]).
     changes: Vec<String>,
     /// Whether the owner's condition is to be checked first.
     check: bool,
+    /// What the change is to the follow's runs.
+    round: Round,
 }
 
 /// The follows' looks without the model (see the module's documentation), with Work IQ
@@ -248,12 +251,8 @@ impl At<'_> {
         }
         let today = self.tools.clock.now().date_naive().to_string();
         if let Some(why) = take_look(profile, handler, &today)? {
-            pause(
-                profile,
-                &follow.id,
-                midnight(self.tools.clock),
-                "it waited for its budget",
-            )?;
+            let midnight = midnight(self.tools.clock);
+            pause(profile, &follow.id, midnight, BUDGET, &why)?;
             watched.problems.push(waits(&follow, &why));
             return Ok(watched);
         }
@@ -291,7 +290,7 @@ impl At<'_> {
             Ok(read) => read,
             Err(Missed::Budget(why)) => {
                 let wait = midnight(self.tools.clock);
-                pause(profile, &follow.id, wait, "it waited for its budget")?;
+                pause(profile, &follow.id, wait, BUDGET, &why)?;
                 watched.problems.push(waits(&follow, &why));
                 return Ok(watched);
             }
@@ -323,6 +322,7 @@ impl At<'_> {
             f.missed = None;
             f.next = Some(next);
             f.woken = None;
+            f.why.clear();
             if f.me.is_none() {
                 f.me.clone_from(&read.me);
             }
@@ -365,12 +365,20 @@ impl At<'_> {
             }
             return Ok(watched);
         }
-        let changes = follow
-            .seen
-            .as_ref()
-            .map(|before| seen.changes_from(before))
-            .unwrap_or_default();
         let first = follow.seen.is_none();
+        let before = follow.seen.clone().unwrap_or_default();
+        let round = round_of(
+            self.tools.builtins,
+            handler,
+            &seen.changed_from(&before),
+            first,
+        );
+        // The first look is the baseline, unless the handler's built-in runs on what it read.
+        let changes = if first && round == Round::Nothing {
+            Vec::new()
+        } else {
+            seen.changes_from(&before)
+        };
         let custom = matches!(follow.until, Until::Custom(_));
         if custom && (first || !changes.is_empty()) {
             pending.push(Pending {
@@ -379,6 +387,7 @@ impl At<'_> {
                 seen,
                 changes,
                 check: true,
+                round,
             });
             return Ok(watched);
         }
@@ -389,11 +398,11 @@ impl At<'_> {
             add(&mut watched, reported);
             return Ok(watched);
         }
-        if changes.is_empty() {
+        if changes.is_empty() || round == Round::Nothing {
             keep(profile, &follow.id, |f| f.seen = Some(seen))?;
             return Ok(watched);
         }
-        if follow.runs >= follow.max_runs {
+        if round == Round::Counts && follow.runs >= follow.max_runs {
             let why = runs_spent(&follow);
             watched.acted = self
                 .hand_over(&follow, handler, request, FollowStatus::RunsSpent, &why)
@@ -407,6 +416,7 @@ impl At<'_> {
             seen,
             changes,
             check: false,
+            round,
         });
         Ok(watched)
     }
@@ -553,6 +563,7 @@ impl At<'_> {
                 policy,
                 title: None,
                 text: text.to_owned(),
+                at: serde_json::Value::Null,
                 acted: None,
             },
             summary: "Progress on the work it follows through".to_owned(),
@@ -645,12 +656,7 @@ pub async fn follow_up(
                 "its handler's daily budget of {} model calls is spent",
                 handler.budget.model_calls_per_day
             );
-            pause(
-                profile,
-                &follow.id,
-                midnight(tools.clock),
-                "it waited for its budget",
-            )?;
+            pause(profile, &follow.id, midnight(tools.clock), BUDGET, &why)?;
             watched.problems.push(waits(&follow, &why));
             continue;
         }
@@ -689,12 +695,8 @@ pub async fn follow_up(
                 }
                 Ok(None) => {}
                 Err(why) => {
-                    pause(
-                        profile,
-                        &follow.id,
-                        every,
-                        "its condition waits to be checked",
-                    )?;
+                    let waits_for = "its condition waits to be checked";
+                    pause(profile, &follow.id, every, waits_for, &why)?;
                     watched.problems.push(waits(&follow, &why));
                     continue;
                 }
@@ -708,11 +710,12 @@ pub async fn follow_up(
             add(&mut watched, reported);
             continue;
         }
-        if pending.changes.is_empty() {
+        let round = pending.round;
+        if pending.changes.is_empty() || round == Round::Nothing {
             keep(profile, &follow.id, |f| f.seen = Some(pending.seen))?;
             continue;
         }
-        if follow.runs >= follow.max_runs {
+        if round == Round::Counts && follow.runs >= follow.max_runs {
             let why = runs_spent(&follow);
             watched.acted.add(
                 at.hand_over(&follow, handler, request, FollowStatus::RunsSpent, &why)
@@ -735,22 +738,31 @@ pub async fn follow_up(
         let Some(request) = request else {
             continue;
         };
-        let (why, workiq) =
+        let waits_for = "its run on a change waits";
+        let (why, until, workiq) =
             match run_followed(profile, asking, client, tools, handler, request, &up).await? {
                 Ran::Made { acted, .. } => {
                     keep(profile, &follow.id, |f| {
-                        f.runs += 1;
+                        if round == Round::Counts {
+                            f.runs += 1;
+                        }
                         f.seen = Some(pending.seen);
                     })?;
                     watched.ran += 1;
                     watched.acted.add(acted);
                     continue;
                 }
-                Ran::Stopped { why, workiq } => (why, workiq),
-                Ran::Unread { why } => (why, false),
+                // Nothing in what changed needed the handler: it is the baseline now.
+                Ran::Nothing => {
+                    keep(profile, &follow.id, |f| f.seen = Some(pending.seen))?;
+                    continue;
+                }
+                Ran::Stopped { why, workiq } => (why, every, workiq),
+                Ran::Waiting { why, until } => (why, until.unwrap_or(every), false),
+                Ran::Unread { why } => (why, every, false),
             };
         watched.workiq_failed |= workiq;
-        pause(profile, &follow.id, every, "its run on a change waits")?;
+        pause(profile, &follow.id, until, waits_for, &why)?;
         watched.problems.push(waits(&follow, &why));
     }
     Ok(watched)
@@ -920,12 +932,39 @@ fn end(
     })
 }
 
-/// Has follow `id` of `profile` wait until `until`, then read what it follows, for `why`.
-fn pause(profile: &Profile, id: &str, until: u64, why: &str) -> Result<()> {
+/// Has follow `id` of `profile` wait until `until`, then read what it follows, woken for
+/// `woken`: while it waits, it says so, `waits_for`, for `why`.
+fn pause(profile: &Profile, id: &str, until: u64, waits_for: &str, why: &str) -> Result<()> {
+    let woken = if waits_for == BUDGET {
+        "it waited for its budget"
+    } else {
+        waits_for
+    };
     keep(profile, id, |follow| {
         follow.paused = Some(until);
-        follow.wake(why);
+        follow.wake(woken);
+        follow.why = note(&format!("{waits_for}: {why}"));
     })
+}
+
+/// How a follow says it waits for its handler's daily budget.
+const BUDGET: &str = "it waits for its handler's budget until midnight";
+
+/// What the facts `changed` of what `handler`'s follow follows are to its built-in among
+/// `builtins`, on the follow's `first` look or a later one (see [`BuiltIn::round`]): for a
+/// handler of the owner's own kind, the first look is the baseline, and each later change one
+/// of the follow's runs.
+fn round_of(
+    builtins: &[std::sync::Arc<dyn BuiltIn>],
+    handler: &Handler,
+    changed: &[&str],
+    first: bool,
+) -> Round {
+    match handler.builtin_in(builtins) {
+        Some(builtin) => builtin.round(changed, first),
+        None if first => Round::Nothing,
+        None => Round::Counts,
+    }
 }
 
 /// Takes one look from `handler`'s daily budget, `today`: None once taken, or why there is none
@@ -1112,6 +1151,7 @@ fn note_run(
             policy,
             title: None,
             text: format!("I've stopped following this up: {owner} takes it from here."),
+            at: serde_json::Value::Null,
             acted: None,
         },
         summary: format!("{owner} takes it over"),
@@ -1170,6 +1210,7 @@ fn keep_run(
         model_calls: 0,
         workiq_calls: 0,
         follow: Some(follow.id.clone()),
+        again: None,
     };
     let record = InboxRunRecord {
         ts_ms: 0,

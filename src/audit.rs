@@ -829,7 +829,16 @@ impl InboxRunRecord {
                 format!("proposed {}", actions.join(", "))
             }
             Outcome::Nothing => "proposed nothing".to_owned(),
-            Outcome::Refused => "Proofkin's rules left nothing to act for".to_owned(),
+            Outcome::Refused if self.proposed.is_empty() => {
+                "Proofkin's rules left nothing to act for".to_owned()
+            }
+            Outcome::Refused => {
+                let actions: Vec<&str> = self.proposed.iter().map(|a| a.name()).collect();
+                format!(
+                    "Proofkin's rules declined it, proposing only {}",
+                    actions.join(", ")
+                )
+            }
             Outcome::Failed => "its model's answer wasn't the shape asked for".to_owned(),
         };
         let calls =

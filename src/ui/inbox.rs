@@ -13,7 +13,7 @@
 //! drafts (see [`grade_proposal`]), edits, signs off or declines the changes that wait for her
 //! sign-off (see [`edit_proposal`], [`sign_off`] and [`decline_proposal`]), undoes a change one
 //! made, where its host allows (see [`undo`]), and lists their follows, stopping or extending
-//! each (see [`list_follows`]). Triaging a request again gives one a follow handed over to the
+//! each (see [`list_follows`]). Triaging a request again gives one a handler handed over to the
 //! owner back to the handlers. The built-in assigned-work handler's settings, and the work it
 //! follows through, are shown and changed here too (see [`assigned_work`]). While the web UI
 //! runs, it drafts and starts the plans the handlers propose (see [`serve_plans`]).
@@ -32,9 +32,9 @@ use super::standin::{list, object, only, refused, text};
 use super::{ApiError, AppState, Shared, internal};
 use crate::audit::AuditLog;
 use crate::inbox::actions::{
-    self, ActionKind, ActionPolicy, AutoWhen, Budget, BuiltIn, Edit, Follow, Followed, Follows,
-    Grading, Handler, HandlerChange, Handlers, ItemText, Planner, Policy, Proposal, Refusal, Run,
-    Runs, Started, Tools, Until, act, assigned_work, builtin, follows,
+    self, ActionKind, ActionPolicy, AutoWhen, Budget, BuiltIn, Edit, Follow, Follows, Grading,
+    Handler, HandlerChange, Handlers, ItemText, Planner, Policy, Proposal, Refusal, Run, Runs,
+    Started, Tools, Until, Where, act, assigned_work, builtin, follows,
 };
 use crate::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State as RequestState, WorkItems, digest,
@@ -127,7 +127,7 @@ pub(super) async fn get_request(
             value["follows"] = follows
                 .of_request(&id)
                 .into_iter()
-                .map(follow_json)
+                .map(view::follow_json)
                 .collect();
             Ok(Json(value))
         }
@@ -331,9 +331,11 @@ pub(super) async fn set_digest(
 
 /// The fields a handler takes besides its kind, as `PUT /api/inbox/actions/{kind}` changes
 /// them.
-const HANDLER_FIELDS: [&str; 9] = [
+const HANDLER_FIELDS: [&str; 12] = [
     "about",
     "on",
+    "mode",
+    "places",
     "instructions",
     "skills",
     "mcp",
@@ -341,6 +343,7 @@ const HANDLER_FIELDS: [&str; 9] = [
     "auto",
     "follow",
     "budget",
+    "settings",
 ];
 
 /// A handler's run as the API answers it: its outcome, its proposals with their policies and
@@ -604,11 +607,6 @@ fn refusal(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// `follow` as the API answers it (see [`Followed::to_json`]).
-fn follow_json(follow: &Followed) -> Value {
-    follow.to_json()
-}
-
 /// The follows of the owner's handlers (see [`crate::inbox::actions::follows`]), newest first:
 /// at most 100, each with where it stands, its next look and its deadline.
 pub(super) async fn list_follows(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -619,7 +617,7 @@ pub(super) async fn list_follows(State(s): State<AppState>) -> Result<Json<Value
         .iter()
         .rev()
         .take(100)
-        .map(follow_json)
+        .map(view::follow_json)
         .collect();
     Ok(Json(json!({ "follows": listed })))
 }
@@ -633,7 +631,7 @@ pub(super) async fn stop_follow(
 ) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let stopped = follows::stop(&profile, &id, crate::runs::unix_now()).map_err(refusal)?;
-    Ok(Json(json!({ "follow": follow_json(&stopped) })))
+    Ok(Json(json!({ "follow": view::follow_json(&stopped) })))
 }
 
 /// Extends the follow `id`, `{"hours": N, "runs": M}`, each left out adding nothing (see
@@ -659,7 +657,7 @@ pub(super) async fn extend_follow(
     };
     let (hours, runs) = (number("hours")?, number("runs")?);
     let extended = follows::extend(&profile, &id, hours, runs).map_err(refusal)?;
-    Ok(Json(json!({ "follow": follow_json(&extended) })))
+    Ok(Json(json!({ "follow": view::follow_json(&extended) })))
 }
 
 /// The assigned-work handler's settings (see [`assigned_work::to_json`]).
@@ -934,9 +932,69 @@ fn follow_of(value: &Value) -> Result<Option<Follow>, ApiError> {
     }))
 }
 
-/// The change `body` asks for of a handler whose budget is `budget`: each field given is set,
-/// the others stay (see [`HANDLER_FIELDS`]); a budget's number left out stays as it was.
-fn handler_change(body: &Map<String, Value>, budget: Budget) -> Result<HandlerChange, ApiError> {
+/// The places `value` names a handler takes requests in: null for everywhere the Inbox reads,
+/// or a list of at least one place (see [`Where`]).
+fn places_of(value: &Value) -> Result<Vec<Where>, ApiError> {
+    let known = || Where::ALL.map(Where::name).join(", ");
+    let names = match value {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(names) if !names.is_empty() => names,
+        Value::Array(_) => {
+            return Err(refused(
+                "places",
+                "name at least one place it takes requests in, or null for everywhere",
+            ));
+        }
+        _ => {
+            return Err(refused(
+                "places",
+                format!(
+                    "places is null for everywhere, or a list of places ({})",
+                    known()
+                ),
+            ));
+        }
+    };
+    names
+        .iter()
+        .map(|name| {
+            let name = text("places", name)?;
+            Where::named(&name).ok_or_else(|| {
+                refused(
+                    "places",
+                    format!("{:?} isn't a place (they are {})", name.trim(), known()),
+                )
+            })
+        })
+        .collect()
+}
+
+/// A built-in handler's own settings with those `value` gives (an object) set over `kept`,
+/// the handler's: each given replaces its own, null puts it back at its default, and those
+/// left out stay. The handler's checks then refuse a wrong one, naming `settings` (see
+/// [`Handler::check_fields`]).
+fn settings_of(value: &Value, kept: &Map<String, Value>) -> Result<Map<String, Value>, ApiError> {
+    let Value::Object(given) = value else {
+        return Err(refused(
+            "settings",
+            "settings is an object of the built-in handler's own settings",
+        ));
+    };
+    let mut settings = kept.clone();
+    for (name, set) in given {
+        if set.is_null() {
+            settings.remove(name);
+        } else {
+            settings.insert(name.clone(), set.clone());
+        }
+    }
+    Ok(settings)
+}
+
+/// The change `body` asks for of `current`, the handler as it is: each field given is set, the
+/// others stay (see [`HANDLER_FIELDS`]); a budget's number left out stays as it was, and so do
+/// the built-in's settings left out (see [`settings_of`]).
+fn handler_change(body: &Map<String, Value>, current: &Handler) -> Result<HandlerChange, ApiError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct GivenBudget {
@@ -947,12 +1005,19 @@ fn handler_change(body: &Map<String, Value>, budget: Budget) -> Result<HandlerCh
         #[serde(default)]
         looks_per_day: Option<u32>,
     }
+    let budget = current.budget;
     let mut change = HandlerChange::default();
     if let Some(about) = body.get("about") {
         change.about = Some(text("about", about)?);
     }
     if let Some(on) = body.get("on") {
         change.on = Some(switch("on", on)?);
+    }
+    if let Some(mode) = body.get("mode") {
+        change.mode = Some(parsed("mode", mode, "mode is practice or live")?);
+    }
+    if let Some(places) = body.get("places") {
+        change.places = Some(places_of(places)?);
     }
     if let Some(instructions) = body.get("instructions") {
         change.instructions = Some(text("instructions", instructions)?);
@@ -989,15 +1054,18 @@ fn handler_change(body: &Map<String, Value>, budget: Budget) -> Result<HandlerCh
             looks_per_day: given.looks_per_day.unwrap_or(budget.looks_per_day),
         });
     }
+    if let Some(settings) = body.get("settings") {
+        change.settings = Some(settings_of(settings, &current.settings)?);
+    }
     Ok(change)
 }
 
 /// Adds a handler, as `proofkin inbox action add` does: `{"kind", "builtin"}` and the fields of
-/// [`HANDLER_FIELDS`]. A built-in handler (`builtin`) starts with its built-in's actions. Each
-/// field is checked against the profile as a stand-in topic's are (see
-/// [`Handler::check_fields`]), and a refusal names the field and changes nothing. A handler
-/// that approves pull requests on its own answers the notice to show (see
-/// [`Handler::auto_approve_notice`]).
+/// [`HANDLER_FIELDS`]. A built-in handler (`builtin`) starts with its built-in's mode, actions
+/// and follow, and its own settings given set over their defaults. Each field is checked
+/// against the profile as a stand-in topic's are (see [`Handler::check_fields`]), and a
+/// refusal names the field and changes nothing. A handler that approves pull requests on its
+/// own answers the notice to show (see [`Handler::auto_approve_notice`]).
 pub(super) async fn add_handler(
     State(s): State<AppState>,
     Json(body): Json<Value>,
@@ -1031,7 +1099,7 @@ pub(super) async fn add_handler(
             }
         }
     };
-    let handler = handler_change(body, made.budget)?.applied(made);
+    let handler = handler_change(body, &made)?.applied(made);
     let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": added.handler.to_json(&builtins),
@@ -1041,8 +1109,9 @@ pub(super) async fn add_handler(
 }
 
 /// Changes the handler of the kind `kind`, as `proofkin inbox action set` does: each field of
-/// [`HANDLER_FIELDS`] given is set, the others stay. Checked as [`add_handler`] checks it. A
-/// change that turns on approving on its own in a repository answers the notice to show (see
+/// [`HANDLER_FIELDS`] given is set, the others stay, and of a built-in's own settings only
+/// those given change. Checked as [`add_handler`] checks it. A change that turns on approving
+/// on its own in a repository answers the notice to show (see
 /// [`Handler::auto_approve_notice`]).
 pub(super) async fn set_handler(
     State(s): State<AppState>,
@@ -1056,7 +1125,7 @@ pub(super) async fn set_handler(
     let Some(current) = handlers.get(&kind) else {
         return Err(no_handler(&kind));
     };
-    let change = handler_change(body, current.budget)?;
+    let change = handler_change(body, current)?;
     let builtins = builtin::all();
     let set =
         actions::handlers::set(&profile, &kind, change, &builtins).map_err(refused_handler)?;

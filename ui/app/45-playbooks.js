@@ -844,6 +844,8 @@ let syncEditorKind = () => {};
 /// into it beside it, whichever was used last.
 function openPlanEditor() {
   const editor = $("#plan-editor-text");
+  // A draft's questions are about the plan the editor held: another plan in the composer drops them.
+  if (editor.value !== $("#composer-input").value) showPlanDraftQuestions([]);
   editor.value = $("#composer-input").value;
   planBuilder.reset();
   $("#plan-editor").showModal();
@@ -882,12 +884,16 @@ function openPlanDraft() {
 
 /// Fills in the Describe view: the providers the profile is signed in to; the tracker's
 /// repository, for the issue (a work item in Azure Boards needs no GitHub sign-in, #1891); and
-/// "What should change?" when the editor holds a plan.
+/// "What should change?" when the editor holds a plan, under the questions the model's draft of
+/// it left open (#2277), the first one not answered yet taking the focus.
 async function showPlanDescribe({ focus = true } = {}) {
   const hasPlan = Boolean($("#plan-editor-text").value.trim());
   $("#plan-draft-note-field").hidden = !hasPlan;
+  const asked = $("#plan-draft-questions");
+  if (asked) asked.hidden = !hasPlan || !asked.querySelector("textarea");
+  const fields = asked && !asked.hidden ? [...asked.querySelectorAll("textarea")] : [];
   $("#plan-draft-error").textContent = "";
-  if (focus) $(hasPlan ? "#plan-draft-note" : "#plan-draft-goal").focus();
+  if (focus) (fields.find((f) => !f.value.trim()) ?? fields[0] ?? $(hasPlan ? "#plan-draft-note" : "#plan-draft-goal")).focus();
   const submit = $("#plan-draft-submit");
   submit.disabled = true;
   const me = state.me;
@@ -980,6 +986,8 @@ async function submitPlanDraft(e) {
   const editor = $("#plan-editor-text");
   const plan = editor.value.trim();
   const note = $("#plan-draft-note-field").hidden ? "" : $("#plan-draft-note").value.trim();
+  // What the owner answered of the questions the last draft left open (#2277).
+  const answers = planDraftAnswers();
   const goal = $("#plan-draft-goal").value.trim();
   const issueInput = $("#plan-draft-issue");
   const issue = issueInput.value.trim();
@@ -1003,15 +1011,16 @@ async function submitPlanDraft(e) {
     refuse("Sign in to GitHub to name an issue (Settings › GitHub and the tracker), or name a work item in Azure Boards as ado:organization/project#N.");
     return;
   }
-  if (!goal && !issue && !note) {
+  if (!goal && !issue && !note && !answers.length) {
     error.textContent = plan
       ? "Say what should change in the plan, or what a new plan should do."
       : "Say what the plan should do, or name an issue or a work item.";
     $(plan ? "#plan-draft-note" : "#plan-draft-goal").focus();
     return;
   }
-  // A note has the plan in the editor changed; without one, the draft replaces it.
-  if (plan && !note && !(await confirmDialog({
+  // A note, or answers to the draft's questions, have the plan in the editor changed; without
+  // either, the draft replaces it.
+  if (plan && !note && !answers.length && !(await confirmDialog({
     title: "Replace the plan in the editor?",
     body: "The model writes a new plan from what you said, in place of the one in the editor. To keep it and have it changed, say what should change instead.",
     confirm: "Replace it",
@@ -1038,7 +1047,8 @@ async function submitPlanDraft(e) {
   else if (reference) body.issue = planText.issueRef(reference);
   const tree = draftTreeFor(issue);
   if (tree) body.tree = tree;
-  if (note) Object.assign(body, { plan, note });
+  // The plan to change goes with what should change in it: the note, the answers, or both.
+  if (note || answers.length) Object.assign(body, { plan }, note ? { note } : {}, answers.length ? { answers } : {});
   planDrafting = true;
   button.disabled = true;
   button.textContent = "Drafting…";
@@ -1051,11 +1061,17 @@ async function submitPlanDraft(e) {
     editor.value = drafted.plan;
     editor.dispatchEvent(new Event("input", { bubbles: true }));
     $("#plan-draft-note").value = "";
+    // What none of the goal, the issue and the owner's decisions settles, for the owner to
+    // answer (#2277): an agent before them sends no list.
+    const questions = drafted.questions ?? [];
+    showPlanDraftQuestions(questions);
     const errors = drafted.problems.filter((p) => p.error).length;
     const tries = `${drafted.tries} ${drafted.tries === 1 ? "try" : "tries"}`;
+    const asks = questions.length ? `, with ${nOf(questions.length, "question")} for you` : "";
+    const answering = questions.length ? `answer ${questions.length === 1 ? "it" : "them"} to have it drafted again, or ` : "";
     const result = errors
-      ? `The plan still has ${nOf(errors, "error")} after ${tries}: fix them before you run it`
-      : `Drafted in ${tries}: review the plan, then run it`;
+      ? `The plan still has ${nOf(errors, "error")} after ${tries}${asks}: ${answering}fix them before you run it`
+      : `Drafted in ${tries}${asks}: ${answering}review the plan, then run it`;
     // Said as the tracking choice names it: in Azure Boards for a run tracked there (#1891).
     const inBoards = planText.namesBoards(planText.trackerForPlan(drafted.plan, tracker)?.repo);
     const tracking = !drafted.untracked ? ""
@@ -1065,7 +1081,12 @@ async function submitPlanDraft(e) {
     toast(result + tracking, errors ? "error" : "");
     images?.sent();
     showPlanDraftOffers(drafted.offers ?? [], attached);
-    planBuilder.setView(planBuilder.view());
+    if (questions.length) {
+      // Describe stays, for the owner to answer them: the plan it drafted is in the editor, to
+      // change with the answers (or a note) or to review in the other views.
+      $("#plan-draft-note-field").hidden = false;
+      $("#plan-draft-questions textarea")?.focus();
+    } else planBuilder.setView(planBuilder.view());
   } catch (err) {
     // Images the agent refused: the box says so in its words, with Draft without images.
     if (images?.failed(err)) images.point();
@@ -1080,6 +1101,34 @@ async function submitPlanDraft(e) {
     button.textContent = "Draft plan";
     $("#plan-draft-status").textContent = "";
   }
+}
+
+/// The questions the last draft left open for the owner (POST /api/plans/draft's `questions`,
+/// #2277), in Describe above What should change?, each with a field for its answer: the next
+/// draft gets what is answered (planDraftAnswers), with the plan, as the owner's decisions.
+/// They show while the editor holds a plan; none (a draft that asks nothing) hides them.
+function showPlanDraftQuestions(questions) {
+  const box = $("#plan-draft-questions");
+  if (!box) return;
+  $("#plan-draft-questions-list").replaceChildren(...questions.map((question, at) => {
+    const id = `plan-draft-answer-${at}`;
+    return el("div", { class: "field" },
+      el("label", { for: id }, ...wholeWords(question)),
+      el("textarea", {
+        id, rows: 2, maxlength: 4000, "data-question": question, "aria-describedby": "plan-draft-questions-hint",
+      }));
+  }));
+  box.hidden = !questions.length || !$("#plan-editor-text").value.trim();
+}
+
+/// The owner's answers to the questions Describe shows, as POST /api/plans/draft takes them
+/// ({question, answer}, those answered only): none while they don't show.
+function planDraftAnswers() {
+  const box = $("#plan-draft-questions");
+  if (!box || box.hidden) return [];
+  return [...box.querySelectorAll("textarea")]
+    .map((field) => ({ question: field.getAttribute("data-question"), answer: field.value.trim() }))
+    .filter((a) => a.answer);
 }
 
 /// The drafter's offers (#1840) to save what was attached to the request as knowledge topics:

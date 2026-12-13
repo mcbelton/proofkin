@@ -384,9 +384,10 @@ pub(super) fn tools_list() -> Vec<Value> {
                  note saying what should change. The plan is checked and written again while it \
                  has errors. It runs nothing. Drafting takes 10 to 30 minutes or more, so it \
                  runs in the background: the call answers at once with the draft's id, and you \
-                 end your turn telling the owner. When the draft ends, you wake with the plan \
-                 and its check's problems (a Plan drafted event), or with why it wasn't drafted \
-                 (Plan not drafted). A session drafts at most {} plans at once, one per issue.",
+                 end your turn telling the owner. When the draft ends, you wake with the plan, \
+                 its check's problems and the questions it leaves open for the owner (a Plan \
+                 drafted event), or with why it wasn't drafted (Plan not drafted). A session \
+                 drafts at most {} plans at once, one per issue.",
                 develop::MAX_DRAFTS
             ),
             "inputSchema": {

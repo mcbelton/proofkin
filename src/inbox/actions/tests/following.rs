@@ -756,12 +756,12 @@ async fn follows_resume_after_a_restart_with_their_next_look_and_deadline() {
 
 /// A pull request follow on github.com listens to the pull request's events instead of
 /// looking: it subscribes with the repository's account (`gh webhook forward` for its
-/// repository's pull request, review, check suite and push events) and reads the pull request
-/// once subscribed; an hour on, it hasn't looked. A review's event wakes it: it reads the pull
-/// request again and runs the handler on what changed. A day after it subscribed, it renews its
-/// subscription and reads the pull request again; when the connection drops, it subscribes
-/// again a minute later and reads it again. The pull request's merge ends it, done, and its
-/// subscription with it.
+/// repository's pull request, review, review comment, check suite and push events) and reads the
+/// pull request once subscribed; an hour on, it hasn't looked. A review's event wakes it: it
+/// reads the pull request again and runs the handler on what changed. A day after it
+/// subscribed, it renews its subscription and reads the pull request again; when the connection
+/// drops, it subscribes again a minute later and reads it again. The pull request's merge ends
+/// it, done, and its subscription with it.
 #[tokio::test]
 async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_each_reconnect() {
     let acts = Acts::new();
@@ -822,7 +822,7 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
             "webhook",
             "forward",
             "--repo=contoso-labs/widgets",
-            "--events=pull_request,pull_request_review,check_suite,push",
+            "--events=pull_request,pull_request_review,pull_request_review_comment,check_suite,push",
         ]
         .map(str::to_owned)
         .to_vec(),

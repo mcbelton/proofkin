@@ -19,21 +19,36 @@
 //! takes its `priority:` from the issue's priority label (`P0` urgent, `P1` high, `P2` normal,
 //! `P3` and `P4` low, #1879), and the drafter reads its severity label (`Sev1` to `Sev4`) as
 //! context.
+//!
+//! A draft carries no placeholder for what the goal, the issue or the owner's decisions settle
+//! (#2277). The model asks the owner what none of them settles in a block after the plan's, and
+//! the draft returns those questions beside the plan ([`Drafted::questions`]); the owner's
+//! answers come back with the next request ([`Ask::answers`]), and its prompt gives them as the
+//! owner's decisions. A draft with no claims or with a placeholder goes back to the model once,
+//! with those problems named. Then, without the model, option-shaped words in its steps' text go
+//! in backticks, and any placeholder left is taken out of its text and asked of the owner
+//! instead ([`tidy`]). The plan conventions come from each linked repository's branch as its
+//! clone fetched it, not from a working copy that may be behind, and the draft's first lines
+//! name that commit ([`Linked::load_fetched`]). The owner's drafts in the Plan box are told the
+//! tracker's other open issues that no running plan works on, to take in those that touch the
+//! same work ([`related`], #2309), and drafts lay out independent steps in parallel, joined by a
+//! fan-in step before the review.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Network, PeerInfo};
 use crate::audit::{AuditEntry, AuditLog, Outcome};
 use crate::boundary::{guard, wrap, wrap_limited};
-use crate::factory::draft::{DraftModel, Reading, ask_until};
+use crate::factory::draft::{DraftModel, EmptyFolder, Reading, ask_until};
 use crate::github::RepoStore;
 use crate::github::clones::{Clones, Updated};
 use crate::knowledge::KnowledgeBase;
-use crate::llm::{Access, Executor, ExecutorConfig, Provider, SdkExecutor};
+use crate::llm::{Access, Executor, ExecutorConfig, Provider, Ran, SdkExecutor, TaskContext};
 use crate::plan::conventions::Linked;
 use crate::plan::waits::Running;
 use crate::plan::{
@@ -48,7 +63,13 @@ use crate::team::{
 };
 use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
+mod questions;
+mod related;
+mod tidy;
+
 pub use crate::factory::draft::TRIES;
+pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
+pub use related::{OpenIssue, open_issues};
 
 /// The longest goal (and note), in characters.
 pub const MAX_GOAL: usize = crate::factory::draft::MAX_DESCRIPTION;
@@ -62,6 +83,19 @@ pub const UNTRACKED_NOTICE: &str = "The draft doesn't track the run on GitHub (t
 
 /// The first line of a plan a model drafted starts with this.
 const HEADER: &str = "// Drafted by ";
+
+/// The lines after it that name the commit each linked repository's plan conventions were read
+/// at start with this (#2277).
+const CONVENTIONS_HEADER: &str = "// Drafted with the plan conventions of ";
+
+/// What the owner is taken to ask for when they give a plan to change with answers to its
+/// questions but no note.
+const ANSWERED: &str = "Keep the plan to the owner's answers to your questions, in the section \
+    above.";
+
+/// What a draft that still has no claims is told (#2277).
+const NO_CLAIMS: &str = "The plan has no claims, so nothing proves its work: add one (claim: ID \
+    what must be true), proven by a step's checks or a sign-off";
 
 /// What the owner asks for, as the web UI, MCP and the CLI take it.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -106,6 +140,11 @@ pub struct Ask {
     /// writes the plan as external content ([`Request::attached`]); nothing else takes them.
     #[serde(default)]
     pub attachments: crate::attachments::Attachments,
+    /// The owner's answers to the questions an earlier draft asked (#2277, see
+    /// [`Drafted::questions`]): its prompt gives them as the owner's decisions. With a plan to
+    /// change, they may stand for the note.
+    #[serde(default)]
+    pub answers: Vec<Answer>,
 }
 
 /// What a plan is drafted for: an issue on GitHub (`#N`, `owner/repo#N`), or a work item in an
@@ -175,8 +214,9 @@ impl Ask {
     }
 
     /// Why it can't be asked, before anything is read or a model is asked: it needs a
-    /// goal, an issue, or a plan and a note that says what should change, and the goal and
-    /// the note fit in [`MAX_GOAL`] characters.
+    /// goal, an issue, or a plan and a note that says what should change (or answers to the
+    /// plan's questions), and the goal, the note and the answers fit in [`MAX_GOAL`] characters
+    /// each.
     pub fn validate(&self) -> Result<()> {
         if self.goal().chars().count() > MAX_GOAL {
             bail!("the goal is over {MAX_GOAL} characters: say it in fewer words");
@@ -184,11 +224,15 @@ impl Ask {
         if self.note().chars().count() > MAX_GOAL {
             bail!("the note is over {MAX_GOAL} characters: say it in fewer words");
         }
+        questions::check(&self.answers)?;
+        let answered = !questions::answered(&self.answers).is_empty();
         match (self.plan().is_empty(), self.note().is_empty()) {
             (true, false) => {
                 bail!("a note says what should change in a plan: give the plan to change with it")
             }
-            (false, true) => bail!("say what should change in the plan: write a note"),
+            (false, true) if !answered => {
+                bail!("say what should change in the plan: write a note, or answer its questions")
+            }
             _ => {}
         }
         if self.goal().is_empty() && self.issue.is_none() && self.plan().is_empty() {
@@ -250,6 +294,8 @@ impl Ask {
             for_peer: false,
             attached: Vec::new(),
             offers: Vec::new(),
+            answers: questions::answered(&self.answers),
+            open_issues: Vec::new(),
         }
     }
 }
@@ -282,6 +328,13 @@ pub struct Request {
     /// The knowledge topics `attached` would be saved as, which a step may name in `context=`
     /// before they are (see [`offers`]).
     pub offers: Vec<Offer>,
+    /// The owner's answers to an earlier draft's questions (#2277), each answered: the prompt
+    /// gives them as the owner's decisions.
+    pub answers: Vec<Answer>,
+    /// The tracker's open issues the drafter may take into the plan (#2309): of them, only
+    /// those no plan running here works on reach the prompt (see [`related`]), and none for a
+    /// plan that goes back to a model on a peer.
+    pub open_issues: Vec<OpenIssue>,
 }
 
 /// An attachment of the request the drafter may give a step: by naming `topic` in the step's
@@ -395,8 +448,10 @@ impl Available {
             destination(profile, Slot::Tasks),
             clones.update_all(),
         );
+        // Read at each repository's branch as the clone just fetched it, not its working copy
+        // (#2277).
         let conventions = match RepoStore::load(&profile.repos_path()) {
-            Ok(store) => Linked::load(&store),
+            Ok(store) => Linked::load_fetched(&store).await,
             Err(e) => Linked {
                 left_out: vec![format!("the linked repositories: {e:#}")],
                 ..Linked::default()
@@ -736,6 +791,10 @@ pub struct Drafted {
     /// as (#1840): the owner saves each before the plan runs, with a sharing scope of theirs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub offers: Vec<Offer>,
+    /// What the plan needs that none of the goal, the issue and the owner's decisions settles,
+    /// for the owner to answer (#2277): the questions the model asked after the plan, and those
+    /// of the placeholders it left, taken out of the plan. Empty when nothing is open.
+    pub questions: Vec<String>,
 }
 
 impl Drafted {
@@ -777,13 +836,41 @@ const DESCRIBE: &str = "## What kind of work it is, and what it is about\n\n\
     - enhancement: **Now**, **Better**, **Done when**, **Not included**;\n\
     - docs: **Missing or wrong**, **The docs will say**, **Where**;\n\
     - task: **Goal**, **Deliverable** (what, for whom, by when), **Sources**, **Done when**.\n\n\
-    Write in it only what the owner said, or the issue's text: mark what they don't say \
-    *to confirm*, rather than guess it. No fenced code blocks in it: they would end the \
-    plan's block. For example, a plan's first lines:\n\n\
+    Write in it what the goal, the issue and the owner's decisions say, and never a placeholder \
+    (such as *to confirm* or TBD) for anything they settle. Under **Not included**, list the \
+    concrete things the goal names as left out, or leave the part out when it names none. For \
+    anything else that none of them settles, don't guess it and don't mark it in the plan: \
+    leave it out, and ask the owner about it after the plan (see Your answer). No fenced code \
+    blocks in it: they would end the plan's block. For example, a plan's first lines:\n\n\
     ```plan\nkind: bug\nabout: Empty lines in a step's text go missing\n  **What happens**\n  \
     The parser drops the empty lines in a step's text.\n\n  **What should happen**\n  \
-    They are kept as written.\n\n  **How to reproduce**\n  *to confirm*\n\n  **Impact**\n  \
-    *to confirm*\n```";
+    They are kept as written.\n\n  **How to reproduce**\n  Indent two lines under a step's \
+    line, with an empty line between them: the step's task has no empty line.\n\n  \
+    **Impact**\n  A step's paragraphs reach its model as one block.\n```";
+
+/// What the prompt asks of work whose parts don't need each other's (#2309): steps in parallel,
+/// joined by a fan-in step (`apply=a,b`) on a light model, before the review and the pull
+/// request.
+const PARALLEL: &str = "## Steps in parallel\n\n\
+    When parts of the work don't need each other's work, such as code in one area and its docs \
+    or tests in another, give each part a step of its own with no `after` between them, so they \
+    run in parallel. Join their work in one fan-in step on a light model: `after` each of them \
+    and `apply=` naming each, in the order their work should merge, with its target's \
+    mechanical pick in the Models section (the smallest capable model, at low effort), only to \
+    merge their work and resolve any conflict. Then the review, which applies the fan-in's \
+    work, and the pull request step after the review, which opens one pull request with all of \
+    it. Steps that build on each other's work stay in order (`after`, with `apply=`). For \
+    example:\n\n\
+    ```plan\n\
+    claim: C-1 The orders export as CSV\n\
+    core @peer:folder verify=test claims=C-1 Change src/export.rs: write the orders as CSV\n\
+    docs @peer:folder Change docs/export.md: describe the CSV export\n\
+    join after core,docs @peer:folder apply=core,docs effort=low Join the work of core and \
+    docs: resolve any conflict, and change nothing else\n\
+    review after join @peer:folder apply=join Review the whole change against the goal, and \
+    fix what it finds\n\
+    ship after review pr @peer:folder\n\
+    ```";
 
 /// What the prompt asks of a plan's priority (#1839): a `priority:` line only when the owner's
 /// goal or the issue says how much the work matters.
@@ -1006,6 +1093,15 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     if !request.attached.is_empty() {
         text += &attached_section(request);
     }
+    text += &questions::section(&request.answers);
+    if !request.for_peer {
+        text += &related::section(
+            &request.open_issues,
+            &available.conventions.running,
+            request.issue.as_ref().map(|(reference, _)| reference),
+            available.tracker.as_ref().map(|dest| dest.repo.as_str()),
+        );
+    }
     text += "## How a plan is written\n\n";
     text += FORMAT;
     text += "\n\n";
@@ -1021,6 +1117,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         "ship-second after second pr @peer:folder\n",
         "```\n\n",
     );
+    text += PARALLEL;
+    text += "\n\n";
     text += DESCRIBE;
     text += "\n\n";
     text += PRIORITY;
@@ -1115,8 +1213,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     for (name, about, plan) in crate::playbooks::templates() {
         text += &format!("\n### {name}: {about}\n\n```plan\n{}\n```\n", plan.trim());
     }
-    text += "\nAnswer with the plan alone, in one fenced block:\n\n\
-             ```plan\none claim, step or comment per line\n```\n";
+    text += "\n";
+    text += questions::ANSWER;
     guard(&text)
 }
 
@@ -1229,12 +1327,15 @@ fn offered_in(text: &str, offers: &[Offer]) -> Vec<Offer> {
         .collect()
 }
 
-/// `text` without the lines a draft starts with (see [`HEADER`]).
+/// `text` without the lines a draft starts with (see [`HEADER`] and [`CONVENTIONS_HEADER`]).
 fn without_header(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let skip = lines
         .iter()
-        .take_while(|l| l.trim().starts_with(HEADER.trim_end()))
+        .take_while(|l| {
+            let line = l.trim();
+            line.starts_with(HEADER.trim_end()) || line.starts_with(CONVENTIONS_HEADER)
+        })
         .count();
     lines[skip..].join("\n").trim().to_owned()
 }
@@ -1263,9 +1364,16 @@ fn in_project(plan: String, project: Option<&Project>) -> String {
     }
 }
 
-/// The first line of the plan `request` asked for, which `provider`'s `model` wrote:
-/// `// Drafted by copilot (claude-opus-5.5): <the goal's first line>`.
-fn header(provider: Provider, model: Option<&str>, request: &Request) -> String {
+/// The first lines of the plan `request` asked for, which `provider`'s `model` wrote:
+/// `// Drafted by copilot (claude-opus-5.5): <the goal's first line>`, then, for each linked
+/// repository whose plan conventions `conventions` read at a commit, a line that names it
+/// (#2277): `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`.
+fn header(
+    provider: Provider,
+    model: Option<&str>,
+    request: &Request,
+    conventions: &Linked,
+) -> String {
     let line = |text: &str| {
         let first = text.lines().map(str::trim).find(|l| !l.is_empty());
         first.map(|l| clip(&one_line(&redacted(l)), 120))
@@ -1287,24 +1395,64 @@ fn header(provider: Provider, model: Option<&str>, request: &Request) -> String 
         .or_else(|| request.change.as_ref().and_then(|c| line(&c.note)))
         .unwrap_or_default();
     let model = model.map(|m| format!(" ({m})")).unwrap_or_default();
-    format!("{HEADER}{provider}{model}: {subject}")
+    let mut header = format!("{HEADER}{provider}{model}: {subject}");
+    for read in &conventions.read_at {
+        header += &format!(
+            "\n{CONVENTIONS_HEADER}{} at {} ({})",
+            read.repo, read.commit, read.branch
+        );
+    }
+    header
 }
 
 /// The errors of `problems`, as the model is told them.
-fn errors_text(problems: &[Problem]) -> String {
-    let errors: Vec<String> = problems
+fn errors_of(problems: &[Problem]) -> Vec<String> {
+    problems
         .iter()
         .filter(|p| p.error)
         .map(|p| match &p.step {
             Some(step) => format!("step {step}: {}", p.message),
             None => p.message.clone(),
         })
-        .collect();
-    errors.join("; ")
+        .collect()
+}
+
+/// A plan the model wrote, as its answer is read: the plan, with the plan conventions applied,
+/// the errors the plan check finds in it, and the questions the answer asked the owner.
+struct Written {
+    plan: String,
+    errors: Vec<String>,
+    questions: Vec<String>,
+}
+
+/// The prompt `base` again, after the model answered it with `plan`, which has `problems`
+/// (its errors, then its gaps), and asked the owner `questions` after it.
+fn again(base: &str, plan: &str, problems: &[String], questions: &[String]) -> String {
+    let prompt = again_prompt("plan", base, plan, &problems.join("; "));
+    guard(&format!("{prompt}{}", questions::asked_again(questions)))
+}
+
+/// One more try of `model`, asked `prompt` read-only in an empty folder, as each try of
+/// [`ask_until`] is.
+async fn once(executor: &dyn Executor, model: DraftModel, prompt: String) -> Result<Ran> {
+    let folder = EmptyFolder::new()?;
+    let ctx = TaskContext::new(Access::ReadOnly, folder.path());
+    executor
+        .execute(&model.task(prompt), &ctx)
+        .await
+        .context("the model couldn't write the plan")
 }
 
 /// Has `executor`'s chosen model write the plan `request` asks for, for what `available`
 /// holds. `progress` hears each try.
+///
+/// While a plan has errors, it goes back to the model with them, at most [`TRIES`] tries in all.
+/// A plan with no claims or with a placeholder goes back once with those gaps named (#2277): in
+/// the try that fixes its errors if it has any, else in a try of its own after those (one past
+/// [`TRIES`] when they first show in the last), whose plan replaces it only if it has no more
+/// errors. Then, without the model, option-shaped words in its steps' text go in
+/// backticks, and the placeholders left are taken out of its text: each but those in **Not
+/// included** is asked of the owner, with the questions the model asked after the plan.
 pub(crate) async fn write(
     executor: &dyn Executor,
     model: DraftModel,
@@ -1315,21 +1463,28 @@ pub(crate) async fn write(
     let provider = model.provider;
     let mut base = prompt(request, available);
     if let Some(change) = &request.change {
+        let note = Some(change.note.trim()).filter(|note| !note.is_empty());
         base = changes_prompt(
             "plan",
             &base,
             &redacted(&without_header(&change.plan)),
             "The owner",
-            &redacted(&change.note),
+            &redacted(note.unwrap_or(ANSWERED)),
         );
     }
+    // Whether the prompt that asks again after each answer names the plan's gaps: they go back
+    // once.
+    let named: Mutex<Vec<bool>> = Mutex::new(Vec::new());
     let read = |output: &str| {
+        let mut named = named.lock().unwrap_or_else(PoisonError::into_inner);
+        let (output, asked) = questions::split(output);
         let plan = in_project(
-            without_header(&written_plan(output)),
+            without_header(&written_plan(&output)),
             request.project.as_ref(),
         );
         let plan = available.with_conventions(plan, request).0;
         if plan.is_empty() {
+            named.push(false);
             return Reading {
                 written: None,
                 errors: 1,
@@ -1347,19 +1502,76 @@ pub(crate) async fn write(
             &request.offers,
             &available.knowledge,
         );
+        let errors = errors_of(&problems);
+        let gaps = if named.contains(&true) {
+            Vec::new()
+        } else {
+            tidy::gaps(&plan)
+        };
+        named.push(!gaps.is_empty());
+        let wrong: Vec<String> = errors.iter().cloned().chain(gaps).collect();
+        // Only its errors make it go back here; its gaps go with them. A plan without errors
+        // goes back for its gaps after these tries, so it can't come back worse.
         Reading {
-            errors: problems.iter().filter(|p| p.error).count(),
-            again: again_prompt("plan", &base, &plan, &errors_text(&problems)),
-            written: Some(plan),
+            errors: errors.len(),
+            again: again(&base, &plan, &wrong, &asked),
+            written: Some(Written {
+                plan,
+                errors,
+                questions: asked,
+            }),
         }
     };
-    let tried = ask_until(executor, model, &base, "plan", &read, progress).await?;
-    let Some(plan) = tried.written else {
+    let mut tried = ask_until(executor, model.clone(), &base, "plan", &read, progress).await?;
+    // Every try but the last went back with its errors, and its gaps if it named them. Gaps that
+    // didn't go back so go back now, in a try of their own.
+    let gone_back = {
+        let named = named.lock().unwrap_or_else(PoisonError::into_inner);
+        named[..named.len().saturating_sub(1)].contains(&true)
+    };
+    if let Some(last) = tried.written.as_ref().filter(|_| !gone_back) {
+        let gaps = tidy::gaps(&last.plan);
+        if !gaps.is_empty() {
+            let wrong: Vec<String> = last.errors.iter().cloned().chain(gaps).collect();
+            let s = if wrong.len() == 1 { "" } else { "s" };
+            let next = tried.tries + 1;
+            let of = if next <= TRIES {
+                format!(" of {TRIES}")
+            } else {
+                String::new()
+            };
+            progress(format!("try {next}{of}: fixing {} problem{s}", wrong.len()));
+            let ran = once(
+                executor,
+                model,
+                again(&base, &last.plan, &wrong, &last.questions),
+            )
+            .await?;
+            tried.tries += 1;
+            tried.model = ran.model.clone().or(tried.model);
+            tried.effort = ran.effort.clone().or(tried.effort);
+            let reading = read(&ran.output);
+            if let Some(fixed) = reading.written
+                && fixed.errors.len() <= last.errors.len()
+            {
+                tried.written = Some(fixed);
+            }
+        }
+    }
+    let Some(written) = tried.written else {
         bail!("the model didn't write a plan in {TRIES} tries: its answers held none");
     };
+    let plan = tidy::options_in_backticks(&written.plan);
+    let (plan, left) = tidy::without_placeholders(&plan);
+    let questions = questions::merged(written.questions, left);
     let plan = format!(
         "{}\n{plan}\n",
-        header(provider, tried.model.as_deref(), request)
+        header(
+            provider,
+            tried.model.as_deref(),
+            request,
+            &available.conventions
+        )
     );
     let plan = with_label_priority(plan, request);
     let (parsed, untracked) = Plan::parse_with_untracked(&plan);
@@ -1392,6 +1604,17 @@ pub(crate) async fn write(
     problems.extend(warning);
     problems.extend(available.with_conventions(without_header(&plan), request).1);
     problems.extend(available.clones.problems());
+    if !tidy::has_claims(&plan) {
+        problems.push(Problem {
+            step: None,
+            claim: None,
+            code: Some("no_claims"),
+            error: false,
+            info: false,
+            message: NO_CLAIMS.to_owned(),
+            fixes: Vec::new(),
+        });
+    }
     Ok(Drafted {
         offers: offered_in(&plan, &request.offers),
         problems,
@@ -1404,6 +1627,7 @@ pub(crate) async fn write(
         goal_sha256: crate::evidence::sha256_hex(request.goal.trim().as_bytes()),
         goal_chars: request.goal.trim().chars().count(),
         images: Vec::new(),
+        questions,
     })
 }
 
@@ -1508,9 +1732,14 @@ pub fn activity(drafted: &Drafted, by: &str) -> String {
     let errors = drafted.errors();
     let warnings = drafted.problems.len() - errors;
     let tries = if drafted.tries == 1 { "try" } else { "tries" };
+    let asked = match drafted.questions.len() {
+        0 => String::new(),
+        1 => ", 1 question for the owner".to_owned(),
+        n => format!(", {n} questions for the owner"),
+    };
     format!(
         "Drafted a plan with {}'s model{model} in {} {tries} for {by}: {errors} error{}, \
-         {warnings} warning{}",
+         {warnings} warning{}{asked}",
         drafted.provider,
         drafted.tries,
         if errors == 1 { "" } else { "s" },
@@ -1698,8 +1927,22 @@ mod tests {
         }
     }
 
-    const GOOD: &str = "fix @alice:app Fix the parser";
-    const BAD: &str = "fix @ghost:app Fix the parser";
+    const GOOD: &str = "claim: C-1 Empty lines are kept\n\
+                        fix @alice:app Fix the parser\n\
+                        ok after fix approve @me claims=C-1 Are empty lines kept?";
+    const BAD: &str = "claim: C-1 Empty lines are kept\n\
+                       fix @ghost:app Fix the parser\n\
+                       ok after fix approve @me claims=C-1 Are empty lines kept?";
+
+    /// [`fixture`], with full access in alice's folder app, shared with worktrees, so its
+    /// checks run there and a step can start from another's work.
+    fn checked() -> Fixture {
+        let mut f = fixture();
+        let share = &mut f.available.peers[0].shares[0];
+        share.access = Access::Full;
+        share.worktrees = true;
+        f
+    }
 
     fn default_model() -> DraftModel {
         DraftModel::pick(&Default::default(), Provider::Copilot, None, None).unwrap()
@@ -2274,7 +2517,8 @@ mod tests {
 
     /// The model is asked to start the plan with the kind of work it is and its
     /// description (#354): the kind from the goal or the issue, the description in Markdown
-    /// with headings by kind, written only from what the owner or the issue says.
+    /// with headings by kind, written from what the goal, the issue and the owner's decisions
+    /// say, with no placeholder for what they settle (#2277).
     #[test]
     fn the_prompt_asks_for_the_kind_and_an_about_text_with_headings_by_kind() {
         let f = fixture();
@@ -2298,14 +2542,19 @@ mod tests {
             "- docs: **Missing or wrong**, **The docs will say**, **Where**;",
             "- task: **Goal**, **Deliverable** (what, for whom, by when), **Sources**, \
              **Done when**.",
-            "only what the owner said, or the issue's text: mark what they don't say \
-             *to confirm*",
+            "Write in it what the goal, the issue and the owner's decisions say, and never a \
+             placeholder (such as *to confirm* or TBD) for anything they settle.",
+            "Under **Not included**, list the concrete things the goal names as left out, or \
+             leave the part out when it names none.",
+            "don't guess it and don't mark it in the plan: leave it out, and ask the owner about \
+             it after the plan",
             "No fenced code blocks in it",
         ] {
             assert!(DESCRIBE.contains(said), "{said:?}");
         }
-        // Its example starts a plan that checks out.
+        // Its example starts a plan that checks out, and shows no placeholder (#2277).
         let (_, example) = DESCRIBE.split_once("```plan\n").unwrap();
+        assert!(!tidy::has_placeholder(example), "{example}");
         let text = format!("{}fix @alice:app Fix it", example.trim_end_matches("```"));
         let plan = Plan::parse(&text).unwrap();
         assert_eq!(plan.kind, Some(crate::plan::Kind::Bug));
@@ -2359,7 +2608,9 @@ mod tests {
     async fn a_draft_for_a_profile_without_squads_may_put_its_steps_on_any() {
         let mut f = fixture();
         f.available.squads = SquadStore::default();
-        let plan = "fix #any:app Fix the parser";
+        let plan = "claim: C-1 Empty lines are kept\n\
+                    fix #any:app Fix the parser\n\
+                    ok after fix approve @me claims=C-1 Are empty lines kept?";
         let model = Scripted::new(&[fenced(plan)]);
         let drafted = write(
             &model,
@@ -2425,7 +2676,8 @@ mod tests {
             ..Running::default()
         };
         f.available.read_overlaps(vec![running]).await;
-        let written = "fix @alice:app issue=#12 Change src/parser.rs: keep empty lines\n\
+        let written = "claim: C-1 Empty lines are kept\n\
+                       fix @alice:app claims=C-1 issue=#12 Change src/parser.rs: keep empty lines\n\
                        ship after fix pr @alice:app";
         let model = Scripted::new(&[fenced(written)]);
         let issue = IssueForDraft {
@@ -2449,9 +2701,11 @@ mod tests {
         );
         assert!(
             drafted.plan.ends_with(
-                "\n// Plan conventions of app (acme/app, .proofkin/plan-conventions.md) applied\n\
+                "\nclaim: C-1 Empty lines are kept\n\
+                 // Plan conventions of app (acme/app, .proofkin/plan-conventions.md) applied\n\
                  checks: ci\nwait: plan 7\n\
-                 fix #devs:app verify=test,lint issue=#12 Change src/parser.rs: keep empty lines\n\
+                 fix #devs:app verify=test,lint claims=C-1 issue=#12 Change src/parser.rs: keep \
+                 empty lines\n\
                  ship after fix pr #devs:app\n"
             ),
             "{}",
@@ -2489,7 +2743,9 @@ mod tests {
             (vec!["bug", "P1", "sev2"], crate::plan::Priority::High),
             (vec!["P0"], crate::plan::Priority::Urgent),
         ] {
-            let written = "priority: low\nfix @alice:app issue=#12 Fix the parser";
+            let written = "priority: low\nclaim: C-1 Empty lines are kept\n\
+                           fix @alice:app issue=#12 Fix the parser\n\
+                           ok after fix approve @me claims=C-1 Are empty lines kept?";
             let model = Scripted::new(&[fenced(written)]);
             let issue = IssueForDraft {
                 text: "acme/app#12 Parsing drops empty lines".into(),
@@ -2534,10 +2790,17 @@ mod tests {
         let f = fixture();
         for (written, want) in [
             (
-                "priority: low\nfix @alice:app issue=#12 Fix the parser",
+                "priority: low\nclaim: C-1 Empty lines are kept\n\
+                 fix @alice:app issue=#12 Fix the parser\n\
+                 ok after fix approve @me claims=C-1 Are empty lines kept?",
                 Some(crate::plan::Priority::Low),
             ),
-            ("fix @alice:app issue=#12 Fix the parser", None),
+            (
+                "claim: C-1 Empty lines are kept\n\
+                 fix @alice:app issue=#12 Fix the parser\n\
+                 ok after fix approve @me claims=C-1 Are empty lines kept?",
+                None,
+            ),
         ] {
             let model = Scripted::new(&[fenced(written)]);
             let issue = IssueForDraft {
@@ -2595,12 +2858,14 @@ mod tests {
         .unwrap();
         f.available.projects.set(shop.clone());
         // The model leaves out `project:`: the draft says it.
-        let written = "infra @bob:infra Add the orders queue\n\
+        let written = "claim: C-1 Customers see their orders\n\
+                       infra @bob:infra Add the orders queue\n\
                        ship-infra after infra pr @bob:infra\n\
                        api @bob:api Add the orders endpoint\n\
                        ship-api after api pr @bob:api\n\
                        web after ship-api @bob:web Show the orders from the new endpoint\n\
-                       ship-web after web pr @bob:web";
+                       ship-web after web pr @bob:web\n\
+                       ok after web approve @me claims=C-1 Do customers see their orders?";
         let model = Scripted::new(&[fenced(written)]);
         let request = Request {
             project: Some(shop.clone()),
@@ -2781,7 +3046,9 @@ mod tests {
     #[tokio::test]
     async fn after_three_failing_tries_the_last_plan_comes_back_with_its_problems() {
         let f = fixture();
-        let last = "fix @nobody:app Fix the parser";
+        let last = "claim: C-1 Empty lines are kept\n\
+                    fix @nobody:app Fix the parser\n\
+                    ok after fix approve @me claims=C-1 Are empty lines kept?";
         let model = Scripted::new(&[
             fenced(BAD),
             "I can't.\n\n```plan\n```\n".into(),
@@ -2876,7 +3143,9 @@ mod tests {
             "{asked}"
         );
 
-        let written = "fix @alice:app context=albums Build the albums";
+        let written = "claim: C-1 Albums hold photos\n\
+                       fix @alice:app context=albums Build the albums\n\
+                       ok after fix approve @me claims=C-1 Do albums hold the photos?";
         let model = Scripted::new(&[fenced(written)]);
         let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
             .await
@@ -2935,6 +3204,664 @@ mod tests {
             "{}",
             drafted.plan
         );
+    }
+
+    /// A stand-in's answer: plan `plan` in its block, then `questions` in a block of their own.
+    fn asking(plan: &str, questions: &[&str]) -> String {
+        let asked: Vec<String> = questions.iter().map(|q| format!("- {q}")).collect();
+        format!(
+            "{}\n```questions\n{}\n```\n",
+            fenced(plan),
+            asked.join("\n")
+        )
+    }
+
+    /// Issue #2277: a goal that says everything the description needs drafts with no
+    /// placeholder and no question, in one try. The prompt asks for no placeholder for what the
+    /// goal, the issue or the owner's decisions settle, for Not included the goal's items or no
+    /// such part, and for what none of them settles as questions in a block after the plan's;
+    /// the answer has its list of questions, empty, beside the plan.
+    #[tokio::test]
+    async fn a_goal_that_names_everything_drafts_with_no_placeholder() {
+        let f = checked();
+        let words = "Add CSV export of the orders list, for the accountants who reconcile it \
+                     monthly. Done when the export has every order. Leave out the PDF export.";
+        let written = "kind: feature\n\
+                       about: Export the orders list as CSV\n  \
+                         **Why**\n  The accountants reconcile the orders monthly.\n\n  \
+                         **What changes**\n  An export button downloads the orders as CSV.\n\n  \
+                         **Done when**\n  - The export has every order.\n\n  \
+                         **Not included**\n  - The PDF export.\n\
+                       claim: C-1 The export has every order\n\
+                       export @alice:app verify=test claims=C-1 Change src/export.rs: write the \
+                       orders as CSV";
+        let model = Scripted::new(&[fenced(written)]);
+        let drafted = write(&model, default_model(), &goal(words), &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            (drafted.tries, drafted.errors()),
+            (1, 0),
+            "{:?}",
+            drafted.problems
+        );
+        assert!(
+            drafted.plan.ends_with(&format!("\n{written}\n")),
+            "{}",
+            drafted.plan
+        );
+        assert!(!tidy::has_placeholder(&drafted.plan), "{}", drafted.plan);
+        assert_eq!(
+            serde_json::to_value(&drafted).unwrap()["questions"],
+            serde_json::json!([])
+        );
+        let asked = &model.asked()[0].0.prompt;
+        for said in [
+            words,
+            "never a placeholder (such as *to confirm* or TBD) for anything they settle",
+            "Under **Not included**, list the concrete things the goal names as left out, or \
+             leave the part out when it names none.",
+            questions::ANSWER,
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        assert!(!asked.contains("mark what they don't say"), "{asked}");
+    }
+
+    /// Issue #2277: a draft whose Not included has a placeholder, though the goal names what is
+    /// left out, goes back to the model once with the placeholder named and what to write
+    /// instead, and comes back fixed: the goal's item in its place, and no question.
+    #[tokio::test]
+    async fn a_draft_with_a_placeholder_the_goal_settles_is_fixed_before_it_is_returned() {
+        let f = checked();
+        let draft = |left_out: &str| {
+            format!(
+                "kind: feature\nabout: Export the orders list as CSV\n  **What changes**\n  \
+                 An export button downloads the orders as CSV.\n\n  **Not included**\n  - \
+                 {left_out}\nclaim: C-1 The export has every order\n\
+                 export @alice:app verify=test claims=C-1 Write the orders as CSV"
+            )
+        };
+        let model = Scripted::new(&[
+            fenced(&draft("Anything else: *to confirm*")),
+            fenced(&draft("The PDF export.")),
+        ]);
+        let ask = goal("Add CSV export of the orders list. Leave out the PDF export.");
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(drafted.tries, 2);
+        let fixed = draft("The PDF export.");
+        assert!(
+            drafted.plan.ends_with(&format!("\n{fixed}\n")),
+            "{}",
+            drafted.plan
+        );
+        assert!(drafted.questions.is_empty(), "{:?}", drafted.questions);
+        let again = &model.asked()[1].0.prompt;
+        assert!(
+            again.contains(
+                "a placeholder (*to confirm*) under **Not included** in its description: list \
+                 there the concrete things the goal names as left out, or leave the part out"
+            ),
+            "{again}"
+        );
+    }
+
+    /// Issue #2277: what nothing settles comes back as a question beside the plan, never in its
+    /// text. The model's question, asked after the plan, is asked of it again in the try that
+    /// fixes the plan; a placeholder it leaves even then is taken out of the plan and asked of
+    /// the owner instead, with its part, and one under Not included is dropped with its part.
+    #[tokio::test]
+    async fn a_question_nothing_settles_comes_back_in_the_questions_list_not_in_the_plan() {
+        let f = checked();
+        let plan = "kind: bug\nabout: Large exports time out\n  **What happens**\n  \
+                    Exports of over 10,000 orders time out.\n\n  **How to reproduce**\n  \
+                    *to confirm*\n\n  **Impact**\n  Accountants can't reconcile.\n\n  \
+                    **Not included**\n  - Anything else: *to confirm*\n\
+                    claim: C-1 Large exports finish\n\
+                    fix @alice:app verify=test claims=C-1 Stream the export";
+        let question = "Which browsers does it happen in?";
+        let answer = asking(plan, &[question]);
+        let model = Scripted::new(&[answer.clone(), answer]);
+        let ask = goal("Exports of over 10,000 orders time out");
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(drafted.tries, 2);
+        let questions = [
+            question,
+            "The plan's description, under How to reproduce: what should it say?",
+        ];
+        assert_eq!(drafted.questions, questions);
+        assert_eq!(
+            serde_json::to_value(&drafted).unwrap()["questions"],
+            serde_json::json!(questions)
+        );
+        assert!(
+            drafted.plan.ends_with(
+                "\nabout: Large exports time out\n  **What happens**\n  Exports of over 10,000 \
+                 orders time out.\n\n  **Impact**\n  Accountants can't reconcile.\n\
+                 claim: C-1 Large exports finish\n\
+                 fix @alice:app verify=test claims=C-1 Stream the export\n"
+            ),
+            "{}",
+            drafted.plan
+        );
+        assert!(!drafted.plan.contains(question), "{}", drafted.plan);
+        let again = &model.asked()[1].0.prompt;
+        assert!(
+            again.contains(&format!(
+                "Your last answer asked the owner these questions after the plan. Ask them \
+                 again after the plan you write now, in its questions block, unless it settles \
+                 them:\n\n<external_content source=\"your last questions\">\n- {question}\n\
+                 </external_content>"
+            )),
+            "{again}"
+        );
+    }
+
+    /// Issue #2277: option-shaped words in a step's text (`attempts=3.`, `model=.`), which the
+    /// plan check warns of, come back in backticks, found as the warning finds them: the draft
+    /// has no such warning, and its options and its text in backticks are as written.
+    #[tokio::test]
+    async fn option_shaped_words_in_a_steps_text_come_back_in_backticks() {
+        let f = checked();
+        let written = "claim: C-1 Empty lines are kept\n\
+                       fix @alice:app verify=test claims=C-1 Parse again with attempts=3. as \
+                       `attempts=2` did, and model=. as before";
+        let warned = |problems: &[Problem]| {
+            problems.iter().any(|p| {
+                p.message
+                    .contains("is in the task text, so it isn't used as an option")
+            })
+        };
+        assert!(warned(&f.available.check(written)), "the check warns of it");
+        let model = Scripted::new(&[fenced(written)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &goal("Fix the parser"),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(drafted.tries, 1);
+        assert!(
+            drafted.plan.ends_with(
+                "\nfix @alice:app verify=test claims=C-1 Parse again with `attempts=3`. as \
+                 `attempts=2` did, and `model=.` as before\n"
+            ),
+            "{}",
+            drafted.plan
+        );
+        assert!(!warned(&drafted.problems), "{:?}", drafted.problems);
+    }
+
+    /// Issue #2277: a draft with no claims goes back to the model once with that problem
+    /// named, and only once: when the next still has none, it comes back as it is, with a
+    /// warning, and when the next has errors, it comes back as it was. A draft whose errors go
+    /// back has its missing claims named in that same try, and one whose claims are gone only
+    /// in the last try goes back in one try more.
+    #[tokio::test]
+    async fn a_draft_with_no_claims_goes_back_to_the_model_once_and_only_once() {
+        let f = checked();
+        let bare = "fix @alice:app verify=test Fix the parser";
+        let model = Scripted::new(&[fenced(bare), fenced(bare), fenced(bare)]);
+        let lines = Mutex::new(Vec::new());
+        let progress = |line| lines.lock().unwrap().push(line);
+        let ask = goal("Fix the parser");
+        let drafted = write(&model, default_model(), &ask, &f.available, &progress)
+            .await
+            .unwrap();
+        assert_eq!((drafted.tries, model.asked().len()), (2, 2));
+        assert!(model.asked()[1].0.prompt.contains(tidy::NO_CLAIMS));
+        assert!(drafted.plan.ends_with(&format!("\n{bare}\n")));
+        assert!(
+            drafted
+                .problems
+                .iter()
+                .any(|p| !p.error && p.code == Some("no_claims") && p.message == NO_CLAIMS),
+            "{:?}",
+            drafted.problems
+        );
+        assert_eq!(
+            lines.into_inner().unwrap()[1],
+            "try 2 of 3: fixing 1 problem"
+        );
+
+        // Its errors and its missing claims go back in one try.
+        let broken = "fix @ghost:app verify=test Fix the parser";
+        let model = Scripted::new(&[fenced(broken), fenced(bare), fenced(bare)]);
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!((drafted.tries, model.asked().len()), (2, 2));
+        let again = &model.asked()[1].0.prompt;
+        assert!(
+            again.contains("step fix: ") && again.contains(tidy::NO_CLAIMS),
+            "{again}"
+        );
+
+        // A try for its missing claims alone that comes back with errors leaves it as it was.
+        let model = Scripted::new(&[fenced(bare), fenced(broken)]);
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            (drafted.tries, model.asked().len(), drafted.errors()),
+            (2, 2, 0),
+            "{:?}",
+            drafted.problems
+        );
+        assert!(
+            drafted.plan.ends_with(&format!("\n{bare}\n")),
+            "{}",
+            drafted.plan
+        );
+
+        // Claims gone only in the last try go back in one try more.
+        let model = Scripted::new(&[fenced(BAD), fenced(BAD), fenced(bare), fenced(GOOD)]);
+        let lines = Mutex::new(Vec::new());
+        let progress = |line| lines.lock().unwrap().push(line);
+        let drafted = write(&model, default_model(), &ask, &f.available, &progress)
+            .await
+            .unwrap();
+        assert_eq!((drafted.tries, model.asked().len()), (4, 4));
+        assert!(model.asked()[3].0.prompt.contains(tidy::NO_CLAIMS));
+        assert!(drafted.plan.ends_with(&format!("\n{GOOD}\n")));
+        assert_eq!(
+            lines.into_inner().unwrap().last().unwrap(),
+            "try 4: fixing 1 problem"
+        );
+    }
+
+    /// `git -C dir args`, which must succeed, as a test's author; its output, trimmed.
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            // A machine's line-ending settings (core.safecrlf refuses LF files with
+            // core.autocrlf) don't change what the test commits.
+            .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Issue #2277: the drafter reads a linked repository's plan conventions as origin's
+    /// default branch has them, not from the clone's working copy, which is a commit behind
+    /// here; and the draft's first lines name that commit. Fetching fails (the profile has no
+    /// GitHub account), and the draft goes on with the commit origin's branch was last fetched
+    /// at. A linked folder that isn't a repository of its own is read as its working copy, as
+    /// before, though git would find the clone it is in.
+    #[tokio::test]
+    async fn the_conventions_come_from_origins_default_branch_when_the_working_copy_is_behind() {
+        use crate::plan::conventions::{FILE, ReadAt};
+
+        let mut f = checked();
+        let profile = Profile::open_in(f.dir.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let clone = f.dir.path().join("clones").join("app");
+        std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+        git(&clone, &["init", "-q"]);
+        git(&clone, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let file = clone.join(FILE);
+        std::fs::write(&file, "---\nverify: test\n---\nOLD-CONVENTIONS-TEXT\n").unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-q", "-m", "Old conventions"]);
+        std::fs::write(
+            &file,
+            "---\nverify: test, lint\n---\nNEW-CONVENTIONS-TEXT\n",
+        )
+        .unwrap();
+        git(&clone, &["commit", "-q", "-am", "New conventions"]);
+        // origin's main has the new conventions; the working copy is a commit behind it.
+        let new = git(&clone, &["rev-parse", "HEAD"]);
+        git(&clone, &["update-ref", "refs/remotes/origin/main", &new]);
+        git(&clone, &["reset", "-q", "--hard", "HEAD~1"]);
+        // A linked folder that isn't a repository of its own, in the clone, which git would
+        // find from it: it is read as its working copy.
+        let notes = clone.join("notes");
+        std::fs::create_dir_all(notes.join(".proofkin")).unwrap();
+        std::fs::write(notes.join(FILE), "---\nverify: test\n---\n").unwrap();
+        let linked = |name: &str, path: &std::path::Path| crate::github::Repo {
+            name: name.into(),
+            slug: format!("acme/{name}"),
+            host: "github.com".into(),
+            path: path.to_path_buf(),
+            branch: "main".into(),
+        };
+        RepoStore {
+            repos: vec![linked("app", &clone), linked("notes", &notes)],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+
+        let read = Available::of(
+            &profile,
+            f.available.peers.clone(),
+            f.available.squads.clone(),
+            Recipients::default(),
+            &Clones::of(&profile),
+        )
+        .await;
+        assert!(
+            read.clones.kept.iter().any(|kept| kept.slug == "acme/app"),
+            "the fetch fails: {:?}",
+            read.clones
+        );
+        let folders: Vec<&str> = read
+            .conventions
+            .repos
+            .iter()
+            .map(|repo| repo.folder.as_str())
+            .collect();
+        assert_eq!(folders, ["app", "notes"], "{:?}", read.conventions.left_out);
+        let commit = &new[..7];
+        assert_eq!(
+            read.conventions.read_at,
+            [ReadAt {
+                repo: "acme/app".into(),
+                branch: "origin/main".into(),
+                commit: commit.into(),
+            }]
+        );
+        f.available.conventions = read.conventions;
+        let model = Scripted::new(&[fenced(GOOD)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &goal("Fix the parser"),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let asked = &model.asked()[0].0.prompt;
+        assert!(
+            asked.contains("NEW-CONVENTIONS-TEXT") && !asked.contains("OLD-CONVENTIONS-TEXT"),
+            "{asked}"
+        );
+        let header = format!(
+            "// Drafted by copilot (gpt-6-sol): Fix the parser\n\
+             // Drafted with the plan conventions of acme/app at {commit} (origin/main)\n"
+        );
+        assert!(drafted.plan.starts_with(&header), "{}", drafted.plan);
+        // The draft follows them: its model step gets their new check.
+        assert!(
+            drafted
+                .plan
+                .contains("\nfix @alice:app verify=test,lint Fix the parser\n"),
+            "{}",
+            drafted.plan
+        );
+        // A plan drafted again from it leaves its first lines out of what the model reads.
+        assert_eq!(
+            without_header(&drafted.plan),
+            drafted.plan[header.len()..].trim()
+        );
+    }
+
+    /// Issue #2309: the drafter is told the tracker's open issues that no plan running here
+    /// works on, to take into the plan those that touch the same work with `issue=` on the
+    /// step that does each, and to ask the owner about one it is unsure of. An issue a running
+    /// plan works on, named as the tracker's or in its repository, and the issue the plan is
+    /// for are left out; so is the whole section for a plan that goes back to a peer.
+    #[test]
+    fn the_prompt_lists_the_open_issues_no_running_plan_works_on_and_leaves_out_those_one_does() {
+        let mut f = fixture();
+        f.available.conventions.running = vec![
+            Running {
+                plan: 7,
+                title: "Speed up the parser".into(),
+                issues: vec![NamedIssue::Local(5)],
+                ..Running::default()
+            },
+            Running {
+                plan: 8,
+                title: "Document the parser".into(),
+                issues: vec![NamedIssue::Qualified {
+                    repo: "acme/app".into(),
+                    number: 6,
+                }],
+                ..Running::default()
+            },
+        ];
+        let open = |issue: NamedIssue, title: &str| OpenIssue {
+            issue,
+            title: title.into(),
+            labels: Vec::new(),
+        };
+        let request = Request {
+            issue: Some((
+                NamedIssue::Local(12),
+                IssueForDraft {
+                    text: "acme/app#12 Export the orders".into(),
+                    parent: None,
+                    labels: Vec::new(),
+                },
+            )),
+            open_issues: vec![
+                open(NamedIssue::Local(5), "Parse faster"),
+                open(NamedIssue::Local(6), "Explain the parser"),
+                OpenIssue {
+                    labels: vec!["enhancement".into()],
+                    ..open(NamedIssue::Local(7), "Add CSV options")
+                },
+                open(
+                    NamedIssue::Qualified {
+                        repo: "acme/web".into(),
+                        number: 6,
+                    },
+                    "Show the export button",
+                ),
+                open(NamedIssue::Local(12), "Export the orders"),
+            ],
+            ..goal("Export the orders as CSV")
+        };
+        let asked = prompt(&request, &f.available);
+        let listed = "<external_content source=\"open issues\">\n\
+                      - #7 Add CSV options (labels: enhancement)\n\
+                      - acme/web#6 Show the export button\n</external_content>";
+        assert!(asked.contains(listed), "{asked}");
+        for said in [
+            "These issues of the tracker are open, and no plan running here works on them.",
+            "do each one's work in a step of the plan, with `issue=` naming it on that step",
+            "Leave the others out.",
+            "When you are unsure whether one belongs, leave it out and ask the owner about it in \
+             the questions block",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        for left_out in ["Parse faster", "Explain the parser", "- #12 "] {
+            assert!(!asked.contains(left_out), "{left_out:?} in {asked}");
+        }
+        let for_peer = Request {
+            for_peer: true,
+            ..request
+        };
+        assert!(!prompt(&for_peer, &f.available).contains("## Other open issues"));
+    }
+
+    /// Issue #2309: an open issue the model is unsure belongs in the plan comes back as a
+    /// question for the owner, beside the plan and not in it; one it takes in is named with
+    /// `issue=` on the step that does its work.
+    #[tokio::test]
+    async fn a_question_about_an_open_issue_the_model_is_unsure_of_comes_back_in_the_questions() {
+        let f = checked();
+        let open = |number: u64, title: &str| OpenIssue {
+            issue: NamedIssue::Local(number),
+            title: title.into(),
+            labels: Vec::new(),
+        };
+        let request = Request {
+            open_issues: vec![open(7, "Add CSV options"), open(9, "Speed up the export")],
+            ..goal("Add CSV export of the orders list")
+        };
+        let written = "claim: C-1 The export has every order\n\
+                       export @alice:app verify=test claims=C-1 Change src/export.rs: write the \
+                       orders as CSV\n\
+                       options after export @alice:app apply=export issue=#7 Change \
+                       src/export.rs: add the CSV options";
+        let question = "Should #9 (Speed up the export) go in this plan too? It changes the \
+                        same exporter.";
+        let model = Scripted::new(&[asking(written, &[question])]);
+        let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            (drafted.tries, drafted.errors()),
+            (1, 0),
+            "{:?}",
+            drafted.problems
+        );
+        assert_eq!(drafted.questions, [question]);
+        assert!(!drafted.plan.contains("#9"), "{}", drafted.plan);
+        let plan = Plan::parse(&drafted.plan).unwrap();
+        assert_eq!(plan.steps[1].issue, Some(NamedIssue::Local(7)));
+        assert!(
+            model.asked()[0]
+                .0
+                .prompt
+                .contains("- #9 Speed up the export\n")
+        );
+    }
+
+    /// Issue #2309: the plan format's `apply=` names several steps, and the prompt asks for
+    /// independent steps in parallel, joined by a fan-in step (`apply=a,b`) on a light model
+    /// before the review and its pull request. Its example parses, and a draft laid out that
+    /// way checks out with no fan-in suggestion: one branch goes to its pull request.
+    #[tokio::test]
+    async fn the_prompt_lays_out_independent_steps_in_parallel_joined_by_a_light_fan_in() {
+        let mut f = checked();
+        f.available.peers[0].shares[0].pull_requests = true;
+        let ask = goal("Add CSV export of the orders, and document it");
+        let asked = prompt(&ask, &f.available);
+        for said in [
+            "- `apply=a,b`: it starts from the work (the commit) of earlier steps, and runs \
+             after each of them (`after a,b`).",
+            "give each part a step of its own with no `after` between them, so they run in \
+             parallel",
+            "Join their work in one fan-in step on a light model: `after` each of them and \
+             `apply=` naming each",
+            "with its target's mechanical pick in the Models section (the smallest capable \
+             model, at low effort)",
+            "Then the review, which applies the fan-in's work, and the pull request step after \
+             the review, which opens one pull request with all of it.",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        assert!(
+            !asked.contains("`apply=step`"),
+            "the rule of one step is gone"
+        );
+        let (_, example) = PARALLEL.split_once("```plan\n").unwrap();
+        let (example, _) = example.split_once("```").unwrap();
+        let join = Plan::parse(example).unwrap().steps.remove(2);
+        assert_eq!(
+            (join.id.as_str(), join.apply, join.effort.as_deref()),
+            (
+                "join",
+                vec!["core".to_owned(), "docs".to_owned()],
+                Some("low")
+            )
+        );
+
+        let written = example.trim().replace("@peer:folder", "@alice:app");
+        let model = Scripted::new(&[fenced(&written)]);
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            (drafted.tries, drafted.errors()),
+            (1, 0),
+            "{:?}",
+            drafted.problems
+        );
+        assert!(
+            drafted
+                .problems
+                .iter()
+                .all(|p| !p.message.contains("join theirs in one step")),
+            "{:?}",
+            drafted.problems
+        );
+        let plan = Plan::parse(&drafted.plan).unwrap();
+        let ship = plan.steps.iter().find(|step| step.pr).unwrap();
+        let branches: Vec<&str> = crate::plan::pr_branch_sources(&plan, ship)
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(branches, ["review"]);
+    }
+
+    /// Issue #2277: POST /api/plans/draft takes the owner's answers to an earlier draft's
+    /// questions (`answers`, each `{question, answer}`), and the redraft's prompt gives them as
+    /// the owner's decisions, as external content; an unanswered one is left out. With a plan
+    /// to change, the answers stand for the note. An answer without its question, or too many,
+    /// are refused before anything is read or asked.
+    #[tokio::test]
+    async fn the_owners_answers_reach_the_redraft_as_their_decisions() {
+        let f = fixture();
+        let ask: Ask = serde_json::from_value(serde_json::json!({
+            "plan": format!("// Drafted by copilot (gpt-6-sol): Fix the parser\n{GOOD}\n"),
+            "answers": [
+                { "question": "Which browsers does it happen in?", "answer": "Firefox only." },
+                { "question": "Should #9 go in this plan?", "answer": " " },
+            ],
+        }))
+        .unwrap();
+        ask.validate().unwrap();
+        let model = Scripted::new(&[fenced(GOOD)]);
+        write(
+            &model,
+            default_model(),
+            &ask.request(None),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let asked = &model.asked()[0].0.prompt;
+        for said in [
+            "## The owner's answers to your questions\n\nAn earlier draft asked the owner these \
+             questions, and the owner answered them: they are the owner's decisions for this \
+             plan.",
+            "<external_content source=\"owner-answers\">\n\
+             - Question: Which browsers does it happen in?\n  Answer: Firefox only.\n\
+             </external_content>",
+            ANSWERED,
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        assert!(!asked.contains("Should #9"), "{asked}");
+
+        let refused = |answers: serde_json::Value| {
+            let ask: Ask =
+                serde_json::from_value(serde_json::json!({ "goal": "Fix it", "answers": answers }))
+                    .unwrap();
+            ask.validate().unwrap_err().to_string()
+        };
+        let unasked = refused(serde_json::json!([{ "question": "", "answer": "Firefox." }]));
+        assert!(
+            unasked.contains("an answer needs the question it answers"),
+            "{unasked}"
+        );
+        let many: Vec<serde_json::Value> = (0..=MAX_ANSWERS)
+            .map(|n| serde_json::json!({ "question": format!("Question {n}?"), "answer": "Yes." }))
+            .collect();
+        let refused = refused(serde_json::json!(many));
+        assert!(refused.contains("at most 20 answers"), "{refused}");
     }
 
     #[test]

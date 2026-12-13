@@ -620,6 +620,7 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 project,
                 images: Vec::new(),
                 attachments: Default::default(),
+                answers: Vec::new(),
             };
             let drafted = proofkin::plan_draft::draft_offline(
                 &profile,
@@ -640,6 +641,9 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
             }
             if drafted.untracked {
                 eprintln!("{}", proofkin::plan_draft::UNTRACKED_NOTICE);
+            }
+            for question in &drafted.questions {
+                eprintln!("question: {question}");
             }
             for problem in &drafted.problems {
                 let kind = if problem.error { "error" } else { "warning" };

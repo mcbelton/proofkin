@@ -193,7 +193,10 @@ fn the_assigned_work_handler_is_built_in_and_triage_names_its_kind() {
     let alice = Alice::new(600);
     let builtins = builtin::all();
     let named: Vec<(&str, &str)> = builtins.iter().map(|b| (b.name(), b.kind())).collect();
-    assert_eq!(named, [("assigned-work", "work-item")]);
+    assert_eq!(
+        named,
+        [("pr-review", "pr-review"), ("assigned-work", "work-item")]
+    );
     let built_in = builtin::named(&builtins, "Assigned-Work").unwrap();
     let handler = Handler::of_builtin(built_in);
     let made = (
@@ -247,13 +250,22 @@ fn the_assigned_work_handler_is_built_in_and_triage_names_its_kind() {
     let answered = triage::answer(&named, &catalogs, 0, NOW, "copilot".into());
     assert_eq!(answered.kind.as_deref(), Some("work-item"));
     let listed = kept.to_json(&alice.profile, &builtins);
-    let built_in = json!([{
+    let listed_builtins = listed["builtins"].as_array().unwrap();
+    let names: Vec<&Value> = listed_builtins.iter().map(|b| &b["name"]).collect();
+    assert_eq!(names, [&json!("pr-review"), &json!("assigned-work")]);
+    let work = &listed_builtins[1];
+    let shown = json!({
+        "name": work["name"], "kind": work["kind"], "about": work["about"],
+        "mode": work["mode"], "follow": work["follow"],
+    });
+    let built_in = json!({
         "name": "assigned-work", "kind": "work-item", "about": assigned_work::ABOUT,
+        "mode": "live",
         "follow": {
             "until": "pull-request-merged", "every_mins": 30, "for_hours": 168, "max_runs": 10,
         },
-    }]);
-    assert_eq!(listed["builtins"], built_in);
+    });
+    assert_eq!(shown, built_in);
     assert_eq!(listed["handlers"][0]["about_shown"], assigned_work::ABOUT);
 }
 
