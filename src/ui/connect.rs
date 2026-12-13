@@ -1380,6 +1380,14 @@ fn start_delegation(s: &AppState, ask: &Ask, via: &'static str) -> Result<Work, 
         return Ok(Work::Task(view.id));
     }
     let peers = s.agent.peers();
+    // A work repository's folder goes only to a member on a company-managed machine (#2311):
+    // a peer picked here is one, and a named one is held to it as it is started.
+    let refused =
+        |p: &crate::agent::PeerInfo| crate::plan::hand_refusal(&s.agent, ask.folder.as_deref(), p);
+    let serves = |p: &&crate::agent::PeerInfo| match provider {
+        Some(want) => p.capabilities.contains(&want),
+        None => !p.capabilities.is_empty(),
+    };
     let peer = match &ask.peer {
         Some(name) => peers.iter().find(|p| &p.name == name).ok_or_else(|| {
             format!(
@@ -1389,13 +1397,17 @@ fn start_delegation(s: &AppState, ask: &Ask, via: &'static str) -> Result<Work, 
         })?,
         None => peers
             .iter()
-            .find(|p| match provider {
-                Some(want) => p.capabilities.contains(&want),
-                None => !p.capabilities.is_empty(),
-            })
-            .ok_or_else(|| match provider {
-                Some(want) => format!("no connected peer runs {want} tasks"),
-                None => "no connected peer runs tasks".to_owned(),
+            .filter(serves)
+            .find(|p| refused(p).is_none())
+            .ok_or_else(|| {
+                peers
+                    .iter()
+                    .find(serves)
+                    .and_then(refused)
+                    .unwrap_or_else(|| match provider {
+                        Some(want) => format!("no connected peer runs {want} tasks"),
+                        None => "no connected peer runs tasks".to_owned(),
+                    })
             })?,
     };
     let provider = match provider {

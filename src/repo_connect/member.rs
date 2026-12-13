@@ -18,7 +18,8 @@
 //!   folder. The checks' answer names each tool they need that is missing there, with its fix.
 //!
 //! Each refusal says why and what to run on that machine. No token is ever sent: the member
-//! uses its own sign-in.
+//! uses its own sign-in. A work repository (#2311, see [`crate::work_guard`]) a member clones
+//! or shares only when its machine is company-managed.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -78,6 +79,11 @@ pub struct CloneAsk {
     /// On Azure DevOps, the tenant of the owner's az sign-in, for the `az login` to run there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// The owner's agent knows it as a work repository (#2311, see [`crate::work_guard`]), also
+    /// when only the owner marks its account as a work account: a member that isn't
+    /// company-managed doesn't get it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
 }
 
 /// A member's answer: the folder it has the repository in (or would clone it as), and what it
@@ -261,11 +267,13 @@ fn has(me: &Profile, repo: &RepoRef, shared: &[String]) -> Result<Repo> {
 
 /// Whether `member` has `ask.repo` already (the answer's `linked`), or could clone it: the
 /// folder is free, the account is signed in there and reaches it. The checked account, when
-/// it would clone it.
+/// it would clone it. A work repository, by what this member knows or as the owner's agent says
+/// (#2311), it neither clones nor shares on a machine that isn't company-managed.
 async fn check(member: &Member<'_>, ask: &CloneAsk) -> Result<(MemberAnswer, Option<Checked>)> {
     let me = member.profile;
     let repo = &ask.repo;
     valid_repo(repo)?;
+    crate::work_guard::check_clone(me, repo, ask.work)?;
     if let Some(clone) = linked_on(me, repo)? {
         let answer = MemberAnswer {
             folder: Some(clone.name),
@@ -482,6 +490,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::device::{DeviceFact, Facts, Management, Source};
     use crate::plan::SquadStore;
     use crate::repo_account::RepoAccounts;
     use crate::repo_connect::tests::{AZ_USER, NoStore, fake_az, fake_gh, origin, quiet};
@@ -561,12 +570,32 @@ mod tests {
     }
 
     /// A machine's profile named `name` under `root`, with the owner `owner` on its allowlist
-    /// as its own, at `access`.
+    /// as its own, at `access`: a company-managed machine, as its owner set it (#2311).
     fn machine(root: &Path, name: &str, owner: EndpointId, access: Access) -> Profile {
         let profile = Profile::open_in(root, name).unwrap();
         profile.save().unwrap();
+        profile.set_device(Some(Management::Managed)).unwrap();
         allow(&profile, "boss", owner, true, access);
         profile
+    }
+
+    /// Keeps on `owner`'s allowlist that its peer `peer`'s hello told it is on a machine that
+    /// is `management` (#2311).
+    fn told(owner: &Profile, peer: &str, management: Management) {
+        owner
+            .update_trust(|trust| {
+                let id = trust.get_by_name(peer).unwrap().id;
+                let facts = Facts {
+                    device: Some(DeviceFact {
+                        management,
+                        source: Source::Found,
+                    }),
+                    devbox: None,
+                };
+                trust.remember_device(&id, facts);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// The fake az (see [`fake_az`]) in `dir`, signed in as `user` (none: not signed in) in
@@ -610,6 +639,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
         owner.save().unwrap();
+        // A work repository: the stages after the clone read the owner's own copy, on this
+        // machine, which is company-managed (#2311).
+        owner.set_device(Some(Management::Managed)).unwrap();
         let owner_id = iroh::SecretKey::generate().public();
         let repo_dir = tmp.path().join("origin");
         std::fs::create_dir_all(&repo_dir).unwrap();
@@ -630,6 +662,10 @@ mod tests {
         ] {
             let id = iroh::SecretKey::generate().public();
             allow(&owner, name, id, own, Access::ReadOnly);
+        }
+        // A work repository: the owner's own peers' hellos told they are company-managed.
+        for name in ["devbox1", "devbox2", "devbox3"] {
+            told(&owner, name, Management::Managed);
         }
         let mut squads = SquadStore::default();
         let members = ["devbox1", "devbox2", "devbox3", "stranger"];
@@ -997,5 +1033,360 @@ mod tests {
             assert_eq!(worker.shares().unwrap().get("app").unwrap().checks, kept);
         }
         assert_eq!(tower.shares().unwrap().get("shop").unwrap().checks, kept);
+    }
+
+    /// Connect a repository with a squad leaves each member whose machine isn't company-managed
+    /// out of a work repository, here one on Azure Repos (#2311), naming it and why: the owner's
+    /// digital worker on this machine, which its owner set as personal, a peer whose hello told
+    /// it is personal, and one whose hello told nothing of its machine, with what to run there.
+    /// Only the managed peer is asked, and clones it. A squad of none but such members is
+    /// refused, naming each. The stages after the clone leave the same members out and don't
+    /// ask them: on this machine, not managed, they don't get the owner's own copy either, and
+    /// say why; once it is managed, they read that copy and save the checks on the managed peer
+    /// alone, naming the members left out, among them the digital worker its own setting makes
+    /// personal.
+    #[tokio::test]
+    async fn repo_connect_leaves_out_personal_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
+        owner.save().unwrap();
+        owner.set_device(Some(Management::Personal)).unwrap();
+        let builder = owner.create_digital_worker("builder", None).unwrap();
+        let owner_id = iroh::SecretKey::generate().public();
+        let repo_dir = tmp.path().join("origin");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        origin(&repo_dir);
+        let az = az_as(&tmp.path().join("az"), Some(AZ_USER), &repo_dir);
+        let root = tmp.path().join("machines");
+        let mut peers = BTreeMap::new();
+        for (name, told_it) in [
+            ("devbox2", Some(Management::Managed)),
+            ("belton-devbox-ai", Some(Management::Personal)),
+            // Its hello told nothing of its machine, as an older release's does.
+            ("laptop", None),
+        ] {
+            let profile = machine(&root, name, owner_id, Access::Full);
+            let cli = az_as(
+                &tmp.path().join(format!("az-{name}")),
+                Some(AZ_USER),
+                &repo_dir,
+            );
+            peers.insert(name.to_owned(), FakePeer { profile, cli });
+            let id = iroh::SecretKey::generate().public();
+            allow(&owner, name, id, true, Access::ReadOnly);
+            if let Some(management) = told_it {
+                told(&owner, name, management);
+            }
+        }
+        let mut squads = SquadStore::default();
+        let members = ["builder", "devbox2", "belton-devbox-ai", "laptop"];
+        squads
+            .set("build", members.map(str::to_owned).to_vec())
+            .unwrap();
+        let home = ["builder", "belton-devbox-ai"];
+        squads
+            .set("home", home.map(str::to_owned).to_vec())
+            .unwrap();
+        squads.save(&owner.squads_path()).unwrap();
+        let tools = tmp.path().join("no-tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let fake = FakePeers {
+            owner: owner_id,
+            peers,
+            origin: repo_dir.display().to_string(),
+            tools,
+            asked: Mutex::new(Vec::new()),
+        };
+        let mut connector = Connector::new(&owner, owner_id, &NoStore, &az).with_members(&fake);
+        connector.clone_from = Some(repo_dir.display().to_string());
+        let squad = |name: &str| Request {
+            url: "https://dev.azure.com/acme/app/_git/app".into(),
+            squad: Some(name.into()),
+            ..Request::default()
+        };
+        let account = RepoAccount::AzLogin {
+            user: AZ_USER.into(),
+        };
+        connector
+            .connect_account(&squad("build").url, account, None)
+            .await
+            .unwrap();
+
+        let work = "dev.azure.com/acme/app/app is a work repository (it is on Azure Repos): only \
+                    managed machines get it";
+        let personal = |name: &str| {
+            format!(
+                "{name}: a personal machine, so it isn't cloned there: work repositories stay on \
+                 managed machines"
+            )
+        };
+        let unknown = "laptop: a machine not known to be managed, so it isn't cloned there: work \
+                       repositories stay on managed machines; if it is company-managed, run \
+                       `proofkin agent device managed` there and start its agent again \
+                       (upgrading an older release), then Connect again";
+        let found = connector
+            .find(Stage::Clone, &squad("build"), None, "boss", &quiet())
+            .await
+            .unwrap();
+        assert_eq!(
+            found.lines,
+            [
+                "dev.azure.com/acme/app/app (private): az login account worker@example.com \
+                 reaches it and can read and write it"
+                    .to_owned(),
+                "devbox2: clone it there with its az login account worker@example.com and share \
+                 it as folder app, with full access for you and pull request steps"
+                    .to_owned(),
+                work.to_owned(),
+                personal("builder"),
+                personal("belton-devbox-ai"),
+                unknown.to_owned(),
+            ]
+        );
+        assert_eq!(
+            found.ask.as_deref(),
+            Some("Clone dev.azure.com/acme/app/app on devbox2 and share it there as folder app?")
+        );
+
+        let done = connector
+            .apply(Stage::Clone, &squad("build"), &Answer::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            done.lines[0],
+            "devbox2: cloned dev.azure.com/acme/app/app (main) and shared it as folder app."
+        );
+        for line in [personal("builder"), unknown.to_owned()] {
+            assert!(has_line(&done.lines, &line), "{:?}", done.lines);
+        }
+        let devbox2 = &fake.peers["devbox2"].profile;
+        assert!(devbox2.shares().unwrap().get("app").is_some());
+        let left_out = [
+            &builder,
+            &fake.peers["belton-devbox-ai"].profile,
+            &fake.peers["laptop"].profile,
+        ];
+        for member in left_out {
+            assert!(
+                member.shares().unwrap().get("app").is_none(),
+                "{}",
+                member.name
+            );
+        }
+        let asked = fake.asked.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            ["devbox2 check", "devbox2 check", "devbox2 clone"],
+            "the members left out aren't asked"
+        );
+
+        let refused = connector
+            .find(Stage::Clone, &squad("home"), None, "boss", &quiet())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{refused:#}"),
+            [
+                work.to_owned(),
+                personal("builder"),
+                personal("belton-devbox-ai")
+            ]
+            .join("; ")
+        );
+
+        // The stages after the clone leave the same members out, and don't ask them. With only
+        // devbox2 left, they would read the owner's own copy on this machine, which isn't
+        // managed: refused too, saying why, and nothing is cloned here.
+        fake.asked.lock().unwrap().clear();
+        let refused = connector
+            .find(Stage::Checks, &squad("build"), None, "boss", &quiet())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{refused:#}"),
+            "the stages after the clone read dev.azure.com/acme/app/app from a copy on this \
+             machine, as only your peers have it: dev.azure.com/acme/app/app is a work \
+             repository (it is on Azure Repos), and this is a personal machine: work \
+             repositories stay on managed machines."
+        );
+        assert!(!owner.dir.join(crate::repo_connect::READING_DIR).exists());
+        assert_eq!(*fake.asked.lock().unwrap(), ["devbox2 has"]);
+        let refused = connector
+            .find(Stage::Checks, &squad("home"), None, "boss", &quiet())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with(work),
+            "a squad of none but such members: {refused:#}"
+        );
+
+        // On a managed machine, its digital worker set personal on its own: the stages read the
+        // owner's own copy, name the members left out, and save the checks on devbox2 alone.
+        owner.set_device(Some(Management::Managed)).unwrap();
+        builder.set_device(Some(Management::Personal)).unwrap();
+        fake.asked.lock().unwrap().clear();
+        let found = connector
+            .find(Stage::Checks, &squad("build"), None, "boss", &quiet())
+            .await
+            .unwrap();
+        for line in [
+            work.to_owned(),
+            personal("builder"),
+            personal("belton-devbox-ai"),
+            unknown.to_owned(),
+        ] {
+            assert!(has_line(&found.lines, &line), "{:?}", found.lines);
+        }
+        assert_eq!(
+            found.ask.as_deref(),
+            Some("Save the checks you keep on folder app of devbox2?")
+        );
+        let kept = BTreeMap::from([("test".to_owned(), "npm test".to_owned())]);
+        let answer = Answer {
+            checks: Some(kept.clone()),
+            ..Answer::default()
+        };
+        let done = connector
+            .apply(Stage::Checks, &squad("build"), &answer)
+            .await
+            .unwrap();
+        for line in [
+            "devbox2: folder app has the checks test".to_owned(),
+            personal("builder"),
+        ] {
+            assert!(has_line(&done.lines, &line), "{:?}", done.lines);
+        }
+        assert_eq!(devbox2.shares().unwrap().get("app").unwrap().checks, kept);
+        assert!(builder.shares().unwrap().get("app").is_none());
+        let asked = fake.asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().all(|ask| ask.starts_with("devbox2 ")),
+            "the members left out aren't asked: {asked:?}"
+        );
+    }
+
+    /// A work repository's folder is never cloned on a machine that is personal or not known to
+    /// be managed (#2311), whatever asks for it: the owner's agent asking whether it could clone
+    /// one or to clone it (Connect a repository), also one only the owner's agent knows is one,
+    /// as its account is a work account there; a link of one, here on a GitHub Enterprise host,
+    /// on the machine itself (`proofkin repo link`, `proofkin start`, a digital worker's clone and
+    /// a new repository's); and a new repository a peer asks it to link. Each refusal says why,
+    /// and on a machine not known to be managed how to say it is, and nothing is cloned. A
+    /// managed machine clones it, and a personal one still clones a personal repository.
+    #[tokio::test]
+    async fn work_folder_not_cloned_on_personal_or_unknown_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_id = iroh::SecretKey::generate().public();
+        let repo_dir = tmp.path().join("origin");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        origin(&repo_dir);
+        let origin_url = repo_dir.display().to_string();
+        let gh = gh_in(&tmp.path().join("gh"), None);
+        let tools = tmp.path().join("no-tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let root = tmp.path().join("machines");
+        let set_as = |name: &str, management: Option<Management>| {
+            let profile = machine(&root, name, owner_id, Access::Full);
+            profile.set_device(management).unwrap();
+            profile
+        };
+        let laptop = set_as("laptop", Some(Management::Personal));
+        // Its owner set nothing, and nothing found out what it is.
+        let desk = set_as("desk", None);
+        let devbox = set_as("devbox", Some(Management::Managed));
+        let member = |profile| Member {
+            profile,
+            cli: Some(&gh),
+            store: &NoStore,
+            clone_from: Some(&origin_url),
+            tool_path: Some(tools.as_os_str()),
+        };
+        let ask = CloneAsk {
+            repo: RepoRef {
+                host: "github.com".into(),
+                slug: "octo/app".into(),
+            },
+            folder: "app".into(),
+            account: RepoAccount::GhAuth {
+                user: "octo".into(),
+            },
+            tenant: None,
+            // Only the owner marks its account as a work account.
+            work: true,
+        };
+        let creds = crate::github::GithubCredentials {
+            user: "octo".into(),
+            host: "contoso.ghe.com".into(),
+            token: "ghe-octo-token".into(),
+        };
+        let new = crate::repo_new::LinkAsk {
+            host: "contoso.ghe.com".into(),
+            slug: "acme/new".into(),
+            folder: "new".into(),
+            starter: Default::default(),
+            check: false,
+        };
+        let say_so = " If it is company-managed, say so: proofkin agent device managed --profile \
+                      desk";
+        for (me, machine, fix) in [
+            (&laptop, "a personal machine", ""),
+            (&desk, "a machine not known to be managed", say_so),
+        ] {
+            let refusal = |repo: &str, reason: &str| {
+                format!(
+                    "{repo} is a work repository ({reason}), and this is {machine}: work \
+                     repositories stay on managed machines.{fix}"
+                )
+            };
+            let told_so = refusal("github.com/octo/app", "the agent that asks for it says so");
+            for asked in [MemberAsk::Check(ask.clone()), MemberAsk::Clone(ask.clone())] {
+                let refused = serve(&member(me), &owner_id, &asked).await.unwrap_err();
+                assert_eq!(format!("{refused:#}"), told_so, "{}", me.name);
+            }
+            let enterprise = "it is on GitHub Enterprise, contoso.ghe.com";
+            let refused = crate::github::link_url(
+                me,
+                &creds,
+                &origin_url,
+                "contoso.ghe.com",
+                "acme/app",
+                Some("ghe"),
+                Access::Full,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                format!("{refused:#}"),
+                refusal("contoso.ghe.com/acme/app", enterprise)
+            );
+            let refused = crate::repo_new::check_link(me, None, &owner_id, &new)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                format!("{refused:#}"),
+                refusal("contoso.ghe.com/acme/new", enterprise)
+            );
+            let linked = crate::github::RepoStore::load(&me.repos_path()).unwrap();
+            assert!(linked.repos.is_empty(), "{}", me.name);
+            for folder in ["app", "ghe", "new"] {
+                assert!(me.shares().unwrap().get(folder).is_none(), "{folder}");
+                assert!(!me.repos_dir().join(folder).exists(), "{folder}");
+            }
+        }
+
+        // A managed machine clones it, and a personal one a personal repository.
+        let personal = CloneAsk {
+            work: false,
+            ..ask.clone()
+        };
+        for (me, ask) in [(&devbox, ask), (&laptop, personal)] {
+            let answer = serve(&member(me), &owner_id, &MemberAsk::Clone(ask))
+                .await
+                .unwrap();
+            assert_eq!(answer.folder.as_deref(), Some("app"), "{}", me.name);
+            let share = me.shares().unwrap().get("app").cloned().unwrap();
+            assert!(share.path.join("Makefile").is_file(), "{}", me.name);
+        }
     }
 }

@@ -738,11 +738,18 @@ impl World {
 
     /// The worker, whose folder `app` is the repository's clone, linked as the repository on
     /// Azure Repos, taking pull request steps through [`ProfilePulls`]; `setup` sets it up
-    /// further.
+    /// further. Its machine is company-managed, as a work repository's folder needs (#2311).
     fn worker(&self, setup: impl FnOnce(&mut AgentConfig)) -> AgentConfig {
         let mut worker = AgentConfig::new("worker", self.worker_key.clone());
         worker.network = Network::Local;
         worker.worktrees_dir = self.root.join("maintenance");
+        worker.device = proofkin::device::Facts {
+            device: Some(proofkin::device::DeviceFact {
+                management: proofkin::device::Management::Managed,
+                source: proofkin::device::Source::Found,
+            }),
+            devbox: None,
+        };
         let share = worker
             .shares
             .add_with("app", &self.clone, Access::Full, self.checks.clone(), true)
@@ -806,12 +813,14 @@ impl World {
                 peer.shares.iter().any(|s| {
                     s.name == "app" && s.repo.as_deref() == Some("dev.azure.com/acme/app/app")
                 })
-            }) {
+            }) || boss.trusted().management_of("worker")
+                != proofkin::device::Management::Managed
+            {
                 sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the worker didn't advertise its folder's repository");
+        .expect("the worker didn't advertise its folder's repository and its managed machine");
         (boss, worker)
     }
 

@@ -86,6 +86,10 @@ devbox2: az isn't signed in as alice@example.com: run `az login --allow-no-subsc
 - **The Azure CLI doesn't run there**: install it with its `azure-devops` extension, then run
   that `az login`.
 - **The extension is missing**: `az extension add --name azure-devops` there.
+- **Its machine isn't company-managed**: a repository on Azure Repos is a
+  [work repository](work-repositories.md), so a peer whose machine is personal, or not known to
+  be managed, is named and left out, saying why. If its machine is company-managed, run
+  `proofkin agent device managed` there and start its agent again.
 
 Then Connect again: the peers that have the folder keep it, and only the others clone it.
 

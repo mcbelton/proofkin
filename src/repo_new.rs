@@ -511,10 +511,17 @@ fn not_found(error: &anyhow::Error) -> bool {
 
 /// Checks `new` for linking on `target` (the owner's profile or a digital worker of
 /// theirs, which uses its owner's GitHub account) and says what [`create`] would make:
-/// the name is free on GitHub and as a folder of `target`, and the license exists. Makes
-/// nothing.
+/// the name is free on GitHub and as a folder of `target`, and the license exists, and a work
+/// repository (see [`crate::work_guard`]) is made for `target` only where its machine is
+/// company-managed (#2311). Makes nothing.
 pub async fn plan(target: &Profile, new: &NewRepo) -> Result<Planned> {
-    plan_on(target, &target.name, new, Folders::Of(target)).await
+    let planned = plan_on(target, &target.name, new, Folders::Of(target)).await?;
+    let repo = crate::repo_account::RepoRef {
+        host: planned.host.clone(),
+        slug: planned.slug.clone(),
+    };
+    crate::work_guard::check_clone(target, &repo, false)?;
+    Ok(planned)
 }
 
 /// The folders a new repository's folder name must not be one of.
@@ -952,13 +959,14 @@ impl LinkAnswer {
 
 /// Whether `worker`, a connected worker's own profile, can link `ask` for its allowlisted
 /// peer `requester`: it is signed in to GitHub on the repository's host, `requester` may
-/// delegate tasks to it, and the folder name is free. When `repo_access` checks other
-/// people's peers' GitHub access (#1207) and `requester` isn't the owner's own, `requester`
-/// must also have proven a GitHub account on the repository's host, and, to link (not for
-/// `ask.check`, which [`create_on_peer`] asks before the repository is made), that account
-/// must read the repository as GitHub says: that check is recorded, and Ok says whether the
-/// account can only read it (then `requester` gets the folder read-only, without pull
-/// request steps). Changes nothing else.
+/// delegate tasks to it, the folder name is free, and a work repository (see
+/// [`crate::work_guard`]) only where its machine is company-managed (#2311). When
+/// `repo_access` checks other people's peers' GitHub access (#1207) and `requester` isn't the
+/// owner's own, `requester` must also have proven a GitHub account on the repository's host,
+/// and, to link (not for `ask.check`, which [`create_on_peer`] asks before the repository is
+/// made), that account must read the repository as GitHub says: that check is recorded, and Ok
+/// says whether the account can only read it (then `requester` gets the folder read-only,
+/// without pull request steps). Changes nothing else.
 pub async fn check_link(
     worker: &Profile,
     repo_access: Option<&RepoAccess>,
@@ -969,6 +977,11 @@ pub async fn check_link(
         bail!("'{}' isn't a GitHub repository", ask.slug);
     }
     check_folder(&ask.folder)?;
+    let repo = crate::repo_account::RepoRef {
+        host: ask.host.clone(),
+        slug: ask.slug.clone(),
+    };
+    crate::work_guard::check_clone(worker, &repo, false)?;
     let creds = worker.github().map_err(|e| {
         anyhow!(
             "{} isn't signed in to GitHub, so it can't clone {}: {e:#}",

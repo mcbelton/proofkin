@@ -1,0 +1,60 @@
+{
+  "claims": [
+    {
+      "id": "DEVICE-FACTS-2311-1",
+      "area": "agents",
+      "claim": "A member finds out whether its machine is company-managed from samples of what the machine says, without running anything in its tests: on Windows from `dsregcmd /status`, managed when it is Entra joined (AzureAdJoined) or domain joined (DomainJoined), and otherwise from the MDM enrollments Windows keeps (`reg query HKLM\\SOFTWARE\\Microsoft\\Enrollments /s`), managed when an MDM's server enrolled it (an enrollment naming its provider and discovery service, enrolled), personal when it is neither joined, Entra registered nor enrolled. One only Entra registered (WorkplaceJoined) is unknown, saying why, whatever MDM URL dsregcmd names, as a tenant's automatic enrollment names one on machines it didn't enroll, and the enrollments Windows makes for itself or an enrollment that didn't finish don't count. On macOS from `profiles status -type enrollment`, managed when MDM enrollment says Yes (user approved or not), personal when it says No. Elsewhere than Windows and macOS no command runs and it is unknown, as it is where the command's output says nothing it can read; an unknown machine tells its bosses nothing of it (issue #2311).",
+      "tests": [
+        "lib::device::dsregcmd_joined_is_managed",
+        "lib::device::dsregcmd_mdm_enrolled_is_managed",
+        "lib::device::dsregcmd_registered_alone_is_unknown",
+        "lib::device::dsregcmd_not_joined_is_personal",
+        "lib::device::profiles_enrolled_is_managed",
+        "lib::device::profiles_not_enrolled_is_personal",
+        "lib::device::device_unknown_elsewhere"
+      ]
+    },
+    {
+      "id": "DEVICE-FACTS-2311-2",
+      "area": "agents",
+      "claim": "`proofkin agent device managed|personal --profile P` sets whether the machine is company-managed, and the setting wins over what the agent finds out, both ways and also where it can't find it out; `proofkin agent device --clear` forgets it, and the agent finds it out again. A digital worker, which runs on its owner's machine, takes its owner's setting unless it has one of its own (issue #2311).",
+      "tests": [
+        "lib::device::device_setting_wins_over_detection"
+      ]
+    },
+    {
+      "id": "DEVICE-FACTS-2311-3",
+      "area": "agents",
+      "claim": "A member's hello tells its bosses whether its machine is managed or personal, and whether it found that out or its owner set it. The boss keeps it with the member, live and in its saved allowlist, in place of what the member told before, also while the member is offline, and forgets it with the member's entry; only an allowlisted peer's is kept, and a fact that tells nothing (a management this release doesn't know, Dev Box names that aren't ones) counts as not told (issue #2311).",
+      "tests": [
+        "agents::hello_tells_boss_device_managed",
+        "lib::trust::the_allowlist_keeps_what_a_peer_last_told_of_its_machine_until_it_leaves"
+      ]
+    },
+    {
+      "id": "DEVICE-FACTS-2311-4",
+      "area": "agents",
+      "claim": "The hello stays compatible both ways: its machine's facts are optional fields, so a receiver that doesn't know them, as an older boss, reads the rest of the hello; a hello from an older peer, which tells neither, is taken as before and leaves the member unknown and with no Dev Box, also when a newer release of it told them before; and facts a newer peer tells in a form this release can't read count as untold (issues #2311, #886).",
+      "tests": [
+        "agents::old_hello_leaves_member_unknown",
+        "lib::protocol::hello_with_addresses_round_trips"
+      ]
+    },
+    {
+      "id": "DEVBOX-FACTS-886-1",
+      "area": "agents",
+      "claim": "`proofkin agent devbox --dev-center D --project P --name N --profile X` sets the Microsoft Dev Box the member's agent tells its bosses, as its owner set it, and the boss keeps it with the member. Names that aren't ones (3 to 63 letters, digits, -, _ or ., starting with a letter or a digit) are refused, changing nothing; once `proofkin agent devbox --clear` forgets it, the member's next hello takes it from its boss too. A Dev Box doesn't say on the machine which one it is, so only the setting names it (issue #886).",
+      "tests": [
+        "agents::agent_devbox_sets_member_devbox"
+      ]
+    },
+    {
+      "id": "DEVBOX-FACTS-886-2",
+      "area": "agents",
+      "claim": "A member's hello tells its own bosses the Microsoft Dev Box its machine is, and whether it found it out or its owner set it, and the boss keeps it with the member while the member is offline. Another person's boss, which doesn't get the machine's readings, learns whether the machine is managed but not its Dev Box (issue #886).",
+      "tests": [
+        "agents::hello_tells_boss_member_devbox"
+      ]
+    }
+  ]
+}

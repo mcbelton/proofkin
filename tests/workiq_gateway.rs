@@ -1360,6 +1360,18 @@ async fn agent(name: &str, key: SecretKey, trust: TrustStore) -> Agent {
     agent
 }
 
+/// What an agent tells its bosses of a machine that is `management` (none: nothing, as on a
+/// machine it can't tell): Work IQ goes only to its peers' tasks on a managed one (#2311).
+fn machine(management: Option<proofkin::device::Management>) -> proofkin::device::Facts {
+    proofkin::device::Facts {
+        device: management.map(|management| proofkin::device::DeviceFact {
+            management,
+            source: proofkin::device::Source::Found,
+        }),
+        devbox: None,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_its_grant() {
     let dir = tempfile::tempdir().unwrap();
@@ -1404,6 +1416,7 @@ async fn a_digital_workers_owner_gets_work_iq_in_its_task_and_a_peer_only_with_i
     config.owner_id = Some(boss_key.public());
     config.workiq_gateway = Some(gateway.clone());
     config.worktrees_dir = dir.path().join("worktrees");
+    config.device = machine(Some(proofkin::device::Management::Managed));
     let (helper, mut events) = Agent::bind(config).await.unwrap();
     tokio::spawn(async move { while events.recv().await.is_some() {} });
 
@@ -1537,6 +1550,7 @@ async fn another_persons_peer_uses_an_mcp_server_only_when_named_and_is_audited_
     config.audit = Some(Arc::new(AuditLog::new(audit_path.clone())));
     config.workiq_gateway = Some(gateway);
     config.worktrees_dir = dir.path().join("worktrees");
+    config.device = machine(Some(proofkin::device::Management::Managed));
     let (helper, mut events) = Agent::bind(config).await.unwrap();
     tokio::spawn(async move { while events.recv().await.is_some() {} });
 
@@ -1605,6 +1619,87 @@ async fn another_persons_peer_uses_an_mcp_server_only_when_named_and_is_audited_
     assert_eq!(people[0].workiq_calls, calls.len());
     for agent in [&carol, &helper] {
         agent.shutdown().await;
+    }
+}
+
+/// Issue #2311: an agent whose machine is personal, or not known to be company-managed, serves
+/// its Work IQ to no peer's task, as Microsoft 365 content stays on managed machines: a task its
+/// owner's own boss sends, or a peer granted --m365-tools, that asks for its folder's Work IQ
+/// server is refused, saying why, before its model runs or a Work IQ session opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_not_on_a_managed_machine_serves_no_work_iq() {
+    use proofkin::device::Management;
+    let unknown = "; if it is company-managed, run `proofkin agent device managed` there and \
+                   start its agent again";
+    for (management, machine_is, fix) in [
+        (Some(Management::Personal), "a personal machine", ""),
+        (None, "a machine not known to be managed", unknown),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&dir.path().join("profiles"), "helper").unwrap();
+        profile.save().unwrap();
+        let gateway = Gateway::new(profile);
+        let (boss_key, partner_key) = (SecretKey::generate(), SecretKey::generate());
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let mut shares = ShareStore::with_data(dir.path().join("data"));
+        shares.add("app", &app, Access::ReadOnly).unwrap();
+        let mut workiq = McpServer::workiq(Vec::new());
+        workiq.peers = vec!["partner".into()];
+        shares.add_mcp("app", "workiq", workiq).unwrap();
+        let mut trust = TrustStore::default();
+        let mut boss = trusted("boss", boss_key.public());
+        boss.own = true;
+        trust.allow(boss);
+        let mut partner = trusted("partner", partner_key.public());
+        partner.m365 = Some(M365Grant {
+            labels: vec!["Public".into()],
+            tools: true,
+        });
+        trust.allow(partner);
+        let model = Arc::new(Model::default());
+        let mut config = AgentConfig::new("helper", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.trust = trust;
+        config.executor = Some(model.clone());
+        config.shares = shares;
+        config.workiq_gateway = Some(gateway.clone());
+        config.worktrees_dir = dir.path().join("worktrees");
+        config.device = machine(management);
+        let (helper, mut events) = Agent::bind(config).await.unwrap();
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+        let mut trusts_helper = TrustStore::default();
+        trusts_helper.allow(trusted("helper", helper.id()));
+        let boss = agent("boss", boss_key, trusts_helper.clone()).await;
+        let partner = agent("partner", partner_key, trusts_helper).await;
+        for asker in [&boss, &partner] {
+            asker.connect(helper.addr()).await.unwrap();
+        }
+        tokio::time::timeout(wait(), async {
+            while ![&boss, &partner].iter().all(|a| a.peers().len() == 1) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("boss and partner connected to the helper");
+        let mut task = LlmTask::new(Provider::Copilot, "find the launch budget");
+        task.share = Some("app".into());
+        task.mcp = vec!["workiq".into()];
+        let why = format!(
+            "MCP server 'workiq' in 'app' is Work IQ, and helper is {machine_is}: Microsoft 365 \
+             content stays on managed machines{fix}"
+        );
+        for asker in [&boss, &partner] {
+            let refused = asker.delegate(helper.id(), task.clone()).await.unwrap_err();
+            assert!(format!("{refused:#}").contains(&why), "{refused:#}");
+        }
+        assert!(model.seen.lock().unwrap().is_none(), "its model never ran");
+        assert_eq!(gateway.open_sessions(), 0);
+        for agent in [&boss, &partner, &helper] {
+            agent.shutdown().await;
+        }
     }
 }
 
@@ -1794,6 +1889,7 @@ impl Team {
         config.owner_id = Some(boss_key.public());
         config.workiq_gateway = Some(gateway);
         config.worktrees_dir = dir.path().join("worktrees");
+        config.device = machine(Some(proofkin::device::Management::Managed));
         let (helper, mut helper_events) = Agent::bind(config).await.unwrap();
         tokio::spawn(async move { while helper_events.recv().await.is_some() {} });
 

@@ -564,6 +564,12 @@ pub struct TrustStore {
     /// steps asking for runs on one no member of their squad runs. Older peers tell none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub os: BTreeMap<String, String>,
+    /// What each peer's last hello told of its machine, by its endpoint ID (#2311, #886):
+    /// whether it is company-managed and the Microsoft Dev Box it is, each as the peer found it
+    /// out or its owner set it. Kept while it is offline. A peer whose hello tells neither, as
+    /// an older peer's, has none: it is unknown, with no Dev Box.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub devices: BTreeMap<String, crate::device::Facts>,
     /// Keys a successor statement replaced, by endpoint ID: each works as its successor's
     /// entry until its grace period ends (see [`Self::apply_successors`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -625,6 +631,7 @@ impl Default for TrustStore {
             follow_ups_without_turns: BTreeSet::new(),
             recovery: BTreeMap::new(),
             os: BTreeMap::new(),
+            devices: BTreeMap::new(),
             retiring: BTreeMap::new(),
             own_limits_raised: Some(true),
             own_marks: OwnMarks::default(),
@@ -887,6 +894,49 @@ impl TrustStore {
     pub fn os_of(&self, name: &str) -> Option<&str> {
         let peer = self.get_by_name(name)?;
         self.os.get(&peer.id.to_string()).map(String::as_str)
+    }
+
+    /// Records what the allowlisted peer `id`'s hello told of its machine (see
+    /// [`crate::device`]), in place of what it told before: a hello that tells neither fact, as
+    /// an older peer's, leaves it unknown and with no Dev Box. A fact that tells nothing (an
+    /// unknown management, a Dev Box whose names aren't ones) counts as not told. Says whether it
+    /// changed what is recorded.
+    pub fn remember_device(&mut self, id: &EndpointId, facts: crate::device::Facts) -> bool {
+        if !self.peers.iter().any(|p| &p.id == id) {
+            return false;
+        }
+        let key = id.to_string();
+        let facts = facts.cleaned();
+        if facts.is_empty() {
+            return self.devices.remove(&key).is_some();
+        }
+        self.devices.insert(key, facts.clone()) != Some(facts)
+    }
+
+    /// What the allowlisted peer `name` last told of its machine: none when it told nothing, as
+    /// an older peer, or isn't on the allowlist.
+    pub fn device_facts(&self, name: &str) -> Option<&crate::device::Facts> {
+        let peer = self.get_by_name(name)?;
+        self.devices.get(&peer.id.to_string())
+    }
+
+    /// Whether the allowlisted peer `name` last told its machine is company-managed: unknown
+    /// when it didn't say.
+    pub fn management_of(&self, name: &str) -> crate::device::Management {
+        self.device_facts(name)
+            .map_or(crate::device::Management::Unknown, |f| f.management())
+    }
+
+    /// [`Self::management_of`] the peer `id`, by its endpoint ID.
+    pub fn management_by_id(&self, id: &EndpointId) -> crate::device::Management {
+        self.devices
+            .get(&id.to_string())
+            .map_or(crate::device::Management::Unknown, |f| f.management())
+    }
+
+    /// The Microsoft Dev Box the allowlisted peer `name` last told its machine is, if any.
+    pub fn devbox_of(&self, name: &str) -> Option<&crate::device::DevBox> {
+        self.device_facts(name)?.devbox()
     }
 
     /// Moves the trust and grants of each key the successor statements in `chain` replace
@@ -1220,6 +1270,7 @@ impl TrustStore {
         self.control_scopes.remove(&key);
         self.recovery.remove(&key);
         self.os.remove(&key);
+        self.devices.remove(&key);
         self.retiring.remove(&key);
         self.retiring.retain(|_, r| &r.successor != id);
         self.others.remove(id);
@@ -1647,6 +1698,64 @@ mod tests {
         assert_eq!(store.os_of("alpha"), Some("linux"));
         assert!(store.remove("alpha"));
         assert!(store.os.is_empty());
+    }
+
+    /// The allowlist keeps what each peer's hello last told of its machine (#2311, #886): only an
+    /// allowlisted peer's, in place of what it told before. A hello that tells nothing, as an
+    /// older peer's, leaves it unknown with no Dev Box, as does one whose facts tell nothing (a
+    /// management this release doesn't know, Dev Box names that aren't ones); it goes with the
+    /// peer's entry.
+    #[test]
+    fn the_allowlist_keeps_what_a_peer_last_told_of_its_machine_until_it_leaves() {
+        use crate::device::{DevBox, DevBoxFact, DeviceFact, Facts, Management, Source};
+        let mut store = TrustStore::default();
+        let alpha = peer("alpha");
+        let id = alpha.id;
+        let devbox = DevBox::new("contoso-dc", "proofkin", "alpha-box-1").unwrap();
+        let told = Facts {
+            device: Some(DeviceFact {
+                management: Management::Managed,
+                source: Source::Found,
+            }),
+            devbox: Some(DevBoxFact {
+                devbox: devbox.clone(),
+                source: Source::Set,
+            }),
+        };
+        assert!(!store.remember_device(&id, told.clone()), "not allowlisted");
+        store.peers.push(alpha);
+        assert!(store.remember_device(&id, told.clone()));
+        assert!(!store.remember_device(&id, told.clone()), "unchanged");
+        assert_eq!(store.device_facts("alpha"), Some(&told));
+        assert_eq!(store.management_of("alpha"), Management::Managed);
+        assert_eq!(store.devbox_of("alpha"), Some(&devbox));
+
+        let odd = Facts {
+            device: Some(DeviceFact {
+                management: Management::Unknown,
+                source: Source::Found,
+            }),
+            devbox: Some(DevBoxFact {
+                devbox: DevBox {
+                    name: "[box](https://example.com) @alice".into(),
+                    ..devbox.clone()
+                },
+                source: Source::Set,
+            }),
+        };
+        assert!(store.remember_device(&id, odd));
+        assert_eq!(store.device_facts("alpha"), None);
+        assert_eq!(store.management_of("alpha"), Management::Unknown);
+        assert!(store.remember_device(&id, told.clone()));
+        assert!(
+            store.remember_device(&id, Facts::default()),
+            "an older hello"
+        );
+        assert_eq!(store.device_facts("alpha"), None);
+        assert!(!store.remember_device(&id, Facts::default()), "unchanged");
+        assert!(store.remember_device(&id, told));
+        assert!(store.remove("alpha"));
+        assert!(store.devices.is_empty());
     }
 
     #[test]

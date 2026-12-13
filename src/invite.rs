@@ -47,6 +47,11 @@ pub struct Setup {
 pub struct InvitedShare {
     pub name: String,
     pub repo: Option<String>,
+    /// The boss's accounts make its repository a work repository (#2311, see
+    /// [`crate::work_guard`]), which the joining machine, a fresh profile marking no account,
+    /// can't tell by itself: it clones it only where it is company-managed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
 }
 
 impl Setup {
@@ -66,6 +71,7 @@ impl Setup {
                     InvitedShare {
                         name: name.trim().to_owned(),
                         repo: repo.map(|repo| repo.trim().to_owned()),
+                        work: false,
                     }
                 })
                 .collect(),
@@ -114,6 +120,22 @@ impl Setup {
             crate::models::check_effort(effort)?;
         }
         Ok(())
+    }
+
+    /// Marks each folder whose repository the accounts of `profile`, the boss's, make a work
+    /// repository on its GitHub host (#2311, see [`crate::work_guard::WorkAccounts::reason`]),
+    /// for the joining machine, which can't tell by itself.
+    fn mark_work(&mut self, profile: &Profile) {
+        let work = crate::work_guard::WorkAccounts::or_strict(profile);
+        let host = profile
+            .github_host()
+            .unwrap_or_else(|| DEFAULT_GITHUB_HOST.to_owned());
+        for share in &mut self.shares {
+            share.work = share
+                .repo
+                .as_deref()
+                .is_some_and(|repo| work.reason(&host, repo).is_some());
+        }
     }
 }
 
@@ -362,7 +384,7 @@ fn issue(
     signer: &SecretKey,
     boss: Ticket,
     name: String,
-    setup: Setup,
+    mut setup: Setup,
     lifetime: Duration,
     now: i64,
 ) -> Result<String> {
@@ -376,6 +398,7 @@ fn issue(
         "use a name other than the boss's name"
     );
     setup.validate()?;
+    setup.mark_work(profile);
     let invite = Invite {
         boss,
         name,

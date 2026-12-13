@@ -287,6 +287,11 @@ pub struct AgentConfig {
     /// Its owner's recovery key, told to peers in its hello (see
     /// [`crate::keys::make_recovery_key`]).
     pub recovery: Option<EndpointId>,
+    /// What it tells its peers of its machine in its hello (#2311, #886, see [`crate::device`]):
+    /// whether it is company-managed, to every peer, and the Microsoft Dev Box it is, to those
+    /// that get its machine's readings. Its Work IQ goes to its peers' tasks only while it says
+    /// the machine is managed. Default: unknown, and no Dev Box.
+    pub device: crate::device::Facts,
     /// Warn its owner when a requester delegates unusually (see [`crate::unusual`]).
     pub watch_delegation: bool,
     /// Gives other people's peers its linked repositories' folders only as far as their
@@ -367,6 +372,7 @@ impl AgentConfig {
             key_profile: None,
             key_successors: Vec::new(),
             recovery: None,
+            device: crate::device::Facts::default(),
             watch_delegation: false,
             repo_access: None,
             commit_author: None,
@@ -1298,6 +1304,8 @@ struct Inner {
     successors_presented: Mutex<HashSet<EndpointId>>,
     /// See [`AgentConfig::recovery`].
     recovery: Option<EndpointId>,
+    /// See [`AgentConfig::device`].
+    device: crate::device::Facts,
     /// Limits the key requests ([`crate::keys::ALPN`]) each key may send.
     key_rate: crate::keys::RateLimit,
     /// What each requester usually delegates, if its owner is warned of the unusual.
@@ -1546,6 +1554,7 @@ impl Agent {
             key_successors: config.key_successors,
             successors_presented: Mutex::new(HashSet::new()),
             recovery: config.recovery,
+            device: config.device,
             key_rate: crate::keys::RateLimit::default(),
             delegation_watch: config
                 .watch_delegation
@@ -1961,6 +1970,17 @@ impl Agent {
     /// The current allowlist.
     pub fn trusted(&self) -> TrustStore {
         self.inner.trust.lock().unwrap().clone()
+    }
+
+    /// Which repositories its profile's accounts make work repositories, as saved now (#2311,
+    /// see [`crate::work_guard::WorkAccounts::or_strict`]). Without a profile, only those on
+    /// Azure Repos and GitHub Enterprise hosts are.
+    pub fn work_accounts(&self) -> crate::work_guard::WorkAccounts {
+        self.inner
+            .key_profile
+            .as_ref()
+            .map(crate::work_guard::WorkAccounts::or_strict)
+            .unwrap_or_default()
     }
 
     /// Replaces the shared folders (e.g. a newly linked repository); connected peers
@@ -3027,6 +3047,39 @@ impl Inner {
                 }
             });
         }
+    }
+
+    /// Keeps what an allowlisted peer's hello tells of its machine, when it changed (see
+    /// [`TrustStore::remember_device`]), live and in the saved allowlist (#2311, #886).
+    fn remember_device(&self, id: EndpointId, facts: crate::device::Facts) {
+        if !self
+            .trust
+            .lock()
+            .unwrap()
+            .remember_device(&id, facts.clone())
+        {
+            return;
+        }
+        if let Some(profile) = self.key_profile.clone() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = profile.update_trust(|trust| {
+                    trust.remember_device(&id, facts);
+                    Ok(())
+                }) {
+                    eprintln!("could not save what a peer told of its machine: {error:#}");
+                }
+            });
+        }
+    }
+
+    /// What this agent's hello tells `peer` of its machine (see [`AgentConfig::device`]): its
+    /// Dev Box only when `peer` gets its machine's readings (#1214).
+    fn device_for(&self, peer: &EndpointId) -> crate::device::Facts {
+        let mut facts = self.device.clone();
+        if !self.trust.lock().unwrap().shares_machine_readings(peer) {
+            facts.devbox = None;
+        }
+        facts
     }
 
     /// Warns this agent's owner when the requester `id` (`name`, with its limit of
