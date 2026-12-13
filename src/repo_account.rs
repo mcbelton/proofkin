@@ -1126,7 +1126,7 @@ fn unreachable(repo: &RepoRef, account: &str, out: &Output) -> anyhow::Error {
 }
 
 /// The HTTP status in gh's `gh: Not Found (HTTP 404)`.
-fn http_status(stderr: &str) -> Option<u16> {
+pub(crate) fn http_status(stderr: &str) -> Option<u16> {
     let (_, rest) = stderr.rsplit_once("(HTTP ")?;
     rest.get(..3)?.parse().ok()
 }

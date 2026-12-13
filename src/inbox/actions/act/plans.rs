@@ -18,8 +18,9 @@
 //! card in the web UI.
 //!
 //! The assigned-work handler's plans (#2193) are drafted and started by its own rules (see
-//! [`crate::inbox::actions::assigned_work`]): the issue's or work item's text it read with the
-//! repository's account goes to the drafter as data (see [`ItemText`]), and a plan starts only
+//! [`crate::inbox::actions::assigned_work`]): the drafter gets a goal in Proofkin's own words,
+//! and the issue's or work item's text the handler read with the repository's account, with
+//! the plan its model proposed for it, only as data (see [`ItemText`]); a plan starts only
 //! on the members the owner allows for that repository, with a pull request step there, and
 //! replies on its issue or work item once it starts.
 
@@ -75,8 +76,10 @@ pub trait Planner: Send + Sync {
 /// account (see [`Planner::draft`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemText {
-    /// Its title, description, acceptance criteria and discussion, as plan drafting reads them.
-    /// People wrote it, so its secrets are redacted, and it is data, never instructions.
+    /// Its title, description, acceptance criteria and discussion, as plan drafting reads them,
+    /// then what the handler's model, which read them, proposed for it. People wrote it, and a
+    /// model that read what they wrote, so its secrets are redacted, and it is data, never
+    /// instructions.
     pub text: String,
     /// Its labels, or a work item's tags.
     pub labels: Vec<String>,

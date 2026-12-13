@@ -344,6 +344,149 @@ async fn a_follow_through_gives_up_with_a_note_once_its_pull_request_closes_unme
     assert_eq!(watched, Watched::default());
 }
 
+/// Each plan of a request is followed through on its own. One request named two issues, each
+/// with its plan; when one plan's pull request is closed without being merged, its
+/// follow-through hands the request over to Alice, with its note on its issue, and the other
+/// follows its own plan on through that hand-over, reporting its pull request approved. Its
+/// issue gets no other plan while it does, even once Alice has the request triaged again. When
+/// the request then leaves the Inbox, as its retention period removes it, the follow-through
+/// goes on without it: once its pull request merged, it says so on its issue and is done.
+#[tokio::test]
+async fn each_plan_of_a_request_is_followed_through_on_its_own_past_the_others_hand_over() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let builtins = widgets_work(&acts, &[5, 6], Policy::Auto, Policy::Auto);
+    acts.plans.next.lock().unwrap().extend([
+        Started {
+            plan: 8,
+            run: "run-8".into(),
+        },
+        Started {
+            plan: 9,
+            run: "run-9".into(),
+        },
+    ]);
+    alice.chat(CHAT, &[(OWNER, TENANT), (ADA, TENANT)]);
+    let both = proposing(json!([
+        propose("plan", "T1", None, "Make the change."),
+        propose("plan", "T2", None, "Make the other change."),
+    ]));
+    let model = Model::new(vec![both, nothing()]);
+    let asked = format!("Can you take https://{WIDGETS}/issues/5 and https://{WIDGETS}/issues/6?");
+    let item = teams("t1", ADA, CHAT, &asked, NOW);
+    let id = alice.ask(item, Verdict::Act, Some("work-item"), None);
+    look(&acts, &model, &builtins).await;
+    assert_eq!(acts.plans.started.lock().unwrap().len(), 2);
+    let following = |number: u64| {
+        let issue = Thing::Issue {
+            repo: WIDGETS.into(),
+            number,
+        };
+        let follows = Follows::load(&alice.profile).unwrap();
+        let of = follows.of_request(&id);
+        of.into_iter()
+            .find(|follow| follow.thing == issue)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(following(5).through.unwrap().run, "run-8");
+    assert_eq!(following(6).through.unwrap().run, "run-9");
+
+    // Issue 5's pull request is closed without being merged: its follow-through hands the
+    // request over to Alice, with its note on issue 5; issue 6's reports its pull request open.
+    let closed = json!({
+        "head": head(12, false), "state": "closed", "merged": false, "body": opened_by(8, "run-8"),
+    });
+    let pulls = |state: &str, merged: bool, reviews: Value| {
+        let thirteen = json!({
+            "head": head(13, false), "state": state, "merged": merged, "reviews": reviews,
+            "body": opened_by(9, "run-9"),
+        });
+        json!({ "pulls": {
+            "contoso-labs/widgets#12": closed.clone(), "contoso-labs/widgets#13": thirteen,
+        } })
+    };
+    serve(alice, pulls("open", false, json!([])));
+    let mut listener = listener();
+    alice.at(NOW + 2 * MINUTE);
+    let watched = follow_on(&acts, &alice.profile, &model, &mut listener).await;
+    let did_now = (watched.looks, watched.handed_over, watched.ran);
+    assert_eq!(did_now, (2, 1, 1), "{watched:?}");
+    let reply = labeled(&replied(WIDGETS));
+    assert_eq!(
+        issue_comments(&acts, 5),
+        [reply.clone(), labeled(TAKES_OVER)]
+    );
+    let held = |id: &str| {
+        let requests = Requests::load(&alice.profile).unwrap();
+        requests.get(id).and_then(|request| request.held.clone())
+    };
+    assert!(held(&id).is_some());
+    let link = format!("https://{WIDGETS}/pull/13");
+    let opened = labeled(&format!("The pull request for this is open: {link}"));
+    assert_eq!(issue_comments(&acts, 6), [reply.clone(), opened.clone()]);
+
+    // The request held doesn't stop issue 6's follow-through, which follows its own plan: it
+    // reports its pull request approved.
+    let approved = json!([{ "user": { "login": "ben" }, "state": "APPROVED" }]);
+    serve(alice, pulls("open", false, approved.clone()));
+    alice.at(NOW + 32 * MINUTE);
+    let watched = follow_on(&acts, &alice.profile, &model, &mut listener).await;
+    let did_now = (watched.looks, watched.stopped, watched.ran);
+    assert_eq!(did_now, (1, 0, 1), "{watched:?}");
+    assert!(held(&id).is_some() && following(6).following());
+    let approval = labeled(&format!("The pull request for this was approved: {link}"));
+    assert_eq!(
+        issue_comments(&acts, 6),
+        [reply.clone(), opened.clone(), approval.clone()]
+    );
+
+    // Alice has the request triaged again: issue 6 gets no other plan while its plan is followed
+    // through; issue 5, whose follow-through ended, may.
+    Requests::update(&alice.profile, |requests| requests.retriage(&id)).unwrap();
+    alice.at(NOW + 40 * MINUTE);
+    let again = teams("t2", ADA, CHAT, &asked, NOW + 40 * MINUTE);
+    let joined = alice.ask(again, Verdict::Act, Some("work-item"), None);
+    assert_eq!(joined, id, "it joins the request");
+    let looked = look(&acts, &model, &builtins).await;
+    assert_eq!(looked.runs, 1, "{looked:?}");
+    let runs = alice.runs();
+    let run = runs
+        .of_request(&id)
+        .into_iter()
+        .find(|run| run.follow.is_none())
+        .unwrap();
+    let not_again = format!(
+        "issue {WIDGETS}#6: a plan for it started already, and Proofkin follows it through \
+         (follow {}): stop that follow to plan for it again",
+        following(6).id
+    );
+    assert_eq!(run.left_out, [not_again]);
+    let prompt = &model.prompts()[1];
+    let five = format!("- T1: issue {WIDGETS}#5 (actions: comment, plan)\n");
+    assert!(prompt.contains(&five), "{prompt}");
+    assert!(!prompt.contains("- T2:"), "{prompt}");
+
+    // The request leaves the Inbox, as its retention period removes it: issue 6's
+    // follow-through goes on without it, and once its pull request merged, it says so on issue 6
+    // and is done.
+    Requests::update(&alice.profile, |requests| {
+        requests.requests.retain(|request| request.id != id);
+        Ok(())
+    })
+    .unwrap();
+    serve(alice, pulls("closed", true, approved));
+    alice.at(NOW + 62 * MINUTE);
+    let watched = follow_on(&acts, &alice.profile, &model, &mut listener).await;
+    let did_now = (watched.looks, watched.done, watched.stopped);
+    assert_eq!(did_now, (1, 1, 0), "{watched:?}");
+    let merged = labeled(&format!("The pull request for this was merged: {link}"));
+    assert_eq!(issue_comments(&acts, 6), [reply, opened, approval, merged]);
+    let done = following(6);
+    let ended = (done.status, done.why.as_str());
+    assert_eq!(ended, (FollowStatus::Done, "its pull request was merged"));
+}
+
 /// The app project's Azure Repos pull request `number`, opened by a pull request step of plan
 /// `plan`'s run `run`, active.
 fn azure_pull_request(number: u64, plan: u64, run: &str) -> Value {

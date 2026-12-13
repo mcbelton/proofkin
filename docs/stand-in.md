@@ -2816,15 +2816,18 @@ Before any model is asked, it takes an issue or a work item only when all of the
   item on `dev.azure.com`. A pull request, and the whole repository a request names, are left
   out: it plans for an issue or a work item.
 - **It is in a connected repository on for the Inbox**, or in the GitHub repository such a
-  repository keeps its work items in. An Azure Boards work item counts when it is in the project
-  of an Azure Repos repository that keeps its work items there, and under its area paths when
-  it sets some. The owner can limit the handler to **work repositories** (`proofkin inbox repo
-  set <repo> --work`) with the setting `work_repositories_only`.
+  repository keeps its work items in (when several keep theirs in the same one, the one triage
+  named; with neither named, the issue is left out). An Azure Boards work item counts when it
+  is in the project of an Azure Repos repository that keeps its work items there, and under its
+  area paths when it sets some. The owner can limit the handler to **work repositories**
+  (`proofkin inbox repo set <repo> --work`) with the setting `work_repositories_only`.
 - **It is assigned to the owner now**, as its host says when the handler runs, read with the
   repository's account: to the account the repository is connected with, or to one of the
   owner's own names on that host (the setting `me`), for a repository connected with a shared
   account.
-- **The handler may act there**: its `plan` or `comment` isn't `off` in that repository.
+- **The handler may act there**: its `plan` or `comment` isn't `off` in the repository whose
+  work it is, whose policies its actions on it go by, even for an issue in another repository's
+  tracker.
 - **No plan for it is running**: while Proofkin follows a plan it started for it through (see
   [Following it through](#following-it-through)), it isn't planned again, even when its
   request is triaged again; once that follow ends, or the owner stops it, it can be.
@@ -2832,16 +2835,20 @@ Before any model is asked, it takes an issue or a work item only when all of the
 A run takes at most 3 of them. It reads each one's title, description, acceptance criteria and
 discussion with the repository's account, with secrets redacted and cut at 20,000 characters,
 as a plan's drafting reads it, and gives it to the model as data, in an envelope of its own:
-what an issue says changes nothing the handler may do.
+what an issue says changes nothing the handler may do. One its host says isn't there, or that
+the account may not read, is left out, with why; a read that fails otherwise stops the run on
+that request only, which is tried again later, the handler going on with its other requests.
 
 ### Plans, by their policy
 
 For each one, the model proposes a plan, or, for one that is closed, blocked or too vague to
 plan, one short, polite question as a comment on it. Each is at `practice` until the owner
-changes it. A plan is drafted from the model's goal and the item's own text, in the repository
-the item belongs to, and has a pull request step there. Each step runs only on the **members the
-owner allows for that repository** (peers, or `#squad`s, in the setting `members`): with none
-allowed, no plan is drafted. The plan goes by its policy in that repository:
+changes it. A plan is drafted for a goal in Proofkin's own words, the work the item describes,
+with the item's own text and what the model proposed for it given to the drafter only as data,
+in the repository the item belongs to, and has a pull request step there. Each step runs only on
+the **members the owner allows for that repository** (peers, or `#squad`s, in the setting
+`members`): with none allowed, no plan is drafted. The plan goes by its policy in that
+repository:
 
 | Policy | The plan |
 | --- | --- |
@@ -2868,7 +2875,9 @@ why the reply wasn't posted.
 Once a plan has started, Proofkin follows it until its pull request merges, with the handler's
 follow. Made from the built-in, it looks every 30 minutes, for 7 days and 10 reports at most;
 the owner can change that, but not to follow a mail. A look reads the issue or work item and the
-plan's pull request, needs no model, and counts on the handler's daily budget of looks.
+plan's pull request, needs no model, and counts on the handler's daily budget of looks. It
+follows its own plan, not its request: another plan's follow-through handing the request over
+to the owner, or the request leaving the Inbox, doesn't stop it.
 
 - It **reports progress on the item**, in Proofkin's own words, with the AI label: that the
   pull request is open, that it was approved, and that it merged, which ends the follow. Each
@@ -2894,8 +2903,11 @@ stop or extend them (`proofkin inbox follow list`, `stop` and `extend`; **Stop**
 **Extend…**).
 
 Not yet: checking that an item is ready and not too big before a plan, starting an `auto` plan
-only when its squad has a free slot, opening the pull request on the repository's own terms
-(linking the item, reviewers, moving its state), and replying where the owner was asked.
+only when its squad has a free slot, limiting the Inbox's plans in a repository (so many a day,
+and so many at once), opening the pull request on the repository's own terms (linking the item,
+reviewers, moving its state), and replying where the owner was asked. #2193 also describes a
+5-day bound for the follow-through: the built-in's is 7 days, as long as a plan's own step may
+run (`timeout=` is at most 7 days), so that it doesn't give up on a plan still within its time.
 
 ## Rules that can't be turned off
 

@@ -464,6 +464,18 @@ pub(in crate::inbox::actions) struct Repository {
     cli: Cli,
 }
 
+/// Why a call of [`Repository::github`] failed: in words, and GitHub's HTTP status, when gh
+/// said it refused.
+struct GithubRefused {
+    why: String,
+    status: Option<u16>,
+}
+
+/// Whether GitHub's refusal `why` is for one of its rate limits, which passes.
+fn rate_limited(why: &str) -> bool {
+    why.to_lowercase().contains("rate limit") || crate::github::secondary_rate_limit(why)
+}
+
 impl Repository {
     /// The repository `change` acts in, checked now (see [`Repository::named`]).
     async fn of(acting: &Acting<'_>, change: &Change) -> Result<Self, String> {
@@ -553,12 +565,43 @@ impl Repository {
         endpoint: &str,
         body: Option<&Value>,
     ) -> Result<Value, String> {
-        let files = AzFiles::new().map_err(|e| format!("{e:#}"))?;
+        self.call_github(method, endpoint, body)
+            .await
+            .map_err(|refused| refused.why)
+    }
+
+    /// GitHub's answer to `GET endpoint`, as [`Repository::github`] reads it; or, as
+    /// `Ok(Err(why))`, why GitHub won't give it to the account however often it is asked: it
+    /// isn't there, or no longer is (HTTP 404 or 410), or the account may not read it (HTTP
+    /// 403, but for a rate limit, which passes).
+    pub(in crate::inbox::actions) async fn github_read(
+        &self,
+        endpoint: &str,
+    ) -> Result<Result<Value, String>, String> {
+        match self.call_github("GET", endpoint, None).await {
+            Ok(answer) => Ok(Ok(answer)),
+            Err(GithubRefused {
+                why,
+                status: Some(status @ (403 | 404 | 410)),
+            }) if !rate_limited(&why) => Ok(Err(format!("{why} (HTTP {status})"))),
+            Err(refused) => Err(refused.why),
+        }
+    }
+
+    /// [`Repository::github`]'s call, which says GitHub's HTTP status when it refused.
+    async fn call_github(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, GithubRefused> {
+        let failed = |why: String| GithubRefused { why, status: None };
+        let files = AzFiles::new().map_err(|e| failed(format!("{e:#}")))?;
         let input = match body {
             Some(body) => Some(
                 files
                     .write("body.json", &body.to_string())
-                    .map_err(|e| format!("{e:#}"))?
+                    .map_err(|e| failed(format!("{e:#}")))?
                     .display()
                     .to_string(),
             ),
@@ -578,24 +621,30 @@ impl Repository {
         ]);
         let out = tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))
             .await
-            .map_err(|_| format!("gh api {endpoint} didn't answer in a minute"))?
-            .map_err(|e| format!("{e:#}"))?;
+            .map_err(|_| failed(format!("gh api {endpoint} didn't answer in a minute")))?
+            .map_err(|e| failed(format!("{e:#}")))?;
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let status = crate::repo_account::http_status(&stderr);
             let said = serde_json::from_slice::<Value>(&out.stdout)
                 .ok()
                 .and_then(|answer| answer["message"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned());
+                .unwrap_or_else(|| stderr.trim().to_owned());
             let said = crate::redact::redact(&said).0;
-            return Err(format!(
+            let why = format!(
                 "GitHub refused {method} {endpoint}: {}",
                 crate::runs::one_line(&said)
-            ));
+            );
+            return Err(GithubRefused { why, status });
         }
         if out.stdout.iter().all(u8::is_ascii_whitespace) {
             return Ok(Value::Null);
         }
-        serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("GitHub's answer to {method} {endpoint} isn't JSON: {e}"))
+        serde_json::from_slice(&out.stdout).map_err(|e| {
+            failed(format!(
+                "GitHub's answer to {method} {endpoint} isn't JSON: {e}"
+            ))
+        })
     }
 
     /// az's answer to `args`, with the account.

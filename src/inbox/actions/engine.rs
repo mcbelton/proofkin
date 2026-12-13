@@ -24,7 +24,9 @@
 //! calls count on its own daily budget; its Work IQ calls are on the stand-in's daily budget
 //! too, as the Inbox's, and stop before they would leave the live stand-in less than half of
 //! it (see [`Meter`]). A handler stops for the look at its budget, and when Work IQ or the
-//! model fails; what it didn't run on is due again later.
+//! model fails; what it didn't run on is due again later. A request its built-in couldn't read
+//! doesn't stop it: it goes on with its next request, and that one is due again later, waiting
+//! longer each time in a row (see [`due`]).
 //!
 //! Right after a run is kept, each of its proposals goes by its policy, with the approvals
 //! rule and the away rule (see [`super::policies`]). A run of a handler with a follow starts it
@@ -74,6 +76,9 @@ pub const EVERY: Duration = Duration::from_secs(2 * 60);
 pub const GATHER: Duration = Duration::from_secs(10);
 /// The most runs a handler makes a look.
 pub const MAX_RUNS_PER_LOOK: usize = 3;
+/// The longest a request a handler's built-in couldn't read waits before it is due again (see
+/// [`due`]).
+pub const MAX_UNREAD_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Why a run is refused when its built-in handler acts on nothing of its request (see
 /// [`Scope`]).
 pub const NOTHING_IN_SCOPE: &str =
@@ -113,11 +118,21 @@ pub struct Looked {
     pub followed: usize,
 }
 
-/// The requests of `requests` that `handler` is due to run on (see the module's
+/// The requests of `requests` that `handler` is due to run on at `now` (see the module's
 /// documentation), as `runs` tell what it ran on: those asked longest ago first, at most
 /// [`MAX_RUNS_PER_LOOK`]. A request a follow handed over to the owner isn't due (see
-/// [`crate::inbox::Held`]).
-pub fn due<'a>(requests: &'a Requests, runs: &Runs, handler: &Handler) -> Vec<&'a Request> {
+/// [`crate::inbox::Held`]), nor one its built-in couldn't read while it waits (see
+/// [`unread_wait`]), so that it doesn't hold up the others.
+pub fn due<'a>(
+    requests: &'a Requests,
+    runs: &Runs,
+    handler: &Handler,
+    now: u64,
+) -> Vec<&'a Request> {
+    let waits = |request: &Request, triaged: u64| {
+        runs.unread_of(&handler.kind, &request.id, request.revision, triaged)
+            .is_some_and(|unread| now < unread.at.saturating_add(unread_wait(unread.times)))
+    };
     let mut due: Vec<&Request> = requests
         .requests
         .iter()
@@ -132,12 +147,28 @@ pub fn due<'a>(requests: &'a Requests, runs: &Runs, handler: &Handler) -> Vec<&'
                         .as_deref()
                         .is_some_and(|kind| handler.handles(kind))
                     && !runs.ran(&handler.kind, &request.id, request.revision, triage.at)
+                    && !waits(request, triage.at)
             })
         })
         .collect();
     due.sort_by_key(|request| request.last_asked());
     due.truncate(MAX_RUNS_PER_LOOK);
     due
+}
+
+/// How long, in seconds, a request a handler's built-in couldn't read `times` times in a row on
+/// its triage waits before it is due again: not at all after the first, so that it is due again
+/// at the next look; then [`EVERY`], and twice as long after each one more, at most
+/// [`MAX_UNREAD_WAIT`].
+fn unread_wait(times: u32) -> u64 {
+    if times <= 1 {
+        return 0;
+    }
+    let doubling = 1u64 << times.saturating_sub(2).min(20);
+    EVERY
+        .as_secs()
+        .saturating_mul(doubling)
+        .min(MAX_UNREAD_WAIT.as_secs())
 }
 
 /// Runs each of `profile`'s handlers that is on, on the requests it is due to run on (see the
@@ -156,6 +187,7 @@ pub async fn look(
     }
     let requests = Requests::load(profile)?;
     let mut rules = Rules::new(profile, tools.gh, tools.az, tools.store)?;
+    let now = u64::try_from(tools.clock.now().timestamp()).unwrap_or_default();
     let at = Look {
         profile,
         asking,
@@ -163,7 +195,7 @@ pub async fn look(
         tools,
     };
     for handler in handlers.on() {
-        let due = due(&requests, &Runs::load(profile)?, handler);
+        let due = due(&requests, &Runs::load(profile)?, handler, now);
         if due.is_empty() {
             continue;
         }
@@ -192,6 +224,13 @@ pub async fn look(
                     looked.stopped.push(stopped(handler, &why));
                     break;
                 }
+                // It goes on with its next request: this one waits (see [`due`]).
+                Ran::Unread { why } => {
+                    let line = stopped(handler, &why);
+                    if !looked.stopped.contains(&line) {
+                        looked.stopped.push(line);
+                    }
+                }
             }
         }
     }
@@ -217,6 +256,10 @@ pub(super) enum Ran {
     },
     /// It stopped before making one, for `why`; `workiq` when Work IQ failed.
     Stopped { why: String, workiq: bool },
+    /// Its built-in couldn't read the request, for `why`, on its triage: it made no run, and the
+    /// request waits before it is due again (see [`due`]), so that the handler goes on with its
+    /// others.
+    Unread { why: String },
 }
 
 /// A run of a handler for one of its follows (see [`super::follows`]), on what changed.
@@ -391,15 +434,28 @@ impl Look<'_> {
                 match builtin.gather(&about).await {
                     Ok(gathered) => gathered,
                     Err(why) => {
-                        counted.save(self.profile, &handler.kind, &used)?;
                         let why = format!("its built-in handler couldn't read the request: {why}");
-                        return Ok(Ran::Stopped { why, workiq: false });
+                        let now = u64::try_from(at.timestamp()).unwrap_or_default();
+                        Runs::update(self.profile, |runs| {
+                            runs.add_used(&handler.kind, &counted.read, &used, &counted.today);
+                            if follow.is_none() {
+                                let (kind, id) = (&handler.kind, &request.id);
+                                runs.note_unread(kind, id, request.revision, run.triaged, now);
+                            }
+                            Ok(())
+                        })?;
+                        return Ok(match follow {
+                            Some(_) => Ran::Stopped { why, workiq: false },
+                            None => Ran::Unread { why },
+                        });
                     }
                 }
             }
         };
         let mut material = gathered.material;
-        if let Some(scope) = gathered.scope {
+        let mut work_of = Vec::new();
+        if let Some(mut scope) = gathered.scope {
+            work_of = std::mem::take(&mut scope.work_of);
             narrow(&mut allowed, scope);
             run.left_out.clone_from(&allowed.left_out);
             if allowed.refs.is_empty() && allowed.repo.is_none() {
@@ -418,7 +474,7 @@ impl Look<'_> {
             changed.append(&mut material);
             material = changed;
         }
-        let targets = targets(request, &allowed, &shown, handler);
+        let targets = targets(request, &allowed, &shown, handler, &work_of);
         let asked = Asked {
             owner: rules.owner(),
             handler,
@@ -544,7 +600,8 @@ pub struct Target {
     pub what: String,
     /// What it is, as the actions find it (see [`On`]).
     pub on: On,
-    /// The repository it is in, whose policies apply, if any (`host/slug`).
+    /// The repository whose policies apply, if any (`host/slug`): the one it is in, or whose
+    /// work it is (see [`Scope::work_of`]).
     pub repo: Option<String>,
     /// The actions the handler may take on it, each with the policy that applies there: none
     /// is off.
@@ -556,12 +613,14 @@ pub struct Target {
 /// request (reviewing or approving), issue and work item (commenting, or a plan for it) its
 /// items name, and the repository triage named (a plan, or a work item or an issue to file);
 /// each with the actions the handler may take there, those whose policy there isn't off, and
-/// none without one.
+/// none without one. A thing a built-in handler said is the work of another repository than
+/// the one it is in (`work_of`, see [`Scope::work_of`]) goes by that repository's policies.
 pub fn targets(
     request: &Request,
     allowed: &Allowed,
     shown: &[usize],
     handler: &Handler,
+    work_of: &[(Ref, String)],
 ) -> Vec<Target> {
     let mut found: Vec<(String, On, Option<String>, &[ActionKind])> = Vec::new();
     for (n, &at) in shown.iter().enumerate() {
@@ -584,6 +643,8 @@ pub fn targets(
             Ref::WorkItem { .. } => work_item_repo(request, named).or_else(|| allowed.repo.clone()),
             Ref::Repository { .. } => continue,
         };
+        let work = work_of.iter().find(|(of, _)| of.same(named));
+        let repo = work.map(|(_, repo)| repo.clone()).or(repo);
         let on = On::Named {
             named: named.clone(),
         };
@@ -927,9 +988,9 @@ pub fn answer(output: &str, targets: &[Target]) -> Decided {
     }
 }
 
-/// Whether one of `profile`'s handlers that is on is due to run on a request. A digital
-/// worker's never is: the Inbox is its owner's.
-fn any_due(profile: &Profile) -> Result<bool> {
+/// Whether one of `profile`'s handlers that is on is due to run on a request at `now`. A
+/// digital worker's never is: the Inbox is its owner's.
+fn any_due(profile: &Profile, now: u64) -> Result<bool> {
     if crate::inbox::owners_only(profile).is_err() {
         return Ok(false);
     }
@@ -941,7 +1002,7 @@ fn any_due(profile: &Profile) -> Result<bool> {
     let runs = Runs::load(profile)?;
     Ok(handlers
         .on()
-        .any(|handler| !due(&requests, &runs, handler).is_empty()))
+        .any(|handler| !due(&requests, &runs, handler, now).is_empty()))
 }
 
 /// Runs the handlers of `profile`'s owner while the agent runs (see the module's
@@ -1094,7 +1155,10 @@ impl Engine {
         let watch = follows::watch(&profile, self.client.as_ref(), &tools, &mut self.listener)
             .await
             .context("the follows couldn't look")?;
-        let due = any_due(&profile)?;
+        let due = any_due(
+            &profile,
+            u64::try_from(self.clock.now().timestamp()).unwrap_or_default(),
+        )?;
         if !due && !watch.needs_model() {
             let watched = watch.watched;
             if watched.workiq_failed {

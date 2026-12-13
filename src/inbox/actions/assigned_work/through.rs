@@ -9,8 +9,11 @@
 //!   resolved, or a condition of the owner's own, which its model checks), looking every so
 //!   often, for so many hours and reports at most. The built-in gives it one: until its pull
 //!   request is merged, every 30 minutes, for 7 days and 10 reports at most (see [`FOLLOW`]).
-//!   It doesn't follow a request on its triage, as other handlers do. While it follows, no
-//!   other plan is drafted or started for that issue or work item, even when its request is
+//!   It doesn't follow a request on its triage, as other handlers do: it follows its own plan,
+//!   so that a new triage of its request doesn't stop it, nor its request handed over to the
+//!   owner by another follow-through (of another plan for another issue its request names),
+//!   nor its request leaving the Inbox, as the retention period removes it. While it follows,
+//!   no other plan is drafted or started for that issue or work item, even when its request is
 //!   triaged again (see [`planned_already`]): one plan at a time, until the follow ends or the
 //!   owner stops it.
 //! - **Each look** reads, with the repositories' accounts, the issue's or work item's state, and
@@ -20,11 +23,13 @@
 //! - **It reports progress on the issue or work item** ([`progress`]), in Proofkin's own words,
 //!   never a model's nor what it read: its pull request opened and was approved, each a run of
 //!   the handler of its own, with no model, whose comment goes by the handler's comment policy
-//!   there, with the AI label, as every change it makes. Each report counts as one of its runs.
-//!   Once its pull request merged, it says so and is done.
+//!   in the repository whose work it is, where its plan works, with the AI label, as every
+//!   change it makes. Each report counts as one of its runs. Once its pull request merged, it
+//!   says so and is done.
 //! - **It gives up with a note** on the issue or work item: past its time bound, at progress
 //!   once it reported its most, or when its pull request is closed without being merged, it
-//!   says the owner takes over, by the same policy, and hands the request over to them.
+//!   says the owner takes over, by the same policy, and hands the request over to them, while
+//!   it is still in the Inbox.
 //! - **Restarts**: it is kept with the other follows, with its plan's pull request once found,
 //!   what it last saw and reported, its next look and its deadline, so that it goes on after a
 //!   restart within its time bound, and hands over at its first look after one past it.
@@ -42,7 +47,9 @@ use crate::profile::Profile;
 use crate::repo_account::{AzureRepo, RepoHost};
 
 /// The follow a handler made from the built-in has until the owner changes it: until its pull
-/// request is merged, looking every 30 minutes, for 7 days and 10 reports at most.
+/// request is merged, looking every 30 minutes, for 7 days and 10 reports at most. 7 days, not
+/// the 5 #2193 describes, is as long as one of the plan's steps may run (a step's `timeout=` is
+/// at most 7 days), so that the follow-through doesn't give up on a plan still within its time.
 pub const FOLLOW: Follow = Follow {
     until: Until::PullRequestMerged,
     every_mins: 30,
@@ -196,8 +203,9 @@ pub(in crate::inbox::actions) fn item_seen(seen: &Seen) -> Seen {
 }
 
 /// The issue or work item `thing` as a proposal acts on it: in words, as the engine names it,
-/// and the repository whose policies apply there (`host/slug`); none for what a follow-through
-/// doesn't follow.
+/// and the repository it is in (`host/slug`); none for what a follow-through doesn't follow.
+/// Its follow-through's reports go by the policies of the repository its plan works in, whose
+/// work it is (see [`Through::repo`]).
 pub(in crate::inbox::actions) fn on_item(thing: &Thing) -> Option<(String, On, String)> {
     let named = match thing {
         Thing::Issue { repo, number } => Ref::Issue {

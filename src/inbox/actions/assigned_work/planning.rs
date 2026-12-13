@@ -6,12 +6,15 @@
 //!
 //! - **Drafting** ([`draft`]): Proofkin reads the issue or work item again with its
 //!   repository's account, and plans for it only while it is still the owner's work. The
-//!   planner gets the goal the handler's model proposed, followed by what Proofkin requires of
-//!   the plan (see [`goal_for`]), and the issue's or work item's own text apart, as data (see
-//!   [`ItemText`]): the drafter reads it in an envelope of its own, as it reads an issue it read
-//!   itself (see [`crate::plan_draft`]), so that nothing it says is an instruction. A drafted
-//!   plan must run each of its steps only on the members the settings allow for the repository
-//!   (see [`runs_off`] and [`super::Settings::members`]), have a pull request step, and work in
+//!   planner gets a goal in Proofkin's own words, never the handler's model's nor the item's:
+//!   to do the work that issue or work item describes, by its acceptance criteria, followed by
+//!   what Proofkin requires of the plan (see [`goal_for`]). The issue's or work item's own text
+//!   goes apart, as data, with the plan the handler's model proposed for it, which the model
+//!   wrote having read that text (see [`ItemText`] and [`with_proposed`]): the drafter reads
+//!   them in an envelope of their own, as it reads an issue it read itself (see
+//!   [`crate::plan_draft`]), so that nothing they say is an instruction. A drafted plan must
+//!   run each of its steps only on the members the settings allow for the repository (see
+//!   [`runs_off`] and [`super::Settings::members`]), have a pull request step, and work in
 //!   that repository alone (see [`works_only_in`]); one that doesn't isn't drafted, saying why.
 //!   Work in a repository with no members allowed gets no plan.
 //! - **Its reply** is drafted with it, in Proofkin's own words, never the model's nor the
@@ -63,9 +66,10 @@ pub(in crate::inbox::actions) fn drafted(change: &Change) -> bool {
 /// The plan of the owner's work that `proposal` proposes for the issue or work item it acts on,
 /// drafted by `planner` (see the module's documentation): `{"repo", "issue", "goal", "members",
 /// "reply"}`, the repository it works in, the issue or work item as the drafter names it, the
-/// goal the handler's model proposed, the members it may run on, and the reply posted once it
-/// starts (`{"repo", "issue"}` or `{"repo", "work_item"}`, with its `label` and `text`), with
-/// the plan as its text; or why there is none, in words.
+/// plan the handler's model proposed (which the drafter read only as data), the members it may
+/// run on, and the reply posted once it starts (`{"repo", "issue"}` or `{"repo",
+/// "work_item"}`, with its `label` and `text`), with the plan as its text; or why there is
+/// none, in words.
 pub(in crate::inbox::actions) async fn draft(
     acting: &Acting<'_>,
     proposal: &Proposal,
@@ -93,6 +97,8 @@ pub(in crate::inbox::actions) async fn draft(
         handler,
         settings: &settings,
         on: repos.on(&accounts),
+        // The repository whose policies the proposal went by: whose work its run took it for.
+        triaged: proposal.repo.as_deref(),
     };
     let taken = match named {
         Ref::Issue { repo, number } => taking.issue(named, repo, *number).await?,
@@ -117,14 +123,13 @@ pub(in crate::inbox::actions) async fn draft(
         return Err(no_members(&repo));
     }
     let (issue, mut reply) = named_for(named, &repo)?;
-    let goal = proposal.text.trim();
+    let proposed = proposal.text.trim();
     let read = ItemText {
-        text: work.text,
+        text: with_proposed(&work.text, proposed),
         labels: work.labels,
     };
-    let plan = planner
-        .draft(&goal_for(goal, &repo, &members), Some(&issue), Some(&read))
-        .await?;
+    let goal = goal_for(&item_named(named, &issue), &repo, &members);
+    let plan = planner.draft(&goal, Some(&issue), Some(&read)).await?;
     let works = planner.works_in(&plan).await?;
     keeps_to(&plan, &works, &repo, &members)
         .map_err(|why| format!("its model drafted a plan, but {why}"))?;
@@ -132,7 +137,7 @@ pub(in crate::inbox::actions) async fn draft(
     reply["text"] = json!(reply_text(&repo));
     Ok(Draft {
         at: json!({
-            "repo": repo, "issue": issue, "goal": goal, "members": members, "reply": reply,
+            "repo": repo, "issue": issue, "goal": proposed, "members": members, "reply": reply,
         }),
         title: None,
         text: plan,
@@ -342,23 +347,45 @@ fn runs_off(plan: &Plan, repo: &str, members: &[String]) -> Option<String> {
     None
 }
 
-/// What the drafter is asked to plan for `goal`, the handler's model's, in `repo` (`host/slug`)
-/// on `members`: the goal, cut so that the whole keeps to [`crate::plan_draft::MAX_GOAL`]
-/// characters, then what a plan of the owner's work must do: work in `repo` alone, with a pull
-/// request step there, and run only on `members`. The issue's or work item's own text goes to
-/// the drafter apart, as data (see [`ItemText`]).
-pub(in crate::inbox::actions) fn goal_for(goal: &str, repo: &str, members: &[String]) -> String {
-    let rules = format!(
-        "\n\nWork in the repository {repo} alone: each step that works in a folder works in a \
-         folder of {repo}, and a pull request step (pr) there, after the steps that make the \
-         change, opens its pull request. Run each step only on {}, which may work on {repo}: a \
-         step a model runs on one of those squads, or pinned to one of those peers with \
-         pin=strict, and a sign-off on @me. No other peer or squad, no `or #squad` fallback to \
-         another, no team step and no @workiq step.",
+/// What the drafter is asked to plan for `item`, an issue or a work item as the goal names it
+/// (`issue owner/repo#N`, `work item ado:<organization>/<project>#N`, see [`item_named`]), in
+/// `repo` (`host/slug`) on `members`: a goal in Proofkin's own words, never the handler's
+/// model's nor the item's, to do the work `item` describes, by its acceptance criteria; then
+/// what a plan of the owner's work must do: work in `repo` alone, with a pull request step
+/// there, and run only on `members`. The item's own text, and the plan the handler's model
+/// proposed for it, go to the drafter apart, as data (see [`ItemText`] and [`with_proposed`]).
+pub(in crate::inbox::actions) fn goal_for(item: &str, repo: &str, members: &[String]) -> String {
+    format!(
+        "Do the work that {item} describes, as its own text says it, and by its acceptance \
+         criteria when it gives some.\n\nWork in the repository {repo} alone: each step that \
+         works in a folder works in a folder of {repo}, and a pull request step (pr) there, after \
+         the steps that make the change, opens its pull request. Run each step only on {}, which \
+         may work on {repo}: a step a model runs on one of those squads, or pinned to one of \
+         those peers with pin=strict, and a sign-off on @me. No other peer or squad, no `or \
+         #squad` fallback to another, no team step and no @workiq step.",
         listed(members)
-    );
-    let room = crate::plan_draft::MAX_GOAL.saturating_sub(rules.chars().count());
-    format!("{}{rules}", crate::inbox::cut(goal.trim(), room))
+    )
+}
+
+/// The issue or work item `named` as [`goal_for`] names it: `issue owner/repo#N`, or `work item
+/// ado:<organization>/<project>#N`, from `issue`, how plan drafting names it (see
+/// [`named_for`]).
+fn item_named(named: &Ref, issue: &str) -> String {
+    match named {
+        Ref::WorkItem { .. } => format!("work item {issue}"),
+        _ => format!("issue {issue}"),
+    }
+}
+
+/// `text`, what plan drafting reads of an issue or a work item, followed by `proposed`, the plan
+/// the handler's model proposed for it: the model wrote it having read that text, so it goes to
+/// the drafter as that text does, only as data, never as the plan's goal.
+fn with_proposed(text: &str, proposed: &str) -> String {
+    format!(
+        "{text}\n\nWhat the Inbox handler's model, which read the text above, proposed that the \
+         plan do:\n{}",
+        proposed.trim()
+    )
 }
 
 /// `members` as a plan names them, in a list: `@peer` and `#squad`.

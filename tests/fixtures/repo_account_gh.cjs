@@ -32,7 +32,8 @@
 // The assigned-work handler (#2193) reads an issue's `title`, `body`, `assignees` (logins),
 // `labels` (names) and its discussion: its own `comments` (each `{ user: { login }, body,
 // created_at }`), then those the actions posted, by octo; an issue that is a pull request says
-// `pull: true`. `gh api user` answers the login of the token in gh's environment: the account
+// `pull: true`, and one with `fail` (an HTTP status) fails each read of it so, as GitHub's server
+// errors do. `gh api user` answers the login of the token in gh's environment: the account
 // gh signed in with it, or the login `logins` gives that token. Its follow-throughs list a
 // repository's pull requests (`gh api repos/<owner>/<repo>/pulls?state=all…`), newest first, each
 // with its description (a pull request's `body`).
@@ -231,6 +232,7 @@ function actions(slug, rest, write) {
   } else if ((m = rest.match(/^\/issues\/(\d+)$/)) && method === "GET") {
     const issue = (inbox.issues || {})[m[1]];
     if (!issue || (issue.repo && issue.repo !== slug)) fail(404, "Not Found");
+    if (issue.fail) fail(issue.fail, "Server Error");
     const posted = Object.values(inbox.comments || {}).filter((comment) => comment.issue === `${slug}#${m[1]}`);
     console.log(JSON.stringify({
       number: Number(m[1]),

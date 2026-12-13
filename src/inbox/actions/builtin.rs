@@ -116,6 +116,10 @@ pub struct Scope {
     pub refs: Vec<Ref>,
     pub repo: Option<String>,
     pub left_out: Vec<String>,
+    /// The repository (`host/slug`) whose work a thing of `refs` is, when that isn't the one it
+    /// is in: an issue of the GitHub repository another keeps its work items in. The policies
+    /// of the actions on it are that repository's.
+    pub work_of: Vec<(Ref, String)>,
 }
 
 /// The built-in handlers Proofkin has: #2193's assigned work (see [`AssignedWork`]). #2189's
