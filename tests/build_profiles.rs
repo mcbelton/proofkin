@@ -1032,3 +1032,69 @@ fn the_troubleshooting_guide_gives_cis_times_before_and_after_and_what_made_them
         "the README links the section",
     );
 }
+
+/// Issue #2324: the chat memory's strict latency gate (a probe's context built in under 150 ms
+/// at p95) runs in a job of its own, ci's `latency`, for every pull request and push to main:
+/// the gate alone, by the exact name of the eval module's test, in a release build, with
+/// PROOFKIN_STRICT_LATENCY set, the flag without which that test measures nothing. The job reads
+/// the repository only. Nothing else sets the flag, neither another job of any workflow nor the
+/// claims gate, its nextest profile or cargo's config, so the test job's run of the whole suite
+/// never checks the strict gate: there the context build's p95 is report-only.
+#[test]
+fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
+    const GATE: &str =
+        "chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings";
+    let ci = workflow("ci.yml");
+    let latency = job(&ci, "latency");
+    assert!(!latency.contains("\n    if:"), "{latency}");
+    assert_eq!(
+        job_block(latency, "permissions"),
+        ["contents: read"],
+        "{latency}"
+    );
+    let (_, step) = latency
+        .split_once("      - name: Strict latency gate (release build)\n")
+        .unwrap_or_else(|| panic!("the gate's step: {latency}"));
+    assert!(
+        step.starts_with("        env:\n          PROOFKIN_STRICT_LATENCY: \"1\"\n"),
+        "{step}"
+    );
+    let run = format!("\n        run: cargo test --release --locked --lib {GATE} -- --exact");
+    assert!(step.contains(&run), "{run:?} in {step}");
+
+    // The test it names is the strict gate, which measures only with the flag.
+    let evals = repo_file("src/chats/evals.rs").replace("\r\n", "\n");
+    let (_, name) = GATE.rsplit_once("::").unwrap();
+    assert!(
+        evals.contains(&format!("\n#[test]\nfn {name}() {{\n")),
+        "src/chats/evals.rs has no test {name}"
+    );
+    assert!(evals.contains("\nconst STRICT_LATENCY: &str = \"PROOFKIN_STRICT_LATENCY\";\n"));
+
+    let sets = |text: &str| {
+        text.matches("PROOFKIN_STRICT_LATENCY:").count()
+            + text.matches("PROOFKIN_STRICT_LATENCY=").count()
+    };
+    assert_eq!(sets(latency), 1, "{latency}");
+    let workflows = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    for entry in std::fs::read_dir(workflows).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        let expected = usize::from(file == "ci.yml");
+        assert_eq!(sets(&workflow(&file)), expected, "{file} sets the flag");
+    }
+    for file in [
+        "scripts/evidence.py",
+        ".config/nextest.toml",
+        ".cargo/config.toml",
+    ] {
+        assert!(
+            !repo_file(file).contains("PROOFKIN_STRICT_LATENCY"),
+            "{file} sets the flag"
+        );
+    }
+    let test = job(&ci, "test");
+    assert!(
+        test.contains("\n        run: python3 scripts/evidence.py\n"),
+        "{test}"
+    );
+}

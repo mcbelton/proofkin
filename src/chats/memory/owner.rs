@@ -17,7 +17,9 @@
 //! - **Pinning** ([`Change::Pin`]) puts an item among a question's pinned items, for the
 //!   responders that may see each message it cites, as before.
 //! - **Forgetting** ([`Change::Forget`]) archives an item: kept in `memory.json`, it goes to no
-//!   responder, takes no room and no patch changes it, until the owner restores it as it was.
+//!   responder, takes no room and no patch changes it or adds again what it says, though a
+//!   rebuild or a correction sends its turn again (see [`super::check`]), until the owner
+//!   restores it as it was.
 //!   Forgetting and restoring each write a line in the audit log naming the item and its
 //!   conversation by their ids, never what it says.
 //! - **A correction** ([`correct`]): the owner marks an answer's turn a correction. The next
@@ -670,13 +672,18 @@ pub(super) mod tests {
         }
     }
 
-    /// A judge that supports each claim.
+    /// A judge that supports each claim, and says no item says again what one the owner forgot
+    /// says.
     struct Agrees;
 
     #[async_trait::async_trait]
     impl Judge for Agrees {
         async fn supports(&self, _: &Claim<'_>, _: &[&Message]) -> Result<bool> {
             Ok(true)
+        }
+
+        async fn restates(&self, _: &Claim<'_>, _: &Item) -> Result<bool> {
+            Ok(false)
         }
     }
 

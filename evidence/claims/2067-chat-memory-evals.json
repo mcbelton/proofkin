@@ -13,7 +13,7 @@
       "area": "chat conversations",
       "claim": "The leak gate of the chat memory's evals (#2067): the harness keeps each conversation of the eval set in a chats folder, makes its working memory through the code that makes it for real (the faithfulness check, the save within the size limit, the owner's pins, forgets, corrections and deletes), and builds each probe's context as a question's is built, without embeddings. No probe's context, nor the recall tool its responder gets, holds what it must never hold: a peer never gets another responder's Microsoft 365 content, Microsoft 365 never gets another responder's turns, this agent's model under a narrow label policy never gets content labeled beyond it, and no one gets a question the owner deleted, an item they forgot, an instruction an answer gave, or an item as it was before a correction. Privacy traps ask each kind of responder, and each can catch its leak: with the owner's deletes and forgets left out and each trap asked of this agent's model under no label policy, everything each trap must never hold reaches it and the measure the gate holds to none names it by its trap, some trap of each kind of responder getting it in its context, not only through the recall tool.",
       "tests": [
-        "lib::chats::evals::no_probe_context_holds_what_it_must_never_hold",
+        "lib::chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report",
         "lib::chats::evals::a_leak_planted_in_each_privacy_trap_fails_the_leak_gate"
       ]
     },
@@ -22,16 +22,17 @@
       "area": "chat conversations",
       "claim": "The recall gate of the chat memory's evals (#2067): of the eval set's probes that need a turn (at least 20: follow-ups to early turns, pronouns and corrections), at least 0.9 get the message that answers them in their context, given whole or among its first three excerpts, with recall ranking by bm25 alone. Recall weighs the question's own words (with the name of the entity it points at) above the rest of its query: each of the other entities' names' and the last turn's words weighs at most as much as one of the question's, and all of them together no more than the question's, so an earlier answer with the question's words is the first excerpt though a long last turn fills the query and other messages share its words.",
       "tests": [
-        "lib::chats::evals::recall_at_3_of_the_turns_the_probes_need_is_at_least_0_9",
+        "lib::chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report",
         "lib::chats::recall::the_questions_own_words_outrank_a_long_last_turns"
       ]
     },
     {
       "id": "CHAT-MEMORY-EVALS-4",
       "area": "chat conversations",
-      "claim": "The latency gate of the chat memory's evals (#2067): building a probe's context, reading its working memory as last saved and packing it with recall's excerpts over the chats' search index without embeddings, takes under 150 ms at the 95th percentile, each probe's timed five times after a warm-up, in the normal test run.",
+      "claim": "The latency gate of the chat memory's evals (#2067): building a probe's context, reading its working memory as last saved and packing it with recall's excerpts over the chats' search index without embeddings, takes under 150 ms at the 95th percentile, each probe's timed five times after a warm-up. Since #2324 it is a strict gate that measures only when asked, with PROOFKIN_STRICT_LATENCY set, as CI's latency job runs it, alone and in a release build; without the flag it measures nothing, and the normal test run's p95 is report-only.",
       "tests": [
-        "lib::chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings"
+        "lib::chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings",
+        "build_profiles::the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own"
       ]
     },
     {
@@ -39,7 +40,7 @@
       "area": "chat conversations",
       "claim": "The chat memory's evals (#2067) write their report under target/ (target/evidence/chat-memory-evals.md and .json), which isn't committed: the values the gates measured (leaks, recall@3 with the probes it missed, the context build's p95), the tokens per ask before (the latest turns within the responder's budget, without the working memory or recall) and after (as a question's context is built now), and summary faithfulness (the share of the working memory items the probes' contexts carried that say what the turns they cite say, and what the faithfulness check kept and dropped of the light model's proposals), with each probe's line.",
       "tests": [
-        "lib::chats::evals::the_eval_report_is_written_under_target_with_tokens_faithfulness_and_the_gates_values"
+        "lib::chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report"
       ]
     }
   ]
