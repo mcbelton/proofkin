@@ -9,7 +9,25 @@
 // each token reads on each host (`notifications`, by host and token: `lastModified`,
 // `pollInterval` and `threads`). `gh api notifications` answers as `gh api --include` prints
 // GitHub's answer, with its status line and headers: 304 Not Modified, failing as gh does, to
-// an `If-Modified-Since` of its `lastModified`.
+// an `If-Modified-Since` of its `lastModified`. The Inbox's handlers' tests
+// (src/inbox/actions/tests.rs) add the repositories any signed-in account can read
+// (`repos`, by owner/repo: `private`), which `gh api repos/<owner>/<repo>` shows; and the pull
+// requests their actions read (`pulls`, by owner/repo#number: its `head` commit, and its `state`,
+// open unless it says otherwise). Their actions' calls (`--method`, the body read from
+// `--input`) post a pull request's reviews and dismiss them, comment on an issue and delete a
+// comment, and file an issue and close it: each change adds a line to <log>.writes.jsonl (its
+// method, endpoint and body), and what it made is kept in <log>.github.json.
+//
+// Their follows read a pull request's `merged`, `mergeable`, `draft` and `base` (main unless it
+// says otherwise), its reviews (its own `reviews`, each `{ user, state }`, then those the actions
+// posted, by octo), the check suites of a commit (`suites`, by commit: each `{ status,
+// conclusion }`), and an issue's `state` and `state_reason` (`issues`, by number, as the actions
+// file them). `gh webhook forward --repo=<owner/repo> --events=…` subscribes to a repository's
+// events: its connections are `webhooks`, by owner/repo, each connection the next of them (the
+// last one again once they run out), counted in <log>.forwards.json: `fail` fails as gh without
+// its webhook extension does; else it prints each of its `events` on a line of its own, once the
+// file <log>.<after> exists when it names one, then waits to be killed if it should `stay`, or
+// else ends, as a dropped connection does.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -64,17 +82,160 @@ if (args[0] === "auth" && args[1] === "token") {
   process.stdout.write([...answer, JSON.stringify(feed.threads || [])].join("\r\n"));
 } else if (args[0] === "api") {
   const endpoint = args[args.length - 1];
-  const slug = endpoint.replace(/^repos\//, "");
-  const access = tokens[process.env.GH_TOKEN];
+  const [, owner, name, rest] = endpoint.match(/^repos\/([^/]+)\/([^/?]+)(\/[^?]*)?/) || [];
+  const slug = owner ? `${owner}/${name}` : endpoint.replace(/^repos\//, "");
+  const listed = (inbox.repos || {})[slug];
+  const signedInToken = Object.values(signedIn).some((users) => Object.values(users).includes(process.env.GH_TOKEN));
+  const access = tokens[process.env.GH_TOKEN] || (listed && signedInToken ? "write" : undefined);
   if (!access) fail(401, "Bad credentials");
-  if (!repos.includes(slug)) fail(404, "Not Found");
+  if (!repos.includes(slug) && !listed) fail(404, "Not Found");
   const write = access === "write";
-  console.log(JSON.stringify({
-    full_name: slug,
-    private: true,
-    permissions: { admin: false, maintain: false, push: write, triage: false, pull: true },
-  }));
+  if (rest) {
+    actions(slug, rest, write);
+  } else {
+    console.log(JSON.stringify({
+      full_name: slug,
+      private: listed ? listed.private !== false : true,
+      permissions: { admin: false, maintain: false, push: write, triage: false, pull: true },
+    }));
+  }
+} else if (args[0] === "webhook" && args[1] === "forward") {
+  forward();
 } else {
   console.error(`unexpected call: ${args.join(" ")}`);
   process.exit(2);
+}
+
+// `gh webhook forward` for the Inbox's follows (see above): one connection to the repository's
+// events.
+function forward() {
+  const option = (name) => {
+    const given = args.find((arg) => arg.startsWith(`${name}=`));
+    return given === undefined ? flag(name) : given.slice(name.length + 1);
+  };
+  const slug = option("--repo");
+  const signedInToken = Object.values(signedIn).some((users) => Object.values(users).includes(process.env.GH_TOKEN));
+  if (!signedInToken || !(inbox.repos || {})[slug]) {
+    console.error("gh: HTTP 404: Not Found (https://api.github.com/repos/" + slug + "/hooks)");
+    process.exitCode = 1;
+    return;
+  }
+  const countFile = `${log}.forwards.json`;
+  const counts = fs.existsSync(countFile) ? JSON.parse(fs.readFileSync(countFile, "utf8")) : {};
+  counts[slug] = (counts[slug] || 0) + 1;
+  fs.writeFileSync(countFile, JSON.stringify(counts));
+  const connections = (inbox.webhooks || {})[slug] || [{ stay: true }];
+  const connection = connections[Math.min(counts[slug], connections.length) - 1];
+  if (connection.fail) {
+    console.error('unknown command "webhook" for "gh"');
+    process.exitCode = 1;
+    return;
+  }
+  console.error(`Forwarding Webhook events from GitHub...`);
+  const emit = () => {
+    for (const event of connection.events || []) process.stdout.write(`${JSON.stringify(event)}\n`);
+    if (connection.stay) {
+      setInterval(() => {}, 1 << 30);
+    } else {
+      console.error("websocket: close 1006 (abnormal closure): unexpected EOF");
+    }
+  };
+  if (connection.after) {
+    const signal = `${log}.${connection.after}`;
+    const waiting = setInterval(() => {
+      if (fs.existsSync(signal)) {
+        clearInterval(waiting);
+        emit();
+      }
+    }, 20);
+  } else {
+    emit();
+  }
+}
+
+// The Inbox's handlers' actions on repository `slug` (see above): `rest` is the endpoint after
+// repos/<owner>/<repo>.
+function actions(slug, rest, write) {
+  const method = (flag("--method") || "GET").toUpperCase();
+  const input = flag("--input");
+  const body = input ? JSON.parse(fs.readFileSync(input, "utf8")) : null;
+  if (method !== "GET") {
+    if (!write) fail(403, "Resource not accessible by integration");
+    const line = { method, endpoint: `repos/${slug}${rest}`, body };
+    fs.appendFileSync(`${log}.writes.jsonl`, `${JSON.stringify(line)}\n`);
+  }
+  const web = `https://github.com/${slug}`;
+  const save = () => fs.writeFileSync(inboxPath, JSON.stringify(inbox));
+  const next = (kind, from) => {
+    inbox.made = inbox.made || {};
+    inbox.made[kind] = (inbox.made[kind] || 0) + 1;
+    return from + inbox.made[kind];
+  };
+  const pull = (number) => {
+    const found = (inbox.pulls || {})[`${slug}#${number}`];
+    if (!found) fail(404, "Not Found");
+    return found;
+  };
+  let m;
+  if ((m = rest.match(/^\/pulls\/(\d+)$/)) && method === "GET") {
+    const found = pull(m[1]);
+    console.log(JSON.stringify({
+      number: Number(m[1]),
+      state: found.state || "open",
+      merged: found.merged === true,
+      mergeable: found.mergeable === undefined ? null : found.mergeable,
+      draft: found.draft === true,
+      head: { sha: found.head },
+      base: { ref: found.base || "main" },
+      html_url: `${web}/pull/${m[1]}`,
+    }));
+  } else if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/)) && method === "GET") {
+    const found = pull(m[1]);
+    const posted = Object.entries(inbox.reviews || {})
+      .filter(([, review]) => review.pull === `${slug}#${m[1]}`)
+      .map(([id, review]) => ({ id: Number(id), user: { login: "octo" }, state: review.state }));
+    console.log(JSON.stringify([...(found.reviews || []), ...posted]));
+  } else if ((m = rest.match(/^\/commits\/([0-9a-f]+)\/check-suites$/)) && method === "GET") {
+    const suites = (inbox.suites || {})[m[1]] || [];
+    console.log(JSON.stringify({ total_count: suites.length, check_suites: suites }));
+  } else if ((m = rest.match(/^\/issues\/(\d+)$/)) && method === "GET") {
+    const issue = (inbox.issues || {})[m[1]];
+    if (!issue || (issue.repo && issue.repo !== slug)) fail(404, "Not Found");
+    console.log(JSON.stringify({ number: Number(m[1]), state: issue.state, state_reason: issue.state_reason || null }));
+  } else if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/)) && method === "POST") {
+    if ((pull(m[1]).state || "open") !== "open") fail(422, "Pull request is closed");
+    const id = next("reviews", 100);
+    const state = body.event === "APPROVE" ? "APPROVED" : "COMMENTED";
+    inbox.reviews = { ...(inbox.reviews || {}), [id]: { pull: `${slug}#${m[1]}`, ...body, state } };
+    save();
+    console.log(JSON.stringify({ id, state, html_url: `${web}/pull/${m[1]}#pullrequestreview-${id}` }));
+  } else if ((m = rest.match(/^\/pulls\/(\d+)\/reviews\/(\d+)\/dismissals$/)) && method === "PUT") {
+    const review = (inbox.reviews || {})[m[2]];
+    if (!review || review.state !== "APPROVED") fail(422, "Can not dismiss a review that isn't an approval");
+    review.state = "DISMISSED";
+    save();
+    console.log(JSON.stringify({ id: Number(m[2]), state: "DISMISSED" }));
+  } else if ((m = rest.match(/^\/issues\/(\d+)\/comments$/)) && method === "POST") {
+    const id = next("comments", 200);
+    inbox.comments = { ...(inbox.comments || {}), [id]: { issue: `${slug}#${m[1]}`, body: body.body } };
+    save();
+    console.log(JSON.stringify({ id, html_url: `${web}/issues/${m[1]}#issuecomment-${id}` }));
+  } else if ((m = rest.match(/^\/issues\/comments\/(\d+)$/)) && method === "DELETE") {
+    if (!(inbox.comments || {})[m[1]]) fail(404, "Not Found");
+    delete inbox.comments[m[1]];
+    save();
+  } else if (rest === "/issues" && method === "POST") {
+    const number = next("issues", 50);
+    inbox.issues = { ...(inbox.issues || {}), [number]: { repo: slug, ...body, state: "open" } };
+    save();
+    console.log(JSON.stringify({ number, html_url: `${web}/issues/${number}` }));
+  } else if ((m = rest.match(/^\/issues\/(\d+)$/)) && method === "PATCH") {
+    const issue = (inbox.issues || {})[m[1]];
+    if (!issue) fail(404, "Not Found");
+    Object.assign(issue, body);
+    save();
+    console.log(JSON.stringify({ number: Number(m[1]), state: issue.state }));
+  } else {
+    fail(404, "Not Found");
+  }
 }

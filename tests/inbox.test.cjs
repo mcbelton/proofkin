@@ -133,14 +133,16 @@ const goneSettings = {
   // ---------- the panel ----------
   answer = () => ({ body: inbox() });
   await S.loadInbox();
-  assert.deepEqual(requests.splice(0), ["GET /api/inbox"]);
+  // With the requests, what the handlers did with them: none here.
+  assert.deepEqual(requests.splice(0), ["GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   assert.equal(panel.hidden, false);
   assert.equal(words($("#inbox-h")), "Inbox");
   assert.equal(words($("#inbox-count")), "2 waiting");
   assert.equal($("#inbox-off").hidden, true);
   assert.equal($("#inbox-empty").hidden, true);
   assert.equal($("#inbox-error").getAttribute("role"), "alert");
-  assert.match(words(panel.querySelector("p.muted")), /Nothing here acts on a request: you can ignore it, have it triaged again, open it where it was asked, or grade its triage\./);
+  assert.match(words(panel.querySelector("p.muted")), /Only your Inbox actions act on a request, each action by its policy: under the request, you grade what they drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows\. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage\./);
+  assert.equal(panel.querySelector("p.muted a").getAttribute("href"), "#settings/inbox");
 
   // Those waiting first, then the one not triaged yet, then the rest, each asked last first;
   // the ignored ones folded apart, saying how many.
@@ -462,7 +464,8 @@ const goneSettings = {
   answer = (call) => (call.startsWith("PUT") ? { body: { repo: saved.name, line: "", repos: [saved, webSettings, goneSettings] } } : { body: inbox() });
   await fire($("#inbox-repo-form"), "submit");
   await tick();
-  assert.deepEqual(requests.splice(0).map((r) => r.split(" ").slice(0, 2).join(" ")), ["PUT /api/inbox/repos", "GET /api/inbox"]);
+  assert.deepEqual(requests.splice(0).map((r) => r.split(" ").slice(0, 2).join(" ")),
+    ["PUT /api/inbox/repos", "GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   assert.equal(dialog.open, false);
   assert.equal(document.activeElement, settings());
   assert.deepEqual(toasts.splice(0), [{ text: "Saved the Inbox settings of github.com/acme/app", kind: undefined }]);

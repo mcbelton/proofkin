@@ -222,6 +222,10 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::InboxCall(_) => Asker::Owner,
         // The owner forgot, restored or kept an item of their chat's working memory (#2067).
         AuditRecord::ChatMemory(_) => Asker::Owner,
+        // One of the owner's Inbox handlers ran on a request in their Inbox (#2188).
+        AuditRecord::InboxRun(_) => Asker::Owner,
+        // One of the owner's Inbox handlers made a change, signed off or on its own (#2188).
+        AuditRecord::InboxAct(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

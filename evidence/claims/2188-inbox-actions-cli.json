@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ACTIONS-CLI",
+      "area": "inbox",
+      "claim": "proofkin inbox action (#2188, src/main/inbox.rs) configures the owner's Inbox handlers with each setting the web UI's form has. add keeps, as given, the kind and what it covers, on or off, instructions, skills and read-only MCP tools, the actions with their policies (approving at ask unless given) and a connected repository's own (ACTION@REPO=POLICY), when auto acts (only while she is away, or always), a follow until a built-in condition or one of her own, every so many minutes for so many hours and runs, and the daily budget. list shows each handler with its kind and what it covers, its actions and their policies with each repository's own in brackets, and the rest of its settings; --json answers as GET /api/inbox/actions does. set changes only what it is given: opting a repository in to approving on its own, named as connected or by its URL in any case, prints once that her organization may require a human reviewer and that an automatic approval isn't one, as adding a handler opted in does; --action changes only the actions it names, and --no-action takes one away or a repository's own policy of it; a new condition keeps the follow's bounds, and a new bound its condition; --no-skills, --no-mcp and --no-follow clear them. While automatic approvals are forbidden, list says that where a handler approves on its own it asks instead. remove removes a handler by its kind, in any case.",
+      "tests": [
+        "inbox::the_inbox_action_commands_add_list_change_and_remove_handlers"
+      ]
+    },
+    {
+      "id": "INBOX-ACTIONS-CLI-REFUSALS",
+      "area": "inbox",
+      "claim": "proofkin inbox action (#2188, src/main/inbox.rs) refuses, saying why (with the option, such as --about, --action, --skills or --mcp, that a handler's check names) and changing nothing: a kind triage keeps for itself or one that has a handler already; a custom kind without what it covers; no action, an action or a policy it doesn't know, or a repository's own policy without the policy; approving on its own anywhere but in the repositories opted in one by one (approve=auto), or in a repository not connected; a skill the profile hasn't, Work IQ as an MCP server, or a tool its server doesn't let tasks call; a follow looking more often than every 5 minutes, lasting over 14 days or making over 100 runs, a follow's bounds without its condition, two conditions or an empty one; and a model budget of 0. set and remove refuse a kind with no handler, and set a change of nothing, taking away an action or a repository's own policy the handler doesn't have, and approve=auto. While automatic approvals are forbidden, by PROOFKIN_APPROVE_AUTO or the profile's own setting, neither add nor set opts a repository in. A digital worker has no Inbox: list, add, set and remove each refuse it.",
+      "tests": [
+        "inbox::the_inbox_action_commands_refuse_what_a_handler_cant_have_and_change_nothing"
+      ]
+    }
+  ]
+}

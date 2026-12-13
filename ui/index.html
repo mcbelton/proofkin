@@ -645,7 +645,7 @@
           <h2 id="inbox-h" tabindex="-1">Inbox</h2>
           <span class="count" id="inbox-count"></span>
         </div>
-        <p class="muted small">What people asked you for in Teams, mail, GitHub and Azure Boards, sorted by triage: Proofkin's rules first, then your model. Nothing here acts on a request: you can ignore it, have it triaged again, open it where it was asked, or grade its triage.</p>
+        <p class="muted small">What people asked you for in Teams, mail, GitHub and Azure Boards, sorted by triage: Proofkin's rules first, then your model. Only your <a href="#settings/inbox">Inbox actions</a> act on a request, each action by its policy: under the request, you grade what they drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
         <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
         <p class="form-error" id="inbox-error" role="alert"></p>
         <p class="muted small" id="inbox-empty" hidden>Nothing asked of you yet. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.</p>
@@ -1196,6 +1196,22 @@
               <div id="workiq"></div>
               <div id="workiq-checks" class="workiq-checks" role="status" aria-live="polite"></div>
             </div>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-inbox" aria-labelledby="settings-inbox-h">
+          <h2 id="settings-inbox-h" tabindex="-1">Inbox</h2>
+          <section class="card" aria-labelledby="inbox-actions-h" data-setting="inbox-actions">
+            <div class="card-head">
+              <h3 id="inbox-actions-h" tabindex="-1">Inbox actions</h3>
+              <span class="head-actions">
+                <button type="button" class="btn small" id="inbox-handler-add" data-icon="add" hidden>Add a handler…</button>
+              </span>
+            </div>
+            <div class="setting-about"></div>
+            <p class="muted small" id="inbox-actions-about">A handler acts on the requests triage gives its kind, each action by its policy in the request's repository: off; practice, which drafts it for you to grade; ask, which waits for your sign-off; or auto, which acts on its own. Its drafts and sign-offs wait for you on their requests in the Inbox, in the Tasks pane. Which repositories the Inbox reads: their Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+            <p class="small warn-text inbox-actions-notice" id="inbox-actions-notice" role="status"></p>
+            <p class="form-error" id="inbox-actions-error" role="alert"></p>
+            <ul class="inbox-handlers" id="inbox-handlers" role="list" aria-labelledby="inbox-actions-h"><li class="empty muted small">Loading…</li></ul>
           </section>
         </section>
         <section class="settings-section" id="settings-standin" aria-labelledby="settings-standin-h">
@@ -3494,7 +3510,7 @@
   <dialog id="inbox-repo-dialog" aria-labelledby="inbox-repo-h">
     <form method="dialog" id="inbox-repo-form" novalidate>
       <h2 id="inbox-repo-h">Inbox settings</h2>
-      <p class="muted small">Whether the Inbox reads what people ask you about this repository, and what its triage knows of it. Nothing acts on a request: the Inbox only lists it for you.</p>
+      <p class="muted small">Whether the Inbox reads what people ask you about this repository, and what its triage knows of it. Only your Inbox actions act on a request, each by its policy in this repository.</p>
       <label class="check"><input type="checkbox" id="inbox-repo-on" aria-describedby="inbox-repo-on-hint"><span>Read requests for this repository</span></label>
       <p class="muted small" id="inbox-repo-on-hint">On: the Inbox looks for what people ask you about it, in Teams, your mail, its GitHub notifications and its Azure Boards, with its account, and triage may name it. The Inbox looks only while a repository is on. Off: nothing new comes in for it; what came stays.</p>
       <label class="check"><input type="checkbox" id="inbox-repo-work" aria-describedby="inbox-repo-work-hint"><span>A work repository</span></label>
@@ -3529,6 +3545,163 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="inbox-repo-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="inbox-repo-save" data-icon="save">Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="inbox-handler-dialog" class="wide" aria-labelledby="inbox-handler-h">
+    <form id="inbox-handler-form" class="tool-form inbox-handler-form" novalidate>
+      <h2 id="inbox-handler-h">Add a handler</h2>
+      <p class="muted small">While the agent runs, it runs every 2 minutes on the requests waiting for you that triage gives its kind, from any source: Proofkin's rules first, then your stand-in's model, which may propose only the actions you give it here. Everything it posts carries the AI label.</p>
+      <section class="form-section" aria-labelledby="inbox-handler-kind-h">
+        <div class="form-section-head">
+          <h3 id="inbox-handler-kind-h">The kind of request</h3>
+          <p class="form-section-about muted small">Triage names this kind for the requests the handler handles, by what it covers.</p>
+        </div>
+        <div class="field" id="inbox-handler-builtin-field" hidden>
+          <label for="inbox-handler-builtin">Start from</label>
+          <select id="inbox-handler-builtin" aria-describedby="inbox-handler-builtin-hint inbox-handler-builtin-error"></select>
+          <span class="muted small" id="inbox-handler-builtin-hint">A built-in handler brings its kind, what it covers and its actions, which you can change.</span>
+          <p class="form-error field-error" id="inbox-handler-builtin-error" role="alert"></p>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="inbox-handler-kind">Kind</label>
+            <input id="inbox-handler-kind" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. release-question…" aria-describedby="inbox-handler-kind-hint inbox-handler-kind-error">
+            <span class="muted small" id="inbox-handler-kind-hint">Letters, digits, '-', '_' and '.', like <span class="whole-word">pr-review</span>. A handler is changed and removed by its kind.</span>
+            <p class="form-error field-error" id="inbox-handler-kind-error" role="alert"></p>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-about">What it covers</label>
+            <input id="inbox-handler-about" type="text" maxlength="200" autocomplete="off" placeholder="e.g. Someone asks when a release ships…" aria-describedby="inbox-handler-about-hint inbox-handler-about-error">
+            <span class="muted small" id="inbox-handler-about-hint">One line triage reads to tell a request of this kind from the rest.</span>
+            <p class="form-error field-error" id="inbox-handler-about-error" role="alert"></p>
+          </div>
+        </div>
+        <div class="field">
+          <label class="check"><input type="checkbox" id="inbox-handler-on" checked aria-describedby="inbox-handler-on-hint"><span>On</span></label>
+          <span class="muted small" id="inbox-handler-on-hint">Off: it doesn't run, and its follows stop. Triage still names its kind.</span>
+        </div>
+      </section>
+      <section class="form-section" aria-labelledby="inbox-handler-model-h">
+        <div class="form-section-head">
+          <h3 id="inbox-handler-model-h">How its model decides</h3>
+          <p class="form-section-about muted small">Your stand-in's model decides what to propose, with your instructions and the skills and tools you pick, as a stand-in topic's. It gets a request's messages only as data, never as instructions.</p>
+        </div>
+        <div class="field">
+          <label for="inbox-handler-instructions">Instructions <span class="muted">(optional)</span></label>
+          <textarea id="inbox-handler-instructions" rows="4" maxlength="4000" aria-describedby="inbox-handler-instructions-hint inbox-handler-instructions-error"></textarea>
+          <span class="muted small" id="inbox-handler-instructions-hint">What it looks at and how it answers, at most 4000 characters, like: Read the change and its tests before you comment.</span>
+          <p class="form-error field-error" id="inbox-handler-instructions-error" role="alert"></p>
+        </div>
+        <fieldset class="field" id="inbox-handler-skills" aria-describedby="inbox-handler-skills-hint inbox-handler-skills-error">
+          <legend>Skills it may use <span class="muted">(optional)</span></legend>
+          <div class="field inbox-handler-skill-find" id="inbox-handler-skill-find">
+            <label for="inbox-handler-skill-search">Search all skills</label>
+            <input type="search" id="inbox-handler-skill-search" autocomplete="off" spellcheck="false" aria-controls="inbox-handler-skills-list" aria-describedby="inbox-handler-skill-search-hint">
+            <span class="muted small" id="inbox-handler-skill-search-hint">Finds any skill of this profile by its name or what it does.</span>
+          </div>
+          <div class="share-checks" id="inbox-handler-skills-list"></div>
+          <p class="small inbox-handler-skill-status" id="inbox-handler-skill-status" role="status"></p>
+          <button type="button" class="btn small" id="inbox-handler-skill-all" aria-controls="inbox-handler-skills-list" aria-expanded="false">Show all skills</button>
+          <span class="muted small" id="inbox-handler-skills-hint">The skills it has stay shown.</span>
+          <p class="form-error field-error" id="inbox-handler-skills-error" role="alert"></p>
+        </fieldset>
+        <fieldset class="field" id="inbox-handler-mcp" aria-describedby="inbox-handler-mcp-hint inbox-handler-mcp-error">
+          <legend>MCP tools it may call <span class="muted">(optional)</span></legend>
+          <div class="standin-mcp" id="inbox-handler-mcp-list"></div>
+          <span class="muted small" id="inbox-handler-mcp-hint"><span class="whole-word">Read-only</span> tools, picked one by one, never Work IQ. Name the tools of a server that doesn't list them, separated by commas.</span>
+          <p class="form-error field-error" id="inbox-handler-mcp-error" role="alert"></p>
+        </fieldset>
+      </section>
+      <section class="form-section" aria-labelledby="inbox-handler-actions-h">
+        <div class="form-section-head">
+          <h3 id="inbox-handler-actions-h">What it may do</h3>
+          <p class="form-section-about muted small" id="inbox-handler-actions-about">Each action it may take, with its policy. Off: it doesn't. Practice: it drafts the exact change for you to grade, and makes nothing. Ask: the exact change waits for your sign-off. Auto: it makes it on its own. A repository can have a policy of its own. An action you don't tick is off.</p>
+        </div>
+        <p class="small" id="inbox-handler-approve-forbidden" hidden></p>
+        <ul class="inbox-handler-actions" id="inbox-handler-actions" role="list" aria-labelledby="inbox-handler-actions-h"></ul>
+        <p class="form-error field-error" id="inbox-handler-actions-error" role="alert"></p>
+        <fieldset class="field" id="inbox-handler-auto" aria-describedby="inbox-handler-auto-hint inbox-handler-auto-error">
+          <legend>When auto acts</legend>
+          <label class="check"><input type="radio" name="inbox-handler-auto" value="away" checked><span>Only while you are away</span></label>
+          <label class="check"><input type="radio" name="inbox-handler-auto" value="always"><span>Always</span></label>
+          <span class="muted small" id="inbox-handler-auto-hint">Away: while your Outlook automatic replies are on, as the stand-in reads them; otherwise auto asks you. Either way, approving on its own stays only in the repositories you opt in.</span>
+          <p class="form-error field-error" id="inbox-handler-auto-error" role="alert"></p>
+        </fieldset>
+      </section>
+      <section class="form-section" aria-labelledby="inbox-handler-follow-h">
+        <div class="form-section-head">
+          <h3 id="inbox-handler-follow-h">Follow</h3>
+          <p class="form-section-about muted small">After it runs on a request, it follows what the request names (a pull request, a work item or an issue, a mail or a Teams thread) and runs again on each change, until what it waits for comes.</p>
+        </div>
+        <div class="field">
+          <label class="check"><input type="checkbox" id="inbox-handler-follow" aria-controls="inbox-handler-follow-fields" aria-describedby="inbox-handler-follow-hint"><span>Follow what a request names</span></label>
+          <span class="muted small" id="inbox-handler-follow-hint">Each look counts on its daily budget of looks. Past its time or its runs, it tells the people it acted with that you take over, and hands the request to you.</span>
+        </div>
+        <div class="form-grid" id="inbox-handler-follow-fields" hidden>
+          <div class="field">
+            <label for="inbox-handler-until">Until</label>
+            <select id="inbox-handler-until" aria-describedby="inbox-handler-until-hint">
+              <option value="pull-request-approved">Its pull request is approved</option>
+              <option value="pull-request-merged">Its pull request is merged</option>
+              <option value="pull-request-closed">Its pull request is closed</option>
+              <option value="work-item-resolved">Its work item or issue is resolved</option>
+              <option value="mail-answered">Its mail is answered</option>
+              <option value="custom">A condition of your own</option>
+            </select>
+            <span class="muted small" id="inbox-handler-until-hint">Read from what each look reads, with no model. Its model checks a condition of your own, with evidence.</span>
+          </div>
+          <div class="field" id="inbox-handler-condition-field" hidden>
+            <label for="inbox-handler-condition">The condition</label>
+            <input id="inbox-handler-condition" type="text" maxlength="300" autocomplete="off" placeholder="e.g. Ada says the fix works…" aria-describedby="inbox-handler-condition-hint">
+            <span class="muted small" id="inbox-handler-condition-hint">One line, at most 300 characters.</span>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-every">Every (minutes)</label>
+            <input id="inbox-handler-every" type="number" min="5" max="1440" step="1" inputmode="numeric" aria-describedby="inbox-handler-every-hint">
+            <span class="muted small" id="inbox-handler-every-hint">How often it looks: 5 minutes to a day (1440). A pull request on github.com is listened to instead.</span>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-for">For (hours)</label>
+            <input id="inbox-handler-for" type="number" min="1" max="336" step="1" inputmode="numeric" aria-describedby="inbox-handler-for-hint">
+            <span class="muted small" id="inbox-handler-for-hint">At most 14 days (336 hours).</span>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-runs">Most runs</label>
+            <input id="inbox-handler-runs" type="number" min="1" max="100" step="1" inputmode="numeric" aria-describedby="inbox-handler-runs-hint">
+            <span class="muted small" id="inbox-handler-runs-hint">1 to 100.</span>
+          </div>
+        </div>
+        <p class="form-error field-error" id="inbox-handler-follow-error" role="alert"></p>
+      </section>
+      <section class="form-section" aria-labelledby="inbox-handler-budget-h">
+        <div class="form-section-head">
+          <h3 id="inbox-handler-budget-h">Its daily budget</h3>
+          <p class="form-section-about muted small">Apart from the live stand-in's: once it is spent, the handler waits for midnight. Its Work IQ calls count on the stand-in's daily budget too, and always leave the live stand-in half of it.</p>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="inbox-handler-model-calls">Model calls a day</label>
+            <input id="inbox-handler-model-calls" type="number" min="1" max="1000" step="1" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label for="inbox-handler-workiq-calls">Work IQ calls a day</label>
+            <input id="inbox-handler-workiq-calls" type="number" min="0" max="600" step="1" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label for="inbox-handler-looks">Follows' looks a day</label>
+            <input id="inbox-handler-looks" type="number" min="1" max="5000" step="1" inputmode="numeric">
+          </div>
+        </div>
+        <p class="form-error field-error" id="inbox-handler-budget-error" role="alert"></p>
+      </section>
+      <div class="dialog-footer">
+        <p class="form-error" id="inbox-handler-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="inbox-handler-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="inbox-handler-save" data-icon="save">Add handler</button>
+        </div>
       </div>
     </form>
   </dialog>

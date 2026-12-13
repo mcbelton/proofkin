@@ -14,6 +14,9 @@
 //! - triage, which sorts each request once, and again when it changes: cheap rules first,
 //!   then the owner's model, given the request as data only; and the owner's grades of it,
 //!   counted per kind (see [`triage`]);
+//! - the handlers the owner configures for the kinds triage names, which run on the requests
+//!   of their kind and propose the actions they may take, by Proofkin's rules (see
+//!   [`actions`]);
 //! - how the requests show, to the owner alone: `proofkin inbox`, and the web UI's API (see
 //!   [`view`]);
 //! - a daily digest to the owner, by mail or in Teams (see [`digest`]).
@@ -23,8 +26,8 @@
 //! The requests stay on the owner's machine, in owner-only files of the profile's `inbox`
 //! folder: they are never sent to peers, and never go into evidence runs or the audit log. An
 //! item is kept no longer than the stand-in log's retention period (see
-//! [`crate::standin::StandIn::retention`]); the agent removes the rest when it starts and once
-//! a day (see [`keep_pruned`]).
+//! [`crate::standin::StandIn::retention`]), and a handler's run too; the agent removes the
+//! rest when it starts and once a day (see [`keep_pruned`]).
 
 use std::path::Path;
 use std::time::Duration;
@@ -37,6 +40,7 @@ use crate::redact::redact;
 use crate::repo_account::Connected;
 use crate::store::FileLock;
 
+pub mod actions;
 pub mod digest;
 pub mod refs;
 pub mod repos;
@@ -47,7 +51,7 @@ pub mod view;
 
 pub use refs::Ref;
 pub use repos::{ChannelRef, InboxRepos, RepoChange, RepoSettings, WorkItems};
-pub use requests::{Added, Grade, Place, Request, Requests, State, Triage, Verdict};
+pub use requests::{Added, Grade, Held, Place, Request, Requests, State, Triage, Verdict};
 
 /// A day, in seconds.
 const DAY_SECS: u64 = 24 * 60 * 60;
@@ -274,10 +278,14 @@ pub fn owners_only(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-/// [`requests::prune`] now, with the retention period of `profile`'s stand-in log.
+/// [`requests::prune`] now, with the retention period of `profile`'s stand-in log, and the
+/// handlers' runs with it (see [`actions::prune`]). Returns how many items it removed.
 pub fn prune_now(profile: &Profile) -> Result<usize> {
     let standin = crate::standin::StandIn::load(&profile.standin_path())?;
-    requests::prune(profile, crate::runs::unix_now(), standin.retention_secs())
+    let now = crate::runs::unix_now();
+    let removed = requests::prune(profile, now, standin.retention_secs())?;
+    actions::prune(profile, now, standin.retention_secs())?;
+    Ok(removed)
 }
 
 /// Prunes `profile`'s Inbox now and then once a day, for as long as the agent runs (see

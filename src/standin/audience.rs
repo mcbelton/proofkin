@@ -151,7 +151,7 @@ pub(super) fn listed(chat: &Value) -> Option<&[Value]> {
 /// organization first, then a guest, then someone whose identity type or tenant Work IQ
 /// doesn't give; none when they are all in it. No members at all, which no chat or channel of
 /// the owner's has, can't be told either.
-pub(super) fn outside_of(members: &[Value], tenant: &str) -> Option<Outside> {
+pub(crate) fn outside_of(members: &[Value], tenant: &str) -> Option<Outside> {
     if members.is_empty() {
         return Some(Outside::Unknown);
     }

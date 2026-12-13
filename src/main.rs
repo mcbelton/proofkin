@@ -255,8 +255,9 @@ enum Command {
     #[command(subcommand)]
     Standin(StandinCommand),
     /// The Inbox: what people ask you for in Teams, mail, GitHub and Azure Boards, gathered
-    /// into requests that wait for you and triaged; nothing acts on them. Its requests, each
-    /// connected repository's Inbox settings, and its daily digest.
+    /// into requests that wait for you and triaged; only the handlers you configure act on
+    /// them. Its requests, its handlers, each connected repository's Inbox settings, and its
+    /// daily digest.
     #[command(subcommand)]
     Inbox(InboxCommand),
     /// Group peers into squads that plans can assign steps to. into squads that plans can assign steps to.

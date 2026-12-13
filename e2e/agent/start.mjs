@@ -164,11 +164,15 @@ export async function startAgent({ quiet = true, seeded = true } = {}) {
   writeJson(path.join(profileDir, "tracker.json"), {
     repo: "acme/app", host: "github.com", project: { owner: "alice", number: 4 },
   });
-  // The Inbox (#2192): its requests and acme/app's settings, off, so no source looks.
+  // The Inbox (#2192): its requests and acme/app's settings, off, so no source looks; its
+  // handlers, their run and their follow (#2188).
   const inbox = inboxFiles(Math.floor(Date.now() / 1000));
   writeJson(path.join(profileDir, "repo-accounts.json"), inbox.accounts);
   writeJson(path.join(profileDir, "inbox", "repos.json"), inbox.repos);
   writeJson(path.join(profileDir, "inbox", "requests.json"), inbox.requests);
+  writeJson(path.join(profileDir, "inbox", "handlers.json"), inbox.handlers);
+  writeJson(path.join(profileDir, "inbox", "runs.json"), inbox.runs);
+  writeJson(path.join(profileDir, "inbox", "follows.json"), inbox.follows);
 
   const out = [];
   const child = spawn(binary(), ["--name", "boss", "--network", "local", "--listen", "127.0.0.1:0", "--ui", "--ui-port", "0", "--no-open"], {

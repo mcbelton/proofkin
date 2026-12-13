@@ -435,6 +435,17 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         args.bridge.path(),
         Arc::new(|line: &str| println!("{line}")),
     );
+    // The owner's Inbox handlers run on the triaged requests of their kind, by Proofkin's
+    // rules, and their model proposes what they may do; each proposal goes by its policy, with
+    // the approvals rule and the away rule, and its action makes the change when the policy
+    // lets it. The agent's log says only how many runs they made and what became of their
+    // proposals.
+    proofkin::inbox::actions::spawn(
+        &profile,
+        executor.clone().map(|e| e as Arc<dyn Executor>),
+        args.bridge.path(),
+        Arc::new(|line: &str| println!("{line}")),
+    );
     // Each morning, the Inbox's digest of what waits for the owner goes through the profile's
     // sign-off notices: by mail in full, in Teams only its counts.
     proofkin::inbox::digest::spawn(&profile, Arc::new(|line: &str| println!("{line}")));

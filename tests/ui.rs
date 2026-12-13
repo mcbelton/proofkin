@@ -32810,6 +32810,63 @@ fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_a
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2188: what the Inbox's handlers did with each request, under it in the Inbox panel, as
+/// GET /api/inbox/runs and GET /api/inbox/follows answer, the request still offering only its own
+/// four buttons and the panel's head counting the sign-offs and drafts that wait. Each follow
+/// says what its handler follows and until when, where it stands, its runs and looks, its next
+/// look and its deadline, or how it ended and what showed it; Extend… asks for more hours or runs
+/// inline (nothing to add is said and sends nothing), says "Extending…", keeps what was typed on
+/// a refusal, and shows the new bounds; Stop asks first, says "Stopping…", and shows it stopped.
+/// Each run says its handler, when it ran and how it ended, why, its model and calls, and what it
+/// dropped, folded; each proposal its action and where it stands, what it acts on, the policy it
+/// went by and why, its text, its exact change folded with its SHA-256, and its buttons. A
+/// practice draft's Grade… grades it good, with small edits to its text or wrong with a note, as
+/// the stand-in's practice answers are graded; a change waiting for the owner's sign-off is
+/// edited in its place (its sign-off disabled meanwhile), declined, or signed off by the SHA-256
+/// of exactly the change shown, its button saying so while it is made; a refusal says why and
+/// shows the change as it is now; a change made offers Undo, asking first, where its host allows,
+/// and says why not where it doesn't. Focus goes to how a proposal ended once its buttons go
+/// (tests/inbox_runs.test.cjs, run in node).
+#[test]
+fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_runs.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2188: Settings › Inbox › Inbox actions lists the owner's handlers as GET
+/// /api/inbox/actions answers, each with its kind, whether it is on, what it covers, its actions
+/// with their policies, when auto acts, its follow, instructions, skills, tools and budget, and
+/// Change…, Turn off (or on) and Remove (which asks first). Add a handler… opens a dialog with the
+/// skills and read-only MCP tools to pick as a stand-in topic's (from GET /api/standin's offer),
+/// each action to tick with its policy, approving at ask and acting on its own only in a
+/// connected repository named, which warns that an organization may require a human reviewer,
+/// and never while automatic approvals are forbidden (one already opted in keeps it); when auto
+/// acts; and a follow until a built-in condition or one of the owner's own, every so many minutes
+/// for so many hours and runs. It asks inline for what it needs, sends the handler with POST (or
+/// PUT, to change one), says "Saving…", shows a refusal under the field the agent names keeping
+/// what was typed, and once saved shows the agent's notice of approving on its own. A digital
+/// worker's agent has no Inbox, and the card says so (tests/inbox_actions.test.cjs, run in node).
+#[test]
+fn inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_actions.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1893: Connect a repository's last stage shows the fit report of
 /// `GET /api/repos/{folder}/fit` for the folder the clone stage found: a row each for Host,
 /// Tracker, CI, Merge rules and Workers, in order, with its status in words (Works fully, Works

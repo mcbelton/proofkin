@@ -60,6 +60,7 @@ const SETTINGS = [
   ["models", "Models and providers"],
   ["github", "GitHub and the tracker"],
   ["workiq", "Work IQ and notices"],
+  ["inbox", "Inbox"],
   ["standin", "Stand-in"],
   ["workers", "Digital workers and the factory"],
   ["access", "Remote access"],
@@ -409,6 +410,43 @@ export const SCREENS = [
       await open.click();
       await expect(page.locator("#inbox-repo-dialog")).toBeVisible();
       await expect(page.locator("#inbox-repo-channels .inbox-channel")).toHaveCount(1);
+    },
+  },
+  {
+    name: "Inbox: what the handlers did",
+    root: "#inbox-panel",
+    open: async (page, { plans }) => {
+      // Under the first request, its handler's follow and run (start.mjs writes them,
+      // seed.mjs's inboxFiles): the practice draft's grade form open on small edits, its text to
+      // edit, and the approval that waits for the sign-off, its edit form open.
+      await openTasks(page, plans);
+      const row = page.locator('#inbox-list [data-request="1a2b3c4d"]');
+      await expect(row.locator(".inbox-follow")).toHaveCount(1);
+      await expect(row.locator(".inbox-proposal")).toHaveCount(3);
+      await row.locator('[data-inbox-focus="7b8c9d0e-1-grade"]').click();
+      await row.locator("#inbox-p-7b8c9d0e-1-grade-small-edits").check();
+      await expect(row.locator("#inbox-p-7b8c9d0e-1-grade-text")).toBeVisible();
+      await row.locator('[data-inbox-focus="7b8c9d0e-2-edit"]').click();
+      await expect(row.locator("#inbox-p-7b8c9d0e-2-edit-text")).toBeVisible();
+      await row.locator(".inbox-handled").scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Inbox handler",
+    root: "#inbox-handler-dialog",
+    open: async (page) => {
+      // Settings › Inbox › Inbox actions: review's Change… opens its dialog, its pickers filled;
+      // approving gets acme/app's own policy, auto, which says an organization may require a
+      // human reviewer.
+      await openSettings(page, "inbox");
+      await expect(page.locator("#inbox-handlers .inbox-handler")).toHaveCount(2);
+      await page.locator('#inbox-handlers [data-handler="review"] [data-handler-change]').click();
+      await expect(page.locator("#inbox-handler-dialog")).toBeVisible();
+      await page.locator("#inbox-handler-action-approve-add").click();
+      const repo = page.locator("#inbox-handler-action-approve-repos .inbox-handler-repo").first();
+      await repo.locator("select").first().selectOption("github.com/acme/app");
+      await repo.locator("select").nth(1).selectOption("auto");
+      await expect(repo.locator(".inbox-handler-warn")).toBeVisible();
     },
   },
   {

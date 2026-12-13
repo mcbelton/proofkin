@@ -231,9 +231,23 @@ pub fn env_setting(name: &str) -> Option<String> {
 
 /// [`env_setting`] for values that may not be Unicode (paths).
 pub fn env_setting_os(name: &str) -> Option<OsString> {
+    env_setting_in(&process_env, name)
+}
+
+/// Reads an environment variable by its name: the process's own (see [`process_env`]), or
+/// another, as a test gives it.
+pub type Env = dyn Fn(&str) -> Option<OsString> + Send + Sync;
+
+/// The process's environment variable `name`.
+pub fn process_env(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+/// [`env_setting_os`], read in the environment `env`.
+pub fn env_setting_in(env: &Env, name: &str) -> Option<OsString> {
     [format!("PROOFKIN_{name}"), format!("P2PAGENTS_{name}")]
         .iter()
-        .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()))
+        .find_map(|var| env(var).filter(|v| !v.is_empty()))
 }
 
 pub const DEFAULT_GITHUB_HOST: &str = "github.com";
@@ -1587,6 +1601,12 @@ impl Profile {
     /// (`PROOFKIN_APPROVE_AUTO`, the managed settings files). Any one that forbids them
     /// does; one that can't be read does too.
     pub fn auto_approvals(&self) -> AutoPolicy {
+        self.auto_approvals_in(&process_env)
+    }
+
+    /// [`Profile::auto_approvals`], with the enterprise's settings read in the environment
+    /// `env`.
+    pub fn auto_approvals_in(&self, env: &Env) -> AutoPolicy {
         let mut sources = vec![(
             "this profile's setting".to_owned(),
             Ok(self.config.approve_auto),
@@ -1599,7 +1619,7 @@ impl Profile {
                 .map_err(|e| format!("{e:#}"));
             sources.push((source, value));
         }
-        sources.extend(crate::pulls::peer_approve::enterprise_auto_sources());
+        sources.extend(crate::pulls::peer_approve::enterprise_auto_sources_in(env));
         AutoPolicy::of(&sources)
     }
 

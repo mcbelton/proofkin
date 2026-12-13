@@ -213,6 +213,11 @@ pub fn request_json(request: &Request, full: bool) -> Value {
         "triage": request.triage.as_ref().map(|triage| triage_json(triage, request)),
         "graded": current_grade(request).map(grade_json),
         "grades": request.grades.iter().map(grade_json).collect::<Vec<_>>(),
+        "held": request.held.as_ref().map(|held| json!({
+            "handler": held.handler,
+            "at_ms": ms(held.at),
+            "why": held.why,
+        })),
     });
     if full {
         value["items"] = request.items.iter().map(item_json).collect();
@@ -372,6 +377,15 @@ where
         "request {}: {state} (revision {})\n",
         request.id, request.revision
     );
+    if let Some(held) = &request.held {
+        text.push_str(&format!(
+            "handed over to you {} by the follow of the handler {}: {}; triage it again to give \
+             it back to the handlers\n",
+            when(held.at, tz),
+            plain(&held.handler, 60),
+            plain(&held.why, LINE_CHARS)
+        ));
+    }
     text.push_str("asked:\n");
     for place in request.places() {
         text.push_str(&format!(

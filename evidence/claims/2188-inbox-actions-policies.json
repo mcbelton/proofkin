@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-POLICIES-EACH",
+      "area": "inbox",
+      "claim": "Each action an Inbox handler's model proposes goes by its policy in its repository at the time (#2188, src/inbox/actions/policies.rs), against fake actions with a fake model, Work IQ (Teams), gh and az. practice: its action drafts the exact change it would make (where it acts, its text), which waits for the owner's grade as places practice does (#1845): good, small edits with the text as edited (refused without it, unedited, or with another grade), or wrong with a note (refused with another grade); grading again replaces the grade, and nothing is made. ask: the exact change waits as a sign-off, as Chat's actions do (#1745, #1746); a sign-off naming any SHA-256 but the change's as it is now is refused and makes nothing; the owner may edit its text (not a title it doesn't have, and not to nothing), which changes its SHA-256 so a sign-off of the change as shown before is refused; signed off as it is now, exactly that change is made, once, as the owner's own (not automatic), and a second sign-off, an unknown run and an unknown proposal are refused; a declined change is never made. auto: the change is made at once, marked automatic, with a link to what it made. The agent's audit log keeps an InboxAct record of each change made, with the handler, request, run, proposal number, action, target, repository, policy, outcome and the change's SHA-256, never what it says.",
+      "tests": [
+        "lib::inbox::actions::policies::practice_drafts_for_a_grade_ask_waits_for_a_sign_off_and_auto_makes_the_exact_change"
+      ]
+    },
+    {
+      "id": "INBOX-POLICIES-OFF-UNCERTAIN",
+      "area": "inbox",
+      "claim": "off does nothing: a proposal whose action the owner turned off before Proofkin acted on it is kept as off, saying the action is off in its repository, and so is each proposal of a handler that is off, while their action drafts and makes nothing; a proposal of an action Proofkin can't take yet stays as it is. A change is kept as being made before it is made, and one the agent stopped making is kept, when the agent starts again, as of unknown outcome, saying to check it, with an InboxAct audit record; it can't be signed off again, and settling again finds nothing.",
+      "tests": [
+        "lib::inbox::actions::policies::off_does_nothing_and_a_change_the_agent_stopped_making_is_never_made_again"
+      ]
+    },
+    {
+      "id": "INBOX-POLICIES-APPROVE-OPT-IN",
+      "area": "inbox",
+      "claim": "Approving stays the owner's: a handler's approving given no policy asks everywhere, so its approvals wait for the owner's sign-off even while the owner is away and the handler acts always. It approves on its own only in a repository the owner opted in: there it is made, marked automatic, while in a repository not opted in it asks, on GitHub and on Azure Repos (a pull request read with Azure Boards, its repository's privacy read with the fake az); and a handlers.json edited by hand to approve on its own everywhere still asks outside the repositories opted in, saying which. A change that turns on approving on its own in a repository returns the notice, for the web UI and the CLI, that the handler now approves pull requests on its own in the owner's name there and that their organization may require a human reviewer, which an automatic approval isn't; a change that turns none on, or adding a handler that approves on its own nowhere, returns none, and opting one more repository in names that one alone.",
+      "tests": [
+        "lib::inbox::actions::policies::approving_asks_by_default_and_on_its_own_only_in_a_repository_the_owner_opted_in"
+      ]
+    },
+    {
+      "id": "INBOX-POLICIES-APPROVE-FORBIDDEN",
+      "area": "inbox",
+      "claim": "While automatic approvals are forbidden (#1128's policy, #1209), an Inbox handler's approving on its own asks the owner instead, saying what forbids it, by each setting that does: the profile's (proofkin share approve-auto forbidden), PROOFKIN_APPROVE_AUTO, a managed settings file that PROOFKIN_MANAGED_SETTINGS names, and a managed settings file that can't be read; the owner's own sign-off of such an approval still makes it. The settings are read again just before each approval: forbidden while the first approval of a run is being made, the next one in the same run asks. Once nothing forbids them, it approves on its own again.",
+      "tests": [
+        "lib::inbox::actions::policies::each_setting_that_forbids_automatic_approvals_makes_approving_ask_checked_before_each"
+      ]
+    },
+    {
+      "id": "INBOX-POLICIES-AWAY",
+      "area": "inbox",
+      "claim": "The away rule: an Inbox handler's auto acts on its own only while the owner is away, as the stand-in reads their Outlook automatic replies; while they aren't, each change it drafted asks instead, saying why. When the owner comes back while a change is being made, that change goes on and is made, and the next one asks. A handler set to act always makes its changes on its own whether the owner is away or not. Within the handler's limits: the Work IQ calls a change takes count on the handler's daily Work IQ budget first, and with none left today, it asks, saying its share is spent until midnight.",
+      "tests": [
+        "lib::inbox::actions::policies::auto_acts_only_while_the_owner_is_away_unless_always_and_a_change_under_way_goes_on"
+      ]
+    }
+  ]
+}

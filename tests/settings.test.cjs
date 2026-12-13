@@ -2,7 +2,7 @@
 // the main page, the Settings page and the dialogs its sections open load as the browser parses
 // ui/index.html, on a small fake page (tests/fake-page.cjs), with the page's own scripts: the
 // parts of ui/app.js these controls use (with app.js's own wiring of them), ui/standin.js,
-// ui/workers.js, ui/connect.js and ui/settings.js. The API is a fake that records each request,
+// ui/workers.js, ui/connect.js, ui/inbox.js and ui/settings.js. The API is a fake that records each request,
 // so a case sees the method, path and body each control sends, as the agent would get them.
 //
 //   node tests/settings.test.cjs <sections|routes|main>
@@ -245,6 +245,13 @@ answer("PUT /api/standin", (body) => {
 });
 answer("GET /api/profile/name", () => nameInfo);
 answer("PUT /api/profile/name", (body) => setName(body.name));
+// The Inbox's handlers (#2188): one of the owner's own kind.
+answer("GET /api/inbox/actions", {
+  handlers: [{ kind: "review", about: "Someone asks you to review a pull request", on: true, actions: { review: { policy: "practice" } }, auto: "away",
+    budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 }, about_shown: "Someone asks you to review a pull request" }],
+  actions: [{ action: "review", about: "comment on or review a pull request, in its threads", policy: "practice" }],
+  policies: ["off", "practice", "ask", "auto"], builtins: [], auto_approvals_forbidden_by: null,
+});
 const workers = { can_own: true, profile: "boss", owner: null, workers: [], signed_in: [{ provider: "copilot", account: "ada" }], folders: [] };
 answer("GET /api/workers", workers);
 answer("GET /api/workers?accounts=true", { ...workers, gh_accounts: [] });
@@ -360,8 +367,8 @@ run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge"
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
-for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings })", "test");
+for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "inbox.js", "settings.js"]) run(read(file), file);
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -388,7 +395,7 @@ async function loadAll() {
   S.renderMe();
   await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadMergeFreezeSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
     S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadOwnerName(), S.loadWorkers(), S.loadConnect(), S.loadTunnel(),
-    S.loadChatSettings()]);
+    S.loadChatSettings(), S.loadInboxHandlers()]);
   S.settingsRefresh();
 }
 
@@ -423,7 +430,7 @@ async function sectionsCases() {
   // Each section, in the order the issue lists them, with its heading and its link.
   const names = plain(S.SETTINGS_SECTIONS.map((s) => s.name));
   assert.deepEqual(names, ["This agent", "Peers and allowlist", "Shared folders and checks", "Models and providers",
-    "GitHub and the tracker", "Work IQ and notices", "Stand-in", "Digital workers and the factory", "Remote access",
+    "GitHub and the tracker", "Work IQ and notices", "Inbox", "Stand-in", "Digital workers and the factory", "Remote access",
     "Tools and MCP servers", "Data and retention"]);
   const links = document.querySelectorAll("#settings-nav a");
   assert.deepEqual(links.map((a) => a.textContent), names);
@@ -462,7 +469,7 @@ async function sectionsCases() {
     github: "Default for new repositories: ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     "repo-accounts": "2 accounts on 1 host · 2 repositories", "repo-trackers": "No trackers · 1 repository mapped",
     "fix-main-first": "On",
-    workiq: "Signed in · notices off", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
+    workiq: "Signed in · notices off", "inbox-actions": "1 handler: review", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
     "chat-context": "32,000 tokens (the default)",
   };

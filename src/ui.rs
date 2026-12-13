@@ -1746,6 +1746,8 @@ async fn start_inner(
     // The open P0 issues of the linked repositories, and the priority labels of the issues of
     // the plans that wait or run (#1879).
     fix_main::start(&shared);
+    // The plans the owner's Inbox handlers propose are drafted and started here.
+    inbox::serve_plans(&shared);
     chats::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
@@ -2617,6 +2619,38 @@ async fn start_inner(
             "/api/inbox/digest",
             get(inbox::get_digest).put(inbox::set_digest),
         )
+        .route(
+            "/api/inbox/actions",
+            get(inbox::list_handlers).post(inbox::add_handler),
+        )
+        .route(
+            "/api/inbox/actions/{kind}",
+            put(inbox::set_handler).delete(inbox::remove_handler),
+        )
+        .route("/api/inbox/runs", get(inbox::list_runs))
+        .route(
+            "/api/inbox/runs/{run}/proposals/{n}/grade",
+            post(inbox::grade_proposal),
+        )
+        .route(
+            "/api/inbox/runs/{run}/proposals/{n}/edit",
+            post(inbox::edit_proposal),
+        )
+        .route(
+            "/api/inbox/runs/{run}/proposals/{n}/sign-off",
+            post(inbox::sign_off),
+        )
+        .route(
+            "/api/inbox/runs/{run}/proposals/{n}/decline",
+            post(inbox::decline_proposal),
+        )
+        .route(
+            "/api/inbox/runs/{run}/proposals/{n}/undo",
+            post(inbox::undo),
+        )
+        .route("/api/inbox/follows", get(inbox::list_follows))
+        .route("/api/inbox/follows/{id}/stop", post(inbox::stop_follow))
+        .route("/api/inbox/follows/{id}/extend", post(inbox::extend_follow))
         .route(
             "/api/connect",
             get(connect::state)

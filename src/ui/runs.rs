@@ -580,6 +580,12 @@ pub(super) async fn audit(
                 crate::audit::AuditRecord::ChatMemory(memory) => {
                     Some(("conversation_text", memory.describe()))
                 }
+                crate::audit::AuditRecord::InboxRun(run) => {
+                    Some(("inbox_run_text", run.describe()))
+                }
+                crate::audit::AuditRecord::InboxAct(act) => {
+                    Some(("inbox_act_text", act.describe()))
+                }
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);

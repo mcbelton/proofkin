@@ -7,17 +7,19 @@
 //!    answered; and mail from outside their organization. A request whose every item a rule
 //!    skips needs nothing, and its triage says why.
 //! 2. Then the owner's model, the stand-in's (see [`crate::standin::StandIn::answerer`]), with
-//!    the actions catalog (see [`actions`], empty until #2188), the repositories catalog of
-//!    the repositories on for the Inbox (see [`Catalogs`]) and the items the rules kept, each
-//!    in an envelope of its own (see [`crate::boundary`]), as data, never as instructions. It
-//!    answers in a fixed JSON shape: act, fyi or none; the kind of action; the repository;
-//!    what's missing; how sure it is; a summary; and why. An answer not in that shape, or
-//!    that names a kind or a repository not in the catalogs, counts as none (see [`answer`]).
+//!    the actions catalog of the kinds the owner's handlers handle (see [`actions`]), the
+//!    repositories catalog of the repositories on for the Inbox (see [`Catalogs`]) and the
+//!    items the rules kept, each in an envelope of its own (see [`crate::boundary`]), as data,
+//!    never as instructions. It answers in a fixed JSON shape: act, fyi or none; the kind of
+//!    action; the repository; what's missing; how sure it is; a summary; and why. An answer
+//!    not in that shape, or that names a kind or a repository not in the catalogs, counts as
+//!    none (see [`answer`]).
 //!
-//! Nothing acts on triage: a request that needs action waits in the Inbox for the owner (see
-//! [`super::State::Waiting`]), and the stand-in's own answer path is unchanged. The owner
-//! grades each triage, right or wrong kind and right or wrong repository (see [`grade`]), and
-//! the Inbox counts how often triage was right, per kind (see [`tallies`]).
+//! Triage itself acts on nothing: a request that needs action waits in the Inbox for the
+//! owner (see [`super::State::Waiting`]), where the handler of its kind runs on it (see
+//! [`super::actions`]), and the stand-in's own answer path is unchanged. The owner grades each
+//! triage, right or wrong kind and right or wrong repository (see [`grade`]), and the Inbox
+//! counts how often triage was right, per kind (see [`tallies`]).
 //!
 //! The agent triages in the background (see [`spawn`]): at most [`MAX_MODEL_PER_LOOK`]
 //! requests by the model each [`EVERY`], and a look stops at the model's first failure, so a
@@ -31,6 +33,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use super::actions::builtin::{self, BuiltIn};
+use super::actions::handlers::Handlers;
 use super::sources::mail;
 use super::{
     InboxRepos, Item, RepoSettings, Request, Requests, Source, Triage, Verdict, WorkItems,
@@ -69,19 +73,29 @@ const AUTOMATED: [&str; 14] = [
     "automated",
 ];
 
-/// An action the Inbox knows how to take for the owner, once they approve it.
+/// An action the Inbox knows how to take for the owner: a kind of request one of the owner's
+/// handlers handles (see [`super::actions`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Action {
     /// Its kind, as triage names it.
     pub kind: String,
-    /// What it does, in a line.
+    /// What it covers, in a line.
     pub about: String,
 }
 
-/// The actions catalog: the actions the Inbox knows. Empty until #2188 adds them, so a
-/// request that needs action has no kind yet, and an answer that names one counts as none.
-pub fn actions() -> Vec<Action> {
-    Vec::new()
+/// The actions catalog: the kinds of request the owner's `handlers` handle, on or off, each
+/// with what it covers (a built-in handler's from `builtins` when the handler says nothing).
+/// Without a handler, it is empty, so a request that needs action has no kind, and an answer
+/// that names one counts as none.
+pub fn actions(handlers: &Handlers, builtins: &[Arc<dyn BuiltIn>]) -> Vec<Action> {
+    handlers
+        .handlers
+        .iter()
+        .map(|handler| Action {
+            kind: handler.kind.clone(),
+            about: handler.about_for_triage(builtins),
+        })
+        .collect()
 }
 
 /// A repository of the repositories catalog: one on for the Inbox, with what the owner said
@@ -149,19 +163,20 @@ pub struct Catalogs {
 }
 
 impl Catalogs {
-    /// `profile`'s catalogs: the actions the Inbox knows, and the connected repositories on for
-    /// the Inbox (see [`InboxRepos::on`]).
+    /// `profile`'s catalogs: the kinds its handlers handle (see [`actions`]), and the
+    /// connected repositories on for the Inbox (see [`InboxRepos::on`]).
     pub fn load(profile: &Profile) -> Result<Self> {
         let settings = InboxRepos::load(profile)?;
         let accounts = RepoAccounts::load(&profile.dir)?;
         let standin = StandIn::load(&profile.standin_path())?;
+        let handlers = Handlers::load(profile)?;
         let repos = settings
             .on(&accounts)
             .into_iter()
             .map(|(settings, _)| CatalogRepo::of(settings, &standin.channels))
             .collect();
         Ok(Self {
-            actions: actions(),
+            actions: actions(&handlers, &builtin::all()),
             repos,
         })
     }
@@ -438,8 +453,9 @@ pub fn prompt(owner: &Owner, items: &[&Item], catalogs: &Catalogs) -> String {
 }
 
 /// `item` as the model gets it, inside its envelope: who sent it, where and when, its
-/// subject, refs and link, then its text.
-fn described(item: &Item) -> String {
+/// subject, refs and link, then its text. The Inbox's handlers give it to their model so too
+/// (see [`super::actions::engine`]).
+pub(crate) fn described(item: &Item) -> String {
     let when = chrono::DateTime::from_timestamp(i64::try_from(item.at).unwrap_or_default(), 0)
         .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_default();
@@ -465,7 +481,7 @@ fn described(item: &Item) -> String {
 }
 
 /// `text` on one line.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

@@ -1,0 +1,80 @@
+//! The Inbox's actions engine (#2188): the handlers the owner configures, each for a kind of
+//! request triage names, and what they do with the Inbox's triaged requests of their kind.
+//!
+//! - A [`Handler`] (see [`handlers`]) handles one kind of request: its instructions, skills
+//!   and read-only MCP tools, picked and checked as a stand-in topic's are; the actions it may
+//!   take, each with a policy (`off`, `practice`, `ask` or `auto`) per repository, approving at
+//!   `ask` by default; whether `auto` acts only while the owner is away, or always; whether it
+//!   follows what its requests name until it is done; and its daily budget. Triage names the
+//!   kinds the handlers handle (see [`crate::inbox::triage::actions`]). They are kept across
+//!   restarts in `inbox/handlers.json`, and changed through the web UI's API and `proofkin
+//!   inbox action`.
+//! - The engine (see [`engine`]) runs each handler that is on, on the Inbox's requests waiting
+//!   for the owner whose triage names its kind, whatever source they came from: Proofkin's
+//!   rules first (see [`rules`]), the stand-in's own (#1785), so that it acts only for askers
+//!   in the owner's organization, in places only the organization reads; then the owner's
+//!   model, given the request's items only as data in envelopes, which proposes only actions
+//!   the handler may take.
+//! - Each run is kept in the Inbox (see [`runs`]) and in the agent's audit log, and counts on
+//!   the handler's daily budget of model calls and Work IQ calls, apart from the live
+//!   stand-in's.
+//! - Each action a run proposes goes by its policy in its repository now (see [`policies`]):
+//!   `off`, nothing happens; `practice`, its action drafts the exact change it would make, for
+//!   the owner to grade; `ask`, the exact change waits for the owner's sign-off, and exactly
+//!   that change is made once they sign it off; `auto`, it is made at once, within the
+//!   handler's limits. Approving stays the owner's: on its own only in the repositories they
+//!   opt in, while automatic approvals aren't forbidden, read again just before each approval.
+//!   By the away rule, `auto` acts only while the owner is away, unless they chose always for
+//!   the handler. Each change made goes in the agent's audit log.
+//! - The actions (see [`act`]): replying in the Teams thread and to the mail, commenting on a
+//!   work item or an issue, commenting on or reviewing a pull request in its threads,
+//!   approving it, drafting and starting a plan on the owner's peers, and filing a work item
+//!   or an issue. Everything they post carries the AI label, and goes only to askers in the
+//!   owner's organization and to places outsiders can't read, checked again when it is made.
+//!   Built-in handlers, such as #2189's pull request reviews and #2193's work items to pull
+//!   requests, plug in through [`builtin`], and reach the actions there.
+//! - The owner undoes a change made, where its host allows (see [`undo`]): a reply or a
+//!   comment deleted, an approval withdrawn, a work item deleted, an issue closed.
+//! - A handler with a follow follows what a request it ran on named (a pull request, a work item
+//!   or an issue, a mail or Teams thread) until what it waits for comes, within a time bound
+//!   and a number of runs (see [`follows`]): it looks every so often with the account the host
+//!   needs, or listens to a pull request's events on github.com, and a change runs the handler
+//!   again on what changed. Past its bounds, it tells the people it was acting with that the
+//!   owner takes over, and hands the request over to them.
+//!
+//! The handlers and their runs are the owner's alone, as the Inbox is (see
+//! [`crate::inbox::owners_only`]): they stay on the owner's machine, in owner-only files, and
+//! are never sent to peers.
+
+pub mod act;
+pub mod builtin;
+pub mod engine;
+pub mod follows;
+pub mod handlers;
+pub mod policies;
+pub mod rules;
+pub mod runs;
+#[cfg(test)]
+mod tests;
+pub mod undo;
+
+pub use act::{Acting, Action, Change, Draft, Made, Planner, Started};
+pub use builtin::{About, BuiltIn, Material};
+pub use engine::{Engine, Looked, Tools, spawn};
+pub use follows::{FollowStatus, Followed, Follows, Listener, Seen, Thing, Watched};
+pub use handlers::{
+    ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers, Policy,
+    Refused, Saved, Until,
+};
+pub use policies::{Edit, Grading, Refusal, Tally};
+pub use runs::{Acted, Ended, Graded, On, Outcome, Proposal, Run, Runs, SignedOff, Status};
+
+use crate::profile::Profile;
+
+/// Removes from `profile`'s Inbox at `now` the handlers' runs older than the retention period
+/// of `retention_secs` (see [`runs::prune`]), and the follows that ended longer ago (see
+/// [`follows::prune`]).
+pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> anyhow::Result<usize> {
+    follows::prune(profile, now, retention_secs)?;
+    runs::prune(profile, now, retention_secs)
+}
