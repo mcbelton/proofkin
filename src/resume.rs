@@ -1363,6 +1363,8 @@ impl Resumed {
             .filter(|id| step(id).is_some())
             .cloned()
             .collect();
+        // A paused plan doesn't merge either: it stays paused until its owner resumes it.
+        carried.paused.plan = holds.plan.clone();
         if lost.is_empty() {
             return carried;
         }
@@ -1653,6 +1655,30 @@ pub struct CarriedHold {
 }
 
 impl CarriedHolds {
+    /// What of it only its owner can release, and only in the web UI: each merge hold it
+    /// carries over but `merge=hold`'s (a run without the web UI takes those too), each step
+    /// hold and the plan's pause. None if nothing; a resume without the web UI refuses
+    /// otherwise, as it couldn't release them.
+    pub fn needs_web_ui(&self) -> Option<String> {
+        let paused = &self.paused;
+        let mut held: Vec<String> = paused
+            .merge_holds
+            .iter()
+            .filter(|(_, pause)| !pause.planned())
+            .map(|(step, pause)| format!("step {step}'s merge (held by {})", pause.by))
+            .collect();
+        held.extend(
+            paused
+                .steps
+                .iter()
+                .map(|(step, pause)| format!("step {step} (held by {})", pause.by)),
+        );
+        if let Some(pause) = &paused.plan {
+            held.push(format!("the plan (paused by {})", pause.by));
+        }
+        (!held.is_empty()).then(|| held.join(", "))
+    }
+
     fn hold(&mut self, kind: MergeHoldEvent, step: &str, pause: plan::Pause, why: Option<String>) {
         let held = match kind {
             MergeHoldEvent::StepHold => &mut self.paused.steps,
@@ -1770,10 +1796,15 @@ pub(crate) fn ready_with(
     let running = resumed.running_plan();
     let work = plan::work_context(profile, &running)?;
     let notices = plan::notices(profile, &running);
-    // A run whose record kept no holds (saved before #2454, or a schedule's run on an agent
-    // without its web UI) holds again the merge holds its audit log says it had.
+    // A run whose record kept no holds (saved before #2454) holds again the merge holds its
+    // audit log says it had: its own, and those of no run on its steps' pull requests.
     if resumed.earlier.holds.is_none() {
-        resumed.earlier.holds = plan::RunHolds::audited(&profile.audit_path(), id);
+        let pulls = resumed
+            .pulls
+            .iter()
+            .map(|(step, pull)| (step.clone(), pull.request.pull.url.clone()))
+            .collect();
+        resumed.earlier.holds = plan::RunHolds::audited(&profile.audit_path(), id, &pulls);
     }
     let carried = resumed.carried_holds();
     Ok(ReadyResume {
@@ -1933,7 +1964,7 @@ impl ReadyResume {
         run.workiq = ctx.work_log.records();
         resumed.mark(&mut run);
         run.automatic_resume = self.automatic;
-        run.holds = plan::RunHolds::of(&ctx.pauses.now());
+        run.holds = Some(plan::RunHolds::of(&ctx.pauses.now()));
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
             let tracked = t.finish(&run).await;
@@ -2362,8 +2393,8 @@ mod tests {
     /// Issue #2454: a resumed run holds again each merge hold and step hold of the run it
     /// resumes, of the steps it reuses (here `make`) or runs again, with the same who, from
     /// where and since when; what `merge=hold` held stays released there only for steps of its
-    /// plan. A record that kept no holds carries nothing by itself (see
-    /// [`plan::RunHolds::audited`] for what its audit log adds).
+    /// plan, and its plan stays paused. A record that kept no holds carries nothing by itself
+    /// (see [`plan::RunHolds::audited`] for what its audit log adds).
     #[test]
     fn a_resumed_run_carries_over_its_merge_and_step_holds_as_they_were() {
         let runs = tempfile::tempdir().unwrap();
@@ -2382,10 +2413,16 @@ mod tests {
             at: 1_765_000_050,
             from: None,
         };
+        let paused = plan::Pause {
+            by: "you".into(),
+            at: 1_765_000_200,
+            from: None,
+        };
         let holds = plan::RunHolds {
             merges: BTreeMap::from([("ship".into(), merge.clone())]),
             steps: BTreeMap::from([("ok".into(), step.clone()), ("make".into(), reused.clone())]),
             planned: ["ship".to_owned(), "gone".to_owned()].into(),
+            plan: Some(paused.clone()),
         };
         let resumed = held_resume(runs.path(), holds);
         assert_eq!(resumed.runs, ["ship", "ok"]);
@@ -2400,7 +2437,8 @@ mod tests {
             BTreeMap::from([("ok".into(), step.clone()), ("make".into(), reused.clone())])
         );
         assert_eq!(carried.paused.planned_holds, ["ship".to_owned()].into());
-        assert_eq!(carried.paused.plan, None);
+        // A paused plan doesn't merge either: it stays paused.
+        assert_eq!(carried.paused.plan, Some(paused));
         assert_eq!(
             carried.holds,
             [
@@ -2428,6 +2466,7 @@ mod tests {
         let pauses = plan::RunPauses::new(carried.paused.clone());
         assert_eq!(pauses.merge_hold("ship").unwrap().by, "you");
         assert!(pauses.holds("ok") && pauses.holds("make"));
+        assert!(pauses.now().plan.is_some());
 
         let mut legacy = RunRecord::load(runs.path(), "run-1").unwrap();
         legacy.holds = None;
@@ -2456,6 +2495,7 @@ mod tests {
             merges: BTreeMap::from([("gone".into(), gone)]),
             steps: BTreeMap::from([("ok".into(), step.clone())]),
             planned: Default::default(),
+            plan: None,
         };
         let carried = held_resume(runs.path(), holds).carried_holds();
         let why = "step gone's merge hold (the plan has no step gone) couldn't be carried over \
@@ -2473,6 +2513,51 @@ mod tests {
         assert!(
             pauses.release_merge("ship"),
             "a person releases it as any other"
+        );
+    }
+
+    /// Issue #2454: a resume without the web UI (`proofkin runs resume`, or an automatic one
+    /// on an agent without it) refuses to carry over a hold only the web UI releases: a merge
+    /// hold someone took, a step hold or the plan's pause, each said. `merge=hold`'s own
+    /// merge hold, which such a run takes too, doesn't stop it, and neither does nothing held.
+    #[test]
+    fn a_resume_without_the_web_ui_says_the_holds_only_it_releases() {
+        let pause = |by: &str| plan::Pause {
+            by: by.into(),
+            at: 1_765_000_000,
+            from: None,
+        };
+        let runs = tempfile::tempdir().unwrap();
+        let planned = plan::RunHolds {
+            merges: BTreeMap::from([("ship".into(), pause("you (merge=hold)"))]),
+            planned: ["ship".to_owned()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            held_resume(runs.path(), planned)
+                .carried_holds()
+                .needs_web_ui(),
+            None
+        );
+        let runs = tempfile::tempdir().unwrap();
+        let none = held_resume(runs.path(), plan::RunHolds::default());
+        assert_eq!(none.carried_holds().needs_web_ui(), None);
+        let runs = tempfile::tempdir().unwrap();
+        let held = plan::RunHolds {
+            merges: BTreeMap::from([("ship".into(), pause("you"))]),
+            steps: BTreeMap::from([("ok".into(), pause("lead"))]),
+            plan: Some(pause("you")),
+            ..Default::default()
+        };
+        assert_eq!(
+            held_resume(runs.path(), held)
+                .carried_holds()
+                .needs_web_ui(),
+            Some(
+                "step ship's merge (held by you), step ok (held by lead), the plan (paused by \
+                 you)"
+                    .into()
+            )
         );
     }
 

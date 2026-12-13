@@ -4881,6 +4881,196 @@ fn the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card() 
     );
 }
 
+/// Issue #2454, through the web API: a merge hold the owner takes while the plan runs is kept
+/// with the run when it stops, and the run that resumes it holds it; released there, the
+/// stopped resumed run keeps that it held nothing, so resuming it again holds nothing (no hold
+/// comes back from the audit log), and the boss merges once the pull request is ready.
+#[test]
+fn a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again() {
+    with_fake_gh(
+        "a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            // Not mergeable until the end: only the holds keep it from merging then.
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.save();
+            let text = [
+                "track: off",
+                "retro: off",
+                "impl @worker:app Signed work",
+                "ship after impl pr @worker:app update=off comments=off ci=off Ship it",
+            ]
+            .join(&char::from(10).to_string());
+            let states = BTreeMap::from([(
+                "impl".into(),
+                StepState::Done {
+                    peer: "worker".into(),
+                    output: "Signed work".into(),
+                    evidence: Some(f.signed_work.clone()),
+                    verified: true,
+                    patch: None,
+                    model: None,
+                    note: None,
+                },
+            )]);
+            let mut earlier = RunRecord::new(
+                "boss",
+                &f.boss.id().to_string(),
+                &text,
+                &Plan::parse(&text).unwrap(),
+                &states,
+                f.signed_work.finished_unix,
+            );
+            earlier.peer_ids = runs::peer_ids(&f.boss);
+            earlier.plan = Some(1953);
+            earlier.save(&profile.runs_dir()).unwrap();
+            let events = std::mem::replace(&mut f.boss_events, mpsc::unbounded_channel().1);
+            let page = ui::start(
+                f.boss.clone(),
+                events,
+                UiInfo {
+                    profile: profile.clone(),
+                    network: Network::Local,
+                    serving: false,
+                    access: Access::ReadOnly,
+                    workspace: profile.dir.clone(),
+                    providers: Vec::new(),
+                    accounts: Vec::new(),
+                    workers: None,
+                },
+                None,
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            let (url, token) = page.url.split_once("/#t=").unwrap();
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+            let http = reqwest::Client::builder()
+                .tls_backend_preconfigured(tls)
+                .no_proxy()
+                .build()
+                .unwrap();
+            let call = async |method: reqwest::Method, path: String| {
+                let response = http
+                    .request(method, format!("{url}{path}"))
+                    .bearer_auth(token)
+                    .header("content-type", "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.text().await.unwrap();
+                (status, body)
+            };
+            let post = async |path: String| {
+                let (status, body) = call(reqwest::Method::POST, path.clone()).await;
+                assert!(status.is_success(), "{path}: {status}: {body}");
+                serde_json::from_str::<Value>(&body).unwrap_or(Value::Null)
+            };
+            // Resumes run `run` (once its stop is saved): the new run's plan, ship's task
+            // and run.
+            let resume = async |run: &str| {
+                let path = format!("/api/runs/{run}/resume");
+                let started = timeout(TEST_WAIT, async {
+                    loop {
+                        let (status, body) = call(reqwest::Method::POST, path.clone()).await;
+                        if status.is_success() {
+                            return serde_json::from_str::<Value>(&body).unwrap();
+                        }
+                        assert_eq!(status, reqwest::StatusCode::CONFLICT, "{path}: {body}");
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the stopped run could be resumed");
+                (
+                    started["plan"].as_u64().unwrap(),
+                    started["steps"]["ship"].as_u64().unwrap(),
+                    started["run"].as_str().unwrap().to_owned(),
+                )
+            };
+            // Plan `plan`'s card for ship, once it has its pull request.
+            let card = async |plan: u64| {
+                timeout(TEST_WAIT, async {
+                    loop {
+                        let state = http
+                            .get(format!("{url}/api/state"))
+                            .bearer_auth(token)
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap()
+                            .text()
+                            .await
+                            .unwrap();
+                        let state: Value = serde_json::from_str(&state).unwrap();
+                        if let Some(card) = state["tasks"].as_array().unwrap().iter().find(|t| {
+                            t["plan"] == plan && t["step"] == "ship" && t["pull"].is_object()
+                        }) {
+                            return card.clone();
+                        }
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the resumed run's pull request step has its pull request")
+            };
+            let stop = async |task: u64| {
+                let (status, body) =
+                    call(reqwest::Method::DELETE, format!("/api/tasks/{task}")).await;
+                assert!(
+                    status.is_success(),
+                    "stopping task {task}: {status}: {body}"
+                );
+            };
+            let holds = |run: &str| {
+                RunRecord::load(&profile.runs_dir(), run)
+                    .unwrap()
+                    .holds
+                    .expect("the run kept its holds")
+            };
+            // Run B holds ship's merge from its card while it runs, then stops.
+            let (b_plan, b_ship, b_run) = resume(&earlier.id).await;
+            assert!(card(b_plan).await["paused"]["merge"].is_null());
+            post(format!("/api/plans/{b_plan}/steps/ship/hold")).await;
+            stop(b_ship).await;
+            let kept = holds(&b_run)
+                .merges
+                .remove("ship")
+                .expect("B kept its hold");
+            assert_eq!(kept.by, "you");
+            assert_eq!(kept.from, Some(proofkin::audit::MergeHoldFrom::WebUi));
+            // C, which resumes B, holds it; released on C's card, C stops holding nothing.
+            let (c_plan, c_ship, c_run) = resume(&b_run).await;
+            assert_eq!(card(c_plan).await["paused"]["merge"]["by"], "you");
+            post(format!("/api/plans/{c_plan}/steps/ship/release")).await;
+            stop(c_ship).await;
+            assert_eq!(holds(&c_run), proofkin::plan::RunHolds::default());
+            // D, which resumes C, holds nothing: ready, it merges.
+            let (d_plan, _, _) = resume(&c_run).await;
+            let d_card = card(d_plan).await;
+            assert!(d_card["paused"]["merge"].is_null(), "{d_card}");
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("the pull request's merge once ready", || {
+                !f.calls("MergeAttempt").is_empty()
+            })
+            .await;
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Why the boss leaves the merge of a pull request that changes `.proofkin/plan-conventions.md`
 /// to its owner (#1814, #2300).
 const PROOFKIN_LEFT: &str = "the boss left the merge to you: it changes .proofkin/, a change \

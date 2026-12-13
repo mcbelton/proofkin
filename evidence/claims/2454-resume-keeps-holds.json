@@ -18,7 +18,7 @@
     {
       "id": "RESUME-HOLDS-FROM-AUDIT",
       "area": "plans",
-      "claim": "A stopped run whose record kept no holds, because it was saved before #2454 or was a schedule's run on an agent without its web UI, carries over to the run that resumes it the merge holds its audit log says it had at its end: each hold of its steps that no release followed, with the same who, from where and since when, and what merge=hold held. Another run's holds and holds of every merge don't count. The boss doesn't merge such a pull request until a person releases the hold. Step holds weren't audited, so they don't carry over from such a run.",
+      "claim": "A stopped run whose record kept no holds, because it was saved before #2454, carries over to the run that resumes it the merge holds its audit log says it had at its end: each hold of its steps that no release followed, with the same who, from where and since when, and what merge=hold held. Holds and releases audited with no run (the web UI's, a lead's, proofkin pr's and the API's before #2454) count when they are of the pull request its receipt says for the step. Another run's holds, holds of another pull request, holds of every merge and holds a resume carried over don't count. The boss doesn't merge such a pull request until a person releases the hold. Step holds weren't audited, so they don't carry over from such a run.",
       "tests": [
         "lib::plan::controls::a_run_saved_without_its_holds_has_the_merge_holds_its_audit_log_says",
         "pull_updates::a_run_saved_without_its_holds_keeps_the_merge_hold_its_audit_log_says"

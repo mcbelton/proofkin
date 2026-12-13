@@ -77,6 +77,11 @@ impl Pause {
             from: None,
         }
     }
+
+    /// Whether the plan's own `merge=hold` took it, as a run without the web UI takes it too.
+    pub(crate) fn planned(&self) -> bool {
+        self.by == super::merges::PLANNED_HOLD
+    }
 }
 
 /// The holds a plan run had when it ended (#2454), kept with its record: the run that resumes
@@ -93,45 +98,66 @@ pub struct RunHolds {
     /// stay released.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub planned: BTreeSet<String>,
+    /// The whole plan's pause (see [`Paused::plan`]): a paused plan doesn't merge either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Pause>,
 }
 
 impl RunHolds {
-    /// What `paused` holds, or none if it holds no step and no merge.
-    pub fn of(paused: &Paused) -> Option<Self> {
-        let holds = Self {
+    /// What `paused` holds, kept even when that is nothing (`{}`): only a record saved before
+    /// #2454 has none, and only such a record falls back to [`RunHolds::audited`].
+    pub fn of(paused: &Paused) -> Self {
+        Self {
             merges: paused.merge_holds.clone(),
             steps: paused.steps.clone(),
             planned: paused.planned_holds.clone(),
-        };
-        (!holds.merges.is_empty() || !holds.steps.is_empty() || !holds.planned.is_empty())
-            .then_some(holds)
+            plan: paused.plan.clone(),
+        }
     }
 
     /// The merge holds run `run` had when it ended as the audit log at `audit` says them, for
-    /// a run whose record kept none: one saved before #2454, or a schedule's run on an agent
-    /// without its web UI. Each hold of one of its steps that no release followed, with its
-    /// who, from where and since when, and the steps `merge=hold` held. Step holds aren't
-    /// audited: none of them.
-    pub fn audited(audit: &std::path::Path, run: &str) -> Option<Self> {
+    /// a run whose record kept none (one saved before #2454). Each hold of one of its steps
+    /// that no release followed, with its who, from where and since when, and the steps
+    /// `merge=hold` held. A record of run `run` counts, and so does one of no run (the web
+    /// UI's, a lead's, `proofkin pr`'s or the API's before #2454) of a step whose pull request
+    /// `pulls` (step to URL, from the run's receipts) says. Holds a resume carried over
+    /// don't count, and step holds aren't audited: none of them.
+    pub fn audited(
+        audit: &std::path::Path,
+        run: &str,
+        pulls: &BTreeMap<String, String>,
+    ) -> Option<Self> {
         use std::io::BufRead;
 
         use crate::audit::{MergeHoldEvent, MergeHoldRecord};
 
+        let same_pull = |a: &str, b: &str| {
+            let url = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+            url(a) == url(b)
+        };
         let file = std::fs::File::open(audit).ok()?;
         let mut holds = Self::default();
         for line in std::io::BufReader::new(file)
             .lines()
             .map_while(std::result::Result::ok)
         {
-            if !line.contains("\"merge_hold\"") || !line.contains(run) {
+            if !line.contains("\"merge_hold\"") {
                 continue;
             }
             let Ok(record) = serde_json::from_str::<MergeHoldRecord>(&line) else {
                 continue;
             };
-            let (Some(step), true) = (record.step, record.run.as_deref() == Some(run)) else {
+            let Some(step) = record.step else {
                 continue;
             };
+            let ours = match (&record.run, &record.pull) {
+                (Some(of), _) => of == run,
+                (None, Some(pull)) => pulls.get(&step).is_some_and(|url| same_pull(url, pull)),
+                (None, None) => false,
+            };
+            if !ours || record.carried.is_some() {
+                continue;
+            }
             match record.merge_hold {
                 MergeHoldEvent::Hold => {
                     if record.by == super::merges::PLANNED_HOLD {
@@ -1271,18 +1297,21 @@ mod tests {
 
     /// Issue #2454: a run whose record kept no holds has the merge holds its audit log says
     /// it had at its end: each hold of its steps that no release followed, with its who, from
-    /// where and since when, and what `merge=hold` held, released or not. Another run's holds,
-    /// holds of every merge and the step holds a resume carried over (their resumes aren't
-    /// audited) don't count; a run the log says nothing of has none.
+    /// where and since when, and what `merge=hold` held, released or not. A hold or release of
+    /// no run counts when it is of a step's pull request, as the run's receipts say it (the web
+    /// UI and the lead tools audited them so before #2454). Another run's holds, those of no
+    /// run of another pull request or of none, holds of every merge and the holds a resume
+    /// carried over don't count; a run the log says nothing of has none.
     #[test]
     fn a_run_saved_without_its_holds_has_the_merge_holds_its_audit_log_says() {
-        use crate::audit::{AuditLog, HoldCarried, MergeHoldEvent, MergeHoldFrom};
+        use crate::audit::{AuditLog, HoldCarried, MergeHoldEvent, MergeHoldFrom, MergeHoldRecord};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let log = AuditLog::new(path.clone());
+        let pr = |n: u64| format!("https://github.com/acme/app/pull/{n}");
         let record = |ts_ms, merge_hold, by: &str, from, run: Option<&str>, step: Option<&str>| {
-            crate::audit::MergeHoldRecord {
+            MergeHoldRecord {
                 ts_ms,
                 merge_hold,
                 by: by.into(),
@@ -1293,93 +1322,67 @@ mod tests {
                 carried: None,
             }
         };
+        // As the web UI and the lead tools audited them before #2454: no run, the pull request.
+        let unrun =
+            |ts_ms, merge_hold, by: &str, from, step: &str, pull: Option<String>| MergeHoldRecord {
+                pull,
+                ..record(ts_ms, merge_hold, by, from, None, Some(step))
+            };
+        let carried = |ts_ms, merge_hold, step: &str| MergeHoldRecord {
+            carried: Some(HoldCarried {
+                run: "run-0".into(),
+                plan: Some(7),
+            }),
+            ..record(
+                ts_ms,
+                merge_hold,
+                "you",
+                Some(MergeHoldFrom::WebUi),
+                Some("run-1"),
+                Some(step),
+            )
+        };
         let (planned, web) = (
             super::super::merges::PLANNED_HOLD,
             Some(MergeHoldFrom::WebUi),
         );
         let lead = Some(MergeHoldFrom::Lead);
+        let (hold, release) = (MergeHoldEvent::Hold, MergeHoldEvent::Release);
         for held in [
-            record(
-                1_000,
-                MergeHoldEvent::Hold,
-                planned,
-                None,
-                Some("run-1"),
-                Some("ship"),
-            ),
-            record(
-                2_000,
-                MergeHoldEvent::Release,
-                "you",
-                web,
-                Some("run-1"),
-                Some("ship"),
-            ),
-            record(
-                3_000,
-                MergeHoldEvent::Hold,
-                "lead",
-                lead,
-                Some("run-1"),
-                Some("docs"),
-            ),
-            record(
+            record(1_000, hold, planned, None, Some("run-1"), Some("ship")),
+            unrun(2_000, release, "you", web, "ship", Some(pr(7))),
+            unrun(3_000, hold, "lead", lead, "docs", Some(pr(8))),
+            unrun(
                 4_000,
-                MergeHoldEvent::Hold,
+                hold,
                 "you",
                 web,
-                Some("run-1"),
-                Some("ship"),
+                "ship",
+                Some("https://github.com/Acme/app/pull/7/".into()),
             ),
-            record(
-                4_500,
-                MergeHoldEvent::Hold,
-                "you",
-                web,
-                Some("run-1"),
-                Some("gone"),
-            ),
-            record(
-                4_600,
-                MergeHoldEvent::Release,
-                "you",
-                web,
-                Some("run-1"),
-                Some("gone"),
-            ),
-            record(
-                5_000,
-                MergeHoldEvent::Hold,
-                "you",
-                web,
-                Some("run-10"),
-                Some("fix"),
-            ),
+            record(4_500, hold, "you", web, Some("run-1"), Some("gone")),
+            unrun(4_600, release, "you", web, "gone", Some(pr(9))),
+            record(5_000, hold, "you", web, Some("run-10"), Some("fix")),
+            unrun(5_100, hold, "you", web, "ship", Some(pr(70))),
+            unrun(5_200, hold, "you", web, "fix", None),
             record(6_000, MergeHoldEvent::Freeze, "you", web, None, None),
-            crate::audit::MergeHoldRecord {
-                carried: Some(HoldCarried {
-                    run: "run-0".into(),
-                    plan: Some(7),
-                }),
-                ..record(
-                    7_000,
-                    MergeHoldEvent::StepHold,
-                    "you",
-                    web,
-                    Some("run-1"),
-                    Some("ok"),
-                )
-            },
+            carried(7_000, MergeHoldEvent::StepHold, "ok"),
+            carried(8_000, hold, "fix"),
         ] {
             log.record_merge_hold(&held);
         }
+        let pulls = BTreeMap::from([
+            ("ship".to_owned(), pr(7)),
+            ("docs".to_owned(), pr(8)),
+            ("gone".to_owned(), pr(9)),
+        ]);
         let pause = |by: &str, at, from| Pause {
             by: by.into(),
             at,
             from,
         };
         assert_eq!(
-            RunHolds::audited(&path, "run-1"),
+            RunHolds::audited(&path, "run-1", &pulls),
             Some(RunHolds {
                 merges: BTreeMap::from([
                     ("docs".into(), pause("lead", 3, lead)),
@@ -1387,11 +1390,12 @@ mod tests {
                 ]),
                 steps: BTreeMap::new(),
                 planned: ["ship".to_owned()].into(),
+                plan: None,
             })
         );
-        assert_eq!(RunHolds::audited(&path, "run-2"), None);
+        assert_eq!(RunHolds::audited(&path, "run-2", &BTreeMap::new()), None);
         assert_eq!(
-            RunHolds::audited(&dir.path().join("none.jsonl"), "run-1"),
+            RunHolds::audited(&dir.path().join("none.jsonl"), "run-1", &pulls),
             None
         );
     }

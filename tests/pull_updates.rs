@@ -2460,32 +2460,45 @@ impl StoppedPull<'_> {
     }
 
     /// Writes the merge holds of `holds` to the audit log as the web UI audited them for the
-    /// stopped run, each after a hold of it there that was released and another run's hold of
-    /// its step, which don't count: what a run saved before #2454 left of its holds.
+    /// stopped run before #2454, with no run and the step's pull request, each after a hold of
+    /// it there that was released, and another run's hold of its step and a hold of another
+    /// pull request, which don't count: what a run saved before #2454 left of its holds.
     fn audit_holds(&self, holds: &proofkin::plan::RunHolds) {
         use proofkin::audit::{AuditLog, MergeHoldEvent, MergeHoldRecord};
 
+        const PULL: &str = "https://github.com/acme/app/pull/7";
         let log = AuditLog::new(self.profile.audit_path());
-        let record =
-            |merge_hold, run: &str, step: &str, pause: &proofkin::plan::Pause| MergeHoldRecord {
-                ts_ms: pause.at * 1000 + 500,
-                merge_hold,
-                by: pause.by.clone(),
-                from: pause.from,
-                run: Some(run.into()),
-                step: Some(step.into()),
-                pull: None,
-                carried: None,
-            };
+        let record = |merge_hold,
+                      run: Option<&str>,
+                      pull: &str,
+                      step: &str,
+                      pause: &proofkin::plan::Pause| MergeHoldRecord {
+            ts_ms: pause.at * 1000 + 500,
+            merge_hold,
+            by: pause.by.clone(),
+            from: pause.from,
+            run: run.map(Into::into),
+            step: Some(step.into()),
+            pull: Some(pull.into()),
+            carried: None,
+        };
         for (step, pause) in &holds.merges {
             let earlier = proofkin::plan::Pause {
                 at: pause.at - 60,
                 ..pause.clone()
             };
-            log.record_merge_hold(&record(MergeHoldEvent::Hold, RUN, step, &earlier));
-            log.record_merge_hold(&record(MergeHoldEvent::Release, RUN, step, &earlier));
-            log.record_merge_hold(&record(MergeHoldEvent::Hold, "other-run", step, &earlier));
-            log.record_merge_hold(&record(MergeHoldEvent::Hold, RUN, step, pause));
+            let other = "https://github.com/acme/app/pull/8";
+            log.record_merge_hold(&record(MergeHoldEvent::Hold, None, PULL, step, &earlier));
+            log.record_merge_hold(&record(MergeHoldEvent::Release, None, PULL, step, &earlier));
+            log.record_merge_hold(&record(
+                MergeHoldEvent::Hold,
+                Some("other-run"),
+                PULL,
+                step,
+                &earlier,
+            ));
+            log.record_merge_hold(&record(MergeHoldEvent::Hold, None, other, step, &earlier));
+            log.record_merge_hold(&record(MergeHoldEvent::Hold, None, PULL, step, pause));
         }
     }
 

@@ -143,8 +143,9 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_watch: bool,
     /// Its merge holds and step holds when it ended (#2454), which the run that resumes it
-    /// holds again. Local only, as [`RunRecord::plan`] is. None for a run that held nothing,
-    /// one saved before #2454, and a team run.
+    /// holds again, and its plan's pause. Local only, as [`RunRecord::plan`] is. Kept (`{}`)
+    /// when it held nothing; none only for a run saved before #2454 (see
+    /// [`crate::plan::RunHolds::audited`]) and a team run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds: Option<crate::plan::RunHolds>,
 }

@@ -256,11 +256,17 @@ the automatic resume after a member stopped (hibernation, an upgrade, a lost con
   request step now), each pull request step the new run runs holds its merge itself, and its
   hold says why: `step <id>'s merge hold (the plan has no step <id>) couldn't be carried over
   from run <old id>`. Release it as any merge hold.
-- A run whose record kept no holds (saved before #2454, or a schedule's run on an agent without
-  its web UI) carries the merge holds the audit log says it had at its end, each with its who,
-  from where and since when. Its step holds weren't audited, so they don't carry over: pause
-  those steps again on the new run's cards. A lead's hold that carried over isn't released by
-  its review round: release it yourself.
+- A paused plan stays paused on the new run: it doesn't go on or merge until you resume it.
+- A run saved before #2454 kept no holds with its record. It carries the merge holds the audit
+  log says it had at its end, each with its who, from where and since when: its own, and those
+  the web UI, a lead or `proofkin pr` audited without a run for its step's pull request. Its
+  step holds weren't audited, so they don't carry over: pause those steps again on the new
+  run's cards. A lead's hold that carried over isn't released by its review round: release it
+  yourself.
+- `proofkin runs resume`, and an automatic resume on an agent without its web UI, can't
+  release a hold. They refuse a run that would carry a merge hold someone took, a step hold or
+  the plan's pause, naming each: `run <id> was not resumed: it would hold step ship's merge
+  (held by you), which only the web UI releases`. Resume it in the web UI.
 
 ### A pull request that merged just before its peer stopped
 

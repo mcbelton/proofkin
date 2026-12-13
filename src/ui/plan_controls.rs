@@ -187,20 +187,13 @@ pub(super) fn hold_merge_from(
         .steps
         .get(step)
         .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
-    let (pull_request, ended, run, pull) = shared
+    let (pull_request, ended, pull) = shared
         .tasks
         .lock()
         .unwrap()
         .iter()
         .find(|t| t.id == task)
-        .map(|t| {
-            (
-                t.pull_request,
-                t.finished_ms.is_some(),
-                t.run.clone(),
-                t.pull.clone(),
-            )
-        })
+        .map(|t| (t.pull_request, t.finished_ms.is_some(), t.pull.clone()))
         .unwrap_or_default();
     if !pull_request {
         return Err(bad_request(format!(
@@ -240,7 +233,9 @@ pub(super) fn hold_merge_from(
             merge_hold: event,
             by: by.to_owned(),
             from,
-            run,
+            // The running plan's run (the step's task has it only once the run is saved), so
+            // a resume of it knows its holds and releases (#2454).
+            run: Some(control.run.clone()),
             step: Some(step.to_owned()),
             pull: pull.map(|pull| pull.url),
             carried: None,

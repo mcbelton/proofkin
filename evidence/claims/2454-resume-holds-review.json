@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-HOLD-RELEASE-STAYS",
+      "area": "plans",
+      "claim": "A run keeps its holds with its record even when it held nothing, and the web UI audits holds and releases with the running plan's run (#2454). A merge hold taken from a card while the plan runs is kept when the run stops, and the run that resumes it holds it. Released in that resumed run, the hold stays released when the run is resumed again: no hold comes back from the audit log, and the boss merges once the pull request is ready.",
+      "tests": [
+        "pull_reviews::a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again"
+      ]
+    },
+    {
+      "id": "RESUME-KEEPS-PLAN-PAUSE",
+      "area": "plans",
+      "claim": "A run that resumes a stopped one whose plan was paused starts with its plan paused too (#2454): a paused plan doesn't go on or merge until its owner resumes it.",
+      "tests": [
+        "lib::resume::a_resumed_run_carries_over_its_merge_and_step_holds_as_they_were"
+      ]
+    },
+    {
+      "id": "RESUME-NO-WEB-UI-REFUSES-HOLDS",
+      "area": "plans",
+      "claim": "A resume without the web UI (proofkin runs resume, or an automatic resume on an agent without its web UI) refuses a run that would carry over holds only the web UI releases: a merge hold someone took, a step hold or the plan's pause. It names each one and points to the web UI. merge=hold's own merge hold, which such a run takes too, doesn't stop it.",
+      "tests": [
+        "lib::resume::a_resume_without_the_web_ui_says_the_holds_only_it_releases"
+      ]
+    }
+  ]
+}

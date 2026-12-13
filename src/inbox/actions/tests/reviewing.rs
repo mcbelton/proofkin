@@ -158,6 +158,7 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         plan: Some(6 + n as u64),
         resumes_plan: None,
         by_watch: false,
+        holds: None,
     };
     record.save(&alice.profile.runs_dir()).unwrap();
 }

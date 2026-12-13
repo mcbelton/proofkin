@@ -228,6 +228,16 @@ pub(super) fn start_resumed(
         }
     }
     carried.report(&s.agent, &s.info.profile, &resumed.earlier, &run);
+    if let Some(pause) = &carried.paused.plan {
+        s.system(
+            "task",
+            format!(
+                "Plan paused by {}, carried over from run {earlier}: it doesn't go on or merge \
+                 until you resume it",
+                pause.by
+            ),
+        );
+    }
     let repos = project_repos(s, &resumed.plan);
     let peers = s.agent.peers();
     // The images of the plan it resumes, and of its steps that run again, go with it (#1401).
@@ -1447,8 +1457,8 @@ async fn run_plan_here(
     run.peer_ids = crate::runs::peer_ids(&shared.agent);
     run.workiq = ctx.work_log.records();
     run.by_watch = by_watch;
-    // The run that resumes it holds what it held (#2454).
-    run.holds = crate::plan::RunHolds::of(&pauses.now());
+    // The run that resumes it holds what it held (#2454); kept even when that is nothing.
+    run.holds = Some(crate::plan::RunHolds::of(&pauses.now()));
     match (&resuming, &earlier) {
         (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),
         (Some(r), None) => run.resumes = Some(r.run.clone()),

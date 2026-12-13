@@ -220,6 +220,8 @@ impl ReadyRun {
         run.id = run_id;
         run.peer_ids = crate::runs::peer_ids(agent);
         run.workiq = ctx.work_log.records();
+        // Kept even when nothing is held, so its resume doesn't fall back to the audit log.
+        run.holds = Some(super::RunHolds::of(&ctx.pauses.now()));
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
             let tracked = t.finish(&run).await;
