@@ -875,7 +875,8 @@ async function loadRuns() {
 // The Performance view (#2267): where the plan runs' time and premium requests went, from the
 // ledger the boss keeps of each run as it goes, as GET /api/runs/stats answers it (what
 // `proofkin runs stats --json` prints). Each run: its time by what it went to and its premium
-// requests by step, largest first, its totals, and its bottleneck flags, each with its evidence
+// requests by step, largest first, its totals, where its models spent their time as its members
+// timed each attempt (#2470), and its bottleneck flags, each with its evidence
 // and the plan change it suggests. Then the tasks per day and per member. Its filters are the
 // command's --since and --plan; the page infers none of it. The filter the shown answer is of
 // (`filter`), the tab open, the answer shown, the request whose answer it shows (a later one,
@@ -892,7 +893,12 @@ const RUN_STATS_FLAGS = {
   placed_often: "Placed over and over", many_cancellations: "Many cancellations", model_time_cap: "Model time cap",
   suite_in_round: "Test suite in a round", member_wait: "Waited for its member", slot_waits: "Long waits for slots",
   slow_check: "Slow check", docs_on_costly_model: "Docs on a costly model",
+  shell_tests: "Tests in the model's shell", loaded_machine: "Loaded machine", rate_limits: "Rate limits",
 };
+/** Each kind of tool call and class of shell command an attempt's time is split by
+ * (src/llm/timing.rs), in the command's words. */
+const RUN_STATS_TOOL_KINDS = { shell: "Shell", read: "Reads and searches", edit: "Edits", mcp: "MCP tools", other: "Other tools" };
+const RUN_STATS_SHELL_CLASSES = { build: "build", test: "test", git: "git", other: "other" };
 
 /** Opens Run performance from `opener` (focus goes back to it as it closes), with the filter
  * its shown answer is of, and asks for that answer again. */
@@ -1069,7 +1075,65 @@ function runStatsRunNode(run, i) {
     el("p", { class: "task-meta" }, ...meta),
     el("p", { class: "small run-stats-totals" }, runStatsTotals(run.totals ?? {})),
     el("div", { class: "run-stats-split" }, runStatsTime(run), runStatsPremium(run)),
+    runStatsTiming(run.timing),
     runStatsFlags(run.bottlenecks ?? []));
+}
+
+/** Where a run's models spent their time, as its members timed each attempt (#2470): its tool
+ * calls by kind with the shell's by class, its model turns, its machines' load and its checks'
+ * builds apart from their runs. Null for a run whose members timed no attempt. */
+function runStatsTiming(timing) {
+  if (!timing) return null;
+  const kinds = timing.kinds ?? [];
+  const shell = timing.shell ?? [];
+  const lines = [];
+  const p = timing.provider;
+  if (p) {
+    const said = [`${nOf(p.turns, "model turn")} for ${spanText(p.ms)}`];
+    if (p.first_token_ms) said.push(`${spanText(p.first_token_ms)} to their first tokens`);
+    if (p.retries) said.push(p.retries === 1 ? "1 retry" : `${p.retries} retries`);
+    if (p.rate_limit_wait_ms) said.push(`${spanText(p.rate_limit_wait_ms)} waiting on rate limits`);
+    lines.push(el("p", { class: "small" }, said.join(", ")));
+  }
+  const load = timing.load;
+  if (load) {
+    const said = [];
+    if (load.cpu_avg != null) {
+      let cpu = `processor ${load.cpu_avg}% on average`;
+      if (load.cpu_peak != null) cpu += `, ${load.cpu_peak}% at the most`;
+      if (load.cpu_busy_percent != null) cpu += `, ${load.cpu_busy_percent}% of the time at or above 90%`;
+      said.push(cpu);
+    }
+    if (load.memory_available_avg != null) {
+      let memory = `memory available ${machineGib(load.memory_available_avg)} on average`;
+      if (load.memory_available_min != null) memory += `, ${machineGib(load.memory_available_min)} at the least`;
+      said.push(memory);
+    }
+    if (load.other_tasks_avg != null) said.push(`other tasks ${load.other_tasks_avg} on average, ${load.other_tasks_peak} at the most`);
+    if (said.length) lines.push(el("p", { class: "small" }, `Load (${nOf(load.samples, "sample")}): ${said.join("; ")}`));
+  }
+  for (const check of timing.checks ?? []) {
+    const parts = [];
+    if (check.build_ms != null) parts.push(`build ${spanText(check.build_ms)}`);
+    if (check.run_ms != null) parts.push(`run ${spanText(check.run_ms)}`);
+    lines.push(el("p", { class: "small" }, "Check ", el("span", { class: "mono whole-word", text: check.check }),
+      `: ${spanText(check.ms)} in ${nOf(check.runs, "run")}${parts.length ? ` (${parts.join(", ")})` : ""}`));
+  }
+  const row = (name, calls, ms) => el("tr", {},
+    el("th", { scope: "row", text: name }),
+    el("td", { class: "num", text: String(calls) }),
+    el("td", { class: "num", text: spanText(ms) }));
+  const table = kinds.length ? el("table", { class: "run-stats-table" },
+    el("caption", { text: "Tool calls by kind, the longest first, the shell's by class under it" }),
+    el("thead", {}, el("tr", {},
+      el("th", { scope: "col", text: "Kind" }), el("th", { scope: "col", class: "num", text: "Calls" }),
+      el("th", { scope: "col", class: "num", text: "Time" }))),
+    el("tbody", {}, ...kinds.flatMap((k) => [row(RUN_STATS_TOOL_KINDS[k.kind] ?? runStatsWords(k.kind), k.calls, k.ms),
+      ...(k.kind === "shell" ? shell.map((c) => row(`Shell: ${RUN_STATS_SHELL_CLASSES[c.class] ?? c.class}`, c.calls, c.ms)) : [])])))
+    : el("p", { class: "muted small", text: "Tool calls: none timed." });
+  return el("div", { class: "run-stats-timing" },
+    el("h4", { text: `Inside its models (${nOf(timing.attempts, "attempt")} timed): ${spanText(timing.model_ms)} of model time` }),
+    table, ...lines);
 }
 
 /** A run's totals in words, as the command says them: its tasks, those done and cancelled, its
@@ -1180,6 +1244,22 @@ function runStatsFact(key, value) {
     case "times": return ["Threshold", [`more than ${value} times its median`]];
     case "margin_ms": return ["And over its median by", [`at least ${spanText(value)}`]];
     case "needs_runs": return ["A median needs", [nOf(value, "earlier run")]];
+    case "test_ms": return ["Tests in its shell", [spanText(value)]];
+    case "model_ms": return ["Model time", [spanText(value)]];
+    case "share_percent": return ["Share", [`${value}%`]];
+    case "at_least_percent": return ["Threshold", [`at least ${value}%`]];
+    case "busy_cpu": return ["Busy at", [`${value}% processor or more`]];
+    case "busy_samples": return ["Busy samples", [String(value)]];
+    case "samples": return ["Samples, one every 30 s", [String(value)]];
+    case "at_least_samples": return ["Needs", [nOf(value, "sample")]];
+    case "cpu_avg": return ["Processor on average", [value == null ? "not reported" : `${value}%`]];
+    case "cpu_peak": return ["Processor at the most", [value == null ? "not reported" : `${value}%`]];
+    case "other_tasks_peak": return ["Other tasks at the most", [String(value)]];
+    case "waited_ms": return ["Waited in all", [spanText(value)]];
+    case "retries": return ["Retries", [String(value)]];
+    case "waits": return ["Waits, the longest first", (value ?? []).flatMap((w, i) => [i ? ", " : "",
+      ...wholeWords(`step ${w.step} on `), peerNameNode(w.member, { class: "whole-word" }), ` (${spanText(w.ms)})`])
+      .filter((part) => part !== "")];
     default: break;
   }
   const what = runStatsWords(key.replace(/_ms$/, ""));

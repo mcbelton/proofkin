@@ -511,6 +511,7 @@ impl ReleasePeer {
             round: None,
             model_refused: None,
             quota: None,
+            timing: None,
         })
         .await;
     }
@@ -3764,9 +3765,29 @@ async fn another_persons_peer_gets_least_privilege_and_full_access_only_by_expli
     agent.shutdown().await;
 }
 
+/// #2470: the Performance view's run card shows where its models spent their time, as
+/// `runs[].timing` gives it: a table of its tool calls by kind with the shell's classes under the
+/// shell, its model turns, its machines' load and each check's build apart from its run, and
+/// nothing for a run whose members timed no attempt (tests/run_stats_timing.test.cjs).
+#[test]
+fn the_performance_view_shows_where_each_runs_models_spent_their_time() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("run_stats_timing.test.cjs"))
+        .output()
+        .expect("node must be installed to run the run stats timing tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #2267: `GET /api/runs/stats` answers what `proofkin runs stats --json` prints, with
 /// the same filters and field names, read from the boss's runs folder: each run's time by part,
-/// largest first, its premium requests by step, its totals and its bottleneck flags (with
+/// largest first, its premium requests by step, its totals, its attempts' time per tool kind and
+/// per shell command class (#2470) and its bottleneck flags (with
 /// their evidence and fixes), the tasks per day and per member, the runs without a ledger
 /// counted and a malformed ledger noted. The command prints the flags in words too. It has the
 /// access the Runs view's other data has: none without the page's token. A filter that isn't a
@@ -3775,8 +3796,10 @@ async fn another_persons_peer_gets_least_privilege_and_full_access_only_by_expli
 async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access() {
     use std::collections::BTreeMap;
 
+    use proofkin::llm::timing::{ShellClass, ToolKind, Total};
     use proofkin::run_ledger::{
-        Event, EventKind, Execution, Reason, RunLedger, Split, StepLedger, TaskEnd, Usage,
+        Attempt, Event, EventKind, Execution, Reason, RunLedger, Split, StepLedger, TaskEnd,
+        Timing, Usage,
     };
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("profiles");
@@ -3784,8 +3807,9 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
     let now = u64::try_from(Utc::now().timestamp_millis()).unwrap();
     let (minute, hour): (u64, u64) = (60_000, 3_600_000);
     // A run of plan 12 and one of plan 13, each with a task on w1: 20 minutes waiting for a
-    // slot, 50 for its model and 10 for its check, for 15 premium requests. Plan 12's owner
-    // paused its step 3 times, which cancelled its tasks.
+    // slot, 50 for its model and 10 for its check, for 15 premium requests. Its model's one
+    // attempt, as w1 timed it (#2470), ran shell commands for 6 minutes (tests 2, builds 4)
+    // and edits for 1. Plan 12's owner paused its step 3 times, which cancelled its tasks.
     let kept = |id: &str, plan: u64, paused: u64| {
         let checks = BTreeMap::from([("test".to_owned(), 10 * minute)]);
         let worked = Split {
@@ -3795,6 +3819,19 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
             checks: checks.clone(),
             ..Split::default()
         };
+        let total = |calls, ms| Total { calls, ms };
+        let timing = Timing {
+            model_ms: 50 * minute,
+            kinds: BTreeMap::from([
+                (ToolKind::Shell, total(5, 6 * minute)),
+                (ToolKind::Edit, total(9, minute)),
+            ]),
+            shell: BTreeMap::from([
+                (ShellClass::Build, total(2, 4 * minute)),
+                (ShellClass::Test, total(3, 2 * minute)),
+            ]),
+            ..Timing::default()
+        };
         let task = Execution {
             run: id.into(),
             task: Some(1),
@@ -3802,6 +3839,11 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
             placed_unix_ms: now - hour,
             end: Some(TaskEnd::Finished),
             split: worked,
+            attempts: vec![Attempt {
+                n: 1,
+                timing: Some(timing),
+                ..Attempt::default()
+            }],
             usage: Some(Usage {
                 premium_requests: Some(15.0),
                 ..Usage::default()
@@ -3886,11 +3928,25 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
     let premium = json!([{ "step": "build", "premium_requests": 15.0 }]);
     assert_eq!(run["premium_requests_by_step"], premium);
     let totals = json!({
-        "wall_ms": 80 * minute, "tasks": 1, "done": 1, "cancelled": 0, "attempts": 0,
+        "wall_ms": 80 * minute, "tasks": 1, "done": 1, "cancelled": 0, "attempts": 1,
         "rounds": 0, "moves": 0, "refusals": 0, "premium_requests": 15.0,
         "input_tokens": null, "output_tokens": null, "cost_usd": null,
     });
     assert_eq!(run["totals"], totals);
+    // Its attempts' time per tool kind and per shell command class, the longest first.
+    let timing = json!({
+        "attempts": 1, "model_ms": 50 * minute,
+        "kinds": [
+            { "kind": "shell", "calls": 5, "ms": 6 * minute },
+            { "kind": "edit", "calls": 9, "ms": minute },
+        ],
+        "shell": [
+            { "class": "build", "calls": 2, "ms": 4 * minute },
+            { "class": "test", "calls": 3, "ms": 2 * minute },
+        ],
+        "provider": null, "load": null, "checks": [],
+    });
+    assert_eq!(run["timing"], timing);
     let bottlenecks = json!([{
         "flag": "many_cancellations", "cancellations": 3, "by_timeout": 0, "by_pause": 3,
         "steps": ["build"], "at_least": 3,
@@ -3946,6 +4002,9 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
         bottlenecks[0]["fix"].as_str().unwrap()
     );
     assert!(text.contains(&flagged), "{text}");
+    let inside = "\n  Inside its models (1 attempt timed): 50 min of model time\n    Tool calls: \
+                  shell 6 min in 5 calls (build 4 min, test 2 min); edits 1 min in 9 calls\n";
+    assert!(text.contains(inside), "{text}");
     let out = cli(&["--since", "7"]);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(

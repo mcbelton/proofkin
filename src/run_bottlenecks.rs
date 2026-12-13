@@ -32,6 +32,17 @@
 //! 8. `docs_on_costly_model`: a step that changed only documentation on the run's most
 //!    expensive model: the one whose tasks report the most premium requests per attempt, more
 //!    than [`COSTLY_PER_ATTEMPT`].
+//!
+//! From where each attempt's model spent its time, as its member timed it (#2470; none from a
+//! member too old to time it):
+//!
+//! 9. `shell_tests`: a step whose models ran tests in their shell for at least
+//!    [`SHELL_TESTS_PERCENT`]% of their model time, and at least [`SHELL_TESTS_AT_LEAST_MS`].
+//! 10. `loaded_machine`: a member whose machine's processor was at or above
+//!     [`BUSY_CPU`]% in at least [`LOADED_PERCENT`]% of the samples taken while the run's models
+//!     ran there, of at least [`LOADED_AT_LEAST_SAMPLES`].
+//! 11. `rate_limits`: the run's model turns waited on their providers' rate limits for at least
+//!     [`RATE_LIMIT_AT_LEAST_MS`] in all.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -41,9 +52,10 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::evidence::MAX_ATTEMPTS;
+use crate::llm::timing::{BUSY_CPU, LOAD_EVERY, ShellClass};
 use crate::retro::{AttemptEnd, RoundKind};
 use crate::run_ledger::{
-    Attempt, EventKind, Execution, Reason, RunLedger, StepKind, StepLedger, TaskEnd,
+    Attempt, EventKind, Execution, Reason, RunLedger, StepKind, StepLedger, TaskEnd, Timing,
 };
 
 const MINUTE_MS: u64 = 60_000;
@@ -82,6 +94,18 @@ pub const MEDIAN_LOOKBACK_MS: u64 = crate::check_history::HISTORY_DAYS * DAY_MS;
 /// Flag 8: a model whose tasks report more premium requests per attempt than this costs more
 /// than a standard model's one.
 pub const COSTLY_PER_ATTEMPT: f64 = 1.0;
+/// Flag 9 (#2470): a step whose models ran tests in their shell for at least this share of
+/// their model time, in percent...
+pub const SHELL_TESTS_PERCENT: u64 = 25;
+/// ...and for at least this long.
+pub const SHELL_TESTS_AT_LEAST_MS: u64 = 5 * MINUTE_MS;
+/// Flag 10 (#2470): a member whose machine's processor was at or above [`BUSY_CPU`]% in at
+/// least this share of the samples, in percent...
+pub const LOADED_PERCENT: u64 = 25;
+/// ...of at least this many samples (two minutes, at one every 30 seconds).
+pub const LOADED_AT_LEAST_SAMPLES: u64 = 4;
+/// Flag 11 (#2470): the run's model turns waited on rate limits at least this long in all.
+pub const RATE_LIMIT_AT_LEAST_MS: u64 = 5 * MINUTE_MS;
 /// The cheaper model flag 8's fix names when the run used none.
 const CHEAPER_MODEL: &str = "claude-sonnet-5.5";
 /// The folder's checks that run its whole test suite, by name: its `test` check, and the
@@ -202,6 +226,53 @@ pub enum Found {
         premium_per_attempt: f64,
         more_than: f64,
     },
+    /// Step `step`'s models ran tests in their shell for `test_ms` of their `model_ms` model
+    /// time, `share_percent`%, most on `member` with `model`: at least `at_least_percent`%, and
+    /// at least `at_least_ms`.
+    ShellTests {
+        step: String,
+        member: String,
+        model: Option<String>,
+        test_ms: u64,
+        model_ms: u64,
+        share_percent: u64,
+        at_least_percent: u64,
+        at_least_ms: u64,
+    },
+    /// Member `member`'s processor was at or above `busy_cpu`% in `busy_samples` of the
+    /// `samples` taken while steps `steps`' models ran there, `share_percent`%, at `cpu_avg`%
+    /// on average and `cpu_peak`% at the most, with up to `other_tasks_peak` other tasks
+    /// running: at least `at_least_percent`% of at least `at_least_samples`.
+    LoadedMachine {
+        member: String,
+        steps: Vec<String>,
+        busy_samples: u64,
+        samples: u64,
+        share_percent: u64,
+        cpu_avg: Option<u32>,
+        cpu_peak: Option<u32>,
+        other_tasks_peak: u32,
+        busy_cpu: u32,
+        at_least_percent: u64,
+        at_least_samples: u64,
+    },
+    /// The run's model turns waited `waited_ms` on their providers' rate limits in all, at each
+    /// of `waits` (a step on a member), the longest first, and their providers tried again
+    /// `retries` times: at least `at_least_ms`.
+    RateLimits {
+        waited_ms: u64,
+        retries: u64,
+        waits: Vec<RateLimitWait>,
+        at_least_ms: u64,
+    },
+}
+
+/// How long a step's model turns on a member waited on rate limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RateLimitWait {
+    pub step: String,
+    pub member: String,
+    pub ms: u64,
 }
 
 /// Where a run's steps waited for free slots, and how long.
@@ -296,6 +367,9 @@ pub fn flags(ledger: &RunLedger, times: &CheckTimes) -> Vec<Flag> {
     flags.extend(slot_waits(ledger));
     flags.extend(slow_check(ledger, times));
     flags.extend(docs_on_costly_model(ledger));
+    flags.extend(shell_tests(ledger));
+    flags.extend(loaded_machine(ledger));
+    flags.extend(rate_limits(ledger));
     flags
 }
 
@@ -906,6 +980,251 @@ fn docs_on_costly_model(ledger: &RunLedger) -> Vec<Flag> {
         flags.push(Flag { found, says, fix });
     }
     flags
+}
+
+/// The timing of each attempt of `execution`'s, and of its rounds', that its member timed.
+fn timings(execution: &Execution) -> impl Iterator<Item = &Timing> {
+    units(execution)
+        .flat_map(|(_, _, attempts)| attempts)
+        .filter_map(|attempt| attempt.timing.as_ref())
+}
+
+/// Flag 9 (#2470): each step whose models, in the run's own tasks, ran tests in their shell for
+/// at least [`SHELL_TESTS_PERCENT`]% of their model time and at least
+/// [`SHELL_TESTS_AT_LEAST_MS`], as their members timed it.
+fn shell_tests(ledger: &RunLedger) -> Vec<Flag> {
+    let mut flags = Vec::new();
+    for (id, step) in &ledger.steps {
+        let (mut test_ms, mut model_ms) = (0u64, 0u64);
+        // The task whose models ran tests the longest.
+        let mut most: Option<(&Execution, u64)> = None;
+        for execution in own(ledger, step) {
+            let mut of_task = 0u64;
+            for timing in timings(execution) {
+                of_task = of_task.saturating_add(timing.shell_ms(ShellClass::Test));
+                model_ms = model_ms.saturating_add(timing.model_ms);
+            }
+            test_ms = test_ms.saturating_add(of_task);
+            if of_task > 0 && most.is_none_or(|(_, ms)| of_task > ms) {
+                most = Some((execution, of_task));
+            }
+        }
+        let Some((execution, _)) = most else {
+            continue;
+        };
+        let share = test_ms.saturating_mul(100) / model_ms.max(1);
+        if model_ms == 0 || test_ms < SHELL_TESTS_AT_LEAST_MS || share < SHELL_TESTS_PERCENT {
+            continue;
+        }
+        // Tests that ran at once each count whole: more than the model's time says no more.
+        let share_percent = share.min(100);
+        let member = &execution.member;
+        let with = execution
+            .model
+            .as_ref()
+            .map(|model| format!(" ({model})"))
+            .unwrap_or_default();
+        let says = format!(
+            "Step {id}'s models ran tests in their shell for {} of their {} model time \
+             ({share_percent}%), most on {member}{with}: at least {SHELL_TESTS_PERCENT}% and {} \
+             (#2470).",
+            span(test_ms),
+            span(model_ms),
+            span(SHELL_TESTS_AT_LEAST_MS),
+        );
+        let fix = format!(
+            "Tell step {id}'s model to run only the tests it adds or changes, by name, not the \
+             whole suite: in the step's text or the folder's plan conventions. The pull \
+             request's CI runs the suite (`checks: ci`)."
+        );
+        let found = Found::ShellTests {
+            step: id.clone(),
+            member: member.clone(),
+            model: execution.model.clone(),
+            test_ms,
+            model_ms,
+            share_percent,
+            at_least_percent: SHELL_TESTS_PERCENT,
+            at_least_ms: SHELL_TESTS_AT_LEAST_MS,
+        };
+        flags.push(Flag { found, says, fix });
+    }
+    flags
+}
+
+/// Flag 10 (#2470): each member whose machine's processor was at or above [`BUSY_CPU`]% in at
+/// least [`LOADED_PERCENT`]% of the samples its member took while the run's models ran there,
+/// of at least [`LOADED_AT_LEAST_SAMPLES`].
+fn loaded_machine(ledger: &RunLedger) -> Vec<Flag> {
+    #[derive(Default)]
+    struct Seen<'a> {
+        steps: Vec<&'a str>,
+        busy: u64,
+        samples: u64,
+        // The averages, each weighed by its samples.
+        cpu_sum: u64,
+        cpu_samples: u64,
+        peak: Option<u32>,
+        other_tasks_peak: u32,
+    }
+    let mut at: BTreeMap<&str, Seen<'_>> = BTreeMap::new();
+    for (id, step) in &ledger.steps {
+        for execution in own(ledger, step) {
+            for load in timings(execution).filter_map(|t| t.load.as_ref()) {
+                if load.cpu_samples == 0 {
+                    continue;
+                }
+                let samples = u64::from(load.cpu_samples);
+                let seen = at.entry(execution.member.as_str()).or_default();
+                if !seen.steps.contains(&id.as_str()) {
+                    seen.steps.push(id.as_str());
+                }
+                seen.busy = seen
+                    .busy
+                    .saturating_add(u64::from(load.cpu_busy).min(samples));
+                seen.samples = seen.samples.saturating_add(samples);
+                if let Some(avg) = load.cpu_avg {
+                    let weighed = u64::from(avg.min(100)).saturating_mul(samples);
+                    seen.cpu_sum = seen.cpu_sum.saturating_add(weighed);
+                    seen.cpu_samples = seen.cpu_samples.saturating_add(samples);
+                }
+                seen.peak = seen.peak.max(load.cpu_peak.map(|cpu| cpu.min(100)));
+                seen.other_tasks_peak = seen.other_tasks_peak.max(load.other_tasks_peak);
+            }
+        }
+    }
+    let mut flags = Vec::new();
+    for (member, seen) in at {
+        let share_percent = seen.busy.saturating_mul(100) / seen.samples.max(1);
+        if seen.samples < LOADED_AT_LEAST_SAMPLES || share_percent < LOADED_PERCENT {
+            continue;
+        }
+        let cpu_avg = seen.cpu_sum.checked_div(seen.cpu_samples);
+        let cpu_avg = cpu_avg.map(|avg| u32::try_from(avg).unwrap_or(100));
+        let steps: Vec<String> = seen.steps.iter().map(|id| (*id).to_owned()).collect();
+        let of_steps = match steps.as_slice() {
+            [one] => format!("step {one}"),
+            many => format!("steps {}", and_list(many)),
+        };
+        let mut readings = Vec::new();
+        if let Some(avg) = cpu_avg {
+            readings.push(format!("{avg}% on average"));
+        }
+        if let Some(peak) = seen.peak {
+            readings.push(format!("{peak}% at the most"));
+        }
+        if seen.other_tasks_peak > 0 {
+            let peak = u64::from(seen.other_tasks_peak);
+            let tasks = count(peak, "other task", "other tasks");
+            readings.push(format!("up to {tasks} running beside them"));
+        }
+        let readings = if readings.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", readings.join(", "))
+        };
+        let says = format!(
+            "{member}'s processor was at or above {BUSY_CPU}% in {} of the {} samples taken while \
+             the models of {of_steps} ran there ({share_percent}%{readings}): at least \
+             {LOADED_PERCENT}% of at least {LOADED_AT_LEAST_SAMPLES}, one every {} (#2470).",
+            seen.busy,
+            seen.samples,
+            span(millis(LOAD_EVERY)),
+        );
+        let fix = format!(
+            "Give {member}'s machine fewer tasks at once (`proofkin agent limits \
+             --machine-tasks`), so its models and checks don't compete for its processor, or run \
+             {of_steps} on a less loaded member of their squad (`#squad:<folder>`)."
+        );
+        let found = Found::LoadedMachine {
+            member: member.to_owned(),
+            steps,
+            busy_samples: seen.busy,
+            samples: seen.samples,
+            share_percent,
+            cpu_avg,
+            cpu_peak: seen.peak,
+            other_tasks_peak: seen.other_tasks_peak,
+            busy_cpu: BUSY_CPU,
+            at_least_percent: LOADED_PERCENT,
+            at_least_samples: LOADED_AT_LEAST_SAMPLES,
+        };
+        flags.push(Flag { found, says, fix });
+    }
+    flags
+}
+
+/// Flag 11 (#2470): the run's model turns' waits on their providers' rate limits, when they add
+/// up to at least [`RATE_LIMIT_AT_LEAST_MS`], and where they waited.
+fn rate_limits(ledger: &RunLedger) -> Option<Flag> {
+    let mut at: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    let (mut waited_ms, mut retries) = (0u64, 0u64);
+    for (id, step) in &ledger.steps {
+        for execution in own(ledger, step) {
+            for provider in timings(execution).filter_map(|t| t.provider.as_ref()) {
+                retries = retries.saturating_add(u64::from(provider.retries));
+                let ms = provider.rate_limit_wait_ms;
+                if ms == 0 {
+                    continue;
+                }
+                waited_ms = waited_ms.saturating_add(ms);
+                let key = (id.as_str(), execution.member.as_str());
+                let waited = at.entry(key).or_default();
+                *waited = waited.saturating_add(ms);
+            }
+        }
+    }
+    if waited_ms < RATE_LIMIT_AT_LEAST_MS {
+        return None;
+    }
+    let mut waits: Vec<RateLimitWait> = at
+        .into_iter()
+        .map(|((step, member), ms)| RateLimitWait {
+            step: step.to_owned(),
+            member: member.to_owned(),
+            ms,
+        })
+        .collect();
+    waits.sort_by_key(|wait| Reverse(wait.ms));
+    let each: Vec<String> = waits
+        .iter()
+        .map(|w| format!("step {} on {} ({})", w.step, w.member, span(w.ms)))
+        .collect();
+    let says = format!(
+        "Its model turns waited {} in all on their providers' rate limits, at least {}, and \
+         their providers tried again {}: {} (#2470).",
+        span(waited_ms),
+        span(RATE_LIMIT_AT_LEAST_MS),
+        times_word(retries),
+        and_list(&each),
+    );
+    let mut steps: Vec<&str> = Vec::new();
+    for wait in &waits {
+        if !steps.contains(&wait.step.as_str()) {
+            steps.push(&wait.step);
+        }
+    }
+    let fix = match steps.as_slice() {
+        [one] => format!(
+            "Run step {one} after the model steps that ran beside it (`{one} after <step>`), or \
+             on a member signed in with another account, so fewer model turns share one \
+             account's rate limit."
+        ),
+        [first, second, ..] => format!(
+            "Run steps {} one after another rather than at once (`{second} after {first}`), or \
+             on members signed in with other accounts, so fewer model turns share one \
+             account's rate limit.",
+            and_list(&steps.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()),
+        ),
+        [] => return None,
+    };
+    let found = Found::RateLimits {
+        waited_ms,
+        retries,
+        waits,
+        at_least_ms: RATE_LIMIT_AT_LEAST_MS,
+    };
+    Some(Flag { found, says, fix })
 }
 
 /// `ms` in words, as the stats say it: a malformed ledger's larger figures say no more than
@@ -1916,5 +2235,258 @@ mod tests {
         for flag in &flags {
             assert!(flag.says.contains(&longest), "{longest}: {}", flag.says);
         }
+    }
+
+    /// Attempt `n`, finished, as its member timed it.
+    fn timed_attempt(n: u32, timing: Timing) -> Attempt {
+        Attempt {
+            timing: Some(timing),
+            ..attempt(n, AttemptEnd::Finished, &[])
+        }
+    }
+
+    /// A timing whose model ran `model` minutes, its shell running tests for `tests` minutes
+    /// and builds for `builds`.
+    fn shell_time(model: u64, tests: u64, builds: u64) -> Timing {
+        use crate::llm::timing::{ToolKind, Total};
+        let total = |calls, minutes: u64| Total {
+            calls,
+            ms: minutes * MIN,
+        };
+        Timing {
+            model_ms: model * MIN,
+            kinds: BTreeMap::from([(ToolKind::Shell, total(4, tests + builds))]),
+            shell: BTreeMap::from([
+                (ShellClass::Test, total(2, tests)),
+                (ShellClass::Build, total(2, builds)),
+            ]),
+            ..Timing::default()
+        }
+    }
+
+    /// Issue #2470, flag 9: a step whose models ran tests in their shell for at least 25% of
+    /// their model time, and at least 5 minutes, over its tasks' attempts, is flagged with the
+    /// member and model of the task whose models ran tests the longest, not its first task, and
+    /// its numbers, and its fix tells the step's model to run only the tests it adds or
+    /// changes, by name. A step under 25%, one whose tests took under 5 minutes, and one whose
+    /// member timed nothing aren't.
+    #[test]
+    fn shell_tests_flags_a_step_whose_models_ran_tests_for_much_of_their_time() {
+        // The step's first task, on w4 with another model: 4 of its 16 minutes.
+        let mut first = task("w4", 0, TaskEnd::Failed);
+        first.model = Some(CHEAPER_MODEL.into());
+        first.attempts = vec![timed_attempt(1, shell_time(16, 4, 0))];
+        let mut built = task("w1", 2, TaskEnd::Finished);
+        // 10 of its 40 minutes, the longest. The 10 minutes of builds don't count.
+        built.attempts = vec![
+            timed_attempt(1, shell_time(30, 6, 10)),
+            timed_attempt(2, shell_time(10, 4, 0)),
+        ];
+        let mut long = task("w2", 0, TaskEnd::Finished);
+        long.attempts = vec![timed_attempt(1, shell_time(60, 14, 0))];
+        let mut quick = task("w2", 0, TaskEnd::Finished);
+        quick.attempts = vec![timed_attempt(1, shell_time(10, 4, 0))];
+        let mut untimed = task("w3", 0, TaskEnd::Finished);
+        untimed.attempts = vec![attempt(1, AttemptEnd::Finished, &[("test", 30, true)])];
+        let steps = vec![
+            ("build", step(StepKind::Model, vec![first, built])),
+            ("long", step(StepKind::Model, vec![long])),
+            ("quick", step(StepKind::Model, vec![quick])),
+            ("untimed", step(StepKind::Model, vec![untimed])),
+        ];
+        let flags = flagged(&ledger(steps));
+        let [flag] = flags.as_slice() else {
+            panic!("{flags:#?}");
+        };
+        // 14 of the step's 56 minutes: 25%.
+        assert_eq!(
+            flag.found,
+            Found::ShellTests {
+                step: "build".into(),
+                member: "w1".into(),
+                model: Some(OPUS.into()),
+                test_ms: 14 * MIN,
+                model_ms: 56 * MIN,
+                share_percent: 25,
+                at_least_percent: 25,
+                at_least_ms: 5 * MIN,
+            }
+        );
+        assert_eq!(serde_json::to_value(flag).unwrap()["flag"], "shell_tests");
+        assert_eq!(
+            flag.says,
+            "Step build's models ran tests in their shell for 14 min of their 56 min model time \
+             (25%), most on w1 (claude-opus-5.5): at least 25% and 5 min (#2470)."
+        );
+        assert_eq!(
+            flag.fix,
+            "Tell step build's model to run only the tests it adds or changes, by name, not the \
+             whole suite: in the step's text or the folder's plan conventions. The pull \
+             request's CI runs the suite (`checks: ci`)."
+        );
+    }
+
+    /// A timing whose machine was sampled `samples` times, `busy` of them at or above 90% CPU,
+    /// at `avg`% on average and `peak`% at the most, with up to `others` other tasks.
+    fn loaded(samples: u32, busy: u32, avg: u32, peak: u32, others: u32) -> Timing {
+        use crate::llm::timing::Load;
+        Timing {
+            model_ms: u64::from(samples) * MIN / 2,
+            load: Some(Load {
+                samples,
+                cpu_avg: Some(avg),
+                cpu_peak: Some(peak),
+                cpu_busy: busy,
+                cpu_samples: samples,
+                other_tasks_peak: others,
+                ..Load::default()
+            }),
+            ..Timing::default()
+        }
+    }
+
+    /// Issue #2470, flag 10: a member whose machine's processor was at or above 90% in at least
+    /// 25% of the samples taken while the run's models ran there, of at least 4, is flagged
+    /// with the steps that ran there and its readings, and its fix lowers that machine's task
+    /// budget or moves the steps to a less loaded member. A member busy in under 25% of its
+    /// samples, and one with too few samples to say, aren't.
+    #[test]
+    fn loaded_machine_flags_a_member_whose_processor_was_busy_for_much_of_the_time() {
+        let on = |member: &str, timing: Timing| {
+            let mut done = task(member, 0, TaskEnd::Finished);
+            done.attempts = vec![timed_attempt(1, timing)];
+            done
+        };
+        let build = step(
+            StepKind::Model,
+            vec![
+                on("w1", loaded(10, 3, 80, 99, 2)),
+                on("w2", loaded(20, 4, 60, 95, 0)),
+            ],
+        );
+        let test = step(
+            StepKind::Model,
+            vec![
+                on("w1", loaded(6, 5, 95, 100, 1)),
+                on("w3", loaded(3, 3, 99, 100, 0)),
+            ],
+        );
+        let flags = flagged(&ledger(vec![("build", build), ("test", test)]));
+        let [flag] = flags.as_slice() else {
+            panic!("{flags:#?}");
+        };
+        assert_eq!(
+            flag.found,
+            Found::LoadedMachine {
+                member: "w1".into(),
+                steps: vec!["build".into(), "test".into()],
+                busy_samples: 8,
+                samples: 16,
+                share_percent: 50,
+                // (80 × 10 + 95 × 6) / 16, rounded down.
+                cpu_avg: Some(85),
+                cpu_peak: Some(100),
+                other_tasks_peak: 2,
+                busy_cpu: 90,
+                at_least_percent: 25,
+                at_least_samples: 4,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(flag).unwrap()["flag"],
+            "loaded_machine"
+        );
+        assert_eq!(
+            flag.says,
+            "w1's processor was at or above 90% in 8 of the 16 samples taken while the models of \
+             steps build and test ran there (50%; 85% on average, 100% at the most, up to 2 \
+             other tasks running beside them): at least 25% of at least 4, one every 30 s \
+             (#2470)."
+        );
+        assert_eq!(
+            flag.fix,
+            "Give w1's machine fewer tasks at once (`proofkin agent limits --machine-tasks`), so \
+             its models and checks don't compete for its processor, or run steps build and test \
+             on a less loaded member of their squad (`#squad:<folder>`)."
+        );
+    }
+
+    /// A timing whose model turns waited `minutes` on rate limits, its provider trying again
+    /// `retries` times.
+    fn rate_limited(minutes: u64, retries: u32) -> Timing {
+        use crate::llm::timing::ProviderTime;
+        Timing {
+            model_ms: 30 * MIN,
+            provider: Some(ProviderTime {
+                turns: 10,
+                ms: 20 * MIN,
+                retries,
+                rate_limit_wait_ms: minutes * MIN,
+                ..ProviderTime::default()
+            }),
+            ..Timing::default()
+        }
+    }
+
+    /// Issue #2470, flag 11: the run's model turns' waits on rate limits, when they add up to
+    /// at least 5 minutes, are flagged with each step and member that waited, the longest
+    /// first, and the providers' retries; its fix runs the steps one after another or on
+    /// members with other accounts. Waits under 5 minutes in all aren't flagged.
+    #[test]
+    fn rate_limits_flags_the_runs_waits_on_its_providers_rate_limits() {
+        let on = |member: &str, timing: Timing| {
+            let mut done = task(member, 0, TaskEnd::Finished);
+            done.attempts = vec![timed_attempt(1, timing)];
+            done
+        };
+        let steps = |build: u64, test: u64| {
+            vec![
+                (
+                    "build",
+                    step(StepKind::Model, vec![on("w1", rate_limited(build, 2))]),
+                ),
+                (
+                    "test",
+                    step(StepKind::Model, vec![on("w2", rate_limited(test, 1))]),
+                ),
+                (
+                    "docs",
+                    step(StepKind::Model, vec![on("w2", rate_limited(0, 0))]),
+                ),
+            ]
+        };
+        let flags = flagged(&ledger(steps(2, 4)));
+        let [flag] = flags.as_slice() else {
+            panic!("{flags:#?}");
+        };
+        let wait = |step: &str, member: &str, minutes: u64| RateLimitWait {
+            step: step.into(),
+            member: member.into(),
+            ms: minutes * MIN,
+        };
+        assert_eq!(
+            flag.found,
+            Found::RateLimits {
+                waited_ms: 6 * MIN,
+                retries: 3,
+                waits: vec![wait("test", "w2", 4), wait("build", "w1", 2)],
+                at_least_ms: 5 * MIN,
+            }
+        );
+        assert_eq!(serde_json::to_value(flag).unwrap()["flag"], "rate_limits");
+        assert_eq!(
+            flag.says,
+            "Its model turns waited 6 min in all on their providers' rate limits, at least 5 \
+             min, and their providers tried again 3 times: step test on w2 (4 min) and step \
+             build on w1 (2 min) (#2470)."
+        );
+        assert_eq!(
+            flag.fix,
+            "Run steps test and build one after another rather than at once (`build after \
+             test`), or on members signed in with other accounts, so fewer model turns share \
+             one account's rate limit."
+        );
+
+        assert_eq!(flagged(&ledger(steps(2, 2))), []);
     }
 }

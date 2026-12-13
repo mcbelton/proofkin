@@ -16,7 +16,14 @@ use super::{Access, LlmTask, Provider, Ran, Usage};
 use crate::mcp::{ArgRule, McpServer};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
-type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Result<Ran, String>>>>>>;
+type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Replied>>>>>;
+
+/// The bridge's reply to a request: the run, or its error, and what the run spent its time on
+/// (see [`super::timing::TimingRecorder::bridge_report`]), sent either way.
+struct Replied {
+    result: Result<Ran, String>,
+    timing: Option<serde_json::Value>,
+}
 
 #[derive(Serialize)]
 struct Request<'a> {
@@ -75,6 +82,9 @@ struct Response {
     context_window: Option<serde_json::Value>,
     #[serde(default)]
     context_tier: Option<serde_json::Value>,
+    /// The run's tool calls and model turns, timed (older bridges don't say).
+    #[serde(default)]
+    timing: Option<serde_json::Value>,
 }
 
 /// The feature of a bridge that checks MCP servers' argument rules before each call.
@@ -146,7 +156,7 @@ impl Bridge {
                     .as_mut()
                     .and_then(|p| p.remove(&resp.id));
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(if resp.ok {
+                    let result = if resp.ok {
                         let context = crate::models::ContextUsed::of(
                             resp.context_tier
                                 .as_ref()
@@ -160,6 +170,10 @@ impl Bridge {
                             .with_usage(resp.usage.as_ref().and_then(Usage::from_json)))
                     } else {
                         Err(resp.error)
+                    };
+                    let _ = waiter.send(Replied {
+                        result,
+                        timing: resp.timing,
                     });
                 }
             }
@@ -206,9 +220,11 @@ impl Bridge {
         access: Access,
         mcp: &BTreeMap<String, McpServer>,
     ) -> Result<Ran> {
-        self.run_task(task, cwd, access, mcp, false).await
+        self.run_task(task, cwd, access, mcp, false, None).await
     }
 
+    /// Runs `task` on its provider. `timing` is told the run's tool calls and model turns, as
+    /// the bridge timed them, whether the run succeeded or failed.
     pub(super) async fn run_task(
         &self,
         task: &LlmTask,
@@ -216,6 +232,7 @@ impl Bridge {
         access: Access,
         mcp: &BTreeMap<String, McpServer>,
         review_files: bool,
+        timing: Option<&super::timing::TimingRecorder>,
     ) -> Result<Ran> {
         self.check_arg_rules(task.provider, mcp).await?;
         if !task.images.is_empty() {
@@ -249,9 +266,12 @@ impl Bridge {
             images: &paths,
             changes: &task.changes,
         };
-        self.send(id, &request)
-            .await?
-            .map_err(|error| anyhow!(error))
+        let started = std::time::Instant::now();
+        let replied = self.send(id, &request).await?;
+        if let (Some(timing), Some(report)) = (timing, &replied.timing) {
+            timing.bridge_report(report, started);
+        }
+        replied.result.map_err(|error| anyhow!(error))
     }
 
     /// What the bridge can do, as it says (asked once). An older bridge, which doesn't
@@ -262,7 +282,7 @@ impl Bridge {
             .get_or_try_init(|| async {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 let request = serde_json::json!({ "id": id, "features": true });
-                Ok::<_, anyhow::Error>(match self.send(id, &request).await? {
+                Ok::<_, anyhow::Error>(match self.send(id, &request).await?.result {
                     Ok(ran) => ran.output.split_whitespace().map(str::to_owned).collect(),
                     Err(_) => Vec::new(),
                 })
@@ -327,7 +347,7 @@ impl Bridge {
     }
 
     /// Sends request `id` and waits for its reply: the bridge's error as `Err` inside.
-    async fn send(&self, id: u64, request: &impl Serialize) -> Result<Result<Ran, String>> {
+    async fn send(&self, id: u64, request: &impl Serialize) -> Result<Replied> {
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()

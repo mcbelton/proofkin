@@ -78,6 +78,20 @@ pub(crate) fn available_tools(access: Access) -> Vec<&'static str> {
     tools
 }
 
+/// The kind of built-in tool `tool`, for the run's timing (see [`super::timing`]).
+pub(super) fn tool_kind(tool: &str) -> super::timing::ToolKind {
+    use super::timing::ToolKind;
+    if READ_TOOLS.contains(&tool) {
+        ToolKind::Read
+    } else if WRITE_TOOLS.contains(&tool) {
+        ToolKind::Edit
+    } else if SHELL_TOOLS.contains(&tool) {
+        ToolKind::Shell
+    } else {
+        ToolKind::Other
+    }
+}
+
 /// What a chat question's model is told instead of the CLI's own system message, which
 /// describes tools a question doesn't have (so some models wrote tool calls as their answer)
 /// and the responder's machine (its folders and session files).
@@ -449,6 +463,7 @@ impl CopilotBackend {
         allowed: &[String],
         activity: Option<&ActivityReporter>,
         sessions: Option<&crate::housekeeping::SessionIds>,
+        timing: Option<&super::timing::TimingRecorder>,
     ) -> Result<Ran> {
         let access = match (&self.sandbox, access) {
             (SandboxSupport::Unsupported(reason), Access::Full) => {
@@ -576,11 +591,20 @@ impl CopilotBackend {
             let (models, efforts, checks) = (models.clone(), efforts.clone(), checks.clone());
             let window = window.clone();
             let activity = activity.cloned().zip(activity_workspace);
+            let timing = timing.cloned();
             async move {
                 let mut activity_events = ActivityEvents::default();
                 loop {
                     match events.recv().await {
                         Ok(event) => {
+                            let now = Instant::now();
+                            if let Some(timing) = &timing {
+                                timing.note_copilot_event(
+                                    &event.event_type,
+                                    &event.data,
+                                    now.into_std(),
+                                );
+                            }
                             let sub_agent = event.agent_id.is_some();
                             add_usage_model(
                                 &mut models.lock().unwrap(),
@@ -599,11 +623,10 @@ impl CopilotBackend {
                             {
                                 *window.lock().unwrap() = Some(tokens);
                             }
-                            checks.lock().unwrap().note(
-                                &event.event_type,
-                                &event.data,
-                                Instant::now(),
-                            );
+                            checks
+                                .lock()
+                                .unwrap()
+                                .note(&event.event_type, &event.data, now);
                             if let Some((activity, workspace)) = &activity {
                                 activity_events.note(
                                     activity,
@@ -2249,6 +2272,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2320,6 +2344,7 @@ mod tests {
                 &[],
                 None,
                 Some(&sessions),
+                None,
             )
             .await
             .unwrap();
