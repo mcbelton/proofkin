@@ -11753,9 +11753,19 @@ kept plans change.
     isn't there is an error that says so, naming the plan's steps.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue on GitHub with its sub-issues and needs.
-  - `read_pull_request`: a pull request's state, checks (with the failing job's log as a
-    CI-fix round shows it: whole, or an excerpt of its first failures and its last lines),
-    review threads and diff, cut to a size.
+  - `read_pull_request`: a pull request's state, the files it changes with their status,
+    additions and deletions (every one, or the first page of a long list, which `files_note`
+    says how to list on), its checks (with the failing job's log as a CI-fix round shows
+    it: whole, or an excerpt of its first failures and its last lines), review threads and
+    diff. The diff is made of the files' patches and cut to fit, and its `diff_note` says
+    where it was cut, which files it leaves out and how to read them, the next one by its
+    path or the rest of the diff a page at a time (see
+    [Reading a large pull request](docs/develop-sessions.md#reading-a-large-pull-request)).
+  - `read_pull_request_file`: one file a pull request changes, by its path: its patch, or
+    the whole file at the pull request's head commit, a page of at most 40,000 characters at
+    a time; or, in mode `files`, the list of the files it changes, a page at a time; or, in
+    mode `diff`, its whole diff, a page at a time, which reads a large pull request in the
+    fewest calls. Only a file the pull request changes, in a repository this agent links.
   - `get_run`: a plan or task run, as the Runs page shows it.
   - `lessons`: your decisions first (not for a turn that runs on a peer), then the lessons
     the plan drafter reads.
