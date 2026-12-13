@@ -87,7 +87,7 @@ summary come from; [A conversation's working memory](chat-memory.md) has it in f
 - **Where it is kept**: `chats/<conversation>/memory.json`, beside the turn log and receipts,
   owner-only. Its items hold at most 2,000 characters unless you set another limit, from 500
   to 20,000 (`memory_chars` in `chats/settings.json`). Over it, resolved items merge, keeping
-  all their sources, then the least useful go; a pinned item never does.
+  all their sources, then the least useful go; one you pinned or edited never does.
 - **When and where it changes**: after each answer is kept and shown, so the answer never
   waits for it. The update runs on this agent with the light model you name (`memory_model` in
   `chats/settings.json`), never on a peer; with none named, nothing is updated. One update runs
@@ -104,8 +104,10 @@ summary come from; [A conversation's working memory](chat-memory.md) has it in f
 - **Metrics**: each update records its lag, time, rejections, merges and drops in
   `chats/<conversation>/memory-updates.jsonl`, on this agent only, without any message's text.
 
-The memory's panel on the page and its evals
-([#2067](https://github.com/mcbelton/proofkin/issues/2067)) come in a later phase.
+You see and change the memory on its panel beside the conversation, and keep its items in your
+knowledge with Keep this ([#2067](https://github.com/mcbelton/proofkin/issues/2067)), and an
+eval set holds what a question carries to gates in every test run:
+[Conversation memory](conversation-memory.md) has them, and the design as a whole.
 
 ## Receipts
 

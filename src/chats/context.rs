@@ -1732,6 +1732,7 @@ mod tests {
                 status: *status,
                 pinned: *pinned,
                 confidence: 0.9,
+                by_owner: Default::default(),
             })
             .collect::<Vec<_>>();
         Memory {

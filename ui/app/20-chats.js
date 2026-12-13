@@ -13,6 +13,15 @@ const chat = {
   privateShown: null,
   // The answers whose Context chip is open, by their ids (#2064).
   receiptsOpen: new Set(),
+  // What the open Ask conversation remembers (#2067, ui/app/23-chat-memory.js): whether its panel
+  // shows (this browser's choice), the conversation it is for, what it read of it and whether to
+  // read it again, what runs and failed for each item and answer, the form open on an item, the
+  // item forgotten last, whether the forgotten items show, and the message an item's link showed.
+  memory: {
+    open: false, for: null, panel: null, loading: null, stale: false, error: "", busy: new Map(), errors: new Map(),
+    marking: new Map(), markErrors: new Map(), editing: null, keeping: null, undo: null, undoKey: "", shelf: false,
+    cited: null, feedKey: "",
+  },
 };
 const PRIVATE_CHAT = "/api/private-chat";
 function chatKey(members) {
@@ -238,7 +247,7 @@ function askTurnsOf(conversation) {
     const target = answer?.by ?? (live?.workiq ? live.target : null) ?? conversation.with?.target ?? null;
     turns.push({
       task, target, name: askTurnName(conversation, answer, live), kept: true, m365: Boolean(answer?.m365),
-      question: question.id ?? null, receipt: answer?.receipt ?? null,
+      question: question.id ?? null, answer: answer?.id ?? null, receipt: answer?.receipt ?? null,
     });
   });
   return turns;
@@ -255,7 +264,7 @@ function askThreadFrom(thread, conversation) {
     const was = drawn.get(turn.task.id);
     return was ? Object.assign(was, {
       task: turn.task, name: turn.name, target: turn.target, kept: true, m365: turn.m365, question: turn.question,
-      receipt: turn.receipt,
+      answer: turn.answer, receipt: turn.receipt,
     }) : turn;
   });
   const ids = new Set(kept.map((t) => t.task.id));
@@ -382,6 +391,8 @@ function renderAskConversation(keepPlace = false) {
   const again = focused ? document.getElementById(focused) : null;
   again?.focus();
   if (again && caret) again.setSelectionRange?.(...caret);
+  // What it remembers, for the conversation shown now (ui/app/23-chat-memory.js).
+  renderChatMemory();
 }
 
 /** The Ask conversation's question still waiting for Microsoft 365, if any. */
@@ -392,10 +403,16 @@ function pendingWorkiqTurn() {
 /** One turn: the question, then while its responder answers what it is doing and Stop, then
  * the answer with the next steps in Microsoft 365 it points to (ui/app/22-chat-actions.js), or
  * why there is none (with Try again for Microsoft 365). `announce` reads out an ending that just
- * happened. */
+ * happened. Items of what the conversation remembers link to it by its question's and answer's
+ * ids (the one a link showed is framed and takes the focus), and its answer offers Mark as
+ * correction while that shows (ui/app/23-chat-memory.js). */
 function askTurnNode(turn, announce = false) {
   const { task, name } = turn;
-  const node = el("article", { class: "ask-turn" },
+  const cited = chatMemoryCites(turn);
+  const node = el("article", {
+    class: "ask-turn", id: task.id == null ? null : `ask-turn-${task.id}`, tabindex: cited ? "-1" : null,
+    "data-question": turn.question, "data-answer": turn.answer, "data-cited": cited ? "true" : null,
+  },
     el("p", { class: "meta", text: `You · ${stamp(task.started_ms)}` }),
     el("p", { class: "ask-question", text: task.prompt }),
     task.images?.length
@@ -426,15 +443,19 @@ function askTurnNode(turn, announce = false) {
     // What went with its question (#2064).
     const context = chatReceiptNode(turn);
     if (context) node.append(context);
-    // Brings the answer along to whoever is asked next (#2061).
-    if (task.output) {
-      node.append(el("div", { class: "task-actions" }, el("button", {
+    // Brings the answer along to whoever is asked next (#2061), and marks it as a correction in
+    // what the conversation remembers while that shows (#2067).
+    const correction = chatMemoryCorrectionButton(turn);
+    if (task.output || correction) {
+      node.append(el("div", { class: "task-actions" }, task.output ? el("button", {
         "data-icon": "chat",
         type: "button", class: "btn small", title: "Copy this answer into the question box, as a quote",
         id: task.id == null ? null : `ask-quote-${task.id}`,
         onclick: () => quoteInQuestion(task.output),
-      }, "Quote in question")));
+      }, "Quote in question") : null, correction));
     }
+    const marking = chatMemoryMarkError(turn);
+    if (marking) node.append(marking);
     const steps = chatActionsNode(turn);
     if (steps) node.append(steps);
   } else if (task.status === "unanswered") {
@@ -1216,7 +1237,11 @@ function onChatsEvent(msg) {
     chatForget(id);
     if (open) toast(`“${title}” was deleted`);
   } else if (id) {
-    if (chat.thread.id === id) chatReloadThread();
+    if (chat.thread.id === id) {
+      chatReloadThread();
+      // An answer kept in it queues an update of what it remembers (#2067).
+      loadChatMemory();
+    }
     if (chat.privateShown?.id === id) chatReloadPrivate();
   } else {
     loadChatSettings();
@@ -1872,6 +1897,7 @@ function forgetChatList() {
   });
   chat.privateShown = null;
   forgetChatActions();
+  forgetChatMemory();
   $("#chat-conversations").replaceChildren();
   $("#chat-shelf-list").replaceChildren();
   $("#chat-undo").replaceChildren();

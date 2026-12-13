@@ -215,6 +215,8 @@ function updateComposer() {
   $("#feed").hidden = showPrivate || !$("#ask-feed").hidden || developing;
   if (showPrivate && !showing) renderPrivateFeed(true);
   if (!showPrivate && showing) $("#feed").scrollTop = $("#feed").scrollHeight;
+  // What the Ask conversation shown remembers, beside it (ui/app/23-chat-memory.js).
+  renderChatMemory();
   // The Develop tab's pane, conversation and text box (ui/develop.js), and why it can't send.
   const developWhy = developComposer(developing);
   for (const button of document.querySelectorAll("[data-mode]")) button.disabled = composerBusy || authLost;

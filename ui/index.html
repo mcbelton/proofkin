@@ -177,6 +177,7 @@
           <button type="button" role="radio" data-feed-show="chat" aria-checked="false" tabindex="-1">Messages</button>
           <button type="button" role="radio" data-feed-show="activity" aria-checked="false" tabindex="-1">Activity</button>
         </div>
+        <button type="button" class="btn small chat-memory-toggle" id="chat-memory-toggle" aria-expanded="false" aria-controls="chat-memory" hidden>What it remembers</button>
       </div>
       <div class="chat-view" id="chat-view">
         <div class="chat-columns">
@@ -205,6 +206,33 @@
             <div class="feed" id="private-feed" role="log" aria-live="polite" aria-label="Private messages" tabindex="0" hidden></div>
             <div class="feed" id="ask-feed" role="log" aria-live="polite" aria-label="Ask an agent conversation" tabindex="0" hidden></div>
           </div>
+          <section class="chat-memory" id="chat-memory" aria-labelledby="chat-memory-h" hidden>
+            <h2 id="chat-memory-h" tabindex="-1">What this conversation remembers</h2>
+            <p class="muted small" id="chat-memory-about">What a light model on this agent noted of it after each answer, each with the turns it comes from. A question takes the items its responder may see.</p>
+            <p class="small" id="chat-memory-status" role="status"></p>
+            <div class="chat-memory-failed" id="chat-memory-failed" hidden>
+              <p class="form-error" id="chat-memory-error" role="alert"></p>
+              <button type="button" class="btn small" id="chat-memory-retry" data-icon="refresh">Try again</button>
+            </div>
+            <div class="chat-undo" id="chat-memory-undo" role="status"></div>
+            <section class="chat-memory-offer" id="chat-memory-offer" aria-labelledby="chat-memory-offer-h" hidden>
+              <h3 id="chat-memory-offer-h">Worth keeping</h3>
+              <p class="muted small">This conversation is long: keep its corrections and procedures in your knowledge. Nothing is kept until you choose where.</p>
+              <ul class="chat-memory-list" id="chat-memory-candidates" aria-labelledby="chat-memory-offer-h"></ul>
+            </section>
+            <ul class="chat-memory-list" id="chat-memory-items" aria-labelledby="chat-memory-h"></ul>
+            <section class="chat-memory-marked" id="chat-memory-marked" aria-labelledby="chat-memory-marked-h" hidden>
+              <h3 id="chat-memory-marked-h">Answers you marked as corrections</h3>
+              <ul class="chat-memory-list" id="chat-memory-corrections" aria-labelledby="chat-memory-marked-h"></ul>
+            </section>
+            <p class="muted small" id="chat-memory-correct-hint">While this shows, each answer offers Mark as correction: the next update reads that turn again, as a correction.</p>
+            <button type="button" class="btn link small" id="chat-memory-forgotten-toggle" aria-expanded="false" aria-controls="chat-memory-forgotten" hidden>Show forgotten items</button>
+            <div class="chat-memory-shelf" id="chat-memory-forgotten" hidden>
+              <h3 id="chat-memory-forgotten-h">Forgotten</h3>
+              <p class="muted small">No question takes these. Restore one to bring it back as it was.</p>
+              <ul class="chat-memory-list" id="chat-memory-forgotten-list" aria-labelledby="chat-memory-forgotten-h"></ul>
+            </div>
+          </section>
         </div>
       </div>
       <div class="develop-view" id="develop-view" hidden>

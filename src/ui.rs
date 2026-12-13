@@ -200,6 +200,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/20-chats.js"),
     include_str!("../ui/app/21-chat-context.js"),
     include_str!("../ui/app/22-chat-actions.js"),
+    include_str!("../ui/app/23-chat-memory.js"),
     include_str!("../ui/app/25-first-steps.js"),
     include_str!("../ui/app/30-squads.js"),
     include_str!("../ui/app/35-plan-settings.js"),
@@ -2106,6 +2107,32 @@ async fn start_inner(
         .route(
             "/api/chat/conversations/{id}/receipts/{answer}",
             get(chats::receipt),
+        )
+        // What a conversation's working memory holds (#2067), for the owner alone to see, edit,
+        // pin, forget, restore and keep its items, and mark an answer as a correction.
+        .route(
+            "/api/chat/conversations/{id}/memory",
+            get(chat_memory::panel),
+        )
+        .route(
+            "/api/chat/conversations/{id}/memory/items/{item}",
+            post(chat_memory::edit),
+        )
+        .route(
+            "/api/chat/conversations/{id}/memory/items/{item}/pin",
+            post(chat_memory::pin),
+        )
+        .route(
+            "/api/chat/conversations/{id}/memory/items/{item}/forget",
+            post(chat_memory::forget),
+        )
+        .route(
+            "/api/chat/conversations/{id}/memory/items/{item}/keep",
+            post(chat_memory::keep),
+        )
+        .route(
+            "/api/chat/conversations/{id}/messages/{message}/correction",
+            post(chat_memory::correction),
         )
         // The next steps an answer offers in Microsoft 365 (#1745): the owner's to edit, sign
         // off and make once.

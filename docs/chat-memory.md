@@ -6,7 +6,11 @@ Phase 3 of the chat memory ([#2065](https://github.com/mcbelton/proofkin/issues/
 from its turn log, each naming the messages it comes from. The module is
 `src/chats/memory.rs`. It keeps the memory, checks what goes in it, goes in each question's
 context filtered for its responder, and is updated after each answer by a light model on this
-agent that you name (see [How it is updated](#how-it-is-updated)).
+agent that you name (see [How it is updated](#how-it-is-updated)). Phase 5
+([#2067](https://github.com/mcbelton/proofkin/issues/2067)) shows it on a panel beside its
+conversation, where you edit, pin, forget and restore its items and mark answers as
+corrections, and keeps its items in your knowledge with Keep this:
+[Conversation memory](conversation-memory.md) has those, and the design as a whole.
 
 ## What it holds
 
@@ -25,15 +29,23 @@ turn log and receipts, owner-only, written whole and atomically on each save. It
   - `status`: `active`, `resolved` or `forgotten`;
   - `pinned`: whether you pinned it;
   - `confidence`: how sure its maker was, from 0 to 1;
+  - `by_owner`, once you changed it on
+    [the panel](conversation-memory.md#the-panel-what-this-conversation-remembers): when you
+    edited it (`edited_ms`), when you forgot it and its status before (`forgot`: `at_ms` and
+    `was`), and each place you kept it (`kept`: `topic` and `at_ms`);
 - `left_out`: the messages left out of it, each by its `id`, with why (`"why": "labels"` and the
   `labels` the light model's label policy forbids; see [Labels](#labels));
 - `rebuilt`: the place (`seq`) of the last message its last [rebuild](#rebuilds) covered;
-- `due`: `edited` or `deleted` while a rebuild is due because you edited or deleted a message.
+- `due`: `edited` or `deleted` while a rebuild is due because you edited or deleted a message;
+- `corrections`: the turns you marked as [corrections](conversation-memory.md#corrections),
+  each by its `question` and `answer` ids, with when you marked it (`at_ms`) and whether the
+  next update has yet to read it again (`pending`).
 
 Reading it never fails: a missing file is reported as missing, and one that can't be read or
 parsed, or holds what a save never writes (an item without a source, two items with one id, an
 id past the count of items added, a confidence out of its range, an item changed at a revision
-the memory hasn't reached), as
+the memory hasn't reached, one that says when it was forgotten but isn't, a correction naming
+no turn, or one turn marked twice), as
 corrupt, saying why. A conversation goes on without it either way.
 
 ## How it changes
@@ -43,13 +55,14 @@ cites) or resolves them, and names the memory's revision it was made from and th
 it covers. It is saved only while the memory is still at that revision, and the save raises it;
 otherwise it is out of date, nothing is saved, and it is made again from the memory as it is.
 A patch isn't saved over a corrupt memory, which must be rebuilt first. No patch changes a
-forgotten item.
+forgotten item, nor the kind, text or confidence of one you edited.
 
 ## The faithfulness check
 
 Before a patch is saved, each item it adds or changes is checked against the messages it cites.
 It is dropped when it cites no message, cites a message left out of the memory, cites a message
-the turn log doesn't have, names an item it can't change, would make an instruction cite a
+the turn log doesn't have, names an item it can't change (a forgotten one, one resolved
+already, or one you edited, in its kind, text or confidence), would make an instruction cite a
 message that isn't yours, or when the messages it cites don't support it. An item that cites a
 message left out is dropped before anything is asked about it.
 Whether the messages support an item is asked of a model on this agent, never a peer's; an item
@@ -75,16 +88,16 @@ question's context shows it (`Fact, resolved: …`); a forgotten item takes none
 
 Each save keeps the memory within the limit. When it would go over:
 
-1. the resolved items of each kind that you didn't pin are merged into the first of them: its
-   text is theirs joined with `; ` (cut at 500 characters), it cites every message any of them
-   cited, and it is as sure as the least sure of them. Since a responder gets an item only if it
-   may see every message the item cites, a merged item goes only to the responders that could
-   see all its parts;
+1. the resolved items of each kind that you didn't pin, edit or keep are merged into the first
+   of them: its text is theirs joined with `; ` (cut at 500 characters), it cites every message
+   any of them cited, and it is as sure as the least sure of them. Since a responder gets an
+   item only if it may see every message the item cites, a merged item goes only to the
+   responders that could see all its parts;
 2. while it is still over, the item worth least goes: a resolved one before an active one, then
    the least sure, then the one changed longest ago.
 
-A pinned item is never merged nor dropped. When the pinned items alone are over the limit, they
-are all kept.
+An item you pinned or edited is never merged nor dropped, and one you kept is never merged.
+When the items you pinned or edited are alone over the limit, they are all kept.
 
 ## Rebuilds
 
@@ -106,13 +119,14 @@ conversation grows: the items that cite an earlier turn are kept as they are, wi
 weighed again, and are shown to the light model with the turns it sends, so it can update or
 resolve them; the others are made anew. A rebuild because `memory.json` is missing or corrupt,
 or because you edited or deleted a message, still starts from the first turn. The items you
-pinned are kept while the messages they cite are still there. Only
-after you edit a message one of them cites is it weighed again by the same model, against the
-message as edited: it is dropped when the message no longer supports it, and when the model
-can't weigh it the rebuild fails and is tried again rather than drop it. Your forgotten items are
-kept while the messages they cite are still there. The rebuilt memory replaces the old one only
-while that is as the rebuild found it; otherwise the rebuild starts again. It is recorded as an
-update is, with why it rebuilt.
+pinned, edited, forgot or kept are kept as they are while the messages they cite are still
+there. Only after you edit a message that one you pinned or kept cites is it weighed again by
+the same model, against the message as edited: it is dropped when the message no longer
+supports it, and when the model can't weigh it the rebuild fails and is tried again rather than
+drop it. One in your own words isn't weighed again. The turns you marked as corrections stay
+marked, each flagged as one in the prompt that sends it. The rebuilt memory replaces the old
+one only while that is as the rebuild found it; otherwise the rebuild starts again. It is
+recorded as an update is, with why it rebuilt.
 
 ### Editing and deleting a message
 
@@ -128,10 +142,11 @@ Either keeps the message's id and place, so the messages after it keep theirs, a
 conversation's turn log whole again (`edited_ms` or `deleted_ms` on the message says when). A
 deleted message goes in no question's context again, nor does the turn it was part of, and
 search no longer finds it. A delete drops each memory item that cites the message at once,
-pinned or not, so no context holds one even before the rebuild. Both mark the memory `due` for a
-rebuild, which the next update makes; it is queued at once when a light model is named. When
-there is no `memory.json` yet, or it is corrupt, an empty one marked `due` is written, so a
-rebuild already running from the message as it was is made again instead of saved.
+whatever you did to it, and unmarks its turn if you marked it as a correction, so no context
+holds one even before the rebuild. Both mark the memory `due` for a rebuild, which the next
+update makes; it is queued at once when a light model is named. When there is no
+`memory.json` yet, or it is corrupt, an empty one marked `due` is written, so a rebuild
+already running from the message as it was is made again instead of saved.
 
 ## Who gets which items
 
@@ -171,7 +186,10 @@ agent, never on a peer, with the light model you name in the chat settings (see
 [The light model](#the-light-model)); without one, nothing is updated. It sends that model the
 memory's items it may see and the turns after the last message the memory covers, and gets back
 a patch that adds, updates and resolves items. A change to an item the model wasn't shown is
-refused. The patch goes through [the faithfulness check](#the-faithfulness-check), asked of the
+refused. A turn you marked as a [correction](conversation-memory.md#corrections) since the last
+save is sent again, flagged as one, though the memory took it in already, and the model is told
+to leave the words of an item you edited as they are. The patch goes through
+[the faithfulness check](#the-faithfulness-check), asked of the
 same model, and is saved only if the memory is still at the revision the update read; otherwise
 the update starts again from the new revision, three tries in all.
 
@@ -219,10 +237,11 @@ message's text:
   `error`;
 - `base` and `revision`: the revision it read and the one it saved; `redone`: how many times it
   started again because the memory moved on;
-- `turns` sent to the model, and `kept`: the changes saved;
+- `turns` sent to the model (the corrections it sent again among them), and `kept`: the changes
+  saved;
 - `left_out`: the messages it left out, with why; `dropped`: the ids of the items it dropped
-  because they cite one (a rebuild also names here the pinned or forgotten items it couldn't
-  keep because a message they cite was deleted);
+  because they cite one (a rebuild also names here the items you pinned, edited, forgot or kept
+  that it couldn't keep because a message they cite was deleted);
 - `rejections`: why the faithfulness check rejected each change it rejected: `no_sources`,
   `left_out` or `not_in_log` (with the message's `id`), `no_item` (with the item's `id`),
   `empty`, `not_owners` (an instruction that would cite a message that isn't yours, with its
@@ -232,12 +251,13 @@ message's text:
   `deleted`;
 - `window`: when a rebuild every 50 turns sent only the latest turns, which: `from` (the first
   it sent, by its number among the turns the light model may see), `of` (how many those are)
-  and `older` (how many items it kept as they were because they cite an earlier turn, pinned
-  and forgotten ones aside), for example `{"from": 1801, "of": 2000, "older": 37}`;
+  and `older` (how many items it kept as they were because they cite an earlier turn, the items
+  you pinned, edited, forgot or kept aside), for example
+  `{"from": 1801, "of": 2000, "older": 37}`;
 - `merged` (each `into` an item, `from` the items merged into it) and `trimmed` (the ids of the
   items dropped for room): what keeping the [size limit](#its-size-limit) did.
 
-## What comes later
+## The later phases
 
 Phase 3 builds the memory, its updates and rebuilds, and its place in a question's context.
 The later phases of [#2062](https://github.com/mcbelton/proofkin/issues/2062) build on it:
@@ -248,9 +268,12 @@ The later phases of [#2062](https://github.com/mcbelton/proofkin/issues/2062) bu
   email" in a question mean the most recent of them, whose cited messages' passages go first.
   With a [local embedding model](chat-index.md#embeddings) named, recall also finds passages in
   other words.
-- **The panel and evals** ([#2067](https://github.com/mcbelton/proofkin/issues/2067), phase 5):
-  until then the page shows no working memory, its items or its update records, and offers no
-  way to pin or forget an item; `pinned` and `forgotten` are kept and honored as above.
+- **The panel, Keep this and the evals**
+  ([#2067](https://github.com/mcbelton/proofkin/issues/2067), phase 5): the page shows the
+  memory's items beside their conversation, where you edit, pin, forget and restore them and
+  mark answers as corrections; Keep this keeps an item in your knowledge, only on your click;
+  and an eval set holds what a question carries to gates in every test run. See
+  [Conversation memory](conversation-memory.md).
 
-The page doesn't offer editing or deleting a message, nor the `memory_chars` and
-`memory_model` settings, yet: the routes above do.
+The page doesn't offer editing or deleting a message, the update records, nor the
+`memory_chars` and `memory_model` settings, yet: the routes above do.

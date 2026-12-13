@@ -329,6 +329,7 @@ mod tests {
             status: Status::Active,
             pinned: false,
             confidence: 0.9,
+            by_owner: Default::default(),
         };
         let memory = Memory {
             revision: 1,

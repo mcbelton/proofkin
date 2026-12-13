@@ -10,6 +10,7 @@ import { branchRow, tableHeaders } from "./documents.mjs";
 import { graphFit } from "./plan-graph.mjs";
 import { tableFit } from "./plan-table.mjs";
 import { NEXT_STEPS, openNextSteps } from "./chat-actions.mjs";
+import { MEMORY, memoryItem, openMemory } from "./chat-memory.mjs";
 import { STANDIN_TRIAL, standinLayout } from "./standin.mjs";
 import { boardItemsFlow } from "./board-items.mjs";
 
@@ -196,6 +197,127 @@ export const SCREENS = [
       await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-form`)).toBeVisible();
       await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-to`)).toBeFocused();
       await expect(page.locator(`#chat-action-${NEXT_STEPS.flagged}-save`)).toHaveText("Save draft");
+    },
+  },
+  {
+    name: "What this conversation remembers",
+    root: "#main",
+    open: async (page) => {
+      // Beside a long Ask an agent conversation, what it remembers (#2067, e2e/ux/chat-memory.mjs),
+      // shown with What it remembers: its items, one pinned, one resolved, one from labeled Microsoft
+      // 365 content, each linking to the turns it comes from. A link shows its turn, focused and
+      // framed.
+      await openMemory(page);
+      const goal = memoryItem(page, "i1");
+      await expect(goal.locator(".chat-memory-from")).toHaveText("From “Which room is free for the launch review on Thursday?”");
+      await expect(memoryItem(page, "i2").locator(".chat-memory-item-top")).toContainText("Pinned");
+      await expect(memoryItem(page, "i6").locator(".chat-memory-item-top")).toContainText("Resolved");
+      await expect(memoryItem(page, "i7").locator(".chat-memory-labels")).toHaveText("Microsoft 365 content labeled General");
+      await expect(page.locator("#chat-memory-forgotten-toggle")).toHaveText("Show forgotten items (1)");
+      await goal.locator(".chat-memory-from button").click();
+      const turn = page.locator(`#ask-turn-${MEMORY.firstTask}`);
+      await expect(turn).toBeFocused();
+      await expect(turn).toHaveAttribute("data-cited", "true");
+    },
+  },
+  {
+    name: "What this conversation remembers: editing an item",
+    root: "#main",
+    open: async (page) => {
+      // An item edited in its place (#2067): its words, saved with Enter, show marked Edited; the
+      // next one's form open, its words focused, with its kind, Cancel and Save item.
+      await openMemory(page);
+      const room = memoryItem(page, "i2");
+      await room.getByRole("button", { name: "Edit", exact: true }).click();
+      const words = page.locator("#chat-memory-i2-text");
+      await expect(words).toBeFocused();
+      await words.fill("Book Room 4 for the review and the coffee");
+      await words.press("Enter");
+      await expect(room.locator(".chat-memory-text")).toHaveText("Book Room 4 for the review and the coffee");
+      await expect(room.locator(".chat-memory-item-top")).toContainText("Edited");
+      await expect(room.getByRole("button", { name: "Edit", exact: true })).toBeFocused();
+      const goal = memoryItem(page, "i1");
+      await goal.getByRole("button", { name: "Edit", exact: true }).click();
+      await expect(page.locator("#chat-memory-i1-text")).toBeFocused();
+      await expect(page.locator("#chat-memory-i1-kind")).toHaveValue("goal");
+      await expect(goal.locator('button[type="submit"]')).toHaveText("Save item");
+    },
+  },
+  {
+    name: "What this conversation remembers: pinned and forgotten items",
+    root: "#main",
+    open: async (page) => {
+      // Pin, pressed while pinned; Forget takes an item out of every question, a line offering to
+      // restore it; the forgotten items, shown on request, each restored as it was (#2067).
+      await openMemory(page);
+      const goal = memoryItem(page, "i1");
+      await goal.getByRole("button", { name: "Pin", exact: true }).click();
+      await expect(goal.getByRole("button", { name: "Unpin", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await memoryItem(page, "i3").getByRole("button", { name: "Forget", exact: true }).click();
+      await expect(memoryItem(page, "i3")).toHaveCount(0);
+      await expect(page.locator("#chat-memory-undo")).toContainText("“The review starts at 3 PM” forgotten: no question takes it now.");
+      await expect(page.locator("#chat-memory-undo button")).toBeFocused();
+      await page.locator("#chat-memory-forgotten-toggle").click();
+      const forgotten = page.locator("#chat-memory-forgotten-list .chat-memory-item");
+      await expect(forgotten).toHaveCount(2);
+      await page.locator('#chat-memory-forgotten-list [data-memory-item="i9"]').getByRole("button", { name: "Restore" }).click();
+      await expect(memoryItem(page, "i9")).toBeVisible();
+      await expect(forgotten).toHaveCount(1);
+    },
+  },
+  {
+    name: "What this conversation remembers: an answer marked as a correction",
+    root: "#main",
+    open: async (page) => {
+      // While the panel shows, each answer offers Mark as correction (#2067). Marked, the panel says
+      // the next update reads its turn again; once that update ends, which the agent says on its
+      // live stream (here, the routes' update ends and the page gets the agent's event), the item
+      // it corrected shows its new words, marked Correction.
+      const served = await openMemory(page);
+      const mark = page.locator(`#ask-correction-${MEMORY.correctionTask}`);
+      await expect(mark).toHaveText("Mark as correction");
+      await mark.click();
+      await expect(mark).toHaveText("Unmark correction");
+      await expect(mark).toHaveAttribute("aria-pressed", "true");
+      await expect(page.locator("#chat-memory-status")).toContainText("Updating from the latest answers…");
+      await expect(page.locator(`#chat-memory-corrections [data-correction="${MEMORY.correctionAnswer}"]`))
+        .toContainText("The next update reads it again.");
+      served.finishUpdate();
+      await page.evaluate((conversation) => window.applyEvent({ type: "chat-memory", conversation }), MEMORY.conversation);
+      const fact = memoryItem(page, "i3");
+      await expect(fact.locator(".chat-memory-text")).toHaveText("The review starts at 4 PM, not 3 PM");
+      await expect(fact.locator(".chat-memory-item-top")).toContainText("Correction");
+      await expect(page.locator("#chat-memory-status")).not.toContainText("Updating");
+    },
+  },
+  {
+    name: "What this conversation remembers: Keep this",
+    root: "#main",
+    open: async (page) => {
+      // At the end of a long conversation its corrections and procedures are offered to keep, and
+      // none is kept until the owner chooses where (#2067). Kept as a decision, its offer goes and
+      // the item says where it went. Keep this on an item of labeled Microsoft 365 content: in a
+      // topic kept private, as the owner's decisions carry no label.
+      const served = await openMemory(page);
+      const offer = page.locator("#chat-memory-offer");
+      await expect(offer).toBeVisible();
+      await expect(offer.locator(".chat-memory-offered")).toHaveCount(3);
+      expect(served.remembered.kept).toEqual([]);
+      const demo = offer.locator('[data-memory-offer="i8"]');
+      await expect(demo).toContainText("A correction you marked");
+      await demo.getByRole("button", { name: "Keep this…" }).click();
+      await expect(page.locator("#chat-memory-offer-i8-to-decisions")).toBeChecked();
+      expect(served.remembered.kept).toEqual([]);
+      await demo.getByRole("button", { name: "Keep as a decision" }).click();
+      await expect(offer.locator('[data-memory-offer="i8"]')).toHaveCount(0);
+      await expect(memoryItem(page, "i8").locator(".chat-memory-item-top")).toContainText("Kept in your decisions");
+      expect(served.remembered.kept).toEqual([{ item: "i8", to: "decisions" }]);
+      const budget = memoryItem(page, "i7");
+      await budget.getByRole("button", { name: "Keep this…" }).click();
+      await expect(page.locator("#chat-memory-i7-to-decisions")).toBeDisabled();
+      await expect(page.locator("#chat-memory-i7-private")).toBeChecked();
+      await page.locator("#chat-memory-i7-topic").fill("launch-notes");
+      await expect(budget.getByRole("button", { name: "Keep in topic" })).toBeEnabled();
     },
   },
   {

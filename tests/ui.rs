@@ -23240,6 +23240,31 @@ fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Beside an Ask an agent conversation, What it remembers shows the panel "What this conversation
+/// remembers" (#2067), hidden at first and kept so by this browser, reading nothing while hidden:
+/// its items with their kinds, what was done to them, the Microsoft 365 labels of what they cite
+/// and the turns they come from, each a link that shows and focuses that turn, its older pages
+/// read first. The owner edits an item in place (a refusal keeps what was typed, and so does a
+/// switch to another view), pins and unpins it, forgets it with a Restore, and restores the
+/// forgotten ones; while the panel shows, each answer offers Mark as correction, and once the
+/// update it queues ends the panel shows the items it changed. Keep this keeps an item in a topic
+/// or the owner's decisions only on their click, where they choose, an item of labeled Microsoft
+/// 365 content in a topic kept private; a long conversation's corrections and procedures are
+/// offered, none kept on its own; empty, unreadable and failed reads say so
+/// (tests/chat_memory.test.cjs, run in node).
+#[test]
+fn the_chat_memory_panel_shows_items_with_their_turns_and_keeps_one_only_on_the_owners_click() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_memory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the chat memory panel tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Under an answer, the next steps through the owner's other tools (#1746) show in #1745's cards,
 /// each with exactly what it makes: a pull request's comment or review, with no control that
 /// approves or merges; a plan's drafted text, started by its sign-off; a digital worker and its

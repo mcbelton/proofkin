@@ -58,6 +58,8 @@ pub use crate::shelves::is_id;
 
 pub mod context;
 pub mod embed;
+#[cfg(test)]
+mod evals;
 mod folder;
 pub mod index;
 pub mod memory;

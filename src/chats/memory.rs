@@ -35,6 +35,14 @@
 //! - **Rebuilds** ([`update`]) make it anew from the turn log when `memory.json` is missing or
 //!   corrupt, every [`REBUILD_TURNS`] turns, and when the owner edits or deletes a message
 //!   ([`mark`]); a rebuild replaces it only while it is as the rebuild found it ([`replace`]).
+//!
+//! - **The owner's panel** (#2067, [`owner`]) shows its items with the messages they cite, and
+//!   lets the owner edit, pin, forget and restore an item ([`ByOwner`]), and mark an answer's
+//!   turn a correction ([`Memory::corrections`]), which the next update sends the light model
+//!   again so the items it corrects are updated.
+//! - **Keep this** (#2067, [`keep`]) keeps an item in a knowledge topic or the owner's
+//!   decisions, with the conversation and messages it comes from, only on the owner's click;
+//!   at the end of a long conversation, its corrections and procedures are offered to keep.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -48,6 +56,8 @@ use crate::develop::cut;
 use crate::redact::redact;
 use crate::store::write_atomic_private;
 
+pub mod keep;
+pub mod owner;
 pub mod update;
 
 /// The working memory's file, in a conversation's folder.
@@ -123,6 +133,10 @@ pub struct Item {
     pub pinned: bool,
     /// How sure its maker was of it, from 0 to 1.
     pub confidence: f64,
+    /// What the owner did to it on the memory's panel besides pinning it: edited, forgot or
+    /// kept it (see [`owner`] and [`keep`]).
+    #[serde(default, skip_serializing_if = "ByOwner::is_empty")]
+    pub by_owner: ByOwner,
 }
 
 impl Item {
@@ -134,10 +148,82 @@ impl Item {
         }
     }
 
+    /// Whether the owner edited it: its words are theirs, which no patch changes (see
+    /// [`check`]), and no save over the size limit merges or drops it (see [`fit`]).
+    pub fn edited(&self) -> bool {
+        self.by_owner.edited_ms.is_some()
+    }
+
+    /// Whether the owner pinned, edited, forgot or kept it: a rebuild from the turn log keeps it
+    /// as it is while the messages it cites are there (see [`update`]).
+    pub fn owners(&self) -> bool {
+        self.pinned || self.status == Status::Forgotten || !self.by_owner.is_empty()
+    }
+
     /// Whether a save over the size limit may merge it with the other resolved items of its
-    /// kind (see [`fit`]).
+    /// kind (see [`fit`]): never one the owner pinned, edited or kept.
     fn mergeable(&self) -> bool {
-        self.status == Status::Resolved && !self.pinned
+        self.status == Status::Resolved && !self.owners()
+    }
+}
+
+/// What the owner did to an item on the memory's panel besides pinning it (see [`owner`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByOwner {
+    /// When they last edited it (see [`Item::edited`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_ms: Option<u64>,
+    /// When they forgot it, and what it was before: restoring it makes it so again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forgot: Option<Forgot>,
+    /// Where they kept it, oldest first (see [`keep`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<Kept>,
+}
+
+impl ByOwner {
+    /// Whether the owner did none of it.
+    pub fn is_empty(&self) -> bool {
+        self.edited_ms.is_none() && self.forgot.is_none() && self.kept.is_empty()
+    }
+}
+
+/// When the owner forgot an item, and its status before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forgot {
+    pub at_ms: u64,
+    /// Active or resolved.
+    pub was: Status,
+}
+
+/// Where the owner kept an item (see [`keep`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    /// The knowledge topic it went to: `owner-decisions` for the owner's decisions.
+    pub topic: String,
+    pub at_ms: u64,
+}
+
+/// A turn the owner marked as a correction (see [`owner::correct`]): what it says outranks what
+/// the turns and items before it say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Correction {
+    /// Its question's id.
+    pub question: String,
+    /// Its answer's id: the message the owner marked.
+    pub answer: String,
+    /// When they marked it.
+    pub at_ms: u64,
+    /// No update was saved since they marked it: the next sends the light model its turn again,
+    /// saying it is a correction (see [`update`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+}
+
+impl Correction {
+    /// Whether message `id` is of its turn.
+    pub fn holds(&self, id: &str) -> bool {
+        !id.is_empty() && (self.question == id || self.answer == id)
     }
 }
 
@@ -201,6 +287,10 @@ pub struct Memory {
     /// (see [`mark`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<Rebuild>,
+    /// The turns the owner marked as corrections, in the order they marked them (see
+    /// [`owner::correct`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<Correction>,
 }
 
 impl Memory {
@@ -212,6 +302,21 @@ impl Memory {
             .filter(|item| item.status != Status::Forgotten)
             .map(|item| item.said().chars().count())
             .sum()
+    }
+
+    /// Whether `item` cites a message of a turn the owner marked as a correction.
+    pub fn corrects(&self, item: &Item) -> bool {
+        item.sources
+            .iter()
+            .any(|id| self.corrections.iter().any(|c| c.holds(id)))
+    }
+
+    /// Marks each correction the owner marked taken in: a save of what the light model made of
+    /// it, sent again, is no longer pending.
+    fn took_in_corrections(&mut self) {
+        for correction in &mut self.corrections {
+            correction.pending = false;
+        }
     }
 
     /// Drops each of its items that cites a message `gone` names, pinned or not: their ids.
@@ -255,8 +360,9 @@ impl Memory {
 
     /// Refused when it couldn't have been written so: an item without an id, a text or a
     /// source, an id that isn't `i` and one of the [`Memory::added`] numbers, two items with
-    /// one id, a confidence out of its range, or an item changed at a revision the memory
-    /// hasn't reached.
+    /// one id, a confidence out of its range, an item changed at a revision the memory
+    /// hasn't reached, one that says when it was forgotten but isn't, or one kept in a topic
+    /// without a name; a correction naming no turn, or one turn marked twice.
     fn check(&self) -> Result<()> {
         for (at, item) in self.items.iter().enumerate() {
             ensure!(!item.id.is_empty(), "item {} has no id", at + 1);
@@ -293,6 +399,37 @@ impl Memory {
                 item.id,
                 item.revision,
                 self.revision
+            );
+            if let Some(forgot) = &item.by_owner.forgot {
+                ensure!(
+                    item.status == Status::Forgotten,
+                    "item {} says when it was forgotten, but it isn't",
+                    item.id
+                );
+                ensure!(
+                    forgot.was != Status::Forgotten,
+                    "item {} was forgotten twice",
+                    item.id
+                );
+            }
+            ensure!(
+                item.by_owner.kept.iter().all(|kept| !kept.topic.is_empty()),
+                "item {} was kept in a topic without a name",
+                item.id
+            );
+        }
+        for (at, correction) in self.corrections.iter().enumerate() {
+            ensure!(
+                !correction.question.is_empty() && !correction.answer.is_empty(),
+                "correction {} names no turn",
+                at + 1
+            );
+            ensure!(
+                self.corrections[..at]
+                    .iter()
+                    .all(|other| other.answer != correction.answer),
+                "the turn of answer {} is marked a correction twice",
+                correction.answer
             );
         }
         for (at, left) in self.left_out.iter().enumerate() {
@@ -476,6 +613,7 @@ fn apply_op(memory: &mut Memory, op: &Op, revision: u64) -> Result<()> {
                 status: Status::Active,
                 pinned: false,
                 confidence: confidence_of(*confidence),
+                by_owner: ByOwner::default(),
             };
             with_sources(&mut item.sources, sources);
             memory.items.push(item);
@@ -543,7 +681,9 @@ pub fn commit(path: &Path, patch: &Patch) -> Result<Commit> {
 /// record already, and keeping the memory within `cap` characters (see [`fit`]); with what
 /// fitting it did (nothing when it wasn't saved). No item may cite a message left out: one
 /// drawn from a message before the light model's label policy forbade it is dropped with the
-/// save.
+/// save. The corrections the owner marked are no longer pending once it is saved: the update
+/// that made `patch` from the memory at its revision sent the light model each one it may see
+/// (see [`update`]).
 pub fn commit_with(
     path: &Path,
     patch: &Patch,
@@ -563,6 +703,7 @@ pub fn commit_with(
         return Ok((stale, Fitted::default()));
     }
     let mut next = apply(&memory, patch)?;
+    next.took_in_corrections();
     for left in left_out {
         if !next.leaves_out(&left.id) {
             next.left_out.push(left.clone());
@@ -613,12 +754,12 @@ fn worth(a: &Item, b: &Item) -> Ordering {
 }
 
 /// Keeps `memory` within `cap` characters (see [`Memory::chars`]); what it did. Over it, the
-/// resolved items of each kind that aren't pinned are merged into the first of them, its text
-/// theirs joined (cut at [`MAX_ITEM_CHARS`]), citing every message any of them cited, as sure
-/// as the least sure of them; then, while it is still over, the item worth least (see
-/// [`worth`]) is dropped, the first of equals. A pinned item is never merged nor dropped: when
-/// the pinned items alone are over the limit, they are all kept. A forgotten one is left as it
-/// is.
+/// resolved items of each kind that the owner didn't pin, edit or keep are merged into the
+/// first of them, its text theirs joined (cut at [`MAX_ITEM_CHARS`]), citing every message any
+/// of them cited, as sure as the least sure of them; then, while it is still over, the item
+/// worth least (see [`worth`]) is dropped, the first of equals. An item the owner pinned or
+/// edited is never merged nor dropped: when those alone are over the limit, they are all kept.
+/// A forgotten one is left as it is.
 pub fn fit(memory: &mut Memory, cap: u32) -> Fitted {
     let cap = cap as usize;
     let mut fitted = Fitted::default();
@@ -669,7 +810,7 @@ pub fn fit(memory: &mut Memory, cap: u32) -> Fitted {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !item.pinned && item.status != Status::Forgotten)
+            .filter(|(_, item)| !item.pinned && !item.edited() && item.status != Status::Forgotten)
             .min_by(|(_, a), (_, b)| worth(a, b))
             .map(|(at, _)| at);
         let Some(at) = lowest else {
@@ -732,10 +873,10 @@ pub fn replace(path: &Path, base: Base, memory: Memory, cap: u32) -> Result<(Com
 
 /// Marks the working memory at `path` due for a rebuild from the turn log, as `why` says, and
 /// raises its revision, so a save made from it before is out of date. When the owner deleted
-/// message `message`, each item citing it is dropped first, pinned or not: their ids. A memory
-/// that is missing or corrupt is written anew, empty and marked, so a rebuild that found it so
-/// and read the message before the change isn't saved (see [`replace`]). The caller holds the
-/// conversations' lock.
+/// message `message`, each item citing it is dropped first, pinned or not: their ids; and a
+/// correction of its turn is no longer marked. A memory that is missing or corrupt is written
+/// anew, empty and marked, so a rebuild that found it so and read the message before the
+/// change isn't saved (see [`replace`]). The caller holds the conversations' lock.
 pub fn mark(path: &Path, why: Rebuild, message: &str) -> Result<Vec<String>> {
     let Loaded::Kept(mut memory) = read(path) else {
         let marked = Memory {
@@ -747,7 +888,12 @@ pub fn mark(path: &Path, why: Rebuild, message: &str) -> Result<Vec<String>> {
         return Ok(Vec::new());
     };
     let dropped = match why {
-        Rebuild::Deleted => memory.drop_citing(|id| !message.is_empty() && id == message),
+        Rebuild::Deleted => {
+            memory
+                .corrections
+                .retain(|correction| !correction.holds(message));
+            memory.drop_citing(|id| !message.is_empty() && id == message)
+        }
         _ => Vec::new(),
     };
     memory.revision += 1;
@@ -786,7 +932,8 @@ pub enum Why {
     /// It cites message `id`, which the turn log doesn't have.
     NotInLog { id: String },
     /// It names an item the memory doesn't have, or that it may not change: a forgotten one,
-    /// or one resolved already.
+    /// one resolved already, or, in its kind, text or confidence, one the owner edited, whose
+    /// words are theirs.
     NoItem { id: String },
     /// Its text is empty.
     Empty,
@@ -883,10 +1030,21 @@ async fn why_dropped(memory: &Memory, op: &Op, log: &[Message], judge: &dyn Judg
     // What the item would be, and the item it changes, if any.
     let (kind, text, status, item) = match op {
         Op::Add { kind, text, .. } => (*kind, item_text(text), Status::Active, None),
-        Op::Update { id, kind, text, .. } => {
+        Op::Update {
+            id,
+            kind,
+            text,
+            confidence,
+            ..
+        } => {
             let Some(item) = memory.item(id) else {
                 return Some(Why::NoItem { id: id.clone() });
             };
+            // The words of an item the owner edited are theirs: a patch may resolve it, or cite
+            // more messages for it, but changes nothing it says.
+            if item.edited() && (kind.is_some() || text.is_some() || confidence.is_some()) {
+                return Some(Why::NoItem { id: id.clone() });
+            }
             let text = text.as_deref().map_or_else(|| item.text.clone(), item_text);
             (kind.unwrap_or(item.kind), text, item.status, Some(item))
         }
@@ -1452,6 +1610,7 @@ mod tests {
             status,
             pinned: false,
             confidence: 0.9,
+            by_owner: ByOwner::default(),
         }
     }
 

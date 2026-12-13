@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-MEMORY-PANEL-UI-1",
+      "area": "chat conversations",
+      "claim": "Beside an Ask an agent conversation, What it remembers shows the panel \"What this conversation remembers\" (#2067), as a column after the conversation's turns, under them where the room is narrow; hidden at first, this browser keeps the owner's choice, and nothing is read while it is hidden, nor shown for a private chat. It lists the conversation's working-memory items, each with its kind, what was done to it (resolved, pinned, edited, marked a correction, kept) and the Microsoft 365 labels of what it cites, and links to the turns it comes from by their questions' words: a question and its answer are one link, a message the conversation doesn't hold isn't linked, and a link shows its turn in the conversation, focused and framed, reading the conversation's older pages first when it is among them. Reading it says so, a failed read says why in the agent's words with Try again, and an empty or unreadable memory says what fills it or why it can't be read. It is read again on its conversation's live updates, when it shows again, and as the stream opens.",
+      "tests": [
+        "ui::the_chat_memory_panel_shows_items_with_their_turns_and_keeps_one_only_on_the_owners_click"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-PANEL-UI-2",
+      "area": "chat conversations",
+      "claim": "On the panel of what a conversation remembers (#2067), the owner edits an item in its place, its words and its kind (Enter saves, Escape cancels; unchanged, nothing is sent; a refusal shows in the agent's words and keeps what was typed, as does a switch to another view and back); pins and unpins it, pressed while pinned; forgets it, which a line says with Restore focused, and restores it, there or from the forgotten items shown on request. While the panel shows, each answer offers Mark as correction, pressed once marked, and the panel lists the marked answers, saying while the next update has yet to read one again; once that update ends, the panel shows the items it changed, marked Correction, and a marked answer can be unmarked from the panel. A refusal shows under the item or the answer, in the agent's words, and the focus stays on the control, or goes to the panel's title once that control is gone.",
+      "tests": [
+        "ui::the_chat_memory_panel_shows_items_with_their_turns_and_keeps_one_only_on_the_owners_click"
+      ]
+    },
+    {
+      "id": "CHAT-MEMORY-PANEL-UI-3",
+      "area": "chat conversations",
+      "claim": "Keep this (#2067) keeps an item of what a conversation remembers only on the owner's click and where they choose: showing the panel, opening the form and cancelling it keep nothing. The form offers a knowledge topic, named in a field that suggests the owner's topics, kept private if they say, or their decisions, its button saying which; for an item of labeled Microsoft 365 content the decisions are disabled, saying why, and the topic starts private. A refusal shows in the form in the agent's words, keeping what was chosen and typed, the topic's field focused; once kept, a toast says where, and the item says it was kept there. At the end of a long conversation the panel offers its corrections and procedures to keep, each saying why, Keep this starting where it is offered to go; offering them keeps nothing, and one kept is offered no more.",
+      "tests": [
+        "ui::the_chat_memory_panel_shows_items_with_their_turns_and_keeps_one_only_on_the_owners_click"
+      ]
+    }
+  ]
+}

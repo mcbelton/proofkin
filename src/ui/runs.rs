@@ -576,6 +576,10 @@ pub(super) async fn audit(
                 crate::audit::AuditRecord::InboxCall(call) => {
                     Some(("inbox_call_text", call.describe()))
                 }
+                // Shown as a conversation's line is: it names the conversation by its id.
+                crate::audit::AuditRecord::ChatMemory(memory) => {
+                    Some(("conversation_text", memory.describe()))
+                }
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);

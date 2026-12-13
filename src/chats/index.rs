@@ -252,8 +252,9 @@ impl Index {
 
     /// The best `limit` chunks of conversation `conversation` for `terms`, the best first: what
     /// recall reads (see [`super::recall`]). Their ranking is bm25's over that conversation's
-    /// chunks, for `terms`' words (see [`recall_terms`]); with an embedding model, fused by
-    /// Reciprocal Rank Fusion with the ranking of the chunks whose vectors are nearest
+    /// chunks, for `terms`' words (see [`recall_terms`]), the first `own` of them (the
+    /// question's own) weighing more than the others (see [`ranked`]); with an embedding model,
+    /// fused by Reciprocal Rank Fusion with the ranking of the chunks whose vectors are nearest
     /// `meaning`'s. As [`Index::search`], it is made anew from the turn logs first when it must
     /// be; it then catches up with that conversation alone, when its files changed since it was
     /// indexed, as after an update that failed. When the model fails, the log says why and
@@ -262,6 +263,7 @@ impl Index {
         &self,
         conversation: &str,
         terms: &str,
+        own: usize,
         meaning: &str,
         limit: usize,
     ) -> Result<Vec<Hit>> {
@@ -288,7 +290,7 @@ impl Index {
             return Ok(Vec::new());
         }
         self.with_ready(Behind::One(conversation), |conn| {
-            let lexical = ranked(conn, conversation, &terms, limit)?;
+            let lexical = ranked(conn, conversation, &terms, own, limit)?;
             let Some((model, asked)) = &asked else {
                 return Ok(lexical);
             };
@@ -1131,15 +1133,30 @@ fn hits(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
 /// bm25 with that conversation's chunks as the corpus, the best first. FTS5 finds its chunks
 /// with any of the terms, and each is scored here: FTS5's own bm25 counts the chunks of each
 /// term across the whole index, which takes long in a large one.
+///
+/// The first `own` terms are the question's own, each weighing in full. The others, what the
+/// question follows up (the working memory's entities, the last turn), each weigh `own` over
+/// their count, at most in full: together no more than the question's own, so a passage with
+/// the question's words isn't outranked by one with many words of the turn before. Without a
+/// term of the question's own, or with only those, each weighs in full, as bm25 weighs them.
 fn ranked(
     conn: &Connection,
     conversation: &str,
     terms: &[String],
+    own: usize,
     limit: usize,
 ) -> Result<Vec<Hit>> {
     if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    let own = own.min(terms.len());
+    let others = match own {
+        0 => 1.0,
+        own => (own as f64 / (terms.len() - own).max(1) as f64).min(1.0),
+    };
+    let weights: Vec<f64> = (0..terms.len())
+        .map(|term| if term < own { 1.0 } else { others })
+        .collect();
     let any: Vec<String> = terms.iter().map(|term| quoted(term)).collect();
     let query = format!(
         "conversation : ^{} AND text : ({})",
@@ -1202,9 +1219,10 @@ fn ranked(
             hit.score = counts
                 .iter()
                 .zip(&idf)
-                .map(|(&n, idf)| {
+                .zip(&weights)
+                .map(|((&n, idf), weight)| {
                     let n = f64::from(n);
-                    idf * n * (BM25_K1 + 1.0) / (n + norm)
+                    weight * idf * n * (BM25_K1 + 1.0) / (n + norm)
                 })
                 .sum();
             hit
@@ -1617,7 +1635,9 @@ mod tests {
 
         ask_held("And the egret report?", 2);
         assert!(finds(&index, "egret").is_empty(), "the update failed");
-        let recalled = index.recall(&first.id, "egret report", "", 10).unwrap();
+        let recalled = index
+            .recall(&first.id, "egret report", usize::MAX, "", 10)
+            .unwrap();
         assert!(
             recalled
                 .iter()
@@ -1819,7 +1839,7 @@ mod tests {
                 .search(query)
                 .unwrap_or_else(|e| panic!("{query}: {e:#}"));
             index
-                .recall(&c.id, query, query, 10)
+                .recall(&c.id, query, usize::MAX, query, 10)
                 .unwrap_or_else(|e| panic!("{query}: {e:#}"));
         }
         let ids = |query: &str, terms| -> Vec<String> {
@@ -1842,7 +1862,9 @@ mod tests {
         assert!(ids("conversation:abc", Terms::Any).is_empty());
         assert_eq!(ids("text:x", Terms::Every), std::slice::from_ref(&c.id));
         assert_eq!(ids("\u{93e} gate", Terms::Any), std::slice::from_ref(&c.id));
-        let recalled = index.recall(&c.id, "NOT gate) OR (near", "", 10).unwrap();
+        let recalled = index
+            .recall(&c.id, "NOT gate) OR (near", usize::MAX, "", 10)
+            .unwrap();
         assert_eq!(recalled.len(), 1, "{recalled:?}");
         assert_eq!(rows(&index).len(), 2, "nothing was dropped");
     }
@@ -2001,9 +2023,9 @@ mod tests {
         bm25.sync().unwrap();
         let asked = "automobile repairs";
 
-        let alone = bm25.recall(&c.id, asked, asked, 10).unwrap();
+        let alone = bm25.recall(&c.id, asked, usize::MAX, asked, 10).unwrap();
         let conn = bm25.existing().unwrap().unwrap();
-        let ranking = ranked(&conn, &c.id, &recall_terms(asked), 10).unwrap();
+        let ranking = ranked(&conn, &c.id, &recall_terms(asked), usize::MAX, 10).unwrap();
         assert_eq!(alone, ranking);
         let found: Vec<&str> = alone.iter().map(|hit| hit.message.as_str()).collect();
         assert_eq!(
@@ -2013,12 +2035,15 @@ mod tests {
         assert!(!found.contains(&parked.as_str()), "bm25 misses it");
 
         let broken = store.index().with_embedder(Some(Arc::new(Broken)));
-        assert_eq!(broken.recall(&c.id, asked, asked, 10).unwrap(), alone);
+        assert_eq!(
+            broken.recall(&c.id, asked, usize::MAX, asked, 10).unwrap(),
+            alone
+        );
 
         let ideas = store.index().with_embedder(Some(Arc::new(Ideas)));
         assert_eq!(ideas.embed_pending().unwrap(), 6);
         assert_eq!(counts(&ideas), (6, 6, 0));
-        let fused = ideas.recall(&c.id, asked, asked, 10).unwrap();
+        let fused = ideas.recall(&c.id, asked, usize::MAX, asked, 10).unwrap();
         let at = |id: &str| fused.iter().position(|hit| hit.message == id);
         let parked_at = at(&parked).unwrap_or_else(|| panic!("fusion finds it: {fused:?}"));
         let both = [at(&c.messages[2].id), at(&c.messages[3].id)];
@@ -2105,7 +2130,9 @@ mod tests {
 
         gate.open();
         assert_eq!(embedded(&index), (6, 6, 0));
-        let fused = index.recall(&c.id, "automobile", "automobile", 10).unwrap();
+        let fused = index
+            .recall(&c.id, "automobile", usize::MAX, "automobile", 10)
+            .unwrap();
         assert_eq!(fused[0].message, c.messages[0].id);
 
         store
@@ -2232,7 +2259,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(embedded(&index), (7, 7, 0), "the new message's too");
-        let fused = index.recall(&c.id, "automobile", "automobile", 10).unwrap();
+        let fused = index
+            .recall(&c.id, "automobile", usize::MAX, "automobile", 10)
+            .unwrap();
         let found: Vec<&str> = fused.iter().map(|hit| hit.message.as_str()).collect();
         assert_eq!(
             found,

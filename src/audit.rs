@@ -567,6 +567,7 @@ pub enum AuditRecord {
     PeerName(Box<PeerNameRecord>),
     FixMain(FixMainRecord),
     InboxCall(Box<InboxCallRecord>),
+    ChatMemory(Box<ChatMemoryRecord>),
 }
 
 /// That this agent's owner changed the name its web UI shows a peer by (#1890, see
@@ -807,6 +808,52 @@ impl ConversationRecord {
             (ConversationEvent::Purged, _) => "removed for good, with its images",
         };
         format!("Chat conversation {} {what}", self.id)
+    }
+}
+
+/// What the owner did with an item of a chat conversation's working memory (#2067, see
+/// [`crate::chats::memory::owner`]): forgot it, restored it, or kept it in a knowledge topic
+/// or their decisions. Named by the ids of its conversation and item, and the topic it went
+/// to, never by what it says, which stays in the owner's profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMemoryRecord {
+    pub ts_ms: u64,
+    pub chat_memory: ChatMemoryEvent,
+    /// The conversation's id.
+    pub conversation: String,
+    /// The item's id in its working memory.
+    pub item: String,
+    /// Where an item kept went: its knowledge topic (`owner-decisions` for the owner's
+    /// decisions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+}
+
+/// What the owner did with an item of a chat conversation's working memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMemoryEvent {
+    /// Forgotten: archived, and restored when the owner says.
+    Forgotten,
+    Restored,
+    /// Kept in a knowledge topic or the owner's decisions.
+    Kept,
+}
+
+impl ChatMemoryRecord {
+    /// In words: "Item i3 of chat conversation 0123456789abcdef's memory forgotten", "… kept
+    /// in knowledge topic launch-notes".
+    pub fn describe(&self) -> String {
+        let what = match (self.chat_memory, &self.topic) {
+            (ChatMemoryEvent::Forgotten, _) => "forgotten".to_owned(),
+            (ChatMemoryEvent::Restored, _) => "restored".to_owned(),
+            (ChatMemoryEvent::Kept, Some(topic)) => format!("kept in knowledge topic {topic}"),
+            (ChatMemoryEvent::Kept, None) => "kept".to_owned(),
+        };
+        format!(
+            "Item {} of chat conversation {}'s memory {what}",
+            self.item, self.conversation
+        )
     }
 }
 
@@ -1275,6 +1322,15 @@ impl AuditLog {
     /// Notes what became of one of the owner's chat conversations, by its id only (see
     /// [`ConversationRecord`]).
     pub fn record_conversation(&self, mut record: ConversationRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes what the owner did with an item of a chat conversation's working memory, by the
+    /// ids of the item and its conversation only (see [`ChatMemoryRecord`]).
+    pub fn record_chat_memory(&self, mut record: ChatMemoryRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
