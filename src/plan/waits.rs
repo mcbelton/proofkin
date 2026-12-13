@@ -9,9 +9,14 @@
 //! Plans that change the same files make conflicting pull requests: when a plan is checked or
 //! started, the files its steps change are compared with those of the running plans and the
 //! open pull requests of its repository, and each overlap is shown as a warning with a fix
-//! that adds the `wait:` line (see [`overlaps`]). A step's text says what it changes (paths
-//! named as reading, after "Read first" or "Follow", don't count: see [`files_changed`]);
-//! once a step has a commit or a pull request, what they change replaces that guess (#1171).
+//! that adds the `wait:` line (see [`overlaps`]). A step's text says what it changes: only the
+//! paths in a sentence that says the step changes them count, not those it cites as context
+//! or cause, nor those it names to read, after "Read first" or "Follow" (see
+//! [`changes_named`], #2346), and each keeps that sentence and its step
+//! ([`PlanFiles::sentences`]): each overlap, and each wait made of one, keeps them as what made
+//! it ([`Guess`]), and its owner can clear such a wait as not a real overlap (see
+//! [`super::RunPauses::not_overlapping`]). Once a step has a commit or a pull request, what
+//! they change replaces that guess (#1171).
 //! A wait for one of a running plan's open pull requests settles the files it changes, and an
 //! overlap only through such pull requests offers to wait for them before the plan (#1582).
 //! Plan conventions with `wait: overlapping` add those `wait:` lines themselves, but for an
@@ -116,6 +121,12 @@ pub struct WaitOn {
     /// they were known as the wait was added (#2034): its text names them while it waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What made the overlap check guess that the plan, or the plan it waits for, changes
+    /// [`Self::files`] (#2346): each step whose text says so, with that sentence, where no
+    /// commit or pull request's diff does. Its card shows them, so that its owner can tell a
+    /// real overlap from a path a step only cites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guesses: Vec<Guess>,
 }
 
 impl WaitOn {
@@ -127,8 +138,36 @@ impl WaitOn {
             text,
             blocked: false,
             files: Vec::new(),
+            guesses: Vec::new(),
         }
     }
+}
+
+/// A sentence of a step's text that says the step changes a file (#2346).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sentence {
+    /// The step's id.
+    pub step: String,
+    /// The sentence, after the lead-in of the list it is an item of where that lead-in says
+    /// the step changes what follows (see [`changes_named`]).
+    pub text: String,
+}
+
+/// What made the overlap check guess that a plan changes files an overlap or a wait names
+/// (#2346): a sentence of one of its steps' text that says the step changes them, where no
+/// commit or pull request's diff says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guess {
+    /// The plan the overlap is with, or the wait waits for, when the step is one of its; none
+    /// for a step of the plan whose overlap or wait it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
+    /// The step's id.
+    pub step: String,
+    /// The sentence (see [`Sentence::text`]).
+    pub sentence: String,
+    /// The files of the overlap or the wait it says the step changes.
+    pub files: Vec<String>,
 }
 
 /// Where a wait is.
@@ -556,13 +595,17 @@ pub fn files_named(text: &str) -> BTreeSet<String> {
         if word.contains("://") || word.contains('@') {
             continue;
         }
-        let word = word.trim_matches(|c: char| {
+        let marks = |c: char| {
             matches!(
                 c,
                 '`' | '"' | '\'' | '[' | ']' | '<' | '>' | '*' | '{' | '}'
             )
-        });
-        let word = word.trim_end_matches(['.', ':', '!', '?']);
+        };
+        // The marks around it, also before a stop or a colon after them: `src/plan.rs`:.
+        let word = word
+            .trim_matches(marks)
+            .trim_end_matches(['.', ':', '!', '?'])
+            .trim_end_matches(marks);
         // A line number after it: src/plan.rs:42.
         let word = match word.rsplit_once(':') {
             Some((path, line)) if line.bytes().all(|b| b.is_ascii_digit()) => path,
@@ -597,15 +640,80 @@ pub fn files_named(text: &str) -> BTreeSet<String> {
 /// `Follow docs/ux-guidelines.md`, `(see src/plan.rs)`.
 const READ_WORDS: &[&str] = &["read", "reads", "follow", "follows", "see"];
 
-/// Words that start naming files to change again after files to read.
+/// Words that say the step changes the files named after them (#2346): `Change src/x.rs`,
+/// `Add … to src/x.rs`, `Remove … from src/x.rs`, `Create docs/x.md`.
 const CHANGE_WORDS: &[&str] = &[
-    "add", "change", "create", "delete", "document", "edit", "extend", "fix", "modify", "move",
-    "remove", "rename", "replace", "update", "write",
+    "add",
+    "append",
+    "change",
+    "create",
+    "delete",
+    "document",
+    "drop",
+    "edit",
+    "extend",
+    "fix",
+    "give",
+    "handle",
+    "implement",
+    "insert",
+    "make",
+    "modify",
+    "move",
+    "put",
+    "refactor",
+    "remove",
+    "rename",
+    "replace",
+    "revert",
+    "rewrite",
+    "rework",
+    "set",
+    "show",
+    "simplify",
+    "split",
+    "tidy",
+    "update",
+    "wire",
+    "write",
 ];
 
-/// `word` without the marks around it, in lower case.
+/// Words a change word follows as an instruction (`and update`, `then fix`, `to add`), not as
+/// a noun or a verb with a subject (`the change in`, `plans that both change`).
+const INSTRUCTING: &[&str] = &[
+    "also", "and", "but", "first", "i", "instead", "just", "next", "now", "or", "please", "so",
+    "then", "to", "we", "we'll", "you", "you'll",
+];
+
+/// Words that start a clause about something else than what the step changes (#2346): `the
+/// claims file that scripts/evidence.py reads`, `because src/x.rs …`, `built with … (X)`.
+const CLAUSE_WORDS: &[&str] = &[
+    "although", "because", "built", "if", "since", "so", "that", "though", "unless", "until",
+    "when", "where", "which", "while", "who", "whom", "whose",
+];
+
+/// Forms of "be" and "have", and modal verbs: they say what something is or does (`the
+/// server is built with …`), and, after a path, what that file does (`src/x.rs has`).
+const VERB_WORDS: &[&str] = &[
+    "are", "can", "cannot", "could", "had", "has", "have", "is", "may", "might", "must", "should",
+    "was", "were", "will", "would",
+];
+
+/// Verbs that name the path before them as what reads, runs or uses something (#2346):
+/// `scripts/evidence.py reads`, `src/mcp.rs builds`.
+const SUBJECT_VERBS: &[&str] = &[
+    "builds", "calls", "checks", "did", "does", "follows", "imports", "includes", "invokes",
+    "loads", "opens", "parses", "reads", "runs", "sends", "serves", "starts", "uses",
+];
+
+/// Words that, right after a change word, start what it changes as a clause: `Change how
+/// src/x.rs is counted`, `Change what is shown in ui/app.js`.
+const OBJECT_WORDS: &[&str] = &["how", "what", "when", "where", "whether", "which"];
+
+/// `word` without the marks around it, in lower case, with a typographic apostrophe as `'`.
 fn bare_word(word: &str) -> String {
     word.trim_matches(|c: char| !c.is_alphanumeric())
+        .replace('\u{2019}', "'")
         .to_lowercase()
 }
 
@@ -630,64 +738,381 @@ fn list_item(line: &str) -> bool {
     line.starts_with(['-', '*', '+']) || (digits > 0 && line[digits..].starts_with(['.', ')']))
 }
 
-/// The files `text` names as files to change (see [`files_named`]), without those it names
-/// as reading (#1171): after "Read first", "Follow" or "see" (to the end of the sentence, of
-/// the parenthesis it opens, or a word such as "change" or "update"), in the list under a
-/// line such as "Read first:", and between "as" and "does" (`as src/x.rs does`).
-pub fn files_changed(text: &str) -> BTreeSet<String> {
-    let mut files = BTreeSet::new();
-    let mut list_reads = false;
-    for line in text.lines() {
-        let item = list_item(line);
-        let mut reading = list_reads && item;
-        let (mut depth, mut read_depth) = (0usize, 0usize);
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let mut start = 0;
-        for (i, word) in words.iter().enumerate() {
-            depth += word.matches('(').count();
-            let bare = bare_word(word);
-            if READ_WORDS.contains(&bare.as_str())
-                || (bare == "following"
-                    && words.get(i + 1).is_some_and(|w| !files_named(w).is_empty()))
-            {
-                if !reading {
-                    reading = true;
-                    read_depth = depth;
+/// Whether a line is a heading: `## Tests`.
+fn heading(line: &str) -> bool {
+    let line = line.trim_start();
+    let marks = line.len() - line.trim_start_matches('#').len();
+    marks > 0 && line[marks..].starts_with(' ')
+}
+
+/// Whether `word` marks a list item: `-`, `*`, `+`, `1.` or `1)`.
+fn item_mark(word: &str) -> bool {
+    let digits = word.trim_end_matches(['.', ')']);
+    matches!(word, "-" | "*" | "+")
+        || (!digits.is_empty()
+            && digits.len() + 1 == word.len()
+            && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `word` (bare) says "not": `not`, `never`, `no`, `don't`.
+fn negative(word: &str) -> bool {
+    matches!(word, "cannot" | "never" | "no" | "nor" | "not" | "without") || word.ends_with("n't")
+}
+
+/// Whether the change word `words[i]` is an instruction: first in its sentence, at the start
+/// of a parenthesis or a quote, or after a mark, a colon or a comma, a word such as "and",
+/// "then", "to" or "only", or a modal verb after "you" or "we" (`you should update`); not a
+/// noun or a verb with a subject (`the change in src/x.rs`, `plans that both change
+/// src/y.rs`), nor "make sure".
+fn instructs(words: &[&str], i: usize) -> bool {
+    let bare = |at: usize| words.get(at).map(|w| bare_word(w)).unwrap_or_default();
+    if bare(i) == "make" && bare(i + 1) == "sure" {
+        return false;
+    }
+    let Some(before) = i.checked_sub(1).map(|b| words[b]) else {
+        return true;
+    };
+    let said = bare(i - 1);
+    words[i].starts_with(['(', '[', '"', '\'', '`', '*', '\u{201c}'])
+        || said.is_empty()
+        || before
+            .trim_end_matches(['"', '\'', '`', '*', '\u{201d}'])
+            .ends_with([',', ';', ':'])
+        || said.ends_with("ly")
+        || INSTRUCTING.contains(&said.as_str())
+        || (VERB_WORDS.contains(&said.as_str())
+            && i >= 2
+            && matches!(bare(i - 2).as_str(), "i" | "we" | "you"))
+}
+
+/// Whether the path in `words[i]` is in what the verb after it says something of, what reads,
+/// runs or is something (#2346), not what the step changes: `scripts/evidence.py reads`,
+/// `src/x.rs is`, after a preposition too (`the server in src/mcp.rs is built`); but not
+/// there before a verb that says what should be (`the line in ui/x.js should …`).
+fn subject(words: &[&str], i: usize) -> bool {
+    let end = words[i].trim_end_matches(['"', '\'', '`', '*', '\u{201d}']);
+    let after_preposition = i.checked_sub(1).is_some_and(|b| {
+        matches!(
+            bare_word(words[b]).as_str(),
+            "at" | "for"
+                | "from"
+                | "in"
+                | "inside"
+                | "into"
+                | "of"
+                | "on"
+                | "to"
+                | "under"
+                | "with"
+                | "within"
+        )
+    });
+    !end.ends_with([',', ';', ':', '.', '!', '?', ')'])
+        && words.get(i + 1).is_some_and(|next| {
+            let next = bare_word(next);
+            let verb = SUBJECT_VERBS.contains(&next.as_str())
+                || VERB_WORDS.contains(&next.as_str())
+                || next.ends_with("n't");
+            verb && !(after_preposition && prescribes(&next))
+        })
+}
+
+/// Whether `word` (bare) is a modal verb that says what should be, not what is or may be:
+/// `should`, `must`, `will`, `won't`.
+fn prescribes(word: &str) -> bool {
+    let stem = word.strip_suffix("n't").unwrap_or(word);
+    matches!(stem, "must" | "should" | "will" | "wo" | "would")
+}
+
+/// Whether `words[i]` is between "as" and "does" (`as ui/plan-text.js does`): what the step
+/// does likewise, not what it changes.
+fn as_does(words: &[&str], i: usize) -> bool {
+    let as_before = words[i.saturating_sub(3)..i]
+        .iter()
+        .any(|w| bare_word(w) == "as");
+    let does_after = words[i + 1..words.len().min(i + 4)]
+        .iter()
+        .any(|w| matches!(bare_word(w).as_str(), "does" | "do" | "did"));
+    as_before && does_after
+}
+
+/// Whether `word` (bare) names where change word `verb` puts or takes something: "to" after
+/// "add" (`Add … to X`), "from" after "remove" (`Remove … from X`).
+fn destination(verb: &str, word: &str) -> bool {
+    match word {
+        "to" | "into" => matches!(
+            verb,
+            "add" | "append" | "insert" | "move" | "put" | "split" | "write"
+        ),
+        "from" => matches!(verb, "delete" | "drop" | "move" | "remove"),
+        _ => false,
+    }
+}
+
+/// What a sentence of a step's text says of the files after it, where it ends: what the
+/// items of a list under it start as (see [`changes_named`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// The step changes them: `Change these files:`.
+    Changes,
+    /// The step reads them: `Read first:`.
+    Reads,
+    /// Neither: `Context:`, or a clause about something else.
+    Other,
+}
+
+/// What a part of a sentence that names no file the step changes is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsideKind {
+    /// What to read: `Read first: X`, `see X`.
+    Read,
+    /// A clause about something else: `that X reads`, `is built with … (X)`.
+    Clause,
+    /// What the step doesn't change: `not X`, `don't change X`.
+    Not,
+}
+
+/// A part of a sentence that names no file the step changes, from the depth of parentheses
+/// it starts at: it ends with its parenthesis, or a change word.
+#[derive(Debug, Clone, Copy)]
+struct Aside {
+    kind: AsideKind,
+    depth: usize,
+}
+
+/// The files the sentence `words` says the step changes, read as the lead-in of the list it
+/// starts an item of says (`start`), and what it says of a list under it. See
+/// [`changes_named`].
+fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
+    let mut changed = Vec::new();
+    let mut changing = start == Says::Changes;
+    let mut aside = (start == Says::Reads).then_some(Aside {
+        kind: AsideKind::Read,
+        depth: 0,
+    });
+    // The last change word, where it is, and its depth of parentheses.
+    let mut change: Option<(String, usize, usize)> = None;
+    // Whether what the step changes is a clause: `Change how src/x.rs is counted`.
+    let mut object = false;
+    // The paths before a colon early in the sentence, or before the comma that ends the phrase
+    // a sentence starts with where (`In src/x.rs, add …`), and whether that colon or comma
+    // came: they count once a change word follows (`src/x.rs: add …`).
+    let mut label = (start == Says::Other).then(|| (Vec::new(), false));
+    let located = words
+        .first()
+        .is_some_and(|word| matches!(bare_word(word).as_str(), "in" | "inside" | "within"));
+    let mut depth = 0;
+    for (i, word) in words.iter().enumerate() {
+        depth += word.matches('(').count();
+        let bare = bare_word(word);
+        let before = i
+            .checked_sub(1)
+            .map(|b| bare_word(words[b]))
+            .unwrap_or_default();
+        let reads = (READ_WORDS.contains(&bare.as_str()) && !(bare == "follows" && before == "as"))
+            || (bare == "following"
+                && words.get(i + 1).is_some_and(|w| !files_named(w).is_empty()));
+        if CHANGE_WORDS.contains(&bare.as_str()) && instructs(words, i) && !negative(&before) {
+            changing = true;
+            change = Some((bare, i, depth));
+            aside = None;
+            object = false;
+            if let Some((paths, true)) = label.take() {
+                changed.extend(paths);
+            }
+        } else if OBJECT_WORDS.contains(&bare.as_str())
+            && aside.is_none()
+            && change.as_ref().is_some_and(|(_, at, _)| at + 1 == i)
+        {
+            object = true;
+        } else if reads {
+            aside.get_or_insert(Aside {
+                kind: AsideKind::Read,
+                depth,
+            });
+        } else if negative(&bare) {
+            aside.get_or_insert(Aside {
+                kind: AsideKind::Not,
+                depth,
+            });
+        } else if CLAUSE_WORDS.contains(&bare.as_str())
+            || (VERB_WORDS.contains(&bare.as_str()) && !object)
+        {
+            aside.get_or_insert(Aside {
+                kind: AsideKind::Clause,
+                depth,
+            });
+        } else if let (Some(part), Some((verb, _, at))) = (aside, &change)
+            && part.kind != AsideKind::Not
+            && *at == depth
+            && destination(verb, &bare)
+        {
+            aside = None;
+        }
+        if aside.is_none() && (changing || matches!(label, Some((_, false)))) {
+            let paths = files_named(word);
+            let counted = !paths.is_empty()
+                && before != "by"
+                && !as_does(words, i)
+                && (object || !subject(words, i));
+            if counted {
+                match &mut label {
+                    Some((held, _)) => held.extend(paths),
+                    None => changed.extend(paths),
                 }
-            } else if CHANGE_WORDS.contains(&bare.as_str()) {
-                reading = false;
-            }
-            if !reading {
-                let sentence = &words[start..];
-                let at = i - start;
-                let as_before = sentence[at.saturating_sub(3)..at]
-                    .iter()
-                    .any(|w| bare_word(w) == "as");
-                let does_after = sentence[at + 1..sentence.len().min(at + 4)]
-                    .iter()
-                    .any(|w| matches!(bare_word(w).as_str(), "does" | "do" | "did"));
-                if !(as_before && does_after) {
-                    files.extend(files_named(word));
-                }
-            }
-            depth = depth.saturating_sub(word.matches(')').count());
-            if reading && depth < read_depth {
-                reading = false;
-            }
-            if ends_sentence(word) {
-                reading = false;
-                depth = 0;
-                start = i + 1;
             }
         }
-        // `Read first:` names the files to read in the list under it.
-        list_reads = (reading && line.trim_end().ends_with(':')) || (list_reads && item);
+        if let Some((_, closed)) = &mut label
+            && (word.ends_with(':') || (located && word.ends_with(',')))
+        {
+            *closed = true;
+        }
+        depth = depth.saturating_sub(word.matches(')').count());
+        if aside.is_some_and(|part| depth < part.depth) {
+            aside = None;
+        }
     }
-    files
+    let says = match aside {
+        Some(Aside {
+            kind: AsideKind::Read,
+            ..
+        }) => Says::Reads,
+        Some(_) => Says::Other,
+        None if changing => Says::Changes,
+        None => Says::Other,
+    };
+    (changed, says)
+}
+
+/// A sentence that ends with a colon above a list, as the list's items read it.
+#[derive(Debug, Clone)]
+struct Lead {
+    says: Says,
+    /// The sentence, after its own list's lead-in where it starts an item of one.
+    text: String,
+}
+
+/// A sentence of a step's text being read (see [`changes_named`]).
+#[derive(Debug, Default)]
+struct Open<'a> {
+    words: Vec<&'a str>,
+    /// The lead-in of the list it starts an item of.
+    lead: Option<Lead>,
+}
+
+impl Open<'_> {
+    /// Ends the sentence: adds the files it says the step changes to `found`, each with the
+    /// sentence, after its list's lead-in where that says the step changes them, and gives
+    /// what it says of a list under it.
+    fn close(&mut self, found: &mut BTreeMap<String, String>) -> Option<Lead> {
+        let lead = self.lead.take();
+        if self.words.is_empty() {
+            return None;
+        }
+        let start = lead.as_ref().map_or(Says::Other, |lead| lead.says);
+        let (changed, says) = sentence_changes(&self.words, start);
+        let sentence = self.words.join(" ");
+        self.words.clear();
+        let text = match lead {
+            Some(lead) if lead.says == Says::Changes => format!("{} {sentence}", lead.text),
+            _ => sentence,
+        };
+        for file in changed {
+            found.entry(file).or_insert_with(|| text.clone());
+        }
+        Some(Lead { says, text })
+    }
+}
+
+/// The files `text` says a step changes (see [`files_named`]), each with the sentence that
+/// says so, the first where several do (#2346).
+///
+/// A path counts only in a sentence that says the step changes it:
+/// - after a change word given as an instruction: `Change X`, `Add … to X`, `Edit X`,
+///   `Remove … from X`, `Create X`, `then fix X`, but not `the change in X` nor `don't
+///   change X`;
+/// - before a colon that starts a sentence with one: `src/x.rs: add …`, and before the comma
+///   that ends the phrase a sentence starts with where: `In src/x.rs, add …`;
+/// - in the list under a line that ends such a sentence with a colon: `Change these files:`.
+///
+/// Not where the sentence cites it as context or cause, or names it as what reads or runs
+/// something:
+/// - in a clause such as `that X reads`, `because …`, `is built with … (X)` or `not X`, to the
+///   end of the sentence, of the parenthesis it starts in, or a change word; a clause after
+///   what a change word adds or removes ends where that goes: `Add each test that … to X`;
+/// - before a verb such as `reads` or `is` (`X reads`), also after a preposition (`the server
+///   in X is built`) unless the verb says what should be (`the line in X should …`), and
+///   after `by` (`used by X`);
+/// - after "Read first", "Follow" or "see" in the same way, and in the list under a line such
+///   as "Read first:" (#1171);
+/// - between "as" and "does": `as src/x.rs does`.
+///
+/// A sentence goes on over a line break, but not into a list item or a heading, nor past a
+/// blank line.
+pub fn changes_named(text: &str) -> BTreeMap<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = BTreeMap::new();
+    let mut open = Open::default();
+    // The lead-ins of the lists being read, innermost last, each with the indentation of the
+    // item it ends, whose own items are deeper (none for a paragraph's).
+    let mut leads: Vec<(Option<usize>, Lead)> = Vec::new();
+    // The indentation of the list item being read.
+    let mut item_at: Option<usize> = None;
+    for (n, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            open.close(&mut found);
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let (item, heading) = (list_item(line), heading(line));
+        if item || heading || (item_at.is_some() && indent == 0) {
+            open.close(&mut found);
+        }
+        if item {
+            while leads
+                .last()
+                .is_some_and(|(above, _)| above.is_some_and(|above| above >= indent))
+            {
+                leads.pop();
+            }
+            open.lead = leads.last().map(|(_, lead)| lead.clone());
+            item_at = Some(indent);
+        } else if indent == 0 {
+            leads.clear();
+            item_at = None;
+        }
+        let mut words = line.split_whitespace().peekable();
+        if item {
+            words.next_if(|word| item_mark(word));
+        }
+        for word in words {
+            open.words.push(word);
+            if ends_sentence(word) {
+                open.close(&mut found);
+            }
+        }
+        let leads_list = line.trim_end().ends_with(':')
+            && lines[n + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| list_item(l));
+        if leads_list && let Some(lead) = open.close(&mut found) {
+            leads.push((item_at, lead));
+        } else if heading {
+            open.close(&mut found);
+        }
+    }
+    open.close(&mut found);
+    found
+}
+
+/// The files `text` says a step changes: those of [`changes_named`].
+pub fn files_changed(text: &str) -> BTreeSet<String> {
+    changes_named(text).into_keys().collect()
 }
 
 /// The files a plan's steps change: for a step with a commit or a pull request, the files
-/// they change, else the files its text names as changes (see [`files_changed`]).
+/// they change, else the files its text says it changes (see [`changes_named`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanFiles {
     pub files: BTreeSet<String>,
@@ -696,23 +1121,50 @@ pub struct PlanFiles {
     /// Those the text of a step without a commit or a pull request names: a step may still
     /// change them, whatever its plan's pull requests change (#1582).
     pub named: BTreeSet<String>,
+    /// For each of [`Self::named`] guessed from a step's text, the step and the sentence that
+    /// says the step changes it, the first in the order of the steps: what made the guess
+    /// (#2346).
+    pub sentences: BTreeMap<String, Sentence>,
 }
 
 impl PlanFiles {
     /// Files guessed from steps' text.
     pub fn guessed<S: Into<String>>(files: impl IntoIterator<Item = S>) -> Self {
         let mut guessed = Self::default();
-        guessed.add_named(files.into_iter().map(Into::into));
+        guessed.add_named(files.into_iter().map(|file| (file.into(), None)));
         guessed
     }
 
-    /// Adds files a step's text names.
-    fn add_named(&mut self, files: impl IntoIterator<Item = String>) {
-        for file in files {
+    /// Adds files a step's text names, each with the sentence that says the step changes it.
+    fn add_named(&mut self, files: impl IntoIterator<Item = (String, Option<Sentence>)>) {
+        for (file, sentence) in files {
             self.files.insert(file.clone());
-            self.named.insert(file);
+            self.named.insert(file.clone());
+            if let Some(sentence) = sentence {
+                self.sentences.entry(file).or_insert(sentence);
+            }
         }
         self.fold_bare_names();
+    }
+
+    /// The step and the sentence of its text that say the plan changes `file`, or the file a
+    /// path or a name of it stands for (see [`same_file`]), if a step's text says so (#2346).
+    pub fn sentence(&self, file: &str) -> Option<&Sentence> {
+        self.sentences.get(file).or_else(|| {
+            self.sentences
+                .iter()
+                .find(|(named, _)| same_file(named, file))
+                .map(|(_, sentence)| sentence)
+        })
+    }
+
+    /// [`Self::sentence`] of `file`, unless a commit or a pull request's diff changes it: what
+    /// made the guess that the plan changes it, where only a step's text says so (#2346).
+    fn guessed_by(&self, file: &str) -> Option<&Sentence> {
+        if self.sure.iter().any(|sure| same_file(sure, file)) {
+            return None;
+        }
+        self.sentence(file)
     }
 
     /// Adds files a commit or a pull request's diff changes.
@@ -747,6 +1199,13 @@ impl PlanFiles {
             }
             self.files.remove(&name);
             self.named.remove(&name);
+            if let Some(sentence) = self.sentences.remove(&name) {
+                for path in &paths {
+                    self.sentences
+                        .entry(path.clone())
+                        .or_insert_with(|| sentence.clone());
+                }
+            }
             self.named.extend(paths);
         }
     }
@@ -765,6 +1224,12 @@ impl PlanFiles {
             files: kept(&self.files),
             sure: kept(&self.sure),
             named: kept(&self.named),
+            sentences: self
+                .sentences
+                .iter()
+                .filter(|(file, _)| !left_out(file))
+                .map(|(file, sentence)| (file.clone(), sentence.clone()))
+                .collect(),
         }
     }
 
@@ -786,6 +1251,7 @@ impl PlanFiles {
                 .cloned()
                 .collect(),
             named: self.named.clone(),
+            sentences: self.sentences.clone(),
         }
     }
 }
@@ -809,13 +1275,20 @@ pub fn step_changed_files(state: &StepState) -> Option<BTreeSet<String>> {
 }
 
 /// The files the steps of `plan` change: `changed` (by step) in place of what a step's text
-/// names, once a step has a commit or a pull request (see [`files_changed`]).
+/// says it changes, once a step has a commit or a pull request (see [`changes_named`]).
 pub fn plan_files(plan: &Plan, changed: &ChangedFiles) -> PlanFiles {
     let mut files = PlanFiles::default();
     for step in &plan.steps {
         match changed.get(&step.id) {
             Some(real) => files.add_sure(real),
-            None => files.add_named(files_changed(&step.prompt)),
+            None => {
+                let mut named = Vec::new();
+                for (file, text) in changes_named(&step.prompt) {
+                    let id = step.id.clone();
+                    named.push((file, Some(Sentence { step: id, text })));
+                }
+                files.add_named(named);
+            }
         }
     }
     files
@@ -825,6 +1298,31 @@ pub fn plan_files(plan: &Plan, changed: &ChangedFiles) -> PlanFiles {
 /// ends with it.
 pub(super) fn same_file(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+/// What made the guesses that the steps of plan `plan` (none for the plan whose overlaps are
+/// found), which change `files`, change those of `both` (#2346): one for each sentence, with
+/// the files of `both` it names, and none for a file a commit or a diff changes.
+fn guesses(both: &[String], files: &PlanFiles, plan: Option<u64>) -> Vec<Guess> {
+    let mut found: Vec<Guess> = Vec::new();
+    for file in both {
+        let Some(said) = files.guessed_by(file) else {
+            continue;
+        };
+        match found
+            .iter_mut()
+            .find(|guess| guess.step == said.step && guess.sentence == said.text)
+        {
+            Some(guess) => guess.files.push(file.clone()),
+            None => found.push(Guess {
+                plan,
+                step: said.step.clone(),
+                sentence: said.text.clone(),
+                files: vec![file.clone()],
+            }),
+        }
+    }
+    found
 }
 
 /// "This plan changes ui/app.js, src/plan.rs": the start of an overlap's warning.
@@ -922,6 +1420,11 @@ pub struct Overlap {
     pub pulls: Vec<u64>,
     /// What the warning says.
     pub message: String,
+    /// What made the guesses that this plan, or the running plan, changes `files` (#2346):
+    /// this plan's first. None for a file a side changes for sure, nor from an open pull
+    /// request's side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guesses: Vec<Guess>,
     /// The `wait:` line **Run after it** adds; none when the plan can't wait for it (a pull
     /// request outside the plans' tracker repository).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1004,6 +1507,25 @@ impl Overlap {
             Wait::Issue(issue) => self.pull == Some(issue.number()),
         }
     }
+
+    /// [`Self::guesses`] about `files` alone, each with those of them it names (#2346).
+    pub fn guesses_for(&self, files: &[String]) -> Vec<Guess> {
+        self.guesses
+            .iter()
+            .filter_map(|guess| {
+                let named: Vec<String> = guess
+                    .files
+                    .iter()
+                    .filter(|file| files.contains(file))
+                    .cloned()
+                    .collect();
+                (!named.is_empty()).then(|| Guess {
+                    files: named,
+                    ..guess.clone()
+                })
+            })
+            .collect()
+    }
 }
 
 /// Where the files a plan changes (`files`, waiting for `waits`) overlap with those of the
@@ -1085,6 +1607,8 @@ pub fn overlaps(
             Some(pull) => format!("open pull request #{}", pull.number),
             None => plan.title.clone(),
         };
+        let mut guessed = guesses(&both, files, None);
+        guessed.extend(guesses(&both, &touched, Some(plan.plan)));
         found.push(Overlap {
             message: format!("{}, like plan {} ({what})", changes(&both), plan.plan),
             files: both,
@@ -1096,6 +1620,7 @@ pub fn overlaps(
             } else {
                 Vec::new()
             },
+            guesses: guessed,
             wait: Some(wait),
         });
     }
@@ -1113,6 +1638,7 @@ pub fn overlaps(
                 pull.number,
                 pull.title
             ),
+            guesses: guesses(&both, files, None),
             files: both,
             sure,
             plan: None,
@@ -1626,7 +2152,7 @@ mod tests {
     #[test]
     fn the_overlap_check_lists_the_shared_files_and_who_touches_them_with_run_after_it() {
         let plan = Plan::parse(
-            "a @w:f Change ui/app.js and src/plan.rs\nb @w:f Then docs/x.md and plan.rs",
+            "a @w:f Change ui/app.js and src/plan.rs\nb @w:f Then change docs/x.md and plan.rs",
         )
         .unwrap();
         let files = plan_files(&plan, &ChangedFiles::new());
@@ -1871,10 +2397,19 @@ mod tests {
              b @w:f Follow docs/ux-guidelines.md and write docs/notes.md",
         )
         .unwrap();
-        assert_eq!(
-            plan_files(&plan, &ChangedFiles::new()),
-            PlanFiles::guessed(["docs/notes.md", "ui/app.css"])
-        );
+        let mut guessed = PlanFiles::guessed(["docs/notes.md", "ui/app.css"]);
+        let said = |step: &str, text: &str| Sentence {
+            step: step.into(),
+            text: text.into(),
+        };
+        guessed.sentences = BTreeMap::from([
+            (
+                "docs/notes.md".to_owned(),
+                said("b", "Follow docs/ux-guidelines.md and write docs/notes.md"),
+            ),
+            ("ui/app.css".to_owned(), said("a", "Change ui/app.css.")),
+        ]);
+        assert_eq!(plan_files(&plan, &ChangedFiles::new()), guessed);
         // Another plan that only reads the guidelines doesn't overlap.
         let running = [Running {
             plan: 241,
@@ -1884,6 +2419,258 @@ mod tests {
         }];
         let files = plan_files(&plan, &ChangedFiles::new());
         assert!(overlaps(&files, &[], &running, &[], true).is_empty());
+    }
+
+    /// Running plan `plan` (`title`), whose steps are `text`.
+    fn running_text(plan: u64, title: &str, text: &str) -> Running {
+        Running {
+            plan,
+            title: title.into(),
+            files: plan_files(&Plan::parse(text).unwrap(), &ChangedFiles::new()),
+            ..Running::default()
+        }
+    }
+
+    /// The two sentences of #2346 that made plan 1861 wait for hours: plan 1855's step names
+    /// scripts/evidence.py only as what reads the claims files, and #2326's text, in plan
+    /// 1861's steps, only cites src/mcp.rs as the cause, also after a change word. Neither
+    /// says its step changes the file: plan 1861, which changes scripts/evidence.py, overlaps
+    /// neither with plan 1855 nor with plan 1824, which changes src/mcp.rs.
+    #[test]
+    fn paths_a_step_cites_as_context_or_cause_make_no_overlap() {
+        let claims =
+            "add each test … to its claim in the claims file that scripts/evidence.py reads";
+        let cause = "the lead's tools MCP server is built with `timeout_secs: None` (`src/mcp.rs`)";
+        assert!(files_changed(claims).is_empty());
+        assert!(files_changed(cause).is_empty());
+        let running = [
+            running_text(1855, "Claims", &format!("claims @w:f {claims}")),
+            running_text(
+                1824,
+                "Lead tools",
+                "tools @w:f Change src/mcp.rs: add a tool",
+            ),
+        ];
+        assert!(running[0].files.files.is_empty(), "{:?}", running[0].files);
+        let plan = Plan::parse(&format!(
+            "checks @w:f Change scripts/evidence.py: check each claim's tests\n\
+             cause @w:f {cause}\n\
+             fix @w:f Fix #2326: {cause}. Give the lead's tool calls a time limit."
+        ))
+        .unwrap();
+        let files = plan_files(&plan, &ChangedFiles::new());
+        assert_eq!(
+            files.files,
+            BTreeSet::from(["scripts/evidence.py".to_owned()])
+        );
+        assert!(overlaps(&files, &[], &running, &[], true).is_empty());
+    }
+
+    /// Issue #2346: "Change `src/mcp.rs`: …" says the step changes src/mcp.rs, so it still
+    /// overlaps with plan 1824, which changes it too. Each plan keeps the sentence that says it
+    /// changes the file, for its wait to show, also where a step names the file by its name
+    /// alone.
+    #[test]
+    fn a_change_sentence_naming_the_file_still_overlaps_and_keeps_its_sentence() {
+        let change = "Change `src/mcp.rs`: give the lead's tools MCP server a time limit.";
+        let plan = Plan::parse(&format!("fix @w:f {change} Read first: docs/lead.md")).unwrap();
+        let files = plan_files(&plan, &ChangedFiles::new());
+        let theirs = "Add a tool to src/mcp.rs that lists the servers";
+        let running = [running_text(
+            1824,
+            "Lead tools",
+            &format!("tools @w:f {theirs}"),
+        )];
+        let found = overlaps(&files, &[], &running, &[], true);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(
+            found[0].message,
+            "This plan changes src/mcp.rs, like plan 1824 (Lead tools)"
+        );
+        let said = |step: &str, text: &str| Sentence {
+            step: step.into(),
+            text: text.into(),
+        };
+        assert_eq!(files.sentence("src/mcp.rs"), Some(&said("fix", change)));
+        assert_eq!(
+            running[0].files.sentence("src/mcp.rs"),
+            Some(&said("tools", theirs))
+        );
+
+        let bare = Plan::parse("fix @w:f Then fix the time limit in mcp.rs").unwrap();
+        let files = plan_files(&bare, &ChangedFiles::new());
+        let found = overlaps(&files, &[], &running, &[], true);
+        assert_eq!(found[0].files, ["src/mcp.rs"]);
+        assert_eq!(
+            files.sentence(&found[0].files[0]),
+            Some(&said("fix", "Then fix the time limit in mcp.rs"))
+        );
+    }
+
+    /// Issue #2346: the list under a sentence that says the step changes what follows counts,
+    /// each file with that sentence and its item, which goes on over the lines indented under
+    /// it; so does the list under "Change the parser as follows:". The lists under "Read
+    /// first:" and under a line that says neither don't, but an item there that says it
+    /// changes a file does.
+    #[test]
+    fn the_list_under_a_change_sentence_counts_and_other_lists_dont() {
+        let named = changes_named(
+            "Change these files:\n\
+             - src/plan/waits.rs: count only\n  the paths of change sentences\n\
+             - `src/plan_draft.rs`, which src/plan.rs uses\n\
+             \n\
+             Context:\n\
+             - src/mcp.rs builds the lead's tools\n\
+             - docs/plan-conventions.md\n\
+             Read first:\n\
+             - docs/ux-guidelines.md\n\
+             - Add a test to tests/ui.rs\n\
+             Change the parser as follows:\n\
+             1. src/plan/parsing.rs: accept empty input",
+        );
+        let said: Vec<(&str, &str)> = named
+            .iter()
+            .map(|(file, sentence)| (file.as_str(), sentence.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "src/plan/parsing.rs",
+                    "Change the parser as follows: src/plan/parsing.rs: accept empty input"
+                ),
+                (
+                    "src/plan/waits.rs",
+                    "Change these files: src/plan/waits.rs: count only the paths of change \
+                     sentences"
+                ),
+                (
+                    "src/plan_draft.rs",
+                    "Change these files: `src/plan_draft.rs`, which src/plan.rs uses"
+                ),
+                ("tests/ui.rs", "Add a test to tests/ui.rs"),
+            ]
+        );
+    }
+
+    /// Issue #2346: a path counts where its sentence says the step changes it: after a change
+    /// word given as an instruction, before a colon that starts the sentence, in the phrase
+    /// that starts it with where (`In X, change …`), after a clause that ends where what a
+    /// change word adds or removes goes, and in a clause that is what the step changes. Not
+    /// where the sentence says something else of it, such as what a thing in it is.
+    #[test]
+    fn a_path_counts_only_where_its_sentence_says_the_step_changes_it() {
+        for (text, changed) in [
+            (
+                "Change names_one in src/plan/conventions.rs so that src/plan.rs works",
+                &["src/plan/conventions.rs"][..],
+            ),
+            ("Edit docs/x.md to say so", &["docs/x.md"]),
+            (
+                "Create docs/new.md with the steps that docs/old.md lists",
+                &["docs/new.md"],
+            ),
+            (
+                "In src/plan/waits.rs, change files_changed so that src/plan.rs works",
+                &["src/plan/waits.rs"],
+            ),
+            (
+                "In src/mcp.rs, the lead's tools are built without a time limit",
+                &[],
+            ),
+            (
+                "Add each test that it adds to its claim in evidence/claims/2346.json",
+                &["evidence/claims/2346.json"],
+            ),
+            (
+                "Remove the check that runs twice from src/plan/waits.rs",
+                &["src/plan/waits.rs"],
+            ),
+            ("Add a field used by src/b.rs to src/a.rs", &["src/a.rs"]),
+            (
+                "Add each test to its claim in the file scripts/evidence.py reads",
+                &[],
+            ),
+            (
+                "Fix the plan card: the line in ui/app.js should show the sentence",
+                &["ui/app.js"],
+            ),
+            (
+                "Fix #2326: the MCP server in src/mcp.rs is built with `timeout_secs: None`",
+                &[],
+            ),
+            (
+                "Show each wait's sentence on the plan card (ui/app/40-plans.js)",
+                &["ui/app/40-plans.js"],
+            ),
+            ("`src/mcp.rs`: add a time limit", &["src/mcp.rs"]),
+            ("src/mcp.rs: the lead's tools are built there", &[]),
+            (
+                "Change how src/pulls.rs counts and what is shown in ui/app.js",
+                &["src/pulls.rs", "ui/app.js"],
+            ),
+            (
+                "Change the guess the overlap check makes\nfrom a step's text in src/plan/waits.rs.",
+                &["src/plan/waits.rs"],
+            ),
+            (
+                "The change in src/x.rs broke it; plans that both change src/y.rs wait.",
+                &[],
+            ),
+            (
+                "Change src/a.rs, but don't change src/b.rs or what src/c.rs reads.",
+                &["src/a.rs"],
+            ),
+            ("Don't forget to update docs/x.md", &["docs/x.md"]),
+            (
+                "Make sure the tests in tests/ui.rs pass, then make the card show it in ui/app.js",
+                &["ui/app.js"],
+            ),
+            (
+                "You should update docs/x.md; plans that will change src/y.rs wait",
+                &["docs/x.md"],
+            ),
+        ] {
+            let found: Vec<String> = files_changed(text).into_iter().collect();
+            assert_eq!(found, changed, "{text:?}");
+        }
+    }
+
+    /// Issue #2346: once a step has a commit, the files it changed stand for it, whatever its
+    /// text says. A step whose text only cites src/mcp.rs overlaps with plan 1824 once its
+    /// commit changed src/mcp.rs, for sure on its side and without a sentence; one whose text
+    /// says it changes src/mcp.rs doesn't once its commit changed only src/lead.rs.
+    #[test]
+    fn a_step_with_a_commit_overlaps_by_its_diff_not_its_text() {
+        let running = [running_text(
+            1824,
+            "Lead tools",
+            "tools @w:f Change src/mcp.rs: add a tool",
+        )];
+        let found = |files: &PlanFiles| overlaps(files, &[], &running, &[], true);
+        let commit = |file: &str| {
+            ChangedFiles::from([("fix".to_owned(), BTreeSet::from([file.to_owned()]))])
+        };
+        let cites = Plan::parse(
+            "fix @w:f Fix #2326: the lead's tools MCP server is built with \
+             `timeout_secs: None` (`src/mcp.rs`).",
+        )
+        .unwrap();
+        assert!(found(&plan_files(&cites, &ChangedFiles::new())).is_empty());
+        let files = plan_files(&cites, &commit("src/mcp.rs"));
+        let overlap = found(&files);
+        assert_eq!(overlap.len(), 1, "{overlap:#?}");
+        assert_eq!(
+            overlap[0].sure,
+            BTreeMap::from([("src/mcp.rs".to_owned(), 1)])
+        );
+        assert_eq!(files.sentence("src/mcp.rs"), None);
+
+        let says = Plan::parse("fix @w:f Change src/mcp.rs: add a time limit").unwrap();
+        assert_eq!(found(&plan_files(&says, &ChangedFiles::new())).len(), 1);
+        let files = plan_files(&says, &commit("src/lead.rs"));
+        assert!(found(&files).is_empty(), "{files:#?}");
+        assert!(files.sentences.is_empty());
     }
 
     #[test]

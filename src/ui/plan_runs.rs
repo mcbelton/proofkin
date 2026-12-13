@@ -521,8 +521,20 @@ async fn watch_waits(
     loop {
         // Made before looking, so a change while it looks wakes it.
         let changed_tasks = shared.changed.notified();
-        let waiting = changes.borrow_and_update().waits.clone();
-        if waiting.is_empty() {
+        // A wait its owner cleared as not a real overlap holds it only until it is dropped
+        // below (#2346).
+        let (waiting, clearing) = {
+            let paused = changes.borrow_and_update();
+            let waiting: Vec<crate::plan::WaitOn> = paused
+                .waits
+                .iter()
+                .filter(|on| !paused.cleared(&on.wait))
+                .cloned()
+                .collect();
+            let clearing = waiting.len() < paused.waits.len();
+            (waiting, clearing)
+        };
+        if waiting.is_empty() && !clearing {
             let is_open = |wait: &crate::plan::Wait| open.get(&wait.to_string()).copied();
             let lines = plan_view::wait_lines(&asked, &pauses.now(), is_open, |_| None);
             plan_view::show_waits(&shared, plan_id, &lines);
@@ -582,8 +594,8 @@ async fn watch_waits(
             };
             seen.push((on.wait.clone(), status.naming(&files_of(on))));
         }
-        // All it waits for is done, so it reaches its start: the waits the check there gives
-        // it hold it before these let it go (#1593).
+        // All it waits for is done, or cleared, so it reaches its start: the waits the check
+        // there gives it hold it before these let it go (#1593).
         if seen.iter().all(|(_, status)| matches!(status, Status::Met)) {
             Box::pin(check_start(
                 &shared,
@@ -594,9 +606,11 @@ async fn watch_waits(
             ))
             .await;
         }
-        // What it saw met, or blocked, is kept with the run before a restart (#1800).
+        // What it saw met, or blocked, and the waits it dropped are kept with the run before a
+        // restart (#1800).
         let section = Box::pin(shared.agent.run_section()).await;
         let (met, blocked) = pauses.saw(seen);
+        let dropped = pauses.drop_cleared();
         drop(section);
         for text in blocked {
             shared.system("warn", format!("Plan {plan_id} isn't started: {text}"));
@@ -606,6 +620,11 @@ async fn watch_waits(
             shared.system(
                 "info",
                 format!("Plan {plan_id} starts: {} is done", met.join(" and ")),
+            );
+        } else if !dropped.is_empty() && pauses.waits().is_empty() {
+            shared.system(
+                "info",
+                format!("Plan {plan_id} starts: it waits for nothing else"),
             );
         }
         let going = pauses.waits();
@@ -742,10 +761,11 @@ pub(super) async fn plan_overlaps(
 /// says what it waits for, and **Start without waiting** starts it anyway. Plans that reach their
 /// start at once start by priority, then the order their owner set by hand, then the one started
 /// first (#1839): it waits as well for those of them ahead of it (see [`plans_ahead`]), which
-/// start first. With nothing to wait for, it has started, and holds the plans that reach their
-/// start after it. The checks run one at a time, holding [`Shared::starting`]: two checked at
-/// once would each see the other as not started, and both would start. `repo` is the plans'
-/// tracker repository.
+/// start first. It doesn't wait again for what its owner cleared as not a real overlap, unless
+/// they share another file now (#2346). With nothing to wait for, it has started, and holds the
+/// plans that reach their start after it. The checks run one at a time, holding
+/// [`Shared::starting`]: two checked at once would each see the other as not started, and both
+/// would start. `repo` is the plans' tracker repository.
 pub(super) async fn check_start(
     shared: &Shared,
     plan_id: u64,
@@ -791,15 +811,20 @@ pub(super) async fn check_start(
             .iter()
             .map(|(id, control)| (*id, control.waits_for.clone()))
             .collect();
-        for (wait, files) in linked.overlap_waits_naming(plan, Some(plan_id), &peers, &squads, repo)
-        {
+        for on in linked.overlap_waits_naming(plan, Some(plan_id), &peers, &squads, repo) {
+            let wait = on.wait.clone();
             // A wait for a plan that waits for this one would never end.
             if matches!(wait, crate::plan::Wait::Plan(n)
                 if crate::plan::waits::waits_through(&waiting, n, plan_id))
             {
                 continue;
             }
-            if pauses.wait_for(wait.clone(), files) {
+            // Nor does it wait again for what its owner said is not a real overlap, unless it
+            // shares another file with it now (#2346).
+            if pauses.clears(&on) {
+                continue;
+            }
+            if pauses.wait_for(on) {
                 added.push(wait.clone());
             }
             found.push(wait);

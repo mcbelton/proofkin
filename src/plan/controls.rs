@@ -102,6 +102,12 @@ pub struct Paused {
     /// says so (#1399).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub met: Vec<Wait>,
+    /// The waits its owner cleared as not a real overlap (#2346), as they were: the plan's
+    /// watch over its waits drops them (see [`RunPauses::drop_cleared`]), the check at its start
+    /// doesn't make it wait for the same again for those files (see [`Self::clears`]), and the
+    /// plan view says why it no longer waits for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_overlaps: Vec<WaitOn>,
     /// The running plans and open pull requests that touch the files its steps name (#1094):
     /// a warning on its card, which holds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -143,7 +149,7 @@ impl Paused {
     }
 
     /// Whether there is nothing to keep: no pause, and no merge hold or what goes with one,
-    /// and no wait that was met.
+    /// and no wait that was met or cleared.
     pub fn is_unset(&self) -> bool {
         self.is_empty()
             && self.merge_holds.is_empty()
@@ -152,6 +158,32 @@ impl Paused {
             && self.merge_retries.is_empty()
             && self.merged_anyway.is_empty()
             && self.met.is_empty()
+            && self.not_overlaps.is_empty()
+    }
+
+    /// Whether its owner cleared a wait for what `on` waits for as not a real overlap
+    /// ([`Self::not_overlaps`]), which named each of the files `on` names: the check at the
+    /// plan's start doesn't make it wait for that again, but for a file it didn't name (#2346).
+    pub fn clears(&self, on: &WaitOn) -> bool {
+        self.not_overlaps.iter().any(|cleared| {
+            cleared.wait == on.wait
+                && on.files.iter().all(|file| {
+                    cleared
+                        .files
+                        .iter()
+                        .any(|named| waits::same_file(named, file))
+                })
+        })
+    }
+
+    /// Whether its owner cleared its wait for `wait` as not a real overlap (#2346), and the plan
+    /// hasn't waited for that again since. Until the plan's watch over its waits drops such a
+    /// wait (see [`RunPauses::drop_cleared`]), it still holds the plan, but its card no longer
+    /// shows it.
+    pub fn cleared(&self, wait: &Wait) -> bool {
+        self.not_overlaps
+            .iter()
+            .any(|cleared| cleared.wait == *wait)
     }
 
     /// Only the pauses, without merge holds.
@@ -351,33 +383,39 @@ impl RunPauses {
         self.tx.borrow().waits.clone()
     }
 
-    /// Holds the plan until `wait` is met as well, and drops the overlaps it settles; false
-    /// if the plan waits for it already. `files` are those that make it wait (#2034); without
-    /// them, those of the overlaps it settles.
-    pub fn wait_for(&self, wait: Wait, files: Vec<String>) -> bool {
+    /// Holds the plan until what `on` waits for is met as well, and drops the overlaps it
+    /// settles; false if the plan waits for it already, but for a wait its owner cleared as not
+    /// a real overlap that is still to be dropped: `on` takes its place. `on` names the files
+    /// that make it wait (#2034) and what made the guesses that the plans change them (#2346);
+    /// one that names no files takes those of the overlaps it settles, with their guesses.
+    /// Waited for again, it is no longer one its owner cleared.
+    pub fn wait_for(&self, mut on: WaitOn) -> bool {
         self.change(|p| {
-            if p.waits.iter().any(|w| w.wait == wait) {
+            let at = p.waits.iter().position(|w| w.wait == on.wait);
+            if at.is_some() && !p.cleared(&on.wait) {
                 return false;
             }
-            let mut named = files.clone();
-            if named.is_empty() {
-                for file in p
-                    .overlaps
-                    .iter()
-                    .filter(|o| o.waited_by(&wait))
-                    .flat_map(|o| &o.files)
-                {
-                    if !named.contains(file) {
-                        named.push(file.clone());
+            if on.files.is_empty() {
+                for overlap in p.overlaps.iter().filter(|o| o.waited_by(&on.wait)) {
+                    for file in &overlap.files {
+                        if !on.files.contains(file) {
+                            on.files.push(file.clone());
+                        }
+                    }
+                    for guess in &overlap.guesses {
+                        if !on.guesses.contains(guess) {
+                            on.guesses.push(guess.clone());
+                        }
                     }
                 }
             }
-            p.overlaps.retain(|o| !o.waited_by(&wait));
-            p.met.retain(|met| *met != wait);
-            p.waits.push(WaitOn {
-                files: named,
-                ..WaitOn::new(wait.clone())
-            });
+            p.overlaps.retain(|o| !o.waited_by(&on.wait));
+            p.met.retain(|met| *met != on.wait);
+            p.not_overlaps.retain(|cleared| cleared.wait != on.wait);
+            match at {
+                Some(at) => p.waits[at] = on,
+                None => p.waits.push(on),
+            }
             true
         })
     }
@@ -385,6 +423,47 @@ impl RunPauses {
     /// Lets the plan start without waiting any more; false if it didn't wait.
     pub fn stop_waiting(&self) -> bool {
         self.change(|p| !std::mem::take(&mut p.waits).is_empty())
+    }
+
+    /// Its owner's **Not a real overlap** on its wait for `wait` (#2346): keeps that wait in
+    /// [`Paused::not_overlaps`]. The plan's watch over its waits then drops it, once the check
+    /// at the plan's start has run if nothing else holds the plan, and that check doesn't make
+    /// it wait for the same again (see [`Paused::clears`]). False if the plan doesn't wait for
+    /// it, its owner cleared it already, or it isn't a wait for an overlap: it names no files
+    /// that make the plan wait, as a `wait:` line of the plan's own.
+    pub fn not_overlapping(&self, wait: &Wait) -> bool {
+        self.change(|p| {
+            if p.cleared(wait) {
+                return false;
+            }
+            let found = p.waits.iter().find(|on| on.wait == *wait);
+            let Some(on) = found.filter(|on| !on.files.is_empty()).cloned() else {
+                return false;
+            };
+            p.not_overlaps.push(on);
+            true
+        })
+    }
+
+    /// Drops the waits its owner cleared as not a real overlap ([`Self::not_overlapping`]) and
+    /// hasn't had the plan wait for again since: those it dropped.
+    pub fn drop_cleared(&self) -> Vec<Wait> {
+        let mut dropped = Vec::new();
+        self.change(|p| {
+            let (cleared, kept): (Vec<WaitOn>, Vec<WaitOn>) = std::mem::take(&mut p.waits)
+                .into_iter()
+                .partition(|on| p.cleared(&on.wait));
+            p.waits = kept;
+            dropped = cleared.into_iter().map(|on| on.wait).collect();
+            !dropped.is_empty()
+        });
+        dropped
+    }
+
+    /// Whether what its owner cleared as not a real overlap covers `on` (see
+    /// [`Paused::clears`]).
+    pub fn clears(&self, on: &WaitOn) -> bool {
+        self.tx.borrow().clears(on)
     }
 
     /// Takes in what each wait's dependency is now: a met wait no longer holds the plan, the
@@ -1091,6 +1170,82 @@ mod tests {
         assert_eq!(restarted.merge_hold("ship").unwrap().by, "you");
         assert!(!restarted.hold_planned("ship", "you (merge=hold)"));
         assert!(last.pauses_only().is_unset());
+    }
+
+    /// Issue #2346: Not a real overlap on a plan's wait for plan 7, which named src/x.rs, keeps
+    /// that wait holding the plan until the plan's watch drops it, alone: the waits for #12 and
+    /// #15 still hold it. Clearing it again is refused, and so is clearing the plan's own wait
+    /// for #15, which names no files: it isn't an overlap. Kept with the run, it is still
+    /// cleared after a restart: the check at the plan's start doesn't make it wait for plan 7
+    /// again for src/x.rs, but does once they share src/y.rs too. A wait for #12 again, for
+    /// another file, before the watch drops the cleared one takes its place, and stays.
+    #[test]
+    fn a_wait_cleared_as_not_a_real_overlap_drops_alone_and_waits_again_only_for_another_file() {
+        let on = |wait: &Wait, files: &[&str]| WaitOn {
+            files: files.iter().map(|file| (*file).to_owned()).collect(),
+            ..WaitOn::new(wait.clone())
+        };
+        let waits = |pauses: &RunPauses| -> Vec<(Wait, Vec<String>)> {
+            pauses
+                .waits()
+                .into_iter()
+                .map(|on| (on.wait, on.files))
+                .collect()
+        };
+        let named = |files: &[&str]| -> Vec<String> {
+            files.iter().map(|file| (*file).to_owned()).collect()
+        };
+        let seven = Wait::Plan(7);
+        let twelve = Wait::Issue(crate::plan::NamedIssue::Local(12));
+        let own = Wait::Issue(crate::plan::NamedIssue::Local(15));
+        let pauses = RunPauses::default();
+        assert!(pauses.wait_for(on(&seven, &["src/x.rs"])));
+        assert!(pauses.wait_for(on(&twelve, &["docs/x.md"])));
+        assert!(pauses.wait_for(WaitOn::new(own.clone())));
+        assert!(!pauses.not_overlapping(&Wait::Plan(8)));
+        assert!(
+            !pauses.not_overlapping(&own),
+            "a wait naming no files isn't an overlap"
+        );
+        assert!(pauses.not_overlapping(&seven));
+        assert!(!pauses.not_overlapping(&seven), "it was cleared already");
+        assert_eq!(pauses.waits().len(), 3, "it holds the plan until dropped");
+        assert_eq!(pauses.drop_cleared(), std::slice::from_ref(&seven));
+        assert_eq!(
+            waits(&pauses),
+            [
+                (twelve.clone(), named(&["docs/x.md"])),
+                (own.clone(), Vec::new())
+            ]
+        );
+        assert!(pauses.holds("fix"));
+
+        let kept = pauses.now();
+        let cleared = Paused {
+            not_overlaps: kept.not_overlaps.clone(),
+            ..Paused::default()
+        };
+        assert!(!cleared.is_unset());
+        let again: Paused = serde_json::from_value(serde_json::to_value(&kept).unwrap()).unwrap();
+        assert_eq!(again, kept);
+        let restarted = RunPauses::new(again);
+        assert!(restarted.clears(&on(&seven, &["src/x.rs"])));
+        assert!(!restarted.clears(&on(&seven, &["src/x.rs", "src/y.rs"])));
+        assert!(!restarted.clears(&on(&Wait::Plan(8), &["src/x.rs"])));
+        assert!(restarted.wait_for(on(&seven, &["src/x.rs", "src/y.rs"])));
+        assert!(!restarted.now().cleared(&seven));
+
+        assert!(restarted.not_overlapping(&twelve));
+        assert!(restarted.wait_for(on(&twelve, &["docs/x.md", "docs/y.md"])));
+        assert!(restarted.drop_cleared().is_empty());
+        assert_eq!(
+            waits(&restarted),
+            [
+                (twelve, named(&["docs/x.md", "docs/y.md"])),
+                (own, Vec::new()),
+                (seven, named(&["src/x.rs", "src/y.rs"])),
+            ]
+        );
     }
 
     /// Move to… takes `@peer` or `#squad` with no folder, and refuses a step that isn't a model

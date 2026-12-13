@@ -128,10 +128,10 @@ use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, tru
 use plan_controls::{
     add_wait_route, change_merge_freeze_setting, hold_pull_request, hold_step_route,
     merge_anyway_pull_request, merge_freeze_setting, merge_pull_request, move_peer_steps_route,
-    move_plan_steps_route, move_step_route, moved_target, pause_plan, pause_plan_route,
-    pause_step_route, pull_request_approvals, release_pull_request, release_step_route,
-    resume_plan_route, resume_step_route, show_moves, show_pauses, step_so_far_route,
-    stop_waiting_route,
+    move_plan_steps_route, move_step_route, moved_target, not_overlap_route, pause_plan,
+    pause_plan_route, pause_step_route, pull_request_approvals, release_pull_request,
+    release_step_route, resume_plan_route, resume_step_route, show_moves, show_pauses,
+    step_so_far_route, stop_waiting_route,
 };
 use plan_runs::{
     PlanStart, address_pull_request_reviews, plan_overlaps, resume_plans, resume_run,
@@ -428,7 +428,8 @@ struct StepPauses {
     /// Who held its pull request's merge, and when (#1125).
     #[serde(skip_serializing_if = "Option::is_none")]
     merge: Option<PauseView>,
-    /// What the plan's `wait:` lines still hold it for (#1094).
+    /// What the plan's `wait:` lines still hold it for (#1094), but those its owner cleared as
+    /// not a real overlap (#2346).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     waits: Vec<crate::plan::WaitOn>,
     /// The running plans and open pull requests that touch the plan's files (#1094).
@@ -457,7 +458,12 @@ impl StepPauses {
             plan: paused.plan.as_ref().map(PauseView::from),
             step: paused.steps.get(step).map(PauseView::from),
             merge: paused.merge_holds.get(step).map(PauseView::from),
-            waits: paused.waits.clone(),
+            waits: paused
+                .waits
+                .iter()
+                .filter(|on| !paused.cleared(&on.wait))
+                .cloned()
+                .collect(),
             overlaps: paused.overlaps.clone(),
         }
     }
@@ -2298,6 +2304,7 @@ async fn start_inner(
             "/api/plans/{id}/waits",
             post(add_wait_route).delete(stop_waiting_route),
         )
+        .route("/api/plans/{id}/waits/not-overlap", post(not_overlap_route))
         .route("/api/plans/{id}/steps/{step}/pause", post(pause_step_route))
         .route(
             "/api/plans/{id}/steps/{step}/order",

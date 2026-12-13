@@ -1079,6 +1079,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             &plan,
                             &peers,
                             &squads_now,
+                            &skills,
                             profile.config.plan_checks,
                         ),
                     );

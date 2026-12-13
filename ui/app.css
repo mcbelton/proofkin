@@ -1851,6 +1851,10 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .plan-overlaps-details > .muted { margin: 4px 0; }
 .plan-overlaps { list-style: none; margin: 4px 0; padding: 0; }
 .plan-overlaps > li { margin: 2px 0; }
+/* Under a wait for an overlap, the sentences that made it (#2346): close to its line, within
+   the card's gap. */
+.plan-wait-guesses { list-style: none; margin: -4px 0 0; padding: 0 0 0 16px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.plan-wait-guesses > li + li { margin-top: 2px; }
 /* The step's name stays whole on one line (open-pr, not open- / pr), however long (#1395). */
 .step-chip > .mono { flex: none; white-space: nowrap; }
 .plan-steps > summary { cursor: pointer; font-size: 13px; font-weight: 600; }

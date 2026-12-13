@@ -41,9 +41,10 @@ editor's graph, a playbook's and an evidence run's have none.
   "#1393 · open · plan 701 (Plan view) works on it: 1/3 done". A wait on a plan gives that
   plan's own progress: "plan 698 · Layout: 5/19 done, 1 failed". A wait that holds the plan
   for you says "waits for you", one that was met "done", and one its owner started the plan
-  without "not waited for". Each chip is tinted by how it stands, and its tooltip is the
-  agent's own sentence, which names the files that make the plan wait while it waits ("...
-  to finish and merge its pull requests: both change ui/app/70-live.js").
+  without, or cleared as not a real overlap, "not waited for". Each chip is tinted by how it
+  stands, and its tooltip is the agent's own sentence, which names the files that make the
+  plan wait while it waits ("... to finish and merge its pull requests: both change
+  ui/app/70-live.js").
 
 ## Keys
 

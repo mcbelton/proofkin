@@ -214,12 +214,13 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     // The clones of its folders' repositories first: their plan conventions and skills are
     // read below, as the repositories have them now (#1576).
     let clones = plan_clones(s, &profile, &plan, &peers, &squads).await;
+    let skills = profile.skills();
     let mut problems = crate::plan::preflight(
         &plan,
         &peers,
         &squads,
         &profile.knowledge(),
-        &profile.skills(),
+        &skills,
         &recipients,
     );
     let repos = tracker::work_repositories(&profile, &plan, &peers, &squads);
@@ -252,7 +253,13 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     // that hasn't started makes none wait (#1593).
     let mut conventions = crate::plan::conventions::Linked::of(&profile);
     conventions.unstarted = s.starting.lock().unwrap().clone();
-    problems.extend(conventions.departures(&plan, &peers, &squads, profile.config.plan_checks));
+    problems.extend(conventions.departures(
+        &plan,
+        &peers,
+        &squads,
+        &skills,
+        profile.config.plan_checks,
+    ));
     let overlaps = plan_overlaps(s, &plan, None, tracker_repo.as_deref()).await;
     problems.extend(conventions.overlap_problems(&plan, &peers, &squads, &overlaps));
     // Each clone it reads as it is: once, however many of its steps use it.
@@ -260,7 +267,7 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     // Its info notes come at the end, after what it may want to change (#2034).
     problems.sort_by_key(|p| p.info);
     // Each model step's model, effort and premium requests, and the plan's (#2269).
-    let estimate = crate::plan::estimate(&plan, &peers, &squads, &profile.skills());
+    let estimate = crate::plan::estimate(&plan, &peers, &squads, &skills);
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
