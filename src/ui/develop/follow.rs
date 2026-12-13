@@ -7,7 +7,9 @@
 //! run resumed on its own, a plan that ended, and an issue closed. Events are gathered for
 //! [`develop::BATCH_MS`], then give the lead a turn of its own (at most
 //! [`develop::MAX_WAKES_PER_HOUR`] an hour) with what happened as its message. They are kept
-//! in the session's file, so a restart wakes the lead with them; the owner may pause it.
+//! in the session's file, so a restart wakes the lead with them; the owner may pause it. A
+//! plan the lead asked to draft (see [`super::drafts`]) is kept with the session while it is
+//! drafted, and its end wakes the lead at once ([`drafted`]).
 //!
 //! The session that keeps watch (#1814, see [`super::watch`]) is told the same of every run,
 //! pull request and issue the boss tracks, whoever started it, and more: a step paused or
@@ -218,6 +220,75 @@ pub(super) fn follow_issue(s: &Shared, session: &str, repo: &str, number: u64) {
     });
 }
 
+/// Session `session`'s lead asked to draft a plan (`draft`): the session keeps it until it
+/// ends (see [`drafted`]). Refused while the session's follow-through is paused (its end
+/// couldn't wake the lead), when the lead drafts [`develop::MAX_DRAFTS`] plans already, or one
+/// for the same issue.
+pub(super) fn drafting(s: &Shared, session: &str, draft: develop::Drafting) -> anyhow::Result<()> {
+    let kept = Sessions::of(&s.info.profile).update(session, |session| {
+        let follow = &mut session.follow;
+        if follow.paused {
+            anyhow::bail!(
+                "this session's follow-through is paused, so a draft couldn't wake you with its \
+                 plan: tell the owner, who can resume it (Resume follow-through)"
+            );
+        }
+        let same = draft.issue.as_ref().and_then(|issue| {
+            follow
+                .drafts
+                .iter()
+                .find(|d| d.issue.as_ref() == Some(issue))
+        });
+        if let Some(same) = same {
+            anyhow::bail!(
+                "a plan for {} is being drafted already (draft {}, started {} UTC): you'll wake \
+                 with it when it ends",
+                same.issue.as_deref().unwrap_or_default(),
+                same.id,
+                crate::runs::utc(same.started_ms / 1000)
+            );
+        }
+        if follow.drafts.len() >= develop::MAX_DRAFTS {
+            anyhow::bail!(
+                "this session drafts {} plans already, the most it drafts at once: you'll wake \
+                 with each when it ends; draft this one then",
+                follow.drafts.len()
+            );
+        }
+        follow.drafts.push(draft);
+        Ok(())
+    })?;
+    let (session, ()) = kept.ok_or_else(|| anyhow::anyhow!("this turn's session is gone"))?;
+    index(s, |index| index.put(&session));
+    Ok(())
+}
+
+/// Draft `draft` of session `session` ended (`kind`: drafted or not, `text`: the plan and its
+/// check's problems, or why): the session no longer keeps it, and its end wakes the lead at
+/// once with what gathered before it (see [`develop::FollowThrough::add_now`]), told once.
+/// Whether the lead is told (or was, by an earlier end of the same draft): none when the
+/// session isn't at hand, false when its follow-through is paused, which keeps nothing.
+pub(super) fn drafted(
+    s: &AppState,
+    session: &str,
+    draft: &str,
+    kind: EventKind,
+    text: &str,
+) -> Option<bool> {
+    let key = format!("draft:{draft}");
+    let event = develop::Event::new(kind, text, now());
+    let (_, (told, wake)) = update(s, session, |session| {
+        session.follow.drafts.retain(|d| d.id != draft);
+        session.follow.add_now(event, Some(&key));
+        (!session.follow.paused, session.follow.wake_at())
+    })?;
+    if let Some(at) = wake {
+        schedule(s, session, at);
+    }
+    s.send(json!({ "type": "develop", "session": session }));
+    Some(told)
+}
+
 /// Run `run` of plan `plan` resumes run `earlier` (on its own, when `automatic` says why):
 /// the sessions following `earlier` follow it too, and they and the session keeping watch are
 /// told of a resume on its own.
@@ -244,7 +315,8 @@ pub(in crate::ui) fn follow_resumed(
 
 /// Step `step` of plan `plan` (run `run`) is in `state` now: the sessions following the run
 /// are told what it means, and the session keeping watch is told that and more (see
-/// [`watch_events`]).
+/// [`watch_events`]). The end of its review round releases the merge holds leads left for it,
+/// and its own end forgets them (see [`super::holds::step_changed`]).
 pub(in crate::ui) fn step_changed(
     s: &AppState,
     run: &str,
@@ -252,6 +324,7 @@ pub(in crate::ui) fn step_changed(
     step: &str,
     state: &StepState,
 ) {
+    super::holds::step_changed(s, run, step, state);
     let (mut followers, watching) = index(s, |index| (index.of_run(run), index.watching.clone()));
     let events = step_events(plan, step, state);
     if let Some(watching) = &watching {
@@ -838,7 +911,8 @@ pub(super) fn after_turn(s: &AppState, id: &str) {
 }
 
 /// When the agent starts: reads what the sessions follow, and sets the wakes they were
-/// waiting for when it stopped.
+/// waiting for when it stopped. A plan a lead was drafting when it stopped wasn't drafted:
+/// that wakes it (see [`super::drafts::settle`]).
 pub(in crate::ui) fn resume(s: &AppState) {
     let sessions = Sessions::of(&s.info.profile).list().unwrap_or_default();
     index(s, |index| {
@@ -847,6 +921,9 @@ pub(in crate::ui) fn resume(s: &AppState) {
         }
     });
     for session in &sessions {
+        if super::drafts::settle(s, session, super::drafts::STOPPED) {
+            continue;
+        }
         if let Some(at) = session.follow.wake_at() {
             schedule(s, &session.id, at);
         }
@@ -860,9 +937,13 @@ pub(super) fn forget(s: &Shared, id: &str) {
 }
 
 /// Session `session` is back at hand (restored, or its deletion undone): it follows what it
-/// did, and what waited wakes its lead when it is due.
+/// did, and what waited wakes its lead when it is due. A plan its lead was drafting that
+/// ended meanwhile never came back to it: that wakes it (see [`super::drafts::settle`]).
 pub(super) fn restored(s: &AppState, session: &Session) {
     index(s, |index| index.put(session));
+    if super::drafts::settle(s, session, super::drafts::AWAY) {
+        return;
+    }
     if let Some(at) = session.follow.wake_at() {
         schedule(s, &session.id, at);
     }

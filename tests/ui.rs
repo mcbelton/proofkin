@@ -16108,10 +16108,13 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
 /// Ask me first or Act on its own; the running turn's live status and Cancel turn; approval
 /// cards that approve, reject with a note (an error inline, keeping it) or, for a plan, open
 /// the plan editor, whose Run approves it; what the session made; and Delete session; the
-/// cards of review_pull_request, resume_run, run_plan_after and cancel_retry; the cards of the
+/// cards of review_pull_request, resume_run, run_plan_after and cancel_retry, of hold_merge,
+/// and of the issue offered instead of a review whose pull request merged or closed meanwhile,
+/// saying when (#2339); the cards of the
 /// release tools, which always ask, the release events and the live checks waiting for the
-/// peers' upgrade; and Tasks' Waiting to start with Cancel (tests/develop.test.cjs, run in
-/// node).
+/// peers' upgrade; the plans the lead drafts in the background, each "Drafting a plan for #N
+/// (started HH:MM)", and their Plan drafted and Plan not drafted events (#2326); and Tasks'
+/// Waiting to start with Cancel (tests/develop.test.cjs, run in node).
 #[test]
 fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop.test.cjs");

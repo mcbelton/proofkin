@@ -733,7 +733,7 @@ textarea { resize: vertical; }
    folded into a line with Change), the help under About, the conversation in the feed. */
 .develop-pane { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .develop-pane[hidden], #develop-why:empty, #develop-error:empty, #develop-usage:empty, #develop-mode-now:empty,
-#plan-editor-develop-error:empty { display: none; }
+#develop-drafting:empty, #plan-editor-develop-error:empty { display: none; }
 .develop-pane p { margin: 0; }
 .develop-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
 .develop-summary { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; }
@@ -981,6 +981,8 @@ textarea { resize: vertical; }
   background: var(--surface); overflow-wrap: anywhere; font-size: 13.5px;
 }
 .develop-event-kind { font-weight: 600; }
+/* A drafted plan comes in its event with its lines (#2326). */
+.develop-events li { white-space: pre-wrap; }
 .develop-tools summary { cursor: pointer; color: var(--muted); }
 .develop-tools ol { margin: 4px 0 0; padding-inline-start: 1.5rem; display: flex; flex-direction: column; gap: 6px; }
 .develop-args, .develop-result, .develop-plan {

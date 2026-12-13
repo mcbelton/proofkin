@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "HOLD-3",
+      "area": "lead sessions",
+      "claim": "A lead's merge hold never outlasts the review it was taken for (issue #2339). When a turn of the lead's ends (answered, failed, out of time or cancelled) with the review of the held pull request neither posted nor waiting for the owner's approval, the hold is released, which the audit says, from no place (\"Merge hold released by lead session ... (its turn ended without the review): step ship of run run-5 (its pull request)\"): a turn that holds the merge on its own and answers without reviewing, in a session that asks first the turn the owner's approval of the hold starts, and a turn the owner cancels. Archiving the session before the review releases it too (\"... (its session was archived without the review)\"). A turn that asks the owner to approve the review keeps it while they read it, and a hold whose review was posted with threads stays past its turn's end and the session's archiving, until the step's review round ends. The hold_merge tool's description and its approval card in the web UI say so.",
+      "tests": [
+        "lib::ui::develop::holds::a_hold_is_released_when_its_turn_ends_or_its_session_is_archived_without_the_review",
+        "lib::ui::develop::holds::the_hold_is_asked_for_first_and_made_once_the_owner_approves",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "DRAFT-4",
+      "area": "lead sessions",
+      "claim": "The end of a draft gives the lead its plan whole (issue #2326), up to 64,000 characters, past the 30,000 an event of a draft was cut at: when the check's problems don't all fit beside the plan, the last are left out, saying how many (\"- and N more, left out to give you the plan whole: check_plan lists them all\"), and the plan follows whole, in the event and in the lead's prompt. A longer plan isn't given at all, so the lead never gets one cut short, which could still run as a shorter plan: the event says how long it is and to draft it again with fewer or shorter steps, and no part of it is in the lead's prompt.",
+      "tests": [
+        "lib::ui::develop::drafts::a_long_plan_wakes_the_lead_whole_and_one_too_long_isnt_given_cut_short"
+      ]
+    },
+    {
+      "id": "DRAFT-5",
+      "area": "lead sessions",
+      "claim": "Deleting a lead session stops the plans its lead is drafting (issue #2326): the draft's task is stopped, so it keeps neither the model nor this agent busy, and a restart the owner asked for doesn't wait for it. Undoing the deletion wakes the lead with each as not drafted: \"this session was deleted while it was being drafted, which stopped the draft\", and the session drafts it no longer.",
+      "tests": [
+        "lib::ui::develop::drafts::deleting_a_session_stops_its_drafts_and_undoing_it_wakes_the_lead_as_not_drafted"
+      ]
+    },
+    {
+      "id": "CALLS-2",
+      "area": "lead sessions",
+      "claim": "A lead turn lists every tool call it ran, however many calls it made of tools the lead tools don't have (issue #2326): a call that runs always has its place in the list, and calls refused before they ran (a tool the lead tools don't have, or a call past the tool calls a turn may make) take up to 10 places a turn. Set to the most tool calls a turn may make (40), a turn that first calls an unknown tool 4 times, then makes its 40 calls and 8 more lists 50: the 4 refused, the 40 it ran, and the first 6 refused past its budget, each with why (\"this turn has made the 40 tool calls a turn may\"), as the lead was told of all of them. An answer keeps up to 50 tool calls.",
+      "tests": [
+        "lib::ui::develop::tools::at_the_most_tool_calls_a_turn_lists_every_call_it_ran_and_those_refused_after",
+        "lib::develop::sessions_and_their_messages_are_limited"
+      ]
+    }
+  ]
+}

@@ -48,6 +48,15 @@ pub(super) trait LeadGithub: Send + Sync {
         repo: Option<&str>,
         number: u64,
     ) -> Result<(String, after::ItemState)>;
+    /// How pull request `number` of `repo`, a linked repository (none: `folder`'s), is now: open,
+    /// or when it merged or closed, with its address and title (#2339).
+    async fn pull_request_state(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        repo: Option<&str>,
+        number: u64,
+    ) -> Result<PullState>;
     /// GitHub's APIs as releases of `repo` (none: the tracker's) are read and published, with
     /// the repository's `owner/name` (see [`crate::release_notes::signed_in`]).
     fn releases(
@@ -150,6 +159,40 @@ pub(super) struct Posted {
     /// Whether it requests changes (GitHub lets no one request changes on their own pull
     /// request: such a review is posted as a comment).
     pub(super) changes: bool,
+}
+
+/// A pull request as GitHub says it is now (see [`LeadGithub::pull_request_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PullState {
+    /// Its repository (`owner/name`), number, address and title.
+    pub(super) repo: String,
+    pub(super) number: u64,
+    pub(super) url: String,
+    pub(super) title: String,
+    /// Open, merged, or closed without merging.
+    pub(super) state: after::ItemState,
+    /// When it merged or closed (Unix milliseconds), as GitHub says; none while it is open.
+    pub(super) closed_ms: Option<u64>,
+}
+
+/// How pull request `pull` (GitHub's REST answer) is: open, merged or closed without merging,
+/// and when it merged or closed.
+fn pull_state(pull: &Value) -> (after::ItemState, Option<u64>) {
+    use after::ItemState;
+
+    let at = |key: &str| {
+        let at = chrono::DateTime::parse_from_rfc3339(pull[key].as_str()?).ok()?;
+        u64::try_from(at.timestamp_millis()).ok()
+    };
+    let merged = pull["merged"].as_bool() == Some(true) || pull["merged_at"].as_str().is_some();
+    match (pull["state"].as_str(), merged) {
+        (_, true) => (
+            ItemState::Merged,
+            at("merged_at").or_else(|| at("closed_at")),
+        ),
+        (Some("closed"), false) => (ItemState::ClosedUnmerged, at("closed_at")),
+        _ => (ItemState::Open, None),
+    }
 }
 
 /// Linked repository `repo` (none: `folder`'s), with the profile's GitHub account.
@@ -410,16 +453,33 @@ impl LeadGithub for LiveGithub {
                 let pull = api
                     .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
                     .await?;
-                let merged =
-                    pull["merged"].as_bool() == Some(true) || pull["merged_at"].as_str().is_some();
-                match (pull["state"].as_str(), merged) {
-                    (_, true) => ItemState::Merged,
-                    (Some("closed"), false) => ItemState::ClosedUnmerged,
-                    _ => ItemState::Open,
-                }
+                pull_state(&pull).0
             }
         };
         Ok((slug, state))
+    }
+
+    async fn pull_request_state(
+        &self,
+        profile: &Profile,
+        folder: &str,
+        repo: Option<&str>,
+        number: u64,
+    ) -> Result<PullState> {
+        let (repo, creds) = linked_repo(profile, folder, repo)?;
+        let pull = crate::tracker::GhApi::new(creds)
+            .rest("GET", &format!("repos/{}/pulls/{number}", repo.slug), None)
+            .await?;
+        let (state, closed_ms) = pull_state(&pull);
+        let text = |key: &str| pull[key].as_str().unwrap_or_default().to_owned();
+        Ok(PullState {
+            url: text("html_url"),
+            title: text("title"),
+            repo: repo.slug,
+            number,
+            state,
+            closed_ms,
+        })
     }
 
     async fn main_runs(&self, profile: &Profile) -> Result<Vec<MainRun>> {

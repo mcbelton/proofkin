@@ -177,15 +177,18 @@ pub(in crate::ui) async fn undelete(
 }
 
 /// Session `session` was archived or came back, and `other` was archived to make room: what
-/// they follow, and the page, are told.
+/// they follow, the merge holds their leads took for reviews they didn't post (see
+/// [`holds::archived`]), and the page, are told.
 fn moved(s: &AppState, session: &Session, other: Option<&str>) {
     if session.archived_ms.is_some() {
         follow::forget(s, &session.id);
+        holds::archived(s, &session.id);
     } else {
         follow::restored(s, session);
     }
     if let Some(other) = other {
         follow::forget(s, other);
+        holds::archived(s, other);
         s.send(json!({ "type": "develop", "session": other }));
     }
     s.send(json!({ "type": "develop", "session": session.id }));

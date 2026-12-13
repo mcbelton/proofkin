@@ -1244,7 +1244,7 @@ async function loadAudit() {
     // Not a task: its owner held or released a pull request's merge, or every merge (#1125).
     if (e.merge_hold) {
       // Where it came from (#1198).
-      const from = { web_ui: " from the web UI", command_line: " from the command line", api: " from the API" }[e.from] ?? "";
+      const from = { web_ui: " from the web UI", command_line: " from the command line", api: " from the API", lead: " from the lead tools" }[e.from] ?? "";
       const by = `${e.by}${from}`;
       const text = {
         hold: `Merge held by ${by}`,

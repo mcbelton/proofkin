@@ -3743,7 +3743,9 @@ while, for example during a release (#1125):
   feed, with who did it and where from (#1198): the web UI, the command line or the API, for
   example **Merge hold released by you from the web UI: step ship**. The audit record's
   `from` is `web_ui`, `command_line` or `api`; another client of the API may send
-  `"from": "api"` or leave it out. The pull request gets one comment per change of its own hold
+  `"from": "api"` or leave it out. A lead session's hold and its review's release say `lead`
+  (**from the lead tools**), and a lead's hold released on its own (its review round ended,
+  say) no place (#2339). The pull request gets one comment per change of its own hold
   (**Merge held by the owner** / **Hold released**), once even across restarts; a freeze
   doesn't comment.
 
@@ -11402,9 +11404,9 @@ What you can do with them:
 
 **How many are kept**: the list says it. An agent keeps 20 sessions at hand. Starting one
 more archives the least recently active instead of dropping it, unless it is pinned,
-answering or waiting for your approval. **Show archived sessions** lists the archived ones
-(up to 1,000), each with **Restore**. An archived session can still be read, renamed,
-searched and deleted, but its lead takes no turn until you restore it. See
+answering, drafting a plan or waiting for your approval. **Show archived sessions** lists
+the archived ones (up to 1,000), each with **Restore**. An archived session can still be
+read, renamed, searched and deleted, but its lead takes no turn until you restore it. See
 [Keeping lead sessions](docs/develop-sessions.md).
 
 The pane above the text box has:
@@ -11445,10 +11447,10 @@ The pane above the text box has:
   their pull requests in that order. Choosing one picks a **Folder** linked to one of its
   repositories; a project's **Lead** button in Settings opens a new session on it.
 - **Changes**: **Ask me first** (the default) or **Act on its own**, for filing issues,
-  running, resuming and keeping plans, cancelling tasks and automatic resumes, reviewing
-  pull requests, moving, pausing and resuming steps, re-running a failed or cancelled check
-  and closing an issue whose work merged. For an open session it is saved at once and
-  applies from the lead's next turn.
+  running, resuming and keeping plans, cancelling tasks and automatic resumes, holding a
+  pull request's merge, reviewing pull requests, moving, pausing and resuming steps,
+  re-running a failed or cancelled check and closing an issue whose work merged. For an
+  open session it is saved at once and applies from the lead's next turn.
 - **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
   and the plans it ran (their status in Tasks; the chip shows the plan's card there).
 - **Follow-through**, for an open session: what it follows (its plans and issues), how
@@ -11457,13 +11459,20 @@ The pane above the text box has:
   takes its place, with **What it did keeping watch** below it (see
   [Keeping watch](#keeping-watch)).
 - **The running turn**: what the lead does now, since when and its activity, as a task
-  shows them, with **Cancel turn**; and what the session's turns used, with today's turns
-  and the budgets.
+  shows them, with **Cancel turn**; each plan the lead is drafting in the background, as
+  "Drafting a plan for #2324 (started 18:48)" until the draft ends, whether or not a turn
+  runs (see `draft_plan` below); and what the session's turns used, with today's turns and
+  the budgets.
 
 The conversation takes the feed's place: your messages and the lead's answers in Markdown,
-each answer with the lead tools it called, folded. Above each answer, its cost line says
-what the turn used (tokens in and out, and premium requests or cost where the provider
-reports them), then:
+each answer with every lead tool call its turn ran (up to 40) and up to 10 it refused, folded,
+in the order they were made. A call that didn't answer is marked **failed**, with why: its
+tool's error, a refusal (a tool the lead doesn't have, or a call past the turn's budget),
+"read_issue timed out after 120 s: the model stopped waiting for its answer" when the model
+gave up on it, or "read_issue hadn't answered when the turn ended, 1200 s after it was called"
+(see [What each turn called](docs/develop-sessions.md#what-each-turn-called)). Above each
+answer, its cost line says what the turn used (tokens in and out, and premium requests or cost
+where the provider reports them), then:
 
 - on Copilot, how many premium requests a request to the turn's model counts as, from the
   model's multiplier: "each request to claude-opus-5.5 counts as 3 premium requests". Where
@@ -11476,14 +11485,16 @@ line. The first message starts the session with the lead you chose. Send waits, 
 while a turn runs or a request waits for your answer.
 
 Each change the lead asks for is a card in the conversation saying what it is: an issue's
-title, kind, parent, labels and body; a plan's text with its check's problems and warnings
-(for a plan that waits, also the issue or pull request it waits for); the task to cancel,
-with a way to its card in Tasks; the run to resume and how each of its steps goes on, or
-the run whose automatic resume to cancel; a review, with its pull request, whether it
-comments or requests changes, its text and each comment on lines; or a decision of yours to
-remember, change or forget, in your own words, with the message of yours they came from
-(**Show your message** goes to it) and the decision it changes, forgets or goes against,
-with when and where you said that one. Its buttons:
+title, kind, parent, labels and body (for one offered instead of a review whose pull
+request merged or closed meanwhile, also which pull request and when); a plan's text with
+its check's problems and warnings (for a plan that waits, also the issue or pull request
+it waits for); the task to cancel, with a way to its card in Tasks; the run to resume and
+how each of its steps goes on, or the run whose automatic resume to cancel; the pull
+request whose merge to hold, with what the hold does and what releases it; a review, with
+its pull request, whether it comments or requests changes, its text and each comment on
+lines; or a decision of yours to remember, change or forget, in your own words, with the
+message of yours they came from (**Show your message** goes to it) and the decision it
+changes, forgets or goes against, with when and where you said that one. Its buttons:
 
 - **Approve** makes the change.
 - **Reject…** opens a note for the lead (optional), then **Reject**.
@@ -11522,7 +11533,7 @@ the rest of it, with the same request checks as its other POST routes.
 | --- | --- |
 | `GET /api/develop/sessions` | Lists the sessions at hand, the latest changed first, each with its `title`, `named_by` (`message`, `lead` or `owner`), `folder`, `pinned`, `last_activity_ms` and `state` (`answering`, `waiting` or `idle`), with how sessions are kept (`kept`), the limits, whether a lead runs on this agent with the profile's own sign-in (`here`: see [A new session's lead](docs/develop-sessions.md#a-new-sessions-lead)) and the peers a lead may run on (`peers`: each with its `name`, its `providers`, its `state` (`ready`, `paused` or `offline`) and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
 | `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?, "project"?}`, `mode` being `ask_first` (the default) or `on_its_own`, `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent, and `project` a [project](#projects-an-app-of-several-repositories) it plans in. |
-| `GET /api/develop/sessions/{id}` | Shows a session's messages, its running turn's live status, the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). |
+| `GET /api/develop/sessions/{id}` | Shows a session's messages, each answer with the lead tool calls its turn made (`tools`: each with its `name`, `arguments` and `result`, and `error`, true for a call that failed, was refused, timed out or hadn't answered when the turn ended; see [what each turn called](docs/develop-sessions.md#what-each-turn-called)), its running turn's live status, the plans its lead is drafting in the background (`drafting`: each with its `id`, the `issue` it is for, if any, and `started_ms`; see [Plans a lead drafts](docs/develop-sessions.md#plans-a-lead-drafts)), the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it; `POST /api/develop/sessions/{id}/undelete` undoes it within ten minutes. |
 | `POST /api/develop/sessions/{id}/title`, `/pin`, `/archive`; `GET /api/develop/archive`, `GET /api/develop/search?q=` | Rename, pin, archive or restore a session, list the archived ones, and search titles and messages: see [Keeping lead sessions](docs/develop-sessions.md). |
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text", "images"?, "attachments"?}`; the lead's turn answers it, one turn at a time. `images` and `attachments` go to the lead's runner with that turn only (see [Attachments in a message](#attachments-in-a-message)); `GET /api/develop/sessions/{id}/messages/{m}/images/{n}` serves each image. |
@@ -11530,7 +11541,7 @@ the rest of it, with the same request checks as its other POST routes.
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
 | `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. For the session keeping watch, this is **Pause watch** and **Resume watch**. |
 | `POST /api/develop/sessions/{id}/scope` | What the session wakes on: `{"scope": "everything", "runs_on"?, "turns_per_day"?}` starts it keeping watch, or changes where its turns run on this agent (`sign_in`, the default, or `executor`) and its own turns a day; 409 with `watching`, the session that keeps watch, while another does. `{"scope": "made"}` stops it. A session shows it as `watch`: `{scope, keeping, paused, runs_on, peer, watching, since_ms, stopped_ms, budget, swept_ms, next_sweep_ms, did, problems}`, and `GET /api/develop/sessions` names the session keeping watch (`watching`) and each session's `scope`. See [Keeping watch](#keeping-watch). |
-| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. The outcome goes back to the lead as its next turn. |
+| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. The outcome goes back to the lead as its next turn. A review you approve whose pull request merged or closed meanwhile posts nothing: the answer has `offered: true`, and the offer to file its findings as an issue is the next request, which the lead's next turn waits for. |
 | `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
 | `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
@@ -11623,7 +11634,16 @@ kept plans change.
     [Drafting a plan for a work item](docs/azure-devops.md#drafting-a-plan-for-a-work-item)),
     or a plan changed by a note, as the plan editor's drafting does, with the session's
     provider and model. For a turn that runs on a peer, the drafter reads none of your
-    decisions: the plan goes back to the peer's model.
+    decisions: the plan goes back to the peer's model. It runs nothing. Drafting takes 10
+    to 30 minutes or more, longer than a turn may run, so it happens in the background:
+    the call answers at once with the draft's id, and the lead tells you it is drafting and
+    ends its turn. Until the draft ends, the session shows "Drafting a plan for #2324
+    (started 18:48)", and you may write to the lead meanwhile. The end wakes the lead at
+    once (see [Follow-through](#follow-through)), with the plan and the problems its check
+    found (**Plan drafted**) or with why it wasn't drafted (**Plan not drafted**). The lead
+    then asks you to run the plan (`run_plan`, a card you approve) or drafts it again with a
+    note, as you asked. A session drafts at most 3 plans at once, one at a time for an
+    issue (see [Plans a lead drafts](docs/develop-sessions.md#plans-a-lead-drafts)).
   - `file_issue`: files an issue (`title`, `body`, `kind` bug, feature or task, `parent`,
     `labels`) in the tracker this agent links: with the kind's label and issue type, as a
     sub-issue of the parent and in Ready on the board.
@@ -11634,8 +11654,13 @@ kept plans change.
   - `cancel_task`: cancels a running task.
   - `resume_run`: resumes a stopped run, as **Resume…** does.
   - `cancel_retry`: cancels the automatic resume a stopped run has coming.
+  - `hold_merge`: holds the merge of an open pull request a step of a plan running here
+    will merge, as **Hold merge** does, while the lead reviews it, and releases it once the
+    review is dealt with (see
+    [Pull requests a lead reviews](docs/develop-sessions.md#pull-requests-a-lead-reviews)).
   - `review_pull_request`: posts a review on a pull request, through the profile's GitHub
-    account.
+    account. On one that merged or closed meanwhile it posts nothing, and offers to file its
+    findings as an issue instead.
   - `move_step`, `pause_step`, `resume_step`, `rerun_check` and `close_issue`: move a step
     that hasn't started, pause or resume a step, re-run a failed or cancelled check, and
     close an issue whose work merged (see [Keeping watch](#keeping-watch)).
@@ -11650,10 +11675,10 @@ kept plans change.
   requests, no releases but through the release tools, no peer settings or allowlists, no
   secrets.
 - **Approvals**: `file_issue`, `run_plan`, `run_plan_after`, `cancel_task`, `resume_run`,
-  `cancel_retry`, `review_pull_request`, `move_step`, `pause_step`, `resume_step`,
-  `rerun_check`, `close_issue`, `remember`, `update`, `forget` and the four release tools
-  change things. While the session asks first (the default), such a call ends the
-  lead's turn with a request for approval: the change isn't made until you approve it. One
+  `cancel_retry`, `hold_merge`, `review_pull_request`, `move_step`, `pause_step`,
+  `resume_step`, `rerun_check`, `close_issue`, `remember`, `update`, `forget` and the four
+  release tools change things. While the session asks first (the default), such a call ends
+  the lead's turn with a request for approval: the change isn't made until you approve it. One
   request waits at a time, and the session takes no new message until you answer it.
   Approve it, or reject it with a note; for a plan, editing it in the plan editor and
   running it from there approves it too, and a decision to remember or change can be
@@ -11663,10 +11688,12 @@ kept plans change.
   So does a plan it runs, keeps or resumes (`run_plan`, `run_plan_after`, `resume_run`) that
   would run on another person's peer, and a step it moves to or from one (`move_step`; see
   [Security model](#security-model)); its card says so. The session keeping watch is refused
-  these instead (see [Keeping watch](#keeping-watch)).
+  these instead (see [Keeping watch](#keeping-watch)). The issue a review offers to file
+  instead, when its pull request merged or closed meanwhile, always waits for your approval
+  too.
 - **Budgets**, per profile, in `/api/develop/settings`:
-  - At most 30 tool calls a turn (up to 40); later calls are refused, and the lead is
-    told to answer with what it has.
+  - At most 30 tool calls a turn (up to 40); later calls are refused (the turn lists them as
+    failed, up to 10 refused calls a turn), and the lead is told to answer with what it has.
   - At most 200 turns a day (UTC) for all sessions (up to 10,000); a message past that is
     refused. The session keeping watch takes its own share of them (see
     [Keeping watch](#keeping-watch)).
@@ -11713,7 +11740,10 @@ themes).
   changes wait for your approval here while the session asks first, the tool calls and the
   turn's time keep to this agent's budgets, results are external content with secrets
   redacted, and an ended turn's calls are refused. The turn's own token stays on this agent:
-  the peer gets the results only.
+  the peer gets the results only. The turn lists each call as this agent ran it: the peer
+  doesn't say when its model stops waiting for one, so no call is marked timed out. A plan
+  the lead drafts is drafted here too, in the background, reading none of your decisions; its
+  end wakes the lead on the peer with the plan.
 - **Its answer**: the peer signs the turn's result as it signs a task's; an answer that
   isn't signed isn't shown. If the peer goes offline during the turn, the turn ends as
   failed and the session says so.
@@ -11735,15 +11765,20 @@ comes through the agent's own event flow:
 - a plan ended, with its verdict;
 - an issue closed (as the tracker's settling and sync see it);
 - a release it asked for was published or wasn't (**Release published**, **Release not
-  published**).
+  published**);
+- a plan it asked to draft was drafted, with the plan and its check's problems, or wasn't,
+  with why (**Plan drafted**, **Plan not drafted**: see `draft_plan` in
+  [How a lead works](#how-a-lead-works)).
 
 Each is told once. Events are gathered for 2 minutes after the first, then wake the lead
 for a turn of its own, with all of them as its message (as external content, never as
-instructions). A session wakes at most 12 times an hour; past that, events keep gathering
-until the hour allows another wake (at most 50 wait, then the oldest are left out and the
-message says how many). A wake waits while the lead answers or waits for your approval,
-and comes after. Each wake is a **What happened** row in the conversation, each event with
-its kind, followed by the lead's answer; it counts in the day's turns like any turn.
+instructions); the end of a plan's draft wakes it at once, with what gathered before it,
+since the lead is waiting for it. A session wakes at most 12 times an hour; past that,
+events keep gathering until the hour allows another wake (at most 50 wait, then the oldest
+are left out and the message says how many). A wake waits while the lead answers or waits
+for your approval, and comes after. Each wake is a **What happened** row in the
+conversation, each event with its kind (a drafted plan with its lines), followed by the
+lead's answer; it counts in the day's turns like any turn.
 
 **Pause follow-through** stops the wakes for that session and drops what waits;
 **Resume follow-through** takes it up again. What waits, and when the lead last woke, is
@@ -11870,13 +11905,46 @@ any other ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)
 
 ### Reviews, recovery and plans that wait
 
+- **`hold_merge`** holds the merge of an open pull request that a step of a plan running
+  here will merge, as **Hold merge** on its step's card does: the step keeps the pull
+  request ready, and the boss doesn't merge it (issue
+  [#2339](https://github.com/mcbelton/proofkin/issues/2339)). The boss merges a pull
+  request as soon as it is ready, so a lead asked to review one holds it first, and its
+  review doesn't land on a pull request that merged meanwhile. Holding is a change like the
+  others: a card you approve while the session asks first, made at once when it acts on its
+  own. The hold is in the lead session's name: the step's card says it is held by
+  `lead session "…"`, and the activity and the audit say who held and released it, and from
+  where (the lead tools, or you from the web UI), or what released it on its own. A pull
+  request that no running plan merges, one that merged or closed, and one held already are
+  refused at once, without asking you: the lead reviews it as it is. The hold ends with the
+  review:
+  - a review posted with no threads and no request for changes releases it, and the boss
+    merges the pull request once it is ready;
+  - one with threads leaves it held until the end of the step's next review round, which
+    addresses them (a CI round doesn't release it);
+  - one that requests changes with no thread gets no review round (rounds act on review
+    threads), so it stays held until you release it on the step's card, or a later review
+    finds nothing;
+  - rejecting the review, deleting the session, or the pull request merging or closing
+    before the review is posted, releases it too;
+  - so does the lead's turn ending with the review neither posted nor asked for, or the
+    session archived before the review: a hold never outlasts the review it was taken for.
+
+  The lead releases only the hold it took: one you took yourself stays. See
+  [Pull requests a lead reviews](docs/develop-sessions.md#pull-requests-a-lead-reviews).
 - **`review_pull_request`** posts a review on a pull request of the session's folder's
   repository (or `repo`), through the profile's GitHub account. Each comment on lines (`path`, `line`, and `start_line`
   and `side` for a range) opens a review thread. The review either comments or requests
   changes; GitHub lets no one request changes on their own pull request, so there it is
   posted as a comment. A lead never approves a pull request and never merges one: a call
   that asks to approve is refused. At most 50 line comments, and 20,000 characters for the
-  body and for each comment.
+  body and for each comment. It reads the pull request's state when the lead calls it and
+  again when you approve it. On one that merged or closed meanwhile it posts nothing and
+  tells the lead when ("merged at 2026-12-12 19:09:31 UTC (6 minutes ago)"), and offers to
+  file the review's findings as an issue instead (a bug when the review asked for changes,
+  else a task): the lead's turn ends with the offer, or, when you approve the review, the
+  offer follows your answer. Its card waits for your approval, even in a session that acts
+  on its own.
 - **`resume_run`** resumes a stopped run as **Resume…** does (`POST /api/runs/{id}/resume`):
   a new run of its plan that keeps the steps that finished. Each failed step runs again
   where the plan put it, unless the lead says otherwise. It can run `again` on another
@@ -11916,7 +11984,8 @@ any other ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)
   - the commits that CI fixes and review rounds added later.
 
   It opens one thread per finding, each with a concrete fix. A review with no findings is
-  a short comment saying what was checked.
+  a short comment saying what was checked. Before it reviews a pull request a plan will
+  merge, it holds the merge (`hold_merge`).
 - **Recovery**:
   - A step that ran out of time with an automatic resume coming: leave it, or resume it on
     another peer and cancel the retry.
@@ -11997,6 +12066,7 @@ colors (WCAG AA) in both themes.
   `Lead: cancelled task 7 (…)`, `Lead: resumed run R as plan P (run R2) (…)`,
   `Lead: cancelled the automatic resume of run R (…)`,
   `Lead: commented on pull request acme/app#12 with 2 line comments (…)`,
+  `Lead: held the merge of pull request acme/app#12 (step ship of plan 5) for the review (…)`,
   `Lead: moved step build of plan 6 to @worker (…)`,
   `Lead: closed issue acme/app#7, its work merged in acme/app#12 (…)`,
   `Lead: published … as the latest release of acme/app: … (…)`,

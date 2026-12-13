@@ -4695,7 +4695,7 @@
     {
       "id": "LEAD-7",
       "area": "lead sessions",
-      "claim": "The lead's budgets, per profile and settable through GET/POST /api/develop/settings within checked bounds: at most 30 tool calls a turn (later calls are refused as tool errors and not recorded), 200 turns a day (UTC) for all sessions (a message past it is refused), and a 20-minute turn (a longer turn is stopped and the session says so). Each answer keeps the model's usage and a session shows the sum of its turns.",
+      "claim": "The lead's budgets, per profile and settable through GET/POST /api/develop/settings within checked bounds: at most 30 tool calls a turn (later calls are refused as tool errors, and the turn lists each as failed with why), 200 turns a day (UTC) for all sessions (a message past it is refused), and a 20-minute turn (a longer turn is stopped and the session says so). Each answer keeps the model's usage and a session shows the sum of its turns.",
       "tests": [
         "lib::develop::the_leads_turns_a_day_are_limited_and_its_settings_checked",
         "lib::ui::develop::turns::the_leads_budgets_limit_tool_calls_turns_and_time"
