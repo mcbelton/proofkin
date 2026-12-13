@@ -85,7 +85,12 @@
 // (`az repos pr set-vote`, each vote adding a line to votes.jsonl), delete a comment of a pull
 // request's thread (it is kept, marked `isDeleted`), add a comment to a work item and delete it
 // (through `az devops invoke`, a deleted one is marked `deleted` and no longer listed), and
-// delete a work item (`az boards work-item delete`, adding a line to workitems.jsonl).
+// delete a work item (`az boards work-item delete`, adding a line to workitems.jsonl). Its
+// assigned-work handler (#2193) reads a work item's `assignedTo` and `areaPath` and its `tags`
+// (`az boards work-item show`, which shows them when set), and asks whether one work item is
+// assigned to the signed-in user (a query of its `[System.Id]`); its follow-throughs list the
+// repository's pull requests of any status (`az repos pr list --status all`, each with its
+// `description`).
 //
 // Calls run one at a time, as Azure DevOps applies each request on its own (#1878), though a
 // boss's and a worker's agent call it at the same time: a call is recorded in calls.jsonl, then
@@ -626,6 +631,9 @@ function shown(item) {
   };
   if (item.acceptanceCriteria) fields["Microsoft.VSTS.Common.AcceptanceCriteria"] = item.acceptanceCriteria;
   if (item.parent) fields["System.Parent"] = item.parent;
+  if (item.assignedTo) fields["System.AssignedTo"] = { displayName: item.assignedTo, uniqueName: item.assignedTo };
+  if (item.areaPath) fields["System.AreaPath"] = item.areaPath;
+  if (item.tags) fields["System.Tags"] = item.tags;
   return {
     id: item.id,
     rev: item.rev || 1,
@@ -979,6 +987,15 @@ if (command.startsWith("account show")) {
     if (flag("reviewer") !== "me" || flag("status") !== "active") fail("unexpected pull request list", 2);
     const reviewing = (pr) => (pr.reviewers || []).some((r) => r.uniqueName === state.user);
     console.log(JSON.stringify(state.prs.filter((pr) => pr.status === "active" && reviewing(pr))));
+  } else if (flag("source-branch") === undefined) {
+    // The assigned-work handler's follow-throughs (#2193): the repository's pull requests of the
+    // status asked for (`all`, or `active` by default), newest first, `--top` of them at most.
+    const status = flag("status") || "active";
+    const listed = (state.prs || [])
+      .filter((pr) => status === "all" || pr.status === status)
+      .sort((a, b) => b.pullRequestId - a.pullRequestId)
+      .slice(0, Number(flag("top") || 100));
+    console.log(JSON.stringify(listed));
   } else {
     const source = `refs/heads/${flag("source-branch")}`;
     console.log(JSON.stringify(state.prs.filter((pr) => pr.sourceRefName === source).map(follow)));
@@ -1281,15 +1298,17 @@ if (command.startsWith("account show")) {
 } else if (command === "boards query") {
   // The Inbox's (#2192): the work items of project app assigned to the signed-in user
   // (`assignedTo`) that changed (`changed`, by `changedBy`) on or after the day the WIQL query
-  // names, newest first, as az lists them; reading them needs the account's Work Items (Read).
+  // names, newest first, as az lists them; or the one whose `[System.Id]` it names, if it is
+  // assigned to them (#2193). Reading them needs the account's Work Items (Read).
   inProject();
   mayWorkItems("read");
   const wiql = flag("wiql") || "";
   const day = (wiql.match(/\[System\.ChangedDate\] >= '(\d{4}-\d{2}-\d{2})'/) || [])[1];
-  if (!wiql.includes("[System.AssignedTo] = @Me") || !day) fail("unexpected query", 2);
+  const id = (wiql.match(/\[System\.Id\] = (\d+)/) || [])[1];
+  if (!wiql.includes("[System.AssignedTo] = @Me") || (!day && !id)) fail("unexpected query", 2);
   const listed = boards()
-    .items.filter((item) => item.assignedTo === state.user && (item.changed || "") >= day)
-    .sort((a, b) => b.changed.localeCompare(a.changed))
+    .items.filter((item) => item.assignedTo === state.user && (id ? String(item.id) === id : (item.changed || "") >= day))
+    .sort((a, b) => (b.changed || "").localeCompare(a.changed || ""))
     .map((item) => {
       const listedItem = shown(item);
       listedItem.fields["System.ChangedDate"] = item.changed;

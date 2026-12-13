@@ -1,21 +1,25 @@
 //! The built-in handlers' extension points (#2188): what a built-in handler adds to the engine
-//! for the handler the owner makes from it (see [`super::Handler::of_builtin`]). The pull
-//! request reviews of #2189 and the work items to pull requests of #2193 plug in here; until
-//! they do, Proofkin has none (see [`all`]).
+//! for the handler the owner makes from it (see [`super::Handler::of_builtin`]). The assigned
+//! work of #2193, an issue or a work item assigned to the owner to plan, plugs in here (see
+//! [`super::assigned_work`]); #2189's pull request reviews will too (see [`all`]).
 //!
 //! A built-in handler names the kind of request it handles, which triage's catalog then lists
 //! with what it covers (see [`crate::inbox::triage::actions`]); gives the actions a handler
-//! made from it takes, with their policies, until the owner changes them; adds instructions of
-//! its own before the owner's; and reads what its model needs about a request, with the
-//! request's accounts (see [`BuiltIn::gather`]): a pull request's diff and threads, a work
-//! item's fields. What it reads reaches the model only as data, each piece in an envelope of
-//! its own (see [`crate::boundary`]), never as instructions, as the request's items do.
+//! made from it takes, with their policies, and its follow, until the owner changes them; adds
+//! instructions of its own before the owner's; and reads what its model needs about a request,
+//! with the request's accounts (see [`BuiltIn::gather`]): a pull request's diff and threads, a
+//! work item's fields. What it reads reaches the model only as data, each piece in an envelope
+//! of its own (see [`crate::boundary`]), never as instructions, as the request's items do. It
+//! may act on less of the request than Proofkin's rules allowed (see [`Scope`]): its model is
+//! offered actions only on what it acts on, and when that is nothing, the run is refused,
+//! saying why, and no model is asked.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::act::Action;
-use super::handlers::{ActionKind, ActionPolicy};
+use super::assigned_work::AssignedWork;
+use super::handlers::{ActionKind, ActionPolicy, Follow, Handler};
 use crate::inbox::{Item, Ref, Request};
 use crate::profile::Profile;
 use crate::repo_account::{Cli, CredentialStore};
@@ -41,19 +45,33 @@ pub trait BuiltIn: Send + Sync {
     /// changes them.
     fn actions(&self) -> BTreeMap<ActionKind, ActionPolicy>;
 
+    /// The follow a handler made from it has, until the owner changes it: none by default.
+    fn follow(&self) -> Option<Follow> {
+        None
+    }
+
+    /// Fails, saying why, unless a handler made from it can follow as `follow` says: any follow
+    /// by default.
+    fn check_follow(&self, _follow: &Follow) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Its own instructions to the model, which come before the owner's.
     fn instructions(&self) -> &'static str;
 
     /// What it reads about the request `about` gives for the model, with the request's
-    /// accounts; or why it couldn't, in words, which stops the run. Each piece reaches the
-    /// model in an envelope of its own, as data, cut to [`MAX_MATERIAL_CHARS`].
-    async fn gather(&self, about: &About<'_>) -> Result<Vec<Material>, String>;
+    /// accounts, and what of the request it acts on when that is less than Proofkin's rules
+    /// allowed; or why it couldn't read, in words, which stops the run. Each piece it read
+    /// reaches the model in an envelope of its own, as data, cut to [`MAX_MATERIAL_CHARS`].
+    async fn gather(&self, about: &About<'_>) -> Result<Gathered, String>;
 }
 
 /// What a built-in handler reads about a request with.
 pub struct About<'a> {
     pub profile: &'a Profile,
     pub request: &'a Request,
+    /// The handler made from it, as the owner configured it: its policies in each repository.
+    pub handler: &'a Handler,
     /// The items Proofkin's rules let the handler act for (see [`super::rules`]).
     pub items: Vec<&'a Item>,
     /// The things the request names that people outside the owner's organization can't read.
@@ -78,9 +96,32 @@ pub struct Material {
     pub text: String,
 }
 
-/// The built-in handlers Proofkin has: none yet (#2189 and #2193 add theirs).
+/// What a built-in handler made of a request (see [`BuiltIn::gather`]): what it read, for its
+/// model, and what of the request it acts on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gathered {
+    pub material: Vec<Material>,
+    /// What it acts on, when that is less than Proofkin's rules allowed: none for all of it.
+    pub scope: Option<Scope>,
+}
+
+/// What of a request a built-in handler acts on, of what Proofkin's rules allowed it: the
+/// things the request names that it acts on (of [`About::refs`]), the repository triage named
+/// when it acts there too (of [`About::repo`]), and what it left out, each with why, in words
+/// that name no one. It narrows only: what the rules left out stays out. Its model is offered
+/// actions on what it acts on only (and on the threads the request was asked in); when that is
+/// nothing, the run is refused, saying why, and no model is asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub refs: Vec<Ref>,
+    pub repo: Option<String>,
+    pub left_out: Vec<String>,
+}
+
+/// The built-in handlers Proofkin has: #2193's assigned work (see [`AssignedWork`]). #2189's
+/// pull request reviews will join it.
 pub fn all() -> Vec<Arc<dyn BuiltIn>> {
-    Vec::new()
+    vec![Arc::new(AssignedWork)]
 }
 
 /// The built-in handler called `name`, in any case, among `builtins`.

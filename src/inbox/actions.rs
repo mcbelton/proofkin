@@ -31,8 +31,8 @@
 //!   approving it, drafting and starting a plan on the owner's peers, and filing a work item
 //!   or an issue. Everything they post carries the AI label, and goes only to askers in the
 //!   owner's organization and to places outsiders can't read, checked again when it is made.
-//!   Built-in handlers, such as #2189's pull request reviews and #2193's work items to pull
-//!   requests, plug in through [`builtin`], and reach the actions there.
+//!   Built-in handlers, such as #2193's assigned work (see [`assigned_work`]), and #2189's pull
+//!   request reviews to come, plug in through [`builtin`], and reach the actions there.
 //! - The owner undoes a change made, where its host allows (see [`undo`]): a reply or a
 //!   comment deleted, an approval withdrawn, a work item deleted, an issue closed.
 //! - A handler with a follow follows what a request it ran on named (a pull request, a work item
@@ -40,13 +40,16 @@
 //!   and a number of runs (see [`follows`]): it looks every so often with the account the host
 //!   needs, or listens to a pull request's events on github.com, and a change runs the handler
 //!   again on what changed. Past its bounds, it tells the people it was acting with that the
-//!   owner takes over, and hands the request over to them.
+//!   owner takes over, and hands the request over to them. The assigned-work handler follows
+//!   each plan it started through instead, until its pull request merges, reporting progress on
+//!   its issue or work item (see [`assigned_work::through`]).
 //!
 //! The handlers and their runs are the owner's alone, as the Inbox is (see
 //! [`crate::inbox::owners_only`]): they stay on the owner's machine, in owner-only files, and
 //! are never sent to peers.
 
 pub mod act;
+pub mod assigned_work;
 pub mod builtin;
 pub mod engine;
 pub mod follows;
@@ -58,10 +61,11 @@ pub mod runs;
 mod tests;
 pub mod undo;
 
-pub use act::{Acting, Action, Change, Draft, Made, Planner, Started};
-pub use builtin::{About, BuiltIn, Material};
+pub use act::{Acting, Action, Change, Draft, ItemText, Made, Planner, Started};
+pub use assigned_work::AssignedWork;
+pub use builtin::{About, BuiltIn, Gathered, Material, Scope};
 pub use engine::{Engine, Looked, Tools, spawn};
-pub use follows::{FollowStatus, Followed, Follows, Listener, Seen, Thing, Watched};
+pub use follows::{FollowStatus, Followed, Follows, Listener, Seen, Thing, Through, Watched};
 pub use handlers::{
     ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers, Policy,
     Refused, Saved, Until,

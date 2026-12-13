@@ -21,6 +21,17 @@
 //! made a change people read (a reply, a mail reply, a comment, a review or an approval), one
 //! short note says the owner takes over, as a run of its own whose proposal goes by the policy
 //! of that action there, with the AI label, as every change the handler makes.
+//!
+//! A follow-through of the assigned-work handler (#2193, see
+//! [`crate::inbox::actions::assigned_work::through`]) reads its issue or work item and its
+//! plan's pull request (see [`super::read::through`]), and runs no model on a change: the
+//! progress it sees (its pull request open, approved, merged) it reports on its issue or work
+//! item instead, in Proofkin's own words, as a run of its own whose comment goes by the comment
+//! policy there (see [`At::report`]); each report counts as one of its runs. Once its pull
+//! request merged it reports that and is done; when its pull request is closed without being
+//! merged, past its deadline, or at progress once it made its runs, it hands its request over,
+//! with its note on its issue or work item, where its plan replied. It follows its plan, not
+//! its request's triage: a new triage of the request doesn't stop it.
 
 use std::collections::BTreeMap;
 
@@ -30,8 +41,9 @@ use serde::Deserialize;
 
 use super::listen::Listener;
 use super::read::{self, Missed, Read, Reading};
-use super::{FollowStatus, Followed, Follows, HOUR, Seen, Thing, note};
+use super::{FollowStatus, Followed, Follows, HOUR, Seen, Thing, Through, note};
 use crate::audit::InboxRunRecord;
+use crate::inbox::actions::assigned_work::through;
 use crate::inbox::actions::builtin::Material;
 use crate::inbox::actions::engine::{FollowUp, Ran, Tools, run_followed};
 use crate::inbox::actions::handlers::{ActionKind, Handler, Handlers, Policy, Until};
@@ -263,7 +275,10 @@ impl At<'_> {
             let per_day = handler.budget.workiq_calls_per_day;
             let mut meter = Meter::new(&mut used.workiq, per_day, &today, audit);
             let me = follow.me.as_deref();
-            read::read(&reading, &follow.thing, me, after, &mut meter).await
+            match &follow.through {
+                Some(through) => read::through(&reading, &follow.thing, through).await,
+                None => read::read(&reading, &follow.thing, me, after, &mut meter).await,
+            }
         };
         // Only the Work IQ calls the look took are added: calls counted meanwhile stay counted.
         Runs::update(profile, |runs| {
@@ -294,7 +309,7 @@ impl At<'_> {
                      later",
                     follow.id,
                     follow.handler,
-                    follow.thing.describe()
+                    follow.what()
                 ));
                 return Ok(watched);
             }
@@ -315,9 +330,33 @@ impl At<'_> {
             {
                 conversation.clone_from(&read.conversation);
             }
+            if let Some(through) = &mut f.through
+                && through.pull.is_none()
+            {
+                through.pull = read.pull;
+            }
         })?;
-        if let Some((status, why, fact)) = settled(&follow.until, &seen) {
-            let evidence = seen.fact(fact).map(|value| format!("{fact}: {value}"));
+        let through = through_of(&follow, read.pull);
+        let settles = match &through {
+            Some(_) => through_settled(&follow.until, &seen),
+            None => settled(&follow.until, &seen).map(|(status, why, fact)| {
+                let evidence = seen.fact(fact).map(|value| format!("{fact}: {value}"));
+                (status, why, evidence)
+            }),
+        };
+        if let Some((status, why, evidence)) = settles {
+            if let Some(through) = &through {
+                let ending = Ending {
+                    status,
+                    why,
+                    evidence,
+                };
+                let ended = self
+                    .end_through(&follow, handler, request, through, &seen, ending)
+                    .await?;
+                add(&mut watched, ended);
+                return Ok(watched);
+            }
             end(profile, &follow.id, status, why, now, evidence)?;
             match status {
                 FollowStatus::Done => watched.done += 1,
@@ -340,6 +379,13 @@ impl At<'_> {
                 changes,
                 check: true,
             });
+            return Ok(watched);
+        }
+        if let Some(through) = &through {
+            let reported = self
+                .progress(&follow, handler, request, through, seen)
+                .await?;
+            add(&mut watched, reported);
             return Ok(watched);
         }
         if changes.is_empty() {
@@ -393,6 +439,164 @@ impl At<'_> {
             Err(_) => Ok(Tally::default()),
         }
     }
+
+    /// Ends follow-through `follow` of the plan `through` as `ending` says, on what a look
+    /// `seen`: done, it reports on its issue or work item what settled it (its pull request
+    /// merged), unless it reported that already; else it hands its request over to the owner,
+    /// with its note there (see the module's documentation).
+    async fn end_through(
+        &self,
+        follow: &Followed,
+        handler: &Handler,
+        request: &Request,
+        through: &Through,
+        seen: &Seen,
+        ending: Ending,
+    ) -> Result<Watched> {
+        let mut watched = Watched::default();
+        if ending.status != FollowStatus::Done {
+            watched.acted = self
+                .hand_over(follow, handler, request, ending.status, ending.why)
+                .await?;
+            watched.handed_over += 1;
+            return Ok(watched);
+        }
+        let (status, why) = (ending.status, ending.why);
+        end(
+            self.profile,
+            &follow.id,
+            status,
+            why,
+            self.now,
+            ending.evidence,
+        )?;
+        watched.done += 1;
+        if let Some(text) = through::progress(follow.seen.as_ref(), seen, through)
+            && let Some(acted) = self.report(follow, handler, request, &text).await?
+        {
+            watched.ran += 1;
+            watched.acted = acted;
+        }
+        Ok(watched)
+    }
+
+    /// What follow-through `follow` of the plan `through` does with what a look `seen`, which
+    /// didn't settle it: it reports the progress it saw on its issue or work item, as one of its
+    /// runs (see [`At::report`]), or hands its request over once it made all its runs; with no
+    /// progress, what it saw is its baseline.
+    async fn progress(
+        &self,
+        follow: &Followed,
+        handler: &Handler,
+        request: &Request,
+        through: &Through,
+        seen: Seen,
+    ) -> Result<Watched> {
+        let mut watched = Watched::default();
+        let Some(text) = through::progress(follow.seen.as_ref(), &seen, through) else {
+            keep(self.profile, &follow.id, |f| f.seen = Some(seen))?;
+            return Ok(watched);
+        };
+        if follow.runs >= follow.max_runs {
+            let why = runs_spent(follow);
+            watched.acted = self
+                .hand_over(follow, handler, request, FollowStatus::RunsSpent, &why)
+                .await?;
+            watched.handed_over += 1;
+            return Ok(watched);
+        }
+        let reported = self.report(follow, handler, request, &text).await?;
+        keep(self.profile, &follow.id, |f| {
+            f.runs += u32::from(reported.is_some());
+            f.seen = Some(seen);
+        })?;
+        if let Some(acted) = reported {
+            watched.ran += 1;
+            watched.acted = acted;
+        }
+        Ok(watched)
+    }
+
+    /// Reports `text` on the issue or work item follow-through `follow` follows, as a run of
+    /// its handler of its own, with no model, whose comment goes by the handler's comment policy
+    /// there, with the AI label, as every change it makes: what became of it; none when its
+    /// comment is off there, so that it reports nothing.
+    async fn report(
+        &self,
+        follow: &Followed,
+        handler: &Handler,
+        request: &Request,
+        text: &str,
+    ) -> Result<Option<Tally>> {
+        let Some((target, on, repo)) = through::on_item(&follow.thing) else {
+            return Ok(None);
+        };
+        let policy = handler.policy(ActionKind::Comment, Some(&repo));
+        if policy == Policy::Off {
+            return Ok(None);
+        }
+        let report = FollowRun {
+            proposal: Proposal {
+                action: ActionKind::Comment,
+                target,
+                on: Some(on),
+                repo: Some(repo),
+                policy,
+                title: None,
+                text: text.to_owned(),
+                acted: None,
+            },
+            summary: "Progress on the work it follows through".to_owned(),
+            why: format!(
+                "Proofkin follows {} through, and its pull request moved on",
+                follow.what()
+            ),
+        };
+        let run = keep_run(self.profile, self.tools, follow, request, report, self.now)?;
+        let acted = policies::act(self.profile, self.client, self.tools, &run).await?;
+        Ok(Some(acted))
+    }
+}
+
+/// How a follow ends, as what a look read settles it (see [`settled`]): its status, why, and
+/// what showed it.
+struct Ending {
+    status: FollowStatus,
+    why: &'static str,
+    evidence: Option<String>,
+}
+
+/// The plan `follow` follows through, with its pull request found by now, the look's `pull`
+/// when it hadn't been; none for a follow that doesn't follow through.
+fn through_of(follow: &Followed, pull: Option<u64>) -> Option<Through> {
+    let mut through = follow.through.clone()?;
+    through.pull = through.pull.or(pull);
+    Some(through)
+}
+
+/// Whether what a follow-through's look `seen` settles it until `until` (see [`settled`]):
+/// its plan's pull request's facts for a pull request's condition, its issue's or work item's
+/// for its being resolved; with why, and what showed it. A mail answered and a condition of the
+/// owner's never settle it here.
+fn through_settled(
+    until: &Until,
+    seen: &Seen,
+) -> Option<(FollowStatus, &'static str, Option<String>)> {
+    let shown = |seen: &Seen, fact: &str, named: &str| {
+        seen.fact(fact).map(|value| format!("{named}: {value}"))
+    };
+    match until {
+        Until::WorkItemResolved => {
+            let item = through::item_seen(seen);
+            let (status, why, fact) = settled(until, &item)?;
+            Some((status, why, shown(&item, fact, &format!("item {fact}"))))
+        }
+        Until::PullRequestApproved | Until::PullRequestMerged | Until::PullRequestClosed => {
+            let (status, why, fact) = settled(until, seen)?;
+            Some((status, why, shown(seen, fact, fact)))
+        }
+        Until::MailAnswered | Until::Custom(_) => None,
+    }
 }
 
 /// The custom checks and the runs on changes that [`watch`] left for the model (see the
@@ -441,6 +645,7 @@ pub async fn follow_up(
             watched.problems.push(waits(&follow, &why));
             continue;
         }
+        let through = through_of(&follow, pending.read.pull);
         if pending.check {
             let Until::Custom(condition) = &follow.until else {
                 continue;
@@ -449,6 +654,19 @@ pub async fn follow_up(
             match check(asking, profile, &follow, condition, &pending).await {
                 Ok(Some(evidence)) => {
                     let why = "its condition was met";
+                    if let Some(through) = &through {
+                        let ending = Ending {
+                            status: FollowStatus::Done,
+                            why,
+                            evidence: Some(evidence),
+                        };
+                        let seen = &pending.seen;
+                        let ended = at
+                            .end_through(&follow, handler, request, through, seen, ending)
+                            .await?;
+                        add(&mut watched, ended);
+                        continue;
+                    }
                     end(
                         profile,
                         &follow.id,
@@ -472,6 +690,14 @@ pub async fn follow_up(
                     continue;
                 }
             }
+        }
+        if let Some(through) = &through {
+            // A follow-through runs no model on a change: it reports its progress.
+            let reported = at
+                .progress(&follow, handler, request, through, pending.seen)
+                .await?;
+            add(&mut watched, reported);
+            continue;
         }
         if pending.changes.is_empty() {
             keep(profile, &follow.id, |f| f.seen = Some(pending.seen))?;
@@ -559,7 +785,9 @@ fn asked_at(follow: &Followed) -> u64 {
 
 /// `follow`'s handler and request in `handlers` and `requests`, or why it stops: its handler
 /// was removed, turned off or no longer follows; its request is gone, ignored, handed over
-/// to the owner, or triaged since as something its handler doesn't handle.
+/// to the owner, or triaged since as something its handler doesn't handle. A follow-through of
+/// the assigned-work handler follows the plan it started, not its request's triage, so a new
+/// triage doesn't stop it (see [`crate::inbox::actions::assigned_work::through`]).
 fn gone<'a>(
     handlers: &'a Handlers,
     requests: &'a Requests,
@@ -585,6 +813,7 @@ fn gone<'a>(
     }
     if let Some(triage) = &request.triage
         && triage.revision == request.revision
+        && follow.through.is_none()
     {
         let handled = triage.verdict == Verdict::Act
             && triage.kind.as_deref().is_some_and(|k| handler.handles(k));
@@ -735,7 +964,7 @@ async fn check(
     pending: &Pending,
 ) -> std::result::Result<Option<String>, String> {
     let owner = Owner::of(profile).name;
-    let what = follow.thing.describe();
+    let what = follow.what();
     let facts: Vec<String> = pending
         .seen
         .facts
@@ -796,7 +1025,9 @@ async fn check(
 
 /// Keeps the run of `follow`'s note to the people its handler `handler` was acting with on
 /// `request`, which says the owner takes over, as its follow ends for `why` at `now` (see the
-/// module's documentation): its ID, to act on by its policy; or why there is none.
+/// module's documentation): its ID, to act on by its policy; or why there is none. A plan the
+/// assigned-work handler started replied on its issue or work item, which people read: a
+/// follow-through's note goes there, as a comment, and only there.
 fn note_run(
     profile: &Profile,
     tools: &Tools<'_>,
@@ -807,16 +1038,17 @@ fn note_run(
     now: u64,
 ) -> Result<std::result::Result<String, String>> {
     let runs = Runs::load(profile)?;
-    let posted = |action: ActionKind| {
-        matches!(
-            action,
-            ActionKind::Reply
-                | ActionKind::ReplyMail
-                | ActionKind::Comment
-                | ActionKind::Review
-                | ActionKind::Approve
-        )
+    let posted = |proposal: &Proposal| match proposal.action {
+        ActionKind::Reply
+        | ActionKind::ReplyMail
+        | ActionKind::Comment
+        | ActionKind::Review
+        | ActionKind::Approve => true,
+        ActionKind::Plan => replied(proposal),
+        ActionKind::File => false,
     };
+    let followed =
+        |proposal: &Proposal| follow.through.is_none() || through::acts_on(&follow.thing, proposal);
     let last = runs
         .runs
         .iter()
@@ -824,7 +1056,7 @@ fn note_run(
             run.request == follow.request && run.handler.eq_ignore_ascii_case(&follow.handler)
         })
         .flat_map(|run| &run.proposals)
-        .filter(|proposal| posted(proposal.action))
+        .filter(|proposal| posted(proposal) && followed(proposal))
         .filter_map(|proposal| {
             let acted = proposal.acted.as_ref()?;
             let made = acted.ended.as_ref().map_or(acted.at, |ended| ended.at);
@@ -838,6 +1070,7 @@ fn note_run(
     };
     let action = match last.action {
         ActionKind::Approve => ActionKind::Review,
+        ActionKind::Plan => ActionKind::Comment,
         action => action,
     };
     let policy = handler.policy(action, last.repo.as_deref());
@@ -845,15 +1078,8 @@ fn note_run(
         return Ok(Err(format!("its {action} is off, so it told no one")));
     }
     let owner = crate::standin::owner_name(profile);
-    let run = Run {
-        id: String::new(),
-        handler: follow.handler.clone(),
-        request: follow.request.clone(),
-        revision: request.revision,
-        triaged: request.triage.as_ref().map_or(0, |triage| triage.at),
-        at: now,
-        outcome: Outcome::Proposed,
-        proposals: vec![Proposal {
+    let noted = FollowRun {
+        proposal: Proposal {
             action,
             target: last.target.clone(),
             on: last.on.clone(),
@@ -862,11 +1088,55 @@ fn note_run(
             title: None,
             text: format!("I've stopped following this up: {owner} takes it from here."),
             acted: None,
-        }],
-        dropped: Vec::new(),
-        left_out: Vec::new(),
+        },
         summary: format!("{owner} takes it over"),
         why: format!("Its follow stopped: {why}"),
+    };
+    Ok(Ok(keep_run(profile, tools, follow, request, noted, now)?))
+}
+
+/// Whether `proposal`, a plan's, started its plan and posted its reply on its issue or work
+/// item (see [`crate::inbox::actions::assigned_work::planning`]).
+fn replied(proposal: &Proposal) -> bool {
+    proposal
+        .acted
+        .as_ref()
+        .and_then(|acted| acted.ended.as_ref())
+        .is_some_and(|ended| ended.made.get("reply").is_some())
+}
+
+/// A run Proofkin makes for a follow, with no model: its one proposal, and what it says it
+/// does and why.
+struct FollowRun {
+    proposal: Proposal,
+    summary: String,
+    why: String,
+}
+
+/// Keeps `made`, a run of `follow`'s handler for the follow on `request` at `now`, in the Inbox
+/// and in the agent's audit log (see [`Tools::audit`]): its ID, to act on by its policy.
+fn keep_run(
+    profile: &Profile,
+    tools: &Tools<'_>,
+    follow: &Followed,
+    request: &Request,
+    made: FollowRun,
+    now: u64,
+) -> Result<String> {
+    let action = made.proposal.action;
+    let run = Run {
+        id: String::new(),
+        handler: follow.handler.clone(),
+        request: follow.request.clone(),
+        revision: request.revision,
+        triaged: request.triage.as_ref().map_or(0, |triage| triage.at),
+        at: now,
+        outcome: Outcome::Proposed,
+        proposals: vec![made.proposal],
+        dropped: Vec::new(),
+        left_out: Vec::new(),
+        summary: made.summary,
+        why: made.why,
         model: None,
         model_calls: 0,
         workiq_calls: 0,
@@ -889,5 +1159,5 @@ fn note_run(
         run: id.clone(),
         ..record
     });
-    Ok(Ok(id))
+    Ok(id)
 }

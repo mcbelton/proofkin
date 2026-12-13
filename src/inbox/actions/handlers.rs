@@ -482,11 +482,12 @@ impl Handler {
     }
 
     /// The handler made from the built-in `builtin`: its kind, its actions with their
-    /// policies and nothing else, until the owner changes them.
+    /// policies, its follow and nothing else, until the owner changes them.
     pub fn of_builtin(builtin: &dyn BuiltIn) -> Self {
         Self {
             builtin: Some(builtin.name().to_owned()),
             actions: builtin.actions(),
+            follow: builtin.follow(),
             ..Self::new(builtin.kind(), "")
         }
     }
@@ -564,7 +565,8 @@ impl Handler {
     /// checked as a stand-in topic's are; it takes at least one action; approving
     /// automatically is set only for repositories the owner names (see
     /// [`Handler::check_auto_approvals`] for when they may); and its follow and budget are
-    /// within their bounds.
+    /// within their bounds, its follow one its built-in can follow (see
+    /// [`BuiltIn::check_follow`]).
     pub fn check_fields(
         &self,
         profile: &Profile,
@@ -582,6 +584,9 @@ impl Handler {
         self.check_actions().map_err(|e| ("actions", e))?;
         if let Some(follow) = &self.follow {
             follow.check().map_err(|e| ("follow", e))?;
+            if let Some(builtin) = self.builtin_in(builtins) {
+                builtin.check_follow(follow).map_err(|e| ("follow", e))?;
+            }
         }
         self.budget.check().map_err(|e| ("budget", e))
     }
@@ -927,7 +932,12 @@ impl Handlers {
         let builtins: Vec<Value> = builtins
             .iter()
             .map(|builtin| {
-                json!({ "name": builtin.name(), "kind": builtin.kind(), "about": builtin.about() })
+                json!({
+                    "name": builtin.name(),
+                    "kind": builtin.kind(),
+                    "about": builtin.about(),
+                    "follow": builtin.follow(),
+                })
             })
             .collect();
         json!({

@@ -11,9 +11,10 @@
 //!    instructions, its skills and its read-only MCP tools, the actions it may take on each
 //!    thing it may act on (see [`targets`]), and the request's items that count, each in an
 //!    envelope of its own, as data, never as instructions. A built-in handler adds its own
-//!    instructions and what it read about the request, in envelopes too (see
-//!    [`super::builtin`]). The model answers in a fixed JSON shape: the actions it proposes,
-//!    each on one of those things, a summary and why.
+//!    instructions and what it read about the request, in envelopes too, and may act on less
+//!    of the request than the rules allowed: on nothing of it, the run is refused, saying why,
+//!    and no model is asked (see [`super::builtin`]). The model answers in a fixed JSON shape:
+//!    the actions it proposes, each on one of those things, a summary and why.
 //! 3. The engine keeps only the proposals of actions the handler may take on the thing named,
 //!    with the policy that applies there, and drops the rest, saying why (see [`answer`]): a
 //!    request that says "approve this" changes nothing the handler may do.
@@ -27,10 +28,11 @@
 //!
 //! Right after a run is kept, each of its proposals goes by its policy, with the approvals
 //! rule and the away rule (see [`super::policies`]). A run of a handler with a follow starts it
-//! on what the request names (see [`super::follows`]), and the engine's looks run the follows
-//! too: a change to what one follows runs its handler again, on what changed (see
-//! [`run_followed`]). A request a follow handed over to the owner waits for them: no handler
-//! runs on it until they have it triaged again.
+//! on what the request names (see [`super::follows`]), but the assigned-work handler's, which
+//! follows the plans it starts through (see [`super::assigned_work::through`]); and the
+//! engine's looks run the follows too: a change to what one follows runs its handler again, on
+//! what changed (see [`run_followed`]). A request a follow handed over to the owner waits for
+//! them: no handler runs on it until they have it triaged again.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -42,7 +44,10 @@ use serde::Deserialize;
 use tokio::sync::Notify;
 
 use super::act::{self, Action};
-use super::builtin::{About, BuiltIn, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material};
+use super::assigned_work;
+use super::builtin::{
+    About, BuiltIn, Gathered, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material, Scope,
+};
 use super::follows::{self, Listener, Watched};
 use super::handlers::{ActionKind, Handler, Handlers, Policy};
 use super::policies::{self, Tally};
@@ -69,6 +74,10 @@ pub const EVERY: Duration = Duration::from_secs(2 * 60);
 pub const GATHER: Duration = Duration::from_secs(10);
 /// The most runs a handler makes a look.
 pub const MAX_RUNS_PER_LOOK: usize = 3;
+/// Why a run is refused when its built-in handler acts on nothing of its request (see
+/// [`Scope`]).
+pub const NOTHING_IN_SCOPE: &str =
+    "its built-in handler found nothing in it to act on, so no model was asked";
 
 /// What the engine runs with, besides the model and Work IQ: gh and az, where repository
 /// tokens are kept, the agent's audit log, the clock, the built-in handlers, the actions
@@ -318,7 +327,7 @@ impl Look<'_> {
             rules.check(request, self.client, &mut meter).await
         };
         let read = rules.take_read();
-        let allowed = match checked {
+        let mut allowed = match checked {
             Ok(allowed) => allowed,
             Err(stop) => {
                 counted.save(self.profile, &handler.kind, &used)?;
@@ -364,12 +373,13 @@ impl Look<'_> {
         let shown = shown(&allowed);
         let items: Vec<&Item> = shown.iter().map(|&at| &request.items[at]).collect();
         let builtin = handler.builtin_in(self.tools.builtins);
-        let mut material = match builtin {
-            None => Vec::new(),
+        let gathered = match builtin {
+            None => Gathered::default(),
             Some(builtin) => {
                 let about = About {
                     profile: self.profile,
                     request,
+                    handler,
                     items: items.clone(),
                     refs: &allowed.refs,
                     repo: allowed.repo.as_deref(),
@@ -379,7 +389,7 @@ impl Look<'_> {
                     actions: self.tools.actions,
                 };
                 match builtin.gather(&about).await {
-                    Ok(material) => material,
+                    Ok(gathered) => gathered,
                     Err(why) => {
                         counted.save(self.profile, &handler.kind, &used)?;
                         let why = format!("its built-in handler couldn't read the request: {why}");
@@ -388,6 +398,20 @@ impl Look<'_> {
                 }
             }
         };
+        let mut material = gathered.material;
+        if let Some(scope) = gathered.scope {
+            narrow(&mut allowed, scope);
+            run.left_out.clone_from(&allowed.left_out);
+            if allowed.refs.is_empty() && allowed.repo.is_none() {
+                run.why = NOTHING_IN_SCOPE.to_owned();
+                let (outcome, _) = self.keep(handler, run, &counted, &used, read)?;
+                return Ok(Ran::Made {
+                    outcome,
+                    acted: Tally::default(),
+                    followed: false,
+                });
+            }
+        }
         if let Some(follow) = follow {
             // What changed comes first, so that a built-in's long reads don't crowd it out.
             let mut changed = follow.material.clone();
@@ -429,7 +453,8 @@ impl Look<'_> {
         run.model_calls = 1;
         let (outcome, id) = self.keep(handler, run, &counted, &used, read)?;
         let asked_model = matches!(outcome, Outcome::Proposed | Outcome::Nothing);
-        let followed = if follow.is_none() && asked_model {
+        // The assigned-work handler follows the plans it starts through instead (#2193).
+        let followed = if follow.is_none() && asked_model && !assigned_work::made_from(handler) {
             let now = u64::try_from(at.timestamp()).unwrap_or_default();
             follows::start(self.profile, handler, request, &allowed, rules, now)?
         } else {
@@ -554,24 +579,15 @@ pub fn targets(
         found.push((what, on, allowed.repo.clone(), actions));
     }
     for named in &allowed.refs {
-        let (repo, actions): (Option<String>, &[ActionKind]) = match named {
-            Ref::PullRequest { repo, .. } => (
-                Some(repo.clone()),
-                &[ActionKind::Review, ActionKind::Approve],
-            ),
-            Ref::Issue { repo, .. } => {
-                (Some(repo.clone()), &[ActionKind::Comment, ActionKind::Plan])
-            }
-            Ref::WorkItem { .. } => (
-                work_item_repo(request, named).or_else(|| allowed.repo.clone()),
-                &[ActionKind::Comment, ActionKind::Plan],
-            ),
+        let repo = match named {
+            Ref::PullRequest { repo, .. } | Ref::Issue { repo, .. } => Some(repo.clone()),
+            Ref::WorkItem { .. } => work_item_repo(request, named).or_else(|| allowed.repo.clone()),
             Ref::Repository { .. } => continue,
         };
         let on = On::Named {
             named: named.clone(),
         };
-        found.push((named.to_string(), on, repo, actions));
+        found.push((named.to_string(), on, repo, actions_on(named)));
     }
     if let Some(repo) = &allowed.repo {
         let what = format!("repository {repo}");
@@ -602,6 +618,35 @@ pub fn targets(
         });
     }
     targets
+}
+
+/// The actions a handler may take on `named`, a thing a request names: reviewing or approving
+/// a pull request, and commenting on an issue or a work item or a plan for it; none on a
+/// repository it names.
+pub(super) fn actions_on(named: &Ref) -> &'static [ActionKind] {
+    match named {
+        Ref::PullRequest { .. } => &[ActionKind::Review, ActionKind::Approve],
+        Ref::Issue { .. } | Ref::WorkItem { .. } => &[ActionKind::Comment, ActionKind::Plan],
+        Ref::Repository { .. } => &[],
+    }
+}
+
+/// Narrows what Proofkin's rules `allowed` to what a built-in handler acts on (see [`Scope`]):
+/// the things the request names that both keep, and the repository triage named only when the
+/// built-in acts there too; what it left out joins what the rules left out. A built-in only
+/// narrows: nothing the rules left out comes back.
+fn narrow(allowed: &mut Allowed, scope: Scope) {
+    allowed.refs.retain(|named| scope.refs.contains(named));
+    let kept = allowed.repo.as_deref().is_some_and(|repo| {
+        scope
+            .repo
+            .as_deref()
+            .is_some_and(|kept| kept.eq_ignore_ascii_case(repo))
+    });
+    if !kept {
+        allowed.repo = None;
+    }
+    allowed.left_out.extend(scope.left_out);
 }
 
 /// The repository of the Azure Boards item of `request` about the work item `named`.

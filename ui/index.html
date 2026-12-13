@@ -1216,6 +1216,17 @@
             <p class="small warn-text inbox-actions-notice" id="inbox-actions-notice" role="status"></p>
             <p class="form-error" id="inbox-actions-error" role="alert"></p>
             <ul class="inbox-handlers" id="inbox-handlers" role="list" aria-labelledby="inbox-actions-h"><li class="empty muted small">Loading…</li></ul>
+            <section class="form-section inbox-assigned" id="inbox-assigned" aria-labelledby="inbox-assigned-h" hidden>
+              <div class="inbox-handler-head">
+                <h4 id="inbox-assigned-h" tabindex="-1">Assigned work</h4>
+                <button type="button" class="btn small" id="inbox-assigned-change" data-icon="edit" aria-describedby="inbox-assigned-h">Change…</button>
+              </div>
+              <p class="muted small inbox-assigned-about">The settings of the built-in assigned-work handler, which plans the issues and Azure Boards work items assigned to you: where it takes them, your own names, and the members that may run each repository's plans. A handler made from it follows each plan it starts until its pull request merges, reporting progress on the issue or work item.</p>
+              <p class="form-error" id="inbox-assigned-error" role="alert"></p>
+              <dl class="facts inbox-handler-facts" id="inbox-assigned-settings"></dl>
+              <p class="inbox-assigned-follows-h" id="inbox-assigned-follows-h">What it follows through</p>
+              <ul class="inbox-follows" id="inbox-assigned-follows" role="list" aria-labelledby="inbox-assigned-follows-h"></ul>
+            </section>
           </section>
         </section>
         <section class="settings-section" id="settings-standin" aria-labelledby="settings-standin-h">
@@ -3742,6 +3753,26 @@
           <button type="button" class="btn" id="inbox-handler-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="inbox-handler-save" data-icon="save">Add handler</button>
         </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="inbox-assigned-dialog" aria-labelledby="inbox-assigned-dialog-h">
+    <form id="inbox-assigned-form" novalidate>
+      <h2 id="inbox-assigned-dialog-h">Assigned work settings</h2>
+      <p class="muted small">Which issues and Azure Boards work items assigned to you the built-in assigned-work handler takes, and the members that may run their plans. Each of its runs, and each plan it drafts or starts, reads them again.</p>
+      <label class="check"><input type="checkbox" id="inbox-assigned-only" aria-describedby="inbox-assigned-only-hint"><span>Only in work repositories</span></label>
+      <p class="muted small" id="inbox-assigned-only-hint">On: it takes work only in the repositories whose Inbox settings mark them as work repositories. Off: in every repository on for your Inbox.</p>
+      <label class="field"><span>Your names</span><textarea id="inbox-assigned-me" rows="2" spellcheck="false" placeholder="e.g. github.com: alice-gh…" aria-describedby="inbox-assigned-me-hint inbox-assigned-me-error"></textarea></label>
+      <p class="muted small" id="inbox-assigned-me-hint">One host a line, a colon, then your names there, separated by commas: GitHub logins, or Azure DevOps user names on dev.azure.com. Work assigned to one of them is yours too, as is work assigned to the accounts your repositories are connected with.</p>
+      <p class="form-error field-error" id="inbox-assigned-me-error" role="alert"></p>
+      <label class="field"><span>Members</span><textarea id="inbox-assigned-members" rows="3" spellcheck="false" placeholder="e.g. github.com/acme/web: devbox1, #builders…" aria-describedby="inbox-assigned-members-hint inbox-assigned-members-error"></textarea></label>
+      <p class="muted small" id="inbox-assigned-members-hint">One repository a line, as the Inbox names it or by its URL, a colon, then the members that may run its plans: peers by name, squads as #squad, and #any for every peer. No plan is drafted for a repository without members.</p>
+      <p class="form-error field-error" id="inbox-assigned-members-error" role="alert"></p>
+      <p class="form-error" id="inbox-assigned-dialog-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="inbox-assigned-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="inbox-assigned-save" data-icon="save">Save changes</button>
       </div>
     </form>
   </dialog>
