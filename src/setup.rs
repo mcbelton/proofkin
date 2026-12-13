@@ -1072,6 +1072,43 @@ fn keep_tools(
     }
 }
 
+/// Doctor's lines on `profile`'s work folders for the OS `facts` tell of (see
+/// [`crate::work_folders`]): what set its work folder, if one did (see [`crate::work_dir`]), and
+/// its worktrees, clones and toolchain caches, each problem with what it costs and how to fix
+/// it, and antivirus's share of the processors during its last checks as the Proofkin home
+/// `home` kept it. They cost the checks time, not function, so they don't make the machine
+/// unready.
+pub(crate) fn work_folder_lines(
+    profile: &Profile,
+    facts: &dyn crate::work_folders::OsFacts,
+    home: &Path,
+) -> Vec<String> {
+    use crate::work_folders::{antivirus, check, work_folders};
+    let mut lines = vec![format!(
+        "  Work folders of profile {} (its worktrees, clones and toolchain caches) on {}:",
+        profile.name,
+        facts.os().name()
+    )];
+    let env = profile.work_dir_env();
+    if let Some(found) = crate::work_dir::finding(profile, env.as_deref()) {
+        lines.push(found.line());
+    }
+    let share = antivirus::last_checks(home, &profile.name).unwrap_or_else(|e| {
+        lines.push(format!(
+            "  could not read what antivirus used during its last checks: {e:#}"
+        ));
+        None
+    });
+    let folders = work_folders(
+        facts,
+        &profile.worktrees_dir_with(env.as_deref()),
+        &profile.repos_dir_with(env.as_deref()),
+    );
+    let found = check(facts, &profile.name, &folders, share.as_ref());
+    lines.extend(found.iter().map(crate::work_folders::Finding::line));
+    lines
+}
+
 /// Where Playwright keeps its browsers, with `var` reading the environment:
 /// PLAYWRIGHT_BROWSERS_PATH, else its cache folder for this system. `None`: inside each
 /// project's node_modules (PLAYWRIGHT_BROWSERS_PATH=0), or no home folder.
@@ -1183,7 +1220,9 @@ fn e2e_ready(profile: Option<&Profile>) -> bool {
 
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
-/// uses its self-hosted relays and lookup, and asks GitHub about its linked repositories.
+/// uses its self-hosted relays and lookup, and asks GitHub about its linked repositories. It
+/// checks the work folders of `profile`, else of each profile, for this OS (see
+/// [`work_folder_lines`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1301,6 +1340,9 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     if profiles.is_empty() {
         println!("  no profiles yet; start your agent with: proofkin --name <you> --ui");
     }
+    // Each profile's work folders, unless one is named: then only its own, with its checks.
+    let every_profile = profile.is_none();
+    let mut work_folders_of = Vec::new();
     for name in profiles {
         let profile = Profile::open(&name)?;
         let signed: Vec<String> = [Provider::Copilot, Provider::Claude, Provider::Codex]
@@ -1318,6 +1360,16 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             "  workiq  {name:<14} {}",
             crate::workiq::account::describe(&profile)
         );
+        if every_profile {
+            work_folders_of.push(profile);
+        }
+    }
+    let home = std::path::absolute(data_root()?).context("resolving the Proofkin home")?;
+    let facts = crate::work_folders::SystemFacts;
+    for profile in &work_folders_of {
+        for line in work_folder_lines(profile, &facts, &home) {
+            println!("{line}");
+        }
     }
     if let Some(profile) = &profile {
         println!(
@@ -1334,6 +1386,9 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         let (tools_ready, tools) = check_tools_ready(profile, &path)?;
         ready &= tools_ready;
         keep_tools(profile, toolchains, tools);
+        for line in work_folder_lines(profile, &facts, &home) {
+            println!("{line}");
+        }
         println!(
             "  GitHub's answers about profile {}'s linked repositories:",
             profile.name
@@ -1749,6 +1804,65 @@ mod tests {
         assert!(ok, "{said}");
         assert_eq!(said, "node v20.11.1; browsers: chromium-1140");
         assert!(e2e_readiness(Some("v20.11.1"), None).0);
+    }
+
+    /// #2268: `proofkin doctor` checks a profile's work folders where the profile keeps its
+    /// worktrees and clones, for the OS it runs on, with antivirus's share of the processors
+    /// during the profile's last checks as the Proofkin home kept them, and points to the
+    /// setup that fixes them.
+    #[test]
+    fn doctor_checks_a_profiles_work_folders_with_antivirus_during_its_last_checks() {
+        use crate::work_folders::antivirus::{Window, keep};
+        use crate::work_folders::{Os, fake::Fake};
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&home.path().join("profiles"), "p").unwrap();
+        profile.save().unwrap();
+        let (worktrees, clones) = (profile.worktrees_dir(), profile.repos_dir());
+        let window = Window {
+            at_ms: 1,
+            millis: 10_000,
+            processors: 4,
+            antivirus: BTreeMap::from([("MsMpEng".to_owned(), 20_000)]),
+            check_cpu_ms: None,
+            checks: None,
+        };
+        keep(home.path(), &worktrees.join("app"), window).unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let (worktrees, clones, root) = (text(&worktrees), text(&clones), text(home.path()));
+        let facts = Fake::new(Os::Windows)
+            .exists(&[worktrees.as_str(), clones.as_str()])
+            .volume(&root, "C:\\", "NTFS")
+            .answer(
+                "fsutil devdrv query",
+                Ok("Developer volumes are enabled.\n"),
+            )
+            .answer(
+                "fsutil devdrv query C:",
+                Ok("This is not a developer volume.\n"),
+            );
+
+        let lines = work_folder_lines(&profile, &facts, home.path());
+        assert_eq!(
+            lines[0],
+            "  Work folders of profile p (its worktrees, clones and toolchain caches) on Windows:"
+        );
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        for want in [
+            "  MISS dev drive ".to_owned(),
+            format!("C: isn't a Dev Drive, and holds the worktrees ({worktrees}) and the clones"),
+            "(Defender used 50% of the processors during the profile's last check)".to_owned(),
+        ] {
+            assert!(lines[1].contains(&want), "{want:?} in {}", lines[1]);
+        }
+        for want in [
+            "  MISS antivirus ",
+            "Defender used 50% of the processors (2.0 of 4, on average) during the profile's \
+             last check: MsMpEng 2.0",
+            "Fix: move the work folders to a Dev Drive, which Defender scans in performance \
+             mode: proofkin setup work-drive --profile p",
+        ] {
+            assert!(lines[2].contains(want), "{want:?} in {}", lines[2]);
+        }
     }
 
     /// A fake rustup and rustc: answers each command (`rustup show active-toolchain`) by folder.

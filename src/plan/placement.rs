@@ -434,6 +434,8 @@ pub(super) fn budget_full<'a>(
 /// member says the work waits there for a free slot in its machine's task budget (#2266): no
 /// other member of that machine can start it now either, whatever the machine's last reports
 /// say. Its ID, that member, and how many of its slots are in use as it says ("1 of 1 in use").
+/// For a WSL agent counted with its Windows host (#2268), the ID of its own Proofkin home, whose
+/// budget counts only the tasks of that home's agents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FullMachine {
     id: String,
@@ -456,7 +458,7 @@ impl FullMachine {
             .filter(|used| !used.is_empty())
             .map(str::to_owned);
         Some(Self {
-            id: machine.id.clone(),
+            id: machine.joined_from.as_ref().unwrap_or(&machine.id).clone(),
             holder: holder.name.clone(),
             used,
         })
@@ -465,7 +467,9 @@ impl FullMachine {
     /// Why `member`, another member of that machine, can't start the work now: "office2 is on
     /// office's machine, which has no free slot (1 of 1 in use)". None for a member elsewhere.
     pub(super) fn holds(&self, member: &PeerInfo) -> Option<String> {
-        let here = member.machine.as_ref().is_some_and(|m| m.id == self.id);
+        let here = member.machine.as_ref().is_some_and(|m| {
+            m.id == self.id || m.joined_from.as_ref().is_some_and(|home| *home == self.id)
+        });
         (here && member.name != self.holder).then(|| {
             let used = self.used.as_ref().map(|used| format!(" ({used})"));
             format!(
@@ -1406,6 +1410,10 @@ mod tests {
                 check_slots: None,
                 limits: Default::default(),
                 owner: None,
+                host: None,
+                guests: Vec::new(),
+                moved: None,
+                joined_from: None,
             });
         }
         let step = Plan::parse("work #any:app verify=test check it")
@@ -2431,6 +2439,48 @@ mod tests {
         peers[2].load.as_mut().unwrap().running = 2;
         peers[2].machine.as_mut().unwrap().task_budget = Some(2);
         assert_eq!(placed(&peers, false).unwrap(), ("office2".to_owned(), None));
+    }
+
+    /// Issue #2268: a WSL agent its Windows host confirms is a member of the host's machine: a
+    /// squad step skips both while their tasks fill the host's task budget, though each one's
+    /// own report has room, and goes to a member on another machine. A step queued on the WSL
+    /// agent for its own budget, which counts only its own tasks, moves to the Windows agent,
+    /// which the host's budget lets start it now.
+    #[test]
+    fn a_wsl_member_counts_against_its_windows_hosts_task_budget() {
+        let on = |budgets: &[(&str, u32)]| {
+            let mut peers = loaded(
+                &[
+                    ("office", "e55d7401", 1),
+                    ("wsl", "wsl-home", 1),
+                    ("devbox", "far", 2),
+                ],
+                budgets,
+            );
+            let wsl = peers[1].id.to_string();
+            peers[0].machine.as_mut().unwrap().guests = vec![wsl];
+            peers[1].machine.as_mut().unwrap().host = Some("e55d7401".into());
+            crate::machine_link::merge(&mut peers, None);
+            peers
+        };
+        let mut peers = on(&[("e55d7401", 2), ("wsl-home", 2)]);
+        peers[2].load.as_mut().unwrap().slots = 4;
+        let skipped = "on devbox: office skipped: its machine has no free slot (2 of 2 in use); \
+                       wsl skipped: its machine has no free slot (2 of 2 in use)";
+        assert_eq!(
+            placed(&peers, false).unwrap(),
+            ("devbox".to_owned(), Some(skipped.to_owned()))
+        );
+
+        let peers = on(&[("e55d7401", 3), ("wsl-home", 1)]);
+        let card = "waiting for a free slot on this machine: 1 of 1 in use (next in line)";
+        assert_eq!(
+            shifted_from(&devboxes_build(), &peers, "wsl", card, None, false),
+            Some((
+                "office".to_owned(),
+                format!("{card}; office can start it now")
+            ))
+        );
     }
 
     /// [`devboxes_build`] with its test check (`verify=test`), `peers` sharing folder "app" with

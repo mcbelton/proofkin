@@ -27,7 +27,9 @@ In the examples, `worker` is the agent's profile and `app` a folder it shares wi
 | Model session logs | `~/.proofkin/profiles/<profile>/copilot/session-state/<id>/` | Each run of the Copilot CLI for the profile keeps its session's log in the profile's Copilot home. |
 
 With `PROOFKIN_HOME` set, they are under it: `$PROOFKIN_HOME/.proofkin-worktrees/<profile>`
-and `$PROOFKIN_HOME/profiles/<profile>`. Housekeeping cleans only the Copilot CLI's session
+and `$PROOFKIN_HOME/profiles/<profile>`. With a [work folder](work-folder.md) set, the
+worktrees and their build caches are in `<work folder>/worktrees/<profile>` instead.
+Housekeeping cleans only the Copilot CLI's session
 logs: it leaves the profile's Claude and Codex homes as they are.
 
 All of it together is the agent's **footprint**: its worktrees' checkouts, their build trees

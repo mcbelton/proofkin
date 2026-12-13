@@ -50,6 +50,10 @@ pub struct Joined {
     pub network: Network,
 }
 
+/// The file in the profile's folder where a join that didn't finish keeps the folders it
+/// prepared, by their paths, until it is run again.
+pub(crate) const PENDING_FILE: &str = "join-pending.json";
+
 #[derive(Deserialize, Serialize)]
 struct PendingJoin {
     boss_id: EndpointId,
@@ -153,7 +157,7 @@ impl JoinArgs {
         let can_upgrade = review(&invite, &profile, provider, self.yes)?;
 
         // Neither the profile, its identity nor the shared folders are written during preflight.
-        let pending_path = profile.dir.join("join-pending.json");
+        let pending_path = profile.dir.join(PENDING_FILE);
         check_target(&profile, &invite, &pending_path)?;
         require_program("git", "install Git and put it on PATH").await?;
         review_check_versions(&invite.setup.checks).await?;

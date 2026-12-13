@@ -998,12 +998,20 @@ async fn run_check_with_output(
     match admission {
         Ok((history, slot)) => {
             progress(CheckProgress::Starting);
+            let home = slots.ok().map(|slots| slots.home.as_path());
+            // What antivirus uses while it runs, for the profile whose folder it runs in.
+            let watch = crate::work_folders::antivirus::Watch::begin(home, dir).await;
             let check = run_check_command(name, command, dir, timeout, keep, options);
             let (result, overrun) = if slot.is_none() {
                 history.watch_quick(check).await
             } else {
                 (check.await, None)
             };
+            if let Some(watch) = watch {
+                watch
+                    .end(result.cost.as_ref().and_then(|cost| cost.cpu_millis))
+                    .await;
+            }
             let waited = slot.and_then(|slot| slot.waited);
             history
                 .record(result.millis, result.exit_code.is_some(), overrun)

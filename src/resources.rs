@@ -502,6 +502,22 @@ pub(crate) fn admission() -> Option<Arc<Gauge>> {
 
 struct SystemProbe;
 
+/// The machine's logical processors, as the machine report counts them.
+pub(crate) fn processors() -> Option<u32> {
+    SystemProbe.processors()
+}
+
+/// The machine's processor time since a fixed point, (busy, all), as the machine report reads
+/// it; none where it isn't read.
+pub(crate) fn cpu_times() -> Option<(u64, u64)> {
+    SystemProbe.cpu_times()
+}
+
+/// The free bytes on the volume that holds `path`, or the nearest folder above it that exists.
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
+    SystemProbe.volume(path).map(|volume| volume.free)
+}
+
 impl Probe for SystemProbe {
     fn processors(&self) -> Option<u32> {
         platform::processors().or_else(|| {

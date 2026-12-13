@@ -620,6 +620,10 @@ mod tests {
             check_slots: Some(2),
             limits: ResourceLimits::default(),
             owner: None,
+            host: None,
+            guests: Vec::new(),
+            moved: None,
+            joined_from: None,
         }
     }
 

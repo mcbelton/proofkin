@@ -264,4 +264,6 @@ These still help where Connect a repository doesn't fit:
   revises and runs plans.
 - [Add a worker on another machine](../README.md#add-a-worker-on-another-machine), with its
   checks and limits.
+- [Where a worker's builds run](doctor-work-folders.md): what `proofkin doctor` says about its
+  work folders, and `proofkin setup work-drive`, which moves them where builds run fast.
 - [Troubleshooting](troubleshooting.md), when a step fails, stalls or is slow.

@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "WSL-HOST-MACHINE-2268",
+      "area": "machines",
+      "claim": "An agent in WSL is counted with its Windows host's agents for the machine's task budget and the capacity check (issue #2268). As it starts, it asks Windows through WSL's interop where Windows' Proofkin home is (cmd.exe /d /c set: PROOFKIN_HOME, else USERPROFILE's .proofkin; then wslpath -u), reads the machine ID there and registers its endpoint ID in that home's machine-guests folder, through a trait the tests fake; it reports that ID as its host's. Outside WSL it has no host. When it can't read the host's ID (interop off, no agent ran on Windows yet, an invalid ID) it keeps its own and says why. The host's agents report the endpoint IDs registered in their home as guests. A boss counts a guest with its host only when both agree: the guest then reports the host's machine ID, resources and task budget (not its own), with the tasks and checks of both homes added up, and keeps its own limits; the host's agents report the same, so a squad step goes to neither while the two fill the budget (a step that waits on the guest for its own budget, which counts only its own home's tasks, holds only that home's agents), and the capacity check reviews them as one machine (the guest's tasks counted in the machine's last hour; without the host's samples, the guest's are the machine's) and proposes the budget to the host's agent, which holds it (none, when the host is the boss's own machine: the guest's budget caps only its own tasks). The boss's own machine can be the host. A link the host doesn't confirm, a link to a machine the boss doesn't see or that is itself a guest, and another agent's copy of a guest's report join nothing and take nothing from the host's budget; agents on other machines keep their own.",
+      "tests": [
+        "lib::machine_link::a_wsl_agent_reads_its_windows_hosts_machine_id_or_says_why_it_keeps_its_own",
+        "lib::machine_link::a_wsl_agent_counts_with_its_windows_host_only_when_the_host_confirms_it",
+        "lib::machine_link::a_joined_machines_last_hour_counts_its_guests_tasks",
+        "lib::capacity::a_wsl_agent_and_its_windows_host_get_one_budget_and_one_capacity_check",
+        "lib::plan::placement::a_wsl_member_counts_against_its_windows_hosts_task_budget"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-MOVE-CAPACITY-2268",
+      "area": "machines",
+      "claim": "After proofkin setup work-drive moves a profile's work folders, the capacity check measures the machine again (issue #2268). Each check's window keeps how many checks ran at once (the mean of a look as it started and as it ended). The setup keeps the profile's last checks as those before the move, and says so. Once 3 of its checks ran since, the machine's report says, for a day, what antivirus kept busy for each check running (its processor time shared among the checks running at once) and what the checks kept busy themselves, before the move and since, with the task budget the machine had then, kept though the budget changes. The boss looks once at each such move while the machine stays within its limits: when the processors freed at that budget make room for more tasks, each as busy as a check keeps it itself with antivirus's share since (or, unmeasured, its share of the machine's processors), it proposes a budget higher by as many, at most double, to the machine's agent that holds it, with the evidence: 1.5 processors for each check before and 0.2 since, at a budget of 4, suggests 6. It suggests nothing when the move freed less than a task's processors, without a task budget, or when the budget changed since to less or to what it would suggest or more, and doesn't look while the machine is under pressure.",
+      "tests": [
+        "lib::work_folders::antivirus::a_move_is_measured_again_by_the_checks_since_and_reported_for_a_day",
+        "lib::work_folders::antivirus::a_checks_antivirus_use_is_kept_for_the_profile_whose_folders_hold_it",
+        "lib::capacity::a_move_that_freed_processors_gets_a_higher_budget_and_one_that_didnt_gets_none",
+        "lib::work_drive::the_setup_moves_everything_once_and_goes_on_after_a_stop"
+      ]
+    }
+  ]
+}

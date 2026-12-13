@@ -1,5 +1,20 @@
 use super::*;
 
+/// In WSL, the machine ID of the Windows that hosts this agent, `endpoint`, which bosses
+/// count it with (#2268); none elsewhere. When it can't read it, it says why, and bosses
+/// count it as a machine of its own.
+fn wsl_host(endpoint: &iroh::EndpointId) -> Option<String> {
+    let facts = proofkin::work_folders::SystemFacts;
+    proofkin::machine_link::host_of(&facts, endpoint).unwrap_or_else(|why| {
+        eprintln!(
+            "This agent runs in WSL, but bosses count it as a machine of its own, apart from its \
+             Windows host's agents and their task budget: {why}. It reads its host again when \
+             it starts."
+        );
+        None
+    })
+}
+
 fn automatic_resumes(profile: &Profile, agent: &Agent) -> proofkin::resume::automatic::Retrier {
     let work_agent = agent.clone();
     let runs = profile.runs_dir();
@@ -105,6 +120,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         .context("the old agent did not finish shutting down after the upgrade")?;
     }
     let _instance = profile.lock_instance()?;
+    // Its tasks never start in a work folder that is gone (#2268): it makes it, or says why it
+    // can't and how to fix it.
+    proofkin::work_dir::ready(&profile)?;
     // Before anything starts: a profile in use refuses to start under a new identity.
     let key = profile.identity()?;
     // The owner-pause listing belongs to this agent's connections, not an earlier run.
@@ -161,6 +179,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             .map(|updater| Arc::new(updater) as Arc<dyn proofkin::upgrade::PeerUpdater>);
         config.private_chat = args.ui;
         config.machine_home = Some(proofkin::profile::data_root()?);
+        // In WSL, its tasks count with its Windows host's agents' (#2268).
+        config.machine_host = wsl_host(&config.secret_key.public());
         config.chat_context_profile = Some(profile.clone());
         config.keep_awake_profile = Some(profile.clone());
         // Peers' successor statements and revocations change the saved allowlist too; its

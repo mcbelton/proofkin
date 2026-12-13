@@ -193,6 +193,9 @@ pub struct AgentConfig {
     /// The Proofkin home shared by check slots and machine load reports. None for agents
     /// that don't use a Proofkin home.
     pub machine_home: Option<PathBuf>,
+    /// For an agent in WSL, the machine ID of the Windows that hosts it, which its machine
+    /// reports as its host's (see [`crate::machine_link::host_of`]). None: it reports none.
+    pub machine_host: Option<String>,
     /// For a digital worker: the owner profile, shown to peers.
     pub owner: Option<String>,
     /// What this agent is for, shown to peers.
@@ -332,6 +335,7 @@ impl AgentConfig {
             own: Default::default(),
             squads_path: None,
             machine_home: None,
+            machine_host: None,
             owner: None,
             role: None,
             display_name: None,
@@ -1368,12 +1372,17 @@ impl Agent {
         let paused = pause_profile
             .as_ref()
             .is_some_and(|p| p.config.paused || p.config.standby);
+        let machine_host = config.machine_host.take();
         let machine = config
             .machine_home
             .as_deref()
             .and_then(|home| match Machine::open(home) {
                 Ok(machine) => {
-                    let machine = machine.with_worktrees(config.worktrees_dir.clone());
+                    // A link to its own machine is none (#2268).
+                    let host = machine_host.filter(|host| host != machine.id());
+                    let machine = machine
+                        .with_worktrees(config.worktrees_dir.clone())
+                        .with_host(host);
                     // Its reported disk use counts the session logs it cleans (#1614).
                     Some(match &config.housekeeping {
                         Some(profile) => {
@@ -1825,30 +1834,21 @@ impl Agent {
                 load.quota = self.inner.quota_stand(&peer.id);
             }
         }
-        // Reports from one machine can arrive at different times. Use the busier report
-        // until they agree, never the sum, so its peers get the same machine load.
-        let mut machines = HashMap::new();
-        for machine in peers.iter().filter_map(|p| p.machine.as_ref()) {
-            let report = machines
-                .entry(machine.id.clone())
-                .or_insert_with(|| machine.clone());
-            if (machine.load(), machine.checks_running) > (report.load(), report.checks_running) {
-                *report = machine.clone();
-            }
-        }
-        for peer in &mut peers {
-            if let Some(machine) = &mut peer.machine {
-                *machine = machines[&machine.id].clone();
-            }
-        }
+        // One machine's reports, its homes' and its WSL guests' (#2268), as one machine.
+        let own = self.inner.slots.lock().unwrap().machine.clone();
+        crate::machine_link::merge(&mut peers, own.as_ref());
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         peers
     }
 
-    /// The last hour of each connected peer's machine, by machine ID, oldest first.
+    /// The last hour of each connected peer's machine, by machine ID, oldest first: a machine
+    /// with WSL guests counts their tasks and checks too (#2268).
     pub fn machine_history(&self) -> BTreeMap<String, Vec<crate::protocol::MachineSample>> {
+        let peers = self.peers();
         let now_ms = crate::check_history::now_ms();
-        self.inner.machine_history.lock().unwrap().snapshot(now_ms)
+        let mut history = self.inner.machine_history.lock().unwrap().snapshot(now_ms);
+        crate::machine_link::join_history(&mut history, &peers);
+        history
     }
 
     /// The times each peer is usually away, as this agent learned them from when it saw them

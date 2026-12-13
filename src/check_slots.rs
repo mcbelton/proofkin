@@ -71,6 +71,8 @@ pub(crate) struct Machine {
     budget_env: Option<usize>,
     /// The machine's check slots, for its report.
     check_slots: Option<u32>,
+    /// For an agent in WSL, its Windows host's machine ID (see [`crate::machine_link`]).
+    host: Option<String>,
 }
 
 /// The tasks the agents on one machine run at once, all together; without it, each agent
@@ -116,12 +118,19 @@ impl Machine {
             check_slots: slot_limit()
                 .ok()
                 .and_then(|slots| u32::try_from(slots.get()).ok()),
+            host: None,
         })
     }
 
     /// The machine's random ID, shared by the agents using this Proofkin home.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Reports `host`, the machine ID of the Windows that hosts this agent in WSL, as the
+    /// machine it runs on (#2268).
+    pub fn with_host(self, host: Option<String>) -> Self {
+        Self { host, ..self }
     }
 
     /// Reports the volumes and size of the agent's worktrees in `dir` too, and holds tasks
@@ -314,6 +323,10 @@ impl Machine {
             check_slots: self.check_slots,
             limits: self.limits(),
             owner: None,
+            host: self.host.clone(),
+            guests: Vec::new(),
+            moved: None,
+            joined_from: None,
         };
         let entries =
             fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?;
@@ -337,6 +350,13 @@ impl Machine {
             }
         }
         drop(queue);
+        // The agents in WSL that run here, and what moving work folders here freed (#2268).
+        load.guests = crate::machine_link::guests(&self.home);
+        load.moved = crate::work_folders::antivirus::move_report(
+            &self.home,
+            load.task_budget,
+            crate::check_history::now_ms(),
+        );
         let mut resources = self.gauge.read(&self.home, self.worktrees.as_deref());
         resources.session_logs_size = self
             .session_logs
@@ -776,6 +796,36 @@ fn slot_limit() -> Result<NonZeroUsize> {
 /// How a task says it waits for the machine's task budget, with `running` tasks running.
 pub(crate) fn budget_text(running: usize, budget: usize) -> String {
     format!("{MACHINE_FULL}: {running} of {budget} in use")
+}
+
+/// The tasks and the checks the agents using the Proofkin home `home` run now: the task locks
+/// and check slots of its `check-slots` folder that are held.
+pub(crate) fn running(home: &Path) -> Result<(usize, usize)> {
+    let dir = home.join("check-slots");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let (mut tasks, mut checks) = (0, 0);
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let count = if lock_number(name, "task-").is_some() {
+            &mut tasks
+        } else if lock_number(name, "slot-").is_some() {
+            &mut checks
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        if try_lock_file(file, &path, File::try_lock_shared)?.is_none() {
+            *count += 1;
+        }
+    }
+    Ok((tasks, checks))
 }
 
 /// The task budget in [`MACHINE_TASKS_ENV`], if it holds a positive whole number.
