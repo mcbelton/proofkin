@@ -1,8 +1,10 @@
 //! Helpers the tests of the plan's modules share.
 
+use std::time::Duration;
+
 use super::placement::choose_peer;
 use super::{Plan, SquadStore, Step};
-use crate::agent::PeerInfo;
+use crate::agent::{Agent, PeerInfo};
 use crate::check_history::CheckHistory;
 use crate::llm::{Access, Provider};
 use crate::shares::ShareInfo;
@@ -146,4 +148,33 @@ pub(super) fn missing_pnpm() -> crate::protocol::ShareTool {
 
 pub(super) fn step_labels(plan: &Plan, id: &str) -> Option<Vec<String>> {
     plan.steps.iter().find(|s| s.id == id).unwrap().m365.clone()
+}
+
+/// A boss that allowlists stand-in peer `peer` (see [`crate::test_peers`]), which shares
+/// folder "app" and serves Copilot, connected to it: `peer`'s own lines go in its entry.
+pub(super) async fn boss_with(peer: &str) -> Agent {
+    use crate::agent::{AgentConfig, Network};
+    use crate::test_peers::TestPeers;
+    let peers = TestPeers::parse(&format!(r#"{{ "peers": [{peer}] }}"#)).unwrap();
+    let mut config = AgentConfig::new("boss", iroh::SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    for trusted in peers.trusted().unwrap() {
+        config.trust.allow(trusted);
+    }
+    let (agent, _events) = Agent::bind(config).await.unwrap();
+    peers.connect(&agent).await.unwrap();
+    let name = &peers.peers[0].name;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !agent
+            .peers()
+            .iter()
+            .any(|p| &p.name == name && p.load.is_some())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stand-in connects and says how busy it is");
+    agent
 }

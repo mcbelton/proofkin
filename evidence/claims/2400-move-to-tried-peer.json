@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PIN-1",
+      "area": "plans",
+      "claim": "A step pinned to a peer goes to that peer though the step was tried there before, whoever pinned it: its owner or a lead session with Move to…, or its plan. A squad step that member w1 turned down, which moved on to w2 and which its owner then moves to @w1, is sent to w1 and done there, rather than failing at once with 'w1 is not connected' while w1 is connected, as a machine stop. Squad placement still leaves out the members the step was tried on (issue #2400).",
+      "tests": [
+        "agents::a_squad_step_its_owner_moves_to_a_member_that_refused_it_runs_there"
+      ]
+    },
+    {
+      "id": "PIN-2",
+      "area": "plans",
+      "claim": "A step pinned to a connected peer that placement leaves out for something other than its connection fails saying why, not '<peer> is not connected', and not as a machine stop the boss resumes by itself: the peer's folder can't take the work the step's last member kept ('its kept work needs edit access in a folder shared with --worktrees; 'app' on w1 isn't'), the peer would refuse the model of a step that goes on from kept work ('model=gpt-5 would be refused for copilot: w1 allows only claude-opus-4.5'), or the automatic resume running the step again doesn't send it back to the member it stopped on ('this automatic resume doesn't send it back to w1, where it stopped'). The same peer with none of these takes the step (issue #2400).",
+      "tests": [
+        "lib::plan::routing::a_step_pinned_to_a_connected_peer_placement_leaves_out_says_why"
+      ]
+    }
+  ]
+}
