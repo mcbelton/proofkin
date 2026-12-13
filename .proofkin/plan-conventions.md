@@ -29,6 +29,9 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   steps by area or by part, and give a step that may still run longer `attempts=3`.
 - A review step gets `attempts=2`: a whole-change review often passes the model's hour, and with
   one attempt that fails the plan (#2490).
+- A review step fixes what it finds and reports what it changed. One told to change nothing can't
+  get past a check that fails on the work it reviews, so the plan ends there and its findings go
+  nowhere (#2531).
 - Combine related work: before planning an issue, check the open issues that no running plan
   works on, and put those that change the same area or files, or that build on each other,
   in the same plan and pull request (for example #2187 with #1847). Each step names the issue
