@@ -45,6 +45,11 @@ struct Request<'a> {
     /// read them, Codex attaches them with its `--image` option.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     images: &'a [&'a Path],
+    /// The files the task's plan step names as files it changes ([`LlmTask::changes`]): of a
+    /// repository's `.proofkin/`, Claude may change only these. An older bridge, which doesn't
+    /// read them, refuses `.proofkin/` whole.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    changes: &'a [String],
 }
 
 #[derive(Deserialize)]
@@ -242,6 +247,7 @@ impl Bridge {
                 .map(|(name, server)| (name.clone(), server.to_json()))
                 .collect(),
             images: &paths,
+            changes: &task.changes,
         };
         self.send(id, &request)
             .await?

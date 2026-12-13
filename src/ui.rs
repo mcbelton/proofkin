@@ -3232,9 +3232,8 @@ struct PlanProgress {
     /// model's activity), for `proofkin runs show` (#1109); kept when the text changes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     running: std::collections::BTreeMap<String, (String, crate::protocol::Progress)>,
-    /// The session keeping watch started or resumed it, or a run it resumes (#1814): the boss
-    /// leaves to its owner the merge of a pull request of it that changes `.proofkin/`, across
-    /// restarts too.
+    /// The session keeping watch started or resumed it, or a run it resumes (#1814): its
+    /// record carries that origin, as it does across restarts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     by_watch: bool,
 }

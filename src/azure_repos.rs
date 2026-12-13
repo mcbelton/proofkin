@@ -100,6 +100,14 @@ const MERGE_WAIT: Duration = Duration::from_secs(60);
 /// [`AzureRepos::pull_request_diff`]): two az calls each.
 const DIFF_FILES: usize = 100;
 
+/// How many changed files Azure DevOps' commit diff lists a page at a time as the boss reads
+/// the files a ready pull request changes (see [`AzureRepos::pull_request_paths`]).
+const PATHS_PAGE: usize = 100;
+
+/// The most pages of changed files the boss reads of a ready pull request: 3,000 files, as
+/// many as GitHub lists.
+const PATHS_PAGES: usize = 30;
+
 /// The merge state of an active pull request Azure DevOps could merge but whose blocking
 /// branch policies haven't all passed yet (see [`Status::merge_wait`]).
 pub(crate) const POLICIES_PENDING: &str = "AZURE_POLICIES_PENDING";
@@ -1474,14 +1482,61 @@ impl AzureRepos {
     /// What commit `target` changes since its common commit with commit `base`, as Azure
     /// DevOps' commit diff says it (`diffs/commits`): that common commit, and the changes.
     async fn commit_diffs(&self, base: &str, target: &str) -> Result<Value> {
-        let query = vec![
-            format!("baseVersion={base}"),
-            "baseVersionType=commit".to_owned(),
-            format!("targetVersion={target}"),
-            "targetVersionType=commit".to_owned(),
-            "diffCommonCommit=true".to_owned(),
-        ];
+        self.git_query("diffs", &[], diffs_query(base, target))
+            .await
+    }
+
+    /// [`Self::commit_diffs`], a page of up to [`PATHS_PAGE`] changes: those after the first
+    /// `skip`.
+    async fn commit_diffs_page(&self, base: &str, target: &str, skip: usize) -> Result<Value> {
+        let mut query = diffs_query(base, target);
+        query.extend([format!("$top={PATHS_PAGE}"), format!("$skip={skip}")]);
         self.git_query("diffs", &[], query).await
+    }
+
+    /// The paths pull request `ready` changes at its ready head, a renamed file's old path too
+    /// (#2300), as [`GithubCredentials::plan_pull_paths`] reads them on GitHub: what Azure
+    /// DevOps' commit diff lists of the head since its common commit with the base Azure DevOps
+    /// last merged it with, a page at a time, while it reports the pull request active at that
+    /// head. Only when it lists them all, up to [`PATHS_PAGES`] pages.
+    pub(crate) async fn pull_request_paths(&self, ready: &ReadyPullRequest) -> Result<Vec<String>> {
+        self.ready_here(ready)?;
+        let pr = self.show(ready.number).await?;
+        if state_of(&pr) != Some("OPEN") {
+            bail!("Azure DevOps didn't report the pull request as active");
+        }
+        if source_commit(&pr) != Some(ready.head.as_str()) {
+            bail!("the pull request's head changed on Azure DevOps");
+        }
+        let base = pr["lastMergeTargetCommit"]["commitId"]
+            .as_str()
+            .filter(|commit| full_commit(commit))
+            .context("Azure DevOps didn't report the base it merged the pull request with")?;
+        let mut paths = Vec::new();
+        for page in 0..PATHS_PAGES {
+            let compared = self
+                .commit_diffs_page(base, &ready.head, page * PATHS_PAGE)
+                .await?;
+            let changes = compared["changes"]
+                .as_array()
+                .context("Azure DevOps didn't list the files the pull request changes")?;
+            for change in changes {
+                // Its path, and the one it had before a rename; a folder's too.
+                for path in [&change["item"]["path"], &change["originalPath"]] {
+                    let path = path.as_str().unwrap_or_default().trim_start_matches('/');
+                    if !path.is_empty() {
+                        paths.push(path.to_owned());
+                    }
+                }
+            }
+            if compared["allChangesIncluded"].as_bool() == Some(true) {
+                return Ok(paths);
+            }
+            if changes.len() < PATHS_PAGE {
+                bail!("Azure DevOps didn't list every file the pull request changes");
+            }
+        }
+        bail!("Azure DevOps lists only the first 3,000 files a pull request changes")
     }
 
     /// Pull request `number`, active, from step branch `branch`, as the boss reviews the
@@ -1827,6 +1882,15 @@ impl MergeHost for AzureRepos {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+    }
+
+    async fn changed_paths(
+        &self,
+        _host: &str,
+        _slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<String>> {
+        self.pull_request_paths(ready).await
     }
 
     async fn comment(&self, id: &str, body: &str) -> Result<()> {
@@ -2646,6 +2710,18 @@ fn thread_route(thread: &str) -> Result<[(&'static str, String); 2]> {
 /// Whether `commit` is a full commit ID.
 fn full_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The query of Azure DevOps' commit diff of commit `target` since its common commit with
+/// commit `base` (`diffs/commits`).
+fn diffs_query(base: &str, target: &str) -> Vec<String> {
+    vec![
+        format!("baseVersion={base}"),
+        "baseVersionType=commit".to_owned(),
+        format!("targetVersion={target}"),
+        "targetVersionType=commit".to_owned(),
+        "diffCommonCommit=true".to_owned(),
+    ]
 }
 
 /// A file a pull request changes, as Azure DevOps' commit diff lists it: its path before the
@@ -4200,6 +4276,86 @@ mod tests {
         assert_eq!(
             git(origin.path(), &["rev-parse", "refs/heads/p2p/boss/1"]),
             head
+        );
+    }
+
+    /// Issue #2300: before it merges, the boss reads the files an Azure Repos pull request
+    /// changes at its ready head, as on GitHub: Azure DevOps' commit diff of the head since its
+    /// common commit with the base it last merged it with, a page of 100 at a time, a renamed
+    /// file's old path too. Once the pull request's head moved, it reads none.
+    #[tokio::test]
+    async fn the_boss_reads_the_files_an_azure_pull_request_changes_a_page_at_a_time() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-q", "--initial-branch=main"]);
+        std::fs::create_dir_all(dir.join(".proofkin")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let conventions = "# Plan conventions\n\nEach change names its tests.\n";
+        let base = [
+            ("README.md", "base\n"),
+            (".proofkin/plan-conventions.md", conventions),
+        ];
+        let main = commit(dir, &base, &[], "Base");
+        git(dir, &["checkout", "-q", "-b", "p2p/boss/1"]);
+        // The signed work edits the README, adds 120 notes and moves the plan conventions out
+        // of `.proofkin/`: 122 changes, the move last.
+        let notes: Vec<(String, String)> = (0..120)
+            .map(|n| (format!("docs/note-{n:03}.md"), format!("note {n}\n")))
+            .collect();
+        let mut work: Vec<(&str, &str)> = notes
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        work.extend([
+            ("README.md", "valid signed work\n"),
+            ("docs/plan-conventions.md", conventions),
+        ]);
+        let moved_out = ".proofkin/plan-conventions.md";
+        let head = commit(dir, &work, &[moved_out], "Signed work");
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "origin": dir.join(".git"),
+            "prs": [pull_request_at(&head, &main)],
+        }));
+        let azure = fake.repos();
+        let ready = ReadyPullRequest {
+            url: azure.azure.pull_request_url(7),
+            number: 7,
+            head: head.clone(),
+            without_ci: None,
+        };
+
+        let paths = azure.pull_request_paths(&ready).await.unwrap();
+        assert_eq!(paths.len(), 123, "{paths:?}");
+        assert_eq!(paths[0], "README.md");
+        assert_eq!(paths[1], "docs/note-000.md");
+        assert_eq!(&paths[121..], ["docs/plan-conventions.md", moved_out]);
+        let pages: Vec<[Value; 4]> = fake
+            .lines("invoked.jsonl")
+            .iter()
+            .filter(|call| call["resource"] == "diffs")
+            .map(|call| {
+                let query = &call["query"];
+                ["baseVersion", "targetVersion", "$top", "$skip"].map(|key| query[key].clone())
+            })
+            .collect();
+        let page = |skip: &str| [json!(main), json!(head), json!("100"), json!(skip)];
+        assert_eq!(pages, [page("0"), page("100")]);
+
+        // The step's branch moved on: Azure DevOps reports another head, and nothing is read.
+        commit(dir, &[("README.md", "more work\n")], &[], "More work");
+        let moved = azure.pull_request_paths(&ready).await.unwrap_err();
+        assert_eq!(
+            format!("{moved:#}"),
+            "the pull request's head changed on Azure DevOps"
+        );
+        let diffs = fake.lines("invoked.jsonl");
+        assert_eq!(
+            diffs
+                .iter()
+                .filter(|call| call["resource"] == "diffs")
+                .count(),
+            2
         );
     }
 

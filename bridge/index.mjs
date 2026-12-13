@@ -8,6 +8,8 @@
 //            argRules: the owner's rules on tool arguments, checked before each call, see argRefusal)
 //            "images":["<absolute path>", ...] (optional: the task's images in its temp folder; Claude may
 //            read them, their paths being in its prompt, and Codex gets each with --image)
+//            "changes":["<path from the folder's top>", ...] (optional: the files the task's plan step
+//            names as files it changes; of a repository's .proofkin/, Claude may change only these)
 //   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...},"context_window":1000000}
 //           or {"id":1,"ok":false,"error":"..."}
 //           (model: the model that answered, when the SDK says; effort: the effort it was given;
@@ -46,7 +48,7 @@ const CODEX_SANDBOX = {
 };
 
 // Same rules as src/llm/policy.rs.
-const SENSITIVE_DIRS = [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".proofkin", ".p2pagents", ".copilot"];
+const SENSITIVE_DIRS = [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".p2pagents", ".copilot"];
 const SENSITIVE_FILES = [
   ".env", ".envrc", ".npmrc", ".yarnrc.yml", ".pypirc", ".netrc", "_netrc", ".pgpass",
   ".git-credentials", ".htpasswd", "credentials", "credentials.json", "secrets.json",
@@ -56,6 +58,9 @@ const SENSITIVE_EXTENSIONS = ["pem", "key", "p12", "pfx", "jks", "keystore", "kd
 const PROTECTED_DIRS = [".git", ".vscode", ".idea", ".claude", ".codex", ".copilot", ".cursor"];
 const PROTECTED_FILES = [".mcp.json", ".gitmodules"];
 const TEMPLATE_SUFFIXES = [".example", ".sample", ".template", ".dist"];
+// A repository's folder for Proofkin's plan conventions and skills: readable, but a task changes
+// a file there only when its step names it.
+const REPOSITORY_DIR = ".proofkin";
 
 /** Resolves symlinks on the existing part of `path`. */
 function real(path) {
@@ -90,19 +95,95 @@ function protectedPath(parts) {
     || (names[0] === ".github" && names[1] === "hooks");
 }
 
-/** Why `path` may not be read (or written) in workspace `cwd`, or null. */
-export function pathRefusal(cwd, path, write = false) {
+/**
+ * The folders of Proofkin's profiles, which hold their tokens and keys, refused by their own
+ * paths (as profile_folders in src/llm/policy.rs): `~/.proofkin`, and `PROOFKIN_HOME` and the
+ * profiles folder wherever they are.
+ */
+function profileFolders() {
+  const current = join(homedir(), ".proofkin");
+  const legacy = join(homedir(), ".p2pagents");
+  const set = process.env.PROOFKIN_HOME || process.env.P2PAGENTS_HOME;
+  const root = resolve(set || (!existsSync(current) && existsSync(legacy) ? legacy : current));
+  return [current, root, join(root, "profiles")];
+}
+
+/** Whether `path` is `folder` or lies in it, regardless of case. */
+function within(path, folder) {
+  const rel = relative(folder.toLowerCase(), path.toLowerCase());
+  return !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+/**
+ * Whether `target`, a resolved path in workspace `root`, is in one of Proofkin's profile folders
+ * that the workspace itself isn't in (a worktree in a PROOFKIN_HOME of its own works on its files).
+ */
+function inProfile(root, target) {
+  return profileFolders().some((folder) => {
+    const resolved = real(folder);
+    return within(target, resolved) && !within(root, resolved);
+  });
+}
+
+/**
+ * `path` from a repository's top, `/` or `\` between its names, with `/` between them and
+ * without `.` and `..`; null if it is absolute, leaves the repository or names nothing in it.
+ */
+function repositoryPath(path) {
+  if (typeof path !== "string") return null;
+  const text = path.trim();
+  if (/^[/\\~]/.test(text) || text[1] === ":") return null;
+  const names = [];
+  for (const name of text.split(/[/\\]/)) {
+    if (name === "" || name === ".") continue;
+    if (name === "..") {
+      if (names.pop() === undefined) return null;
+    } else {
+      names.push(name);
+    }
+  }
+  return names.length > 0 ? names.join("/") : null;
+}
+
+/**
+ * Why writing `path` (`parts` in the workspace) is refused when it is in a repository's
+ * `.proofkin/` and isn't among `changes`, the files the task's step names as files it changes.
+ */
+function unnamedChange(path, parts, changes) {
+  if (!parts.some((p) => p.toLowerCase() === REPOSITORY_DIR)) return null;
+  const fold = ["win32", "darwin"].includes(process.platform) ? (s) => s.toLowerCase() : (s) => s;
+  const file = fold(parts.join("/"));
+  const named = (Array.isArray(changes) ? changes : []).map(repositoryPath);
+  if (named.some((p) => p !== null && fold(p) === file)) return null;
+  return `${path} is in .proofkin/, whose plan conventions and skills every later step follows: `
+    + "a task may change it only when its step names the file as one it changes";
+}
+
+/**
+ * `path` with a first name of `~` read as the home folder, as Claude's file tools read it
+ * (as resolve in src/llm/policy.rs).
+ */
+function fromHome(path) {
+  return /^~(?:[/\\]|$)/.test(path) ? join(homedir(), path.slice(1)) : path;
+}
+
+/**
+ * Why `path` may not be read (or written) in workspace `cwd`, or null. `changes`: the files the
+ * task's step names as files it changes, of which those in `.proofkin/` it may write.
+ */
+export function pathRefusal(cwd, path, write = false, changes = []) {
   if (typeof path !== "string" || !path) return "missing path";
   const root = real(resolve(cwd));
-  const target = real(resolve(root, path));
+  const target = real(resolve(root, fromHome(path)));
   const rel = relative(root, target);
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     return `${path} is outside the workspace ${root}`;
   }
   const parts = rel === "" ? [] : rel.split(sep);
-  if (sensitive(parts)) return `${path} may contain credentials`;
-  if (write && protectedPath(parts)) return `${path} is tool configuration that could run code; edit it yourself`;
-  return null;
+  if (sensitive(parts) || inProfile(root, target)) return `${path} may contain credentials`;
+  if (!write) return null;
+  if (protectedPath(parts)) return `${path} is tool configuration that could run code; edit it yourself`;
+  return unnamedChange(path, parts, changes);
 }
 
 const HOME_REFS = [
@@ -136,9 +217,10 @@ function isImage(cwd, images, path) {
 
 /**
  * Why Claude may not run `tool` with `input` at `access`, or null. `mcp`: the task's MCP servers;
- * `images`: the paths of its images, which even a chat question may read.
+ * `images`: the paths of its images, which even a chat question may read; `changes`: the files
+ * its step names as files it changes (see pathRefusal).
  */
-export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnly = false, images = []) {
+export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnly = false, images = [], changes = []) {
   if (typeof tool === "string" && tool.startsWith("mcp__")) return mcpRefusal(mcp, tool, input);
   if (questionOnly) {
     if (tool === "Read" && isImage(cwd, images, input.file_path)) return null;
@@ -158,9 +240,9 @@ export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnl
     }
     case "Edit":
     case "Write":
-      return pathRefusal(cwd, input.file_path, true);
+      return pathRefusal(cwd, input.file_path, true, changes);
     case "NotebookEdit":
-      return pathRefusal(cwd, input.notebook_path, true);
+      return pathRefusal(cwd, input.notebook_path, true, changes);
     case "Bash":
       return commandRefusal(cwd, input.command);
     default:
@@ -438,7 +520,7 @@ async function listClaudeModels(query, cwd) {
 }
 
 export async function runClaude(
-  { prompt, cwd, model, effort, context, access, mcp, question_only, review_files, images = [] },
+  { prompt, cwd, model, effort, context, access, mcp, question_only, review_files, images = [], changes = [] },
   abortController,
   { loadSdk = () => import("@anthropic-ai/claude-agent-sdk") } = {},
 ) {
@@ -452,7 +534,7 @@ export async function runClaude(
   // for them alone.
   const readsImages = question_only && images.length > 0 ? ["Read"] : [];
   const guard = async (input) => {
-    const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only, images);
+    const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only, images, changes);
     if (!reason) return {};
     if (!question_only) console.error(`  claude: denied ${input.tool_name} (${reason})`);
     return {

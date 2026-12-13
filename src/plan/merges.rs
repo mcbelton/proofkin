@@ -18,8 +18,8 @@ use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::check_history::CheckHistory;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
-    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, PlanMergeCheck, UnattendedPull,
-    UnattendedSeen, rate_limit,
+    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, PlanMergeCheck, Repeat, UnattendedPull,
+    UnattendedSeen, rate_limit, retry_transient,
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{PlanMerge, PlanMergeQueue, Profile};
@@ -115,8 +115,8 @@ struct Pull {
     /// The ready head on which the boss stopped waiting for a check run from the workflows its
     /// step's labels start, and what its card says of it (#1646).
     labeled_note: Option<(String, String)>,
-    /// For a run the session keeping watch started or resumed (#1814): the ready head whose
-    /// changed files the boss read on GitHub and found none in `.proofkin/`, so it may merge.
+    /// The ready head whose changed files the boss read on its repository's host and found
+    /// none in `.proofkin/` (#1814, #2300), so it may merge.
     cleared: Option<String>,
     /// While its ready pull request is held because its repository's main is failing (#1879):
     /// the open `P0` issue that says so.
@@ -419,9 +419,9 @@ enum AttemptKind {
         head: String,
         note: String,
     },
-    /// The boss read the files the ready head (this one) of a run the session keeping watch
-    /// started or resumed changes (#1814): with no note, none is in `.proofkin/` and it may
-    /// merge; the note says why its merge is left to the owner.
+    /// The boss read the files the ready head (this one) changes (#1814, #2300): with no note,
+    /// none is in `.proofkin/` and it may merge; the note says why its merge is left to the
+    /// owner.
     Paths(String),
     /// Just before its merge, the ready head (this one) was found held while its repository's
     /// main is failing (#1879): not a merge attempt, the plan holds it.
@@ -831,12 +831,12 @@ impl Merges {
             if pull.landing.take().is_some() {
                 changed.push(step.id.clone());
             }
-            // A run the session keeping watch started or resumed never merges a change to
-            // `.proofkin/`, whatever its plan said (#1814): the boss reads what the ready head
-            // changes before it joins its merge queue or merges, unless its owner asked the
-            // boss to merge it anyway (#1132).
-            if ctx.by_watch
-                && pull.cleared.as_ref() != Some(&ready.head)
+            // The boss never merges a change to `.proofkin/` on its own, whatever its plan said
+            // or who started the run (#1814, #2300): the skills and plan conventions there are
+            // its owner's to merge, as the boss's lessons pull requests are. It reads what the
+            // ready head changes before it joins its merge queue or merges, unless its owner
+            // asked the boss to merge it anyway (#1132).
+            if pull.cleared.as_ref() != Some(&ready.head)
                 && pull.released.as_ref() != Some(&ready.head)
             {
                 if let Ok(current) = &profile {
@@ -844,7 +844,7 @@ impl Merges {
                     let (agent, current) = (agent.clone(), current.clone());
                     let (step, sent, ready) = (step.id.clone(), pull.sent.clone(), ready.clone());
                     self.jobs.spawn(async move {
-                        let note = watch_left(&agent, &current, &sent, &ready)
+                        let note = files_left(&agent, &current, &sent, &ready)
                             .await
                             .unwrap_or_default();
                         // It only reads what the head changes: a restart has it read again.
@@ -2107,30 +2107,30 @@ fn checked_without_ci(
     Ok(())
 }
 
-/// Why the boss leaves to its owner the merge of a pull request that changes `.proofkin/`, in
-/// a run the session keeping watch started or resumed (#1814).
-const WATCH_NEVER_CHANGES: &str = "it changes .proofkin/, which a session keeping watch never \
-                                   changes";
+/// Why the boss leaves to its owner the merge of a pull request that changes `.proofkin/`
+/// (#1814, #2300): the skills and plan conventions there tell every later task what to do, so a
+/// person merges a change to them, as a person merges the boss's lessons pull requests.
+const NEVER_ON_ITS_OWN: &str = "it changes .proofkin/, a change the boss never merges on its own";
 
-/// Whether `path`, a file a pull request changes as GitHub names it, is the repository's
-/// `.proofkin/` or in it, where Proofkin reads its skills, plan conventions and settings, in
-/// any case.
+/// Whether `path`, a file a pull request changes as its repository's host names it, is the
+/// repository's `.proofkin/` or in it, where Proofkin reads its skills, plan conventions and
+/// settings, in any case.
 fn in_proofkin(path: &str) -> bool {
     path.split('/')
         .next()
         .is_some_and(|first| first.eq_ignore_ascii_case(".proofkin"))
 }
 
-/// The note of a merge the boss leaves to its owner, in a run the session keeping watch
-/// started or resumed (#1814), for the files its ready head changes (`paths`, or why the boss
-/// couldn't read them): none when none is in `.proofkin/`.
+/// The note of a merge the boss leaves to its owner (#1814, #2300), for the files its ready
+/// head changes (`paths`, or why the boss couldn't read them): none when none is in
+/// `.proofkin/`.
 fn proofkin_left(paths: Result<Vec<String>>) -> Option<String> {
     let paths = match paths {
         Ok(paths) => paths,
         Err(error) => {
             return Some(format!(
-                "the boss left the merge to you: it couldn't read the files it changes ({}), \
-                 and a session keeping watch never changes .proofkin/",
+                "the boss left the merge to you: {}, so it couldn't check whether the pull \
+                 request changes .proofkin/",
                 waiting_reason(&error)
             ));
         }
@@ -2142,54 +2142,62 @@ fn proofkin_left(paths: Result<Vec<String>>) -> Option<String> {
         n => format!(" and {n} more"),
     };
     Some(format!(
-        "the boss left the merge to you: {WATCH_NEVER_CHANGES} ({first}{more})"
+        "the boss left the merge to you: {NEVER_ON_ITS_OWN} ({first}{more})"
     ))
 }
 
 /// Why the boss leaves the merge of `ready`, the pull request of step work `sent`, to its
-/// owner, in a run the session keeping watch started or resumed (see [`proofkin_left`]): the
-/// files it changes, read on GitHub where the step's folder is linked.
-async fn watch_left(
+/// owner (see [`proofkin_left`]): the files it changes, read on the host of the repository the
+/// step's folder is linked to. When the boss can't merge there at all, why, as its merge would
+/// say.
+async fn files_left(
     agent: &Agent,
     profile: &Profile,
     sent: &SentStep,
     ready: &ReadyPullRequest,
 ) -> Option<String> {
-    let paths = async {
+    let host = async {
         let SentWork::Task { task, .. } = &sent.work else {
             bail!("the step didn't send a pull request task");
         };
         let (host, slug) = repository(agent, sent, task)?;
         let creds = crate::pulls::merge_host(profile, &host, &slug).await?;
-        let github = creds
-            .github()
-            .with_context(|| format!("the boss reads them on GitHub only, not on {host}"))?;
-        github.plan_pull_paths(&host, &slug, ready).await
+        Ok((host, slug, creds))
     };
-    proofkin_left(paths.await)
+    match host.await {
+        Ok((host, slug, creds)) => paths_left(creds.as_ref(), (&host, &slug), ready).await,
+        Err(error) => Some(format!(
+            "the boss left the merge to you: {}",
+            waiting_reason(&error)
+        )),
+    }
 }
 
-/// [`watch_left`] for the pull request `ready` of repository `slug` on `host`, which the boss
-/// watches without its peer (see [`watch_without_peer`]), through `creds`: none unless the
-/// session keeping watch started or resumed the run, or when its owner asked the boss to merge
-/// that head (`released`).
+/// [`files_left`] for the pull request `ready` of repository `slug` on `host`, which the boss
+/// watches without its peer (see [`watch_without_peer`]), through `creds`: none when its owner
+/// asked the boss to merge that head (`released`).
 async fn unattended_left(
-    ctx: &RunContext,
     creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
     released: &BTreeSet<String>,
 ) -> Option<String> {
-    if !ctx.by_watch || released.contains(&ready.head) {
+    if released.contains(&ready.head) {
         return None;
     }
-    let paths = match creds.github() {
-        Some(github) => github.plan_pull_paths(host, slug, ready).await,
-        None => Err(anyhow::anyhow!(
-            "the boss reads them on GitHub only, not on {host}"
-        )),
-    };
-    proofkin_left(paths)
+    paths_left(creds, (host, slug), ready).await
+}
+
+/// [`proofkin_left`] for the files the ready pull request `ready` of repository `slug` on
+/// `host` changes, read through `creds`: a read that fails for a moment is made again (see
+/// [`retry_transient`]).
+async fn paths_left(
+    creds: &dyn crate::pulls::MergeHost,
+    (host, slug): (&str, &str),
+    ready: &ReadyPullRequest,
+) -> Option<String> {
+    let read = || creds.changed_paths(host, slug, ready);
+    proofkin_left(retry_transient(Repeat::Safe, read).await)
 }
 
 /// How long the boss waits before it tries again a merge GitHub refused in a way that
@@ -3091,7 +3099,7 @@ pub(super) async fn watch_without_peer(
     // (#1367), and how CI stands on its head (#1399).
     let mut head_seen = UnattendedSeen::default();
     // The heads whose merge its owner asked the boss to try again: theirs to decide, whatever
-    // they change (#1814).
+    // they change (#1814, #2300).
     let mut released: BTreeSet<String> = BTreeSet::new();
     // A merge holds this agent busy from its reserved head on, and once it merged, until the
     // run has taken the step's result in (#1800).
@@ -3181,7 +3189,7 @@ pub(super) async fn watch_without_peer(
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
                     waiting(note.clone(), Waiting::Person, true, None);
                 } else if let Some(note) =
-                    unattended_left(ctx, creds.as_ref(), (host, slug), &ready, &released).await
+                    unattended_left(creds.as_ref(), (host, slug), &ready, &released).await
                 {
                     sent.merge_attempts.insert(ready.head, note.clone());
                     keep(ctx, &step.id, &sent);
@@ -3391,11 +3399,10 @@ mod tests {
         assert_eq!(line.merges(), 2);
     }
 
-    /// Issue #1814: in a run the session keeping watch started or resumed, a pull request
-    /// whose files include the repository's `.proofkin/` or a file in it, in any case, has its
-    /// merge left to its owner, naming the first and counting the others; so does one whose
-    /// files GitHub didn't list. A `.proofkin` folder deeper down, or one whose name only starts
-    /// so, doesn't hold it.
+    /// Issues #1814 and #2300: in any run, a pull request whose files include the repository's
+    /// `.proofkin/` or a file in it, in any case, has its merge left to its owner, naming the
+    /// first and counting the others; so does one whose files its repository's host didn't list.
+    /// A `.proofkin` folder deeper down, or one whose name only starts so, doesn't hold it.
     #[test]
     fn a_change_to_proofkin_or_an_unread_list_of_files_leaves_the_merge_to_the_owner() {
         let left =
@@ -3411,8 +3418,8 @@ mod tests {
         assert_eq!(
             left(&["README.md", ".Proofkin/skills/dev.md", ".proofkin"]).as_deref(),
             Some(
-                "the boss left the merge to you: it changes .proofkin/, which a session keeping \
-                 watch never changes (.Proofkin/skills/dev.md and 1 more)"
+                "the boss left the merge to you: it changes .proofkin/, a change the boss never \
+                 merges on its own (.Proofkin/skills/dev.md and 1 more)"
             )
         );
         let unread =
@@ -3420,9 +3427,9 @@ mod tests {
         assert_eq!(
             proofkin_left(Err(unread)).as_deref(),
             Some(
-                "the boss left the merge to you: it couldn't read the files it changes (GitHub \
-                 lists only the first 3,000 files a pull request changes), and a session \
-                 keeping watch never changes .proofkin/"
+                "the boss left the merge to you: GitHub lists only the first 3,000 files a pull \
+                 request changes, so it couldn't check whether the pull request changes \
+                 .proofkin/"
             )
         );
     }

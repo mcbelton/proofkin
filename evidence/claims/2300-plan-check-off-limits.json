@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CHECK-OFF-LIMITS-2300",
+      "area": "plans",
+      "claim": "The plan check refuses, before the plan runs, a model step that asks to change a path no task may change wherever it runs: a credential file (in .proofkin/ too), tool configuration that could run code, or a path outside its folder. It reports an error for each such path, which names the path with the policy's reason. It counts what a step changes as the overlap warnings do, so a step passes that names such a path only after Read first:, Follow or see, that names the .proofkin/ files it changes, or that changes no file, such as a sign-off (issue #2300).",
+      "tests": [
+        "lib::plan::checking::the_plan_check_refuses_a_step_that_asks_to_change_paths_no_task_may_change"
+      ]
+    },
+    {
+      "id": "DRAFTER-OFF-LIMITS-2300",
+      "area": "plans",
+      "claim": "The plan drafter's prompt, in its part on the files a step changes and reads, lists the paths no task may touch as the policy's own rules list them, and says that the plan check refuses a step that asks to change one, that a step only reading or mentioning one names it after Read first:, Follow or see, and that a step may change a repository's .proofkin/ files only by naming each one, the boss then leaving its pull request for the owner to merge (issue #2300).",
+      "tests": [
+        "lib::plan_draft::the_drafter_knows_the_paths_no_task_may_change_and_how_a_step_changes_proofkin"
+      ]
+    }
+  ]
+}

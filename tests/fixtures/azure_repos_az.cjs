@@ -38,7 +38,8 @@
 // one adds a line to merge-commits.jsonl. Git's refs API moves a branch only from its old commit,
 // saying `staleOldObjectId` of one that moved; each update adds a line to ref-updates.jsonl. An
 // active pull request whose source branch moved is merged again with its target branch's tip.
-// Git's diffs API lists what a commit changes since its common commit with another, and its items
+// Git's diffs API lists what a commit changes since its common commit with another (a page at a
+// time with `$top` and `$skip`), and its items
 // API gives a file's text at a commit. The statuses set on a commit are kept (`statuses`, by
 // commit), each with an ID, and listed newest first.
 //
@@ -393,7 +394,8 @@ function invokeRefs(body) {
 }
 
 // A REST call of Git's diffs API: what `targetVersion` changes since its common commit with
-// `baseVersion`, by path, as Azure DevOps' commit diff lists it.
+// `baseVersion`, by path, as Azure DevOps' commit diff lists it. With `$top`, it lists a page of
+// that many changes, after the first `$skip`, and says whether that page is the last.
 function invokeDiffs(query) {
   if (query.baseVersionType !== "commit" || query.targetVersionType !== "commit") fail("unexpected version types");
   if (query.diffCommonCommit !== "true") fail("unexpected diff of the base itself");
@@ -412,15 +414,17 @@ function invokeDiffs(query) {
       changes.push({ item: { gitObjectType: "blob", path: `/${listed.shift()}` }, changeType });
     }
   }
+  const skip = Number(query.$skip ?? 0);
+  const top = query.$top === undefined ? changes.length : Number(query.$top);
   const count = (range) => Number(originGit(["rev-list", "--count", range]));
   return {
-    allChangesIncluded: true,
+    allChangesIncluded: skip + top >= changes.length,
     baseCommit: base,
     targetCommit: target,
     commonCommit: common,
     aheadCount: count(`${common}..${target}`),
     behindCount: count(`${common}..${base}`),
-    changes,
+    changes: changes.slice(skip, skip + top),
   };
 }
 

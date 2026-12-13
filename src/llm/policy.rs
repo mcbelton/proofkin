@@ -5,7 +5,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
-/// Directory names whose contents are credentials or agent state.
+/// Directory names whose contents are credentials or agent state. Proofkin's own profile folder
+/// isn't one of them: a repository's [`REPOSITORY_DIR`] has its name, so the profile is refused
+/// by its own paths instead ([`profile_folders`]).
 const SENSITIVE_DIRS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -13,10 +15,15 @@ const SENSITIVE_DIRS: &[&str] = &[
     ".azure",
     ".kube",
     ".docker",
-    ".proofkin",
     ".p2pagents",
     ".copilot",
 ];
+
+/// The folder of a repository where Proofkin reads its plan conventions and skills
+/// ([`crate::plan::conventions::FILE`], [`crate::repository_skills::DIR`]). A task may read it,
+/// but what it holds tells every later step what to do, so a task may change a file there only
+/// when its step names the file as one it changes ([`Workspace::with_changes`]).
+const REPOSITORY_DIR: &str = ".proofkin";
 
 /// File names that usually hold secrets.
 const SENSITIVE_FILES: &[&str] = &[
@@ -43,11 +50,25 @@ const SENSITIVE_EXTENSIONS: &[&str] = &[
     "pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk", "gpg", "asc",
 ];
 
+/// What the names of environment files start with (`.env.local`), which hold secrets unless
+/// they are templates ([`ENV_TEMPLATES`]).
+const ENV_PREFIX: &str = ".env.";
+
+/// The ends of the names of environment files that are templates, without secrets
+/// (`.env.example`).
+const ENV_TEMPLATES: &[&str] = &[".example", ".sample", ".template", ".dist"];
+
+/// What the names of private SSH keys start with (`id_ed25519`, `id_rsa.old`).
+const SSH_KEYS: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+
 /// Files that, if written, run code or change agent permissions later.
 const PROTECTED_DIRS: &[&str] = &[
     ".git", ".vscode", ".idea", ".claude", ".codex", ".copilot", ".cursor",
 ];
 const PROTECTED_FILES: &[&str] = &[".mcp.json", ".gitmodules"];
+
+/// The folder of a repository's own hooks, as the names from its top to it.
+const HOOKS_DIR: [&str; 2] = [".github", "hooks"];
 
 /// The file headers of the `apply_patch` format (`*** Add File: <path>`...), in lowercase:
 /// each names a file a patch adds, changes or deletes, or the path a file moves to.
@@ -84,6 +105,25 @@ pub fn home_secret_paths() -> Vec<PathBuf> {
     paths.sort();
     paths.dedup();
     paths
+}
+
+/// The folders of Proofkin's profiles, which hold their tokens and keys, that no task reads or
+/// writes in ([`Workspace::new`]), by their own paths: `~/.proofkin` (as [`HOME_SECRETS`] names
+/// it), and `PROOFKIN_HOME` and the profiles folder wherever they are.
+pub fn profile_folders() -> Vec<PathBuf> {
+    let home = std::env::home_dir().map(|home| home.join(".proofkin"));
+    let roots = [
+        crate::profile::data_root().ok(),
+        crate::profile::profiles_root().ok(),
+    ];
+    let mut folders: Vec<PathBuf> = std::iter::once(home)
+        .chain(roots)
+        .flatten()
+        .filter_map(|folder| std::path::absolute(folder).ok())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
 }
 
 /// Cargo's credential files in its home: the registry tokens `cargo login` saves.
@@ -638,13 +678,33 @@ pub struct Workspace {
     root: PathBuf,
     /// Folders outside it that reads may be in too, canonicalized ([`Self::with_readable`]).
     readable: Vec<PathBuf>,
+    /// Proofkin's profile folders ([`profile_folders`]), resolved as paths are: nothing in them
+    /// is read or written ([`Self::in_profile`]).
+    profile: Vec<PathBuf>,
+    /// The files its task's step names as files it changes, from the workspace's top with `/`
+    /// between names ([`Self::with_changes`]).
+    changes: Vec<String>,
 }
 
 impl Workspace {
+    /// The workspace `dir`, where Proofkin's profile folders ([`profile_folders`]) stay refused.
     pub fn new(dir: &Path) -> std::io::Result<Self> {
+        Self::with_profile(dir, &profile_folders())
+    }
+
+    /// The workspace `dir`, where nothing in the folders `profile` (absolute paths) is read or
+    /// written, wherever a path leads ([`Self::in_profile`]).
+    fn with_profile(dir: &Path, profile: &[PathBuf]) -> std::io::Result<Self> {
+        let root = std::fs::canonicalize(dir)?;
+        let profile = profile
+            .iter()
+            .filter_map(|folder| resolve(&root, folder))
+            .collect();
         Ok(Self {
-            root: std::fs::canonicalize(dir)?,
+            root,
             readable: Vec::new(),
+            profile,
+            changes: Vec::new(),
         })
     }
 
@@ -660,47 +720,89 @@ impl Workspace {
         self
     }
 
+    /// This workspace, whose task's step names `files` (paths from the workspace's top) as files
+    /// it changes, as the plan's overlap warnings count them
+    /// ([`crate::plan::waits::files_changed`]): of a repository's `.proofkin/`
+    /// ([`REPOSITORY_DIR`]), its model may change these files and no other
+    /// ([`Self::check_write`]). A path that leaves the workspace is left out.
+    pub fn with_changes(mut self, files: &[String]) -> Self {
+        self.changes = files
+            .iter()
+            .filter_map(|file| repository_path(file))
+            .collect();
+        self
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     /// Why reading `path` is refused, or `None` if allowed.
     pub fn check_read(&self, path: &str) -> Option<String> {
-        let rel = match self.relative(path) {
-            Ok(rel) => rel,
+        let (resolved, rel) = match self.locate(path) {
+            Ok(found) => found,
             Err(reason) => match self.in_readable(path) {
-                Some(rel) => rel,
+                Some(found) => found,
                 None => return Some(reason),
             },
         };
-        is_sensitive(&rel).then(|| format!("{path} may contain credentials"))
+        (self.in_profile(&resolved) || is_sensitive(&rel))
+            .then(|| format!("{path} may contain credentials"))
     }
 
-    /// `path` relative to the folder outside the workspace that it lies in and reads may be
-    /// in ([`Self::with_readable`]), after resolving `..` and symlinks; `None` if it lies in
-    /// none.
-    fn in_readable(&self, path: &str) -> Option<PathBuf> {
+    /// `path` after resolving `..` and symlinks, and relative to the folder outside the
+    /// workspace that it lies in and reads may be in ([`Self::with_readable`]); `None` if it
+    /// lies in none.
+    fn in_readable(&self, path: &str) -> Option<(PathBuf, PathBuf)> {
         let resolved = resolve(&self.root, Path::new(path))?;
-        self.readable
+        let rel = self
+            .readable
             .iter()
-            .find_map(|folder| resolved.strip_prefix(folder).ok().map(Path::to_path_buf))
+            .find_map(|folder| resolved.strip_prefix(folder).ok().map(Path::to_path_buf))?;
+        Some((resolved, rel))
     }
 
     /// Why writing `path` is refused, or `None` if allowed.
     pub fn check_write(&self, path: &str) -> Option<String> {
-        let rel = match self.relative(path) {
-            Ok(rel) => rel,
+        let (resolved, rel) = match self.locate(path) {
+            Ok(found) => found,
             Err(reason) => return Some(reason),
         };
-        if is_sensitive(&rel) {
-            Some(format!("{path} may contain credentials"))
-        } else if is_protected(&rel) {
-            Some(format!(
-                "{path} is tool configuration that could run code; edit it yourself"
-            ))
-        } else {
-            None
+        if self.in_profile(&resolved) {
+            return Some(format!("{path} may contain credentials"));
         }
+        rule_refusal(path, &rel).or_else(|| self.unnamed_change(path, &rel))
+    }
+
+    /// Whether `resolved`, a path with `..` and links resolved, is in one of Proofkin's profile
+    /// folders, in any letter case. A workspace that lies in one itself (a worktree in a
+    /// `PROOFKIN_HOME` of its own, say) still reads and writes its own files there.
+    fn in_profile(&self, resolved: &Path) -> bool {
+        let own = resolved.starts_with(&self.root);
+        self.profile
+            .iter()
+            .any(|folder| is_within(resolved, folder) && !(own && is_within(&self.root, folder)))
+    }
+
+    /// Why changing `rel`, named `path`, is refused when it is in a repository's `.proofkin/`
+    /// ([`REPOSITORY_DIR`]) and its task's step doesn't name it as a file it changes
+    /// ([`Self::with_changes`]); `None` otherwise.
+    fn unnamed_change(&self, path: &str, rel: &Path) -> Option<String> {
+        let names: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(REPOSITORY_DIR)) {
+            return None;
+        }
+        let file = names.join("/");
+        if self.changes.iter().any(|named| same_file(named, &file)) {
+            return None;
+        }
+        Some(format!(
+            "{path} is in .proofkin/, whose plan conventions and skills every later step \
+             follows: a task may change it only when its step names the file as one it changes"
+        ))
     }
 
     /// Why applying the `apply_patch` patch `patch` is refused, or `None` if allowed: each
@@ -759,14 +861,112 @@ impl Workspace {
 
     /// `path` relative to the workspace, after resolving `..` and symlinks.
     pub(super) fn relative(&self, path: &str) -> Result<PathBuf, String> {
+        self.locate(path).map(|(_, rel)| rel)
+    }
+
+    /// `path` after resolving `..` and symlinks, and relative to the workspace.
+    fn locate(&self, path: &str) -> Result<(PathBuf, PathBuf), String> {
         let root = self.root.to_string_lossy();
         let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
         let outside = || format!("{path} is outside the workspace {root}");
         let resolved = resolve(&self.root, Path::new(path)).ok_or_else(outside)?;
-        resolved
+        let rel = resolved
             .strip_prefix(&self.root)
             .map(Path::to_path_buf)
-            .map_err(|_| outside())
+            .map_err(|_| outside())?;
+        Ok((resolved, rel))
+    }
+}
+
+/// Why no task may change `rel`, a path in its workspace named `path`: it may hold credentials,
+/// or it is tool configuration that could run code.
+fn rule_refusal(path: &str, rel: &Path) -> Option<String> {
+    if is_sensitive(rel) {
+        Some(format!("{path} may contain credentials"))
+    } else if is_protected(rel) {
+        Some(format!(
+            "{path} is tool configuration that could run code; edit it yourself"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Why a task may not change `path`, a file its plan step asks to change (from the top of its
+/// repository, as [`crate::plan::waits::files_changed`] counts them), or `None` if it may: what
+/// [`Workspace::check_write`] refuses wherever the step runs. A file in a repository's
+/// `.proofkin/` it may change, as its step names it ([`Workspace::with_changes`]).
+pub fn change_refusal(path: &str) -> Option<String> {
+    match repository_path(path) {
+        Some(rel) => rule_refusal(path, Path::new(&rel)),
+        None => Some(format!("{path} is outside the workspace")),
+    }
+}
+
+/// The paths no task may touch wherever it runs, as a Markdown list taken from the rules
+/// [`change_refusal`] applies, an item for each of its reasons: credential files
+/// ([`is_sensitive`]), tool configuration that could run code ([`is_protected`]), and what is
+/// outside its workspace. The plan drafter is told them, so that its steps ask to change none
+/// (#2300).
+pub fn off_limits() -> String {
+    let same = |name: &str| name.to_owned();
+    let env = ENV_PREFIX.trim_end_matches('.');
+    format!(
+        "- Credential files, which a task neither reads nor writes: anything in folders named \
+         {}; files named {}; `{ENV_PREFIX}*` files but templates ({}); SSH keys ({}); and {} \
+         files.\n\
+         - Tool configuration that could run code, which a task never writes: anything in \
+         folders named {}, or in `{}/`; and files named {}.\n\
+         - Anything outside the folder its step works in: an absolute path, or one that `..` \
+         or `~` leads out of it.",
+        quoted(SENSITIVE_DIRS, same),
+        quoted(SENSITIVE_FILES, same),
+        quoted(ENV_TEMPLATES, |end| format!("{env}{end}")),
+        quoted(SSH_KEYS, |key| format!("{key}*")),
+        quoted(SENSITIVE_EXTENSIONS, |extension| format!("*.{extension}")),
+        quoted(PROTECTED_DIRS, same),
+        HOOKS_DIR.join("/"),
+        quoted(PROTECTED_FILES, same),
+    )
+}
+
+/// `names`, each as `form` writes it and in backticks, listed as `` `a`, `b` and `c` ``.
+fn quoted(names: &[&str], form: impl Fn(&str) -> String) -> String {
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| format!("`{}`", form(name)))
+        .collect();
+    and_list(&names.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// `path`, a path from the top of a repository with `/` or `\` between its names, with `/`
+/// between them and without `.` and `..`; `None` if it is absolute, leaves the repository or
+/// names nothing in it.
+fn repository_path(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.starts_with(['/', '\\', '~']) || path.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let mut names = Vec::new();
+    for name in path.split(['/', '\\']) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop()?;
+            }
+            name => names.push(name),
+        }
+    }
+    (!names.is_empty()).then(|| names.join("/"))
+}
+
+/// Whether `named` and `file`, paths from a repository's top with `/` between names, are the
+/// same file: regardless of case where file names are compared so (Windows and macOS).
+fn same_file(named: &str, file: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        named.to_lowercase() == file.to_lowercase()
+    } else {
+        named == file
     }
 }
 
@@ -808,12 +1008,16 @@ fn trim_patch_text(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
-/// Absolute, `..`-free path with symlinks resolved on the part that exists.
+/// Absolute, `..`-free path with symlinks resolved on the part that exists. A path whose first
+/// name is `~` starts in the home folder, as the models' file tools read it (#2300).
 fn resolve(root: &Path, path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
         return None;
     }
-    let joined = if path.is_absolute() {
+    let mut names = path.components();
+    let joined = if names.next() == Some(Component::Normal(OsStr::new("~"))) {
+        std::env::home_dir()?.join(names.as_path())
+    } else if path.is_absolute() {
         path.to_path_buf()
     } else {
         root.join(path)
@@ -858,14 +1062,10 @@ fn is_sensitive(rel: &Path) -> bool {
     let Some(file) = names.last() else {
         return false;
     };
-    let template = [".example", ".sample", ".template", ".dist"]
-        .iter()
-        .any(|suffix| file.ends_with(suffix));
+    let template = ENV_TEMPLATES.iter().any(|suffix| file.ends_with(suffix));
     if SENSITIVE_FILES.contains(&file.as_str())
-        || (file.starts_with(".env.") && !template)
-        || ["id_dsa", "id_ecdsa", "id_ed25519"]
-            .iter()
-            .any(|key| file.starts_with(key))
+        || (file.starts_with(ENV_PREFIX) && !template)
+        || SSH_KEYS.iter().any(|key| file.starts_with(key))
     {
         return true;
     }
@@ -880,7 +1080,7 @@ fn is_protected(rel: &Path) -> bool {
         || names
             .last()
             .is_some_and(|f| PROTECTED_FILES.contains(&f.as_str()))
-        || names.starts_with(&[".github".to_owned(), "hooks".to_owned()])
+        || names.starts_with(&HOOKS_DIR.map(str::to_owned))
 }
 
 #[cfg(test)]
@@ -1410,5 +1610,276 @@ pub(crate) mod tests {
             patch_paths("*** Begin Patch\r\n*** Add File: src/a.rs\r\n+a\r\n*** End Patch\r\n"),
             Ok(vec!["src/a.rs".to_owned()])
         );
+    }
+
+    /// Makes empty `files` (paths from `root`) with their folders.
+    fn write_files(root: &Path, files: &[&str]) {
+        for file in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+    }
+
+    /// Links folder `link` to `target` (on Windows a junction, which needs no privileges).
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// #2300: a task may read its repository's `.proofkin/`, the plan conventions and skills
+    /// there, by Unix and Windows paths; a credential file there stays refused, as anywhere.
+    #[test]
+    fn a_repositorys_proofkin_docs_are_readable_but_not_its_credential_files() {
+        let (ws, _outside, w) = setup();
+        let docs = [".proofkin/plan-conventions.md", ".proofkin/skills/x.md"];
+        write_files(ws.path(), &docs);
+        let skill = ws.path().join(".proofkin").join("skills").join("x.md");
+        let mut readable = vec![
+            ".proofkin".to_owned(),
+            "./.proofkin/skills/../plan-conventions.md".to_owned(),
+            skill.to_string_lossy().into_owned(),
+        ];
+        readable.extend(docs.map(str::to_owned));
+        if cfg!(windows) {
+            let windows = [
+                r".proofkin\plan-conventions.md",
+                r".proofkin\skills\x.md",
+                r".PROOFKIN\Skills\X.md",
+            ];
+            readable.extend(windows.map(str::to_owned));
+        }
+        for path in &readable {
+            assert_eq!(w.check_read(path), None, "{path} should be readable");
+            assert_eq!(w.check_command(&format!("cat {path}")), None, "{path}");
+        }
+        let mut secrets = vec![
+            ".proofkin/x.pem",
+            ".proofkin/.env",
+            ".proofkin/skills/id_ed25519",
+            ".proofkin/.ssh/config",
+        ];
+        if cfg!(windows) {
+            secrets.extend([r".proofkin\x.pem", r".proofkin\skills\.env.local"]);
+        }
+        for path in secrets {
+            let why = w.check_read(path).unwrap_or_default();
+            assert!(why.ends_with("may contain credentials"), "{path}: {why}");
+        }
+    }
+
+    /// #2300: Proofkin's profile folders, `~/.proofkin`, `PROOFKIN_HOME` and the profiles folder,
+    /// stay refused however a path reaches them: in a workspace that holds them (a share of the
+    /// home folder), through `..`, from `~` (the home folder, as file tools read it), in another
+    /// letter case on Windows, or through a `.proofkin` that links to one (on Windows a
+    /// junction), as a worktree's could. A worktree in a `PROOFKIN_HOME` of its own still works
+    /// on its own files.
+    #[test]
+    fn the_profile_stays_refused_however_a_path_reaches_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (profile, custom) = (home.path().join(".proofkin"), home.path().join("pk"));
+        let tokens = [
+            ".proofkin/profiles/me/profile.json",
+            "pk/profiles/me/secrets/key",
+            "pk/bridge/index.mjs",
+        ];
+        write_files(home.path(), &tokens);
+        write_files(home.path(), &["app/src/main.rs"]);
+        link_dir(&profile, &home.path().join("app").join(".proofkin"));
+        let folders = [profile.clone(), custom.clone(), custom.join("profiles")];
+        let mut paths = vec![
+            ".proofkin".to_owned(),
+            "app/src/../../.proofkin/profiles/me/new.json".to_owned(),
+            "app/.proofkin/profiles/me/profile.json".to_owned(),
+            profile.join("profiles").to_string_lossy().into_owned(),
+        ];
+        paths.extend(tokens.map(str::to_owned));
+        if cfg!(windows) {
+            paths.push(r".PROOFKIN\Profiles\ME\profile.json".to_owned());
+            paths.push(r"PK\PROFILES\me\secrets\KEY".to_owned());
+            let upper = profile.join("profiles").join("me").join("profile.json");
+            paths.push(upper.to_string_lossy().to_uppercase());
+        }
+        // Named as changes too: no step may change them.
+        let named: Vec<String> = paths.clone();
+        let w = Workspace::with_profile(home.path(), &folders)
+            .unwrap()
+            .with_changes(&named);
+        for path in &paths {
+            assert!(w.check_read(path).is_some(), "{path} should be refused");
+            assert!(w.check_write(path).is_some(), "{path} should be refused");
+        }
+        assert_eq!(w.check_read("app/src/main.rs"), None);
+
+        // A worktree whose `.proofkin` links into the profile reads and writes nothing there.
+        let worktree = tempfile::tempdir().unwrap();
+        link_dir(&profile, &worktree.path().join(".proofkin"));
+        let w = Workspace::with_profile(worktree.path(), &folders)
+            .unwrap()
+            .with_changes(&[".proofkin/profiles/me/profile.json".to_owned()]);
+        for path in [".proofkin", ".proofkin/profiles/me/profile.json"] {
+            assert!(w.check_read(path).is_some(), "{path} should be refused");
+            assert!(w.check_write(path).is_some(), "{path} should be refused");
+        }
+
+        // A worktree in a `PROOFKIN_HOME` of its own, where Proofkin puts them, works on its own
+        // files, its repository's plan conventions too.
+        let inside = custom.join(".proofkin-worktrees").join("me").join("app");
+        let conventions = ".proofkin/plan-conventions.md";
+        write_files(&inside, &["src/main.rs", conventions]);
+        let w = Workspace::with_profile(&inside, &folders).unwrap();
+        assert_eq!(w.check_read("src/main.rs"), None);
+        assert_eq!(w.check_write("src/main.rs"), None);
+        assert_eq!(w.check_read(conventions), None);
+        let key = custom
+            .join("profiles")
+            .join("me")
+            .join("secrets")
+            .join("key");
+        assert!(w.check_read(&key.to_string_lossy()).is_some());
+
+        // Every task's workspace refuses this machine's own `~/.proofkin`, by its path from the
+        // home folder and as `~/.proofkin`, which the models' file tools read from the home
+        // folder: from a workspace elsewhere too, whose own `~` folder would hold no profile.
+        let mut tilde = vec![
+            "~/.proofkin".to_owned(),
+            "~/.proofkin/profiles/me/profile.json".to_owned(),
+        ];
+        if cfg!(windows) {
+            tilde.push(r"~\.PROOFKIN\Profiles\me\profile.json".to_owned());
+        }
+        let (_ws, _outside, elsewhere) = setup();
+        let mut workspaces = vec![elsewhere];
+        if let Some(home) = std::env::home_dir().filter(|home| home.is_dir()) {
+            let w = Workspace::new(&home).unwrap();
+            let token = ".proofkin/profiles/me/profile.json";
+            assert!(w.check_read(token).is_some(), "{token} should be refused");
+            workspaces.push(w);
+        }
+        for w in workspaces {
+            let w = w.with_changes(&tilde);
+            for path in &tilde {
+                assert!(w.check_read(path).is_some(), "{path} should be refused");
+                assert!(w.check_write(path).is_some(), "{path} should be refused");
+            }
+        }
+    }
+
+    /// #2300: a task may change a file in its repository's `.proofkin/` only when its step names
+    /// it as a file it changes, as the plan's overlap warnings count them: not one the step
+    /// names after "Read first:", "Follow" or "see", nor one it doesn't name. Its patches the
+    /// same, and a credential file stays refused even when named.
+    #[test]
+    fn a_step_may_change_the_proofkin_files_it_names_and_no_other() {
+        let (ws, _outside, plain) = setup();
+        write_files(
+            ws.path(),
+            &[".proofkin/plan-conventions.md", ".proofkin/skills/x.md"],
+        );
+        let step = "Add two items to .proofkin/plan-conventions.md and create \
+                    .proofkin/skills/new.md. Read first: .proofkin/skills/x.md. Follow \
+                    .proofkin/skills/y.md (see .proofkin/z.md).";
+        let named: Vec<String> = crate::plan::waits::files_changed(step)
+            .into_iter()
+            .collect();
+        let w = plain.clone().with_changes(&named);
+        let mut changed = vec![
+            ".proofkin/plan-conventions.md",
+            ".proofkin/skills/new.md",
+            "src/main.rs",
+        ];
+        let mut unnamed = vec![
+            ".proofkin/skills/x.md",
+            ".proofkin/skills/y.md",
+            ".proofkin/z.md",
+            ".proofkin/settings.json",
+        ];
+        if cfg!(windows) {
+            changed.extend([
+                r".proofkin\plan-conventions.md",
+                r".Proofkin\Plan-Conventions.md",
+            ]);
+            unnamed.push(r".proofkin\skills\x.md");
+        }
+        for path in changed {
+            assert_eq!(w.check_write(path), None, "{path} should be writable");
+            let patch = format!("*** Update File: {path}\n@@\n-a\n+b\n");
+            assert_eq!(w.check_patch(&patch), None, "{path}");
+        }
+        for path in unnamed {
+            let why = w.check_write(path).unwrap_or_default();
+            assert!(
+                why.contains("only when its step names the file"),
+                "{path}: {why}"
+            );
+            let patch = format!("*** Add File: {path}\n+x\n");
+            assert!(w.check_patch(&patch).is_some(), "{path}");
+            assert_eq!(w.check_read(path), None, "{path} is still readable");
+        }
+        // A step that names none, or a requester from before #2300, changes nothing there.
+        let why = plain.check_write(".proofkin/plan-conventions.md");
+        assert!(why.is_some_and(|why| why.contains("names the file")));
+        let w = plain.with_changes(&[".proofkin/x.pem".to_owned()]);
+        let why = w.check_write(".proofkin/x.pem").unwrap_or_default();
+        assert!(why.ends_with("may contain credentials"), "{why}");
+    }
+
+    /// #2300: the plan check's rule for a file a step asks to change, wherever the step runs: a
+    /// file in `.proofkin/` its task may change (its step names it), as any other file of its
+    /// repository; a credential file, tool configuration that could run code, or a path out of
+    /// its repository it may not, for the reason its task would be given.
+    #[test]
+    fn the_plan_check_learns_whether_a_task_may_change_a_file_its_step_names() {
+        for path in [
+            ".proofkin/plan-conventions.md",
+            r".proofkin\skills\x.md",
+            "./.proofkin/skills/new.md",
+            "docs/../README.md",
+        ] {
+            assert_eq!(change_refusal(path), None, "{path}");
+        }
+        for (path, why) in [
+            (".proofkin/x.pem", "may contain credentials"),
+            (r".proofkin\.env", "may contain credentials"),
+            (".proofkin/skills/id_rsa", "may contain credentials"),
+            (".git/hooks/pre-commit", "could run code"),
+            (r".vscode\tasks.json", "could run code"),
+            (
+                "../app/.proofkin/plan-conventions.md",
+                "outside the workspace",
+            ),
+            (
+                "/home/me/.proofkin/profiles/me/profile.json",
+                "outside the workspace",
+            ),
+            (
+                r"C:\Users\me\.proofkin\profile.json",
+                "outside the workspace",
+            ),
+            (
+                "~/.proofkin/profiles/me/profile.json",
+                "outside the workspace",
+            ),
+        ] {
+            let reason = change_refusal(path).unwrap_or_default();
+            assert!(
+                reason.starts_with(path) && reason.contains(why),
+                "{path}: {reason}"
+            );
+        }
+        let (_ws, _outside, w) = setup();
+        for path in [".proofkin/x.pem", ".git/hooks/pre-commit"] {
+            assert_eq!(change_refusal(path), w.check_write(path), "{path}");
+        }
     }
 }
