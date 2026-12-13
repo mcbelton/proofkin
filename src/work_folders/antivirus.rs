@@ -536,13 +536,16 @@ fn folders_of(root: &Path, name: &str) -> Vec<PathBuf> {
 }
 
 /// Whether `dir` is `folder` or in it, as this machine compares paths (in any case on
-/// Windows).
+/// Windows), with links and short names followed as far as each exists.
 fn holds(folder: &Path, dir: &Path) -> bool {
     comparable(dir).starts_with(comparable(folder))
 }
 
 fn comparable(path: &Path) -> PathBuf {
     let path = super::plain(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    // A shared folder's path is kept canonical: a check in it named through a link or a short
+    // name (`C:\Users\RUNNER~1` for `C:\Users\runneradmin`) is still in it.
+    let path = super::locate(&SystemFacts, &path).path;
     match cfg!(windows) {
         true => PathBuf::from(path.to_string_lossy().to_lowercase()),
         false => path,
