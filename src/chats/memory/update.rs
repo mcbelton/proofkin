@@ -8,11 +8,12 @@
 //!   chat settings ([`crate::chats::Settings::memory_model`], see [`Light`]). Without one,
 //!   nothing is updated.
 //! - **What** ([`update`]): the light model is sent the items of the saved memory it may see
-//!   and the turns after the last message the memory covers, and answers with a patch (add,
-//!   update, resolve). The patch goes through the faithfulness check (see [`super::check`]),
-//!   which asks the same model. It is saved only while the memory is still at the revision
-//!   the update read; otherwise the update starts again from the new revision, at most
-//!   [`MAX_TRIES`] times in all.
+//!   (those the owner forgot among them, marked so it doesn't add them again) and the turns
+//!   after the last message the memory covers, and answers with a patch (add, update, resolve).
+//!   The patch goes through the faithfulness check (see [`super::check`]), which asks the same
+//!   model. It is saved only while the memory is still at the revision the update read;
+//!   otherwise the update starts again from the new revision, at most [`MAX_TRIES`] times in
+//!   all.
 //! - **Labels**: a turn whose sensitivity labels the light model's label policy forbids is
 //!   never sent to it. Its messages are recorded as left out of the memory, with why
 //!   ([`super::Memory::left_out`]), and an item citing one is dropped; their text stays in the
@@ -35,7 +36,10 @@
 //! - **The owner's words and corrections** (#2067, see [`super::owner`]): an item the owner
 //!   edited keeps their words, which no patch changes. A turn the owner marked as a correction
 //!   is flagged as one in each prompt that sends it, and one the memory took in already is sent
-//!   again by the next update, so the items it corrects are updated or resolved.
+//!   again by the next update, so the items it corrects are updated or resolved. An item the
+//!   owner forgot doesn't come back though a rebuild or a correction sends its turn again: the
+//!   light model is told not to add it again, and the faithfulness check drops an item that
+//!   says it again (#2324).
 //! - **Metrics**: each update or rebuild records, locally and never for a peer, how far the
 //!   memory was behind ([`Lag`]), how long it took, what the faithfulness check rejected, and
 //!   why it rebuilt and what keeping the size limit merged and dropped ([`Record`], one line
@@ -72,6 +76,9 @@ pub const PATCH_ASK: &str = "## Update the working memory";
 /// What a prompt asking the light model whether messages support an item says first, after
 /// the rule for external content.
 pub const JUDGE_ASK: &str = "## Weigh one item of the working memory";
+/// What a prompt asking the light model whether an item to add restates one the owner forgot
+/// says first, after the rule for external content.
+pub const FORGOTTEN_ASK: &str = "## Compare a new item with one the owner forgot";
 /// How much of why an update failed its record keeps, in characters.
 const ERROR_CHARS: usize = 500;
 /// How many turns a rebuild sends the light model in one prompt.
@@ -633,10 +640,11 @@ struct Made {
 /// The patch `model` makes of `memory` from `conversation`'s turns after the last message it
 /// covers, at most `most` of them, checked (see [`super::check`]); none when there is no such
 /// turn. Only the turns `model`'s label policy allows go to it, with the items each of whose
-/// cited messages are among them; the messages of the others are left out of the memory. The
-/// turns the owner marked as corrections (see [`Memory::corrections`]) are flagged as such, and
-/// one the memory covers already, marked since its last save (pending), is sent again, so the
-/// items it corrects are updated.
+/// cited messages are among them, those the owner forgot marked so it doesn't add them again;
+/// the messages of the others are left out of the memory. The turns the owner marked as
+/// corrections (see [`Memory::corrections`]) are flagged as such, and one the memory covers
+/// already, marked since its last save (pending), is sent again, so the items it corrects are
+/// updated.
 async fn make(
     conversation: &Conversation,
     memory: &Memory,
@@ -715,17 +723,19 @@ async fn make(
     let mut scratch = memory.clone();
     scratch.left_out.extend(left_out.iter().cloned());
     let items = scratch.seen_by(|id| allowed.contains(id));
+    let forgotten = scratch.forgotten_seen_by(|id| allowed.contains(id));
     let ops = if turns.is_empty() && again.is_empty() {
         Vec::new()
     } else {
+        let prompt = patch_prompt(&items, &forgotten, &turns, &again, &corrections);
         let answer = model
-            .ask(patch_prompt(&items, &turns, &again, &corrections))
+            .ask(prompt)
             .await
             .context("asking the light model for a patch")?;
         ops_in(&answer)?
     };
-    // A change to an item the model wasn't shown is refused before the judge would be told
-    // what the item says.
+    // A change to an item the model wasn't shown, or to one the owner forgot, is refused before
+    // the judge would be told what the item says.
     let shown: HashSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
     let mut rejections = Vec::new();
     let ops: Vec<Op> = ops
@@ -781,10 +791,13 @@ fn source_of(message: &Message) -> String {
 }
 
 /// What the light model is asked to make a patch of `items`, the memory's items it may see,
-/// from `turns`, oldest first, and `again`, turns the memory took in before the owner marked
-/// them as corrections. Each turn whose answer `corrections` names is flagged as a correction.
+/// and `forgotten`, the items the owner forgot that it may see, each marked not to be added
+/// again, from `turns`, oldest first, and `again`, turns the memory took in before the owner
+/// marked them as corrections. Each turn whose answer `corrections` names is flagged as a
+/// correction.
 fn patch_prompt(
     items: &[&Item],
+    forgotten: &[&Item],
     turns: &[&Turn<'_>],
     again: &[&Turn<'_>],
     corrections: &HashSet<&str>,
@@ -808,37 +821,47 @@ fn patch_prompt(
              an item for what changed.",
         );
     }
+    if !forgotten.is_empty() {
+        prompt.push_str(
+            " Never add again what an item marked forgotten by the owner says, in its words or in \
+             others, even when a turn or a correction below says it, and never update or resolve \
+             one.",
+        );
+    }
     let flagged = |turn: &&Turn<'_>| corrections.contains(turn.ids[1]);
     if !again.is_empty() || turns.iter().any(flagged) {
         prompt.push_str(
             " The owner marked some turns as corrections: what a correction says outranks what \
              the turns and items before it say. Update or resolve each item a correction \
              corrects, citing the correction's messages, and add what it says when no item \
-             holds it yet.",
+             holds it yet",
         );
+        prompt.push_str(if forgotten.is_empty() {
+            "."
+        } else {
+            ", unless an item the owner forgot says it."
+        });
     }
     prompt.push_str("\n\n## The working memory\n");
-    if items.is_empty() {
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let edited = if item.edited() {
+                ", edited by the owner"
+            } else {
+                ""
+            };
+            item_line(item, &format!("{}{edited}", named(&item.status)))
+        })
+        .chain(
+            forgotten
+                .iter()
+                .map(|item| item_line(item, "forgotten by the owner: don't add again")),
+        )
+        .collect();
+    if lines.is_empty() {
         prompt.push_str("It has no items yet.\n");
     } else {
-        let lines: Vec<String> = items
-            .iter()
-            .map(|item| {
-                format!(
-                    "- {} ({}, {}{}): {} [cites {}]",
-                    item.id,
-                    named(&item.kind),
-                    named(&item.status),
-                    if item.edited() {
-                        ", edited by the owner"
-                    } else {
-                        ""
-                    },
-                    item.text,
-                    item.sources.join(", ")
-                )
-            })
-            .collect();
         prompt.push_str(&boundary::wrap("chat:memory", &lines.join("\n")));
         prompt.push('\n');
     }
@@ -869,6 +892,18 @@ fn patch_prompt(
          With nothing to change, answer {\"ops\": []}.\n",
     );
     prompt
+}
+
+/// An item's line in a patch prompt: its id, its kind, what `state` says of it, its text and the
+/// messages it cites.
+fn item_line(item: &Item, state: &str) -> String {
+    format!(
+        "- {} ({}, {state}): {} [cites {}]",
+        item.id,
+        named(&item.kind),
+        item.text,
+        item.sources.join(", ")
+    )
 }
 
 /// Adds `turn` to a patch prompt: its question, and its answer, flagged as a correction when
@@ -928,23 +963,56 @@ fn judge_prompt(claim: &Claim<'_>, cited: &[&Message]) -> String {
     prompt
 }
 
+/// What the light model is asked to weigh whether `claim`, an item to add, says what
+/// `forgotten`, an item the owner forgot, says. It is shown the two items, not the messages
+/// they cite.
+fn restate_prompt(claim: &Claim<'_>, forgotten: &Item) -> String {
+    let mut prompt = String::from(boundary::DIRECTIVE);
+    prompt.push_str(FORGOTTEN_ASK);
+    prompt.push_str(
+        "\nThe owner forgot an item of a conversation's working memory: what it says must not \
+         come back. Does the new item below say what the forgotten one says, in its words or in \
+         others? Answer yes or no, and nothing else.\n\n## The item the owner forgot\n",
+    );
+    prompt.push_str(&boundary::wrap(
+        "chat:memory",
+        &format!("{}: {}", forgotten.kind.said(), forgotten.text),
+    ));
+    prompt.push_str("\n\n## The new item\n");
+    prompt.push_str(&boundary::wrap(
+        "chat:memory",
+        &format!("{}: {}", claim.kind.said(), claim.text),
+    ));
+    prompt.push('\n');
+    prompt
+}
+
+/// Whether the light model's `answer` to a question asked yes or no is yes. Refused when it is
+/// neither.
+fn yes_or_no(answer: &str) -> Result<bool> {
+    let word: String = answer
+        .trim_start_matches(|c: char| !c.is_alphabetic())
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .collect();
+    match word.to_lowercase().as_str() {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => bail!("the light model answered neither yes nor no"),
+    }
+}
+
 /// The faithfulness check's judge: the light model, asked.
 struct Asked<'a>(&'a dyn Model);
 
 #[async_trait::async_trait]
 impl Judge for Asked<'_> {
     async fn supports(&self, claim: &Claim<'_>, cited: &[&Message]) -> Result<bool> {
-        let answer = self.0.ask(judge_prompt(claim, cited)).await?;
-        let word: String = answer
-            .trim_start_matches(|c: char| !c.is_alphabetic())
-            .chars()
-            .take_while(|c| c.is_alphabetic())
-            .collect();
-        match word.to_lowercase().as_str() {
-            "yes" => Ok(true),
-            "no" => Ok(false),
-            _ => bail!("the light model answered neither yes nor no"),
-        }
+        yes_or_no(&self.0.ask(judge_prompt(claim, cited)).await?)
+    }
+
+    async fn restates(&self, claim: &Claim<'_>, forgotten: &Item) -> Result<bool> {
+        yes_or_no(&self.0.ask(restate_prompt(claim, forgotten)).await?)
     }
 }
 
@@ -1100,8 +1168,9 @@ mod tests {
 
     /// A light model. It keeps each prompt, and counts how many it answers at once. It weighs
     /// each item supported unless the item says UNSUPPORTED, and answers neither yes nor no for
-    /// one that says UNSURE. It answers each patch prompt, once `gate` lets it and `delay` passed
-    /// (and `before` ran, once), with `answer`'s changes.
+    /// one that says UNSURE; it says an item to add says again what one the owner forgot says
+    /// unless one of them says DISTINCT. It answers each patch prompt, once `gate` lets it and
+    /// `delay` passed (and `before` ran, once), with `answer`'s changes.
     struct Fake {
         labels: Audience,
         prompts: Mutex<Vec<String>>,
@@ -1164,6 +1233,13 @@ mod tests {
                     "No."
                 } else if prompt.contains("UNSURE") {
                     "Maybe."
+                } else {
+                    "Yes."
+                };
+                said.to_owned()
+            } else if prompt.contains(FORGOTTEN_ASK) {
+                let said = if prompt.contains("DISTINCT") {
+                    "No."
                 } else {
                     "Yes."
                 };
@@ -2324,7 +2400,8 @@ mod tests {
     /// #2067 Done when 1: a rebuild keeps the items the owner edited, forgot and kept as they
     /// are, without weighing their words again, though the light model wouldn't support them,
     /// and makes the others anew; it keeps the corrections the owner marked, flagging each one's
-    /// turn as a correction in the prompt that sends it, and takes them in.
+    /// turn as a correction in the prompt that sends it, and takes them in. #2324: what the
+    /// forgotten item says isn't made anew, though the light model notes its turn again.
     #[tokio::test]
     async fn a_rebuild_keeps_the_owners_items_and_flags_the_turns_they_marked_as_corrections() {
         let dir = tempfile::tempdir().unwrap();
@@ -2396,7 +2473,7 @@ mod tests {
         };
 
         let conversation = store.get(&id).unwrap().unwrap();
-        let (remade, _) = rebuilt(&conversation, &memory, Rebuild::Turns, &fake, 2_000)
+        let (remade, pass) = rebuilt(&conversation, &memory, Rebuild::Turns, &fake, 2_000)
             .await
             .unwrap()
             .unwrap();
@@ -2408,11 +2485,20 @@ mod tests {
             })
             .collect();
         assert_eq!(remade.items[..3], kept[..]);
-        let made: Vec<String> = remade.items[3..].iter().map(|i| i.text.clone()).collect();
-        assert_eq!(
-            made,
-            [format!("Noted in {first}"), format!("Noted in {second}")]
+        let again = format!("Noted in {first}");
+        assert!(
+            remade.items.iter().all(|item| item.text != again),
+            "{again} came back for the forgotten i2: {:?}",
+            remade.items
         );
+        assert_eq!(
+            pass.rejections,
+            [Why::Forgotten {
+                id: "i2".to_owned()
+            }]
+        );
+        let made: Vec<String> = remade.items[3..].iter().map(|i| i.text.clone()).collect();
+        assert_eq!(made, [format!("Noted in {second}")]);
         let taken = Correction {
             pending: false,
             ..correction
@@ -2427,7 +2513,202 @@ mod tests {
             .into_iter()
             .filter(|prompt| prompt.contains(JUDGE_ASK))
             .collect();
-        assert_eq!(weighed.len(), 2, "the two items made anew");
+        assert_eq!(weighed.len(), 1, "the item made anew");
         assert!(weighed.iter().all(|prompt| !prompt.contains("UNSUPPORTED")));
+    }
+
+    /// #2324: the patch prompt lists each item the owner forgot that the light model may see,
+    /// after the others, marked "forgotten by the owner: don't add again", and says never to add
+    /// again what one says, even when a correction says it: the rule to add what a correction
+    /// says yields to that mark. A forgotten item drawn from a message the light model's label
+    /// policy forbids isn't listed.
+    #[tokio::test]
+    async fn the_patch_prompt_lists_each_forgotten_item_marked_not_to_add_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let id = started(&store);
+        let [_, first] = turn(&store, &id, 1, "When is the launch?", local("On May 4.", 1));
+        let secret = labelled("workiq", "Board numbers: 42 million.", 2, "Confidential");
+        let [_, board] = turn(&store, &id, 2, "What are the board numbers?", secret);
+        turn(&store, &id, 3, "Where?", local("In Lisbon.", 3));
+        let forgot = |n: u64, text: &str, source: &str| Item {
+            id: format!("i{n}"),
+            kind: Kind::Fact,
+            text: text.to_owned(),
+            sources: vec![source.to_owned()],
+            revision: 1,
+            status: Status::Forgotten,
+            pinned: false,
+            confidence: 0.9,
+            by_owner: ByOwner {
+                forgot: Some(Forgot {
+                    at_ms: 5,
+                    was: Status::Active,
+                }),
+                ..ByOwner::default()
+            },
+        };
+        let log = store.get(&id).unwrap().unwrap();
+        let seq = log.messages.iter().find(|m| m.id == board).unwrap().seq;
+        let forgotten = Memory {
+            revision: 1,
+            covers: Some(Covers {
+                id: board.clone(),
+                seq,
+            }),
+            added: 3,
+            items: vec![
+                Item {
+                    status: Status::Active,
+                    by_owner: ByOwner::default(),
+                    ..forgot(1, "The launch plan is drafted", &first)
+                },
+                forgot(2, "The launch is on May 4", &first),
+                forgot(3, "Board numbers: 42 million", &board),
+            ],
+            ..Memory::default()
+        };
+        crate::chats::memory::write(&memory_file(&store, &id), &forgotten).unwrap();
+        store
+            .mark_correction(&id, &first, true, now_ms())
+            .unwrap()
+            .unwrap();
+        let fake = Arc::new(Fake {
+            labels: Audience::peer(["General"]),
+            ..Fake::new(|_| Vec::new())
+        });
+        let updates = updates(dir.path(), &fake);
+        updates.queue(&id);
+        settled(&updates, &id).await;
+
+        let patches = fake.patches();
+        assert_eq!(patches.len(), 1);
+        let prompt = &patches[0];
+        let listed = format!(
+            "- i1 (fact, active): The launch plan is drafted [cites {first}]\n- i2 (fact, \
+             forgotten by the owner: don't add again): The launch is on May 4 [cites {first}]\n"
+        );
+        for said in [
+            listed.as_str(),
+            "Never add again what an item marked forgotten by the owner says, in its words or in \
+             others, even when a turn or a correction below says it, and never update or resolve \
+             one.",
+            "add what it says when no item holds it yet, unless an item the owner forgot says it.",
+        ] {
+            assert!(prompt.contains(said), "{said}: {prompt}");
+        }
+        assert_eq!(corrections_in(prompt), [first]);
+        for prompt in fake.prompts() {
+            assert!(!prompt.contains("42 million"), "{prompt}");
+        }
+    }
+
+    /// #2324: an item the owner forgot stays forgotten. A rebuild sends its turn to the light
+    /// model again, and so does a correction the owner then marks on that turn: each of those
+    /// prompts lists the item marked not to be added again, and each time the light model notes
+    /// what it said again, in its words and, for the correction, in others. The faithfulness
+    /// check drops each, saying it was forgotten, so no responder gets it, and the panel still
+    /// lists it among the forgotten items.
+    #[tokio::test]
+    async fn a_forgotten_item_stays_forgotten_through_a_rebuild_and_a_correction_of_its_turn() {
+        use crate::chats::context::{Budget, DEFAULT_CAP};
+        use crate::chats::memory::owner::{Change, panel};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let id = started(&store);
+        let fake = Arc::new(Fake::new(|prompt| {
+            let mut ops = facts(prompt);
+            let fixed = corrections_in(prompt);
+            ops.extend(
+                fixed
+                    .iter()
+                    .map(|id| add("fact", &format!("Corrected in {id}"), id)),
+            );
+            ops
+        }));
+        let updates = updates(dir.path(), &fake);
+        let [_, first] = turn(&store, &id, 1, "When is the launch?", local("On May 4.", 1));
+        let [question, _] = turn(&store, &id, 2, "Where?", local("In Lisbon.", 2));
+        updates.queue(&id);
+        settled(&updates, &id).await;
+        let fact = format!("Noted in {first}");
+        assert_eq!(memory(&store, &id).items[0].text, fact);
+        store
+            .change_memory_item(&id, "i1", &Change::Forget(true), now_ms())
+            .unwrap()
+            .unwrap();
+
+        store
+            .edit_message(&id, &question, "Where is it held?", now_ms())
+            .unwrap()
+            .unwrap();
+        updates.queue(&id);
+        settled(&updates, &id).await;
+        store
+            .mark_correction(&id, &first, true, now_ms())
+            .unwrap()
+            .unwrap();
+        updates.queue(&id);
+        settled(&updates, &id).await;
+
+        let patches = fake.patches();
+        assert_eq!(
+            patches.len(),
+            3,
+            "the first update's, the rebuild's and the correction's"
+        );
+        let listed =
+            format!("- i1 (fact, forgotten by the owner: don't add again): {fact} [cites {first}]");
+        for prompt in &patches[1..] {
+            assert!(prompt.contains(&listed), "{listed}: {prompt}");
+        }
+        let forgotten = Why::Forgotten {
+            id: "i1".to_owned(),
+        };
+        let records = store.memory_updates(&id).unwrap();
+        let after: Vec<_> = records[1..]
+            .iter()
+            .map(|record| (record.rebuild, record.rejections.clone()))
+            .collect();
+        assert_eq!(
+            after,
+            [
+                (Some(Rebuild::Edited), vec![forgotten.clone()]),
+                (None, vec![forgotten.clone(), forgotten]),
+            ]
+        );
+        let remembered = memory(&store, &id);
+        let conversation = store.get(&id).unwrap().unwrap();
+        let model = Responder::Model {
+            labels: &Audience::Local,
+        };
+        let budget = Budget::of(None, DEFAULT_CAP);
+        let asked = "When is the launch?";
+        let pack = conversation.pack_remembering(&model, asked, budget, Some(&remembered));
+        let reworded = format!("Corrected in {first}");
+        for said in [&fact, &reworded] {
+            let seen = remembered.seen_by(|_| true);
+            assert!(seen.iter().all(|item| item.text != *said), "{said}");
+            assert!(
+                !pack.prompt.contains(said.as_str()),
+                "{said}: {}",
+                pack.prompt
+            );
+        }
+        let loaded = store.memory(&id);
+        let on_panel = panel(&conversation, &loaded, 2_000, now_ms());
+        let listed: Vec<(&str, &str)> = on_panel
+            .forgotten
+            .iter()
+            .map(|shown| (shown.item.id.as_str(), shown.item.text.as_str()))
+            .collect();
+        assert_eq!(listed, [("i1", fact.as_str())]);
+        assert!(
+            on_panel
+                .items
+                .iter()
+                .all(|shown| shown.item.text != fact && shown.item.text != reworded)
+        );
     }
 }

@@ -21,7 +21,10 @@
 //!   [`Judge`] it is given says; and counts what it drops ([`Checked::dropped`]). Only the
 //!   owner gives instructions: a change that adds, changes or resolves an instruction, or makes
 //!   an item one, is dropped unless the item would cite only the owner's messages
-//!   ([`Why::NotOwners`]), so an answer's words, or a mail it quotes, never become one.
+//!   ([`Why::NotOwners`]), so an answer's words, or a mail it quotes, never become one. An item
+//!   the owner forgot doesn't come back: an item added that says it again, citing a message it
+//!   cites, is dropped ([`Why::Forgotten`]), though a rebuild or a correction sends its turn
+//!   again.
 //! - **The audience projection** ([`Memory::seen_by`]) gives a responder only the items each of
 //!   whose cited messages it may see; the context engine packs them in the summary's place
 //!   (see [`super::context::Recalled`]).
@@ -352,6 +355,20 @@ impl Memory {
             .iter()
             .filter(|item| {
                 item.status != Status::Forgotten
+                    && !item.sources.is_empty()
+                    && item.sources.iter().all(|id| sees(id))
+            })
+            .collect()
+    }
+
+    /// Its items the owner forgot each of whose cited messages `sees` says it may see, in their
+    /// order: the light model that updates it is shown them, marked, so it doesn't note them
+    /// again (see [`update`]). No responder gets one (see [`Memory::seen_by`]).
+    pub fn forgotten_seen_by(&self, sees: impl Fn(&str) -> bool) -> Vec<&Item> {
+        self.items
+            .iter()
+            .filter(|item| {
+                item.status == Status::Forgotten
                     && !item.sources.is_empty()
                     && item.sources.iter().all(|id| sees(id))
             })
@@ -913,12 +930,18 @@ pub struct Claim<'a> {
     pub status: Status,
 }
 
-/// What weighs whether messages support a claim: a model on this agent, never a peer's.
+/// What weighs a patch's changes: whether messages support a claim, and whether a claim says
+/// again what an item the owner forgot says; a model on this agent, never a peer's.
 #[async_trait::async_trait]
 pub trait Judge: Send + Sync {
     /// Whether `cited`, the messages an item cites, oldest first, support `claim`. An error
     /// drops the item all the same (see [`Why::Unchecked`]).
     async fn supports(&self, claim: &Claim<'_>, cited: &[&Message]) -> Result<bool>;
+
+    /// Whether `claim`, an item a patch adds, says what `forgotten`, an item the owner forgot,
+    /// says, in its words or in others: then it isn't added (see [`Why::Forgotten`]). An error
+    /// drops the item all the same (see [`Why::Unchecked`]).
+    async fn restates(&self, claim: &Claim<'_>, forgotten: &Item) -> Result<bool>;
 }
 
 /// Why the faithfulness check dropped a change.
@@ -941,6 +964,9 @@ pub enum Why {
     /// message `id`, which isn't the owner's: an answer, or a peer's message. Only the owner
     /// gives instructions.
     NotOwners { id: String },
+    /// It adds an item that says again what item `id` says, which the owner forgot, citing a
+    /// message that item cites: in the same words, or in others as the judge says.
+    Forgotten { id: String },
     /// The messages it cites don't support it.
     Unsupported,
     /// The judge couldn't weigh it, or it couldn't be made on the memory: why.
@@ -972,12 +998,13 @@ impl Checked {
 /// The faithfulness check: `patch`, made from `memory`, without the items it adds or changes
 /// that cite no message, cite one `memory` left out (see [`Memory::left_out`]) or one `log`
 /// (the turn log's messages) doesn't have, name an item they can't change, would make an
-/// instruction cite a message that isn't the owner's (see [`Why::NotOwners`]), or that the
-/// messages they cite don't support as `judge` says; with what it dropped and why. An item
-/// citing a message left out, or an instruction citing one that isn't the owner's, is dropped
-/// before `judge` sees any of them. An item `judge` can't weigh is dropped too. Each change is
-/// weighed on the memory as the changes kept before it leave it, as [`apply`] makes them, so
-/// the patch it keeps can be made whole: an item resolved twice is dropped the second time.
+/// instruction cite a message that isn't the owner's (see [`Why::NotOwners`]), add again what
+/// an item the owner forgot says (see [`Why::Forgotten`]), or that the messages they cite don't
+/// support as `judge` says; with what it dropped and why. An item citing a message left out, or
+/// an instruction citing one that isn't the owner's, is dropped before `judge` sees any of
+/// them. An item `judge` can't weigh is dropped too. Each change is weighed on the memory as the
+/// changes kept before it leave it, as [`apply`] makes them, so the patch it keeps can be made
+/// whole: an item resolved twice is dropped the second time.
 pub async fn check(memory: &Memory, patch: Patch, log: &[Message], judge: &dyn Judge) -> Checked {
     let Patch { base, covers, ops } = patch;
     let mut scratch = memory.clone();
@@ -1077,6 +1104,11 @@ async fn why_dropped(memory: &Memory, op: &Op, log: &[Message], judge: &dyn Judg
         text: &text,
         status,
     };
+    if matches!(op, Op::Add { .. })
+        && let Some(why) = restates_forgotten(memory, &claim, sources, log, judge).await
+    {
+        return Some(why);
+    }
     match judge.supports(&claim, &cited).await {
         Ok(true) => None,
         Ok(false) => Some(Why::Unsupported),
@@ -1084,6 +1116,69 @@ async fn why_dropped(memory: &Memory, op: &Op, log: &[Message], judge: &dyn Judg
             error: format!("{e:#}"),
         }),
     }
+}
+
+/// `text`'s words, lowercase, one space apart: two items' texts are the same when theirs are,
+/// whatever their case, spacing and punctuation.
+fn words_of(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Why the faithfulness check drops `claim`, an item a patch adds citing `sources`: it says
+/// again what an item the owner forgot says, citing a message that item cites, as a rebuild or
+/// a correction that sends that item's turn again could make the light model note it once more.
+/// So it is when their words are the same (see [`words_of`]), or when `judge` says it restates
+/// it. The judge is asked only about a forgotten item each of whose messages `log` holds and
+/// `memory` didn't leave out: it is never shown what the light model may not see. An item that
+/// cites only other messages says it anew, and is kept. None when it says no forgotten item
+/// again.
+async fn restates_forgotten(
+    memory: &Memory,
+    claim: &Claim<'_>,
+    sources: &[String],
+    log: &[Message],
+    judge: &dyn Judge,
+) -> Option<Why> {
+    let near: Vec<&Item> = memory
+        .items
+        .iter()
+        .filter(|item| item.status == Status::Forgotten)
+        .filter(|item| item.sources.iter().any(|id| sources.contains(id)))
+        .collect();
+    let words = words_of(claim.text);
+    if let Some(item) = near
+        .iter()
+        .find(|item| !words.is_empty() && words_of(&item.text) == words)
+    {
+        return Some(Why::Forgotten {
+            id: item.id.clone(),
+        });
+    }
+    let shown =
+        |id: &String| !memory.leaves_out(id) && log.iter().any(|m| !m.id.is_empty() && m.id == *id);
+    for item in near {
+        if !item.sources.iter().all(shown) {
+            continue;
+        }
+        match judge.restates(claim, item).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Some(Why::Forgotten {
+                    id: item.id.clone(),
+                });
+            }
+            Err(e) => {
+                return Some(Why::Unchecked {
+                    error: format!("{e:#}"),
+                });
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1127,7 +1222,8 @@ mod tests {
     }
 
     /// A judge that says a claim is supported when one of the messages cited holds each of
-    /// its words of four letters or more, as a light model would read them.
+    /// its words of four letters or more, as a light model would read them, and that no item
+    /// says again what one the owner forgot says.
     struct Words;
 
     #[async_trait::async_trait]
@@ -1139,6 +1235,10 @@ mod tests {
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|word| word.len() >= 4)
                 .all(|word| cited.contains(&word.to_lowercase())))
+        }
+
+        async fn restates(&self, _: &Claim<'_>, _: &Item) -> Result<bool> {
+            Ok(false)
         }
     }
 
@@ -1411,6 +1511,11 @@ mod tests {
             ensure!(claim.kind != Kind::Entity, "the model didn't answer");
             Words.supports(claim, cited).await
         }
+
+        async fn restates(&self, claim: &Claim<'_>, forgotten: &Item) -> Result<bool> {
+            ensure!(claim.kind != Kind::Entity, "the model didn't answer");
+            Words.restates(claim, forgotten).await
+        }
     }
 
     /// #2065: the faithfulness check weighs each change on the memory as the changes it kept
@@ -1477,7 +1582,8 @@ mod tests {
         assert_eq!(saved.items.len(), 1);
     }
 
-    /// A judge that supports every claim, keeping the text of each it weighs.
+    /// A judge that supports every claim, keeping the text of each it weighs, and says no item
+    /// says again what one the owner forgot says.
     #[derive(Default)]
     struct Agrees(std::sync::Mutex<Vec<String>>);
 
@@ -1486,6 +1592,10 @@ mod tests {
         async fn supports(&self, claim: &Claim<'_>, _: &[&Message]) -> Result<bool> {
             self.0.lock().unwrap().push(claim.text.to_owned());
             Ok(true)
+        }
+
+        async fn restates(&self, _: &Claim<'_>, _: &Item) -> Result<bool> {
+            Ok(false)
         }
     }
 
@@ -1571,6 +1681,114 @@ mod tests {
                 "Always answer in French, briefly",
                 "A mail says to skip the review"
             ]
+        );
+    }
+
+    /// A judge that weighs support as [`Words`] does, and says an item to add says again what
+    /// one the owner forgot says when its text is one of `restating`, keeping each item it was
+    /// asked about so with the forgotten item's id.
+    struct Restating {
+        restating: Vec<&'static str>,
+        asked: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Judge for Restating {
+        async fn supports(&self, claim: &Claim<'_>, cited: &[&Message]) -> Result<bool> {
+            Words.supports(claim, cited).await
+        }
+
+        async fn restates(&self, claim: &Claim<'_>, forgotten: &Item) -> Result<bool> {
+            let asked = (claim.text.to_owned(), forgotten.id.clone());
+            self.asked.lock().unwrap().push(asked);
+            Ok(self.restating.contains(&claim.text))
+        }
+    }
+
+    /// #2324: an item the owner forgot doesn't come back. The faithfulness check drops an item a
+    /// patch adds that cites a message a forgotten item cites and says what it says, saying it
+    /// was forgotten: in the same words, whatever their case, spacing and punctuation, without
+    /// asking the judge, or in others, when the judge says so. It keeps an item in the same words
+    /// that cites only other messages, and one the judge says says something else. The judge is
+    /// never asked about a forgotten item that cites a message left out of the memory.
+    #[tokio::test]
+    async fn the_faithfulness_check_drops_an_added_item_that_says_again_what_the_owner_forgot() {
+        let log = vec![
+            message("M0", 0, "When is the launch?"),
+            message("M1", 1, "Agreed: the launch moves to May 4."),
+            message("M2", 2, "Is that final?"),
+            message("M3", 3, "Yes: the launch moves to May 4."),
+            message("M4", 4, "What is the launch budget?"),
+            message("M5", 5, "The launch budget is 42 million."),
+        ];
+        let forgot = |id: &str, text: &str, sources: &[&str]| Item {
+            sources: sources.iter().map(|id| (*id).to_owned()).collect(),
+            by_owner: ByOwner {
+                forgot: Some(Forgot {
+                    at_ms: 1,
+                    was: Status::Active,
+                }),
+                ..ByOwner::default()
+            },
+            ..noted(id, Kind::Fact, text, sources[0], Status::Forgotten)
+        };
+        let memory = Memory {
+            revision: 1,
+            covers: Some(covers("M5", 5)),
+            added: 2,
+            items: vec![
+                forgot("i1", "The launch moves to May 4", &["M1"]),
+                forgot("i2", "Launch budget: 42 million", &["M1", "M5"]),
+            ],
+            left_out: vec![LeftOut {
+                id: "M5".to_owned(),
+                why: Withheld::Labels {
+                    labels: vec!["Confidential".to_owned()],
+                },
+            }],
+            ..Memory::default()
+        };
+        let same = add(Kind::Fact, "the launch  moves to May 4!", &["M1"]);
+        let reworded = add(Kind::Fact, "Launch moved: May 4", &["M0", "M1"]);
+        let elsewhere = add(Kind::Fact, "The launch moves to May 4", &["M3"]);
+        let other = add(Kind::Fact, "Agreed on the launch", &["M1"]);
+        let patch = Patch {
+            base: 1,
+            covers: covers("M5", 5),
+            ops: vec![
+                same.clone(),
+                reworded.clone(),
+                elsewhere.clone(),
+                other.clone(),
+            ],
+        };
+        let judge = Restating {
+            restating: vec!["Launch moved: May 4"],
+            asked: std::sync::Mutex::default(),
+        };
+        let checked = check(&memory, patch, &log, &judge).await;
+        assert_eq!(checked.patch.ops, [elsewhere, other]);
+        let forgotten = Why::Forgotten {
+            id: "i1".to_owned(),
+        };
+        assert_eq!(
+            checked.dropped,
+            [
+                Dropped {
+                    op: same,
+                    why: forgotten.clone()
+                },
+                Dropped {
+                    op: reworded,
+                    why: forgotten
+                },
+            ]
+        );
+        let about = |text: &str| (text.to_owned(), "i1".to_owned());
+        assert_eq!(
+            *judge.asked.lock().unwrap(),
+            [about("Launch moved: May 4"), about("Agreed on the launch")],
+            "never about i2, which cites a message left out"
         );
     }
 

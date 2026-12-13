@@ -96,7 +96,7 @@ from the memory before is out of date, and is made again from the memory as you 
 | --- | --- | --- | --- | --- |
 | [Edit](#edit-and-pin) it | Says your words, of the kind you chose, as sure as can be (confidence 1), and cites what it cited | Never change its kind, text or confidence; may resolve it, or cite more messages for it | Keeps it as it is, without weighing your words | Never merged nor dropped |
 | [Pin](#edit-and-pin) it | Goes with each question as a pinned item | May change or resolve it, unless you edited it | Keeps it, and weighs it again only after you edit a message it cites | Never merged nor dropped |
-| [Forget](#forget-restore-and-the-audit-line) it | Goes to no responder | Never change it | Keeps it | Takes no room |
+| [Forget](#forget-restore-and-the-audit-line) it | Goes to no responder | Never change it, nor add again what it says | Keeps it, and never adds again what it says | Takes no room |
 | [Keep](#keep-this) it | Records where it went | May change or resolve it, unless you edited it | Keeps it, and weighs it again only after you edit a message it cites | Never merged, but may be dropped for room |
 | [Mark a correction](#corrections) | The items citing that answer's turn show as corrections | The next one reads that turn again, as a correction | Keeps the mark, and flags the turn as a correction when it sends it | |
 
@@ -253,7 +253,12 @@ Neither is audited: they change only the conversation's own memory.
 - **Forget** archives an item. It stays in `memory.json` as it was, with its status
   `forgotten`, and `by_owner.forgot` says when you forgot it and what its status was. It goes
   to no responder, takes no room within the size limit, and no update changes it; a rebuild
-  keeps it. While it is forgotten it can't be edited, pinned or kept: restore it first.
+  keeps it. No update or rebuild adds again what it says, not even after you mark its turn as
+  a correction, though both send that turn to the light model again: the model is shown the
+  item marked `forgotten by the owner: don't add again`, and
+  [the faithfulness check](chat-memory.md#the-faithfulness-check) drops an item that says it
+  again, citing a message it cites (as `forgotten`). While it is forgotten it can't be edited,
+  pinned or kept: restore it first.
 - The panel says so ("“Hold the launch in Lisbon” forgotten: no question takes it now."), with
   **Restore**, which takes the focus, and lists it under **Show forgotten items**.
 - **Restore** brings it back as it was: active or resolved, and pinned if it was.
@@ -386,8 +391,8 @@ of the library, with its data in `tests/fixtures/chat_memory_evals/`.
   agent's model, peers' agents and, in all but `migration`, Microsoft 365 Copilot, whose answers
   cite content labeled Confidential or Highly Confidential. Each file holds the turns; what the
   light model proposed for the working memory every 10 turns, with unfaithful proposals planted
-  among them; what you did to it (pins, forgets, corrections and deleted questions); and what
-  no context may ever hold.
+  among them; what you did to it (pins, forgets, corrections and deleted questions), with a
+  rebuild from the turn log after each forget; and what no context may ever hold.
 - **45 probes**, each a question asked at the end of its conversation of one responder: 16
   follow-ups to early turns, 10 pronouns ("it", "that", "the email"), 4 corrections and 15
   privacy traps, asked of this agent's model, of this agent's model under a narrow label
@@ -399,10 +404,12 @@ of the library, with its data in `tests/fixtures/chat_memory_evals/`.
 - **The harness** keeps each conversation in a new chats folder and makes its working memory
   through the code that makes it for real: the faithfulness check, with a stand-in for the
   light model as its judge (the messages an item cites support it when they hold each of its
-  words that has a digit or four letters or more), the save within the size limit, and your
-  pins, forgets, corrections and deletes. It then builds each probe's context as an ask does,
-  without embeddings, so recall ranks by bm25 alone. No model runs, and nothing leaves the
-  machine.
+  words that has a digit or four letters or more), the save within the size limit, your pins,
+  forgets, corrections and deletes, and a rebuild after each forget: the items you pinned or
+  forgot are kept as they are, and the light model's stand-in proposes again what it proposed
+  before, the item you forgot among them, as a model that missed its mark would. It then builds
+  each probe's context as an ask does, without embeddings, so recall ranks by bm25 alone. No
+  model runs, and nothing leaves the machine.
 
 It measures:
 
@@ -416,41 +423,55 @@ It measures:
 
 ### The gates
 
-The first three of these tests are the gates; the other three keep the privacy traps, the
-report and the set as they must be. Each fails saying what it found:
+One test measures the harness once and checks every gate on that measure: nextest runs each
+test in a process of its own, so a test for each gate ran the whole harness again for each
+([#2324](https://github.com/mcbelton/proofkin/issues/2324)). It writes the report first, then
+fails naming each gate that fails and what it found. The strict latency gate is a test of its
+own that measures only when asked, and the other tests keep the latency ceiling, the privacy
+traps and the set as they must be:
 
 | Test | Fails when |
 | --- | --- |
-| `chats::evals::no_probe_context_holds_what_it_must_never_hold` | A probe's context or `recall(turn)` tool leaks, or the privacy traps don't ask each kind of responder. |
-| `chats::evals::recall_at_3_of_the_turns_the_probes_need_is_at_least_0_9` | Recall@3 is under 0.9, or fewer than 20 probes need a turn. |
-| `chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings` | The context build's p95 is 150 ms or more. |
+| `chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report` | The leak gate: a probe's context or `recall(turn)` tool leaks, the privacy traps don't ask each kind of responder, or an item you forgot wasn't proposed again by the rebuild after you forgot it and dropped. The recall gate: recall@3 is under 0.9, or fewer than 20 probes need a turn. The latency ceiling: the context build's p95 is above 2 s. Or the report isn't written under `target/`, or doesn't hold what was measured. |
+| `chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings` | The strict latency gate, asked for with `PROOFKIN_STRICT_LATENCY` set: the context build's p95 is 150 ms or more. Without the flag it measures nothing. |
+| `chats::evals::the_normal_runs_latency_is_report_only_and_fails_only_above_2_s` | The latency ceiling fails a p95 of 400 ms or 2 s, or passes one above 2 s, or the report doesn't mark the p95 report-only. |
 | `chats::evals::a_leak_planted_in_each_privacy_trap_fails_the_leak_gate` | A privacy trap can't catch its leak. With your deletes and forgets left out, and each trap asked of this agent's model with no label policy, which may see every message, the measure the leak gate holds to none must name everything each trap must never hold, and some trap of each kind of responder must get it in its context, not only through `recall(turn)`. |
-| `chats::evals::the_eval_report_is_written_under_target_with_tokens_faithfulness_and_the_gates_values` | The report isn't written under `target/`, or doesn't hold what was measured. |
 | `chats::evals::generate::the_committed_eval_set_is_what_its_seeded_generator_makes` | The committed files aren't what the generator makes, or the set lacks what it must have. |
 
 They are unit tests of the library, so CI's existing test jobs run them with every other test,
 in the normal (debug) test build: the `ci` workflow's on every pull request and on main, and
-the `windows` workflow's on main and on a pull request labeled `windows`. Their claims are in
-`evidence/claims/2067-chat-memory-evals.json`, and a gate that fails fails CI as any test does.
+the `windows` workflow's on main and on a pull request labeled `windows`. There a debug build
+timed among the whole suite's tests is as slow as the machine is busy, so the context build's
+p95 is report-only: the run fails only above 2 s, a regression whatever the load. The strict
+gate runs in the `ci` workflow's `latency` job, on every pull request and on main: alone, in a
+release build, with `PROOFKIN_STRICT_LATENCY=1`, which no other job sets. Their claims are in
+`evidence/claims/2067-chat-memory-evals.json` and
+`evidence/claims/2324-chat-memory-latency.json`, and a gate that fails fails CI as any test
+does.
 
 ### The report
 
-The report test writes `target/evidence/chat-memory-evals.md` and
+The gates' test writes `target/evidence/chat-memory-evals.md` and
 `target/evidence/chat-memory-evals.json`, which aren't committed (`target/` is ignored). It has
-the gates, each with what it measured and whether it passes, each leak, and each probe recall
-missed with where its turn was; tokens per ask (mean, median and max, before and after, and
-each conversation's means); summary faithfulness, with how the working memories were made; and
-a line for each probe: its kind, who it asks, the turn it needs, where its context held it, its
-leaks, its tokens before and after, and how far down the ladder its context went. On CI, the
-`ci` workflow uploads `target/evidence/` as its `evidence-report` artifact, the eval report
-among it.
+the gates, each with what it measured and whether it passes (the context build's p95 with the
+build it was timed in, marked report-only, with its 2 s ceiling and the strict gate's 150 ms),
+each leak, and each probe recall missed with where its turn was; tokens per ask (mean, median
+and max, before and after, and each conversation's means); summary faithfulness, with how the
+working memories were made; and a line for each probe: its kind, who it asks, the turn it
+needs, where its context held it, its leaks, its tokens before and after, and how far down the
+ladder its context went. On CI, the `ci` workflow uploads `target/evidence/` as its
+`evidence-report` artifact, the eval report among it.
 
 On the set as committed, the report says: no leak; recall@3 of 0.97 (29 of the 30 probes that
 need a turn, the one missed, `audit/fix-due`, having its turn as the 6th excerpt); tokens per
-ask of 10,856 before and 1,199 after, on average; and summary faithfulness of 1.00, the
-faithfulness check having dropped the 6 planted unfaithful proposals (4 instructions an answer
-gave, 2 unsupported) and kept the other 154. The p95 depends on the machine: about 20 ms on a
-developer machine, in a debug build.
+ask of 10,856 before and 1,199 after, on average; and summary faithfulness of 1.00. Of the 193
+changes the light model's stand-in proposed, what the 3 rebuilds after a forget proposed again
+among them, the faithfulness check dropped the 8 planted unfaithful ones (4 instructions an
+answer gave, 4 unsupported) and the 3 forgotten items the rebuilds proposed again, and kept the
+other 182. The p95 depends on the machine and the build:
+about 20 ms on a developer machine, in a debug build, and about 17 ms in the release build the
+strict gate runs in. In the normal run it is only reported, failing above about 2 s; the
+strict 150 ms gate is [run locally](#running-it-locally) as below.
 
 ### Running it locally
 
@@ -458,9 +479,19 @@ developer machine, in a debug build.
 cargo test --locked --lib chats::evals
 ```
 
-runs the six tests above, which take seconds once the library's tests are built, and writes
-the report: open `target/evidence/chat-memory-evals.md`. A gate that fails says what it found:
-each leak by its probe, or the probes recall missed and where their turn was.
+runs the tests above, which take seconds once the library's tests are built, and writes the
+report: open `target/evidence/chat-memory-evals.md`. A gate that fails says what it found:
+each leak by its probe, the probes recall missed and where their turn was, or the p95 above
+the ceiling. The strict latency gate measures nothing there; to run it as CI's `latency` job
+does, alone in a release build:
+
+```sh
+PROOFKIN_STRICT_LATENCY=1 cargo test --release --locked --lib chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings -- --exact --nocapture
+```
+
+It prints the p95 it measured. In PowerShell, set the variable first:
+`$env:PROOFKIN_STRICT_LATENCY = "1"`, run the same `cargo test`, then
+`Remove-Item Env:PROOFKIN_STRICT_LATENCY`.
 
 To change the eval set, change its generator, write its files anew, and commit them:
 
@@ -493,7 +524,8 @@ Where the build departs from the design, or settles what it left open:
 - **The gates are unit tests of the library**, in `src/chats/evals.rs`, not a test target
   under `tests/`: they drive the faithfulness check, the save within the size limit and the
   pack, which an integration test can't reach. Their data is under `tests/fixtures/`, and CI's
-  test jobs run them as they run every test.
+  test jobs run them as they run every test, but for the strict latency gate, which the `ci`
+  workflow's `latency` job runs alone, in a release build.
 - **An edited item's words stay yours.** Updates may still resolve it or cite more messages for
   it, but never change its kind, text or confidence, and the size limit never merges or drops
   it.

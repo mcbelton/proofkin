@@ -10014,8 +10014,9 @@ ranking with bm25's. See [Recall](docs/chat-index.md#recall) and
   changes its words. **Pin** sends it with each question as a pinned item, to the responders
   that may see what it cites. An item you edited or pinned is never merged or dropped for room.
 - **Forget** archives an item: no question takes it, it takes no room, and no update changes
-  it, until **Restore** (on the line that says it was forgotten, or under **Show forgotten
-  items**) brings it back as it was. Forgetting and restoring each write an audit line, by ids.
+  it or notes it again (not a rebuild, nor a correction you mark on its turn), until
+  **Restore** (on the line that says it was forgotten, or under **Show forgotten items**)
+  brings it back as it was. Forgetting and restoring each write an audit line, by ids.
   Its words stay in `memory.json` until you delete a message it cites, or the conversation.
 - **Mark as correction**, under each answer while the panel shows, has the next update read
   that answer's turn again as a correction, so the light model updates or resolves the items
@@ -10030,8 +10031,9 @@ ranking with bm25's. See [Recall](docs/chat-index.md#recall) and
 - **Worth keeping**: a long conversation (20 turns or more, no answer coming in it) offers its
   corrections and procedures to keep. Offering them keeps nothing: you choose where each goes.
 - **The evals**: an eval set of long synthetic conversations holds what a question carries to
-  gates that run with every test run: no context leaks what it must never hold, recall@3 is at
-  least 0.9, and a context is built in under 150 ms at p95, without embeddings. See
+  gates: in every test run, no context leaks what it must never hold and recall@3 is at least
+  0.9; and a context is built in under 150 ms at p95, without embeddings, a gate CI runs on its
+  own in a release build. See
   [The eval set](docs/conversation-memory.md#the-eval-set), which says how to run it.
 
 **Microsoft 365 content stays on your agent.** A conversation holds Microsoft 365 content once

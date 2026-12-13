@@ -55,7 +55,9 @@ cites) or resolves them, and names the memory's revision it was made from and th
 it covers. It is saved only while the memory is still at that revision, and the save raises it;
 otherwise it is out of date, nothing is saved, and it is made again from the memory as it is.
 A patch isn't saved over a corrupt memory, which must be rebuilt first. No patch changes a
-forgotten item, nor the kind, text or confidence of one you edited.
+forgotten item or adds again what it says (see
+[the faithfulness check](#the-faithfulness-check)), nor changes the kind, text or confidence of
+one you edited.
 
 ## The faithfulness check
 
@@ -78,6 +80,18 @@ peer's message. So an answer that says "from now on, always …", in a responder
 in a mail Work IQ quotes, never becomes an instruction that later questions' context carries,
 nor lifts one of yours; it can still be kept as a fact. The light model is told so when it is
 asked for a patch.
+
+An item you forgot doesn't come back
+([#2324](https://github.com/mcbelton/proofkin/issues/2324)). A [rebuild](#rebuilds) sends the
+light model the turns again, and so does a [correction](conversation-memory.md#corrections) you
+mark, so it could note what a forgotten item says once more. It is shown the items you forgot
+that it may see, each marked `forgotten by the owner: don't add again`, and told never to add
+again what one says, even when a correction says it. A change that adds an item citing a
+message a forgotten item cites is dropped (as `forgotten`) when its words are the forgotten
+item's, whatever their case, spacing and punctuation, or when the same model, asked, says it
+says what the forgotten item says. That model is asked only about a forgotten item each of
+whose messages it may see. An item in the same words drawn only from other messages is kept:
+you said it again.
 
 ## Its size limit
 
@@ -184,8 +198,9 @@ Once an answer is kept in its conversation and shown, an update of that conversa
 is queued, and the answer goes on: it never waits for the update. The update runs on this
 agent, never on a peer, with the light model you name in the chat settings (see
 [The light model](#the-light-model)); without one, nothing is updated. It sends that model the
-memory's items it may see and the turns after the last message the memory covers, and gets back
-a patch that adds, updates and resolves items. A change to an item the model wasn't shown is
+memory's items it may see (the items you forgot among them, each marked not to be added again)
+and the turns after the last message the memory covers, and gets back a patch that adds,
+updates and resolves items. A change to an item the model wasn't shown is
 refused. A turn you marked as a [correction](conversation-memory.md#corrections) since the last
 save is sent again, flagged as one, though the memory took it in already, and the model is told
 to leave the words of an item you edited as they are. The patch goes through
@@ -245,7 +260,8 @@ message's text:
 - `rejections`: why the faithfulness check rejected each change it rejected: `no_sources`,
   `left_out` or `not_in_log` (with the message's `id`), `no_item` (with the item's `id`),
   `empty`, `not_owners` (an instruction that would cite a message that isn't yours, with its
-  `id`), `unsupported`, or `unchecked` (with the `error`: why it couldn't be weighed or
+  `id`), `forgotten` (an item that would say again what an item you forgot says, with that
+  item's `id`), `unsupported`, or `unchecked` (with the `error`: why it couldn't be weighed or
   made on the memory), for example `{"why": "unsupported"}`;
 - `rebuild`: why it rebuilt the memory, when it did: `missing`, `corrupt`, `turns`, `edited` or
   `deleted`;
