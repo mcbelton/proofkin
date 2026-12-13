@@ -4,6 +4,7 @@ checks: ci
 verify: fmt, clippy
 wait: overlapping
 pr_labels: windows
+shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
 ---
 - Steps run on `#devboxes:proofkin`.
 - Checks run in CI: each step runs `verify=fmt,clippy`; the pull request's CI runs the
@@ -31,3 +32,6 @@ pr_labels: windows
   pull requests run as separate chains side by side, each with its own pull request. Within
   one pull request the steps stay a chain, since `apply=` takes one step, until #2309 lets a
   step apply several.
+- An overlap only in shared files (`shared:`: README.md, CHANGELOG.md, the docs in `docs/`, and
+  `tests/settings.test.cjs`, whose dialog list every web UI change adds to) holds no plan: updating
+  a pull request's branch resolves conflicts there, so plans don't wait hours for each other's docs.
