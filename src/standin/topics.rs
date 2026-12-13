@@ -119,21 +119,12 @@ impl Topic {
         mcp: BTreeMap<String, Vec<String>>,
         mode: TopicMode,
     ) -> Self {
-        let mut servers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (server, tools) in mcp {
-            let named = servers.entry(server.trim().to_owned()).or_default();
-            for tool in names(&tools) {
-                if !named.contains(&tool) {
-                    named.push(tool);
-                }
-            }
-        }
         Self {
             name: name.trim().to_owned(),
             description: about.trim().to_owned(),
             knowledge: names(knowledge),
             skills: names(skills),
-            mcp: servers,
+            mcp: trimmed_mcp(mcp),
             mode,
             expert: None,
             post_at: None,
@@ -347,44 +338,7 @@ impl Topic {
     /// Fails unless each of the topic's MCP servers is one `profile` configured, but not
     /// `workiq`, with the tools named one by one, each one the server lets tasks call.
     fn check_mcp(&self, profile: &Profile) -> Result<()> {
-        if self.mcp.is_empty() {
-            return Ok(());
-        }
-        let shares = profile.shares()?;
-        for (server, tools) in &self.mcp {
-            let definition = configured(&shares, server);
-            ensure!(
-                !is_workiq(server, definition),
-                "a topic can't use the MCP server '{server}': it is Work IQ, which reads your \
-                 Microsoft 365, and what you can read isn't what askers may"
-            );
-            let Some(definition) = definition else {
-                bail!(
-                    "the profile has no MCP server '{server}' (see proofkin mcp list \
-                     --profile {})",
-                    profile.name
-                );
-            };
-            let all = |tool: &String| tool == "*" || tool.eq_ignore_ascii_case("all");
-            ensure!(
-                !tools.is_empty() && !tools.iter().any(all),
-                "name the tools the topic may use from the MCP server '{server}' one by one, like \
-                 --mcp {server}=search_pages,get_page, and pick ones that only read"
-            );
-            for tool in tools {
-                ensure!(
-                    valid_tool(tool),
-                    "{tool:?} can't be a tool of the MCP server '{server}': a tool's name is \
-                     letters, digits, '_', '-' and '.'"
-                );
-                ensure!(
-                    definition.allows_tool(tool),
-                    "the MCP server '{server}' doesn't let tasks call '{tool}' (it allows: {})",
-                    definition.tools.join(", ")
-                );
-            }
-        }
-        Ok(())
+        check_mcp(profile, &self.mcp, "topic")
     }
 
     /// The MCP servers the topic offers, as `shares` configure them: each server it names,
@@ -392,29 +346,7 @@ impl Topic {
     /// that server. Work IQ is never offered, nor a server no longer configured, paused by
     /// its owner or with its plugin off, or left with no tools.
     pub fn mcp_servers(&self, shares: &ShareStore) -> BTreeMap<String, McpServer> {
-        let mut servers = BTreeMap::new();
-        for (name, tools) in &self.mcp {
-            let Some(definition) = configured(shares, name) else {
-                continue;
-            };
-            if is_workiq(name, Some(definition)) || definition.paused || definition.plugin_off {
-                continue;
-            }
-            let tools: Vec<String> = tools
-                .iter()
-                .filter(|tool| valid_tool(tool) && definition.allows_tool(tool))
-                .cloned()
-                .collect();
-            if tools.is_empty() {
-                continue;
-            }
-            let server = McpServer {
-                tools,
-                ..definition.clone()
-            };
-            servers.insert(name.clone(), server);
-        }
-        servers
+        mcp_servers_of(&self.mcp, shares)
     }
 
     /// Why the topic's knowledge holds Microsoft 365 content that askers who may only get
@@ -499,6 +431,98 @@ pub fn parse_mcp(specs: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
         }
     }
     Ok(mcp)
+}
+
+/// Fails unless each MCP server of `mcp` (each with the tools named for it) is one `profile`
+/// configured, but not `workiq`, with the tools named one by one, each one the server lets
+/// tasks call; `who` names what uses them ("topic", or an Inbox "handler", which picks its
+/// tools as a topic does).
+pub fn check_mcp(profile: &Profile, mcp: &BTreeMap<String, Vec<String>>, who: &str) -> Result<()> {
+    if mcp.is_empty() {
+        return Ok(());
+    }
+    let shares = profile.shares()?;
+    for (server, tools) in mcp {
+        let definition = configured(&shares, server);
+        ensure!(
+            !is_workiq(server, definition),
+            "a {who} can't use the MCP server '{server}': it is Work IQ, which reads your \
+             Microsoft 365, and what you can read isn't what askers may"
+        );
+        let Some(definition) = definition else {
+            bail!(
+                "the profile has no MCP server '{server}' (see proofkin mcp list --profile {})",
+                profile.name
+            );
+        };
+        let all = |tool: &String| tool == "*" || tool.eq_ignore_ascii_case("all");
+        ensure!(
+            !tools.is_empty() && !tools.iter().any(all),
+            "name the tools the {who} may use from the MCP server '{server}' one by one, like \
+             --mcp {server}=search_pages,get_page, and pick ones that only read"
+        );
+        for tool in tools {
+            ensure!(
+                valid_tool(tool),
+                "{tool:?} can't be a tool of the MCP server '{server}': a tool's name is \
+                 letters, digits, '_', '-' and '.'"
+            );
+            ensure!(
+                definition.allows_tool(tool),
+                "the MCP server '{server}' doesn't let tasks call '{tool}' (it allows: {})",
+                definition.tools.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The MCP servers `mcp` names, as `shares` configure them: each server, with only the tools
+/// named for it that the server lets tasks call, and nothing else from that server. Work IQ
+/// is never offered, nor a server no longer configured, paused by its owner or with its
+/// plugin off, or left with no tools.
+pub fn mcp_servers_of(
+    mcp: &BTreeMap<String, Vec<String>>,
+    shares: &ShareStore,
+) -> BTreeMap<String, McpServer> {
+    let mut servers = BTreeMap::new();
+    for (name, tools) in mcp {
+        let Some(definition) = configured(shares, name) else {
+            continue;
+        };
+        if is_workiq(name, Some(definition)) || definition.paused || definition.plugin_off {
+            continue;
+        }
+        let tools: Vec<String> = tools
+            .iter()
+            .filter(|tool| valid_tool(tool) && definition.allows_tool(tool))
+            .cloned()
+            .collect();
+        if tools.is_empty() {
+            continue;
+        }
+        let server = McpServer {
+            tools,
+            ..definition.clone()
+        };
+        servers.insert(name.clone(), server);
+    }
+    servers
+}
+
+/// `mcp`, each server and tool trimmed, each tool kept once, and the tools of servers that
+/// are the same once trimmed put together, as [`Topic::of`] keeps them.
+pub fn trimmed_mcp(mcp: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut servers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (server, tools) in mcp {
+        let named = servers.entry(server.trim().to_owned()).or_default();
+        for tool in names(&tools) {
+            if !named.contains(&tool) {
+                named.push(tool);
+            }
+        }
+    }
+    servers
 }
 
 /// `list` trimmed, without empty entries, and each entry once, in the order given.

@@ -1,12 +1,20 @@
 //! The Inbox (#2192) for its owner: `proofkin inbox` (src/main/inbox.rs) and the web UI's API
 //! (src/ui/inbox.rs), on requests kept in a profile as the Inbox's sources and triage keep
-//! them. Nothing here acts on a request.
+//! them. Only the owner's handlers act on a request (#2188), and here only at her word; she
+//! configures them with `proofkin inbox action` and the API.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use proofkin::inbox::actions::{
+    ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Followed, Follows, Handler, Handlers,
+    Policy, Run, Runs, Until, builtin,
+};
 use proofkin::inbox::{
     Arrived, Item, RepoChange, Requests, Sender, Source, State, Triage, Verdict, repos,
 };
+use proofkin::mcp::McpServer;
+use proofkin::pulls::peer_approve::AutoApprove;
 use proofkin::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
 use proofkin::ui::{self, UiInfo};
 use proofkin::{Access, Agent, AgentConfig, Network, Profile, Provider, SecretKey};
@@ -20,6 +28,8 @@ const WIDGETS_PR: &str = "https://github.com/contoso-labs/widgets/pull/12";
 const SCRIPT_LINK: &str = "javascript:alert(1)";
 /// A subject that would clear a terminal.
 const CLEARING: &str = "Budget \u{1b}[2J question";
+/// An hour, in seconds.
+const HOUR: u64 = 60 * 60;
 
 fn widgets() -> RepoRef {
     RepoRef {
@@ -113,11 +123,27 @@ fn seed(profile: &Profile) -> Seeded {
 /// Runs `proofkin inbox ARGS --profile PROFILE` with `home` as Proofkin's home: its exit
 /// status, its output and its errors.
 fn inbox(home: &Path, profile: &str, args: &[&str]) -> (bool, String, String) {
+    inbox_with(home, profile, args, &[])
+}
+
+/// [`inbox`], with the environment variables `env`: no other variable forbids automatic
+/// approvals.
+fn inbox_with(
+    home: &Path,
+    profile: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (bool, String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
         .arg("inbox")
         .args(args)
         .args(["--profile", profile])
         .env("PROOFKIN_HOME", home)
+        .env_remove("PROOFKIN_APPROVE_AUTO")
+        .env_remove("P2PAGENTS_APPROVE_AUTO")
+        .env_remove("PROOFKIN_MANAGED_SETTINGS")
+        .env_remove("P2PAGENTS_MANAGED_SETTINGS")
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     (
@@ -279,6 +305,500 @@ fn the_inbox_commands_list_show_ignore_retriage_the_digest_and_repository_settin
         assert!(!allowed, "{args:?}");
         assert!(err.contains("is a digital worker of 'alice'"), "{err}");
     }
+}
+
+/// What Alice's review handler covers, for triage.
+const REVIEW_ABOUT: &str = "Someone asks Alice to review a pull request";
+
+/// Gives `profile` its skill `release-notes`, and its MCP servers `tickets`, which lets tasks
+/// call `get_ticket` and `search_tickets`, and `workiq`, in its folder `app` under `home`.
+fn give_tools(profile: &Profile, home: &Path) {
+    let notes = "---\ndescription: Write release notes\n---\nKeep them short.\n";
+    profile.skills().add("release-notes", notes).unwrap();
+    let folder = home.join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    profile
+        .update_shares(|shares| {
+            shares.add("app", &folder, Access::ReadOnly)?;
+            let mut tickets = McpServer::local("tickets-mcp", Vec::new());
+            tickets.tools = vec!["get_ticket".into(), "search_tickets".into()];
+            shares.add_mcp("app", "tickets", tickets)?;
+            shares.add_mcp("app", "workiq", McpServer::workiq(Vec::new()))
+        })
+        .unwrap();
+}
+
+/// `handlers` as `proofkin inbox action` shows them, after the line `head`.
+fn listed(head: &str, handlers: &[&Handler]) -> String {
+    let builtins = builtin::all();
+    let shown: String = handlers.iter().map(|h| h.describe(&builtins)).collect();
+    format!("{head}\n{shown}")
+}
+
+/// `proofkin inbox action add deploy --about Deploys` and `more`.
+fn deploy<'a>(more: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["action", "add", "deploy", "--about", "Deploys"];
+    args.extend_from_slice(more);
+    args
+}
+
+/// `proofkin inbox action add` adds a handler with each setting the web UI's form has: its kind
+/// and what it covers, on or off, instructions, skills and read-only MCP tools, the actions with
+/// their policies (approving at ask unless given), when auto acts, a follow (until a built-in
+/// condition or one of the owner's own, every so many minutes, for so many hours and runs) and
+/// its budget. `list` shows each handler with its kind and what it covers, its actions and
+/// policies (each repository's own in brackets) and the rest, and `--json` answers as the API
+/// does. `set` changes only what it is given: opting a repository in to approving on its own,
+/// named as connected or by its URL in any case, prints once that the organization may require
+/// a human reviewer, as adding a handler opted in does; `--action` changes only the actions it
+/// names, and `--no-action` takes one away or a repository's own policy; a new condition keeps
+/// the follow's bounds, and a bound its condition; `--no-skills`, `--no-mcp` and `--no-follow`
+/// clear them. While automatic approvals are forbidden, `list` says approving on its own asks
+/// instead. `remove` removes a handler by its kind, in any case.
+#[test]
+fn the_inbox_action_commands_add_list_change_and_remove_handlers() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&root.path().join("profiles"), "alice").unwrap();
+    seed(&profile);
+    give_tools(&profile, root.path());
+    let home = root.path();
+    let kept = || Handlers::load(&profile).unwrap().handlers;
+
+    let none = ok(home, "alice", &["action", "list"]);
+    assert_eq!(
+        none,
+        "profile 'alice' has no Inbox handlers: each request that needs action waits for you; \
+         add one with: proofkin inbox action add <kind> --about \"<what it covers>\" --action \
+         <action> --profile alice\n"
+    );
+
+    let instructions = "Look at the tests first.\nSay what is missing.";
+    let added = ok(
+        home,
+        "alice",
+        &[
+            "action",
+            "add",
+            "review",
+            "--about",
+            REVIEW_ABOUT,
+            "--instructions",
+            instructions,
+            "--skills",
+            "release-notes",
+            "--mcp",
+            "tickets=get_ticket",
+            "--action",
+            "review",
+            "--action",
+            "approve",
+            "--auto",
+            "always",
+            "--until",
+            "pull-request-approved",
+            "--every-mins",
+            "10",
+            "--max-runs",
+            "5",
+            "--model-calls-per-day",
+            "20",
+        ],
+    );
+    let mut review = Handler {
+        instructions: instructions.into(),
+        skills: vec!["release-notes".into()],
+        mcp: BTreeMap::from([("tickets".to_owned(), vec!["get_ticket".to_owned()])]),
+        actions: BTreeMap::from([
+            (ActionKind::Review, ActionPolicy::of(Policy::Practice)),
+            (ActionKind::Approve, ActionPolicy::of(Policy::Ask)),
+        ]),
+        auto: AutoWhen::Always,
+        follow: Some(Follow {
+            every_mins: 10,
+            max_runs: 5,
+            ..Follow::new(Until::PullRequestApproved)
+        }),
+        budget: Budget {
+            model_calls_per_day: 20,
+            ..Budget::default()
+        },
+        ..Handler::new("review", REVIEW_ABOUT)
+    };
+    assert_eq!(kept(), [review.clone()]);
+    let head = "profile 'alice': added the handler 'review'";
+    assert_eq!(added, listed(head, &[&review]));
+    let actions = "  actions      review: practice; approve: ask\n";
+    assert!(added.contains(actions), "{added}");
+    let first_line = "  instructions Look at the tests first.…\n";
+    assert!(added.contains(first_line), "{added}");
+
+    let about = "Someone asks when a release ships";
+    ok(
+        home,
+        "alice",
+        &[
+            "action",
+            "add",
+            "release",
+            "--about",
+            about,
+            "--off",
+            "--action",
+            "reply=ask",
+            "--until-condition",
+            "the release date is posted",
+            "--for-hours",
+            "48",
+            "--looks-per-day",
+            "100",
+        ],
+    );
+    let mut release = Handler {
+        on: false,
+        actions: BTreeMap::from([(ActionKind::Reply, ActionPolicy::of(Policy::Ask))]),
+        follow: Some(Follow {
+            for_hours: 48,
+            ..Follow::new(Until::Custom("the release date is posted".into()))
+        }),
+        budget: Budget {
+            looks_per_day: 100,
+            ..Budget::default()
+        },
+        ..Handler::new("release", about)
+    };
+    assert_eq!(kept(), [review.clone(), release.clone()]);
+    let both = ok(home, "alice", &["action", "list"]);
+    let head = "profile 'alice': 2 Inbox handlers";
+    assert_eq!(both, listed(head, &[&review, &release]));
+
+    // Opting widgets in to approving on its own says, once, that a human reviewer may be needed;
+    // the other actions stay as they were.
+    let opt_in = format!("approve@{WIDGETS}=auto");
+    let opted = ok(
+        home,
+        "alice",
+        &["action", "set", "review", "--action", &opt_in],
+    );
+    let approve = ActionPolicy {
+        policy: Policy::Ask,
+        repos: BTreeMap::from([(WIDGETS.to_owned(), Policy::Auto)]),
+    };
+    review.actions.insert(ActionKind::Approve, approve);
+    assert_eq!(kept(), [review.clone(), release.clone()]);
+    let changed = listed("profile 'alice': changed the handler 'review'", &[&review]);
+    let notice = format!(
+        "The handler review now approves pull requests on its own, in your name, in {WIDGETS} \
+         (always). Your organization may require a human reviewer, and an automatic approval \
+         isn't one: check its rules before you rely on it.\n"
+    );
+    assert_eq!(opted, format!("{changed}{notice}"));
+    let actions = format!("  actions      review: practice; approve: ask ({WIDGETS}: auto)\n");
+    assert!(opted.contains(&actions), "{opted}");
+    let by_url = "approve@https://GitHub.com/Contoso-Labs/Widgets=auto";
+    let again = ok(
+        home,
+        "alice",
+        &["action", "set", "Review", "--action", by_url],
+    );
+    assert_eq!(again, changed);
+    assert_eq!(kept(), [review.clone(), release.clone()]);
+    let json = ok(home, "alice", &["action", "list", "--json"]);
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        json["handlers"][0]["actions"],
+        json!({
+            "review": { "policy": "practice" },
+            "approve": { "policy": "ask", "repos": { WIDGETS: "auto" } },
+        })
+    );
+    assert_eq!(json["handlers"][0]["about_shown"], REVIEW_ABOUT);
+    assert_eq!(json["handlers"][1]["on"], false);
+    assert_eq!(json["policies"], json!(["off", "practice", "ask", "auto"]));
+    assert_eq!(json["auto_approvals_forbidden_by"], Value::Null);
+    let forbidden = [("PROOFKIN_APPROVE_AUTO", "forbidden")];
+    let (success, shown, err) = inbox_with(home, "alice", &["action", "list"], &forbidden);
+    assert!(success, "{err}");
+    let asks = "automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO: where a handler \
+                approves pull requests on its own, it asks you instead\n";
+    assert!(shown.ends_with(asks), "{shown}");
+
+    // A new condition keeps the follow's bounds, and a bound given keeps its condition.
+    ok(
+        home,
+        "alice",
+        &["action", "set", "release", "--every-mins", "30"],
+    );
+    let until = [
+        "action",
+        "set",
+        "release",
+        "--until",
+        "mail-answered",
+        "--on",
+    ];
+    ok(home, "alice", &until);
+    release.on = true;
+    release.follow = Some(Follow {
+        every_mins: 30,
+        for_hours: 48,
+        ..Follow::new(Until::MailAnswered)
+    });
+    assert_eq!(kept(), [review.clone(), release.clone()]);
+
+    let own = format!("approve@{WIDGETS}");
+    let cleared = ok(
+        home,
+        "alice",
+        &[
+            "action",
+            "set",
+            "review",
+            "--off",
+            "--action",
+            "plan=ask",
+            "--no-action",
+            "review",
+            "--no-action",
+            &own,
+            "--instructions",
+            "",
+            "--no-skills",
+            "--no-mcp",
+            "--no-follow",
+            "--auto",
+            "away",
+            "--workiq-calls-per-day",
+            "5",
+        ],
+    );
+    let review = Handler {
+        on: false,
+        actions: BTreeMap::from([
+            (ActionKind::Approve, ActionPolicy::of(Policy::Ask)),
+            (ActionKind::Plan, ActionPolicy::of(Policy::Ask)),
+        ]),
+        budget: Budget {
+            model_calls_per_day: 20,
+            workiq_calls_per_day: 5,
+            ..Budget::default()
+        },
+        ..Handler::new("review", REVIEW_ABOUT)
+    };
+    assert_eq!(kept(), [review.clone(), release.clone()]);
+    let head = "profile 'alice': changed the handler 'review'";
+    assert_eq!(cleared, listed(head, &[&review]));
+
+    let removed = ok(home, "alice", &["action", "remove", "REVIEW"]);
+    assert_eq!(
+        removed,
+        "profile 'alice': removed the handler 'review': its follows stop, and its runs stay in \
+         the Inbox until they expire\n"
+    );
+    assert_eq!(kept(), [release.clone()]);
+    let one = ok(home, "alice", &["action", "list"]);
+    assert_eq!(one, listed("profile 'alice': 1 Inbox handler", &[&release]));
+
+    // A handler added approving on its own in widgets says so too.
+    let approving = "Someone asks Alice to approve a pull request";
+    let approvals = [
+        "action",
+        "add",
+        "approvals",
+        "--about",
+        approving,
+        "--action",
+        &opt_in,
+    ];
+    let added = ok(home, "alice", &approvals);
+    let notice = format!(
+        "The handler approvals now approves pull requests on its own, in your name, in \
+         {WIDGETS} (only while you are away). Your organization may require a human reviewer, \
+         and an automatic approval isn't one: check its rules before you rely on it.\n"
+    );
+    assert!(added.ends_with(&notice), "{added}");
+}
+
+/// `proofkin inbox action` refuses, saying why and changing nothing: a kind triage keeps for
+/// itself or one with a handler already; a custom kind without what it covers; no action, an
+/// action or a policy it doesn't know, or a repository's own policy without its policy;
+/// approving on its own anywhere but in repositories opted in one by one, or in a repository
+/// not connected; a skill or an MCP tool the profile can't give (Work IQ, or a tool its server
+/// doesn't let tasks call); a follow's bounds out of range or without a condition, two
+/// conditions or an empty one; and a budget out of range. `set` and `remove` refuse a kind with
+/// no handler, and `set` a change of nothing, taking away an action or a repository's own
+/// policy the handler doesn't have, and approving on its own for every repository. While
+/// automatic approvals are forbidden, by `PROOFKIN_APPROVE_AUTO` or the profile's setting, no
+/// repository can be opted in. A digital worker has no Inbox: each command refuses it.
+#[test]
+fn the_inbox_action_commands_refuse_what_a_handler_cant_have_and_change_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let profiles = root.path().join("profiles");
+    let profile = Profile::open_in(&profiles, "alice").unwrap();
+    seed(&profile);
+    give_tools(&profile, root.path());
+    let home = root.path();
+    let review = [
+        "action",
+        "add",
+        "review",
+        "--about",
+        REVIEW_ABOUT,
+        "--action",
+        "review",
+        "--action",
+        "approve",
+    ];
+    ok(home, "alice", &review);
+    let path = Handlers::path(&profile);
+    let kept = std::fs::read(&path).unwrap();
+    let refused = |args: &[&str], env: &[(&str, &str)], said: &str| {
+        let (success, _, err) = inbox_with(home, "alice", args, env);
+        assert!(!success, "{args:?} isn't refused");
+        assert!(err.contains(said), "{args:?}: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), kept, "{args:?}");
+    };
+
+    let own = format!("approve@{WIDGETS}");
+    let opt_in = format!("approve@{WIDGETS}=auto");
+    let gadgets = "approve@github.com/contoso-labs/gadgets=auto";
+    let mailed = ["--action", "reply", "--until", "mail-answered"];
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec![
+                "action", "add", "fyi", "--about", "Notes", "--action", "reply",
+            ],
+            "a kind can't be called 'fyi': the Inbox counts triages that named no kind",
+        ),
+        (
+            vec![
+                "action", "add", "Review", "--about", "Again", "--action", "reply",
+            ],
+            "the kind 'review' has a handler already: change it, or remove it first",
+        ),
+        (
+            vec!["action", "add", "deploy", "--action", "reply"],
+            "--about: say what the kind 'deploy' covers, in a line: triage reads it",
+        ),
+        (
+            deploy(&[]),
+            "--action: give the handler the actions it may take",
+        ),
+        (
+            deploy(&["--action", "merge=auto"]),
+            "\"merge\" isn't an action (they are reply, reply-mail, comment, review, approve, \
+             plan, file)",
+        ),
+        (
+            deploy(&["--action", "reply=sometimes"]),
+            "\"sometimes\" isn't a policy (they are off, practice, ask, auto)",
+        ),
+        (
+            deploy(&["--action", &own]),
+            "give the repository's own policy, as approve@REPO=POLICY",
+        ),
+        (
+            deploy(&["--action", "approve=auto"]),
+            "approving on its own is only for the repositories you opt in, one by one, as \
+             approve@REPO=auto",
+        ),
+        (
+            deploy(&["--action", gadgets]),
+            "--action: an action's policy names a repository: \
+             \"github.com/contoso-labs/gadgets\" isn't a connected repository",
+        ),
+        (
+            deploy(&["--action", "reply", "--skills", "release-notez"]),
+            "--skills: there is no skill 'release-notez'",
+        ),
+        (
+            deploy(&["--action", "reply", "--mcp", "workiq=search"]),
+            "--mcp: a handler can't use the MCP server 'workiq': it is Work IQ",
+        ),
+        (
+            deploy(&["--action", "reply", "--mcp", "tickets=close_ticket"]),
+            "--mcp: the MCP server 'tickets' doesn't let tasks call 'close_ticket'",
+        ),
+        (
+            deploy(&[&mailed[..], &["--every-mins", "4"]].concat()),
+            "a follow looks every 5 to 1440 minutes, not 4",
+        ),
+        (
+            deploy(&[&mailed[..], &["--for-hours", "337"]].concat()),
+            "a follow lasts 1 hour to 14 days, not 337 hours",
+        ),
+        (
+            deploy(&[&mailed[..], &["--max-runs", "101"]].concat()),
+            "a follow runs 1 to 100 times, not 101",
+        ),
+        (
+            deploy(&["--action", "reply", "--every-mins", "10"]),
+            "--every-mins, --for-hours and --max-runs bound a follow: say until when it follows",
+        ),
+        (
+            deploy(&[&mailed[..], &["--until-condition", "it ships"]].concat()),
+            "cannot be used with",
+        ),
+        (
+            deploy(&["--action", "reply", "--until-condition", " "]),
+            "say when the follow is done, in a line",
+        ),
+        (
+            deploy(&["--action", "reply", "--model-calls-per-day", "0"]),
+            "a handler makes 1 to 1000 model calls a day, not 0",
+        ),
+        (
+            vec!["action", "set", "deploy", "--on"],
+            "there is no handler of the kind \"deploy\" (proofkin inbox action list --profile \
+             alice lists them)",
+        ),
+        (vec!["action", "set", "review"], "give a setting to change"),
+        (
+            vec!["action", "set", "review", "--no-action", "plan"],
+            "the handler 'review' doesn't take the action plan",
+        ),
+        (
+            vec!["action", "set", "review", "--no-action", &own],
+            "the handler 'review' has no policy of its own for approve in \
+             github.com/contoso-labs/widgets",
+        ),
+        (
+            vec!["action", "set", "review", "--action", "approve=auto"],
+            "approving on its own is only for the repositories you opt in",
+        ),
+        (
+            vec!["action", "remove", "deploy"],
+            "there is no handler of the kind \"deploy\"",
+        ),
+    ];
+    for (args, said) in &cases {
+        refused(args, &[], said);
+    }
+
+    let set = ["action", "set", "review", "--action", &opt_in];
+    let by_env = [("PROOFKIN_APPROVE_AUTO", "forbidden")];
+    let forbidden = "--action: automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO: \
+                     approving asks or is off";
+    refused(&set, &by_env, forbidden);
+    profile.set_approve_auto(AutoApprove::Forbidden).unwrap();
+    let forbidden = "--action: automatic approvals are forbidden by this profile's setting: \
+                     approving asks or is off";
+    refused(&set, &[], forbidden);
+    refused(&deploy(&["--action", &opt_in]), &[], forbidden);
+
+    let mut helper = Profile::open_in(&profiles, "helper").unwrap();
+    helper.config.owner = Some("alice".into());
+    helper.save().unwrap();
+    for args in [
+        &["action", "list"][..],
+        &review,
+        &["action", "set", "review", "--on"],
+        &["action", "remove", "review"],
+    ] {
+        let (allowed, _, err) = inbox(home, "helper", args);
+        assert!(!allowed, "{args:?}");
+        assert!(err.contains("is a digital worker of 'alice'"), "{err}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), kept);
 }
 
 struct Response {
@@ -538,4 +1058,514 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
         assert!(error.contains("is a digital worker of 'alice'"), "{error}");
     }
     worker.shutdown().await;
+}
+
+/// The Inbox's handlers' API (#2188) answers only the owner's own session, as the Inbox's
+/// does: without a token, or with the token of agents connected over MCP or A2A, each route is
+/// refused and changes nothing, answering a proposal (grading, editing, signing off, declining
+/// or undoing it) too; on a digital worker's agent each is forbidden. The owner adds
+/// a handler of her own kind, which approves at ask when she gives approving no policy, and
+/// lists it with what a handler can be given; opting a repository in to approving on its own
+/// answers the notice that her organization may require a human reviewer; a wrong field is
+/// refused, named, and changes nothing; she changes the handler by its kind, in any case, and
+/// removes it. Her handlers are kept across a restart of the agent, and each request shows its
+/// handlers' runs and follows. Undoing a change a run made is refused, changing nothing, for a
+/// run that isn't there (404) and for a proposal not named by its number (400). She lists her
+/// handlers' follows, extends one by hours and runs, and stops it; an extension of nothing,
+/// past 14 days from the follow's start, past 100 runs or with a field it doesn't take is
+/// refused (400, named) and changes nothing; a follow that ended can't be stopped or extended
+/// (409), and one that isn't there can't be stopped (404).
+#[tokio::test]
+async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_across_restarts() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let connected = call(port, owner, "POST", "/api/connect", Value::Null).await;
+    assert_eq!(connected.status, 200, "{}", connected.body);
+    let integration = connected.body["token"].as_str().unwrap().to_owned();
+    let review = json!({
+        "kind": "review",
+        "about": "Someone asks Alice to review a pull request",
+        "instructions": "Look at the tests first.",
+        "actions": { "review": "practice", "approve": null },
+        "auto": "always",
+        "follow": { "until": "pull-request-approved", "every_mins": 10 },
+        "budget": { "model_calls_per_day": 20 },
+    });
+    let routes = [
+        ("GET", "/api/inbox/actions", Value::Null),
+        ("POST", "/api/inbox/actions", review.clone()),
+        ("PUT", "/api/inbox/actions/review", json!({ "on": false })),
+        ("DELETE", "/api/inbox/actions/review", Value::Null),
+        ("GET", "/api/inbox/runs", Value::Null),
+        (
+            "POST",
+            "/api/inbox/runs/0b1c2d3e/proposals/1/undo",
+            Value::Null,
+        ),
+        (
+            "POST",
+            "/api/inbox/runs/0b1c2d3e/proposals/1/grade",
+            json!({ "grade": "good" }),
+        ),
+        (
+            "POST",
+            "/api/inbox/runs/0b1c2d3e/proposals/1/edit",
+            json!({ "text": "Thanks" }),
+        ),
+        (
+            "POST",
+            "/api/inbox/runs/0b1c2d3e/proposals/1/sign-off",
+            json!({ "digest": "0a1b" }),
+        ),
+        (
+            "POST",
+            "/api/inbox/runs/0b1c2d3e/proposals/1/decline",
+            Value::Null,
+        ),
+        ("GET", "/api/inbox/follows", Value::Null),
+        ("POST", "/api/inbox/follows/0a1b2c3d/stop", Value::Null),
+        (
+            "POST",
+            "/api/inbox/follows/0a1b2c3d/extend",
+            json!({ "hours": 1 }),
+        ),
+    ];
+    for token in [None, Some(integration.as_str())] {
+        for (method, path, body) in &routes {
+            let denied = call(port, token, method, path, body.clone()).await;
+            assert_eq!(denied.status, 401, "{method} {path}: {}", denied.body);
+        }
+    }
+    assert!(!Handlers::path(&profile).exists());
+
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body["notice"], Value::Null);
+    let handler = &added.body["handler"];
+    assert_eq!(handler["kind"], "review");
+    assert_eq!(handler["on"], true);
+    assert_eq!(
+        handler["actions"],
+        json!({ "review": { "policy": "practice" }, "approve": { "policy": "ask" } })
+    );
+    assert_eq!(handler["auto"], "always");
+    assert_eq!(
+        handler["follow"],
+        json!({
+            "until": "pull-request-approved", "every_mins": 10, "for_hours": 72, "max_runs": 10,
+        })
+    );
+    assert_eq!(
+        handler["budget"],
+        json!({ "model_calls_per_day": 20, "workiq_calls_per_day": 50, "looks_per_day": 300 })
+    );
+    let listed = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let about = &listed.body["handlers"][0]["about_shown"];
+    assert_eq!(about, "Someone asks Alice to review a pull request");
+    let actions = listed.body["actions"].as_array().unwrap();
+    let approve = actions.iter().find(|a| a["action"] == "approve").unwrap();
+    assert_eq!(approve["policy"], "ask");
+    assert_eq!(
+        listed.body["policies"],
+        json!(["off", "practice", "ask", "auto"])
+    );
+
+    // Opting widgets in to approving on its own answers the notice the web UI and the CLI show.
+    let opt_in = json!({
+        "actions": {
+            "review": "practice",
+            "approve": { "policy": "ask", "repos": { WIDGETS: "auto" } },
+        },
+    });
+    let opted = call(port, owner, "PUT", "/api/inbox/actions/review", opt_in).await;
+    assert_eq!(opted.status, 200, "{}", opted.body);
+    let notice = opted.body["notice"].as_str().unwrap_or_default();
+    let approves = format!("now approves pull requests on its own, in your name, in {WIDGETS}");
+    assert!(notice.contains(&approves), "{}", opted.body);
+    let human = "Your organization may require a human reviewer";
+    assert!(notice.contains(human), "{}", opted.body);
+
+    let kept = std::fs::read(Handlers::path(&profile)).unwrap();
+    let deploy = |more: Value| {
+        let mut body = json!({
+            "kind": "deploy", "about": "Deploys", "actions": { "reply": "practice" },
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    };
+    for (body, field) in [
+        (deploy(json!({ "kind": "fyi" })), "kind"),
+        (deploy(json!({ "kind": "Review" })), "kind"),
+        (deploy(json!({ "about": "" })), "about"),
+        (
+            deploy(json!({ "actions": { "merge": "auto" } })),
+            "actions.merge",
+        ),
+        (
+            deploy(json!({ "actions": { "approve": "auto" } })),
+            "actions",
+        ),
+        (deploy(json!({ "mcp": { "workiq": ["search"] } })), "mcp"),
+        (
+            deploy(json!({ "follow": { "until": "mail-answered", "every_mins": 1 } })),
+            "follow",
+        ),
+        (deploy(json!({ "colour": "blue" })), "handler.colour"),
+    ] {
+        let refused = call(port, owner, "POST", "/api/inbox/actions", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), kept);
+
+    let change = json!({ "on": false, "instructions": "Check the tests." });
+    let set = call(port, owner, "PUT", "/api/inbox/actions/REVIEW", change).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    assert_eq!(set.body["handler"]["on"], false);
+    assert_eq!(set.body["handler"]["instructions"], "Check the tests.");
+    assert_eq!(set.body["notice"], Value::Null);
+    let budget = json!({ "budget": { "model_calls_per_day": 0 } });
+    let wrong = call(port, owner, "PUT", "/api/inbox/actions/review", budget).await;
+    assert_eq!(
+        (wrong.status, &wrong.body["field"]),
+        (400, &json!("budget"))
+    );
+    let none = json!({ "on": true });
+    let missing = call(port, owner, "PUT", "/api/inbox/actions/deploy", none).await;
+    assert_eq!(
+        (missing.status, &missing.body["field"]),
+        (404, &json!("kind"))
+    );
+    let runs = call(port, owner, "GET", "/api/inbox/runs", Value::Null).await;
+    assert_eq!(runs.body, json!({ "runs": [] }));
+    let undo = "/api/inbox/runs/0b1c2d3e/proposals/1/undo";
+    let unknown = call(port, owner, "POST", undo, Value::Null).await;
+    assert_eq!(unknown.status, 404, "{}", unknown.body);
+    assert_eq!(unknown.body["error"], "there is no run \"0b1c2d3e\"");
+    let undo = "/api/inbox/runs/0b1c2d3e/proposals/first/undo";
+    let unnumbered = call(port, owner, "POST", undo, Value::Null).await;
+    assert_eq!(
+        (unnumbered.status, &unnumbered.body["field"]),
+        (400, &json!("n"))
+    );
+
+    let follows = call(port, owner, "GET", "/api/inbox/follows", Value::Null).await;
+    assert_eq!(follows.body, json!({ "follows": [] }), "{}", follows.body);
+    let now = proofkin::runs::unix_now();
+    let followed: Followed = serde_json::from_value(json!({
+        "id": "0a1b2c3d", "handler": "review", "request": seeded.waiting,
+        "thing": { "kind": "pull-request", "repo": WIDGETS, "number": 12 },
+        "until": "pull-request-approved", "every_mins": 10, "max_runs": 5,
+        "started": now, "deadline": now + HOUR, "status": "following",
+    }))
+    .unwrap();
+    Follows::update(&profile, |follows| {
+        follows.follows.push(followed);
+        Ok(())
+    })
+    .unwrap();
+    let listed = call(port, owner, "GET", "/api/inbox/follows", Value::Null).await;
+    let follow = &listed.body["follows"][0];
+    assert_eq!(follow["id"], "0a1b2c3d", "{}", listed.body);
+    assert_eq!(follow["what"], format!("pull request {WIDGETS}#12"));
+    assert_eq!(follow["status"], "following");
+    assert_eq!(follow["deadline_ms"], (now + HOUR) * 1000);
+    let extend = "/api/inbox/follows/0a1b2c3d/extend";
+    let kept = std::fs::read(Follows::path(&profile)).unwrap();
+    for (body, field) in [
+        (json!({}), "hours"),
+        (json!({ "hours": 14 * 24 }), "hours"),
+        (json!({ "hours": "one" }), "hours"),
+        (json!({ "runs": 96 }), "runs"),
+        (json!({ "days": 1 }), "follow.days"),
+    ] {
+        let refused = call(port, owner, "POST", extend, body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(std::fs::read(Follows::path(&profile)).unwrap(), kept);
+    let more = json!({ "hours": 2, "runs": 1 });
+    let extended = call(port, owner, "POST", extend, more).await;
+    assert_eq!(extended.status, 200, "{}", extended.body);
+    assert_eq!(
+        extended.body["follow"]["deadline_ms"],
+        (now + 3 * HOUR) * 1000
+    );
+    assert_eq!(extended.body["follow"]["max_runs"], 6);
+    let stop = "/api/inbox/follows/0a1b2c3d/stop";
+    let stopped = call(port, owner, "POST", stop, Value::Null).await;
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_eq!(stopped.body["follow"]["status"], "stopped");
+    let again = call(port, owner, "POST", stop, Value::Null).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+    let late = call(port, owner, "POST", extend, json!({ "hours": 1 })).await;
+    assert_eq!(late.status, 409, "{}", late.body);
+    let unknown = "/api/inbox/follows/ffffffff/stop";
+    let missing = call(port, owner, "POST", unknown, Value::Null).await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+
+    let one = format!("/api/inbox/requests/{}", seeded.waiting);
+    let request = call(port, owner, "GET", &one, Value::Null).await;
+    assert_eq!(request.body["runs"], json!([]), "{}", request.body);
+    let follows = &request.body["follows"];
+    assert_eq!(follows[0]["id"], "0a1b2c3d", "{}", request.body);
+    assert_eq!(follows[0]["status"], "stopped");
+    agent.shutdown().await;
+
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let listed = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+    let handler = &listed.body["handlers"][0];
+    assert_eq!(handler["kind"], "review", "{}", listed.body);
+    assert_eq!(handler["on"], false);
+    assert_eq!(handler["instructions"], "Check the tests.");
+    let removed = call(
+        port,
+        owner,
+        "DELETE",
+        "/api/inbox/actions/review",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(removed.body["removed"]["kind"], "review");
+    assert_eq!(removed.body["handlers"]["handlers"], json!([]));
+    let again = call(
+        port,
+        owner,
+        "DELETE",
+        "/api/inbox/actions/review",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(again.status, 404, "{}", again.body);
+    agent.shutdown().await;
+
+    let mut helper = Profile::open_in(home.path(), "helper").unwrap();
+    helper.config.owner = Some("alice".into());
+    helper.save().unwrap();
+    let (worker, port, token) = web_ui(home.path(), &helper).await;
+    for (method, path, body) in &routes {
+        let refused = call(port, Some(&token), method, path, body.clone()).await;
+        assert_eq!(refused.status, 403, "{method} {path}: {}", refused.body);
+        let error = refused.body["error"].as_str().unwrap();
+        assert!(error.contains("is a digital worker of 'alice'"), "{error}");
+    }
+    worker.shutdown().await;
+}
+
+/// The run seeded for the answers' test: a review handler's run on `request`, at `now`, with a
+/// practice draft of a comment on an issue, a reply in the Teams thread waiting for the owner's
+/// sign-off, and a review of the pull request waiting for it too.
+fn proposed(request: &str, now: u64) -> Run {
+    let label = "Alice Smith's stand-in (AI)";
+    let issue = format!("issue {WIDGETS}#3");
+    let pull = format!("pull request {WIDGETS}#12");
+    let waiting = |action: &str, target: &str, repo: Option<&str>, at: Value, text: &str| {
+        let (status, policy) = if action == "comment" {
+            ("practice", "practice")
+        } else {
+            ("asking", "ask")
+        };
+        json!({
+            "action": action, "target": target, "repo": repo, "policy": policy, "text": text,
+            "acted": {
+                "status": status, "policy": policy, "at": now,
+                "change": { "action": action, "target": target, "repo": repo, "at": at, "text": text },
+            },
+        })
+    };
+    serde_json::from_value(json!({
+        "id": "0c1d2e3f", "handler": "review", "request": request, "revision": 1,
+        "triaged": now, "at": now, "outcome": "proposed",
+        "proposals": [
+            waiting(
+                "comment", &issue, Some(WIDGETS),
+                json!({ "repo": WIDGETS, "issue": 3, "label": label }),
+                "The release notes need the new date.",
+            ),
+            waiting(
+                "reply", "the Teams thread of item 1", None,
+                json!({ "chat": "19:widgets@thread.v2", "message": "1700000000001", "label": label }),
+                "I'll review it today.",
+            ),
+            waiting(
+                "review", &pull, Some(WIDGETS),
+                json!({ "repo": WIDGETS, "pull": 12, "head": "4f2a9c1", "label": label }),
+                "Add a test for the retry.",
+            ),
+        ],
+        "why": "Ada asks Alice to review pull request 12.",
+        "model": "copilot/test-model", "model_calls": 1,
+    }))
+    .unwrap()
+}
+
+/// The owner answers her handlers' proposals through the web UI's API (#2188). She grades a
+/// practice draft with small edits, then wrong with her note, which replaces that grade; a grade
+/// that isn't good, small edits or wrong, small edits without the text as she edited it or with
+/// the text as it was drafted, or a note with any grade but wrong is refused naming the field,
+/// as is a grade of a change waiting for her sign-off (409), and none changes anything. She
+/// edits the text of a change waiting for her sign-off, whose SHA-256 changes with it, so that
+/// signing it off as she was shown it before is refused (409) and changes nothing, as is a
+/// sign-off naming no SHA-256 (400) or an edit of a title a reply doesn't have. Signed off as
+/// she was shown it, the change is tried once (here not posted, with no Work IQ sign-in) and
+/// never again. She declines another, which then can't be signed off or declined again; a run
+/// or a proposal that isn't there is refused (404).
+#[tokio::test]
+async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbox_api() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let now = proofkin::runs::unix_now();
+    Runs::update(&profile, |runs| {
+        runs.runs.push(proposed(&seeded.waiting, now));
+        Ok(())
+    })
+    .unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let proposal =
+        |n: &str, answer: &str| format!("/api/inbox/runs/0c1d2e3f/proposals/{n}/{answer}");
+    let kept = || std::fs::read(Runs::path(&profile)).unwrap();
+
+    // A practice draft: graded with what each grade takes, or refused naming the field.
+    let before = kept();
+    for (n, body, status, field) in [
+        ("1", json!({ "grade": "great" }), 400, "grade"),
+        ("1", json!({}), 400, "grade"),
+        ("1", json!({ "grade": "small-edits" }), 400, "text"),
+        (
+            "1",
+            json!({ "grade": "small-edits", "text": "The release notes need the new date." }),
+            400,
+            "text",
+        ),
+        (
+            "1",
+            json!({ "grade": "good", "note": "Too long" }),
+            400,
+            "note",
+        ),
+        (
+            "1",
+            json!({ "grade": "good", "stars": 5 }),
+            400,
+            "grade.stars",
+        ),
+        ("2", json!({ "grade": "good" }), 409, ""),
+        ("9", json!({ "grade": "good" }), 404, ""),
+    ] {
+        let refused = call(port, owner, "POST", &proposal(n, "grade"), body).await;
+        assert_eq!(refused.status, status, "{}", refused.body);
+        if !field.is_empty() {
+            assert_eq!(refused.body["field"], field, "{}", refused.body);
+        }
+    }
+    assert_eq!(kept(), before);
+    let edited = "The release notes need the new date: 12 December.";
+    let small = json!({ "grade": "small-edits", "text": edited });
+    let graded = call(port, owner, "POST", &proposal("1", "grade"), small).await;
+    assert_eq!(graded.status, 200, "{}", graded.body);
+    let acted = &graded.body["run"]["proposals"][0]["acted"];
+    assert_eq!(acted["status"], "practice", "{}", graded.body);
+    assert_eq!(acted["graded"]["grade"], "small-edits");
+    assert_eq!(acted["graded"]["text"], edited);
+    let wrong = json!({ "grade": "wrong", "note": "Not this issue." });
+    let regraded = call(port, owner, "POST", &proposal("1", "grade"), wrong).await;
+    assert_eq!(regraded.status, 200, "{}", regraded.body);
+    let grade = &regraded.body["proposal"]["acted"]["graded"];
+    assert_eq!(grade["grade"], "wrong", "{}", regraded.body);
+    assert_eq!(grade["note"], "Not this issue.");
+    assert_eq!(grade["text"], Value::Null);
+
+    // A change waiting for her sign-off: an edit changes its SHA-256, so the one she was shown
+    // before signs nothing off.
+    let listed = call(port, owner, "GET", "/api/inbox/runs", Value::Null).await;
+    let shown = listed.body["runs"][0]["proposals"][1]["acted"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = kept();
+    for (body, field) in [
+        (json!({}), "text"),
+        (json!({ "text": "  " }), "text"),
+        (json!({ "title": "Review" }), "title"),
+        (json!({ "to": "ada@contoso.com" }), "edit.to"),
+    ] {
+        let refused = call(port, owner, "POST", &proposal("2", "edit"), body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(kept(), before);
+    let text = json!({ "text": "I'll review it this afternoon." });
+    let edited = call(port, owner, "POST", &proposal("2", "edit"), text).await;
+    assert_eq!(edited.status, 200, "{}", edited.body);
+    let change = &edited.body["proposal"]["acted"]["change"];
+    assert_eq!(change["text"], "I'll review it this afternoon.");
+    let digest = edited.body["run"]["proposals"][1]["acted"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(digest, shown);
+    let before = kept();
+    let stale = json!({ "digest": shown });
+    let stale = call(port, owner, "POST", &proposal("2", "sign-off"), stale).await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    let error = stale.body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("changed since you were shown it"), "{error}");
+    let unnamed = call(port, owner, "POST", &proposal("2", "sign-off"), json!({})).await;
+    assert_eq!(
+        (unnamed.status, &unnamed.body["field"]),
+        (400, &json!("digest"))
+    );
+    assert_eq!(kept(), before);
+
+    // Signed off as she was shown it: tried once, and never again.
+    let sign = json!({ "digest": digest });
+    let signed = call(
+        port,
+        owner,
+        "POST",
+        &proposal("2", "sign-off"),
+        sign.clone(),
+    )
+    .await;
+    assert_eq!(signed.status, 200, "{}", signed.body);
+    let acted = &signed.body["proposal"]["acted"];
+    assert_eq!(acted["status"], "failed", "{}", signed.body);
+    assert_eq!(acted["signed_off"]["digest"], digest);
+    let ended = acted["ended"]["text"].as_str().unwrap_or_default();
+    assert!(ended.contains("couldn't connect to Work IQ"), "{ended}");
+    let shown = &signed.body["run"]["proposals"][1]["acted"]["status"];
+    assert_eq!(shown, "failed");
+    let again = call(port, owner, "POST", &proposal("2", "sign-off"), sign).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+
+    // Declined: nothing of it is made, and it is answered once.
+    let declined = call(port, owner, "POST", &proposal("3", "decline"), Value::Null).await;
+    assert_eq!(declined.status, 200, "{}", declined.body);
+    assert_eq!(declined.body["proposal"]["acted"]["status"], "declined");
+    let review = json!({ "digest": declined.body["run"]["proposals"][2]["acted"]["digest"] });
+    let late = call(port, owner, "POST", &proposal("3", "sign-off"), review).await;
+    assert_eq!(late.status, 409, "{}", late.body);
+    let twice = call(port, owner, "POST", &proposal("3", "decline"), Value::Null).await;
+    assert_eq!(twice.status, 409, "{}", twice.body);
+
+    let unknown = "/api/inbox/runs/ffffffff/proposals/1/decline";
+    let missing = call(port, owner, "POST", unknown, Value::Null).await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    let first = proposal("first", "decline");
+    let unnumbered = call(port, owner, "POST", &first, Value::Null).await;
+    assert_eq!(
+        (unnumbered.status, &unnumbered.body["field"]),
+        (400, &json!("n"))
+    );
+    agent.shutdown().await;
 }

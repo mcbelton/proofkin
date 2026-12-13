@@ -568,6 +568,8 @@ pub enum AuditRecord {
     FixMain(FixMainRecord),
     InboxCall(Box<InboxCallRecord>),
     ChatMemory(Box<ChatMemoryRecord>),
+    InboxRun(Box<InboxRunRecord>),
+    InboxAct(Box<InboxActRecord>),
 }
 
 /// That this agent's owner changed the name its web UI shows a peer by (#1890, see
@@ -755,6 +757,129 @@ impl InboxCallRecord {
             "Inbox: {} on {} as {}: {outcome}",
             self.call, self.target, self.account
         )
+    }
+}
+
+/// A run of one of the owner's Inbox handlers on a request (#2188, see
+/// [`crate::inbox::actions`]): the handler, by the kind of request it handles; the request and
+/// the run, by their IDs in the Inbox; how it ended; the actions it proposed, by their names;
+/// the model it asked and the calls it made; and the repositories whose readers it read with
+/// their accounts. Never what the request or the proposals say, which stay in the owner's
+/// Inbox. Its Work IQ calls are in the Work IQ audit log, with purpose `inbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxRunRecord {
+    pub ts_ms: u64,
+    /// The handler, by the kind of request it handles.
+    pub inbox_run: String,
+    /// The request's ID in the Inbox.
+    pub request: String,
+    /// The run's ID in the Inbox.
+    pub run: String,
+    pub outcome: crate::inbox::actions::Outcome,
+    /// The actions it proposed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed: Vec<crate::inbox::actions::ActionKind>,
+    /// The provider and the model it asked, if it asked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub model_calls: u32,
+    pub workiq_calls: u32,
+    /// The repositories whose readers it read with their accounts (`host/slug`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+}
+
+impl InboxRunRecord {
+    /// In words: "Inbox: the handler review ran on request 3f9a1c07 (run 0b1c2d3e): proposed
+    /// review, reply; 1 model call, 2 Work IQ calls".
+    pub fn describe(&self) -> String {
+        use crate::inbox::actions::Outcome;
+        let ended = match self.outcome {
+            Outcome::Proposed => {
+                let actions: Vec<&str> = self.proposed.iter().map(|a| a.name()).collect();
+                format!("proposed {}", actions.join(", "))
+            }
+            Outcome::Nothing => "proposed nothing".to_owned(),
+            Outcome::Refused => "Proofkin's rules left nothing to act for".to_owned(),
+            Outcome::Failed => "its model's answer wasn't the shape asked for".to_owned(),
+        };
+        let calls =
+            |n: u32, what: &str| format!("{n} {what} call{}", if n == 1 { "" } else { "s" });
+        let mut text = format!(
+            "Inbox: the handler {} ran on request {} (run {}): {ended}; {}, {}",
+            self.inbox_run,
+            self.request,
+            self.run,
+            calls(self.model_calls, "model"),
+            calls(self.workiq_calls, "Work IQ"),
+        );
+        if !self.read.is_empty() {
+            text.push_str(&format!("; read who can read {}", self.read.join(", ")));
+        }
+        text
+    }
+}
+
+/// A change one of the owner's Inbox handlers made, or tried to make, or undid at the owner's
+/// ask (#2188, see [`crate::inbox::actions::policies`] and [`crate::inbox::actions::undo`]): the
+/// handler, by the kind of request it handles; the request, the run and the proposal, by its
+/// number in the run; the action and what it acted on, in Proofkin's words, in which
+/// repository; whether it was made on its own (`auto`) or signed off by the owner (`ask`); how
+/// it ended; the SHA-256 of the change; and a link to what it made. Never what the change says,
+/// which stays in the owner's Inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxActRecord {
+    pub ts_ms: u64,
+    /// The handler, by the kind of request it handles.
+    pub inbox_act: String,
+    /// The request's ID in the Inbox.
+    pub request: String,
+    /// The run's ID in the Inbox.
+    pub run: String,
+    /// The proposal's number in its run, from 1.
+    pub proposal: usize,
+    pub action: crate::inbox::actions::ActionKind,
+    /// What it acted on, in Proofkin's words: "pull request github.com/contoso-labs/widgets#12".
+    pub target: String,
+    /// The repository it acted in, if any (`host/slug`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// `auto` when it was made on its own, `ask` when the owner signed it off.
+    pub policy: crate::inbox::actions::Policy,
+    /// How it ended: done, failed or uncertain; or undone, at the owner's ask.
+    pub status: crate::inbox::actions::Status,
+    /// The SHA-256 of the change.
+    pub digest: String,
+    /// A link to what it made, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl InboxActRecord {
+    /// In words: "Inbox: the handler review's approve on pull request
+    /// github.com/contoso-labs/widgets#12, on its own (request 3f9a1c07, run 0b1c2d3e, proposal
+    /// 3): done".
+    pub fn describe(&self) -> String {
+        use crate::inbox::actions::{Policy, Status};
+        let how = match self.policy {
+            Policy::Auto => "on its own",
+            _ => "signed off by you",
+        };
+        let ended = match self.status {
+            Status::Done => "done",
+            Status::Failed => "not made",
+            Status::Uncertain => "whether it was made isn't known",
+            Status::Undone => "undone, at your ask",
+            other => other.name(),
+        };
+        let mut text = format!(
+            "Inbox: the handler {}'s {} on {}, {how} (request {}, run {}, proposal {}): {ended}",
+            self.inbox_act, self.action, self.target, self.request, self.run, self.proposal
+        );
+        if let Some(link) = &self.link {
+            text.push_str(&format!(", {link}"));
+        }
+        text
     }
 }
 
@@ -1382,6 +1507,24 @@ impl AuditLog {
     /// Notes a call the Inbox made to GitHub or Azure DevOps, without what it read (see
     /// [`InboxCallRecord`]).
     pub fn record_inbox_call(&self, mut record: InboxCallRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a run of one of the owner's Inbox handlers, without what the request or its
+    /// proposals say (see [`InboxRunRecord`]).
+    pub fn record_inbox_run(&self, mut record: InboxRunRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes a change one of the owner's Inbox handlers made, or tried to make, without what it
+    /// says (see [`InboxActRecord`]).
+    pub fn record_inbox_act(&self, mut record: InboxActRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

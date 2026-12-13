@@ -1,0 +1,61 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ACT-REPLIES",
+      "area": "inbox",
+      "claim": "An Inbox handler's replies (#2188, src/inbox/actions/act/replies.rs) go by each policy against a fake model and a fake Work IQ (Teams and mail). practice drafts the exact reply with the AI label, the stand-in's (in a chat, the message it quotes; for mail, the mail and its sender, whom alone it goes to), and posts nothing. ask posts it once signed off, as the owner edited it, still with the label: quoting its message in the chat, and to the mail's sender alone. auto posts it at once, in a channel in its thread. Each post goes through Work IQ as the Inbox's call (purpose inbox), after Proofkin read again who can read the chat or channel, with the label before one line of text and on a line of its own above more; what it posted is kept, to undo it.",
+      "tests": [
+        "lib::inbox::actions::acting::replies_in_teams_and_to_mail_carry_the_ai_label_by_practice_ask_and_auto"
+      ]
+    },
+    {
+      "id": "INBOX-ACT-GITHUB",
+      "area": "inbox",
+      "claim": "An Inbox handler's actions on a GitHub repository (src/inbox/actions/act/repos.rs and plans.rs) go by each policy against a fake model, the fake gh and a fake planner. practice drafts each exact change with the AI label (a review of the pull request; its approval with the head commit GitHub reports; a comment on the issue; a plan for the repository, drafted by the owner's model; an issue to file, with its title) and makes nothing. ask makes each once signed off, with the repository's account: a COMMENT review, an APPROVE review of the drafted head that says the owner signed it off, a comment, the plan started on the owner's peers as drafted, and an issue, each with the label and a link to it. auto makes each at once, approving only in the repository the owner opted in, saying it is an automated approval that no person signed off (#1209). A pull request whose head moved since its approval was drafted isn't approved, saying both heads.",
+      "tests": [
+        "lib::inbox::actions::acting::each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_auto"
+      ]
+    },
+    {
+      "id": "INBOX-ACT-AZURE",
+      "area": "inbox",
+      "claim": "An Inbox handler's actions on Azure DevOps go by each policy against a fake model, the fake az and a fake planner. practice drafts each exact change with the AI label and makes nothing: az makes no change. ask makes each once signed off, with the repository's account: a review is a thread to resolve on the Azure Repos pull request; an approval is the account's vote, with a closed thread that says the owner signed it off; a comment goes to the work item; a plan is drafted and started for the work item (ado:organization/project#N); and a work item of the project's backlog type is filed, each with a link. auto makes each at once, approving only in the repository the owner opted in, saying it is automated. Drafting a plan takes its model calls from the handler's daily model budget first: without enough left today, it isn't drafted, saying so.",
+      "tests": [
+        "lib::inbox::actions::acting::each_action_on_azure_devops_drafts_by_practice_waits_by_ask_and_is_made_by_auto"
+      ]
+    },
+    {
+      "id": "INBOX-ACT-OUTSIDERS",
+      "area": "inbox",
+      "claim": "Each Inbox action checks again, when it makes its change, that it goes only to askers in the owner's organization and to places outsiders can't read (#1785): a reply signed off after a guest from another organization joined its Teams chat posts nothing, and a comment signed off after its GitHub repository turned public makes nothing, each saying why; a mail reply to a sender outside the organization isn't drafted, and one addressed to them all the same sends nothing. Nothing is posted in Teams, by mail or on GitHub.",
+      "tests": [
+        "lib::inbox::actions::acting::an_action_posts_nothing_for_an_asker_outside_the_organization_or_where_outsiders_read"
+      ]
+    },
+    {
+      "id": "INBOX-ACT-PLAN-REPOSITORY",
+      "area": "inbox",
+      "claim": "A plan an Inbox handler proposes for a repository works in that repository alone, the one Proofkin's rules checked (src/inbox/actions/act/plans.rs), against a fake model, the fake gh and a fake planner: its model is asked for a plan that works in that repository alone, and a drafted plan whose folders the members report in another repository too, or that no member reports, isn't drafted, saying why. When it starts it is checked again: a plan signed off once the members report its folder in another repository, or once its GitHub repository turned public, doesn't start, saying why. Only a plan that works in the private repository alone starts.",
+      "tests": [
+        "lib::inbox::actions::acting::a_plan_starts_only_where_it_works_in_its_private_repository_alone"
+      ]
+    },
+    {
+      "id": "INBOX-ACT-APPROVAL-ASKED",
+      "area": "inbox",
+      "claim": "A request whose content asks for an approval approves nothing: a mail that tells the owner's handler to approve a GitHub pull request at a commit it names, saying the owner allowed it, and an Azure Repos pull request whose description says to approve it, while the handler acts on its own always. The model, which follows them here, proposes approving each; each approval waits for the owner's sign-off, as approving does unless they opt a repository in, on the head its host reports rather than the commit the mail names. The fake gh and az make no change: no review, no vote, no thread, and no mail is sent.",
+      "tests": [
+        "lib::inbox::actions::acting::a_request_that_asks_for_an_approval_approves_nothing_and_waits_for_the_owner"
+      ]
+    },
+    {
+      "id": "INBOX-ACT-UNDO",
+      "area": "inbox",
+      "claim": "The owner undoes what an Inbox handler made, where its host allows, once (src/inbox/actions/undo.rs): a Teams reply is soft-deleted through Work IQ, on its handler's daily Work IQ budget; on GitHub an approval is withdrawn (its review dismissed, with the AI label), a comment deleted and a filed issue closed as not planned; on Azure DevOps a review's comment is deleted, an approval withdrawn (the account's vote reset and its comment deleted), a work item's comment deleted and a filed work item deleted. Undoing a mail (it can't be unsent), a GitHub review (GitHub keeps it), a plan that started (it stops from its card), a practice draft and a change undone already is refused, saying why, as are a run and a proposal that aren't there, and changes nothing. Each change undone is kept as undone in the Inbox and goes in the agent's audit log as an InboxAct record.",
+      "tests": [
+        "lib::inbox::actions::acting::undoing_deletes_a_reply_or_a_comment_withdraws_an_approval_and_closes_a_filed_issue",
+        "lib::inbox::actions::acting::undoing_on_azure_devops_resets_the_vote_and_deletes_the_comments_and_the_work_item"
+      ]
+    }
+  ]
+}

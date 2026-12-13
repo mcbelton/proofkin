@@ -55,7 +55,8 @@ pub use conditions::{
 };
 pub use modes::{
     ApproveMode, AutoApprove, AutoPolicy, AutoSource, enterprise_auto_sources,
-    managed_approve_auto, managed_settings_paths,
+    enterprise_auto_sources_in, managed_approve_auto, managed_settings_paths,
+    managed_settings_paths_in,
 };
 pub use opt_in::{ApprovePolicy, OtherPerson, confirm_people};
 pub use request::{ApproveAnswer, ApproveAsk, ApproveOutcome, Approvers, SignedWork};

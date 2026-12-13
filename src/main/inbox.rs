@@ -1,4 +1,10 @@
+use std::collections::BTreeMap;
+
 use super::*;
+use proofkin::inbox::actions::{
+    self, ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers,
+    Policy, Until, builtin,
+};
 use proofkin::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State, WorkItems, digest, repos, view,
 };
@@ -71,6 +77,307 @@ examples:
     /// Each connected repository's Inbox settings: the Inbox looks only while one is on.
     #[command(subcommand)]
     Repo(InboxRepoCommand),
+    /// The Inbox's handlers: each runs on the requests triage gives its kind and proposes what
+    /// to do, each action going by its policy (off, practice, ask or auto), and can follow
+    /// what a request names until it is done.
+    #[command(subcommand)]
+    Action(InboxActionCommand),
+}
+
+#[derive(Subcommand)]
+pub(super) enum InboxActionCommand {
+    /// List the handlers, each with its kind and what it covers, whether it is on, its actions
+    /// with their policies (each repository's own in brackets), when auto acts, the start of
+    /// its instructions, its skills, tools, follow and budget.
+    #[command(after_help = "\
+examples:
+  proofkin inbox action list --profile alice
+  proofkin inbox action list --json --profile alice")]
+    List {
+        /// Print them as JSON, with the actions and policies a handler can have.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Add a handler for a kind of request: triage gives the kind to the requests it covers,
+    /// and the handler runs on each one that waits for you, proposing only the actions it may
+    /// take. Each goes by its policy.
+    #[command(after_help = "\
+examples:
+  proofkin inbox action add review --about \"Someone asks you to review a pull request\" --action review --action approve --profile alice
+  proofkin inbox action add review --about \"Someone asks you to review a pull request\" --instructions \"Look at the tests first.\" --skills code-review --mcp tickets=get_ticket --action review=ask --action approve@github.com/contoso-labs/widgets=auto --auto always --until pull-request-approved --every-mins 10 --profile alice
+  proofkin inbox action add release --about \"Someone asks when a release ships\" --action reply --until-condition \"the release date is posted\" --for-hours 48 --profile alice
+A policy is off (it doesn't take the action), practice (the default: it drafts the exact change
+it would make, for you to grade), ask (the exact change waits for your sign-off) or auto (it
+makes it at once, within the handler's limits, only while you are away unless --auto always).
+Approving a pull request asks unless you say otherwise. It approves on its own only in the
+repositories you opt in, one by one (--action approve@<repo>=auto), while automatic approvals
+aren't forbidden (proofkin share approve-auto): your organization may require a human reviewer,
+and an automatic approval isn't one. Name a repository as proofkin inbox repo list shows it, or
+by its URL. The skills (proofkin skill list) and MCP servers (proofkin mcp list) must be the
+profile's: name each server's tools one by one, and pick ones that only read; Work IQ can't be
+one. With --until or --until-condition, it follows what each request names (a pull request, a
+work item or issue, a mail or Teams thread) until that is done, looking every 15 minutes, for 72
+hours and 10 runs at most unless you say otherwise.")]
+    Add {
+        /// The kind of request it handles, as triage names it: letters, digits, '-', '_' and
+        /// '.'.
+        kind: String,
+        /// Make it from this built-in handler, which brings what its kind covers and its
+        /// actions with their policies until you change them.
+        #[arg(long, value_name = "NAME")]
+        builtin: Option<String>,
+        /// Add it turned off: it doesn't run until you turn it on (proofkin inbox action set
+        /// <kind> --on).
+        #[arg(long)]
+        off: bool,
+        #[command(flatten)]
+        settings: HandlerArgs,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Change a handler: what you leave out stays as it is.
+    #[command(after_help = "\
+examples:
+  proofkin inbox action set review --action approve@github.com/contoso-labs/widgets=auto --profile alice
+  proofkin inbox action set review --action review=ask --no-action plan --profile alice
+  proofkin inbox action set review --until pull-request-merged --max-runs 20 --profile alice
+  proofkin inbox action set review --off --profile alice
+--action changes only the actions it names, and --no-action takes one away, or with @<repo> only
+that repository's own policy of it. --skills and --mcp replace the lists. A new --until keeps
+the follow's bounds. Opting a repository in to approving on its own prints that your
+organization may require a human reviewer, and is refused while automatic approvals are
+forbidden. The agent uses the change from its next look.")]
+    Set {
+        /// The handler's kind, as `proofkin inbox action list` shows it.
+        kind: String,
+        /// Turn it on.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Turn it off: it doesn't run, and its follows stop.
+        #[arg(long)]
+        off: bool,
+        #[command(flatten)]
+        settings: HandlerArgs,
+        /// Remove its skills.
+        #[arg(long, conflicts_with = "skills")]
+        no_skills: bool,
+        /// Remove its MCP tools.
+        #[arg(long, conflicts_with = "mcp")]
+        no_mcp: bool,
+        /// Take an action away from it, or with @REPO only that repository's own policy of it
+        /// (repeat for more).
+        #[arg(long = "no-action", value_name = "ACTION[@REPO]", value_parser = dropped_action)]
+        no_actions: Vec<Dropped>,
+        /// Stop following: its follows stop, and it starts no more.
+        #[arg(
+            long,
+            conflicts_with_all = ["until", "until_condition", "every_mins", "for_hours", "max_runs"]
+        )]
+        no_follow: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a handler: its follows stop, and its runs stay in the Inbox until they expire.
+    Remove {
+        /// The handler's kind, as `proofkin inbox action list` shows it.
+        kind: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// A handler's settings, as `proofkin inbox action add` and `set` take them.
+#[derive(ClapArgs)]
+pub(super) struct HandlerArgs {
+    /// What its kind covers, in one line: triage reads it to give requests the kind. A built-in
+    /// handler's kind has its built-in's unless you give one.
+    #[arg(long, value_name = "TEXT")]
+    about: Option<String>,
+    /// Your instructions to its model, at most 4000 characters; "" for none.
+    #[arg(long, value_name = "TEXT")]
+    instructions: Option<String>,
+    /// The skills its model uses, separated by commas; replaces its skills.
+    #[arg(long, value_name = "SKILLS", value_delimiter = ',')]
+    skills: Option<Vec<String>>,
+    /// An MCP server of the profile's and the read-only tools its model may use from it, named
+    /// one by one: SERVER=TOOL1,TOOL2 (repeat for more); replaces its tools.
+    #[arg(long, value_name = "SERVER=TOOLS")]
+    mcp: Vec<String>,
+    /// An action it may take with its policy where no repository has its own: ACTION=POLICY,
+    /// or ACTION for its default (practice; ask for approve); or a connected repository's own
+    /// policy of it: ACTION@REPO=POLICY (repeat for more). The actions: reply, reply-mail,
+    /// comment, review, approve, plan and file. The policies: off, practice, ask and auto.
+    #[arg(
+        long = "action",
+        value_name = "ACTION[@REPO][=POLICY]",
+        value_parser = action_policy
+    )]
+    actions: Vec<ActionArg>,
+    /// When auto acts: only while you are away (the default), or always.
+    #[arg(long, value_enum)]
+    auto: Option<AutoArg>,
+    /// Follow what each request names until this is done.
+    #[arg(long, value_enum, conflicts_with = "until_condition")]
+    until: Option<UntilArg>,
+    /// Follow what each request names until a condition of your own, in a line, which its model
+    /// checks with evidence.
+    #[arg(long, value_name = "TEXT")]
+    until_condition: Option<String>,
+    /// How often the follow looks, in minutes: 5 to 1440 (15 by default).
+    #[arg(long, value_name = "MINUTES")]
+    every_mins: Option<u32>,
+    /// How long the follow lasts at most, in hours: 1 to 336, which is 14 days (72 by
+    /// default).
+    #[arg(long, value_name = "HOURS")]
+    for_hours: Option<u32>,
+    /// The most runs the follow makes: 1 to 100 (10 by default).
+    #[arg(long, value_name = "N")]
+    max_runs: Option<u32>,
+    /// The most model calls it makes a day: 1 to 1000 (50 by default).
+    #[arg(long, value_name = "N")]
+    model_calls_per_day: Option<u32>,
+    /// The most Work IQ calls it makes a day, on the stand-in's daily Work IQ budget (50 by
+    /// default).
+    #[arg(long, value_name = "N")]
+    workiq_calls_per_day: Option<u32>,
+    /// The most looks its follows make a day: 1 to 5000 (300 by default).
+    #[arg(long, value_name = "N")]
+    looks_per_day: Option<u32>,
+}
+
+/// When a handler's auto acts, as `--auto` takes it.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum AutoArg {
+    /// Only while you are away: while your Outlook automatic replies are on, as the stand-in
+    /// reads them, or while proofkin standin away on says so.
+    Away,
+    /// Whether you are away or not.
+    Always,
+}
+
+impl AutoArg {
+    fn when(self) -> AutoWhen {
+        match self {
+            Self::Away => AutoWhen::Away,
+            Self::Always => AutoWhen::Always,
+        }
+    }
+}
+
+/// What a handler's follow waits for, as `--until` takes it.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum UntilArg {
+    /// The pull request the request names is approved.
+    PullRequestApproved,
+    /// It is merged.
+    PullRequestMerged,
+    /// It is closed, merged or not.
+    PullRequestClosed,
+    /// The work item or issue the request names is resolved.
+    WorkItemResolved,
+    /// The mail the request was asked in is answered.
+    MailAnswered,
+}
+
+impl UntilArg {
+    fn until(self) -> Until {
+        match self {
+            Self::PullRequestApproved => Until::PullRequestApproved,
+            Self::PullRequestMerged => Until::PullRequestMerged,
+            Self::PullRequestClosed => Until::PullRequestClosed,
+            Self::WorkItemResolved => Until::WorkItemResolved,
+            Self::MailAnswered => Until::MailAnswered,
+        }
+    }
+}
+
+/// An action and its policy, as `--action` takes them: `ACTION`, `ACTION=POLICY` or
+/// `ACTION@REPO=POLICY`.
+#[derive(Clone)]
+pub(super) struct ActionArg {
+    action: ActionKind,
+    /// The repository whose own policy it is, as given.
+    repo: Option<String>,
+    policy: Option<Policy>,
+}
+
+/// An action taken away, as `--no-action` takes it: `ACTION`, or `ACTION@REPO` for only a
+/// repository's own policy of it.
+#[derive(Clone)]
+pub(super) struct Dropped {
+    action: ActionKind,
+    /// The repository, as given.
+    repo: Option<String>,
+}
+
+/// The action called `name`, in any case.
+fn action_named(name: &str) -> Result<ActionKind, String> {
+    ActionKind::named(name).ok_or_else(|| {
+        let known = ActionKind::ALL.map(ActionKind::name).join(", ");
+        format!("{:?} isn't an action (they are {known})", name.trim())
+    })
+}
+
+/// The policy called `name`, in any case.
+fn policy_named(name: &str) -> Result<Policy, String> {
+    let name = name.trim();
+    let policy = Policy::ALL
+        .into_iter()
+        .find(|policy| policy.name().eq_ignore_ascii_case(name));
+    policy.ok_or_else(|| {
+        let known = Policy::ALL.map(Policy::name).join(", ");
+        format!("{name:?} isn't a policy (they are {known})")
+    })
+}
+
+/// The action `given` names (`ACTION` or `ACTION@REPO`), and its repository if it names one.
+fn action_in(given: &str) -> Result<(ActionKind, Option<String>), String> {
+    let Some((name, repo)) = given.split_once('@') else {
+        return Ok((action_named(given)?, None));
+    };
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return Err(format!("name the repository after the @ of {given:?}"));
+    }
+    Ok((action_named(name)?, Some(repo.to_owned())))
+}
+
+/// `--action`'s value: `ACTION`, `ACTION=POLICY` or `ACTION@REPO=POLICY`. Approving on its own
+/// is only for the repositories opted in one by one, so `approve=auto` is refused.
+fn action_policy(given: &str) -> Result<ActionArg, String> {
+    let (named, policy) = match given.rsplit_once('=') {
+        Some((named, policy)) => (named, Some(policy_named(policy)?)),
+        None => (given, None),
+    };
+    let (action, repo) = action_in(named)?;
+    if repo.is_some() && policy.is_none() {
+        return Err(format!(
+            "give the repository's own policy, as {action}@REPO=POLICY"
+        ));
+    }
+    if action == ActionKind::Approve && repo.is_none() && policy == Some(Policy::Auto) {
+        return Err(
+            "approving on its own is only for the repositories you opt in, one by one, as \
+             approve@REPO=auto: an approval is in your name"
+                .to_owned(),
+        );
+    }
+    Ok(ActionArg {
+        action,
+        repo,
+        policy,
+    })
+}
+
+/// `--no-action`'s value: `ACTION`, or `ACTION@REPO`.
+fn dropped_action(given: &str) -> Result<Dropped, String> {
+    if given.contains('=') {
+        return Err("--no-action takes ACTION or ACTION@REPO, without a policy".to_owned());
+    }
+    let (action, repo) = action_in(given)?;
+    Ok(Dropped { action, repo })
 }
 
 #[derive(Subcommand)]
@@ -381,6 +688,332 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 "profile '{}': {}",
                 profile.name,
                 view::describe_repo(&set, true)
+            );
+        }
+        InboxCommand::Action(command) => run_inbox_action(command)?,
+    }
+    Ok(())
+}
+
+/// What `proofkin inbox action set` takes away with its `--no-*` options.
+#[derive(Default)]
+struct Cleared {
+    skills: bool,
+    mcp: bool,
+    actions: Vec<Dropped>,
+    follow: bool,
+}
+
+/// The change `settings` and `cleared` make to `handler`, whose repositories `accounts`
+/// connected: each setting given is set, the others stay. `--action` and `--no-action` change
+/// only the actions they name (see [`actions_changed`]), a follow's bounds left out stay as
+/// they were (see [`follow_changed`]), and so do a budget's numbers.
+fn handler_change(
+    settings: HandlerArgs,
+    cleared: Cleared,
+    handler: &Handler,
+    accounts: &RepoAccounts,
+) -> Result<HandlerChange> {
+    let mcp = if cleared.mcp {
+        Some(BTreeMap::new())
+    } else if settings.mcp.is_empty() {
+        None
+    } else {
+        Some(proofkin::standin::parse_mcp(&settings.mcp)?)
+    };
+    let taken = if settings.actions.is_empty() && cleared.actions.is_empty() {
+        None
+    } else {
+        let (given, dropped) = (&settings.actions, &cleared.actions);
+        Some(actions_changed(handler, given, dropped, accounts)?)
+    };
+    let follow = follow_changed(&settings, handler.follow.as_ref(), cleared.follow)?;
+    let budgets = [
+        settings.model_calls_per_day,
+        settings.workiq_calls_per_day,
+        settings.looks_per_day,
+    ];
+    let budget = budgets.iter().any(Option::is_some).then(|| Budget {
+        model_calls_per_day: settings
+            .model_calls_per_day
+            .unwrap_or(handler.budget.model_calls_per_day),
+        workiq_calls_per_day: settings
+            .workiq_calls_per_day
+            .unwrap_or(handler.budget.workiq_calls_per_day),
+        looks_per_day: settings
+            .looks_per_day
+            .unwrap_or(handler.budget.looks_per_day),
+    });
+    Ok(HandlerChange {
+        about: settings.about,
+        on: None,
+        instructions: settings.instructions,
+        skills: if cleared.skills {
+            Some(Vec::new())
+        } else {
+            settings.skills
+        },
+        mcp,
+        actions: taken,
+        auto: settings.auto.map(AutoArg::when),
+        follow,
+        budget,
+    })
+}
+
+/// `handler`'s actions with the policies `given` set, after those `dropped` are taken away:
+/// `ACTION=POLICY` sets the action's policy where no repository has its own, and
+/// `ACTION@REPO=POLICY` the repository's own, named as `accounts` connected it; an action the
+/// handler didn't take starts at its default policy (see [`ActionKind::default_policy`]).
+/// Taking away an action it doesn't take, or a repository's own policy it doesn't have, is
+/// refused.
+fn actions_changed(
+    handler: &Handler,
+    given: &[ActionArg],
+    dropped: &[Dropped],
+    accounts: &RepoAccounts,
+) -> Result<BTreeMap<ActionKind, ActionPolicy>> {
+    let mut taken = handler.actions.clone();
+    for drop in dropped {
+        let missing = || {
+            anyhow!(
+                "the handler '{}' doesn't take the action {}",
+                handler.kind,
+                drop.action
+            )
+        };
+        let Some(repo) = &drop.repo else {
+            taken.remove(&drop.action).ok_or_else(missing)?;
+            continue;
+        };
+        let policy = taken.get_mut(&drop.action).ok_or_else(missing)?;
+        let name = repo_named(accounts, repo);
+        let Some(known) = policy
+            .repos
+            .keys()
+            .find(|known| known.eq_ignore_ascii_case(&name))
+            .cloned()
+        else {
+            bail!(
+                "the handler '{}' has no policy of its own for {} in {name}",
+                handler.kind,
+                drop.action
+            );
+        };
+        policy.repos.remove(&known);
+    }
+    for arg in given {
+        let default = ActionPolicy::of(arg.action.default_policy());
+        let policy = taken.entry(arg.action).or_insert(default);
+        match (&arg.repo, arg.policy) {
+            (None, Some(set)) => policy.policy = set,
+            (Some(repo), Some(set)) => {
+                let name = repo_named(accounts, repo);
+                policy
+                    .repos
+                    .retain(|known, _| !known.eq_ignore_ascii_case(&name));
+                policy.repos.insert(name, set);
+            }
+            _ => {}
+        }
+    }
+    Ok(taken)
+}
+
+/// `repo` as `accounts` connected it (`host/slug`), or as its URL names it; else as given, which
+/// the handler's checks then refuse, saying it isn't connected.
+fn repo_named(accounts: &RepoAccounts, repo: &str) -> String {
+    repos::named(accounts, repo)
+        .or_else(|_| proofkin::repo_connect::recognize(repo.trim()))
+        .map_or_else(|_| repo.trim().to_owned(), |named| named.to_string())
+}
+
+/// The follow `settings` give a handler that has the follow `current`: `Some(None)` to stop
+/// following (`stop`), None when they don't change it. A new condition keeps the follow's
+/// bounds, a follow new to the handler starts at the default ones (see [`Follow::new`]), and a
+/// bound given replaces its own. Bounds given for a handler that follows nothing, without a
+/// condition, are refused.
+fn follow_changed(
+    settings: &HandlerArgs,
+    current: Option<&Follow>,
+    stop: bool,
+) -> Result<Option<Option<Follow>>> {
+    if stop {
+        return Ok(Some(None));
+    }
+    let until = match (settings.until, &settings.until_condition) {
+        (Some(until), _) => Some(until.until()),
+        (None, Some(condition)) => Some(Until::Custom(condition.trim().to_owned())),
+        (None, None) => None,
+    };
+    let bounds = [settings.every_mins, settings.for_hours, settings.max_runs];
+    if until.is_none() && bounds.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let follow = match (until, current) {
+        (Some(until), Some(current)) => Follow {
+            until,
+            ..current.clone()
+        },
+        (Some(until), None) => Follow::new(until),
+        (None, Some(current)) => current.clone(),
+        (None, None) => bail!(
+            "--every-mins, --for-hours and --max-runs bound a follow: say until when it follows \
+             with --until or --until-condition"
+        ),
+    };
+    Ok(Some(Some(Follow {
+        every_mins: settings.every_mins.unwrap_or(follow.every_mins),
+        for_hours: settings.for_hours.unwrap_or(follow.for_hours),
+        max_runs: settings.max_runs.unwrap_or(follow.max_runs),
+        ..follow
+    })))
+}
+
+/// A refusal of a handler or its change, naming the option it is about.
+fn refused((field, e): actions::Refused) -> anyhow::Error {
+    let option = match field {
+        "about" => "--about",
+        "builtin" => "--builtin",
+        "instructions" => "--instructions",
+        "skills" => "--skills",
+        "mcp" => "--mcp",
+        "actions" => "--action",
+        _ => return e,
+    };
+    anyhow!("{option}: {e:#}")
+}
+
+/// That `profile` has no handler of the kind `kind`.
+fn no_handler(profile: &Profile, kind: &str) -> anyhow::Error {
+    anyhow!(
+        "there is no handler of the kind {:?} (proofkin inbox action list --profile {} lists them)",
+        kind.trim(),
+        profile.name
+    )
+}
+
+/// Prints what `profile`'s handler is now, after `done` ("added", "changed"), and the notice
+/// of approving on its own the change came with, if it did.
+fn print_saved(profile: &Profile, done: &str, saved: &actions::Saved) {
+    println!(
+        "profile '{}': {done} the handler '{}'",
+        profile.name, saved.handler.kind
+    );
+    print!("{}", saved.handler.describe(&builtin::all()));
+    if let Some(notice) = &saved.notice {
+        println!("{notice}");
+    }
+}
+
+fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
+    let builtins = builtin::all();
+    match command {
+        InboxActionCommand::List { json, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let handlers = Handlers::load(&profile)?;
+            if json {
+                let out = handlers.to_json(&profile, &builtins);
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            let name = &profile.name;
+            match handlers.handlers.len() {
+                0 => {
+                    println!(
+                        "profile '{name}' has no Inbox handlers: each request that needs action waits for you; add one with: proofkin inbox action add <kind> --about \"<what it covers>\" --action <action> --profile {name}"
+                    );
+                    return Ok(());
+                }
+                1 => println!("profile '{name}': 1 Inbox handler"),
+                count => println!("profile '{name}': {count} Inbox handlers"),
+            }
+            for handler in &handlers.handlers {
+                print!("{}", handler.describe(&builtins));
+            }
+            let approving = handlers
+                .handlers
+                .iter()
+                .any(|h| !h.auto_approving().is_empty());
+            if approving && let Some(by) = profile.auto_approvals().forbidden_by {
+                println!(
+                    "automatic approvals are forbidden by {by}: where a handler approves pull requests on its own, it asks you instead"
+                );
+            }
+        }
+        InboxActionCommand::Add {
+            kind,
+            builtin: from,
+            off,
+            settings,
+            profile,
+        } => {
+            let profile = owners_profile(&profile.name)?;
+            let accounts = RepoAccounts::load(&profile.dir)?;
+            let made = match &from {
+                None => Handler::new(&kind, ""),
+                Some(name) => match builtin::named(&builtins, name) {
+                    Some(builtin) => Handler {
+                        kind: kind.clone(),
+                        ..Handler::of_builtin(builtin)
+                    },
+                    None => Handler {
+                        builtin: Some(name.clone()),
+                        ..Handler::new(&kind, "")
+                    },
+                },
+            };
+            let change = HandlerChange {
+                on: off.then_some(false),
+                ..handler_change(settings, Cleared::default(), &made, &accounts)?
+            };
+            let handler = change.applied(made);
+            let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused)?;
+            print_saved(&profile, "added", &added);
+        }
+        InboxActionCommand::Set {
+            kind,
+            on,
+            off,
+            settings,
+            no_skills,
+            no_mcp,
+            no_actions,
+            no_follow,
+            profile,
+        } => {
+            let profile = owners_profile(&profile.name)?;
+            let handlers = Handlers::load(&profile)?;
+            let Some(current) = handlers.get(&kind) else {
+                return Err(no_handler(&profile, &kind));
+            };
+            let accounts = RepoAccounts::load(&profile.dir)?;
+            let cleared = Cleared {
+                skills: no_skills,
+                mcp: no_mcp,
+                actions: no_actions,
+                follow: no_follow,
+            };
+            let change = HandlerChange {
+                on: (on || off).then_some(on),
+                ..handler_change(settings, cleared, current, &accounts)?
+            };
+            if change == HandlerChange::default() {
+                bail!("give a setting to change (proofkin inbox action set --help lists them)");
+            }
+            let set =
+                actions::handlers::set(&profile, &kind, change, &builtins).map_err(refused)?;
+            print_saved(&profile, "changed", &set);
+        }
+        InboxActionCommand::Remove { kind, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            if Handlers::load(&profile)?.get(&kind).is_none() {
+                return Err(no_handler(&profile, &kind));
+            }
+            let removed = actions::handlers::remove(&profile, &kind).map_err(refused)?;
+            println!(
+                "profile '{}': removed the handler '{}': its follows stop, and its runs stay in the Inbox until they expire",
+                profile.name, removed.kind
             );
         }
     }

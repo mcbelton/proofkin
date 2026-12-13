@@ -230,8 +230,8 @@ async fn the_cheap_rules_skip_automated_cc_only_answered_and_outsiders_mail_with
 
 /// An answer counts as none unless it is the fixed JSON shape, with a confidence of 0 to 100,
 /// and names only a kind and a repository of the catalogs, in any case: the kind and the
-/// repository it keeps are the catalogs'. With the actions catalog empty, as it is until
-/// #2188, any kind counts as none, and act with no kind waits for the owner. The prompt lists
+/// repository it keeps are the catalogs'. With the actions catalog empty, as it is without a
+/// handler, any kind counts as none, and act with no kind waits for the owner. The prompt lists
 /// both catalogs: each repository with its description, keywords, whether it is a work
 /// repository, where its work items are and its Teams channels, with the ID the stand-in looked
 /// up for a channel named without one, which is where a Teams item says it was asked.
@@ -314,7 +314,7 @@ fn an_answer_not_in_the_shape_or_naming_what_isnt_in_the_catalogs_is_none() {
     assert_eq!(prose.verdict, Verdict::None);
 
     let empty = Catalogs {
-        actions: actions(),
+        actions: actions(&Handlers::default(), &[]),
         ..catalogs.clone()
     };
     assert_eq!(answered(good, &empty).verdict, Verdict::None);

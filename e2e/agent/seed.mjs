@@ -111,7 +111,11 @@ async function seedStandin(agent) {
  * acme/app connected to the GitHub CLI's account (the profile's own, so nothing else changes),
  * its Inbox settings, off, so no source looks, and requests already triaged, so triage leaves
  * them as they are: two waiting for the owner, one asked in two places, one for their
- * information, graded, and one ignored. `now` is in seconds. Their words have no hyphen. */
+ * information, graded, and one ignored. Its handlers (#2188): one on, whose run on the first
+ * request left a practice draft to grade, an approval waiting for the owner's sign-off and a
+ * comment made, and which follows the board's issue #101, its next look an hour away, so nothing
+ * looks while the check runs; and one off. No triage names a kind, so no handler runs again.
+ * `now` is in seconds. Their words have no hyphen. */
 export function inboxFiles(now) {
   const item = (source, id, ago, sender, where, subject, text, link) => ({
     source, id, at: now - ago, seen: now, sender, where, ...(link ? { link } : {}), subject, text,
@@ -121,6 +125,12 @@ export function inboxFiles(now) {
   });
   const bob = { id: "bob@example.com", name: "Bob Example" };
   const ana = { id: "ana@example.com", name: "Ana Example" };
+  const app = "github.com/acme/app";
+  const pull = { repo: app, pull: 12, head: "4f2a9c1e", label: "Alice (AI)" };
+  const proposal = (action, target, policy, text, where, acted) => ({
+    action, target, repo: app, policy, text,
+    acted: { policy, at: now - 50, ...acted, change: { action, target, repo: app, at: where, text } },
+  });
   return {
     accounts: { accounts: [{ host: "github.com", slug: "acme/app", account: { kind: "gh-auth", user: "alice" } }] },
     repos: {
@@ -157,6 +167,45 @@ export function inboxFiles(now) {
           triage: triage("none", null, 95, "A newsletter.", "A weekly newsletter"),
         },
       ],
+    },
+    handlers: {
+      handlers: [
+        {
+          kind: "review", about: "Someone asks you to review a pull request", instructions: "Read the change and its tests before you comment.",
+          actions: { review: { policy: "practice" }, approve: { policy: "ask" }, comment: { policy: "auto" } }, auto: "always",
+          follow: { until: "work-item-resolved", every_mins: 15, for_hours: 72, max_runs: 10 },
+          budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 },
+        },
+        {
+          kind: "release", about: "Someone asks when a release ships", on: false, actions: { reply: { policy: "ask" } }, auto: "away",
+          budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 },
+        },
+      ],
+    },
+    runs: {
+      runs: [{
+        id: "7b8c9d0e", handler: "review", request: "1a2b3c4d", revision: 1, triaged: now - 60, at: now - 50, outcome: "proposed",
+        proposals: [
+          proposal("review", `pull request ${app}#12`, "practice", "The passkey flow reads well. Add a test for the email fallback before Friday.",
+            pull, { status: "practice" }),
+          proposal("approve", `pull request ${app}#12`, "ask", "Approved: the passkey sign in works as described.",
+            pull, { status: "asking" }),
+          proposal("comment", `issue ${app}#101`, "auto", "The review of pull request 12 is under way.",
+            { repo: app, issue: 101, label: "Alice (AI)" }, {
+              status: "done",
+              ended: { at: now - 45, text: "Done", link: "https://github.com/acme/app/issues/101#issuecomment-4242", made: { comment: 4242 } },
+            }),
+        ],
+        summary: "Review the passkey change, approve it once it has its test, and say so on its issue",
+        why: "Bob asks you to review pull request 12 before Friday.", model: "copilot/gpt-5", model_calls: 1, workiq_calls: 0,
+      }],
+    },
+    follows: {
+      follows: [{
+        id: "8c9d0e1f", handler: "review", request: "1a2b3c4d", thing: { kind: "issue", repo: app, number: 101 },
+        until: "work-item-resolved", every_mins: 15, max_runs: 10, started: now - 50, deadline: now + 72 * 3600, status: "following",
+        runs: 0, looks: 1, next: now + 3600, looked: now - 40, seen: { at: now - 40, facts: { state: "open" } },
+      }],
     },
   };
 }
@@ -260,5 +309,13 @@ export async function verify(agent) {
   need(inbox.requests.length === 4 && inbox.counts.waiting === 2, "the Inbox's requests, two waiting");
   const inboxRepos = await call(agent, "GET", "/api/inbox/repos");
   need(inboxRepos.repos.some((r) => r.name === "github.com/acme/app" && r.connected && r.channels.length), "acme/app's Inbox settings");
+  const handlers = await call(agent, "GET", "/api/inbox/actions");
+  need(handlers.handlers.length === 2 && handlers.handlers.some((h) => h.kind === "review" && h.on), "the Inbox's handlers, review on");
+  const runs = await call(agent, "GET", "/api/inbox/runs");
+  const proposals = runs.runs[0]?.proposals ?? [];
+  need(runs.runs.length === 1 && proposals.map((p) => p.acted?.status).join() === "practice,asking,done" && proposals[2].acted.undo?.can,
+    "review's run: a practice draft, a sign-off and a change it can undo");
+  const follows = await call(agent, "GET", "/api/inbox/follows");
+  need(follows.follows.length === 1 && follows.follows[0].status === "following", "review's follow of issue #101");
   return lines;
 }

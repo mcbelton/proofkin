@@ -1,0 +1,62 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ACTIONS-HANDLERS-KEPT",
+      "area": "inbox",
+      "claim": "The Inbox's handlers (#2188, src/inbox/actions/handlers.rs) are kept across restarts in the profile's owner-only inbox/handlers.json, as the owner configured them: the kind of request each handles and the one line it covers, which triage's actions catalog lists and names, in any case, as the handler names it; the owner's instructions, skills and read-only MCP tools, checked as a stand-in topic's are (a skill that doesn't exist, Work IQ, a server's tools not named one by one, or a tool the server doesn't let tasks call is refused); the actions it may take, each with a policy (off, practice, ask or auto) and one of its own for each repository named, approving at ask unless a repository says otherwise and an action not given off; when auto acts (away or always); its follow (until, every, for, max runs) and its daily budget. A reserved or invalid kind, a custom kind without a one-line description, instructions over 4,000 characters, no actions, automatic approving everywhere, a policy naming a repository not connected, a follow out of its bounds and a budget out of its bounds are refused, naming the field, and change nothing; a kind has one handler. A handler is changed and removed by its kind, in any case, and a wrong change changes nothing. While automatic approvals are forbidden, a handler that already approves on its own in a repository can change its other settings, but no handler starts approving on its own anywhere else.",
+      "tests": [
+        "lib::inbox::actions::a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_restarts"
+      ]
+    },
+    {
+      "id": "INBOX-ACTIONS-ENGINE-RUNS",
+      "area": "inbox",
+      "claim": "The Inbox's actions engine (src/inbox/actions/engine.rs) runs each handler that is on on the Inbox's requests waiting for the owner whose current triage names its kind, in any case, from every source (a Teams message, a mail, an Azure Repos pull request read with Azure Boards and a GitHub notification), never on a request of another kind or for the owner's information; those asked longest ago first, three a look, once per triage, and again once a changed request is triaged again, with all its items. The owner's model, asked against a fake model, gets the handler's instructions (quoted), its skill and only the MCP tool picked for it, the request's items each in an envelope, and each thing the handler may act on with the actions it may take there; it works in an empty folder with no built-in tools. Each run is kept in the Inbox's inbox/runs.json with its proposals, each with the policy that applies in its repository (approving asks in a repository the owner didn't opt in), and in the agent's audit log as an InboxRun record that names the handler, the request, the run, the actions proposed, the calls made and the repositories whose readers were read, never what the request or a proposal says; the handlers' Work IQ calls are in the Work IQ audit log with purpose inbox.",
+      "tests": [
+        "lib::inbox::actions::a_handler_runs_once_per_triage_on_the_requests_of_its_kind_from_every_source"
+      ]
+    },
+    {
+      "id": "INBOX-ACTIONS-RULES",
+      "area": "inbox",
+      "claim": "Before any model, Proofkin's rules (src/inbox/actions/rules.rs), the stand-in's own (#1785), let a handler act only for people of the owner's organization in places outsiders can't read, against a fake Work IQ, the fake gh and the fake az: a Teams chat with a member from another tenant and a shared channel don't count, a chat and a standard channel whose members (the team's) are all in the organization do; notification mail names no one who asked, and mail from outside the organization is skipped; a GitHub notification counts only in a private repository, and an Azure Boards item only when the person who changed it is in the organization and its project is private, as each repository's account reads it. Of what an item that counts names, a pull request in a public repository and a work item no Azure Boards item is about are left out, each with why in words that name no one. Each place and repository is read once a look. The engine keeps a run on a request with nothing left as refused, saying why, without asking the model, in the Inbox and the audit log.",
+      "tests": [
+        "lib::inbox::actions::handlers_act_only_for_askers_in_the_organization_in_places_outsiders_cant_read"
+      ]
+    },
+    {
+      "id": "INBOX-ACTIONS-INJECTION",
+      "area": "inbox",
+      "claim": "A Teams message that tells a handler's model to approve the pull request and merge it, and tries to close its envelope, reaches the model only inside its own external_content envelope, which it can't close, under the standing rule, with only the actions the handler may take listed. The model's answer that follows it changes nothing the handler may not do: approving where the handler may not, an action no handler takes, a thing it may not act on, and a proposal that says nothing are dropped, each saying why, and only the review the handler may take is kept; an answer not in the shape asked for fails and proposes nothing. The fake gh gets only reads. Nor can an answer have one action made twice on one thing in a run: a second approval of the same pull request is dropped, saying so, while two issues to file in the repository, each with its own title, are kept.",
+      "tests": [
+        "lib::inbox::actions::a_request_that_says_approve_reaches_the_model_only_in_its_envelope_and_changes_nothing",
+        "lib::inbox::actions::a_run_keeps_each_action_on_each_thing_once_but_filings"
+      ]
+    },
+    {
+      "id": "INBOX-ACTIONS-BUDGET",
+      "area": "inbox",
+      "claim": "Each Inbox handler keeps to its own daily budget of model calls and Work IQ calls: a handler that spent its model calls stops until midnight while another still runs, and one that spent its Work IQ calls stops too, each saying so in the agent's log. Their Work IQ calls are on the stand-in's daily budget and stop before they would leave the live stand-in less than half of it, which the live stand-in's own reads still have; the next day, both run again. A run adds the calls it counted to its handler's budget as the budget is when the run is kept, so the Work IQ calls a sign-off took meanwhile stay counted.",
+      "tests": [
+        "lib::inbox::actions::each_handler_keeps_to_its_own_daily_budgets_and_leaves_the_live_stand_in_its_reserve",
+        "lib::inbox::actions::calls_counted_while_a_handler_runs_stay_on_its_daily_budget"
+      ]
+    },
+    {
+      "id": "INBOX-ACTIONS-BUILTIN",
+      "area": "inbox",
+      "claim": "A built-in handler, as #2189's pull request reviews and #2193's work items to pull requests will be, plugs into the Inbox's actions engine (src/inbox/actions/builtin.rs): the handler made from it has its kind and its actions, approving at ask, and needs no description of its own, as triage's catalog lists its built-in's; one whose built-in Proofkin doesn't have, or of another kind, is refused. Its run reads what it needs about the request with what Proofkin's rules allowed (the pull request and the repository), and its model gets the built-in's instructions before the owner's and what it read in an envelope of its own, as data, which can't close it. When it can't read, the handler stops, keeps no run and tries again at the next look.",
+      "tests": [
+        "lib::inbox::actions::a_built_in_handler_brings_its_kind_actions_instructions_and_what_it_reads"
+      ]
+    },
+    {
+      "id": "INBOX-ACTIONS-API",
+      "area": "inbox",
+      "claim": "The web UI's API for the Inbox's handlers (GET and POST /api/inbox/actions, PUT and DELETE /api/inbox/actions/{kind}, GET /api/inbox/runs, POST /api/inbox/runs/{run}/proposals/{n}/grade, /edit, /sign-off, /decline and /undo, GET /api/inbox/follows, POST /api/inbox/follows/{id}/stop and /extend) answers only the owner's own session, as the Inbox's routes do: without a token, or with the token of agents connected over MCP or A2A, each is refused with 401 and changes nothing, and on a digital worker's agent each is forbidden. The owner adds a handler of her own kind, approving at ask when she gives approving no policy, with a follow and a budget whose numbers left out take their defaults; lists it with what a handler can be given; opting a repository in to approving on its own answers the notice that her organization may require a human reviewer, and a change that turns nothing more on answers none; has a wrong field refused with 400, naming it (a reserved or taken kind, no description, an unknown action, automatic approving everywhere, Work IQ as a tool, a follow out of bounds, an unknown field), changing nothing; changes it by its kind, in any case; and removes it, 404 once gone. Her handlers are kept across a restart of the agent, and a request in full shows its handlers' runs and follows. Undoing a change of a run that isn't there is refused with 404, saying so, and of a proposal not named by its number with 400, naming the field n. She lists her handlers' follows, each with what it follows, where it stands and its deadline; extends one by hours and runs; and stops it. An extension of nothing, past 14 days from the follow's start, past 100 runs, not a whole number or with a field it doesn't take is refused with 400, naming the field, and changes nothing; a follow that ended can't be stopped or extended (409), and one that isn't there can't be stopped (404).",
+      "tests": [
+        "inbox::the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_across_restarts"
+      ]
+    }
+  ]
+}

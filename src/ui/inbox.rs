@@ -1,26 +1,52 @@
 //! The owner's routes for the Inbox (#2192, see [`crate::inbox`]): its requests, where each
 //! was asked with the link there, its triage and why, and its state; ignoring one and having it
 //! triaged again; the owner's grades of triage and how often it was right, per kind; each
-//! connected repository's Inbox settings; and the daily digest. Like every route of the web
-//! UI's API but the sign-in ones, they answer only the owner's own session: no peer, and no
-//! agent connected over MCP or A2A, reads or changes the Inbox. A digital worker has none: its
-//! owner's agent has it.
+//! connected repository's Inbox settings; the daily digest; and the handlers the owner
+//! configures for the kinds triage names, with their runs on each request (#2188, see
+//! [`crate::inbox::actions`]). Like every route of the web UI's API but the sign-in ones, they
+//! answer only the owner's own session: no peer, and no agent connected over MCP or A2A, reads
+//! or changes the Inbox. A digital worker has none: its owner's agent has it.
 //!
-//! Nothing here acts on a request: ignoring, triaging again and grading change only the Inbox.
+//! Nothing here acts on a request: ignoring, triaging again and grading change only the Inbox,
+//! and the handlers' settings only the handlers. The handlers act on their own proposals, by
+//! their policies (see [`crate::inbox::actions::policies`]); the owner grades their practice
+//! drafts (see [`grade_proposal`]), edits, signs off or declines the changes that wait for her
+//! sign-off (see [`edit_proposal`], [`sign_off`] and [`decline_proposal`]), undoes a change one
+//! made, where its host allows (see [`undo`]), and lists their follows, stopping or extending
+//! each (see [`list_follows`]). Triaging a request again gives one a follow handed over to the
+//! owner back to the handlers. While the web UI runs, it drafts and starts the plans the
+//! handlers propose (see [`serve_plans`]).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use clap::ValueEnum;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::standin::{list, object, only, refused, text};
-use super::{ApiError, AppState, internal};
+use super::{ApiError, AppState, Shared, internal};
+use crate::audit::AuditLog;
+use crate::inbox::actions::{
+    self, ActionKind, ActionPolicy, AutoWhen, Budget, BuiltIn, Edit, Follow, Followed, Follows,
+    Grading, Handler, HandlerChange, Handlers, Planner, Policy, Proposal, Refusal, Run, Runs,
+    Started, Tools, Until, act, builtin, follows,
+};
 use crate::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State as RequestState, WorkItems, digest,
     repos, triage, view,
 };
 use crate::profile::Profile;
-use crate::repo_account::RepoAccounts;
+use crate::repo_account::{Cli, OsCredentialStore, RepoAccounts};
+use crate::standin::practice::Grade;
+use crate::tracker::WorkRepos;
+use crate::workiq::audit::SystemClock;
+
+/// How the plans the Inbox's handlers start say who asked for them.
+const VIA: &str = "Inbox";
 
 /// The profile as it is now, refused if it is a digital worker's: the Inbox is its owner's.
 fn owners(s: &AppState) -> Result<Profile, ApiError> {
@@ -84,7 +110,7 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
     })))
 }
 
-/// One request in full, with its messages.
+/// One request in full, with its messages, its handlers' runs and their follows, newest first.
 pub(super) async fn get_request(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -92,7 +118,18 @@ pub(super) async fn get_request(
     let profile = owners(&s)?;
     let requests = Requests::load(&profile).map_err(failed)?;
     match requests.get(&id) {
-        Some(request) => Ok(Json(view::request_json(request, true))),
+        Some(request) => {
+            let runs = Runs::load(&profile).map_err(failed)?;
+            let follows = Follows::load(&profile).map_err(failed)?;
+            let mut value = view::request_json(request, true);
+            value["runs"] = runs.of_request(&id).into_iter().map(run_json).collect();
+            value["follows"] = follows
+                .of_request(&id)
+                .into_iter()
+                .map(follow_json)
+                .collect();
+            Ok(Json(value))
+        }
         None => Err(no_request(&id)),
     }
 }
@@ -289,4 +326,706 @@ pub(super) async fn set_digest(
     };
     digest::set_daily(&profile, switch("daily", daily)?).map_err(failed)?;
     Ok(Json(digest_of(&profile)?))
+}
+
+/// The fields a handler takes besides its kind, as `PUT /api/inbox/actions/{kind}` changes
+/// them.
+const HANDLER_FIELDS: [&str; 9] = [
+    "about",
+    "on",
+    "instructions",
+    "skills",
+    "mcp",
+    "actions",
+    "auto",
+    "follow",
+    "budget",
+];
+
+/// A handler's run as the API answers it: its outcome, its proposals with their policies and
+/// what Proofkin did with each (with the SHA-256 of the change it drafted, which a sign-off
+/// names, and for a change made, whether it can be undone, or why not), what was dropped and
+/// left out and why, when it ran, and the model and the calls it used.
+fn run_json(run: &Run) -> Value {
+    let mut value = serde_json::to_value(run).unwrap_or(Value::Null);
+    value["at_ms"] = json!(run.at.saturating_mul(1000));
+    let actions = act::all();
+    if let Some(shown) = value["proposals"].as_array_mut() {
+        for (shown, proposal) in shown.iter_mut().zip(&run.proposals) {
+            let Some(acted) = &proposal.acted else {
+                continue;
+            };
+            let Some(change) = &acted.change else {
+                continue;
+            };
+            shown["acted"]["digest"] = json!(change.digest());
+            if acted.status == actions::Status::Done {
+                let made = acted
+                    .ended
+                    .as_ref()
+                    .map_or(&Value::Null, |ended| &ended.made);
+                let undoable = match act::of_kind(&actions, change.action) {
+                    Some(action) => action.undoable(change, made),
+                    None => Err(format!(
+                        "Proofkin doesn't take the action {}",
+                        change.action
+                    )),
+                };
+                shown["acted"]["undo"] = match undoable {
+                    Ok(()) => json!({ "can": true }),
+                    Err(why) => json!({ "can": false, "why": why }),
+                };
+            }
+        }
+    }
+    value
+}
+
+/// The owner's handlers, and what a handler can be given (see [`Handlers::to_json`]).
+fn handlers_of(profile: &Profile) -> Result<Value, ApiError> {
+    let handlers = Handlers::load(profile).map_err(failed)?;
+    Ok(handlers.to_json(profile, &builtin::all()))
+}
+
+/// The owner's handlers, and what a handler can be given (see [`handlers_of`]).
+pub(super) async fn list_handlers(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    Ok(Json(handlers_of(&profile)?))
+}
+
+/// The handlers' latest runs, newest first: at most 100.
+pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let runs = Runs::load(&profile).map_err(failed)?;
+    let listed: Vec<Value> = runs.runs.iter().rev().take(100).map(run_json).collect();
+    Ok(Json(json!({ "runs": listed })))
+}
+
+/// The number of the proposal a route names, from 1, or refused naming the field `n`.
+fn proposal_number(n: &str) -> Result<usize, ApiError> {
+    n.trim()
+        .parse()
+        .map_err(|_| refused("n", "a proposal is named by its number in its run, from 1"))
+}
+
+/// What a change a handler proposed is made or undone with, at the owner's word: the CLIs, the
+/// repository tokens, the agent's audit log, and the built-in handlers and the actions.
+struct Kit {
+    gh: Cli,
+    az: Cli,
+    store: OsCredentialStore,
+    audit: AuditLog,
+    builtins: Vec<Arc<dyn BuiltIn>>,
+    actions: Vec<Arc<dyn act::Action>>,
+}
+
+impl Kit {
+    fn new(profile: &Profile) -> Self {
+        Self {
+            gh: Cli::gh(),
+            az: Cli::az(),
+            store: OsCredentialStore::new(profile.clone()),
+            audit: AuditLog::new(profile.audit_path()),
+            builtins: builtin::all(),
+            actions: act::all(),
+        }
+    }
+
+    fn tools(&self) -> Tools<'_> {
+        Tools {
+            gh: &self.gh,
+            az: &self.az,
+            store: &self.store,
+            audit: &self.audit,
+            clock: &SystemClock,
+            builtins: &self.builtins,
+            actions: &self.actions,
+            env: &crate::profile::process_env,
+        }
+    }
+}
+
+/// The owner's answer to a proposal of the run `run`, as the routes give it: the proposal as it
+/// is now, `proposal`, and its run as [`list_runs`] lists it.
+fn answered(profile: &Profile, run: &str, proposal: &Proposal) -> Result<Json<Value>, ApiError> {
+    let runs = Runs::load(profile).map_err(failed)?;
+    Ok(Json(json!({
+        "proposal": proposal,
+        "run": runs.get(run.trim()).map(run_json),
+    })))
+}
+
+/// Undoes the change proposal `n` (from 1) of the run `run` made, where its host allows (see
+/// [`crate::inbox::actions::undo`]): a Teams reply or a comment deleted, an approval withdrawn,
+/// a filed work item deleted, a filed issue closed. Answers the proposal as it ended (undone,
+/// or still made, saying why not) and its run. Refused, changing nothing: a run or a proposal
+/// that isn't there (404), and one that made nothing, or whose host doesn't let it be undone
+/// (409), saying why.
+pub(super) async fn undo(
+    State(s): State<AppState>,
+    Path((run, n)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let n = proposal_number(&n)?;
+    let connect = crate::standin::away::connect(&profile);
+    let client = connect().ok();
+    let kit = Kit::new(&profile);
+    let undone = actions::undo::undo(&profile, client.as_ref(), &kit.tools(), &run, n)
+        .await
+        .map_err(refusal)?;
+    answered(&profile, &run, &undone)
+}
+
+/// The text the field `field` of `body` gives, if it gives one: null and left out are none.
+fn optional_text(body: &Map<String, Value>, field: &str) -> Result<Option<String>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(given) => Ok(Some(text(field, given)?)),
+    }
+}
+
+/// Grades the practice draft of proposal `n` (from 1) of the run `run` for the owner, as the
+/// stand-in's places practice takes a grade: `{"grade", "text", "note"}`, `grade` being `good`,
+/// `small-edits` (with `text`, the draft's text as she edited it) or `wrong` (with an optional
+/// `note`); see [`actions::policies::grade`]. Grading it again replaces the grade. Answers the
+/// proposal as graded and its run. Refused, changing nothing: a run or a proposal that isn't
+/// there (404), one that isn't a practice draft (409), and a grade that can't be taken as given
+/// (400, naming the field).
+pub(super) async fn grade_proposal(
+    State(s): State<AppState>,
+    Path((run, n)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let n = proposal_number(&n)?;
+    let body = object("grade", &body)?;
+    only("grade", body, &["grade", "text", "note"])?;
+    let Some(given) = optional_text(body, "grade")? else {
+        return Err(refused("grade", "grade is good, small-edits or wrong"));
+    };
+    let grade = Grade::from_str(given.trim(), true).map_err(|_| {
+        refused(
+            "grade",
+            format!("grade is good, small-edits or wrong, not {given:?}"),
+        )
+    })?;
+    let grading = Grading {
+        grade,
+        text: optional_text(body, "text")?,
+        note: optional_text(body, "note")?,
+    };
+    let now = crate::runs::unix_now();
+    let graded = actions::policies::grade(&profile, &run, n, &grading, now).map_err(refusal)?;
+    answered(&profile, &run, &graded)
+}
+
+/// Edits for the owner the change of proposal `n` (from 1) of the run `run` that waits for her
+/// sign-off, `{"title", "text"}`, each given replacing what it has (see
+/// [`actions::policies::edit`]). Its SHA-256 changes with it, so a sign-off of the change as it
+/// was shown before is refused. Answers the proposal as edited and its run, whose new SHA-256 a
+/// sign-off names. Refused, changing nothing: a run or a proposal that isn't there (404), one
+/// that doesn't wait for a sign-off (409), and an edit that can't be taken as given (400,
+/// naming the field).
+pub(super) async fn edit_proposal(
+    State(s): State<AppState>,
+    Path((run, n)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let n = proposal_number(&n)?;
+    let body = object("edit", &body)?;
+    only("edit", body, &["title", "text"])?;
+    let edit = Edit {
+        title: optional_text(body, "title")?,
+        text: optional_text(body, "text")?,
+    };
+    let edited = actions::policies::edit(&profile, &run, n, &edit).map_err(refusal)?;
+    answered(&profile, &run, &edited)
+}
+
+/// Declines for the owner the change of proposal `n` (from 1) of the run `run` that waits for
+/// her sign-off: nothing of it is made (see [`actions::policies::decline`]). Answers the
+/// proposal as declined and its run. Refused, changing nothing: a run or a proposal that isn't
+/// there (404), and one that doesn't wait for a sign-off (409).
+pub(super) async fn decline_proposal(
+    State(s): State<AppState>,
+    Path((run, n)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let n = proposal_number(&n)?;
+    let now = crate::runs::unix_now();
+    let declined = actions::policies::decline(&profile, &run, n, now).map_err(refusal)?;
+    answered(&profile, &run, &declined)
+}
+
+/// Signs off for the owner the change of proposal `n` (from 1) of the run `run` she was shown,
+/// named by its SHA-256, `{"digest"}`, and makes exactly that change, once, with the
+/// repository's account or her Work IQ sign-in, as its action needs (see
+/// [`actions::policies::sign_off`]). Answers the proposal as it ended (made, or not, saying
+/// why) and its run. Refused, changing nothing: a run or a proposal that isn't there (404); one
+/// that doesn't wait for her sign-off, whose change isn't the one she was shown any more, or
+/// whose handler has no Work IQ calls left today (409); and a sign-off that names no SHA-256
+/// (400).
+pub(super) async fn sign_off(
+    State(s): State<AppState>,
+    Path((run, n)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let n = proposal_number(&n)?;
+    let body = object("sign-off", &body)?;
+    only("sign-off", body, &["digest"])?;
+    let Some(digest) = optional_text(body, "digest")?.filter(|d| !d.trim().is_empty()) else {
+        return Err(refused(
+            "digest",
+            "name the change you sign off by its SHA-256 (digest), as you were shown it",
+        ));
+    };
+    let connect = crate::standin::away::connect(&profile);
+    let client = connect().ok();
+    let kit = Kit::new(&profile);
+    let signed =
+        actions::policies::sign_off(&profile, client.as_ref(), &kit.tools(), &run, n, &digest)
+            .await
+            .map_err(refusal)?;
+    answered(&profile, &run, &signed)
+}
+
+/// An answer to a proposal refused, as the API says it: 404 for a run or a proposal that isn't
+/// there, 409 for one that can't be answered so as it is now, 400 naming the field for what
+/// was given wrong; another failure, 500. A follow's stop or extension is refused the same way.
+fn refusal(e: anyhow::Error) -> ApiError {
+    match e.downcast_ref::<Refusal>() {
+        Some(Refusal::Unknown(why)) => (StatusCode::NOT_FOUND, Json(json!({ "error": why }))),
+        Some(Refusal::Conflict(why)) => (StatusCode::CONFLICT, Json(json!({ "error": why }))),
+        Some(Refusal::Bad(field, why)) => refused(field, why),
+        None => failed(e),
+    }
+}
+
+/// `follow` as the API answers it: as kept, with what it follows, until when and where it
+/// stands in words, and its times in milliseconds since the Unix epoch.
+fn follow_json(follow: &Followed) -> Value {
+    let mut value = serde_json::to_value(follow).unwrap_or(Value::Null);
+    let ms = |secs: u64| json!(secs.saturating_mul(1000));
+    value["what"] = json!(follow.thing.describe());
+    value["until_shown"] = json!(follow.until.describe());
+    value["shown"] = json!(follow.describe());
+    value["started_ms"] = ms(follow.started);
+    value["deadline_ms"] = ms(follow.deadline);
+    value["next_ms"] = follow.next.map_or(Value::Null, ms);
+    value["looked_ms"] = follow.looked.map_or(Value::Null, ms);
+    value["ended_ms"] = follow.ended.map_or(Value::Null, ms);
+    value
+}
+
+/// The follows of the owner's handlers (see [`crate::inbox::actions::follows`]), newest first:
+/// at most 100, each with where it stands, its next look and its deadline.
+pub(super) async fn list_follows(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let follows = Follows::load(&profile).map_err(failed)?;
+    let listed: Vec<Value> = follows
+        .follows
+        .iter()
+        .rev()
+        .take(100)
+        .map(follow_json)
+        .collect();
+    Ok(Json(json!({ "follows": listed })))
+}
+
+/// Stops the follow `id`: it looks no more (see [`follows::stop`]). Answers it as stopped.
+/// Refused, changing nothing: a follow that isn't there (404), and one that doesn't follow any
+/// more (409).
+pub(super) async fn stop_follow(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let stopped = follows::stop(&profile, &id, crate::runs::unix_now()).map_err(refusal)?;
+    Ok(Json(json!({ "follow": follow_json(&stopped) })))
+}
+
+/// Extends the follow `id`, `{"hours": N, "runs": M}`, each left out adding nothing (see
+/// [`follows::extend`]). Answers it as extended. Refused, changing nothing: a follow that isn't
+/// there (404), one that doesn't follow any more (409), and an extension of nothing, past 14
+/// days from its start or past its most runs (400, naming the field).
+pub(super) async fn extend_follow(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let body = object("follow", &body)?;
+    only("follow", body, &["hours", "runs"])?;
+    let number = |field: &str| -> Result<u32, ApiError> {
+        match body.get(field) {
+            None | Some(Value::Null) => Ok(0),
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| refused(field, format!("{field} is a whole number"))),
+        }
+    };
+    let (hours, runs) = (number("hours")?, number("runs")?);
+    let extended = follows::extend(&profile, &id, hours, runs).map_err(refusal)?;
+    Ok(Json(json!({ "follow": follow_json(&extended) })))
+}
+
+/// The plans of the owner's Inbox handlers, which this agent's web UI drafts and starts while
+/// it runs (see [`Planner`]): drafted by the profile's own model as Plan › Draft drafts one,
+/// and started as Run plan starts one, from the Inbox. The repositories a plan works in are
+/// those its folders are in, as the members that may run its steps report them, as the plan
+/// check reads them.
+struct Plans(Weak<Shared>);
+
+/// Why a plan isn't drafted or started once the web UI stopped.
+const STOPPED: &str = "the agent's web UI stopped";
+
+#[async_trait::async_trait]
+impl Planner for Plans {
+    async fn draft(&self, goal: &str, issue: Option<&str>) -> Result<String, String> {
+        let s = self.0.upgrade().ok_or(STOPPED)?;
+        let ask: crate::plan_draft::Ask =
+            serde_json::from_value(json!({ "goal": goal, "issue": issue }))
+                .map_err(|e| format!("{e}"))?;
+        let by = format!("{} (from the Inbox)", super::factory::owner(&s));
+        let drafted = super::draft_plan(&s, ask, &by, false)
+            .await
+            .map_err(|(_, Json(body))| {
+                body["error"]
+                    .as_str()
+                    .unwrap_or("drafting the plan failed")
+                    .to_owned()
+            })?;
+        let errors: Vec<String> = drafted
+            .problems
+            .iter()
+            .filter(|p| p.error)
+            .map(|p| match &p.step {
+                Some(step) => format!("step {step}: {}", p.message),
+                None => p.message.clone(),
+            })
+            .collect();
+        if !errors.is_empty() {
+            return Err(format!(
+                "the drafted plan doesn't check out: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(drafted.plan)
+    }
+
+    async fn works_in(&self, text: &str) -> Result<WorkRepos, String> {
+        let s = self.0.upgrade().ok_or(STOPPED)?;
+        let plan = crate::plan::Plan::parse(text).map_err(|e| format!("{e:#}"))?;
+        s.agent.settle_peers().await;
+        let profile = s.profile_now();
+        let squads = s.squads.lock().unwrap().clone();
+        let peers = s.agent.peers();
+        Ok(crate::tracker::work_repositories(
+            &profile, &plan, &peers, &squads,
+        ))
+    }
+
+    async fn start(&self, text: &str) -> Result<Started, String> {
+        let s = self.0.upgrade().ok_or(STOPPED)?;
+        let started = super::start_plan_for(&s, text.to_owned(), Some(VIA), None).await?;
+        Ok(Started {
+            plan: started.plan,
+            run: started.run,
+        })
+    }
+}
+
+/// Has this agent's web UI draft and start the plans of the owner's Inbox handlers while it
+/// runs (see [`Plans`]).
+pub(super) fn serve_plans(s: &AppState) {
+    let planner: Arc<dyn Planner> = Arc::new(Plans(Arc::downgrade(s)));
+    act::serve(&s.profile_now(), planner);
+}
+
+fn no_handler(kind: &str) -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": format!("there is no handler of the kind {:?}", kind.trim()),
+            "field": "kind",
+        })),
+    )
+}
+
+/// A refusal of a handler's change, naming its field.
+fn refused_handler((field, e): actions::Refused) -> ApiError {
+    refused(field, format!("{e:#}"))
+}
+
+/// `value`, the field `field`, as `T`, or refused saying its shape.
+fn parsed<T: serde::de::DeserializeOwned>(
+    field: &str,
+    value: &Value,
+    shape: &str,
+) -> Result<T, ApiError> {
+    serde_json::from_value(value.clone()).map_err(|_| refused(field, shape))
+}
+
+/// The MCP tools `value` names: an object of each server's tools, or a list of
+/// `server=tool1,tool2`, as a stand-in topic takes them.
+fn mcp_of(value: &Value) -> Result<BTreeMap<String, Vec<String>>, ApiError> {
+    match value {
+        Value::Null => Ok(BTreeMap::new()),
+        Value::Object(servers) => servers
+            .iter()
+            .map(|(server, tools)| Ok((server.clone(), list(&format!("mcp.{server}"), tools)?)))
+            .collect(),
+        Value::String(spec) => crate::standin::parse_mcp(std::slice::from_ref(spec))
+            .map_err(|e| refused("mcp", format!("{e:#}"))),
+        Value::Array(items) => {
+            let specs: Vec<String> = items
+                .iter()
+                .map(|item| text("mcp", item))
+                .collect::<Result<_, _>>()?;
+            crate::standin::parse_mcp(&specs).map_err(|e| refused("mcp", format!("{e:#}")))
+        }
+        _ => Err(refused(
+            "mcp",
+            "mcp is an object of each server's tools, or a list of server=tool1,tool2",
+        )),
+    }
+}
+
+/// The actions `value` gives a handler: an object of each action's policies, each a policy
+/// (`off`, `practice`, `ask` or `auto`) or `{policy, repos}`, with the repositories' own
+/// policies; an action given without a policy has its default (see
+/// [`ActionKind::default_policy`]).
+fn actions_of(value: &Value) -> Result<BTreeMap<ActionKind, ActionPolicy>, ApiError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Given {
+        #[serde(default)]
+        policy: Option<Policy>,
+        #[serde(default)]
+        repos: BTreeMap<String, Policy>,
+    }
+    let shape = "each action's policies are a policy (off, practice, ask or auto), or {policy, \
+                 repos: {repository: policy}}";
+    let Value::Object(given) = value else {
+        return Err(refused(
+            "actions",
+            "actions is an object of each action's policies",
+        ));
+    };
+    let mut actions = BTreeMap::new();
+    for (name, policies) in given {
+        let field = format!("actions.{name}");
+        let Some(action) = ActionKind::named(name) else {
+            let known = ActionKind::ALL.map(ActionKind::name).join(", ");
+            return Err(refused(
+                &field,
+                format!("{name:?} isn't an action (they are {known})"),
+            ));
+        };
+        let policy = match policies {
+            Value::Null => ActionPolicy::of(action.default_policy()),
+            Value::String(_) => ActionPolicy::of(parsed(&field, policies, shape)?),
+            _ => {
+                let given: Given = parsed(&field, policies, shape)?;
+                ActionPolicy {
+                    policy: given.policy.unwrap_or_else(|| action.default_policy()),
+                    repos: given.repos,
+                }
+            }
+        };
+        actions.insert(action, policy);
+    }
+    Ok(actions)
+}
+
+/// The follow `value` sets: null for none, or `{until, every_mins, for_hours, max_runs}`, the
+/// numbers left out at their defaults (see [`Follow::new`]); `until` is a built-in condition
+/// (`pull-request-approved`, `pull-request-merged`, `pull-request-closed`,
+/// `work-item-resolved`, `mail-answered`) or `{"custom": "<condition>"}`.
+fn follow_of(value: &Value) -> Result<Option<Follow>, ApiError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Given {
+        until: Until,
+        #[serde(default)]
+        every_mins: Option<u32>,
+        #[serde(default)]
+        for_hours: Option<u32>,
+        #[serde(default)]
+        max_runs: Option<u32>,
+    }
+    if value.is_null() {
+        return Ok(None);
+    }
+    let given: Given = parsed(
+        "follow",
+        value,
+        "follow is null, or {until, every_mins, for_hours, max_runs}, until being \
+         pull-request-approved, pull-request-merged, pull-request-closed, work-item-resolved, \
+         mail-answered or {custom: <condition>}",
+    )?;
+    let follow = Follow::new(given.until);
+    Ok(Some(Follow {
+        every_mins: given.every_mins.unwrap_or(follow.every_mins),
+        for_hours: given.for_hours.unwrap_or(follow.for_hours),
+        max_runs: given.max_runs.unwrap_or(follow.max_runs),
+        ..follow
+    }))
+}
+
+/// The change `body` asks for of a handler whose budget is `budget`: each field given is set,
+/// the others stay (see [`HANDLER_FIELDS`]); a budget's number left out stays as it was.
+fn handler_change(body: &Map<String, Value>, budget: Budget) -> Result<HandlerChange, ApiError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GivenBudget {
+        #[serde(default)]
+        model_calls_per_day: Option<u32>,
+        #[serde(default)]
+        workiq_calls_per_day: Option<u32>,
+        #[serde(default)]
+        looks_per_day: Option<u32>,
+    }
+    let mut change = HandlerChange::default();
+    if let Some(about) = body.get("about") {
+        change.about = Some(text("about", about)?);
+    }
+    if let Some(on) = body.get("on") {
+        change.on = Some(switch("on", on)?);
+    }
+    if let Some(instructions) = body.get("instructions") {
+        change.instructions = Some(text("instructions", instructions)?);
+    }
+    if let Some(skills) = body.get("skills") {
+        change.skills = Some(match skills {
+            Value::Null => Vec::new(),
+            skills => list("skills", skills)?,
+        });
+    }
+    if let Some(mcp) = body.get("mcp") {
+        change.mcp = Some(mcp_of(mcp)?);
+    }
+    if let Some(actions) = body.get("actions") {
+        change.actions = Some(actions_of(actions)?);
+    }
+    if let Some(auto) = body.get("auto") {
+        let auto: AutoWhen = parsed("auto", auto, "auto is away or always")?;
+        change.auto = Some(auto);
+    }
+    if let Some(follow) = body.get("follow") {
+        change.follow = Some(follow_of(follow)?);
+    }
+    if let Some(given) = body.get("budget") {
+        let shape = "budget is {model_calls_per_day, workiq_calls_per_day, looks_per_day}";
+        let given: GivenBudget = parsed("budget", given, shape)?;
+        change.budget = Some(Budget {
+            model_calls_per_day: given
+                .model_calls_per_day
+                .unwrap_or(budget.model_calls_per_day),
+            workiq_calls_per_day: given
+                .workiq_calls_per_day
+                .unwrap_or(budget.workiq_calls_per_day),
+            looks_per_day: given.looks_per_day.unwrap_or(budget.looks_per_day),
+        });
+    }
+    Ok(change)
+}
+
+/// Adds a handler, as `proofkin inbox action add` does: `{"kind", "builtin"}` and the fields of
+/// [`HANDLER_FIELDS`]. A built-in handler (`builtin`) starts with its built-in's actions. Each
+/// field is checked against the profile as a stand-in topic's are (see
+/// [`Handler::check_fields`]), and a refusal names the field and changes nothing. A handler
+/// that approves pull requests on its own answers the notice to show (see
+/// [`Handler::auto_approve_notice`]).
+pub(super) async fn add_handler(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let body = object("handler", &body)?;
+    let mut known = vec!["kind", "builtin"];
+    known.extend(HANDLER_FIELDS);
+    only("handler", body, &known)?;
+    let Some(kind) = body.get("kind") else {
+        return Err(refused(
+            "kind",
+            "name the kind of request the handler handles",
+        ));
+    };
+    let kind = text("kind", kind)?;
+    let builtins = builtin::all();
+    let made = match body.get("builtin") {
+        None | Some(Value::Null) => Handler::new(&kind, ""),
+        Some(name) => {
+            let name = text("builtin", name)?;
+            match builtin::named(&builtins, &name) {
+                Some(builtin) => Handler {
+                    kind: kind.clone(),
+                    ..Handler::of_builtin(builtin)
+                },
+                None => Handler {
+                    builtin: Some(name),
+                    ..Handler::new(&kind, "")
+                },
+            }
+        }
+    };
+    let handler = handler_change(body, made.budget)?.applied(made);
+    let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused_handler)?;
+    Ok(Json(json!({
+        "handler": added.handler.to_json(&builtins),
+        "notice": added.notice,
+        "handlers": handlers_of(&profile)?,
+    })))
+}
+
+/// Changes the handler of the kind `kind`, as `proofkin inbox action set` does: each field of
+/// [`HANDLER_FIELDS`] given is set, the others stay. Checked as [`add_handler`] checks it. A
+/// change that turns on approving on its own in a repository answers the notice to show (see
+/// [`Handler::auto_approve_notice`]).
+pub(super) async fn set_handler(
+    State(s): State<AppState>,
+    Path(kind): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let body = object("handler", &body)?;
+    only("handler", body, &HANDLER_FIELDS)?;
+    let handlers = Handlers::load(&profile).map_err(failed)?;
+    let Some(current) = handlers.get(&kind) else {
+        return Err(no_handler(&kind));
+    };
+    let change = handler_change(body, current.budget)?;
+    let builtins = builtin::all();
+    let set =
+        actions::handlers::set(&profile, &kind, change, &builtins).map_err(refused_handler)?;
+    Ok(Json(json!({
+        "handler": set.handler.to_json(&builtins),
+        "notice": set.notice,
+        "handlers": handlers_of(&profile)?,
+    })))
+}
+
+/// Removes the handler of the kind `kind`, as `proofkin inbox action remove` does. Its runs
+/// stay in the Inbox until their retention ends.
+pub(super) async fn remove_handler(
+    State(s): State<AppState>,
+    Path(kind): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    if Handlers::load(&profile)
+        .map_err(failed)?
+        .get(&kind)
+        .is_none()
+    {
+        return Err(no_handler(&kind));
+    }
+    let removed = actions::handlers::remove(&profile, &kind).map_err(refused_handler)?;
+    Ok(Json(json!({
+        "removed": removed.to_json(&builtin::all()),
+        "handlers": handlers_of(&profile)?,
+    })))
 }

@@ -2756,7 +2756,10 @@ zone, and `proofkin standin show` and the digest say so. The Inbox's reads of th
 and mail ([#2192](https://github.com/mcbelton/proofkin/issues/2192)) count toward it too, with
 purpose `inbox` in the Work IQ audit log, each source within its own share, and they keep half
 of it for the stand-in's own reads: the Inbox stops looking for the day before a call would
-leave the stand-in fewer.
+leave the stand-in fewer. The Inbox's handlers' Work IQ calls
+([#2188](https://github.com/mcbelton/proofkin/issues/2188)) count the same way, each handler
+within a daily budget of its own (see
+[the Inbox's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
 
 ### Posting and the tenant's Work IQ policy
 
@@ -2850,6 +2853,7 @@ Kept, on the owner's machine only:
 | Each connected repository's Inbox settings (`inbox/repos.json`): on or off, its description, its Azure Boards project and area paths or GitHub repository, its Teams channels, keywords, and whether it is a work repository | Which repositories the Inbox reads for, and triage's repositories catalog | Owner-only file in the owner's profile | Until the owner changes them | The owner |
 | The Inbox's sources (`inbox/sources.json`, `inbox/sources-state.json`): each source's settings (on or off, how often it looks, its calls a day), when it looked, found something and looks next, its calls today, and its checkpoint: the owner's Teams user ID, each chat's newest message time and each channel's delta link, the newest mail's time, each GitHub account's `Last-Modified` and poll time, each Azure Boards project's newest change and the pull requests already read; never a message, notification or work item ([#2192](https://github.com/mcbelton/proofkin/issues/2192)) | Reading only what is new, within each source's budget | Owner-only files in the owner's profile; the Inbox's calls to GitHub and Azure DevOps are in the agent's audit log (what was called, where, as which account, how it ended and how many items it gave), its Work IQ calls in the Work IQ audit log (purpose `inbox`) | Until the source is turned off, which forgets its checkpoint | The owner |
 | The Inbox's digest (`inbox/digest.json`): whether the daily digest is on, the day the last one was due, and when the last one was made, how many requests waited and where it went (or the kind of failure); never a digest's text, which is built again from the requests ([#2192](https://github.com/mcbelton/proofkin/issues/2192)) | Sending the digest once a day, and showing the last one | Owner-only file in the owner's profile; the digest itself goes through the sign-off notices: by mail to the owner's own address in full, in their Teams chat with only the counts (purpose `inbox` in the Work IQ audit log) | Until the next digest replaces it | The owner |
+| The Inbox's handlers, their runs and their follows (`inbox/handlers.json`, `inbox/runs.json`, `inbox/follows.json`): each handler's settings; each run's proposals and what became of them, with the exact change drafted, the owner's grade or sign-off, and how it was made or undone; each follow's facts, never what a message or a pull request says ([#2188](https://github.com/mcbelton/proofkin/issues/2188); see [the Inbox's data](inbox.md#data-handling-and-retention)) | Acting on the owner's requests by the handlers' policies, and following them up | Owner-only files in the owner's profile; each run and change in the agent's audit log, never with what it says, and their Work IQ calls in the Work IQ audit log (purpose `inbox`) | A handler until the owner changes or removes it; a run, and a follow once it ended, for the log's retention period | The owner |
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history
 beyond the question (the messages before a question reach topic routing and the answer as its

@@ -1341,6 +1341,22 @@ async function loadAudit() {
         el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
       continue;
     }
+    // Not a task: one of the owner's Inbox handlers ran on a request (#2188), never saying what
+    // the request or its proposals say.
+    if (e.inbox_run) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.inbox_run_text ?? `Inbox: the handler ${e.inbox_run} ran on request ${e.request}: ${e.outcome}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
+    // Not a task: one of the owner's Inbox handlers made a change, signed off or on its own
+    // (#2188), never saying what it says.
+    if (e.inbox_act) {
+      list.append(el("li", { class: "audit-item" },
+        el("span", { class: "task-title", text: e.inbox_act_text ?? `Inbox: the handler ${e.inbox_act}'s ${e.action} on ${e.target}: ${e.status}` }),
+        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
+      continue;
+    }
     if (e.requested_by || e.event) {
       const status = e.status;
       const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")

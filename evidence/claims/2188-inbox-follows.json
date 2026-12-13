@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-FOLLOW-DONE",
+      "area": "inbox",
+      "claim": "An Inbox handler with a follow (#2188, src/inbox/actions/follows.rs) follows the pull request its request names once its run on the request's triage starts it, against a fake model and the fake az: on Azure Repos it looks every few minutes with the repository's account, its first look being the baseline, and not before its next look. A push that moved the pull request's head is a change that runs the handler again on what changed, given as data, under its policy, and counts as one of its runs. Once a reviewer approves, the follow is done without the model, saying what showed it (approved: yes), and looks no more.",
+      "tests": [
+        "lib::inbox::actions::following::a_pull_request_follow_looks_every_few_minutes_and_is_done_once_approved"
+      ]
+    },
+    {
+      "id": "INBOX-FOLLOW-TIME-BOUND",
+      "area": "inbox",
+      "claim": "A follow of a Teams thread until a condition of the owner's, against a fake model and a fake Work IQ: the model checks the condition on the first look and on each change, with what Proofkin read of the thread in envelopes, as data; a new message is a change the handler runs on, its reply made under its policy. The owner extends the follow by an hour, but not past 14 days from its start, past 100 runs, nor by nothing. Past its deadline it stops, tells the asker in one short note with the AI label, in the thread where the handler last replied, that the owner takes over, and hands the request over to the owner: it waits for them, and the handler doesn't run on it, even triaged again, until the owner has it triaged again.",
+      "tests": [
+        "lib::inbox::actions::following::a_follow_past_its_time_bound_tells_the_people_it_acted_with_and_hands_the_request_over"
+      ]
+    },
+    {
+      "id": "INBOX-FOLLOW-MAX-RUNS",
+      "area": "inbox",
+      "claim": "A follow of an Azure Boards work item, against a fake model and the fake az, reads the work item and its state's category with the repository's account: a change runs the handler once, its one run; a change after it stops the follow past its max runs, which tells the people it was acting with, in one short comment on the work item with the AI label, that the owner takes over, and hands the request over to the owner. While any follow follows, the agent keeps Work IQ at hand, though this one reads with az, since a note may go to a Teams or mail thread where its handler last replied; once none follows, it doesn't.",
+      "tests": [
+        "lib::inbox::actions::following::a_follow_past_its_max_runs_hands_the_request_over_with_a_note_where_it_acted"
+      ]
+    },
+    {
+      "id": "INBOX-FOLLOW-RESTART",
+      "area": "inbox",
+      "claim": "Follows are kept across a restart of the agent in inbox/follows.json, against the fake gh and a fake Work IQ: their state, what they last saw (a mail's conversation too), their next look and their deadline. A pull request follow on a GHE.com host looks with the repository's account there (gh api --hostname with its token), and a mail follow through Work IQ; before their next look neither looks, and at it the merged pull request and the mail the owner answered end both, done, without the model.",
+      "tests": [
+        "lib::inbox::actions::following::follows_resume_after_a_restart_with_their_next_look_and_deadline"
+      ]
+    },
+    {
+      "id": "INBOX-FOLLOW-LISTEN",
+      "area": "inbox",
+      "claim": "A pull request follow on github.com listens to the pull request's events instead of looking (src/inbox/actions/follows/listen.rs), against the fake gh: it subscribes with the repository's account (gh webhook forward for the repository's pull_request, pull_request_review, check_suite and push events) and reads the pull request once subscribed; an hour on it hasn't looked. A review's event wakes it, an event about another pull request doesn't, and it reads the pull request again and runs the handler on what changed. A day after it subscribed it renews its subscription and reads the pull request again; when the connection drops, it subscribes again a minute later and reads it again. The merge's event ends it, done, and its subscription with it. Each event is read only for what it is about: a review submitted, the pull request's state or head changed, a check suite of it or its head completed, or a push to its base branch, never another pull request's, another branch's or what isn't an event.",
+      "tests": [
+        "lib::inbox::actions::following::a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_each_reconnect",
+        "lib::inbox::actions::follows::listen::an_event_wakes_a_follow_only_when_it_is_about_its_pull_request"
+      ]
+    }
+  ]
+}

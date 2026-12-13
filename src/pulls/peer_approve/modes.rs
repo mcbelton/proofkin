@@ -2,6 +2,7 @@
 //! (#1209).
 
 use super::*;
+use crate::profile::Env;
 
 /// How an agent approves a requester's pull requests in a repository.
 #[derive(
@@ -133,12 +134,17 @@ impl AutoPolicy {
 /// `/Library/Application Support/Proofkin/managed-settings.json` on macOS,
 /// `/etc/proofkin/managed-settings.json` elsewhere).
 pub fn managed_settings_paths() -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = crate::profile::env_setting_os("MANAGED_SETTINGS")
+    managed_settings_paths_in(&crate::profile::process_env)
+}
+
+/// [`managed_settings_paths`], with the environment `env`.
+pub fn managed_settings_paths_in(env: &Env) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = crate::profile::env_setting_in(env, "MANAGED_SETTINGS")
         .map(PathBuf::from)
         .into_iter()
         .collect();
     let machine = if cfg!(windows) {
-        std::env::var_os("ProgramData")
+        env("ProgramData")
             .filter(|data| !data.is_empty())
             .map(|data| PathBuf::from(data).join("Proofkin"))
     } else if cfg!(target_os = "macos") {
@@ -174,12 +180,17 @@ pub fn managed_approve_auto(text: &[u8]) -> Option<Result<AutoApprove, String>> 
 /// [`managed_settings_paths`]). A file that exists but can't be read counts as a setting that
 /// can't be read.
 pub fn enterprise_auto_sources() -> Vec<AutoSource> {
+    enterprise_auto_sources_in(&crate::profile::process_env)
+}
+
+/// [`enterprise_auto_sources`], with the environment `env`.
+pub fn enterprise_auto_sources_in(env: &Env) -> Vec<AutoSource> {
     let mut sources = Vec::new();
-    if let Some(value) = crate::profile::env_setting("APPROVE_AUTO") {
-        let value = AutoApprove::parse(&value).map_err(|e| format!("{e:#}"));
+    if let Some(value) = crate::profile::env_setting_in(env, "APPROVE_AUTO") {
+        let value = AutoApprove::parse(&value.to_string_lossy()).map_err(|e| format!("{e:#}"));
         sources.push(("PROOFKIN_APPROVE_AUTO".to_owned(), value));
     }
-    for path in managed_settings_paths() {
+    for path in managed_settings_paths_in(env) {
         let value = match std::fs::read(&path) {
             Ok(text) => managed_approve_auto(&text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

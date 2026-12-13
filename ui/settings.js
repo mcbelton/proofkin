@@ -14,6 +14,7 @@ const SETTINGS_SECTIONS = [
   { id: "models", name: "Models and providers" },
   { id: "github", name: "GitHub and the tracker" },
   { id: "workiq", name: "Work IQ and notices" },
+  { id: "inbox", name: "Inbox" },
   { id: "standin", name: "Stand-in" },
   { id: "workers", name: "Digital workers and the factory" },
   { id: "access", name: "Remote access" },
@@ -237,6 +238,12 @@ const SETTINGS = [
     },
   },
   {
+    id: "inbox-actions", section: "inbox", name: "Inbox actions",
+    what: "The handlers that act on what people ask you for, each on the requests triage gives its kind: what it may do with each action, by its policy in each repository (off, practice, ask or auto), and what it follows until it is done.",
+    words: "inbox handler handlers kind triage action actions policy practice ask auto away approve approval reply comment review plan file follow follows skills mcp tools 2188",
+    value: ({ inboxActions }) => inboxActionsValue(inboxActions),
+  },
+  {
     id: "standin", section: "standin", name: "Stand-in",
     what: "Answers questions from Teams and peers while you are away, from the topics you choose, and keeps what it can't answer for you.",
     words: "away teams answer topics queue digest log label",
@@ -334,6 +341,18 @@ function settingsProvider(p) {
   return typeof providerLabel === "function" ? providerLabel(p) : p;
 }
 
+/// The Inbox's handlers in words (ui/inbox.js keeps them): how many, by their kinds, those
+/// off said so; none on a digital worker's agent, which has no Inbox.
+function inboxActionsValue(inbox) {
+  if (!inbox) return null;
+  if (!inbox.available) return "Not for digital workers: their owner's agent has the Inbox";
+  const handlers = inbox.handlers?.handlers;
+  if (!handlers) return inbox.handlersError ? "Couldn't be read" : null;
+  if (!handlers.length) return "No handlers yet";
+  const kinds = handlers.map((h) => (h.on ? h.kind : `${h.kind} (off)`));
+  return `${settingsCount(handlers.length, "handler")}: ${kinds.join(", ")}`;
+}
+
 /// What the address asks for: the Settings page (open) and its section, or the main page.
 /// `#settings` opens the first section; an unknown section opens the first one too.
 function settingsRoute(hash) {
@@ -389,6 +408,7 @@ function settingsSnapshot() {
     repoSettings: read(() => repoSettings),
     tracker: read(() => tracker),
     workiq: read(() => workiq),
+    inboxActions: read(() => inboxState),
     standin: read(() => standinState.info),
     ownerName: read(() => standinState.name),
     chats: read(() => chatList.settings),
@@ -512,6 +532,8 @@ function settingsApply(hash, focus = true) {
   // Repository accounts and Repository trackers (#2197) are read as the page opens: only
   // Settings shows them.
   if (!before.open && typeof loadRepoAccounts === "function") loadRepoAccounts().then(settingsRefresh, () => {});
+  // So are the Inbox's handlers (#2188): another of the owner's tabs may have changed them.
+  if (!before.open && typeof loadInboxHandlers === "function") loadInboxHandlers().then(settingsRefresh, () => {});
   const search = document.getElementById("settings-search");
   if (before.section !== route.section && search.value) search.value = "";
   settingsShow();

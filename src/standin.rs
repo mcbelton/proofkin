@@ -120,7 +120,10 @@ pub use settings::{Audience, Away, Escalation, GoLive, Limits, parse_cooldown, p
 use settings::{duration_secs, person};
 pub use text::plain_text;
 use text::{WEB_URL, cut, escape_text, invisible, one_line, plain_text_with_links, web_url};
-pub use topics::{MAX_EXPERT_CHARS, NotAllowed, Topic, TopicMode, hosting_warning, parse_mcp};
+pub use topics::{
+    MAX_EXPERT_CHARS, NotAllowed, Topic, TopicMode, check_mcp, hosting_warning, mcp_servers_of,
+    parse_mcp, trimmed_mcp,
+};
 use topics::{add_topic_command, describe_topic, or_none};
 pub use writing::{MAX_STYLE_CHARS, Tone, ToneSet};
 

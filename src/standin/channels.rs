@@ -981,14 +981,14 @@ fn pick<'a>(
 }
 
 /// Whether `id` can be a team's ID: a GUID's letters, digits and dashes.
-pub(super) fn team_id_ok(id: &str) -> bool {
+pub(crate) fn team_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_CHARS
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Whether `id` can be a channel's ID, like `19:...@thread.tacv2`.
-pub(super) fn channel_id_ok(id: &str) -> bool {
+pub(crate) fn channel_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_CHARS
         && !id.starts_with('.')

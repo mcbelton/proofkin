@@ -140,6 +140,14 @@ pub(super) fn run_audit(
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }
+            AuditRecord::InboxRun(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
+            AuditRecord::InboxAct(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
         };
         if e.is_automatic_merge() {
             // Not a task: the boss merged a plan's pull request.

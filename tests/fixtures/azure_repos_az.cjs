@@ -78,7 +78,13 @@
 // The Inbox (#2192) lists the active pull requests with the signed-in user among their
 // `reviewers` (`az repos pr list --reviewer me --status active`), and queries Azure Boards for
 // the work items assigned to them (`az boards query`, its WIQL read from a file): each work
-// item's `assignedTo`, and when it `changed` and by whom (`changedBy`).
+// item's `assignedTo`, and when it `changed` and by whom (`changedBy`). Its handlers (#2188)
+// read who can read acme/app/app with `az repos show`: its project is private unless
+// `visibility` says otherwise. Their actions set the signed-in user's vote on a pull request
+// (`az repos pr set-vote`, each vote adding a line to votes.jsonl), delete a comment of a pull
+// request's thread (it is kept, marked `isDeleted`), add a comment to a work item and delete it
+// (through `az devops invoke`, a deleted one is marked `deleted` and no longer listed), and
+// delete a work item (`az boards work-item delete`, adding a line to workitems.jsonl).
 //
 // Calls run one at a time, as Azure DevOps applies each request on its own (#1878), though a
 // boss's and a worker's agent call it at the same time: a call is recorded in calls.jsonl, then
@@ -626,13 +632,32 @@ function shown(item) {
 }
 
 // A REST call of Azure Boards' work item tracking API through `az devops invoke`: a category's
-// default work item type, a work item type's states, and a work item's comments.
+// default work item type, a work item type's states, and a work item's comments, which are added
+// and deleted too.
 function invokeWit(route) {
   if (flag("api-version") !== "7.1-preview") fail("unexpected API version");
   if (route.project !== "app") fail("TF200016: The following project does not exist: x");
   const resource = flag("resource");
   const method = flag("http-method");
-  record("invoked.jsonl", { area: "wit", resource, method, route, body: null });
+  const file = flag("in-file");
+  const body = file ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+  record("invoked.jsonl", { area: "wit", resource, method, route, body });
+  if (resource === "comments" && method === "POST") {
+    mayWorkItems("write");
+    const item = workItem(route.workItemId);
+    item.comments.push({ text: body.text, by: state.user });
+    save();
+    return { workItemId: item.id, id: item.comments.length, version: 1, text: body.text };
+  }
+  if (resource === "comments" && method === "DELETE") {
+    mayWorkItems("write");
+    const item = workItem(route.workItemId);
+    const comment = item.comments[Number(route.commentId) - 1];
+    if (!comment || comment.deleted) fail(`TF401234: Comment ${route.commentId} does not exist.`);
+    item.comments[Number(route.commentId) - 1] = { ...(typeof comment === "string" ? { text: comment } : comment), deleted: true };
+    save();
+    return null;
+  }
   if (method !== "GET") fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
   mayWorkItems("read");
   if (resource === "workItemTypeCategories") {
@@ -654,17 +679,19 @@ function invokeWit(route) {
     if ((item.project || "app") !== route.project) {
       fail(`TF401232: Work item ${item.id} does not exist, or you do not have permissions to read it.`);
     }
-    const comments = item.comments.map((comment, at) => {
-      const { text, by, at: day } = typeof comment === "string" ? { text: comment } : comment;
-      return {
-        workItemId: item.id,
-        id: at + 1,
-        version: 1,
-        text,
-        createdBy: { displayName: by || state.user, uniqueName: by ? undefined : state.user },
-        createdDate: day || "2026-12-01T09:00:00Z",
-      };
-    });
+    const comments = item.comments
+      .map((comment, at) => {
+        const { text, by, at: day, deleted } = typeof comment === "string" ? { text: comment } : comment;
+        return deleted ? null : {
+          workItemId: item.id,
+          id: at + 1,
+          version: 1,
+          text,
+          createdBy: { displayName: by || state.user, uniqueName: by ? undefined : state.user },
+          createdDate: day || "2026-12-01T09:00:00Z",
+        };
+      })
+      .filter(Boolean);
     return { totalCount: comments.length, count: comments.length, comments: comments.reverse() };
   }
   fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
@@ -830,6 +857,16 @@ function invoke() {
     save();
     return comment;
   }
+  if (resource === "pullRequestThreadComments" && method === "DELETE") {
+    // The Inbox's handlers' actions undone (#2188): Azure DevOps keeps a deleted comment,
+    // marked so.
+    const found = thread();
+    const comment = found.comments.find((c) => String(c.id) === route.commentId && !c.isDeleted);
+    if (!comment) fail("TF401181: The requested pull request comment was not found.");
+    comment.isDeleted = true;
+    save();
+    return null;
+  }
   if (resource === "pullRequestLabels" && method === "POST") {
     // A tag the pull request has already is answered as it is, as Azure DevOps does; one in
     // `refusedTags` is refused.
@@ -884,13 +921,14 @@ if (command.startsWith("account show")) {
   if (flag("resource") !== "499b84ac-1321-427f-aa17-267ca6975798") fail("not Azure DevOps' resource");
   console.log(JSON.stringify({ accessToken: "fake-aad-token", tokenType: "Bearer" }));
 } else if (command === "repos show") {
+  // Its project is private unless `visibility` says otherwise (the Inbox's handlers' tests).
   inRepository();
   console.log(
     JSON.stringify({
       id: "app-id",
       name: "app",
       defaultBranch: "refs/heads/main",
-      project: { id: "project-id", name: "app", visibility: "private" },
+      project: { id: "project-id", name: "app", visibility: state.visibility || "private" },
     }),
   );
 } else if (command === "repos policy build create") {
@@ -1038,6 +1076,25 @@ if (command.startsWith("account show")) {
   }
   save();
   console.log(JSON.stringify(pr.workItemRefs.map((ref) => shown(workItem(ref.id)))));
+} else if (command === "repos pr set-vote") {
+  // The Inbox's handlers' approvals (#2188): the signed-in user's vote on a pull request, among
+  // its reviewers, added as an optional one when they aren't; each vote adds a line to
+  // votes.jsonl.
+  inOrganization();
+  const pr = pullRequest(flag("id"));
+  const votes = { approve: 10, "approve-with-suggestions": 5, reset: 0, "wait-for-author": -5, reject: -10 };
+  const vote = votes[flag("vote")];
+  if (vote === undefined) fail(`unexpected vote ${flag("vote")}`, 2);
+  pr.reviewers = pr.reviewers || [];
+  let reviewer = pr.reviewers.find((r) => r.uniqueName === state.user);
+  if (!reviewer) {
+    reviewer = { id: `id-${state.user}`, uniqueName: state.user, displayName: state.user, vote: 0, isRequired: false };
+    pr.reviewers.push(reviewer);
+  }
+  reviewer.vote = vote;
+  save();
+  record("votes.jsonl", { id: pr.pullRequestId, vote });
+  console.log(JSON.stringify(reviewer));
 } else if (command === "repos pr reviewer add") {
   // Adds the users `--reviewers` names, by email, as optional reviewers (az adds no required
   // one); az answers the pull request's reviewers. One `users` doesn't have isn't found.
@@ -1206,6 +1263,17 @@ if (command.startsWith("account show")) {
   inOrganization();
   mayWorkItems("read");
   console.log(JSON.stringify(shown(workItem(flag("id")))));
+} else if (command === "boards work-item delete") {
+  // The Inbox's handlers' filed work items, undone (#2188): to the project's recycle bin, without
+  // asking (`--yes`).
+  inOrganization();
+  mayWorkItems("write");
+  if (!args.includes("--yes")) fail("unexpected prompt", 2);
+  const item = workItem(flag("id"));
+  boards().items = boards().items.filter((i) => i !== item);
+  save();
+  record("workitems.jsonl", { deleted: item.id });
+  console.log(JSON.stringify({ id: item.id, code: 200 }));
 } else if (command === "boards query") {
   // The Inbox's (#2192): the work items of project app assigned to the signed-in user
   // (`assignedTo`) that changed (`changed`, by `changedBy`) on or after the day the WIQL query
