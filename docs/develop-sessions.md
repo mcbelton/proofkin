@@ -268,7 +268,7 @@ it reviews, and a review that comes too late isn't posted:
 
 A lead reads a pull request of any size (issue
 [#2406](https://github.com/mcbelton/proofkin/issues/2406)): one whose diff is too long to
-read at once, it reads a file at a time.
+read at once, it reads on a page at a time, or a file at a time.
 
 - **Every file is listed.** `read_pull_request` lists every file the pull request changes,
   from every page of GitHub's files API (which lists 3,000 at most), each with its status,
@@ -283,7 +283,16 @@ read at once, it reads a file at a time.
   returns, so the answer is never cut short of where the note says. `diff_note`, before the
   files, says whether the diff is whole, or where it was cut: in which file, after which
   line of its patch, which files it leaves out, and the exact `read_pull_request_file`
-  calls that read the rest of that file and the next one, and how to read each other.
+  calls that read the rest of that file and the next one, how to read each other, and the
+  call that reads the rest of the diff a page at a time.
+- **The rest of the diff, a page at a time.** With `"mode": "diff"` and no path,
+  `read_pull_request_file` reads the pull request's whole diff, as `read_pull_request`
+  starts it, in pages of at most 40,000 characters, each ending at the end of a line: each
+  says which page it is, of how many, its lines, the files they are in, and the call that
+  reads the next. `diff_note` names the page the cut diff goes on in, so a pull request is
+  read whole in about a call per 40,000 characters of its diff, however many files it
+  changes: 30 files with some 535 KB of patches take 13 pages after `read_pull_request`,
+  where a file at a time takes a call a file at least.
 - **A file at a time, a page at a time.** `read_pull_request_file` reads one file the pull
   request changes, by its path (`number`, `path`, `mode`, and `repo` when it isn't the
   session's folder's): its patch (`"mode": "patch"`), or the whole file at the pull
@@ -302,10 +311,14 @@ read at once, it reads a file at a time.
   before any request, and a path the pull request doesn't change is refused, saying which
   files it does change. Paths are compared exactly: one from the root (`/src/app.rs`),
   through `..` or `.`, or in other letter case is refused too.
+- **Its files are listed once a turn.** Each call reads the pull request first, for its
+  head and base commits, and a turn lists its files only once while they stay where they
+  are: again once a push moves its head, or its base moves.
 
 Each page is one of the turn's tool calls (30 by default, up to 40: see
-[its budgets](../README.md#how-a-lead-works)), so a lead reads the source and its tests
-before generated files, and its review says which files it didn't read.
+[its budgets](../README.md#how-a-lead-works)): a lead reads the rest of the diff a page at a
+time when the review needs most of the files, reads the source and its tests before
+generated files, and its review says which files it didn't read.
 
 ## At hand and archived
 

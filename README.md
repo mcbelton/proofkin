@@ -11630,12 +11630,13 @@ kept plans change.
     it: whole, or an excerpt of its first failures and its last lines), review threads and
     diff. The diff is made of the files' patches and cut to fit, and its `diff_note` says
     where it was cut, which files it leaves out and how to read them, the next one by its
-    path (see
+    path or the rest of the diff a page at a time (see
     [Reading a large pull request](docs/develop-sessions.md#reading-a-large-pull-request)).
   - `read_pull_request_file`: one file a pull request changes, by its path: its patch, or
     the whole file at the pull request's head commit, a page of at most 40,000 characters at
-    a time; or, in mode `files`, the list of the files it changes, a page at a time. Only a
-    file the pull request changes, in a repository this agent links.
+    a time; or, in mode `files`, the list of the files it changes, a page at a time; or, in
+    mode `diff`, its whole diff, a page at a time, which reads a large pull request in the
+    fewest calls. Only a file the pull request changes, in a repository this agent links.
   - `get_run`: a plan or task run, as the Runs page shows it.
   - `lessons`: your decisions first (not for a turn that runs on a peer), then the lessons
     the plan drafter reads.

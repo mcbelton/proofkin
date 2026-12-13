@@ -235,6 +235,9 @@ struct ToolSession {
     made: AtomicUsize,
     /// Its calls, each kept from when it was made (see [`tools::Calls`]).
     calls: Mutex<tools::Calls>,
+    /// The files of the pull requests its calls read, as GitHub listed them: listed again only
+    /// once a pull request's head or base moves (see [`github::read_file`]).
+    files: github::FileLists,
     /// The change the turn asks the owner to approve; `asked` is told when there is one.
     pending: Mutex<Option<Approval>>,
     asked: Notify,
@@ -1900,6 +1903,7 @@ pub(in crate::ui) mod tests {
             limit: 50,
             made: AtomicUsize::new(0),
             calls: Mutex::default(),
+            files: github::FileLists::default(),
             pending: Mutex::default(),
             asked: Notify::new(),
         }

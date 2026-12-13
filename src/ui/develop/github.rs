@@ -2,7 +2,8 @@
 //! closings they make there ([`LeadGithub`]), through the profile's tracker, linked
 //! repositories and account. A pull request's files are read from GitHub's files API, each
 //! listed even when its diff is cut (the first page of their list, when it is long), and one
-//! at a time, a page at a time, with [`READ_FILE`], which lists them all too (issue #2406).
+//! at a time, a page at a time, with [`READ_FILE`], which lists them all too and reads their
+//! whole diff a page at a time (issue #2406).
 
 use std::num::NonZeroU64;
 
@@ -22,6 +23,8 @@ pub(super) const PAGE_CHARS: usize = MAX_DIFF_CHARS;
 /// The files a page of GitHub's files API lists, and its pages: it lists 3,000 files at most.
 const FILES_PER_PAGE: usize = 100;
 const MAX_FILE_PAGES: usize = 30;
+/// How many pull requests' lists of files a turn keeps (see [`FileLists`]).
+const KEPT_LISTS: usize = 4;
 /// How many characters of the files a pull request changes, as `read_pull_request` lists them
 /// (a line each), a page of their list has: `read_pull_request` shows the first, so a long list
 /// can't fill its answer, and [`READ_FILE`] in mode files reads each.
@@ -380,52 +383,16 @@ impl LeadGithub for LiveGithub {
                 Value::Null
             }
         };
-        let changed = match changed_files(&api, &repo.slug, number).await {
-            Ok(changed) => Some(changed),
-            Err(e) => {
-                notes.push(format!("Couldn't list the files it changes: {e:#}"));
-                None
-            }
+        let read = PullRead {
+            slug: &repo.slug,
+            number,
+            pull,
+            checks,
+            failed,
+            threads,
+            notes,
         };
-        let shown = |room: usize| {
-            changed
-                .as_ref()
-                .map(|changed| shown_files(&repo.slug, number, changed, room))
-                .unwrap_or_default()
-        };
-        // The notes and the files come before the body, checks, threads and diff: nothing after
-        // them in the answer can push them out of a tool's result.
-        let answer = |shown: Shown| {
-            json!({
-                "repo": repo.slug,
-                "number": number,
-                "title": text("title"),
-                "url": text("url"),
-                "state": text("state").to_ascii_lowercase(),
-                "draft": pull.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
-                "author": pull.pointer("/author/login"),
-                "head": text("headRefName"),
-                "base": text("baseRefName"),
-                "mergeable": text("mergeable"),
-                "review_decision": pull.get("reviewDecision"),
-                "diff_note": shown.note,
-                "files_note": shown.files_note,
-                "files": shown.files,
-                "body": develop::cut(text("body"), MAX_BODY_CHARS),
-                "checks": checks,
-                "failed_check": failed,
-                "review_threads": threads,
-                "diff": shown.diff,
-                "notes": notes,
-            })
-        };
-        // The diff gets the room the rest of the answer leaves in a tool's result, so the
-        // result is never cut short of where the diff's note says it stops.
-        let rest = serde_json::to_string_pretty(&answer(shown(0)))?
-            .chars()
-            .count();
-        let room = tools::MAX_TOOL_TEXT.saturating_sub(rest + ROOM_KEPT);
-        Ok(answer(shown(room)))
+        pull_answer(&api, read).await
     }
 
     async fn review_pull_request(
@@ -703,6 +670,84 @@ impl LeadGithub for LiveGithub {
     }
 }
 
+/// What `read_pull_request` read of a pull request besides the files it changes.
+struct PullRead<'a> {
+    /// Its repository (`owner/name`) and number.
+    slug: &'a str,
+    number: u64,
+    /// The pull request, as GitHub's GraphQL API gives it ([`PULL_REQUEST`]).
+    pull: &'a Value,
+    /// Its checks, and the failed one to look at first, with its job's log.
+    checks: Value,
+    failed: Option<Value>,
+    /// Its open review threads.
+    threads: Value,
+    /// What couldn't be read.
+    notes: Vec<String>,
+}
+
+/// `read_pull_request`'s answer of `read`, with the files the pull request changes, read through
+/// `reader` (see [`shown_files`]): the notes and the files come before the body, checks, threads
+/// and diff, and the diff gets the room the rest of the answer leaves in a tool's result.
+async fn pull_answer(reader: &dyn Reader, read: PullRead<'_>) -> Result<Value> {
+    let PullRead {
+        slug,
+        number,
+        pull,
+        checks,
+        failed,
+        threads,
+        mut notes,
+    } = read;
+    let changed = match changed_files(reader, slug, number).await {
+        Ok(changed) => Some(changed),
+        Err(e) => {
+            notes.push(format!("Couldn't list the files it changes: {e:#}"));
+            None
+        }
+    };
+    let text = |key: &str| pull.get(key).and_then(Value::as_str).unwrap_or_default();
+    let shown = |room: usize| {
+        changed
+            .as_ref()
+            .map(|changed| shown_files(slug, number, changed, room))
+            .unwrap_or_default()
+    };
+    // The notes and the files come before the body, checks, threads and diff: nothing after
+    // them in the answer can push them out of a tool's result.
+    let answer = |shown: Shown| {
+        json!({
+            "repo": slug,
+            "number": number,
+            "title": text("title"),
+            "url": text("url"),
+            "state": text("state").to_ascii_lowercase(),
+            "draft": pull.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+            "author": pull.pointer("/author/login"),
+            "head": text("headRefName"),
+            "base": text("baseRefName"),
+            "mergeable": text("mergeable"),
+            "review_decision": pull.get("reviewDecision"),
+            "diff_note": shown.note,
+            "files_note": shown.files_note,
+            "files": shown.files,
+            "body": develop::cut(text("body"), MAX_BODY_CHARS),
+            "checks": checks,
+            "failed_check": failed,
+            "review_threads": threads,
+            "diff": shown.diff,
+            "notes": notes,
+        })
+    };
+    // The diff gets the room the rest of the answer leaves in a tool's result, so the result is
+    // never cut short of where the diff's note says it stops.
+    let rest = serde_json::to_string_pretty(&answer(shown(0)))?
+        .chars()
+        .count();
+    let room = tools::MAX_TOOL_TEXT.saturating_sub(rest + ROOM_KEPT);
+    Ok(answer(shown(room)))
+}
+
 /// A file a pull request changes, as GitHub's files API lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangedFile {
@@ -881,30 +926,31 @@ fn shown_files(slug: &str, number: u64, changed: &Changed, room: usize) -> Shown
     }
     let sections: Vec<String> = changed.files.iter().map(ChangedFile::section).collect();
     let room = room.saturating_sub(json_chars(CUT_MARK));
-    let (mut diff, mut chars, mut json) = (String::new(), 0, 0);
+    let (mut diff, mut chars, mut json, mut lines) = (String::new(), 0, 0, 0);
     for (at, section) in sections.iter().enumerate() {
-        let (start, start_chars) = (diff.len(), chars);
+        let (start, start_chars, start_lines) = (diff.len(), chars, lines);
         for (shown, line) in section.split_inclusive('\n').enumerate() {
             let (more, more_json) = (line.chars().count(), json_chars(line));
             if chars + more <= MAX_DIFF_CHARS && json + more_json <= room {
                 diff.push_str(line);
                 chars += more;
                 json += more_json;
+                lines += 1;
                 continue;
             }
             let shown = shown.saturating_sub(HEADER_LINES);
             if shown == 0 {
                 diff.truncate(start);
-                chars = start_chars;
+                (chars, lines) = (start_chars, start_lines);
             }
             diff.push_str(CUT_MARK);
             let cut = Cut {
                 at,
                 shown,
                 chars,
-                total: sections.iter().map(|s| s.chars().count()).sum(),
+                lines,
             };
-            let note = Some(cut.note(slug, number, &changed.files));
+            let note = Some(cut.note(slug, number, &changed.files, &sections.concat()));
             return Shown {
                 files,
                 files_note: Some(files_note),
@@ -953,20 +999,22 @@ fn list_pages(files: &[ChangedFile]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Where `read_pull_request` cut a diff: in file `at`, after `shown` lines of its patch (none:
-/// before the file), `chars` of the diff's `total` characters in.
+/// before the file), `chars` characters and `lines` lines of the diff in.
 struct Cut {
     at: usize,
     shown: usize,
     chars: usize,
-    total: usize,
+    lines: usize,
 }
 
 impl Cut {
-    /// What `read_pull_request` says of its diff, of `files` (those pull request `number` of
-    /// `slug` changes), cut here: where it stopped, which files it leaves out, and the
-    /// [`READ_FILE`] calls that read them.
-    fn note(&self, slug: &str, number: u64, files: &[ChangedFile]) -> String {
-        let (file, shown, chars, total) = (&files[self.at], self.shown, self.chars, self.total);
+    /// What `read_pull_request` says of its diff, `whole` (of `files`, those pull request
+    /// `number` of `slug` changes), cut here: where it stopped, which files it leaves out, and
+    /// the [`READ_FILE`] calls that read them, a file at a time, or the rest of the diff a page
+    /// at a time.
+    fn note(&self, slug: &str, number: u64, files: &[ChangedFile], whole: &str) -> String {
+        let (file, shown, chars) = (&files[self.at], self.shown, self.chars);
+        let total = whole.chars().count();
         let path = &file.path;
         let each = read_call(slug, number, "<its path>", "patch", None);
         // How to read the `more` files left out after the one the note names.
@@ -1018,6 +1066,28 @@ impl Cut {
         note.push_str(
             ". A long patch comes a page at a time, and mode head reads a file whole at the pull \
              request's head instead.",
+        );
+        // The page of the whole diff with its first line not shown.
+        let pages = pages(whole, PAGE_CHARS);
+        let at = pages
+            .iter()
+            .position(|page| page.last > self.lines)
+            .unwrap_or_default();
+        let (rest, below) = match self.lines {
+            0 => ("the diff", String::new()),
+            lines => (
+                "the rest of the diff",
+                format!("; the diff below has lines 1-{lines}"),
+            ),
+        };
+        note += &format!(
+            " To read {rest} in the fewest calls, read it a page at a time with {}: page {} of \
+             {}, from line {} of its {} lines{below}.",
+            diff_call(slug, number, at + 1),
+            at + 1,
+            pages.len(),
+            pages[at].first,
+            whole.lines().count()
         );
         note
     }
@@ -1087,9 +1157,22 @@ fn read_call(slug: &str, number: u64, path: &str, mode: &str, page: Option<usize
 /// The [`READ_FILE`] call that reads page `page` of the list of the files pull request
 /// `number` of `slug` changes.
 fn list_call(slug: &str, number: u64, page: usize) -> String {
+    paged_call(slug, number, "files", page)
+}
+
+/// The [`READ_FILE`] call that reads page `page` of the whole diff of pull request `number` of
+/// `slug`.
+fn diff_call(slug: &str, number: u64, page: usize) -> String {
+    paged_call(slug, number, "diff", page)
+}
+
+/// The [`READ_FILE`] call that reads page `page` of pull request `number` of `slug` in `mode`,
+/// files or diff, which take no path.
+fn paged_call(slug: &str, number: u64, mode: &str, page: usize) -> String {
     format!(
-        "{READ_FILE} {{\"repo\": {}, \"number\": {number}, \"mode\": \"files\", \"page\": {page}}}",
-        Value::from(slug)
+        "{READ_FILE} {{\"repo\": {}, \"number\": {number}, \"mode\": {}, \"page\": {page}}}",
+        Value::from(slug),
+        Value::from(mode)
     )
 }
 
@@ -1104,7 +1187,7 @@ fn json_chars(text: &str) -> usize {
         .sum()
 }
 
-/// What [`READ_FILE`] reads of a file a pull request changes, or of their list.
+/// What [`READ_FILE`] reads of a file a pull request changes, of their list, or of its diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileMode {
     /// Its patch, as GitHub's files API gives it.
@@ -1114,10 +1197,14 @@ pub(super) enum FileMode {
     /// No one file: the list of the files the pull request changes, as `read_pull_request`
     /// lists them, a page at a time (see [`list_pages`]).
     Files,
+    /// No one file: the diff `read_pull_request` shows, whole, a page at a time (see
+    /// [`diff_page`]).
+    Diff,
 }
 
 /// A [`READ_FILE`] call: page `page` (from 1) of file `path` of pull request `number`, read in
-/// `mode` (of the list of its files in mode files, with no path).
+/// `mode` (of the list of its files in mode files, or of its whole diff in mode diff, with no
+/// path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FileRead {
     pub(super) number: u64,
@@ -1127,16 +1214,18 @@ pub(super) struct FileRead {
 }
 
 impl FileRead {
-    /// The call's arguments: `number`, `path` (but in mode files), `mode` (`patch`, `head` or
-    /// `files`) and `page` (the first when left out).
+    /// The call's arguments: `number`, `path` (but in modes files and diff), `mode` (`patch`,
+    /// `head`, `files` or `diff`) and `page` (the first when left out).
     pub(super) fn parse(args: &Value) -> Result<Self> {
         let mode = match args.get("mode").and_then(Value::as_str).map(str::trim) {
             Some("patch") => FileMode::Patch,
             Some("head") => FileMode::Head,
             Some("files") => FileMode::Files,
+            Some("diff") => FileMode::Diff,
             _ => bail!(
                 "give the mode: \"patch\" for the file's patch, \"head\" for the whole file at \
-                 the pull request's head, or \"files\" for the list of the files it changes"
+                 the pull request's head, \"files\" for the list of the files it changes, or \
+                 \"diff\" for its whole diff"
             ),
         };
         let page = match args.get("page") {
@@ -1148,7 +1237,7 @@ impl FileRead {
         Ok(Self {
             number: number_arg(args)?,
             path: match mode {
-                FileMode::Files => String::new(),
+                FileMode::Files | FileMode::Diff => String::new(),
                 _ => text_arg(args, "path")?,
             },
             mode,
@@ -1214,19 +1303,90 @@ fn pages(text: &str, max: usize) -> Vec<Page<'_>> {
     pages
 }
 
+/// The files of the pull requests a turn reads with [`READ_FILE`], as GitHub listed them, each
+/// with the head and base commits the pull request had then: listed again only once one of
+/// them moves (see [`read_file`]).
+#[derive(Default)]
+pub(super) struct FileLists(Mutex<Vec<FileList>>);
+
+/// The files pull request `number` of `slug` changes, as GitHub listed them when its head and
+/// base commits were `at`.
+struct FileList {
+    slug: String,
+    number: u64,
+    at: [String; 2],
+    changed: Arc<Changed>,
+}
+
+impl FileLists {
+    /// The files pull request `number` of `slug` changes, its head and base commits being `at`:
+    /// as listed before at those commits, or else listed now through `reader` and kept, as are
+    /// the [`KEPT_LISTS`] latest.
+    async fn get(
+        &self,
+        reader: &dyn Reader,
+        slug: &str,
+        number: u64,
+        at: [String; 2],
+    ) -> Result<Arc<Changed>> {
+        let same = |list: &FileList| list.slug == slug && list.number == number;
+        let kept = {
+            let lists = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = lists.iter().find(|list| same(list) && list.at == at);
+            kept.map(|list| list.changed.clone())
+        };
+        if let Some(changed) = kept {
+            return Ok(changed);
+        }
+        let changed = Arc::new(changed_files(reader, slug, number).await?);
+        let mut lists = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        lists.retain(|list| !same(list));
+        if lists.len() >= KEPT_LISTS {
+            lists.remove(0);
+        }
+        lists.push(FileList {
+            slug: slug.to_owned(),
+            number,
+            at,
+            changed: changed.clone(),
+        });
+        Ok(changed)
+    }
+}
+
 /// Page `read.page` of a file pull request `read.number` of `slug` changes, read through
 /// `reader` (GET requests only): its patch, or the whole file at the pull request's head
 /// commit, in pages of at most [`PAGE_CHARS`] characters, after a line saying which page it is,
 /// how many there are and how to read the next; or, in mode files, of the list of the files it
-/// changes. Refused for a path the pull request doesn't change, before anything else is read,
-/// saying which files it does change; for a page past the last; for the patch of a file GitHub
-/// gives none for; for a file it removes, at its head; and for a binary file, whose bytes
-/// aren't shown.
-pub(super) async fn read_file(reader: &dyn Reader, slug: &str, read: &FileRead) -> Result<String> {
+/// changes, and in mode diff, of its whole diff. The pull request is read first, for its head
+/// and base commits: the list of its files is read only when `lists` hasn't kept one from
+/// those. Refused for a path the pull request doesn't change, before anything of a file is
+/// read, saying which files it does change; for a page past the last; for the patch of a file
+/// GitHub gives none for; for a file it removes, at its head; and for a binary file, whose
+/// bytes aren't shown.
+pub(super) async fn read_file(
+    reader: &dyn Reader,
+    slug: &str,
+    read: &FileRead,
+    lists: &FileLists,
+) -> Result<String> {
     let number = read.number;
-    let changed = changed_files(reader, slug, number).await?;
-    if read.mode == FileMode::Files {
-        return listed_page(slug, number, &changed, read.page);
+    let pull = reader
+        .get(&format!("repos/{slug}/pulls/{number}"))
+        .await
+        .with_context(|| format!("reading pull request {slug}#{number}"))?;
+    let head = pull
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .filter(|sha| !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("GitHub didn't say the pull request's head commit")?;
+    let base = pull.pointer("/base/sha").and_then(Value::as_str);
+    let at = [head.to_owned(), base.unwrap_or_default().to_owned()];
+    let changed = lists.get(reader, slug, number, at).await?;
+    match read.mode {
+        FileMode::Files => return listed_page(slug, number, &changed, read.page),
+        FileMode::Diff => return diff_page(slug, number, &changed, read.page),
+        FileMode::Patch | FileMode::Head => {}
     }
     let Some(file) = changed.files.iter().find(|file| file.path == read.path) else {
         return Err(not_changed(slug, number, &read.path, &changed));
@@ -1258,12 +1418,6 @@ pub(super) async fn read_file(reader: &dyn Reader, slug: &str, read: &FileRead) 
                     read_call(slug, number, path, "patch", None)
                 );
             }
-            let pull = reader.get(&format!("repos/{slug}/pulls/{number}")).await?;
-            let head = pull
-                .pointer("/head/sha")
-                .and_then(Value::as_str)
-                .filter(|sha| !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-                .context("GitHub didn't say the pull request's head commit")?;
             let endpoint = format!("repos/{slug}/contents/{}?ref={head}", url_path(path));
             let instead = match file.patch {
                 Some(_) => format!(
@@ -1361,6 +1515,64 @@ fn listed_page(slug: &str, number: u64, changed: &Changed, page: usize) -> Resul
         .map(|file| format!("{}\n", file.listed()))
         .collect();
     Ok(format!("{heading}\n\n{list}"))
+}
+
+/// Page `page` of the whole diff of pull request `number` of `slug`, of the files it changes
+/// (`changed`): each file's part of it, as `read_pull_request` shows them, in pages of at most
+/// [`PAGE_CHARS`] characters (see [`pages`]), after a line saying which page it is, how many
+/// there are, its lines, the files they are in and how to read the next. Refused for a page
+/// past the last.
+fn diff_page(slug: &str, number: u64, changed: &Changed, page: usize) -> Result<String> {
+    let sections: Vec<String> = changed.files.iter().map(ChangedFile::section).collect();
+    let whole = sections.concat();
+    let pages = pages(&whole, PAGE_CHARS);
+    let count = pages.len();
+    let shown = page
+        .checked_sub(1)
+        .and_then(|at| pages.get(at))
+        .with_context(|| {
+            let s = if count == 1 { "" } else { "s" };
+            format!(
+                "the diff of pull request {slug}#{number} has {count} page{s}: give a page from \
+                 1 to {count}"
+            )
+        })?;
+    let lines = whole.lines().count();
+    let mut heading = format!("The diff of pull request {slug}#{number}");
+    if whole.is_empty() {
+        heading += ", which changes no file.";
+    } else if count == 1 {
+        let s = if lines == 1 { "" } else { "s" };
+        heading += &format!(", whole: {lines} line{s}.");
+    } else {
+        // The last line of each file's part of the diff, and the file line `line` is in.
+        let ends: Vec<usize> = sections
+            .iter()
+            .scan(0, |end, section| {
+                *end += section.lines().count();
+                Some(*end)
+            })
+            .collect();
+        let path = |line: usize| &changed.files[ends.partition_point(|&end| end < line)].path;
+        let files = match (path(shown.first), path(shown.last)) {
+            (first, last) if first == last => format!("in {first}"),
+            (first, last) => format!("from {first} to {last}"),
+        };
+        heading += &format!(
+            ", page {page} of {count}: lines {}-{} of {lines}, {files}.",
+            shown.first, shown.last
+        );
+        if page < count {
+            let next = diff_call(slug, number, page + 1);
+            heading += &format!(" Read the next with {next}.");
+        } else {
+            heading += " It is the last page.";
+        }
+    }
+    if !changed.complete {
+        heading += &format!(" {}", too_many_files());
+    }
+    Ok(format!("{heading}\n\n{}", shown.text))
 }
 
 /// Why `path` isn't read: pull request `number` of `slug` doesn't change it. Says which files
@@ -1578,6 +1790,7 @@ mod tests {
     async fn a_later_files_patch_and_its_whole_content_at_the_head_are_read_a_page_at_a_time() {
         let rest = FakeRest::default();
         rest.large_pull();
+        let lists = FileLists::default();
         let read = |path: &str, mode: FileMode, page: usize| FileRead {
             number: 12,
             path: path.to_owned(),
@@ -1609,7 +1822,7 @@ mod tests {
             ),
         ] {
             let read = read("src/late.rs", FileMode::Patch, page);
-            let text = read_file(&rest, "acme/app", &read).await.unwrap();
+            let text = read_file(&rest, "acme/app", &read, &lists).await.unwrap();
             let (heading, text) = text.split_once("\n\n").unwrap();
             assert_eq!(heading, format!("{changes}: {said}"));
             assert!(text.chars().count() <= PAGE_CHARS);
@@ -1634,7 +1847,7 @@ mod tests {
             ),
         ] {
             let read = read("src/late.rs", FileMode::Head, page);
-            let text = read_file(&rest, "acme/app", &read).await.unwrap();
+            let text = read_file(&rest, "acme/app", &read, &lists).await.unwrap();
             let (heading, text) = text.split_once("\n\n").unwrap();
             assert_eq!(heading, format!("{changes}: {said}"));
             assert!(text.chars().count() <= PAGE_CHARS);
@@ -1668,7 +1881,9 @@ mod tests {
             ),
         ] {
             let read = read(path, mode, page);
-            let error = read_file(&rest, "acme/app", &read).await.unwrap_err();
+            let error = read_file(&rest, "acme/app", &read, &lists)
+                .await
+                .unwrap_err();
             assert_eq!(format!("{error:#}"), why);
         }
         let head = format!("?ref={PULL_HEAD}");
@@ -1683,7 +1898,8 @@ mod tests {
     }
 
     /// Answers GitHub's files API for acme/app's pull request `number`, which changes `files`:
-    /// a hundred a page, as [`changed_files`] reads them.
+    /// a hundred a page, as [`changed_files`] reads them; and the pull request, at head
+    /// [`PULL_HEAD`].
     fn answer_files(rest: &FakeRest, number: u64, files: &[Value]) {
         let page =
             |page: usize| format!("repos/acme/app/pulls/{number}/files?per_page=100&page={page}");
@@ -1694,6 +1910,8 @@ mod tests {
         answers
             .entry(page(files.len() / FILES_PER_PAGE + 1))
             .or_insert_with(|| json!([]));
+        let pull = json!({ "number": number, "head": { "sha": PULL_HEAD } });
+        answers.insert(format!("repos/acme/app/pulls/{number}"), pull);
     }
 
     /// READ-FILE-3 (#2406): a pull request that changes more files than a page of their list
@@ -1706,6 +1924,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_list_of_files_shows_its_first_page_and_lists_the_rest_a_page_at_a_time() {
         let rest = FakeRest::default();
+        let lists = FileLists::default();
         let path = |n: usize| format!("src/components/module_{n:04}/a_rather_long_file_name.rs");
         let files: Vec<Value> = (0..1000)
             .map(|n| {
@@ -1781,7 +2000,9 @@ mod tests {
                 "4 of 4: files 844-1000 of 1000. It is the last page.".to_owned(),
             ),
         ] {
-            let text = read_file(&rest, "acme/app", &read(page)).await.unwrap();
+            let text = read_file(&rest, "acme/app", &read(page), &lists)
+                .await
+                .unwrap();
             let (heading, files) = text.split_once("\n\n").unwrap();
             assert_eq!(
                 heading,
@@ -1790,7 +2011,9 @@ mod tests {
             all.extend(files.lines().map(str::to_owned));
         }
         assert_eq!(all, (0..1000).map(listed).collect::<Vec<_>>());
-        let error = read_file(&rest, "acme/app", &read(5)).await.unwrap_err();
+        let error = read_file(&rest, "acme/app", &read(5), &lists)
+            .await
+            .unwrap_err();
         assert_eq!(
             format!("{error:#}"),
             "the list of the files pull request acme/app#13 changes has 4 pages: give a page \
@@ -1804,7 +2027,9 @@ mod tests {
         };
         let error = format!(
             "{:#}",
-            read_file(&rest, "acme/app", &other).await.unwrap_err()
+            read_file(&rest, "acme/app", &other, &lists)
+                .await
+                .unwrap_err()
         );
         assert!(
             error.starts_with(
@@ -1826,6 +2051,7 @@ mod tests {
     #[tokio::test]
     async fn removed_renamed_and_patchless_files_are_listed_and_read_without_a_dead_end() {
         let rest = FakeRest::default();
+        let lists = FileLists::default();
         let file = |path: &str, status: &str, lines: (u64, u64)| {
             json!({
                 "filename": path,
@@ -1933,7 +2159,7 @@ mod tests {
                 ),
             ),
         ] {
-            let text = read_file(&rest, "acme/app", &read(path, mode))
+            let text = read_file(&rest, "acme/app", &read(path, mode), &lists)
                 .await
                 .unwrap();
             assert_eq!(text, said);
@@ -1981,10 +2207,339 @@ mod tests {
                     .to_owned(),
             ),
         ] {
-            let error = read_file(&rest, "acme/app", &read(path, mode))
+            let error = read_file(&rest, "acme/app", &read(path, mode), &lists)
                 .await
                 .unwrap_err();
             assert_eq!(format!("{error:#}"), why);
         }
+    }
+
+    /// READ-FILE-1 (#2406): read_pull_request's answer, with a long body and a long log of a
+    /// failed check, fits a tool's result whole as the lead tools give it (pretty JSON, secrets
+    /// redacted). diff_note, files_note and files come before the body, checks, threads and
+    /// diff, every file is listed, and the diff, cut to the room the rest of the answer leaves,
+    /// ends where diff_note says: after as many characters as it counts, at the line of
+    /// src/big.rs's patch it names, and the call it gives reads on from the next.
+    #[tokio::test]
+    async fn read_pull_requests_answer_fits_a_tools_result_and_its_diff_ends_where_its_note_says() {
+        let rest = FakeRest::default();
+        rest.large_pull();
+        let pull = json!({
+            "title": "Export orders as CSV",
+            "url": "https://github.com/acme/app/pull/12",
+            "state": "OPEN",
+            "body": "A \"long\" body, with quotes.\n".repeat(1_000),
+            "headRefName": "csv",
+            "headRefOid": PULL_HEAD,
+            "baseRefName": "main",
+            "author": { "login": "octo" },
+        });
+        let log = "error[E0308]: mismatched types at \"src/big.rs\":12\n".repeat(400);
+        let read = PullRead {
+            slug: "acme/app",
+            number: 12,
+            pull: &pull,
+            checks: json!([{ "name": "test", "conclusion": "failure" }]),
+            failed: Some(json!({ "name": "test", "log_tail": log })),
+            threads: json!([]),
+            notes: Vec::new(),
+        };
+        let answer = pull_answer(&rest, read).await.unwrap();
+        let text = crate::redact::redact(&serde_json::to_string_pretty(&answer).unwrap()).0;
+        let length = text.chars().count();
+        assert!(length <= tools::MAX_TOOL_TEXT, "{length}");
+        let at = |key: &str| {
+            text.find(&format!("\n  \"{key}\": "))
+                .unwrap_or_else(|| panic!("{key} isn't in {text}"))
+        };
+        let order = [
+            "diff_note",
+            "files_note",
+            "files",
+            "body",
+            "checks",
+            "failed_check",
+            "review_threads",
+            "diff",
+        ];
+        for pair in order.windows(2) {
+            assert!(at(pair[0]) < at(pair[1]), "{pair:?}");
+        }
+        assert_eq!(answer["files"].as_array().unwrap().len(), 120);
+        assert_eq!(
+            answer["files_note"],
+            "It changes 120 files, all listed in files."
+        );
+
+        // The body and the log leave the diff less room than its 40,000 characters.
+        let diff = answer["diff"].as_str().unwrap();
+        let diff = diff.strip_suffix(CUT_MARK).expect("the diff is cut");
+        let chars = diff.chars().count();
+        assert!(chars < 30_000, "{chars}");
+        let note = answer["diff_note"].as_str().unwrap();
+        let said = format!("The diff below is cut after {chars} of its ");
+        assert!(note.starts_with(&said), "{note}");
+        let (_, shown) = note
+            .split_once(", in src/big.rs: it shows lines 1-")
+            .unwrap_or_else(|| panic!("{note}"));
+        let (shown, _) = shown.split_once(" of that file's 1001-line patch").unwrap();
+        let shown: usize = shown.parse().unwrap();
+        let changed = changed_files(&rest, "acme/app", 12).await.unwrap();
+        assert_eq!(changed.files[2].path, "src/big.rs");
+        let big = changed.files[2].patch.as_deref().unwrap();
+        assert_eq!(diff.lines().last(), big.lines().nth(shown - 1));
+        let rest_of_big = call("src/big.rs", "patch", ", \"page\": 1");
+        let said = format!("Read the rest of src/big.rs with {rest_of_big}");
+        assert!(note.contains(&said), "{note}");
+        let read = FileRead {
+            number: 12,
+            path: "src/big.rs".to_owned(),
+            mode: FileMode::Patch,
+            page: 1,
+        };
+        let page = read_file(&rest, "acme/app", &read, &FileLists::default())
+            .await
+            .unwrap();
+        let next = big.lines().nth(shown).unwrap();
+        assert!(page.contains(&format!("\n{next}\n")), "{next}");
+    }
+
+    /// The JSON arguments of the [`READ_FILE`] call `text` gives right after `after`, as a model
+    /// reads them off it.
+    fn call_after(text: &str, after: &str) -> Value {
+        let (_, call) = text
+            .split_once(&format!("{after}{READ_FILE} "))
+            .unwrap_or_else(|| panic!("{after:?} isn't in {text}"));
+        let mut values = serde_json::Deserializer::from_str(call).into_iter::<Value>();
+        values.next().unwrap().unwrap()
+    }
+
+    /// READ-FILE-5 (#2406): a pull request of 30 files with some 535 KB of patches, shaped as
+    /// #2399 (26 patches of a page or less, 3 of two pages, and a file GitHub gives no patch
+    /// for, of 4 pages at the head), is read whole within a turn's 30 tool calls:
+    /// read_pull_request, then the rest of its diff a page at a time (mode diff) from the
+    /// read_pull_request_file call its diff_note gives, each page giving the call that reads
+    /// the next, then the file without a patch whole at the head, and a review. Each page of
+    /// the diff has at most PAGE_CHARS characters, ends at the end of a line and says which page
+    /// it is of how many, its lines and the files they are in; with the diff read_pull_request
+    /// showed, the pages are the whole diff. A page past the last is refused.
+    #[tokio::test]
+    async fn a_pull_request_of_many_files_is_read_whole_within_a_turns_tool_calls() {
+        let rest = FakeRest::default();
+        let path = |n: usize| format!("src/m{n:02}.rs");
+        let lines = |path: &str, count: usize| -> Vec<String> {
+            (1..=count)
+                .map(|n| format!("{:<59}", format!("{path} line {n}")))
+                .collect()
+        };
+        let files: Vec<Value> = (0..30)
+            .map(|n| {
+                let count = match n {
+                    5 | 14 | 22 => 1_100,
+                    9 => 2_400,
+                    _ => 210,
+                };
+                let mut file = json!({
+                    "filename": path(n),
+                    "status": "added",
+                    "additions": count,
+                    "deletions": 0,
+                });
+                if n != 9 {
+                    let added: Vec<String> = lines(&path(n), count)
+                        .iter()
+                        .map(|line| format!("+{line}"))
+                        .collect();
+                    let patch = format!("@@ -0,0 +1,{count} @@\n{}", added.join("\n"));
+                    file["patch"] = json!(patch);
+                }
+                file
+            })
+            .collect();
+        answer_files(&rest, 15, &files);
+        let head: String = lines(&path(9), 2_400)
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        rest.answers.lock().unwrap().insert(
+            format!("repos/acme/app/contents/src/m09.rs?ref={PULL_HEAD}"),
+            json!({
+                "type": "file",
+                "size": head.len(),
+                "encoding": "base64",
+                "content": data_encoding::BASE64.encode(head.as_bytes()),
+            }),
+        );
+        let changed = changed_files(&rest, "acme/app", 15).await.unwrap();
+        let patches: usize = changed
+            .files
+            .iter()
+            .filter_map(|file| file.patch.as_ref())
+            .map(|patch| patch.chars().count())
+            .sum();
+        assert!((530_000..540_000).contains(&patches), "{patches}");
+        let whole: String = changed.files.iter().map(ChangedFile::section).collect();
+
+        // read_pull_request: its diff is cut, and its diff_note gives the call that reads on.
+        let pull = json!({ "title": "Work folders", "state": "OPEN", "headRefOid": PULL_HEAD });
+        let read = PullRead {
+            slug: "acme/app",
+            number: 15,
+            pull: &pull,
+            checks: json!([]),
+            failed: None,
+            threads: json!([]),
+            notes: Vec::new(),
+        };
+        let answer = pull_answer(&rest, read).await.unwrap();
+        let mut calls = 1;
+        let shown = answer["diff"].as_str().unwrap();
+        let shown = shown.strip_suffix(CUT_MARK).expect("the diff is cut");
+        let note = answer["diff_note"].as_str().unwrap();
+        let mut next = Some(call_after(note, "read it a page at a time with "));
+
+        // The rest of the diff, a page at a time, each giving the call that reads the next.
+        let lists = FileLists::default();
+        let (mut read_on, mut headings) = (String::new(), Vec::new());
+        while let Some(args) = next.take() {
+            let read = FileRead::parse(&args).unwrap();
+            assert_eq!(args["repo"], "acme/app");
+            assert_eq!((read.number, read.mode), (15, FileMode::Diff));
+            let text = read_file(&rest, "acme/app", &read, &lists).await.unwrap();
+            calls += 1;
+            let (heading, page) = text.split_once("\n\n").unwrap();
+            assert!(page.chars().count() <= PAGE_CHARS, "{heading}");
+            assert!(page.ends_with('\n'), "{heading}");
+            if !heading.ends_with(" It is the last page.") {
+                next = Some(call_after(heading, "Read the next with "));
+            }
+            read_on.push_str(page);
+            headings.push(heading.to_owned());
+        }
+        // With the diff read_pull_request showed, they are the whole diff.
+        let from = whole.len() - read_on.len();
+        assert_eq!(whole[from..], read_on);
+        assert!(whole.starts_with(shown) && shown.len() >= from);
+        let first = format!(
+            "The diff of pull request acme/app#15, page 2 of 14: lines 667-1326 of 8878, from \
+             src/m03.rs to src/m05.rs. Read the next with {}.",
+            diff_call("acme/app", 15, 3)
+        );
+        assert_eq!(*headings.first().unwrap(), first);
+        assert_eq!(
+            headings.last().unwrap(),
+            "The diff of pull request acme/app#15, page 14 of 14: lines 8589-8878 of 8878, from \
+             src/m28.rs to src/m29.rs. It is the last page."
+        );
+        assert_eq!(headings.len(), 13);
+
+        // The file GitHub gives no patch for, whole at the head, a page at a time.
+        let mut file = String::new();
+        for page in 1.. {
+            let read = FileRead {
+                number: 15,
+                path: path(9),
+                mode: FileMode::Head,
+                page,
+            };
+            let text = read_file(&rest, "acme/app", &read, &lists).await.unwrap();
+            calls += 1;
+            let (heading, text) = text.split_once("\n\n").unwrap();
+            file.push_str(text);
+            if heading.ends_with(" It is the last page.") {
+                break;
+            }
+        }
+        assert_eq!(file, head);
+        // And a review: 19 calls in all, of the turn's 30.
+        calls += 1;
+        assert_eq!(calls, 1 + 13 + 4 + 1);
+
+        let past = FileRead {
+            number: 15,
+            path: String::new(),
+            mode: FileMode::Diff,
+            page: 15,
+        };
+        let error = read_file(&rest, "acme/app", &past, &lists)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "the diff of pull request acme/app#15 has 14 pages: give a page from 1 to 14"
+        );
+    }
+
+    /// READ-FILE-6 (#2406): read_pull_request_file lists the files a pull request changes once
+    /// while its head and base commits stay where they are: each later call of the turn reads
+    /// only the pull request, to see that they do. Its files are listed again once its head
+    /// moves, and once its base does.
+    #[tokio::test]
+    async fn a_pull_requests_files_are_listed_again_only_once_its_head_or_base_moves() {
+        let rest = FakeRest::default();
+        rest.large_pull();
+        let lists = FileLists::default();
+        let asked = || std::mem::take(&mut *rest.asked.lock().unwrap());
+        let read = |mode: FileMode, page: usize| FileRead {
+            number: 12,
+            path: "src/late.rs".to_owned(),
+            mode,
+            page,
+        };
+        for (mode, page) in [
+            (FileMode::Patch, 1),
+            (FileMode::Patch, 2),
+            (FileMode::Head, 1),
+            (FileMode::Diff, 1),
+            (FileMode::Files, 1),
+        ] {
+            read_file(&rest, "acme/app", &read(mode, page), &lists)
+                .await
+                .unwrap();
+        }
+        let pull = "repos/acme/app/pulls/12".to_owned();
+        let at_head = format!("repos/acme/app/contents/src/late.rs?ref={PULL_HEAD}");
+        assert_eq!(
+            asked(),
+            [
+                pull.clone(),
+                files_page(1),
+                files_page(2),
+                pull.clone(),
+                pull.clone(),
+                at_head,
+                pull.clone(),
+                pull.clone(),
+            ]
+        );
+
+        // A push moves its head, and adds a file.
+        let moved = "fedcba9876543210fedcba9876543210fedcba98";
+        {
+            let mut answers = rest.answers.lock().unwrap();
+            answers.insert(pull.clone(), json!({ "head": { "sha": moved } }));
+            let mut second = answers[&files_page(2)].as_array().unwrap().clone();
+            second.push(json!({
+                "filename": "src/later.rs",
+                "status": "added",
+                "additions": 1,
+                "deletions": 0,
+                "patch": "@@ -0,0 +1 @@\n+later",
+            }));
+            answers.insert(files_page(2), json!(second));
+        }
+        let files = read(FileMode::Files, 1);
+        let text = read_file(&rest, "acme/app", &files, &lists).await.unwrap();
+        let said = "The files pull request acme/app#12 changes, all 121.\n";
+        assert!(text.starts_with(said), "{text}");
+        assert_eq!(asked(), [pull.clone(), files_page(1), files_page(2)]);
+        read_file(&rest, "acme/app", &files, &lists).await.unwrap();
+        assert_eq!(asked(), std::slice::from_ref(&pull));
+
+        // Its base moves: it is based on another branch now.
+        let base = json!({ "head": { "sha": moved }, "base": { "sha": PULL_HEAD } });
+        rest.answers.lock().unwrap().insert(pull.clone(), base);
+        read_file(&rest, "acme/app", &files, &lists).await.unwrap();
+        assert_eq!(asked(), [pull, files_page(1), files_page(2)]);
     }
 }

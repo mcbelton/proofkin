@@ -59,7 +59,8 @@ describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
 - `read_pull_request_file`: one file a pull request changes, by its path as
   `read_pull_request` lists it: its patch (`mode` `patch`), or the whole file at the pull
   request's head (`mode` `head`), a page at a time (`page`); or the list of the files it
-  changes (`mode` `files`), when `read_pull_request` lists only the first page of a long one.
+  changes (`mode` `files`), when `read_pull_request` lists only the first page of a long one;
+  or its whole diff (`mode` `diff`), a page at a time, from the page `diff_note` names.
 - `get_run`: a saved evidence run's verdict and report.
 - `lessons`: the owner's decisions, pinned first, then what earlier runs taught about
   planning. Read them before you write a plan.
@@ -179,11 +180,13 @@ Read the pull request with `read_pull_request` first: its diff, its checks, its 
 every commit, including those added later by CI fixes and maintenance rounds, which get read
 too. A large pull request's diff is cut: its `diff_note` says where, which files it leaves out
 and the `read_pull_request_file` calls that read them. A long list of files is cut too: its
-`files_note` says how to list the rest (`mode` `files`). Read the rest of the file the diff
-stopped in and each file it leaves out that the review needs, a page at a time; read a file
-whole at the head (`mode` `head`) when its patch doesn't show enough of it, or GitHub gives
-none. Your tool calls are counted: read the source and its tests before generated files and
-lock files, and say in the review's body which files you didn't read. Then go through this
+`files_note` says how to list the rest (`mode` `files`). When the review needs most of the
+files the diff leaves out, read the rest of the diff a page at a time (`mode` `diff`, from the
+page `diff_note` names): that takes the fewest calls. Otherwise read the rest of the file the
+diff stopped in and each file it leaves out that the review needs, a page at a time; read a
+file whole at the head (`mode` `head`) when its patch doesn't show enough of it, or GitHub
+gives none. Your tool calls are counted: read the source and its tests before generated files
+and lock files, and say in the review's body which files you didn't read. Then go through this
 checklist:
 
 - **Correctness**: does it do what its issue says, and what could it break (callers, saved

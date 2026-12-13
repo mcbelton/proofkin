@@ -268,7 +268,8 @@ pub(super) fn tools_list() -> Vec<Value> {
                  others), its checks with the failing job's log, its open review threads, and \
                  its diff, made of the files' patches and cut to fit. diff_note says whether \
                  the diff is whole, or where it was cut, which files it leaves out and the {} \
-                 calls that read them.",
+                 calls that read them: a file at a time, or the rest of the diff a page at a \
+                 time.",
                 github::READ_FILE
             ),
             "inputSchema": number(
@@ -282,13 +283,16 @@ pub(super) fn tools_list() -> Vec<Value> {
             "description": format!(
                 "One file a pull request changes, by its path as read_pull_request lists it: \
                  its patch (mode patch), or the whole file at the pull request's head commit \
-                 (mode head); or, with mode files and no path, the list of the files it changes \
-                 that read_pull_request's files starts. A long one comes a page at a time, at \
-                 most {} characters a page: the answer says which page it is, how many there \
-                 are and how to read the next. Read the files read_pull_request's diff leaves \
-                 out with it, and read whole at the head a file GitHub gives no patch for (too \
-                 large, or binary, which isn't shown). Any path the pull request doesn't change \
-                 is refused, saying which files it changes.",
+                 (mode head); or, with no path, the list of the files it changes that \
+                 read_pull_request's files starts (mode files), or its whole diff, which \
+                 read_pull_request's diff starts (mode diff). A long one comes a page at a \
+                 time, at most {} characters a page: the answer says which page it is, how many \
+                 there are and how to read the next. Read the files read_pull_request's diff \
+                 leaves out with it: when the review needs most of them, read the rest of the \
+                 diff in mode diff from the page diff_note names, which takes the fewest calls. \
+                 Read whole at the head a file GitHub gives no patch for (too large, or binary, \
+                 which isn't shown). Any path the pull request doesn't change is refused, \
+                 saying which files it changes.",
                 github::PAGE_CHARS
             ),
             "inputSchema": {
@@ -305,20 +309,22 @@ pub(super) fn tools_list() -> Vec<Value> {
                     ),
                     "path": text(
                         "The file's path in the repository, as read_pull_request lists it (none \
-                         in mode files).",
+                         in modes files and diff).",
                     ),
                     "mode": {
                         "type": "string",
-                        "enum": ["patch", "head", "files"],
+                        "enum": ["patch", "head", "files", "diff"],
                         "description": "patch: the file's patch in the pull request; head: \
                                         the whole file at the pull request's head commit; \
-                                        files: the list of the files the pull request changes.",
+                                        files: the list of the files the pull request changes; \
+                                        diff: its whole diff, each file's patch in that list's \
+                                        order.",
                     },
                     "page": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Which page of a long patch, file or list to read: the \
-                                        first when left out.",
+                        "description": "Which page of a long patch, file, list or diff to \
+                                        read: the first when left out.",
                     },
                 },
                 "required": ["number", "mode"],
@@ -1046,6 +1052,11 @@ fn doing(name: &str, arguments: &Value) -> String {
         {
             format!("Listing the files of pull request #{n}")
         }
+        (github::READ_FILE, Some(n))
+            if arguments.get("mode").and_then(Value::as_str) == Some("diff") =>
+        {
+            format!("Reading the diff of pull request #{n}")
+        }
         (github::READ_FILE, Some(n)) => format!("Reading a file of pull request #{n}"),
         ("get_run", _) => "Reading a run".to_owned(),
         ("lessons", _) => "Reading the lessons from earlier runs".to_owned(),
@@ -1092,7 +1103,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         github::READ_FILE => {
             let (repo, read) = (repo_arg(args)?, github::FileRead::parse(args)?);
             let (reader, slug) = s.develop.github().reader(&profile, &tools.folder, repo)?;
-            github::read_file(&*reader, &slug, &read)
+            github::read_file(&*reader, &slug, &read, &tools.files)
                 .await
                 .map(Value::String)
         }
@@ -1194,7 +1205,7 @@ fn read_attachment(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        Fixture, files_page, fixture, post_mcp, refused_after, secret, tools_of, use_tool,
+        Fixture, fixture, post_mcp, refused_after, secret, tools_of, use_tool,
     };
     use super::*;
 
@@ -1513,10 +1524,11 @@ mod tests {
     /// repository this agent links changes. The lead's model reads a later file of a large pull
     /// request with it, and the list of its files (mode files, with no path), as external
     /// content. A path the pull request doesn't change is refused, saying which files it
-    /// changes, with nothing read but its list of files: one that names a file it changes
-    /// another way (from the root, through `..` or `.`, or in other letter case) too. A
-    /// repository this agent doesn't link is refused before any request: the live GitHub
-    /// refuses it before it even looks for the profile's GitHub account.
+    /// changes, with nothing read but the pull request (the turn listed its files already): one
+    /// that names a file it changes another way (from the root, through `..` or `.`, or in
+    /// other letter case) too. A repository this agent doesn't link is refused before any
+    /// request: the live GitHub refuses it before it even looks for the profile's GitHub
+    /// account.
     #[tokio::test]
     async fn only_a_file_that_a_pull_request_of_a_linked_repository_changes_is_read() {
         let f = fixture(false).await;
@@ -1584,7 +1596,7 @@ mod tests {
                 "{said}"
             );
             assert!(said.contains(", src/f115.rs, src/late.rs\n"), "{said}");
-            assert_eq!(*rest.asked.lock().unwrap(), [files_page(1), files_page(2)]);
+            assert_eq!(*rest.asked.lock().unwrap(), ["repos/acme/app/pulls/12"]);
         }
 
         rest.asked.lock().unwrap().clear();
