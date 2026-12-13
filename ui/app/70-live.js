@@ -73,7 +73,7 @@ async function loadState() {
   renderApprovals();
   releaseHeldEvents(s.seq);
   await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
-    loadChats(), loadChatSettings(),
+    loadChats(), loadChatSettings(), loadChatMemory(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
     typeof loadOwnerName === "function" ? loadOwnerName() : null,
@@ -291,6 +291,7 @@ function applyEvent(msg) {
   else if (msg.type === "factory") onFactoryEvent(msg);
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
   else if (msg.type === "chats") onChatsEvent(msg);
+  else if (msg.type === "chat-memory") onChatMemoryEvent(msg);
   else if (msg.type === "plan-draft") onPlanDraftProgress(msg.progress);
   else if (msg.type === "repo-skill") onRepoSkillProgress(msg);
   else if (msg.type === "repo-connect" && typeof onRepoConnectProgress === "function") onRepoConnectProgress(msg);
@@ -713,6 +714,7 @@ function init() {
     "#image-view-dialog"]) guardDialog($(id));
   initDevelop();
   initChatList();
+  initChatMemory();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
   initRepoSkill();

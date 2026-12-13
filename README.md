@@ -9944,19 +9944,56 @@ conversation](docs/chat-context.md) has the details). No responder gets a conver
   a light model on this agent that you name in the chat settings (`memory_model`) updates it
   in the background, never on a peer and never sent a message its label policy forbids; each
   update's lag, time and rejections are recorded locally. It stays within its size limit,
-  merging resolved items and dropping the least useful, never a pinned one, and is rebuilt
-  from the turn log every 50 turns (the latest 200 turns of a longer conversation), when you
-  edit or delete a message, and when its file is missing or corrupt. The memory's panel and
-  evals ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) come later. See
+  merging resolved items and dropping the least useful, never one you pinned or edited, and is
+  rebuilt from the turn log every 50 turns (the latest 200 turns of a longer conversation),
+  when you edit or delete a message, and when its file is missing or corrupt. With no light
+  model named, nothing is updated. You see and change it on its panel (below). See
   [A conversation's working memory](docs/chat-memory.md).
 
 **Recall.** A follow-up's context also gets passages of earlier turns that bear on it, found in
-the chats' search index from the question, the last turn and the memory's entities ("turn that
-into a reply" finds the email it means), only of turns its responder may see, each with its
-turn's number and as external content. A responder that runs tools can read a turn whole with
-the `recall(turn)` tool. Name a local embedding model in the chat settings (`embedding_model`)
-and recall also finds passages in other words, fusing its ranking with bm25's. See
-[Recall](docs/chat-index.md#recall) and [Embeddings](docs/chat-index.md#embeddings).
+the chats' search index from the question (its own words weighing most), the last turn and the
+memory's entities ("turn that into a reply" finds the email it means), only of turns its
+responder may see, each with its turn's number and as external content. A responder that runs
+tools can read a turn whole with the `recall(turn)` tool. Name a local embedding model in the
+chat settings (`embedding_model`) and recall also finds passages in other words, fusing its
+ranking with bm25's. See [Recall](docs/chat-index.md#recall) and
+[Embeddings](docs/chat-index.md#embeddings).
+
+**What a conversation remembers** ([#2067](https://github.com/mcbelton/proofkin/issues/2067);
+[Conversation memory](docs/conversation-memory.md) has it in full, with the design as a whole):
+
+- **The panel**: **What it remembers**, above an Ask an agent conversation, shows "What this
+  conversation remembers" beside it (under it when the window is narrow), and hides it again.
+  It starts hidden, and this browser keeps your choice. It lists the working memory's items,
+  each with its kind, **Resolved**, **Pinned**, **Correction**, **Edited** or **Kept in …**
+  where they apply, the Microsoft 365 labels of what it cites, and a link to each turn it comes
+  from, which shows that turn in the conversation. It says how many characters of the limit
+  they take and whether an update is running or behind, and, with no items, why (no light
+  model named, nothing noted yet, all forgotten, or a memory that can't be read).
+- **Edit** gives an item your words, on one line, secrets redacted, and its kind: it still
+  cites the messages it cited, so it goes to the responders it went to, and no later update
+  changes its words. **Pin** sends it with each question as a pinned item, to the responders
+  that may see what it cites. An item you edited or pinned is never merged or dropped for room.
+- **Forget** archives an item: no question takes it, it takes no room, and no update changes
+  it, until **Restore** (on the line that says it was forgotten, or under **Show forgotten
+  items**) brings it back as it was. Forgetting and restoring each write an audit line, by ids.
+  Its words stay in `memory.json` until you delete a message it cites, or the conversation.
+- **Mark as correction**, under each answer while the panel shows, has the next update read
+  that answer's turn again as a correction, so the light model updates or resolves the items
+  it corrects, which then show **Correction**. **Answers you marked as corrections** lists
+  them, with **Unmark**. With no light model named, a mark waits for one.
+- **Keep this…** keeps an item in a knowledge topic you name, one of yours or a new one
+  (**Private to you** if you say), or in **your decisions**, only when you press **Keep in
+  topic** or **Keep as a decision**. The line it writes names the conversation and the
+  messages the item cites by their ids, and an audit line says where it went. An item drawn
+  from Microsoft 365 content carries its sensitivity labels into the topic, and is refused in
+  your decisions, which carry no label, and in a topic shared beyond them.
+- **Worth keeping**: a long conversation (20 turns or more, no answer coming in it) offers its
+  corrections and procedures to keep. Offering them keeps nothing: you choose where each goes.
+- **The evals**: an eval set of long synthetic conversations holds what a question carries to
+  gates that run with every test run: no context leaks what it must never hold, recall@3 is at
+  least 0.9, and a context is built in under 150 ms at p95, without embeddings. See
+  [The eval set](docs/conversation-memory.md#the-eval-set), which says how to run it.
 
 **Microsoft 365 content stays on your agent.** A conversation holds Microsoft 365 content once
 Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
@@ -10003,8 +10040,14 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
   labels' names). They are kept beside the turn log, in the conversation's owner-only folder,
   go with it when it is archived, deleted or purged, and only your web UI session reads them.
   No model or peer gets one.
+- **A working memory stays on your agent too**: it is made by a light model on this agent,
+  never a peer or Work IQ, and a responder gets only its items whose cited messages it may all
+  see. **Keep this** is the only way an item goes into your knowledge, and only on your click:
+  into a knowledge topic, carrying the Microsoft 365 labels of what it cites, so it goes only
+  to peers granted them, or into your decisions, which take no Microsoft 365 content.
 - Nothing of a conversation goes to the activity feed, the shared-notes lookup, a run's
-  evidence or GitHub. Its title is made on this agent.
+  evidence or GitHub; when you keep an item of its memory, the feed says only the item's id and
+  the topic it went to. Its title is made on this agent.
 - Secrets are redacted from its messages, its title and Microsoft 365's citations before it
   is written, as before the turn log: each message once, before its line is appended to
   `turns.jsonl`, so the earlier turns a question carries are the redacted ones. Each earlier
@@ -10017,7 +10060,10 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
   `audit.jsonl` that names it by its id, and why when you didn't ask for it (archived to make
   room, deleted by the retention), never by its title or text. `proofkin audit` and the web
   UI's audit log say it in words:
-  `Chat conversation 0f3a9c2b7d18e465 deleted by the retention setting`. A Microsoft 365
+  `Chat conversation 0f3a9c2b7d18e465 deleted by the retention setting`. Forgetting, restoring
+  and keeping an item of its working memory each write a line too, naming the item and the
+  conversation by their ids, and the topic it was kept in:
+  `Item i3 of chat conversation 0f3a9c2b7d18e465's memory forgotten`. A Microsoft 365
   question is audited as `chat-ask` in `workiq-audit.jsonl` by its hash and length (see
   [Work IQ audit file and budgets](#work-iq-audit-file-and-budgets)). A change made from an
   answer's card is audited without its words (see
@@ -10040,6 +10086,12 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `POST /api/chat/conversations/{id}/undelete` | Brings it back where it was, within ten minutes (404 after); `archived` names a conversation archived to make room. |
 | `POST /api/chat/conversations/{id}/messages/{message}` | Edits a question or private message of yours (by its id): `{"text"}`. It keeps its id and place, and the working memory is rebuilt from the turn log after ([details](docs/chat-memory.md#editing-and-deleting-a-message)); 400 for an answer or an empty text. |
 | `DELETE /api/chat/conversations/{id}/messages/{message}` | Deletes a message (by its id): its text, citations and images go, it keeps its place, and it goes in no question's context again; the working memory's items citing it go at once, and the memory is rebuilt after. |
+| `POST /api/chat/conversations/{id}/messages/{message}/correction` | Marks an answer (by its id) as a correction, `{"correction": true}`, and queues an update of the working memory that reads its turn again as one; or unmarks it, `{"correction": false}` ([details](docs/conversation-memory.md#corrections)). 400 for a message that isn't an answer of the conversation's turns, or one not marked. Answers the memory's panel, as below. |
+| `GET /api/chat/conversations/{id}/memory` | What its working memory holds, for its panel ([details](docs/conversation-memory.md#its-routes)): `state` (`kept`, `missing` or `corrupt`, with `why`), `revision`, `items` and `forgotten` (each item as `memory.json` keeps it, with `cites`, the messages it cites, each by its `id` with its `seq` and `role` when the conversation holds it; `labels`, the Microsoft 365 labels of what it cites; and `correction`), `corrections`, `chars` and `limit`, `behind` (`turns`, `ms`), `long`, `candidates` (each with `item`, `why`: `correction` or `procedure`, and `to`: `decisions` or `topic`), `updating` and `light_model`. Showing it changes nothing. |
+| `POST /api/chat/conversations/{id}/memory/items/{item}` | Edits an item (by its id, as `i3`): `{"text"}`, with `kind` to change that too. Your words, on one line, secrets redacted, which no update changes after; 400 for an empty text, a forgotten item or one the memory doesn't have. Answers the panel. |
+| `POST /api/chat/conversations/{id}/memory/items/{item}/pin` | Pins it, `{"pinned": true}`, or unpins it. Answers the panel. |
+| `POST /api/chat/conversations/{id}/memory/items/{item}/forget` | Forgets it, `{"forgotten": true}`: no question takes it until you restore it as it was, `{"forgotten": false}`. Each writes an audit line naming the item and the conversation by their ids. Answers the panel. |
+| `POST /api/chat/conversations/{id}/memory/items/{item}/keep` | Keep this: in a knowledge topic, `{"to": "topic", "topic": "launch-notes"}`, with `scope` (`private`, `own`, `peers` with `peers` and `squads`, or `any`) to set its sharing, or in your decisions, `{"to": "decisions"}`. The line it writes names the conversation and the messages the item cites by their ids; the item records where it went, and an audit line says so by ids. 400 where it can't go ([details](docs/conversation-memory.md#keep-this)). Answers the panel, with `kept` (`topic`, `at_ms`). |
 | `GET /api/chat/conversations/{id}/messages/{m}/images/{n}` | Serves image `n` (from 0) of its message `m`. |
 | `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived, through the search index ([details](docs/chat-index.md)): every word of `q`, each as the start of a word. `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
 | `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, and `settings.memory_chars`, the working memory's limit, left out while it is the default 2,000 characters, and `settings.memory_model`, the light model that updates the working memories, left out while none is named, and `settings.embedding_model`, the local embedding model recall uses, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
@@ -10050,7 +10102,9 @@ starts a new one without it. Its answer names the `conversation`, and the
 `archived_conversation` archived to make room, if one was. A private message's item names its
 `conversation`. Live updates come on the page's event stream as
 `{"type": "chats", "conversation"}`, with `"deleted": true` once it is deleted, and as
-`{"type": "chats"}` when the retention changes. The private chat's messages come on that
+`{"type": "chats"}` when the retention changes; a conversation's working memory as
+`{"type": "chat-memory", "conversation"}` once you change it or an update of it ends, by its
+id alone. The private chat's messages come on that
 stream too ([#2020](https://github.com/mcbelton/proofkin/issues/2020)), as `private-chat`
 events with the item `GET /api/private-chat` lists, and `private-chat-refresh` when the page
 fell behind and should read that history again; `/api/private-chat/events` still sends them
@@ -10273,6 +10327,14 @@ It opens these screens and dialogs:
   being edited in its card. The test agent has no Work IQ to propose or make them, so the
   page gets that conversation from routes of the check's own
   ([e2e/ux/chat-actions.mjs](e2e/ux/chat-actions.mjs)), in the shape the agent's API gives;
+- a long Ask an agent conversation's panel of what it remembers
+  ([#2067](https://github.com/mcbelton/proofkin/issues/2067)): its items, one's link showing its
+  turn, an item being edited, items pinned and forgotten (and one restored), an answer marked as
+  a correction and the item its update changed, and Keep this, from the items the conversation
+  offers to keep and on an item of labeled Microsoft 365 content. The test agent has no light
+  model to note items, so the page gets that conversation and its memory from routes of the
+  check's own ([e2e/ux/chat-memory.mjs](e2e/ux/chat-memory.mjs)), in the shape the agent's API
+  gives;
 - Tasks, the Inbox panel (its ignored requests shown and a grade form open) and the
   repository's Inbox settings, the running plan's graph and table, and the one-row plan's
   graph;

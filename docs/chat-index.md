@@ -86,7 +86,11 @@ turns you turned off carrying gets none, as it gets no earlier turn.
 - **The query** is the question, the names of the working memory's active entities the
   responder may see, and the last turn it may see, its question and answer, in that order.
   Its words go in once each, without stopwords ("the", "what", "that"…) and one-letter words,
-  at most 48 of them, so a long last turn keeps it quick.
+  at most 48 of them, so a long last turn keeps it quick. The question's own words (with the
+  name of the entity it points at, below) weigh more than the others: each of those weighs at
+  most as much as one of the question's, and all of them together no more than the question's
+  do, so a passage with the words you asked isn't outranked by one that shares many words with
+  the last turn. The [chat memory's evals](#its-evals) measure what that changes.
 - **Deixis**: "that", "it", "this", "those", "these" or "them" in the question mean the most
   recent salient entity: of the active entity items the responder may see, the one whose cited
   messages are the latest. "The email" (or "the mail", "message", "document", "doc", "file",
@@ -174,3 +178,29 @@ A test (`recall_over_1000_conversations_of_200_messages_takes_under_100_ms_at_p9
 transaction, and after a warm-up runs recall with bm25 alone for 200 follow-ups: their p95
 must be under 100 ms, in the normal test run, so CI measures it. Recall ranks only the
 conversation's own chunks, so it stays quick in a debug build, with SQLite unoptimized.
+
+## Its evals
+
+The chat memory's eval set ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) holds
+the context a question gets, recall's excerpts among it, to gates that run as unit tests in
+every test run (`src/chats/evals.rs`):
+
+- **The set** is four synthetic conversations of 50 to 200 turns, committed as data in
+  `tests/fixtures/chat_memory_evals/`, with what the light model proposed for their working
+  memories and what the owner did to them. Probes ask at each one's end: follow-ups to early
+  turns, pronouns ("it", "the email"), corrections and privacy traps, each saying the turn it
+  needs or what it must never get. A seeded generator makes the files
+  (`src/chats/evals/generate.rs`); a test fails when they aren't what it makes. To change the
+  set, change the generator, then write them anew with
+  `PROOFKIN_WRITE_EVALS=1 cargo test --locked --lib chats::evals::generate`.
+- **The gates**, each a test: no probe's context, nor its responder's `recall(turn)` tool,
+  holds anything it must never hold; recall@3 (the turn a probe needs given whole or among its
+  first three excerpts) is at least 0.9, without embeddings; and building a probe's context
+  (reading the working memory, recall, the pack) takes under 150 ms at p95. Another test plants
+  a leak in each privacy trap and checks that the leak gate would name it.
+- **The report** goes to `target/evidence/chat-memory-evals.md` and `.json`, not committed:
+  the values the gates measured, the tokens each question carried before the working memory
+  and recall (the latest turns within its budget) and after, and summary faithfulness (the
+  share of the memory items the contexts carried that say what the turns they cite say).
+
+[The eval set](conversation-memory.md#the-eval-set) has it in full, with how to run it.

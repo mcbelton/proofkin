@@ -8,7 +8,10 @@
 //!   "this" or "the email" in the question mean the most recent salient entity: of the active
 //!   entity items the responder may see, the one whose cited messages are the latest, or, for
 //!   "the email", the latest that names an email when one does. Its name goes first in the
-//!   query, and the passages of the messages it cites go first among the excerpts.
+//!   query, and the passages of the messages it cites go first among the excerpts. The
+//!   question's own words, with that name, weigh more than the others: each of those weighs
+//!   at most as much as one of them, and all together no more than they do, so a long last
+//!   turn can't outrank what is asked (#2067, which the chat memory's evals measured).
 //! - **Excerpts** ([`excerpts`]) pass the audience projection the pack applies: a passage goes
 //!   only when the responder may see its turn, as its row in the index says
 //!   ([`super::context::Responder::sees_indexed`]) and as the turn log says now
@@ -69,6 +72,9 @@ pub struct Query {
     /// points at it, the question's words, the other entities' names, then the last turn's;
     /// without stopwords, each once, at most [`MAX_TERMS`].
     pub text: String,
+    /// How many of `text`'s first terms are the question's own: the name of the entity it
+    /// points at, and its words. Each of the others weighs less (see [`Index::recall`]).
+    pub asked: usize,
     /// What the question means, for an embedding model: the entity's name it points at, then
     /// the question.
     pub meaning: String,
@@ -132,28 +138,30 @@ pub fn query(question: &str, seen: &Seen<'_>, memory: Option<&Memory>) -> Query 
         .flatten()
         .copied();
 
-    let mut terms: Vec<String> = Vec::new();
     let mut taken = HashSet::new();
-    let mut take = |text: &str| {
+    let mut take = |terms: &mut Vec<String>, text: &str| {
         for word in words(text) {
             if terms.len() < MAX_TERMS && is_term(&word) && taken.insert(word.clone()) {
                 terms.push(word);
             }
         }
     };
+    let mut terms: Vec<String> = Vec::new();
     if let Some(entity) = entity {
-        take(&entity.text);
+        take(&mut terms, &entity.text);
     }
-    take(question);
+    take(&mut terms, question);
+    let asked = terms.len();
     for item in &entities {
-        take(&item.text);
+        take(&mut terms, &item.text);
     }
     if let Some(last) = seen.turns.last() {
-        take(last.question);
-        take(last.answer);
+        take(&mut terms, last.question);
+        take(&mut terms, last.answer);
     }
     Query {
         text: terms.join(" "),
+        asked,
         meaning: match entity {
             Some(entity) => format!("{}\n{}", entity.text.trim(), question.trim()),
             None => question.trim().to_owned(),
@@ -192,7 +200,13 @@ pub fn excerpts(
         }
     }
     let mut found: Vec<Excerpt> = Vec::new();
-    for hit in index.recall(&conversation.id, &query.text, &query.meaning, SEARCHED)? {
+    for hit in index.recall(
+        &conversation.id,
+        &query.text,
+        query.asked,
+        &query.meaning,
+        SEARCHED,
+    )? {
         if !responder.sees_indexed(&hit.audience) {
             continue;
         }
@@ -440,6 +454,7 @@ mod tests {
                 status: Status::Active,
                 pinned: false,
                 confidence: 0.9,
+                by_owner: Default::default(),
             })
             .collect();
         Memory {
@@ -638,6 +653,59 @@ mod tests {
             email.meaning
         );
         assert_eq!(pointed("Answer Sunrise politely").entity, None);
+    }
+
+    /// #2067's evals: the question's own words weigh more than what it follows up. A long last
+    /// turn fills the query with its words, and two other messages say them too, but the earlier
+    /// answer with the question's words is the first excerpt: each of the last turn's words
+    /// weighs a third of one of the question's, as it has three times as many.
+    #[test]
+    fn the_questions_own_words_outrank_a_long_last_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let chores = "boardwalk repairs, visitor centre paint, signage, parking gravel and the \
+                      bird hide roof";
+        let talk = kept(
+            &store,
+            vec![
+                (
+                    "Start the wetland log",
+                    local(1, "The heron survey found 14 nests by the north lake."),
+                ),
+                (
+                    "Plan the boardwalk work",
+                    local(
+                        2,
+                        &format!("Planned with the Tuesday volunteers: {chores}."),
+                    ),
+                ),
+                (
+                    &format!("Where are the {chores}?"),
+                    local(3, &format!("The {chores} wait on the Tuesday volunteers.")),
+                ),
+            ],
+        );
+        let labels = Audience::Local;
+        let to = Responder::Model { labels: &labels };
+        let seen = talk.seen_by(&to);
+        let asked = "How many heron nests has the survey found?";
+
+        let query = query(asked, &seen, None);
+        assert_eq!(query.asked, 5, "{query:?}");
+        assert_eq!(query.text.split(' ').count(), 20, "{query:?}");
+        assert!(
+            query
+                .text
+                .starts_with("many heron nests survey found where")
+        );
+        let found = excerpts_of(&store.index(), &talk, &to, &seen, asked, None);
+        let heron = turn_ids(&talk, 1);
+        assert_eq!(
+            found.first().map(|excerpt| &excerpt.message),
+            Some(&heron[1]),
+            "{found:?}"
+        );
+        assert!(found.len() > 3, "the others are found too: {found:?}");
     }
 
     /// #2066 Done when 3 and 4: excerpts pass the pack's audience projection. A peer never gets

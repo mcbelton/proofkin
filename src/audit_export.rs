@@ -220,6 +220,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::FixMain(_) => Asker::Owner,
         // The owner's Inbox looked at GitHub or Azure DevOps with their accounts (#2192).
         AuditRecord::InboxCall(_) => Asker::Owner,
+        // The owner forgot, restored or kept an item of their chat's working memory (#2067).
+        AuditRecord::ChatMemory(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

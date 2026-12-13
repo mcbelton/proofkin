@@ -225,7 +225,7 @@ fn refused(e: anyhow::Error) -> ApiError {
     bad_request(format!("{e:#}"))
 }
 
-fn not_found() -> ApiError {
+pub(super) fn not_found() -> ApiError {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "error": "there is no such conversation" })),
@@ -237,7 +237,8 @@ pub(super) fn told(s: &Shared, id: &str) {
     s.send(json!({ "type": "chats", "conversation": id }));
 }
 
-fn find(s: &Shared, id: &str) -> Result<Conversation, ApiError> {
+/// Conversation `id`, at hand or archived; not found when there is none.
+pub(super) fn find(s: &Shared, id: &str) -> Result<Conversation, ApiError> {
     if !chats::is_id(id) {
         return Err(not_found());
     }

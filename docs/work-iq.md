@@ -768,7 +768,8 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   proposes its next steps (see [Actions from chat](#actions-from-chat)). Asked in an `m365`
   conversation, a peer's agent never gets another responder's turns, Microsoft 365's among
   them: its question says they were withheld, and the web UI says what goes. Nothing of a
-  conversation goes to the activity feed, the shared-notes lookup, a run's evidence or GitHub.
+  conversation goes to the activity feed, the shared-notes lookup, a run's evidence or GitHub;
+  keeping an item of its memory notes in the feed only the item's id and the topic it went to.
   The search index stays on the owner's agent too, and an embedding model for recall, when the
   owner names one, must run on the same machine, so no message's text goes to an embedding
   service.
@@ -799,7 +800,12 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   gets an item drawn from Work IQ's turns or another responder's Microsoft 365 answer.
   Deleting a message drops each item citing it at once. Each update's lag, time and
   rejections are recorded in the conversation's folder, by ids, never a message's text, and
-  never sent anywhere (see [A conversation's working memory](chat-memory.md)).
+  never sent anywhere (see [A conversation's working memory](chat-memory.md)). Only the owner
+  sees and changes it, on the conversation's panel. Keep this, only on the owner's click,
+  copies an item into a knowledge topic, with the Microsoft 365 labels of what it cites in the
+  topic's mark, and is refused where the topic's sharing would take it beyond them and in the
+  owner's decisions, which carry no label (see
+  [Conversation memory](conversation-memory.md#keep-this)).
 - **Only for the owner.** Only the owner's web UI session lists, reads, searches or changes
   conversations (`/api/chat/conversations`, `/api/chat/archive`, `/api/chat/search`,
   `/api/chat/settings`): without it they answer 401, to an agent connected over MCP or A2A
@@ -810,8 +816,10 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   Archiving, deleting and purging a conversation each write a line in the profile's
   `audit.jsonl` with what became of it (`archived`, `deleted` or `purged`), its `id`, and
   `why` when the owner didn't ask for it (`room`: archived to make room, or `retention`),
-  never its title or messages. A change made from an answer's card is audited without its
-  words too (see [Actions from chat](#actions-from-chat)).
+  never its title or messages. Forgetting, restoring and keeping an item of a conversation's
+  working memory each write a line naming the item and the conversation by their ids, and the
+  topic it was kept in, never what it says. A change made from an answer's card is audited
+  without its words too (see [Actions from chat](#actions-from-chat)).
 - **Kept, then gone.** At most 50 conversations at hand, none of them full: past 5,000
   messages or 20 MB, a conversation goes on in a new one that names it; past 50 at hand,
   the least recently active one that isn't pinned or answering is archived (at most
