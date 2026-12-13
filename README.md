@@ -13268,10 +13268,12 @@ Always enforced, at every level and for local tasks too:
   step that applies such a change names the file too. In a `--worktrees` folder, so does all
   of a task's work before it is committed, however its model made it (its file tools, a shell
   command, Codex, a commit of its own): every file it changed, both paths of a move and new
-  files too, is checked as the file tools check a file they write. A task that changed a file
-  there its step doesn't name or another file no task may write, or added a symbolic link,
-  fails, its error naming each such file, and none of its work is committed, not even as
-  unfinished work (issue #2426). Credential files there stay refused, named or not. Other
+  files too, is checked as the file tools check a file they write. When an attempt changed a
+  file there its step doesn't name or another file no task may write, or added a symbolic
+  link, the next attempt is told each such file and why, to put it back and keep the rest of
+  its work. When the last attempt leaves one, the task fails, its error naming each such file,
+  and none of its work is committed, not even as unfinished work (issue #2426). Credential
+  files there stay refused, named or not. Other
   tasks (**Run task**, a pull request step's review and CI-fix rounds)
   and steps sent by a boss from before this rule change nothing there. A worker from before
   this rule, and a Claude bridge from before it (`proofkin setup` installs the current one),
@@ -13851,14 +13853,21 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 
 On top of the sandbox, commands that name a URL, a path outside the workspace (other than
 the dependency sources above), the home folder (`~`, `$HOME`, `$env:USERPROFILE`,
-`%APPDATA%`, ...) or a credential file are refused before they run. So is a word with a
-`.proofkin` folder anywhere in its path, unless the word starts with the workspace's own
-(`.proofkin/plan-conventions.md`, `./.proofkin/skills`) and doesn't lead into
-`.proofkin/profiles`: the shell may build the path before the folder
-(`%HOMEDRIVE%%HOMEPATH%\.proofkin`, `$(...)/.proofkin`) or go to the home folder first, and
-reach Proofkin's profiles (issue #2426). That counts in any letter case, with either slash,
-and as Windows also reads the name (`.proofkin.`, `.proofkin::$INDEX_ALLOCATION`,
-`PROOFK~1`), so name the workspace's `.proofkin/` from its top, not by its absolute path.
+`%APPDATA%`, `%HOMEDRIVE%%HOMEPATH%`, `[Environment]::GetFolderPath(...)`, ...; any mention
+of `USERPROFILE` counts) or a credential file are refused before they run. So is a word with
+a `.proofkin` folder anywhere in its path, unless the word starts with the workspace's own
+(`.proofkin/plan-conventions.md`, `./.proofkin/skills`, or after a Git revision's colon, as in
+`git show HEAD:.proofkin/plan-conventions.md`) and doesn't lead into `.proofkin/profiles`:
+the shell may build the path before the folder (`%HOMEDRIVE%%HOMEPATH%\.proofkin`,
+`$(...)/.proofkin`) or go to the home folder first, and reach Proofkin's profiles
+(issue #2426). For the same reason, a command with a word that names a `.proofkin` folder, the
+workspace's own too, may have no other word that leads into `profiles` (`cd .proofkin; type
+profiles\...`). That counts in any letter case, with either slash, as Windows also reads the
+name (`.proofkin.`, `.proofkin::$INDEX_ALLOCATION`, `PROOFK~1`), and for a name with a
+wildcard (`*`, `?`, `[`) that could match `.proofkin` or `profiles` (`.proofk?n`, `p*`). A
+name of only `*`s and dots (`*`, `*.*`) matches whole sets of any folder's files, so it counts
+as `.proofkin` only where the path goes on into `profiles`, and `ls src/*` still runs. Name the
+workspace's `.proofkin/` from its top, not by its absolute path.
 
 When a served task finishes, fails, is cancelled, runs out of time, or the agent stops,
 the agent ends leftover processes that started during the task and are still working in
@@ -13893,6 +13902,13 @@ Limits to know:
   ([What tasks may do](#what-tasks-may-do)); in a folder without worktrees, it stays in the
   folder with no commit to check. However a change got there, the boss leaves you the merge
   of a pull request that changes `.proofkin/`: check what it changed there before you merge it.
+- **No scan of a command's words keeps it from Proofkin's profiles.** The scan reads the words
+  a command names, not what the shell makes of them: after a `cd` to the home folder,
+  `gci -r -fi auth.json | gc` names nothing it could refuse. So a profile's tokens are safe
+  from a `full` task's shell commands only where the OS sandbox denies `~/.proofkin`: on
+  Windows, a Copilot CLI or Windows build without `denied_paths` ([the shell
+  sandbox](#the-shell-sandbox-full)) leaves them readable. Keep the Copilot CLI current
+  (`copilot update`), on a current Windows build, so that its sandbox can deny the profile.
 - **Codex** confines writes and network with its own sandbox, but its sandbox does not stop
   reads outside the workspace (and on Windows the sandbox is limited). Serve Codex only to
   peers you trust, or run that agent under a separate OS account or in a container.

@@ -767,10 +767,9 @@ fn refused_changes(dir: &Path, named: &[String], raw: &str) -> Result<Vec<String
     Ok(refused)
 }
 
-/// What a task says when its model changed files that `refused` says, for each, it may not
-/// change ([`refused_changes`]): none of its work is committed. It names the first 20, then
-/// how many more, with control characters replaced.
-pub(crate) fn refused_work(refused: &[String]) -> String {
+/// What `refused` says, for each file a model changed, that its task may not change it
+/// ([`refused_changes`]): the first 20, then how many more, with control characters replaced.
+pub(crate) fn refusals_said(refused: &[String]) -> Vec<String> {
     const SHOWN: usize = 20;
     let mut said: Vec<String> = refused
         .iter()
@@ -784,9 +783,16 @@ pub(crate) fn refused_work(refused: &[String]) -> String {
     if refused.len() > SHOWN {
         said.push(format!("and {} more", refused.len() - SHOWN));
     }
+    said
+}
+
+/// What a task says when its model changed files that `refused` says, for each, it may not
+/// change ([`refused_changes`]): none of its work is committed. It names them as
+/// [`refusals_said`] does.
+pub(crate) fn refused_work(refused: &[String]) -> String {
     format!(
         "the model changed files its task may not change, so none of its work was committed: {}",
-        said.join("; ")
+        refusals_said(refused).join("; ")
     )
 }
 

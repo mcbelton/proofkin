@@ -830,37 +830,50 @@ impl Workspace {
 
     /// Why the shell command `text` is refused, or `None`. Best effort only: it
     /// catches plain URLs, paths outside the workspace (and the folders reads may be in),
-    /// credential files named in the command, and any `.proofkin` folder but the workspace's
-    /// own ([`proofkin_word_refusal`]), not obfuscated ones, so it is no sandbox.
+    /// credential files named in the command, any `.proofkin` folder but the workspace's
+    /// own ([`proofkin_word_refusal`]) and `profiles` beside one ([`profiles_word_refusal`]),
+    /// not obfuscated ones, so it is no sandbox.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
+        let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
+        let words: Vec<&str> = text.split(separators).filter(|t| !t.is_empty()).collect();
+        // Every word as written, options and switches too: the shell may build what comes
+        // before a `.proofkin` in it. Before the home folder's names, so that a command that
+        // names both is refused for the profiles it may lead to.
+        if let Some(why) = words
+            .iter()
+            .copied()
+            .find_map(proofkin_word_refusal)
+            .or_else(|| profiles_word_refusal(&words))
+        {
+            return Some(why);
+        }
         const HOME_REFS: &[&str] = &[
             "$home",
             "${home}",
-            "$env:userprofile",
             "$env:home",
             "$env:appdata",
             "$env:localappdata",
-            "%userprofile%",
             "%appdata%",
             "%localappdata%",
+            "%homedrive%",
+            "%homepath%",
+            // Anywhere: `$env:USERPROFILE`, `%USERPROFILE%`, and as PowerShell and .NET build
+            // the path, `[Environment]::GetFolderPath('UserProfile')` and
+            // `GetEnvironmentVariable('USERPROFILE')`.
+            "userprofile",
+            "getfolderpath",
             "~/",
             "~\\",
         ];
         if HOME_REFS.iter().any(|r| lower.contains(r)) {
             return Some("shell commands may not reference the home folder".into());
         }
-        let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
-        let words = text.split(separators).filter(|t| !t.is_empty());
-        // Every word as written, options and switches too: the shell may build what comes
-        // before a `.proofkin` in it.
-        if let Some(why) = words.clone().find_map(proofkin_word_refusal) {
-            return Some(why);
-        }
         words
+            .into_iter()
             .filter(|t| !t.starts_with('-'))
             .filter(|t| !(cfg!(windows) && t.starts_with('/')))
             .filter(|t| !["/dev/null", "/dev/stdout", "/dev/stderr", "nul"].contains(t))
@@ -988,32 +1001,125 @@ fn same_file(named: &str, file: &str) -> bool {
 /// `None`. The shell may build the path before the folder (`%HOMEDRIVE%%HOMEPATH%\.proofkin`,
 /// `$(...)/.proofkin`, `~me/.proofkin`), which no check of the word as a path sees, and so reach
 /// Proofkin's own, whose profiles hold their tokens. So a word may name a `.proofkin` folder only
-/// as its first name, alone or after `./` or `.\`: the workspace's own top-level one
+/// as the first name of its path ([`path_start`]): alone, after `./` or `.\`, or after a Git
+/// revision's colon (`HEAD:.proofkin/x`), the workspace's own top-level one
 /// ([`REPOSITORY_DIR`]). And not even then when it leads into `.proofkin/profiles`, which a
 /// command that went to the home folder first (`cd`) would reach. Without regard to case, with
-/// either slash, wherever a name ends in `.proofkin`, and as Windows reads a name
-/// ([`ends_name`]) or by its short name (`PROOFK~1`).
+/// either slash, wherever a name ends in `.proofkin`, as Windows reads a name ([`ends_name`]) or
+/// by its short name (`PROOFK~1`), and as a name with a wildcard that could match it
+/// ([`proofkin_names`]).
 fn proofkin_word_refusal(word: &str) -> Option<String> {
     let lower = word.to_lowercase();
-    let start = if lower.starts_with("./") || lower.starts_with(".\\") {
-        2
-    } else {
-        0
-    };
-    let named = lower.match_indices(REPOSITORY_DIR).any(|(at, _)| {
-        let rest = &lower[at + REPOSITORY_DIR.len()..];
-        let own = at == start
-            && (rest.is_empty() || rest.starts_with(['/', '\\']))
-            && !leads_into_profiles(rest);
-        ends_name(rest) && !own
-    });
+    let start = path_start(&lower);
+    let named = proofkin_names(&lower)
+        .into_iter()
+        .any(|(at, end, any_name)| {
+            let rest = &lower[end..];
+            let own =
+                any_name || (at == start && (rest.is_empty() || rest.starts_with(['/', '\\'])));
+            !own || leads_into_profiles(rest)
+        });
     (named || lower.contains(SHORT_REPOSITORY_DIR)).then(|| {
         format!(
             "{word} may lead to Proofkin's profiles: a shell command may name a .proofkin folder \
-             only at the start of a path, as the workspace's own .proofkin/ \
-             (.proofkin/plan-conventions.md), and never .proofkin/profiles"
+             only at the start of a path (or after a Git revision's colon, HEAD:.proofkin/x), as \
+             the workspace's own .proofkin/ (.proofkin/plan-conventions.md), and never \
+             .proofkin/profiles; a name with a wildcard (*, ?, [) counts as each it could match"
         )
     })
+}
+
+/// Why a shell command of `words` is refused for a word that leads into `profiles`
+/// ([`leads_into_profiles`]: `profiles\me\…`, `'profiles'`, `p*`, on a drive or as a switch's
+/// value too) while another names a `.proofkin` folder, the workspace's own too, or `None`: the
+/// command may go into that folder first (`cd .proofkin; type profiles\…`), the home folder's
+/// after a `cd` there, and no check of one word sees where the shell is. A name of only `*`s and
+/// dots doesn't count as naming one here ([`proofkin_names`]).
+fn profiles_word_refusal(words: &[&str]) -> Option<String> {
+    let lower: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+    let folders: Vec<usize> = (0..lower.len())
+        .filter(|&i| {
+            lower[i].contains(SHORT_REPOSITORY_DIR)
+                || proofkin_names(&lower[i])
+                    .iter()
+                    .any(|&(_, _, any_name)| !any_name)
+        })
+        .collect();
+    let profiles = |word: &str| {
+        leads_into_profiles(word)
+            || word
+                .match_indices(':')
+                .any(|(at, _)| leads_into_profiles(&word[at + 1..]))
+    };
+    let (j, i) = (0..lower.len())
+        .filter(|&j| profiles(&lower[j]))
+        .find_map(|j| folders.iter().find(|&&i| i != j).map(|&i| (j, i)))?;
+    Some(format!(
+        "{} may lead to Proofkin's profiles: a shell command that names a .proofkin folder ({}) \
+         may go into it first, so no other word of it may lead into profiles",
+        words[j], words[i]
+    ))
+}
+
+/// Where the path of `lower`, a word of a shell command in lowercase, starts: after a leading
+/// `./` or `.\`, or after a Git revision and its colon (`HEAD:`, `origin/main:`, `abc1234:`, or
+/// the index's `:`), which names a file the repository holds ([`is_revision`]); else at the
+/// word's start.
+fn path_start(lower: &str) -> usize {
+    if lower.starts_with("./") || lower.starts_with(".\\") {
+        return 2;
+    }
+    match lower.split_once(':') {
+        Some((revision, _)) if is_revision(revision) => revision.len() + 1,
+        _ => 0,
+    }
+}
+
+/// Whether `text`, what comes before the first `:` of a word of a shell command, in lowercase,
+/// reads as a Git revision (`head`, `origin/main`, `abc1234`, `head~1`), or is empty, as in the
+/// index's `:<path>`: never a drive (`c:`), nor a path the shell builds (`$`, `%`, a leading
+/// `~`) or that `..` leads out of.
+fn is_revision(text: &str) -> bool {
+    text.is_empty()
+        || (text.len() > 1
+            && text.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && !text.contains("..")
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-~^@".contains(c)))
+}
+
+/// Where `lower`, a word of a shell command in lowercase, may name a `.proofkin` folder: for
+/// each name in it, between slashes and colons, that is `.proofkin` or ends in it, as Windows
+/// reads a name ([`ends_name`]), or that has a wildcard and could match it ([`could_be`]), where
+/// the folder's name starts and ends in `lower`, and whether the name is one of only `*`s and
+/// dots (`*`, `*.*`, `.*`). That one matches whole sets of names in any folder (`src/*`), so it
+/// counts only where its path goes on into `profiles`, and its end is that of its whole name,
+/// a stream after it too.
+fn proofkin_names(lower: &str) -> Vec<(usize, usize, bool)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    for name in lower.split(['/', '\\']) {
+        let mut part_at = at;
+        for part in name.split(':') {
+            let bare = part.trim_end_matches('.');
+            if bare.ends_with(REPOSITORY_DIR) {
+                let end = part_at + bare.len();
+                found.push((end - REPOSITORY_DIR.len(), end, false));
+            } else if could_be(bare, REPOSITORY_DIR) {
+                let any_name = bare.chars().all(|c| matches!(c, '*' | '.'));
+                let end = if any_name {
+                    at + name.len()
+                } else {
+                    part_at + bare.len()
+                };
+                found.push((part_at, end, any_name));
+            }
+            part_at += part.len() + 1;
+        }
+        at += name.len() + 1;
+    }
+    found
 }
 
 /// Whether a name in a word of a shell command ends where `rest`, the rest of the word, starts,
@@ -1027,7 +1133,7 @@ fn ends_name(rest: &str) -> bool {
 
 /// Whether the path `rest`, from a `.proofkin` folder, leads into its `profiles` folder
 /// ([`PROFILES_DIR`]): its first name there, once `.` and `..` are resolved, as Windows reads a
-/// name ([`ends_name`]).
+/// name ([`ends_name`]) or as a name with a wildcard that could match it (`p*`, `profile?`).
 fn leads_into_profiles(rest: &str) -> bool {
     let mut depth = 0usize;
     for name in rest.split(['/', '\\']) {
@@ -1035,13 +1141,111 @@ fn leads_into_profiles(rest: &str) -> bool {
             "" | "." => {}
             ".." if depth == 0 => return false,
             ".." => depth -= 1,
-            name if depth == 0 && name.strip_prefix(PROFILES_DIR).is_some_and(ends_name) => {
+            name if depth == 0
+                && (name.strip_prefix(PROFILES_DIR).is_some_and(ends_name)
+                    || could_be(name, PROFILES_DIR)) =>
+            {
                 return true;
             }
             _ => depth += 1,
         }
     }
     false
+}
+
+/// Whether `pattern`, a name in a word of a shell command in lowercase, has a wildcard (`*`, `?`,
+/// `[`) and could match the name `name`, as Windows reads the pattern's name: without a stream
+/// after a `:` or dots at its end.
+fn could_be(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.split(':').next().unwrap_or_default();
+    let pattern = pattern.trim_end_matches('.');
+    pattern.contains(['*', '?', '[']) && wildcard_matches(pattern, name)
+}
+
+/// What one character may be, for a part of a wildcard pattern that matches one: those in
+/// `ranges`, or with `not`, those not in them.
+struct OneOf {
+    ranges: Vec<(char, char)>,
+    not: bool,
+}
+
+impl OneOf {
+    fn allows(&self, c: char) -> bool {
+        self.ranges.iter().any(|&(low, high)| low <= c && c <= high) != self.not
+    }
+}
+
+/// Whether the wildcard pattern `pattern` matches all of `name`: `*` any run of characters, `?`
+/// any one, and `[...]` one it lists (`a-z` a range; after `[!` or `[^`, one it doesn't); a `[`
+/// that no `]` closes is itself. In time linear in each.
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    // Whether the pattern so far matches the first `j` characters of the name, for each `j`.
+    let mut matched = vec![false; name.len() + 1];
+    matched[0] = true;
+    let mut i = 0;
+    while i < pattern.len() {
+        let one = match pattern[i] {
+            '*' => {
+                let mut any = false;
+                for slot in &mut matched {
+                    any |= *slot;
+                    *slot = any;
+                }
+                i += 1;
+                continue;
+            }
+            '?' => OneOf {
+                ranges: Vec::new(),
+                not: true,
+            },
+            '[' => match bracket(&pattern[i + 1..]) {
+                Some((one, used)) => {
+                    i += used;
+                    one
+                }
+                None => OneOf {
+                    ranges: vec![('[', '[')],
+                    not: false,
+                },
+            },
+            c => OneOf {
+                ranges: vec![(c, c)],
+                not: false,
+            },
+        };
+        let mut before = std::mem::replace(&mut matched[0], false);
+        for (slot, &c) in matched[1..].iter_mut().zip(&name) {
+            let was = *slot;
+            *slot = before && one.allows(c);
+            before = was;
+        }
+        i += 1;
+    }
+    matched[name.len()]
+}
+
+/// The characters a `[` of a wildcard pattern allows, from `after`, what follows it, and how
+/// many of those its `]` ends after; `None` if no `]` closes it. A `]` right after the `[` (or
+/// its `!` or `^`) is one of them.
+fn bracket(after: &[char]) -> Option<(OneOf, usize)> {
+    let not = matches!(after.first(), Some('!' | '^'));
+    let first = usize::from(not);
+    let end = first + 1 + after.get(first + 1..)?.iter().position(|&c| c == ']')?;
+    let listed = &after[first..end];
+    let mut ranges = Vec::new();
+    let mut k = 0;
+    while k < listed.len() {
+        if k + 2 < listed.len() && listed[k + 1] == '-' {
+            ranges.push((listed[k], listed[k + 2]));
+            k += 3;
+        } else {
+            ranges.push((listed[k], listed[k]));
+            k += 1;
+        }
+    }
+    Some((OneOf { ranges, not }, end + 1))
 }
 
 /// The paths the `apply_patch` patch `patch` names: each file it adds, changes or deletes,
@@ -1327,11 +1531,15 @@ pub(crate) mod tests {
     }
 
     /// #2426: a word of a shell command may name a `.proofkin` folder only as its first name,
-    /// the workspace's own top-level `.proofkin/`, and never lead into `.proofkin/profiles`: the
-    /// shell may build the path before it (`%HOMEDRIVE%%HOMEPATH%`, `$env:`, `$(...)`,
-    /// `[Environment]::...`, `~me`), or go to the home folder first, and reach Proofkin's own,
-    /// whose profiles hold their tokens. In any case, with either slash, as an option's value or
-    /// a switch, and as Windows reads a name: with a trailing dot, a stream or a short name.
+    /// the workspace's own top-level `.proofkin/` (after a Git revision's colon too, a file the
+    /// repository holds), and never lead into `.proofkin/profiles`: the shell may build the path
+    /// before it (`%HOMEDRIVE%%HOMEPATH%`, `$env:`, `$(...)`, `[Environment]::...`, `~me`), or go
+    /// to the home folder first, and reach Proofkin's own, whose profiles hold their tokens. In
+    /// any case, with either slash, as an option's value or a switch, as Windows reads a name
+    /// (with a trailing dot, a stream or a short name), and as a name with a wildcard that could
+    /// match it. Nor may another word of a command that names one lead into `profiles`, as the
+    /// command may go into the folder first. Ordinary globs (`src/*`) still run, and the ways
+    /// PowerShell and cmd name the home folder are refused as the home folder.
     #[test]
     fn a_shell_command_names_no_proofkin_folder_but_the_workspaces_own() {
         let (ws, _outside, w) = setup();
@@ -1348,6 +1556,19 @@ pub(crate) mod tests {
             "cat .proofkin/skills/../plan-conventions.md",
             "cat .proofkin/profiles.md",
             "ls .proofkin-tmp",
+            // The repository's own files, at a Git revision or in its index.
+            "git show HEAD:.proofkin/plan-conventions.md",
+            "git show origin/main:.proofkin/skills/x.md",
+            "git show abc1234:.proofkin/skills/x.md",
+            "git show :.proofkin/plan-conventions.md",
+            // Globs of a folder's files, and of the workspace's own .proofkin/.
+            "ls src/*",
+            "cat crates/*/Cargo.toml",
+            r"Copy-Item src\*.* dest",
+            "wc -l src/**/*.rs",
+            "ls *",
+            "cat .proofkin/*.md",
+            "ls .proofk?n/skills",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
@@ -1379,11 +1600,55 @@ pub(crate) mod tests {
             r"type %HOMEPATH%\.proofkin::$INDEX_ALLOCATION\x",
             r"type .proofkin\profiles:$I30:$INDEX_ALLOCATION\me\x",
             r"type %HOMEPATH%\PROOFK~1\x",
+            // The path split across words: a command that names a .proofkin folder, its own
+            // too, may go into it before another word leads into profiles.
+            concat!(
+                r"cd ([Environment]::GetFolderPath('UserProfile')); cd .proofkin; ",
+                r"type profiles\me\codex\auth.json",
+            ),
+            concat!(
+                r#"cmd /c "cd /d %HOMEDRIVE%%HOMEPATH% && pushd .proofkin && "#,
+                r#"type profiles\me\codex\auth.json""#,
+            ),
+            "cd; cd .proofkin; cat profiles/me/codex/auth.json",
+            concat!(
+                r"type (Join-Path ([Environment]::GetFolderPath('UserProfile')) ",
+                r"'.proofkin' 'profiles' 'me' 'codex' 'auth.json')",
+            ),
+            r"cd .proofkin; type C:profiles\me\x",
+            r"cd .p*; Get-Content -Path:profiles\me\x",
+            // A name with a wildcard that could match .proofkin or profiles.
+            "cd ~me && cat .proofkin/profile?/me/codex/auth.json",
+            concat!(
+                r"cd ([Environment]::GetFolderPath('UserProfile')); ",
+                r"gc .proofk?n\profiles\*\codex\auth.json",
+            ),
+            r"cd; gc .proofk?n\profiles\*\codex\auth.json",
+            r"cd; gc .proofkin\p*\me\codex\auth.json",
+            r"cd; gc */profiles/me/codex/auth.json",
+            r"Get-Content $env:SystemDrive\Users\me\*\p*\me\x",
+            "cat ~me/.proofk[a-z]n/x",
+            r"Copy-Item -Recurse $env:SystemDrive\Users\me\.p* x",
+            // A Git revision's file is the repository's own, but not on a drive or in profiles.
+            "git show HEAD:.proofkin/profiles/x",
+            "git show c:.proofkin/x",
         ] {
             let why = w.check_command(bad).unwrap_or_default();
             assert!(
                 why.contains("may lead to Proofkin's profiles"),
                 "{bad}: {why}"
+            );
+        }
+        for home in [
+            r"cd ([Environment]::GetFolderPath('UserProfile'))",
+            r"[Environment]::GetEnvironmentVariable('USERPROFILE')",
+            r"ls ([Environment]::GetFolderPath('MyDocuments'))",
+            r#"cmd /c "cd /d %HOMEDRIVE%%HOMEPATH% && dir""#,
+        ] {
+            assert_eq!(
+                w.check_command(home).as_deref(),
+                Some("shell commands may not reference the home folder"),
+                "{home}"
             );
         }
     }

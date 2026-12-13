@@ -399,6 +399,20 @@ impl FakeExecutor {
             }
             return Ok("first try".into());
         }
+        // Writes feature.txt and a skill of `.proofkin/` its step doesn't name; told its task
+        // may not change the skill, it puts it back, deleting it as it is new, and keeps the
+        // rest (#2426).
+        if task.prompt.ends_with("undo-on-retry") {
+            let skill = ctx.workspace.join(".proofkin").join("skills").join("x.md");
+            if task.prompt.contains("changed files it may not change") {
+                std::fs::remove_file(&skill)?;
+                return Ok(format!("put it back; told: {}", task.prompt));
+            }
+            std::fs::create_dir_all(skill.parent().unwrap())?;
+            std::fs::write(&skill, "made by the model\n")?;
+            std::fs::write(ctx.workspace.join("feature.txt"), "made by the model\n")?;
+            return Ok("wrote feature.txt and .proofkin/skills/x.md".into());
+        }
         match task.prompt.as_str() {
             "hang" => {
                 let _count = CountDrop(self.dropped.clone());
@@ -19020,6 +19034,51 @@ async fn a_tasks_work_with_a_proofkin_file_its_step_doesnt_name_fails_and_commit
     assert_eq!(record.files, [file]);
     assert_eq!(
         shown(repo.path(), &record.branch, file),
+        "made by the model\n"
+    );
+}
+
+/// #2426: while its task has attempts left, an attempt whose work changes a file the task may
+/// not change, here a skill of `.proofkin/` its step doesn't name, doesn't fail the task: the
+/// next attempt is told each such file and why, to put it back and keep the rest of its work,
+/// and the task then commits only that work.
+#[tokio::test]
+async fn an_attempt_that_changes_a_file_its_task_may_not_change_is_told_to_put_it_back() {
+    let (repo, (worker, _we), (boss, _be)) = worktree_worker().await;
+    let task = LlmTask::new(Provider::Copilot, "undo-on-retry")
+        .in_share("app")
+        .with_checks(Vec::new(), Some(2));
+    let mut seen = Vec::new();
+    let done = boss
+        .send_task(worker.id(), task, None)
+        .unwrap()
+        .finish(|p| seen.push(p.text))
+        .await
+        .unwrap();
+    assert!(done.ok, "{}", done.output);
+    let refused = ".proofkin/skills/x.md is in .proofkin/, whose plan conventions and skills \
+                   every later step follows: a task may change it only when its step names the \
+                   file as one it changes";
+    assert!(
+        done.output.contains(&format!(
+            "wrote feature.txt and .proofkin/skills/x.md\n\n\
+             Attempt 2 of 2, after the model changed files its task may not change: {refused}\
+             \n\nput it back; told: Your previous attempt at this task changed files it may not \
+             change, so none of its work can be committed while they are changed:\n- {refused}\n\
+             Put each of them back as it was when the task started (delete it if you added it), \
+             and keep the rest of your work. Then finish the task, and stop.\n\n---\nThe task:\n"
+        )),
+        "{}",
+        done.output
+    );
+    let told = "attempt 2 of 2: the model is working, told what failed (files it may not change)";
+    assert!(seen.iter().any(|t| t == told), "{seen:?}");
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 2);
+    let git = evidence.git.unwrap();
+    assert_eq!(git.files, ["feature.txt"]);
+    assert_eq!(
+        shown(repo.path(), &git.branch, "feature.txt"),
         "made by the model\n"
     );
 }

@@ -191,8 +191,12 @@ export function pathRefusal(cwd, path, write = false, changes = []) {
 }
 
 const HOME_REFS = [
-  "$home", "${home}", "$env:userprofile", "$env:home", "$env:appdata", "$env:localappdata",
-  "%userprofile%", "%appdata%", "%localappdata%", "~/", "~\\",
+  "$home", "${home}", "$env:home", "$env:appdata", "$env:localappdata",
+  "%appdata%", "%localappdata%", "%homedrive%", "%homepath%",
+  // Anywhere: $env:USERPROFILE, %USERPROFILE%, and as PowerShell and .NET build the path,
+  // [Environment]::GetFolderPath('UserProfile') and GetEnvironmentVariable('USERPROFILE').
+  "userprofile", "getfolderpath",
+  "~/", "~\\",
 ];
 const NULL_DEVICES = ["/dev/null", "/dev/stdout", "/dev/stderr", "nul"];
 
@@ -207,8 +211,85 @@ function endsName(rest) {
 }
 
 /**
+ * The characters a `[` of a wildcard pattern allows, from `after` (the characters that follow
+ * it), and how many of those its `]` ends after; null if no `]` closes it. A `]` right after the
+ * `[` (or its `!` or `^`) is one of them (as bracket in src/llm/policy.rs).
+ */
+function bracket(after) {
+  const not = after[0] === "!" || after[0] === "^";
+  const first = not ? 1 : 0;
+  const close = after.indexOf("]", first + 1);
+  if (close === -1) return null;
+  const listed = after.slice(first, close);
+  const ranges = [];
+  for (let k = 0; k < listed.length;) {
+    if (k + 2 < listed.length && listed[k + 1] === "-") {
+      ranges.push([listed[k], listed[k + 2]]);
+      k += 3;
+    } else {
+      ranges.push([listed[k], listed[k]]);
+      k += 1;
+    }
+  }
+  return { one: { ranges, not }, used: close + 1 };
+}
+
+/**
+ * Whether the wildcard pattern `pattern` matches all of `name`: `*` any run of characters, `?`
+ * any one, `[...]` one it lists (`a-z` a range; after `[!` or `[^`, one it doesn't); a `[` that
+ * no `]` closes is itself. In time linear in each (as wildcard_matches in src/llm/policy.rs).
+ */
+function wildcardMatches(pattern, name) {
+  const p = [...pattern];
+  const n = [...name];
+  // Whether the pattern so far matches the first j characters of the name, for each j.
+  const matched = new Array(n.length + 1).fill(false);
+  matched[0] = true;
+  const allows = (one, c) => one.ranges.some(([low, high]) => low <= c && c <= high) !== one.not;
+  for (let i = 0; i < p.length; i += 1) {
+    if (p[i] === "*") {
+      let any = false;
+      for (let j = 0; j < matched.length; j += 1) {
+        any ||= matched[j];
+        matched[j] = any;
+      }
+      continue;
+    }
+    let one;
+    if (p[i] === "?") {
+      one = { ranges: [], not: true };
+    } else if (p[i] === "[") {
+      const found = bracket(p.slice(i + 1));
+      one = found ? found.one : { ranges: [["[", "["]], not: false };
+      i += found ? found.used : 0;
+    } else {
+      one = { ranges: [[p[i], p[i]]], not: false };
+    }
+    let before = matched[0];
+    matched[0] = false;
+    for (let j = 1; j < matched.length; j += 1) {
+      const was = matched[j];
+      matched[j] = before && allows(one, n[j - 1]);
+      before = was;
+    }
+  }
+  return matched[n.length];
+}
+
+/**
+ * Whether `pattern`, a name in a word of a shell command in lowercase, has a wildcard (`*`, `?`,
+ * `[`) and could match the name `name`, as Windows reads the pattern's name: without a stream
+ * after a `:` or dots at its end (as could_be in src/llm/policy.rs).
+ */
+function couldBe(pattern, name) {
+  const bare = pattern.split(":")[0].replace(/\.+$/, "");
+  return /[*?[]/.test(bare) && wildcardMatches(bare, name);
+}
+
+/**
  * Whether the path `rest`, from a `.proofkin` folder, leads into its `profiles` folder once `.`
- * and `..` are resolved (as leads_into_profiles in src/llm/policy.rs).
+ * and `..` are resolved: its first name there as Windows reads a name, or a name with a wildcard
+ * that could match it (as leads_into_profiles in src/llm/policy.rs).
  */
 function leadsIntoProfiles(rest) {
   let depth = 0;
@@ -217,7 +298,10 @@ function leadsIntoProfiles(rest) {
     if (name === "..") {
       if (depth === 0) return false;
       depth -= 1;
-    } else if (depth === 0 && name.startsWith(PROFILES_DIR) && endsName(name.slice(PROFILES_DIR.length))) {
+    } else if (
+      depth === 0
+      && ((name.startsWith(PROFILES_DIR) && endsName(name.slice(PROFILES_DIR.length))) || couldBe(name, PROFILES_DIR))
+    ) {
       return true;
     } else {
       depth += 1;
@@ -227,28 +311,103 @@ function leadsIntoProfiles(rest) {
 }
 
 /**
+ * Whether `text`, what comes before the first `:` of a word of a shell command, in lowercase,
+ * reads as a Git revision (`head`, `origin/main`, `abc1234`, `head~1`), or is empty, as in the
+ * index's `:<path>`: never a drive (`c:`), nor a path the shell builds or `..` leads out of (as
+ * is_revision in src/llm/policy.rs).
+ */
+function isRevision(text) {
+  return text === "" || (text.length > 1 && /^[a-z0-9][a-z0-9/._~^@-]*$/.test(text) && !text.includes(".."));
+}
+
+/**
+ * Where the path of `lower`, a word of a shell command in lowercase, starts: after a leading `./`
+ * or `.\`, or after a Git revision and its colon (`HEAD:`, `origin/main:`, or the index's `:`),
+ * which names a file the repository holds; else at the word's start (as path_start in
+ * src/llm/policy.rs).
+ */
+function pathStart(lower) {
+  if (lower.startsWith("./") || lower.startsWith(".\\")) return 2;
+  const colon = lower.indexOf(":");
+  return colon !== -1 && isRevision(lower.slice(0, colon)) ? colon + 1 : 0;
+}
+
+/**
+ * Where `lower`, a word of a shell command in lowercase, may name a `.proofkin` folder: for each
+ * name in it, between slashes and colons, that is `.proofkin` or ends in it as Windows reads a
+ * name, or has a wildcard and could match it, `[at, end, anyName]`: where the folder's name starts
+ * and ends, and whether the name is one of only `*`s and dots (`*`, `*.*`), which matches whole
+ * sets of names in any folder and so counts only where its path goes on into `profiles` (as
+ * proofkin_names in src/llm/policy.rs).
+ */
+function proofkinNames(lower) {
+  const found = [];
+  let at = 0;
+  for (const name of lower.split(/[/\\]/)) {
+    let partAt = at;
+    for (const part of name.split(":")) {
+      const bare = part.replace(/\.+$/, "");
+      if (bare.endsWith(REPOSITORY_DIR)) {
+        const end = partAt + bare.length;
+        found.push([end - REPOSITORY_DIR.length, end, false]);
+      } else if (couldBe(bare, REPOSITORY_DIR)) {
+        const anyName = /^[*.]+$/.test(bare);
+        found.push([partAt, anyName ? at + name.length : partAt + bare.length, anyName]);
+      }
+      partAt += part.length + 1;
+    }
+    at += name.length + 1;
+  }
+  return found;
+}
+
+/**
  * Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or null
  * (as proofkin_word_refusal in src/llm/policy.rs). The shell may build the path before the folder
  * (`%HOMEDRIVE%%HOMEPATH%\.proofkin`), and so reach Proofkin's own, whose profiles hold their
- * tokens: a word may name one only as its first name (after `./` or `.\` too), the workspace's
- * own top-level `.proofkin/`, and never lead into `.proofkin/profiles`. In any case, with either
- * slash, as Windows reads a name, and by its short name (PROOFK~1).
+ * tokens: a word may name one only as its path's first name (after `./`, `.\` or a Git revision's
+ * colon too), the workspace's own top-level `.proofkin/`, and never lead into
+ * `.proofkin/profiles`. In any case, with either slash, as Windows reads a name, by its short name
+ * (PROOFK~1), and as a name with a wildcard that could match it.
  */
 function proofkinWordRefusal(word) {
   const lower = word.toLowerCase();
-  const start = lower.startsWith("./") || lower.startsWith(".\\") ? 2 : 0;
-  let named = lower.includes(SHORT_REPOSITORY_DIR);
-  let at = lower.indexOf(REPOSITORY_DIR);
-  while (!named && at !== -1) {
-    const rest = lower.slice(at + REPOSITORY_DIR.length);
-    const own = at === start && (rest === "" || /^[/\\]/.test(rest)) && !leadsIntoProfiles(rest);
-    named = endsName(rest) && !own;
-    at = lower.indexOf(REPOSITORY_DIR, at + REPOSITORY_DIR.length);
-  }
-  if (!named) return null;
+  const start = pathStart(lower);
+  const named = proofkinNames(lower).some(([at, end, anyName]) => {
+    const rest = lower.slice(end);
+    const own = anyName || (at === start && (rest === "" || /^[/\\]/.test(rest)));
+    return !own || leadsIntoProfiles(rest);
+  });
+  if (!named && !lower.includes(SHORT_REPOSITORY_DIR)) return null;
   return `${word} may lead to Proofkin's profiles: a shell command may name a .proofkin folder `
-    + "only at the start of a path, as the workspace's own .proofkin/ (.proofkin/plan-conventions.md), "
-    + "and never .proofkin/profiles";
+    + "only at the start of a path (or after a Git revision's colon, HEAD:.proofkin/x), as the "
+    + "workspace's own .proofkin/ (.proofkin/plan-conventions.md), and never .proofkin/profiles; "
+    + "a name with a wildcard (*, ?, [) counts as each it could match";
+}
+
+/**
+ * Why a shell command of `words` is refused for a word that leads into `profiles` (on a drive or
+ * as a switch's value too) while another names a `.proofkin` folder, the workspace's own too, or
+ * null: the command may go into that folder first (`cd .proofkin; type profiles\...`), and no
+ * check of one word sees where the shell is (as profiles_word_refusal in src/llm/policy.rs).
+ */
+function profilesWordRefusal(words) {
+  const lower = words.map((word) => word.toLowerCase());
+  const folders = [];
+  lower.forEach((word, i) => {
+    if (word.includes(SHORT_REPOSITORY_DIR) || proofkinNames(word).some(([, , anyName]) => !anyName)) folders.push(i);
+  });
+  const profiles = (word) => leadsIntoProfiles(word)
+    || [...word.matchAll(/:/g)].some((m) => leadsIntoProfiles(word.slice(m.index + 1)));
+  for (let j = 0; j < lower.length; j += 1) {
+    if (!profiles(lower[j])) continue;
+    const i = folders.find((k) => k !== j);
+    if (i !== undefined) {
+      return `${words[j]} may lead to Proofkin's profiles: a shell command that names a .proofkin `
+        + `folder (${words[i]}) may go into it first, so no other word of it may lead into profiles`;
+    }
+  }
+  return null;
 }
 
 /** Best-effort scan of a shell command (same rules as Workspace::check_command); not a sandbox. */
@@ -256,14 +415,17 @@ export function commandRefusal(cwd, text) {
   if (typeof text !== "string" || !text) return "missing command";
   const lower = text.toLowerCase();
   if (lower.includes("://")) return "shell commands may not access URLs";
-  if (HOME_REFS.some((r) => lower.includes(r))) return "shell commands may not reference the home folder";
   const tokens = text.split(/[\s'"`;|&()<>,={}]+/).filter(Boolean);
   // Every word as written, options and switches too: the shell may build what comes before a
-  // `.proofkin` in it.
+  // `.proofkin` in it. Before the home folder's names, so that a command that names both is
+  // refused for the profiles it may lead to.
   for (const token of tokens) {
     const reason = proofkinWordRefusal(token);
     if (reason) return reason;
   }
+  const profiles = profilesWordRefusal(tokens);
+  if (profiles) return profiles;
+  if (HOME_REFS.some((r) => lower.includes(r))) return "shell commands may not reference the home folder";
   for (const token of tokens) {
     if (token.startsWith("-") || NULL_DEVICES.includes(token)) continue;
     if (process.platform === "win32" && token.startsWith("/")) continue;

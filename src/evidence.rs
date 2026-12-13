@@ -1871,6 +1871,23 @@ pub fn markers_prompt(task: &str, named: &str, after_update: bool) -> String {
     crate::boundary::guard(&(prompt + "\n---\nThe task:\n" + task))
 }
 
+/// The prompt for another attempt after the last one changed files its task may not change,
+/// `refused` saying each and why ([`crate::worktree::refusals_said`]): the model puts each back
+/// and keeps the rest of its work, as nothing of it is committed while one is changed (#2426).
+pub(crate) fn refused_prompt(task: &str, refused: &[String]) -> String {
+    let files: String = refused.iter().map(|why| format!("- {why}\n")).collect();
+    let prompt = format!(
+        "Your previous attempt at this task changed files it may not change, so none of its \
+         work can be committed while they are changed:\n{files}Put each of them back as it was \
+         when the task started (delete it if you added it), and keep the rest of your work. \
+         Then finish the task, and stop.\n"
+    );
+    let task = task
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(task);
+    crate::boundary::guard(&(prompt + "\n---\nThe task:\n" + task))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
