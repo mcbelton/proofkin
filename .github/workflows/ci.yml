@@ -12,7 +12,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -73,8 +73,9 @@ jobs:
           show_sources
           exit 1
       # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
+      # It took 14.6 to 18.8 minutes on main on 2026-12-12, and #2407's run hit the old 20.
       - name: Evidence (gates, tests, claims)
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: python3 scripts/evidence.py
       - name: Show test failures
         if: failure() || cancelled()
