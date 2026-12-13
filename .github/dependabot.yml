@@ -1,0 +1,26 @@
+# Dependabot: security updates only, for now. Version updates stay off
+# (open-pull-requests-limit: 0); only a security alert opens a pull request.
+#
+# Each pull request gets the `windows` label, as every pull request Proofkin opens does
+# (pr_labels: in .proofkin/plan-conventions.md), so ci runs the Windows tests on it too.
+# A label Dependabot sets starts workflows; one a workflow sets with its own token doesn't.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [dependencies, rust, windows]
+  - package-ecosystem: npm
+    directories: [/bridge, /e2e]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [dependencies, javascript, windows]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [dependencies, windows]
