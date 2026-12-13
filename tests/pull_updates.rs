@@ -139,6 +139,19 @@ enum Case {
     /// of the squad, not to `paused`, which it paused, and the replacement takes the pull
     /// request over and runs the round at once (#1670).
     QueuedRound,
+    /// Its owner held the merge of `ship` before the worker stopped: the run that resumes
+    /// automatically holds it too, until released (#2454).
+    HeldMerge,
+    /// Its owner held step `ship` before the worker stopped: the run their Resume starts holds
+    /// it too, until resumed (#2454).
+    HeldStep,
+    /// The run held the merge of a step its plan no longer has: `ship` holds its merge itself
+    /// when the run resumes, until released (#2454).
+    HeldFallback,
+    /// As `HeldMerge`, but the stopped run's record kept no holds (saved before #2454): the
+    /// run its owner's Resume starts holds the merge the audit log says it held, until
+    /// released.
+    HeldAudited,
 }
 
 /// The prompt of a task that only holds one of the worker's task slots until it is cancelled.
@@ -196,7 +209,29 @@ impl Case {
                     | Self::Unmovable
                     | Self::MovedDropped
                     | Self::QueuedRound
+                    | Self::HeldMerge
+                    | Self::HeldStep
+                    | Self::HeldFallback
+                    | Self::HeldAudited
             )
+    }
+
+    /// The holds the stopped run had when it ended (#2454).
+    fn holds(self) -> Option<proofkin::plan::RunHolds> {
+        let pause = |at| proofkin::plan::Pause {
+            by: "you".into(),
+            at,
+            from: Some(proofkin::audit::MergeHoldFrom::WebUi),
+        };
+        let mut holds = proofkin::plan::RunHolds::default();
+        match self {
+            Self::HeldMerge => holds.merges.insert("ship".into(), pause(1_765_000_000)),
+            Self::HeldStep => holds.steps.insert("ship".into(), pause(1_765_000_100)),
+            Self::HeldFallback => holds.merges.insert("gone".into(), pause(1_765_000_200)),
+            Self::HeldAudited => holds.merges.insert("ship".into(), pause(1_765_000_300)),
+            _ => return None,
+        };
+        Some(holds)
     }
 
     fn takeover(self) -> bool {
@@ -1073,6 +1108,48 @@ fn the_boss_merges_a_green_pull_request_when_no_peer_can_take_over() {
     with_fake_gh(
         "the_boss_merges_a_green_pull_request_when_no_peer_can_take_over",
         &[Case::BossMerge],
+    );
+}
+
+/// Issue #2454: the merge hold its owner put on a pull request step carries over to the run
+/// that resumes automatically after the step's member stops: with CI green, the boss doesn't
+/// merge it until the hold is released, and the audit names the earlier plan's run.
+#[test]
+fn an_automatic_resume_keeps_a_merge_hold_until_it_is_released() {
+    with_fake_gh(
+        "an_automatic_resume_keeps_a_merge_hold_until_it_is_released",
+        &[Case::HeldMerge],
+    );
+}
+
+/// Issue #2454: a held pull request step stays held in the run its owner's Resume starts: the
+/// boss doesn't merge it until the step is resumed.
+#[test]
+fn a_resumed_run_keeps_a_step_hold_until_the_step_is_resumed() {
+    with_fake_gh(
+        "a_resumed_run_keeps_a_step_hold_until_the_step_is_resumed",
+        &[Case::HeldStep],
+    );
+}
+
+/// Issue #2454: when a hold of the stopped run can't be carried over, the resumed pull request
+/// step holds its merge itself, saying why, until released.
+#[test]
+fn a_hold_that_cant_be_carried_over_holds_the_resumed_merge_until_released() {
+    with_fake_gh(
+        "a_hold_that_cant_be_carried_over_holds_the_resumed_merge_until_released",
+        &[Case::HeldFallback],
+    );
+}
+
+/// Issue #2454: a stopped run whose record kept no holds, saved before #2454, holds again in
+/// the run its owner's Resume starts the merge hold its audit log says it had, with the same
+/// who, from where and since when: the boss doesn't merge it until the hold is released.
+#[test]
+fn a_run_saved_without_its_holds_keeps_the_merge_hold_its_audit_log_says() {
+    with_fake_gh(
+        "a_run_saved_without_its_holds_keeps_the_merge_hold_its_audit_log_says",
+        &[Case::HeldAudited],
     );
 }
 
@@ -2382,6 +2459,101 @@ impl StoppedPull<'_> {
         worker.shutdown().await;
     }
 
+    /// Writes the merge holds of `holds` to the audit log as the web UI audited them for the
+    /// stopped run, each after a hold of it there that was released and another run's hold of
+    /// its step, which don't count: what a run saved before #2454 left of its holds.
+    fn audit_holds(&self, holds: &proofkin::plan::RunHolds) {
+        use proofkin::audit::{AuditLog, MergeHoldEvent, MergeHoldRecord};
+
+        let log = AuditLog::new(self.profile.audit_path());
+        let record =
+            |merge_hold, run: &str, step: &str, pause: &proofkin::plan::Pause| MergeHoldRecord {
+                ts_ms: pause.at * 1000 + 500,
+                merge_hold,
+                by: pause.by.clone(),
+                from: pause.from,
+                run: Some(run.into()),
+                step: Some(step.into()),
+                pull: None,
+                carried: None,
+            };
+        for (step, pause) in &holds.merges {
+            let earlier = proofkin::plan::Pause {
+                at: pause.at - 60,
+                ..pause.clone()
+            };
+            log.record_merge_hold(&record(MergeHoldEvent::Hold, RUN, step, &earlier));
+            log.record_merge_hold(&record(MergeHoldEvent::Release, RUN, step, &earlier));
+            log.record_merge_hold(&record(MergeHoldEvent::Hold, "other-run", step, &earlier));
+            log.record_merge_hold(&record(MergeHoldEvent::Hold, RUN, step, pause));
+        }
+    }
+
+    /// Issue #2454: the run that resumed the stopped one holds `ship` as the stopped run did,
+    /// or holds its merge itself where that hold couldn't be carried over: with CI green the
+    /// boss doesn't merge it, and the audit says the hold carried over from plan 1953's run.
+    /// Then its owner releases the hold (or resumes the step), and the run goes on to merge.
+    async fn held_until_released(
+        &self,
+        pauses: &proofkin::plan::RunPauses,
+        updates: &mut UnboundedReceiver<(String, String)>,
+        resumed: &tokio::task::JoinHandle<RunRecord>,
+    ) {
+        let lost = "step gone's merge hold (the plan has no step gone) couldn't be carried over \
+                    from run retry-test";
+        if self.case == Case::HeldStep {
+            assert!(pauses.holds("ship"));
+            sleep(Duration::from_secs(2)).await;
+        } else {
+            let held = next_update(updates, "held by you").await;
+            assert!(held.contains("ready to merge"), "{held}");
+            if self.case == Case::HeldFallback {
+                assert!(held.contains(lost), "{held}");
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        assert!(
+            self.merge_calls().is_empty(),
+            "the boss merged a held pull request"
+        );
+        assert!(!resumed.is_finished());
+        let carried: Vec<String> =
+            proofkin::audit::AuditLog::read_records(&self.profile.audit_path(), 100)
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    proofkin::audit::AuditRecord::MergeHold(hold) if hold.carried.is_some() => {
+                        Some(hold.text())
+                    }
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(carried.len(), 1, "{carried:?}");
+        let said = &carried[0];
+        let held = match self.case {
+            Case::HeldMerge | Case::HeldAudited => {
+                "Merge held by you from the web UI: step ship of run ".to_owned()
+            }
+            Case::HeldStep => "Step held by you from the web UI: step ship of run ".to_owned(),
+            _ => format!("Merge held by you (resume: {lost}): step ship of run "),
+        };
+        assert!(said.starts_with(&held), "{said}");
+        assert!(
+            said.ends_with(", carried over from plan 1953's run retry-test"),
+            "{said}"
+        );
+        if matches!(self.case, Case::HeldMerge | Case::HeldAudited) {
+            // Who held it, from where and since when, as the stopped run had it.
+            let had = self.case.holds().unwrap().merges.remove("ship");
+            assert_eq!(pauses.merge_hold("ship"), had);
+        }
+        if self.case == Case::HeldStep {
+            assert!(pauses.resume_step("ship"));
+        } else {
+            assert!(pauses.release_merge("ship"));
+        }
+    }
+
     async fn run(
         self,
         worker: Agent,
@@ -2414,7 +2586,16 @@ impl StoppedPull<'_> {
                 .await;
             return;
         }
-        let stopped = self.save_after_opening(&worker, record, patch).await;
+        let mut stopped = self.save_after_opening(&worker, record, patch).await;
+        if let Some(holds) = self.case.holds() {
+            stopped.plan = Some(1953);
+            if self.case == Case::HeldAudited {
+                self.audit_holds(&holds);
+            } else {
+                stopped.holds = Some(holds);
+            }
+            stopped.save(&self.profile.runs_dir()).unwrap();
+        }
         if self.case == Case::WrongReportedRepo {
             let error = proofkin::pulls::retry::request(self.profile, "7")
                 .err()
@@ -2538,7 +2719,7 @@ impl StoppedPull<'_> {
                 (self.case == Case::BossOwner).then_some("ready for you to merge")
             }
         };
-        let ready = if self.case == Case::AutomaticTakeover {
+        let ready = if matches!(self.case, Case::AutomaticTakeover | Case::HeldMerge) {
             self.automatic(&stopped).await
         } else {
             resume::start(self.boss, self.profile, RUN, &ask).unwrap()
@@ -2610,6 +2791,10 @@ impl StoppedPull<'_> {
             );
             assert!(!resumed.is_finished());
             assert!(pauses.resume_plan());
+        }
+        if self.case.holds().is_some() {
+            self.held_until_released(&pauses, &mut updates, &resumed)
+                .await;
         }
         if matches!(
             self.case,
@@ -2694,7 +2879,11 @@ impl StoppedPull<'_> {
             | Case::BossMerge
             | Case::BossNoChecks
             | Case::BossCiNotStarted
-            | Case::BossPaused => {
+            | Case::BossPaused
+            | Case::HeldMerge
+            | Case::HeldStep
+            | Case::HeldFallback
+            | Case::HeldAudited => {
                 let StepState::Done {
                     peer,
                     output,

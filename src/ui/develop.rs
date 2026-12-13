@@ -1988,6 +1988,7 @@ pub(in crate::ui) mod tests {
                 crate::plan::Pause {
                     by: "you".to_owned(),
                     at: 1_796_115_600,
+                    from: None,
                 },
             )]
             .into(),

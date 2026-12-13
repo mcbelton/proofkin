@@ -1493,6 +1493,7 @@ pub(super) fn report_hold(
             run: ctx.run_id.clone(),
             step: Some(step.to_owned()),
             pull: None,
+            carried: None,
         },
     );
 }

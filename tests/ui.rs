@@ -16304,8 +16304,9 @@ fn step_progress_lines_say_how_long_a_check_runs_and_warn_when_it_runs_long() {
 /// it open across reloads, and shows an automatic merge as one, not as a peer's task, also
 /// for entries from before merges were flagged; a chat conversation's line says what became
 /// of it in the agent's words, not as a peer's task, and a change made from an answer's card
-/// in Chat says what was made, not as a conversation's line (tests/audit_panel.test.cjs, run in
-/// node).
+/// in Chat says what was made, not as a conversation's line; a hold a resumed run carried over
+/// names the plan's run it came from, and a step hold says so (#2454)
+/// (tests/audit_panel.test.cjs, run in node).
 #[test]
 fn the_audit_log_folds_sign_off_notes_and_shows_automatic_merges() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/audit_panel.test.cjs");

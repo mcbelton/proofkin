@@ -1453,6 +1453,7 @@ mod tests {
             let by_owner = crate::plan::Pause {
                 by: "you".to_owned(),
                 at: NINE - 30 * 60,
+                from: None,
             };
             let paused = Paused {
                 plan: Some(by_owner.clone()),

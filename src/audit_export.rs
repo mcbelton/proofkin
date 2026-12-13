@@ -946,6 +946,7 @@ mod tests {
             run: None,
             step: None,
             pull: None,
+            carried: None,
         });
         log.record_limits(LimitsRecord {
             ts_ms: 0,

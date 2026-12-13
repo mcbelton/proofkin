@@ -218,6 +218,12 @@ it reviews, and a review that comes too late isn't posted:
   - A pull request that no running plan merges, one that merged or closed, and one held
     already are refused at once, without asking you: the lead reviews it as it is, and a hold
     someone else took stays theirs.
+  - A run that resumes the held one, whether by the lead's `resume_run`, your **Resume…** or
+    an automatic resume, keeps the hold, with the same who, from where and since when. The
+    audit says it carried over from plan N's run, and the boss merges only once a person
+    releases it; the lead's review round doesn't release a hold that carried over. If it
+    can't be carried over, the resumed pull request step holds its merge itself and says why
+    ([more](troubleshooting.md#holds-on-a-resumed-run)).
 - **The hold ends with the review.** The merge stays held while you read the review's card.
   Once the review is posted:
   - with no threads and no request for changes, the hold is released, and the boss merges

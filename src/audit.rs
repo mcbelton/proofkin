@@ -427,6 +427,9 @@ pub enum MergeHoldEvent {
     Freeze,
     /// That was ended; single holds stay.
     Thaw,
+    /// A step of a plan run was held (#1035): only a resume that carries a hold over says it
+    /// (#2454).
+    StepHold,
 }
 
 /// Where a merge hold or release came from (#1198): a step card or the Merging card of the
@@ -469,6 +472,19 @@ pub struct MergeHoldRecord {
     /// The pull request's URL, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<String>,
+    /// The run whose hold a run that resumes it carried over (#2454): the hold is that run's,
+    /// with its who, from where and since when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<HoldCarried>,
+}
+
+/// The run a hold was carried over from by a run that resumes it (#2454), and its plan ID when
+/// it had one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldCarried {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<u64>,
 }
 
 impl MergeHoldRecord {
@@ -479,6 +495,7 @@ impl MergeHoldRecord {
             MergeHoldEvent::Release => "Merge hold released",
             MergeHoldEvent::Freeze => "All merges held",
             MergeHoldEvent::Thaw => "All merges released (single holds stay)",
+            MergeHoldEvent::StepHold => "Step held",
         };
         let mut text = format!("{what} by {}", self.by);
         if let Some(from) = self.from {
@@ -492,6 +509,15 @@ impl MergeHoldRecord {
         }
         if let Some(pull) = &self.pull {
             text.push_str(&format!(" ({pull})"));
+        }
+        if let Some(carried) = &self.carried {
+            match carried.plan {
+                Some(plan) => text.push_str(&format!(
+                    ", carried over from plan {plan}'s run {}",
+                    carried.run
+                )),
+                None => text.push_str(&format!(", carried over from run {}", carried.run)),
+            }
         }
         text
     }
@@ -1811,6 +1837,7 @@ mod tests {
             run: Some("r1".into()),
             step: Some("ship".into()),
             pull: Some("https://github.com/o/r/pull/7".into()),
+            carried: None,
         };
         let thawed = MergeHoldRecord {
             ts_ms: 2,
@@ -1820,6 +1847,7 @@ mod tests {
             run: None,
             step: None,
             pull: None,
+            carried: None,
         };
         log.record_merge_hold(&held);
         log.record_merge_hold(&thawed);
@@ -1843,6 +1871,52 @@ mod tests {
         );
     }
 
+    /// Issue #2454: a hold a resumed run carried over is audited naming the run, and the plan,
+    /// it carried it over from, and read back so; a step hold says it is one.
+    #[test]
+    fn a_carried_hold_is_audited_naming_the_earlier_plans_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let carried = |merge_hold, step: &str, plan| MergeHoldRecord {
+            ts_ms: 1,
+            merge_hold,
+            by: "you".into(),
+            from: Some(MergeHoldFrom::WebUi),
+            run: Some("r2".into()),
+            step: Some(step.into()),
+            pull: None,
+            carried: Some(HoldCarried {
+                run: "r1".into(),
+                plan,
+            }),
+        };
+        let records = [
+            carried(MergeHoldEvent::Hold, "ship", Some(1953)),
+            carried(MergeHoldEvent::StepHold, "ok", None),
+        ];
+        for record in &records {
+            log.record_merge_hold(record);
+        }
+        let read: Vec<MergeHoldRecord> = AuditLog::read_records(log.path(), 10)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::MergeHold(hold) => Some(hold),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read, records);
+        let said: Vec<String> = records.iter().map(MergeHoldRecord::text).collect();
+        assert_eq!(
+            said,
+            [
+                "Merge held by you from the web UI: step ship of run r2, carried over from plan \
+                 1953's run r1",
+                "Step held by you from the web UI: step ok of run r2, carried over from run r1",
+            ]
+        );
+    }
+
     #[test]
     fn a_merge_hold_record_keeps_where_it_came_from_and_says_it_in_words() {
         let dir = tempfile::tempdir().unwrap();
@@ -1855,6 +1929,7 @@ mod tests {
             run: None,
             step: Some("ship".into()),
             pull: Some("https://github.com/o/r/pull/1190".into()),
+            carried: None,
         };
         let records = [
             release(MergeHoldFrom::WebUi),

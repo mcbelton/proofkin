@@ -112,8 +112,8 @@ pub mod waits;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{admits_step, work_folders, work_repo, work_repos};
 pub use controls::{
-    HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunMoves, RunPauses,
-    StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
+    HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunHolds, RunMoves,
+    RunPauses, StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
 };
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};

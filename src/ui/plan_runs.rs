@@ -149,6 +149,8 @@ pub(super) fn start_resumed(
         recipients,
         work,
         automatic,
+        pauses,
+        carried,
         ..
     } = ready;
     let earlier = resumed.earlier.id.clone();
@@ -178,6 +180,8 @@ pub(super) fn start_resumed(
             ..resumed.resuming()
         }),
         by_watch,
+        // It holds what the run it resumes held (#2454).
+        paused: pauses.now(),
         ..PlanProgress::default()
     };
     for (step, state) in &resumed.finished {
@@ -223,6 +227,7 @@ pub(super) fn start_resumed(
             );
         }
     }
+    carried.report(&s.agent, &s.info.profile, &resumed.earlier, &run);
     let repos = project_repos(s, &resumed.plan);
     let peers = s.agent.peers();
     // The images of the plan it resumes, and of its steps that run again, go with it (#1401).
@@ -247,6 +252,8 @@ pub(super) fn start_resumed(
         if let Some(state) = resumed.finished.get(&step.id) {
             apply_state(s, &mut view, state);
         }
+        // Its cards show the holds it carries over at once, Release hold… with them (#2454).
+        view.paused = StepPauses::of(&progress.paused, &step.id);
         s.add_task(&view);
     }
     s.runs_changed();
@@ -1440,6 +1447,8 @@ async fn run_plan_here(
     run.peer_ids = crate::runs::peer_ids(&shared.agent);
     run.workiq = ctx.work_log.records();
     run.by_watch = by_watch;
+    // The run that resumes it holds what it held (#2454).
+    run.holds = crate::plan::RunHolds::of(&pauses.now());
     match (&resuming, &earlier) {
         (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),
         (Some(r), None) => run.resumes = Some(r.run.clone()),

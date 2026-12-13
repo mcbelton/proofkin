@@ -222,7 +222,7 @@ pub(super) fn hold_merge_from(
             ),
         )
     } else {
-        if !control.pauses.hold_merge(step, by) {
+        if !control.pauses.hold_merge_from(step, by, from) {
             return Err(conflict(format!("step {step}'s merge is already held")));
         }
         (
@@ -243,6 +243,7 @@ pub(super) fn hold_merge_from(
             run,
             step: Some(step.to_owned()),
             pull: pull.map(|pull| pull.url),
+            carried: None,
         },
     );
     Ok(message)
