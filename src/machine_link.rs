@@ -6,26 +6,30 @@
 //! - As it starts, an agent in WSL reads its host's identity ([`host_of`]): it asks Windows,
 //!   through WSL's interop, where Windows' Proofkin home is (`cmd.exe /d /c set`, then
 //!   `wslpath -u`), reads the machine ID there, and registers its own endpoint ID in that
-//!   home's [`GUESTS`] folder. It reports that machine ID as its host's
-//!   ([`MachineInfo::host`]). When it can't, it reports its own machine, as before, and says
-//!   why.
+//!   home's [`GUESTS`] folder, again every hour while it runs ([`HostLink::renew`]). It reports
+//!   that machine ID as its host's ([`MachineInfo::host`]). When it can't, it reports its own
+//!   machine, as before, and says why; an agent whose `PROOFKIN_HOME` names a home other than
+//!   the account's own, as a test's does, doesn't register.
 //! - The agents on Windows report the endpoint IDs registered in their home as their
-//!   machine's guests ([`guests`]).
+//!   machine's guests ([`guests`]), and forget a registration not renewed for a day.
 //! - A boss counts a guest with its host's agents only when both agree ([`merge`]): the guest
 //!   names the host, and the host's report names the guest's endpoint ID, which only something
 //!   that writes the host's Proofkin home put there. The guest then reports the host's machine
 //!   (its ID, task budget and resources) with the tasks and checks of every home on it added
-//!   up: one machine, one task budget and one capacity check ([`join_history`]). A link the
-//!   host doesn't confirm, one to a machine the boss doesn't see, or to one that is itself a
-//!   guest, changes nothing; nor does a guest's own task budget: what an agent reports can't
-//!   join it to another machine, nor take from that machine's budget.
+//!   up: one machine, one task budget and one capacity check ([`join_history`]). Tasks count
+//!   by home, so every other agent of that guest's home gets the same machine, though the host
+//!   doesn't name it (an owner's digital worker whose start couldn't read the host, say): its
+//!   report adds nothing to the count. A link the host doesn't confirm, one to a machine the
+//!   boss doesn't see, or to one that is itself a guest, changes nothing; nor does a guest's
+//!   own task budget: what an agent reports can't join its home to another machine, nor take
+//!   from that machine's budget.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use iroh::EndpointId;
 
@@ -39,16 +43,57 @@ use crate::work_folders::{Os, OsFacts};
 pub const GUESTS: &str = "machine-guests";
 /// The most guests a machine reports: those registered last.
 const MOST_GUESTS: usize = 16;
+/// How often an agent in WSL registers again as its host's guest while it runs (see
+/// [`HostLink::renew`]).
+pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How long a host's agents keep a registration its agent didn't renew: a day, long after its
+/// agent stopped, or a test's did.
+const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How far apart a guest's sample and its host's may be taken to be one moment, in
 /// milliseconds: each agent samples its machine every 15 seconds.
 const SAME_MOMENT_MS: u64 = 15_000;
 
+/// An agent in WSL's link to the Windows that hosts it (see [`host_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLink {
+    /// The host's machine ID, which the agent reports as its host's.
+    pub id: String,
+    /// Its registration in the host's Proofkin home, a file named by its endpoint ID.
+    pub registration: PathBuf,
+}
+
+impl HostLink {
+    /// Registers the agent again, as it does every [`RENEW_EVERY`] while it runs: its host's
+    /// agents forget a registration that wasn't for a day (see [`guests`]). Writing the time
+    /// in it lets the host's file system date it, on Windows' clock.
+    pub(crate) fn renew(&self) -> std::io::Result<()> {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        fs::write(&self.registration, now.as_millis().to_string())
+    }
+}
+
 /// The machine ID of the Windows that hosts this agent, `endpoint`, when it runs in WSL: read
 /// through WSL's interop from Windows' Proofkin home, where it registers `endpoint` as that
-/// machine's guest. None outside WSL; why not, when it can't (see the module's doc).
-pub fn host_of(facts: &dyn OsFacts, endpoint: &EndpointId) -> Result<Option<String>, String> {
+/// machine's guest. None outside WSL; why not, when it can't (see the module's doc). Only an
+/// agent of the account's own Proofkin home (`own_home`, see
+/// [`crate::profile::home_is_the_accounts`]) registers: a test's agents, each with a
+/// `PROOFKIN_HOME` of its own, never take a real one's place among the host's guests.
+pub fn host_of(
+    facts: &dyn OsFacts,
+    endpoint: &EndpointId,
+    own_home: bool,
+) -> Result<Option<HostLink>, String> {
     if facts.os() != Os::Wsl {
         return Ok(None);
+    }
+    if !own_home {
+        return Err(
+            "PROOFKIN_HOME names a Proofkin home other than the account's own, as a test's \
+             does, and only the agents of the account's own home register with its Windows host"
+                .to_owned(),
+        );
     }
     let home = windows_home(facts)?;
     let path = home.join("machine-id");
@@ -64,10 +109,14 @@ pub fn host_of(facts: &dyn OsFacts, endpoint: &EndpointId) -> Result<Option<Stri
         Err(error) => return Err(format!("couldn't read {}: {error}", path.display())),
     };
     let guests = home.join(GUESTS);
+    let link = HostLink {
+        id,
+        registration: guests.join(endpoint.to_string()),
+    };
     fs::create_dir_all(&guests)
-        .and_then(|()| fs::write(guests.join(endpoint.to_string()), b""))
+        .and_then(|()| link.renew())
         .map_err(|error| format!("couldn't register it in {}: {error}", guests.display()))?;
-    Ok(Some(id))
+    Ok(Some(link))
 }
 
 /// Windows' Proofkin home, as this Linux reaches it: Windows' `PROOFKIN_HOME`, else `.proofkin`
@@ -114,22 +163,29 @@ fn windows_home(facts: &dyn OsFacts) -> Result<PathBuf, String> {
 }
 
 /// The endpoint IDs of the agents in WSL registered in the Proofkin home `home` as running on
-/// its machine (see [`host_of`]): at most [`MOST_GUESTS`], those registered last, in order.
+/// its machine (see [`host_of`]): at most [`MOST_GUESTS`], those registered last, in order. A
+/// registration not renewed for [`STALE`] goes: its agent stopped long ago, or was a test's.
 pub(crate) fn guests(home: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(home.join(GUESTS)) else {
         return Vec::new();
     };
-    let mut found: Vec<(SystemTime, String)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let id = entry.file_name().to_str()?.parse::<EndpointId>().ok()?;
-            let at = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((at, id.to_string()))
-        })
-        .collect();
+    let now = SystemTime::now();
+    let mut found: Vec<(SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.parse::<EndpointId>().ok())
+        else {
+            continue;
+        };
+        let at = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if at.is_some_and(|at| now.duration_since(at).is_ok_and(|age| age > STALE)) {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
+        found.push((at.unwrap_or(SystemTime::UNIX_EPOCH), id.to_string()));
+    }
     found.sort_by(|a, b| b.cmp(a));
     found.truncate(MOST_GUESTS);
     let mut guests: Vec<String> = found.into_iter().map(|(_, id)| id).collect();
@@ -143,7 +199,8 @@ pub(crate) fn guests(home: &Path) -> Vec<String> {
 ///   one until they agree, never their sum, so they get the same machine load.
 /// - A guest in WSL that its host confirms (#2268, see the module's doc) gets its host's
 ///   machine, with the tasks and checks of the host's home and of its guests' homes added up,
-///   and keeps its own limits; the host's agents get the same machine.
+///   and keeps its own limits; the host's agents get the same machine, and so does every other
+///   agent of a confirmed guest's home, whose report adds nothing to the count.
 pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
     // The guests each machine confirms: those any of its reports names. A guest's report
     // confirms none.
@@ -207,10 +264,28 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
         }
         joined.insert(host.clone(), machine);
     }
+    // The host each joined guest's home is on, the first by ID should two confirm it: every
+    // agent of that home counts with it, as tasks count by home, though the host names only one
+    // (an owner's digital worker whose start couldn't read the host shares the owner's home).
+    let mut home_hosts: BTreeMap<&str, &str> = BTreeMap::new();
+    for (host, guests) in guest_homes
+        .iter()
+        .filter(|(host, _)| joined.contains_key(*host))
+    {
+        for home in guests.keys() {
+            let known = home_hosts.entry(home.as_str()).or_insert(host.as_str());
+            *known = (*known).min(host.as_str());
+        }
+    }
     for (peer, host) in peers.iter_mut().zip(joins) {
         let Some(report) = peer.machine.as_mut() else {
             continue;
         };
+        let host = host.or_else(|| {
+            home_hosts
+                .get(report.id.as_str())
+                .map(|host| (*host).to_owned())
+        });
         if let Some(machine) = host.and_then(|host| joined.get(&host)) {
             // A guest: its host's machine, with its own limits.
             let (limits, owner) = (report.limits, report.owner.take());
@@ -323,29 +398,36 @@ mod tests {
         let vars = "ComSpec=C:\\Windows\\system32\\cmd.exe\r\nUSERPROFILE=C:\\Users\\me\r\n";
         let facts = wsl(vars, folder.path());
         let me = endpoint();
-        assert_eq!(host_of(&facts, &me), Ok(Some(HOST.to_owned())));
+        assert_eq!(
+            host_of(&facts, &me, true),
+            Ok(Some(HostLink {
+                id: HOST.to_owned(),
+                registration: home.join(GUESTS).join(me.to_string()),
+            }))
+        );
         assert_eq!(
             facts.ran(),
             ["cmd.exe /d /c set", r"wslpath -u C:\Users\me"]
         );
         assert_eq!(guests(&home), [me.to_string()]);
         assert_eq!(
-            host_of(&Fake::new(Os::Windows), &me),
+            host_of(&Fake::new(Os::Windows), &me, true),
             Ok(None),
             "a Windows agent is its own host"
         );
-        assert_eq!(host_of(&Fake::new(Os::Linux), &me), Ok(None));
+        assert_eq!(host_of(&Fake::new(Os::Linux), &me, true), Ok(None));
 
         // Windows' PROOFKIN_HOME names its home itself.
         let elsewhere = tempfile::tempdir().unwrap();
         fs::write(elsewhere.path().join("machine-id"), GUEST).unwrap();
         let set = "PROOFKIN_HOME=D:\\proofkin\r\nUSERPROFILE=C:\\Users\\me\r\n";
         let named = wsl(set, elsewhere.path());
-        assert_eq!(host_of(&named, &me), Ok(Some(GUEST.to_owned())));
+        let link = host_of(&named, &me, true).unwrap().unwrap();
+        assert_eq!(link.id, GUEST);
         assert_eq!(named.ran()[1], r"wslpath -u D:\proofkin");
 
         let empty = tempfile::tempdir().unwrap();
-        let why = host_of(&wsl(vars, empty.path()), &me).unwrap_err();
+        let why = host_of(&wsl(vars, empty.path()), &me, true).unwrap_err();
         let missing = empty.path().join(".proofkin").join("machine-id");
         assert_eq!(
             why,
@@ -356,7 +438,7 @@ mod tests {
         );
         let no_interop = Fake::new(Os::Wsl).answer("cmd.exe /d /c set", Err(ToolError::Missing));
         assert_eq!(
-            host_of(&no_interop, &me),
+            host_of(&no_interop, &me, true),
             Err(
                 "WSL's interop didn't start cmd.exe: interop, or Windows' PATH in WSL, is off in \
                  /etc/wsl.conf"
@@ -364,8 +446,48 @@ mod tests {
             )
         );
         fs::write(home.join("machine-id"), "example-host.local").unwrap();
-        let why = host_of(&wsl(vars, folder.path()), &me).unwrap_err();
+        let why = host_of(&wsl(vars, folder.path()), &me, true).unwrap_err();
         assert!(why.ends_with("doesn't hold a machine ID"), "{why}");
+    }
+
+    /// #2268: an agent whose PROOFKIN_HOME names a home other than the account's own, as each
+    /// test's does, never registers with the Windows host, so tests can't push the account's
+    /// real WSL agents out of the guests its host reports. The host's agents forget a
+    /// registration that wasn't renewed for a day, and a running agent renews its own.
+    #[test]
+    fn a_tests_agent_never_registers_and_a_registration_not_renewed_goes() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join(".proofkin");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("machine-id"), HOST).unwrap();
+        let vars = "USERPROFILE=C:\\Users\\me\r\n";
+        let test = wsl(vars, folder.path());
+        let why = host_of(&test, &endpoint(), false).unwrap_err();
+        assert!(
+            why.starts_with("PROOFKIN_HOME names a Proofkin home other"),
+            "{why}"
+        );
+        assert!(test.ran().is_empty(), "{:?}", test.ran());
+        assert!(guests(&home).is_empty() && !home.join(GUESTS).exists());
+
+        let (stopped, running) = (endpoint(), endpoint());
+        let link = |me: &EndpointId| host_of(&wsl(vars, folder.path()), me, true).unwrap();
+        let old = link(&stopped).unwrap();
+        let day_and_more = SystemTime::now() - STALE - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&old.registration)
+            .unwrap()
+            .set_modified(day_and_more)
+            .unwrap();
+        let mine = link(&running).unwrap();
+        assert_eq!(guests(&home), [running.to_string()]);
+        assert!(!old.registration.exists(), "a stale registration goes");
+
+        // A running agent renews its registration, though its host's agents removed it.
+        fs::remove_file(&mine.registration).unwrap();
+        mine.renew().unwrap();
+        assert_eq!(guests(&home), [running.to_string()]);
     }
 
     const STRAY: &str = "6c1d2f3a-0000-4000-8000-0000000000c3";
@@ -423,14 +545,16 @@ mod tests {
 
     /// #2268: a WSL agent whose Windows host confirms it counts with the host's agents as one
     /// machine: the host's ID, resources and task budget (not the guest's own), the tasks and
-    /// checks of both homes, and its own limits. A report naming a host that doesn't confirm
-    /// its agent, another agent's copy of the guest's report, and a link to a machine that is
-    /// itself a guest join nothing and take nothing from the host's budget; an agent on another
-    /// machine stays as it was. The boss's own machine can be the host; one it doesn't see
-    /// can't.
+    /// checks of both homes, and its own limits. Tasks count by home, so every other agent of
+    /// the guest's home counts with it too, with its own limits, though the host doesn't name
+    /// it: one whose start couldn't read its host, or whose report is busier; its report adds
+    /// nothing to the count. A report naming a host that doesn't confirm any agent of its home,
+    /// and a link to a machine that is itself a guest, join nothing and take nothing from the
+    /// host's budget; an agent on another machine stays as it was. The boss's own machine can
+    /// be the host; one it doesn't see can't.
     #[test]
     fn a_wsl_agent_counts_with_its_windows_host_only_when_the_host_confirms_it() {
-        let [win, wsl, stray, copy, nested, other] = std::array::from_fn(|_| endpoint());
+        let [win, wsl, stray, copy, worker, nested, other] = std::array::from_fn(|_| endpoint());
         let mut host = report(HOST, 2, Some(4));
         host.guests = vec![wsl.to_string()];
         host.resources = Some(crate::protocol::MachineResources {
@@ -451,6 +575,13 @@ mod tests {
             tasks_running: 5,
             ..guest.clone()
         };
+        // An owner's digital worker in the guest's home, whose start couldn't read the host.
+        let mut unlinked = MachineInfo {
+            host: None,
+            guests: Vec::new(),
+            ..guest.clone()
+        };
+        unlinked.limits.disk_floor = Some(2 << 30);
         let mut nested_report = report(NESTED, 2, None);
         nested_report.host = Some(GUEST.to_owned());
         let mut peers = vec![
@@ -458,6 +589,7 @@ mod tests {
             peer("wsl", wsl, guest.clone()),
             peer("stray", stray, stray_report.clone()),
             peer("copy", copy, copied.clone()),
+            peer("worker", worker, unlinked.clone()),
             peer("nested", nested, nested_report.clone()),
             peer("other", other, report(OTHER, 1, Some(2))),
         ];
@@ -479,11 +611,17 @@ mod tests {
             }
         );
         assert_eq!(*machine(&peers, "stray"), stray_report);
-        assert_eq!(
-            *machine(&peers, "copy"),
-            copied,
-            "the busier of its home's reports"
-        );
+        for (name, limits) in [("copy", copied.limits), ("worker", unlinked.limits)] {
+            assert_eq!(
+                *machine(&peers, name),
+                MachineInfo {
+                    limits,
+                    joined_from: Some(GUEST.to_owned()),
+                    ..joined.clone()
+                },
+                "{name}: another agent of the guest's home, adding nothing to the count"
+            );
+        }
         assert_eq!(*machine(&peers, "nested"), nested_report);
         assert_eq!(*machine(&peers, "other"), report(OTHER, 1, Some(2)));
 

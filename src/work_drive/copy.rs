@@ -155,6 +155,24 @@ pub fn differences(
     Ok(found)
 }
 
+/// What of `from` its copy `to` hasn't got as `from` has it, by its path in `to`: as
+/// [`differences`] finds it, though what `to` holds more is no difference. Removing `from`
+/// loses nothing when there is none; and nothing of `to` changes to find out.
+pub fn not_in_copy(
+    from: &Path,
+    to: &Path,
+    links: &[(PathBuf, PathBuf)],
+    pace: &dyn Pace,
+    said: &mut dyn FnMut(Event),
+) -> Result<Vec<PathBuf>> {
+    let meta = top(from, false)?;
+    let mut walk = Walk::new(links, pace, said);
+    walk.one_way = true;
+    let mut found = Vec::new();
+    walk.compare(from, to, &meta, &mut found)?;
+    Ok(found)
+}
+
 /// Removes the folder, file or link at `path`, if it is there, with all a folder holds,
 /// following no link: a link goes, never what it leads to. It clears the read-only marks it
 /// meets (git and Go mark their files read-only), and on Unix lets itself empty a folder that
@@ -249,6 +267,8 @@ struct Walk<'a> {
     since: u64,
     buffer: Vec<u8>,
     other: Vec<u8>,
+    /// Comparing, whether what the copy holds more is no difference.
+    one_way: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -265,6 +285,7 @@ impl<'a> Walk<'a> {
             since: 0,
             buffer: Vec::new(),
             other: Vec::new(),
+            one_way: false,
         }
     }
 
@@ -445,9 +466,11 @@ impl<'a> Walk<'a> {
                     .with_context(|| format!("reading {}", from.display()))?;
                 self.compare(&from, &to, &meta, found)?;
             }
-            for name in self::names(to)? {
-                if !has(&names, &name) {
-                    found.push(to.join(name));
+            if !self.one_way {
+                for name in self::names(to)? {
+                    if !has(&names, &name) {
+                        found.push(to.join(name));
+                    }
                 }
             }
             return Ok(());

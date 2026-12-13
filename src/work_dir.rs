@@ -11,13 +11,14 @@
 //! can differ between the environment the agent starts in and a terminal's.
 //!
 //! [`set`] changes the profile's setting and moves its worktrees and clones there: it points its
-//! shared folders and linked repositories at their new paths and repairs the links git keeps
-//! between a repository and its worktrees, so no task is left pointing at a folder that is gone.
-//! It is refused while the profile's agent runs, or a task or check works in one of its
-//! worktrees, and a move that fails puts back what it moved. A change of `PROOFKIN_WORK_DIR`
-//! moves nothing: clones made before stay at the paths their folders were shared with, and new
-//! worktrees start in the new folder; setting the profile's own moves what is left. [`ready`]
-//! checks the work folder as an agent starts.
+//! shared folders and linked repositories at their new paths, and those of the other profiles
+//! that point into them (its digital workers share its folders at their paths), and repairs the
+//! links git keeps between a repository and its worktrees, so no task is left pointing at a
+//! folder that is gone. It is refused while the profile's agent, or one of those profiles',
+//! runs, or a task or check works in one of their worktrees, and a move that fails puts back
+//! what it moved. A change of `PROOFKIN_WORK_DIR` moves nothing: clones made before stay at the
+//! paths their folders were shared with, and new worktrees start in the new folder; setting the
+//! profile's own moves what is left. [`ready`] checks the work folder as an agent starts.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -28,7 +29,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::github::RepoStore;
-use crate::profile::{Profile, REPOS, WORKTREES, WorkDir, WorkDirFrom};
+use crate::profile::{InstanceLock, Profile, REPOS, WORKTREES, WorkDir, WorkDirFrom};
 use crate::shares::DATA_SHARE;
 use crate::work_folders::{Finding, Status, plain};
 use crate::worktree::{NumberedWorktree, git_blocking, numbered_worktrees};
@@ -50,6 +51,9 @@ pub struct Change {
     pub repos: PathBuf,
     /// What moved, in order.
     pub moved: Vec<Moved>,
+    /// The other profiles whose shared folders or linked repositories followed what moved,
+    /// such as its digital workers (see [`Followers`]).
+    pub followers: Vec<String>,
     /// How many worktrees a stopped agent left behind had their links repaired.
     pub repaired: usize,
     /// What it left as it was, and why.
@@ -121,6 +125,17 @@ impl Change {
                  new folders with: proofkin doctor --profile {name} (a rustup directory override \
                  set on the old ones doesn't follow them)"
             ));
+            if !self.followers.is_empty() {
+                let named: Vec<String> = self
+                    .followers
+                    .iter()
+                    .map(|other| format!("'{other}'"))
+                    .collect();
+                lines.push(format!(
+                    "So do those of profile {} that pointed into them.",
+                    named.join(", ")
+                ));
+            }
         }
         lines
     }
@@ -128,14 +143,15 @@ impl Change {
 
 /// Sets `profile`'s work folder to `dir` (none: back to `PROOFKIN_WORK_DIR`, else next to the
 /// profiles folder) and moves its worktrees and clones there, so every path to them still
-/// works: its shared folders and linked repositories point at their new paths, and git's links
-/// between a repository and the worktrees a stopped agent left behind are repaired. Refused,
-/// changing nothing, while its agent runs, while a task or check works in one of its
-/// worktrees, or while a `proofkin join` of it waits to finish; and for a folder that isn't an
-/// absolute path Proofkin can make and write in, or whose worktrees or clones would be in its
-/// worktrees and clones where they are now, one of its shared folders, or a folder tasks may
-/// not use. A folder of the same name already in the new place stays where it is, which the
-/// change says. A move that fails puts back what it moved and keeps the setting as it was.
+/// works: its shared folders and linked repositories point at their new paths, and so do those
+/// of the other profiles that point into them (see [`Followers`]), and git's links between a
+/// repository and the worktrees a stopped agent left behind are repaired. Refused, changing
+/// nothing, while its agent or one of those profiles' runs, while a task or check works in one
+/// of their worktrees, or while a `proofkin join` of it waits to finish; and for a folder that
+/// isn't an absolute path Proofkin can make and write in, or whose worktrees or clones would be
+/// in its worktrees and clones where they are now, one of its shared folders, or a folder tasks
+/// may not use. A folder of the same name already in the new place stays where it is, which
+/// the change says. A move that fails puts back what it moved and keeps the setting as it was.
 pub fn set(profile: &Profile, dir: Option<&Path>) -> Result<Change> {
     set_with(profile, dir, profile.work_dir_env().as_deref(), relocate)
 }
@@ -276,17 +292,19 @@ pub(crate) fn set_with(
             profile.name
         );
     };
-    set_held(profile, dir.as_deref(), env, mover)
+    set_held(profile, dir.as_deref(), env, mover, &Followers::default())
 }
 
 /// [`set_with`] by a caller that holds `profile`'s instance lock already (see
-/// [`Profile::hold_instance`]), as `proofkin setup work-drive` does while it copies the folders
-/// first (see [`crate::work_drive`]).
+/// [`Profile::hold_instance`]), and those of `held`, as `proofkin setup work-drive` does while
+/// it copies the folders first (see [`crate::work_drive`] and [`check_change`]). It holds the
+/// other profiles whose records follow the folders itself (see [`Followers`]).
 pub(crate) fn set_held(
     profile: &Profile,
     dir: Option<&Path>,
     env: Option<&OsStr>,
     mover: Mover,
+    held: &Followers,
 ) -> Result<Change> {
     let dir = dir.map(absolute).transpose()?;
     let profile = profile.reload()?;
@@ -294,6 +312,9 @@ pub(crate) fn set_held(
     after.config.work_dir.clone_from(&dir);
     let plans = plans(&profile, &after, env);
     refuse_change(&profile, &plans)?;
+    // Held, with those `held` holds, until the change is done.
+    let (_holding, followers) = hold_followers(&profile, &plans, env, held)?;
+    let everyone: Vec<&Profile> = std::iter::once(&profile).chain(&followers).collect();
     if let Some(dir) = &dir {
         make_and_write(dir)?;
     }
@@ -325,12 +346,12 @@ pub(crate) fn set_held(
                 to_real: to_real.clone(),
                 how,
             });
-            retarget(&profile, &from_real, &to_real)?;
+            retarget(&everyone, &from_real, &to_real)?;
         }
         profile.save_work_dir(dir.as_deref())
     })();
     if let Err(error) = moving {
-        let stuck = put_back(&profile, &done);
+        let stuck = put_back(&everyone, &done);
         let what = format!("could not change profile '{}''s work folder", profile.name);
         return Err(match stuck.as_slice() {
             [] => error.context(format!("{what}; nothing changed")),
@@ -349,17 +370,18 @@ pub(crate) fn set_held(
             ));
         }
     }
-    let shared: Vec<PathBuf> = profile
-        .shares()
-        .map(|shares| shares.shares.into_iter().map(|share| share.path).collect())
-        .unwrap_or_default();
+    let shared: Vec<PathBuf> = everyone
+        .iter()
+        .filter_map(|profile| profile.shares().ok())
+        .flat_map(|shares| shares.shares.into_iter().map(|share| share.path))
+        .collect();
     for source in plans.iter().flat_map(|plan| &plan.sources) {
         // Only an empty one goes, and never one a shared folder names.
         if !shared.iter().any(|path| same(path, source)) {
             let _ = fs::remove_dir(source);
         }
     }
-    let repaired = repair(&after, env, &done, &mut notes);
+    let repaired = repair(&after, &followers, env, &done, &mut notes);
     Ok(Change {
         profile: profile.name.clone(),
         dir: after.work_dir_with(env),
@@ -373,6 +395,7 @@ pub(crate) fn set_held(
                 copied: moved.how == How::Copied,
             })
             .collect(),
+        followers: followers.iter().map(|other| other.name.clone()).collect(),
         repaired,
         notes,
     })
@@ -394,12 +417,21 @@ fn refuse_change(profile: &Profile, plans: &[Plan]) -> Result<()> {
 
 /// Refuses, as [`set`] would and changing nothing, setting `profile`'s work folder to `dir`
 /// with `env` as `PROOFKIN_WORK_DIR`, for any reason but its agent running (see
-/// [`refuse_change`]): so a setup that moves the folders there refuses before it starts.
-pub(crate) fn check_change(profile: &Profile, dir: &Path, env: Option<&OsStr>) -> Result<()> {
+/// [`refuse_change`] and [`hold_followers`]): so a setup that moves the folders there refuses
+/// before it starts. It holds the other profiles whose records follow the folders, which
+/// keeps their agents stopped while the caller holds what it returns (see [`Followers`]).
+pub(crate) fn check_change(
+    profile: &Profile,
+    dir: &Path,
+    env: Option<&OsStr>,
+) -> Result<Followers> {
     let dir = absolute(dir)?;
     let mut after = profile.clone();
     after.config.work_dir = Some(dir);
-    refuse_change(profile, &plans(profile, &after, env))
+    let plans = plans(profile, &after, env);
+    refuse_change(profile, &plans)?;
+    let (holding, _) = hold_followers(profile, &plans, env, &Followers::default())?;
+    Ok(holding)
 }
 
 /// A folder or file of a profile's worktrees or clones that setting its work folder moves.
@@ -510,21 +542,104 @@ fn refuse_busy(profile: &Profile, plans: &[Plan]) -> Result<()> {
         .iter()
         .filter(|plan| plan.kind == WORKTREES)
         .flat_map(|plan| &plan.sources);
-    for source in sources {
-        let busy = numbered_worktrees(source)
+    if let Some(busy) = busy_in(sources) {
+        bail!(
+            "a task or check works in profile '{}''s worktree {} ({}) now: change its work \
+             folder once it is done",
+            profile.name,
+            busy.name,
+            busy.checkout.display()
+        );
+    }
+    Ok(())
+}
+
+/// A numbered worktree in one of the worktrees folders `dirs` that a task or check works in.
+fn busy_in<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>) -> Option<NumberedWorktree> {
+    dirs.into_iter().find_map(|dir| {
+        numbered_worktrees(dir)
             .into_iter()
-            .find(NumberedWorktree::in_use);
-        if let Some(busy) = busy {
+            .find(NumberedWorktree::in_use)
+    })
+}
+
+/// The other profiles of a profiles folder whose shared folders or linked repositories point
+/// into a profile's worktrees or clones that a change of its work folder moves, as its digital
+/// workers' do (each shares its owner's folders at their paths): their records follow the
+/// folders as they move. Each is held while this is, so no agent starts with it meanwhile (see
+/// [`Profile::hold_instance`]).
+#[derive(Default)]
+pub(crate) struct Followers {
+    held: Vec<(Profile, InstanceLock)>,
+}
+
+/// Holds the other profiles in `profile`'s profiles folder whose records point into `plans`'
+/// sources (see [`Followers`]), but those `held` holds already: what it holds, and every such
+/// profile. Refused while one's agent runs or a task or check works in one of its worktrees,
+/// with `env` as `PROOFKIN_WORK_DIR`: its tasks work in the folders that move, and what they
+/// wrote there after a folder was copied would go with the original.
+fn hold_followers(
+    profile: &Profile,
+    plans: &[Plan],
+    env: Option<&OsStr>,
+    held: &Followers,
+) -> Result<(Followers, Vec<Profile>)> {
+    let sources: Vec<&PathBuf> = plans.iter().flat_map(|plan| &plan.sources).collect();
+    let mut holding = Followers::default();
+    let mut found = Vec::new();
+    let Some(root) = profile.dir.parent().filter(|_| !sources.is_empty()) else {
+        return Ok((holding, found));
+    };
+    let owner = &profile.name;
+    for name in Profile::list_in(root) {
+        if name == *owner {
+            continue;
+        }
+        let other = Profile::open_in(root, &name)?;
+        if !points_into(&other, &sources)? {
+            continue;
+        }
+        let known = held.held.iter().any(|(held, _)| held.name == name);
+        if !known {
+            let Some(lock) = other.hold_instance()? else {
+                bail!(
+                    "profile '{name}''s agent is running, and its shared folders point into \
+                     profile '{owner}''s worktrees or clones, which this moves: its tasks work \
+                     in them. Stop it, change the work folder, then start it again"
+                );
+            };
+            holding.held.push((other.clone(), lock));
+        }
+        let mut dirs = vec![
+            other.worktrees_dir_with(env),
+            other.default_work_folder(WORKTREES),
+        ];
+        dirs.dedup();
+        if let Some(busy) = busy_in(&dirs) {
             bail!(
-                "a task or check works in profile '{}''s worktree {} ({}) now: change its work \
-                 folder once it is done",
-                profile.name,
+                "a task or check works in profile '{name}''s worktree {} ({}) now, and its \
+                 shared folders point into profile '{owner}''s worktrees or clones, which this \
+                 moves: change the work folder once it is done",
                 busy.name,
                 busy.checkout.display()
             );
         }
+        found.push(other);
     }
-    Ok(())
+    Ok((holding, found))
+}
+
+/// Whether one of `profile`'s shared folders or linked repositories is in one of `folders`.
+fn points_into(profile: &Profile, folders: &[&PathBuf]) -> Result<bool> {
+    let inside = |path: &Path| folders.iter().any(|folder| within(path, folder));
+    let reading = || format!("reading profile '{}''s folders", profile.name);
+    let shares = profile.shares().with_context(reading)?;
+    let shared = shares
+        .shares
+        .iter()
+        .any(|share| share.name != DATA_SHARE && inside(&share.path));
+    let repos = RepoStore::load(&profile.repos_path()).with_context(reading)?;
+    Ok(shared || repos.repos.iter().any(|repo| inside(&repo.path)))
 }
 
 /// Refuses a work folder whose worktrees or clones would be in, or hold, the profile's
@@ -633,16 +748,16 @@ struct Done {
     how: How,
 }
 
-/// Puts back what moved, the last first, with the records that point at it: a change that
-/// fails leaves things as they were. Says what it couldn't put back.
-fn put_back(profile: &Profile, done: &[Done]) -> Vec<String> {
+/// Puts back what moved, the last first, with the records of `profiles` that point at it: a
+/// change that fails leaves things as they were. Says what it couldn't put back.
+fn put_back(profiles: &[&Profile], done: &[Done]) -> Vec<String> {
     let mut stuck = Vec::new();
     for moved in done.iter().rev() {
         let back = match moved.how {
             How::Renamed => rename(&moved.to, &moved.from)
                 .map_err(anyhow::Error::from)
-                .and_then(|()| retarget(profile, &moved.to_real, &moved.from_real)),
-            How::Copied => retarget(profile, &moved.to_real, &moved.from_real)
+                .and_then(|()| retarget(profiles, &moved.to_real, &moved.from_real)),
+            How::Copied => retarget(profiles, &moved.to_real, &moved.from_real)
                 .and_then(|()| remove(&moved.to).map_err(anyhow::Error::from)),
         };
         if let Err(error) = back {
@@ -656,9 +771,16 @@ fn put_back(profile: &Profile, done: &[Done]) -> Vec<String> {
     stuck
 }
 
-/// Points the profile's records of folders in `from` (its shared folders, its linked
-/// repositories) at the same folders in `to`, where they are now.
-fn retarget(profile: &Profile, from: &Path, to: &Path) -> Result<()> {
+/// Points the records of folders in `from` that each of `profiles` keeps (its shared folders,
+/// its linked repositories) at the same folders in `to`, where they are now.
+fn retarget(profiles: &[&Profile], from: &Path, to: &Path) -> Result<()> {
+    profiles
+        .iter()
+        .try_for_each(|profile| retarget_one(profile, from, to))
+}
+
+/// [`retarget`] for one profile.
+fn retarget_one(profile: &Profile, from: &Path, to: &Path) -> Result<()> {
     let moves = |path: &Path| rebase(path, from, to);
     let shared = profile
         .shares()?
@@ -715,8 +837,16 @@ pub(crate) fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 /// Repairs the links git keeps between the repository of each of the profile's folders shared
 /// with worktrees and the worktrees a stopped agent left behind, where one or the other moved:
 /// the repository's record of each worktree's path, and each worktree's of its repository.
-/// Returns how many such worktrees it repaired; what git couldn't do goes to `notes`.
-fn repair(profile: &Profile, env: Option<&OsStr>, done: &[Done], notes: &mut Vec<String>) -> usize {
+/// The worktrees of `followers` (see [`Followers`]), which stay where they are, have their
+/// links to a repository that moved repaired too. Returns how many of the profile's own
+/// worktrees it repaired; what git couldn't do goes to `notes`.
+fn repair(
+    profile: &Profile,
+    followers: &[Profile],
+    env: Option<&OsStr>,
+    done: &[Done],
+    notes: &mut Vec<String>,
+) -> usize {
     let shares = match profile.shares() {
         Ok(shares) => shares,
         Err(error) => {
@@ -731,7 +861,13 @@ fn repair(profile: &Profile, env: Option<&OsStr>, done: &[Done], notes: &mut Vec
         .into_iter()
         .filter(|worktree| worktree.checkout.join(".git").is_file())
         .collect();
+    let repository_moved = |path: &Path| {
+        done.iter().any(|moved| {
+            moved.kind == REPOS && rebase(path, &moved.to_real, &moved.to_real).is_some()
+        })
+    };
     let mut repaired = 0;
+    let mut repositories: Vec<PathBuf> = Vec::new();
     for share in shares.shares.iter().filter(|share| share.worktrees) {
         let named = |path: &Path| path.file_name() == Some(OsStr::new(&share.name));
         let folder_moved = done
@@ -742,10 +878,8 @@ fn repair(profile: &Profile, env: Option<&OsStr>, done: &[Done], notes: &mut Vec
             .filter(|worktree| folder_moved && named(&worktree.folder))
             .map(|worktree| worktree.checkout.to_string_lossy().into_owned())
             .collect();
-        let repository_moved = done.iter().any(|moved| {
-            moved.kind == REPOS && rebase(&share.path, &moved.to_real, &moved.to_real).is_some()
-        });
-        if checkouts.is_empty() && !repository_moved {
+        let moved = repository_moved(&share.path);
+        if checkouts.is_empty() && !moved {
             continue;
         }
         let mut args = vec!["worktree", "repair"];
@@ -756,6 +890,29 @@ fn repair(profile: &Profile, env: Option<&OsStr>, done: &[Done], notes: &mut Vec
                 "git couldn't repair the links of folder '{}''s worktrees: {error:#}",
                 share.name
             )),
+        }
+        repositories.push(share.path.clone());
+    }
+    // A repair in a repository repairs every worktree git has a record of, the followers'
+    // among them: here, those of a repository that moved which only a follower shares.
+    for follower in followers {
+        let Ok(shares) = follower.shares() else {
+            continue;
+        };
+        for share in shares.shares.iter().filter(|share| share.worktrees) {
+            let known = repositories.iter().any(|path| same(path, &share.path));
+            if known || !repository_moved(&share.path) {
+                continue;
+            }
+            let args = ["worktree", "repair"];
+            if let Err(error) = git_blocking(&share.path, Path::new(".no-hooks"), &args) {
+                notes.push(format!(
+                    "git couldn't repair the links of profile '{}''s worktrees of folder '{}': \
+                     {error:#}",
+                    follower.name, share.name
+                ));
+            }
+            repositories.push(share.path.clone());
         }
     }
     repaired
@@ -1345,6 +1502,75 @@ mod tests {
             before
         );
         assert_eq!(profile.reload().unwrap().config.work_dir, None);
+    }
+
+    /// #2268: an owner's digital worker shares its owner's folders at their paths, so when the
+    /// owner's work folder changes, the worker's shared folder follows the clone, and git still
+    /// works in a worktree of it the worker's stopped agent left behind. The change is refused,
+    /// changing nothing, while the worker's agent runs or a task works in one of its worktrees;
+    /// and a move that fails puts the worker's shared folder back with the clone.
+    #[tokio::test]
+    async fn a_workers_shared_folder_follows_its_owners_clone() {
+        fn full(from: &Path, to: &Path) -> Result<How> {
+            if from.ends_with("web") {
+                bail!("the disk is full");
+            }
+            relocate(from, to)
+        }
+        let home = tempfile::tempdir().unwrap();
+        let (owner, clone) = linked(home.path());
+        let mut worker = Profile::open_in(&home.path().join("profiles"), "w").unwrap();
+        worker.config.owner = Some(owner.name.clone());
+        worker.save().unwrap();
+        let shared = owner.shares().unwrap().get("app").unwrap().path.clone();
+        worker
+            .update_shares(|shares| {
+                shares.add_with("app", &shared, Access::Full, BTreeMap::new(), true)?;
+                Ok(())
+            })
+            .unwrap();
+        let path_of =
+            |profile: &Profile| profile.shares().unwrap().get("app").unwrap().path.clone();
+        let work = home.path().join("work");
+        let refused = |mover: Mover| {
+            let error = set_with(&owner, Some(&work), None, mover).unwrap_err();
+            format!("{error:#}")
+        };
+
+        let agent = worker.lock_instance().unwrap();
+        let said = refused(relocate);
+        assert!(said.contains("profile 'w''s agent is running"), "{said}");
+        drop(agent);
+        let root = worker.worktrees_dir_with(None).join("app");
+        let task = Worktree::create(&clone, &root, "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let said = refused(relocate);
+        assert!(
+            said.contains("a task or check works in profile 'w''s worktree app/boss/1"),
+            "{said}"
+        );
+        drop(task);
+        assert_eq!(owner.reload().unwrap().config.work_dir, None);
+        assert_eq!(path_of(&worker), shared);
+        assert!(clone.join(".git").is_dir() && !work.exists());
+
+        let left = root.join("boss").join("1");
+        let left_arg = left.to_string_lossy().into_owned();
+        git(&clone, &["worktree", "add", "-q", "--detach", &left_arg]);
+        let web = link(&owner, "web");
+        let said = refused(full);
+        assert!(said.contains("nothing changed"), "{said}");
+        assert_eq!(path_of(&worker), shared, "put back with the clone");
+        assert!(clone.join(".git").is_dir() && web.join(".git").is_dir());
+
+        let change = set_with(&owner, Some(&work), None, relocate).unwrap();
+        assert_eq!(change.followers, ["w"]);
+        let moved = real(&work.join("repos").join("p").join("app")).unwrap();
+        assert_eq!(path_of(&worker), moved);
+        assert_eq!(path_of(&owner.reload().unwrap()), moved);
+        assert!(!clone.exists());
+        assert_eq!(git(&left, &["status", "--porcelain"]), "");
     }
 
     /// #2268: on another drive, a folder is copied whole beside its new place first, keeping

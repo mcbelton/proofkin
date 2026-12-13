@@ -193,9 +193,9 @@ pub struct AgentConfig {
     /// The Proofkin home shared by check slots and machine load reports. None for agents
     /// that don't use a Proofkin home.
     pub machine_home: Option<PathBuf>,
-    /// For an agent in WSL, the machine ID of the Windows that hosts it, which its machine
+    /// For an agent in WSL, its link to the Windows that hosts it, whose machine ID its machine
     /// reports as its host's (see [`crate::machine_link::host_of`]). None: it reports none.
-    pub machine_host: Option<String>,
+    pub machine_host: Option<crate::machine_link::HostLink>,
     /// For a digital worker: the owner profile, shown to peers.
     pub owner: Option<String>,
     /// What this agent is for, shown to peers.
@@ -1379,7 +1379,7 @@ impl Agent {
             .and_then(|home| match Machine::open(home) {
                 Ok(machine) => {
                     // A link to its own machine is none (#2268).
-                    let host = machine_host.filter(|host| host != machine.id());
+                    let host = machine_host.filter(|link| link.id != machine.id());
                     let machine = machine
                         .with_worktrees(config.worktrees_dir.clone())
                         .with_host(host);

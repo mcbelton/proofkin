@@ -72,7 +72,10 @@ any a stopped agent left behind, and its clones to the new folder:
   place first, keeping files' modification times and read-only marks, and removes the original
   once the change is saved. That copy isn't paced: it doesn't pause while the processors are
   busy, as the setup's does ([how it copies](work-drive.md#how-it-copies));
-- its shared folders and linked repositories point at their new paths;
+- its shared folders and linked repositories point at their new paths, and so do those of the
+  other profiles in its profiles folder that point into them, such as its digital workers'
+  (a worker shares its owner's folders at their paths): the command names them, and git's
+  links to their worktrees are repaired too;
 - `git worktree repair` fixes the links git keeps between each clone and its worktrees, so git
   works in the moved worktrees and the next task takes the next number beside them;
 - a folder of the same name already in the new place stays where it is, and the command says
@@ -102,6 +105,11 @@ The change is refused, and nothing moves, while:
 - the profile's agent runs: it keeps the work folder it started with. Stop it, change the work
   folder, then start it again (a digital worker stops with its owner's agent);
 - a task or check works in one of its worktrees;
+- the agent of another profile whose shared folders or linked repositories point into its
+  worktrees or clones (its digital workers') runs, or a task or check works in one of that
+  profile's worktrees: its tasks work in the folders that move, and what they wrote after a
+  folder was copied would go with the original. The change holds those profiles until it is
+  done, so none of their agents starts meanwhile;
 - a `proofkin join` of the profile didn't finish: run that command again first.
 
 ## When the agent starts

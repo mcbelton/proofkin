@@ -1015,6 +1015,16 @@ fn default_data_root() -> Result<PathBuf> {
     Ok(current_or_legacy(current, legacy))
 }
 
+/// Whether the Proofkin home this program runs with is the account's own: `PROOFKIN_HOME` is
+/// unset, or names the folder it would be without it (as the sign-in service sets it), not
+/// another, as each test's does.
+pub fn home_is_the_accounts() -> bool {
+    match home_setting() {
+        None => true,
+        Some(home) => default_data_root().is_ok_and(|own| same_folder(Path::new(&home), &own)),
+    }
+}
+
 fn standard_data_roots() -> Result<(PathBuf, PathBuf)> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .context("cannot find the home directory; set PROOFKIN_HOME")?;

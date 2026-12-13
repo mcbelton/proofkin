@@ -1,11 +1,12 @@
 use super::*;
 
-/// In WSL, the machine ID of the Windows that hosts this agent, `endpoint`, which bosses
+/// In WSL, the link to the Windows that hosts this agent, `endpoint`, whose machine ID bosses
 /// count it with (#2268); none elsewhere. When it can't read it, it says why, and bosses
 /// count it as a machine of its own.
-fn wsl_host(endpoint: &iroh::EndpointId) -> Option<String> {
+fn wsl_host(endpoint: &iroh::EndpointId) -> Option<proofkin::machine_link::HostLink> {
     let facts = proofkin::work_folders::SystemFacts;
-    proofkin::machine_link::host_of(&facts, endpoint).unwrap_or_else(|why| {
+    let own_home = proofkin::profile::home_is_the_accounts();
+    proofkin::machine_link::host_of(&facts, endpoint, own_home).unwrap_or_else(|why| {
         eprintln!(
             "This agent runs in WSL, but bosses count it as a machine of its own, apart from its \
              Windows host's agents and their task budget: {why}. It reads its host again when \

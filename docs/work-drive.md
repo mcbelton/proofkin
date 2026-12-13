@@ -46,9 +46,10 @@ is the highest one free):
 Work drive of profile worker on Windows:
 Steps:
   1. Make a Dev Drive: C:\ProgramData\Proofkin\work-drive.vhdx, a VHDX that grows as it fills, to at most 100 GB, formatted as a Dev Drive (ReFS) that Windows trusts, as W:; and a scheduled task, Proofkin\Mount work drive, that does nothing but mount it when Windows starts. Both need elevation: Windows asks once.
-       make the folder C:\ProgramData\Proofkin
-       diskpart, reading:
+       make the folder C:\ProgramData\Proofkin, which only SYSTEM and administrators may use
+       diskpart /s, with a script it writes in C:\ProgramData\Proofkin, reading:
          …
+       check that W: is the partition diskpart made of C:\ProgramData\Proofkin\work-drive.vhdx, with no file system yet
        format W: /DevDrv /Q /V:Proofkin, reading:
          Y
        fsutil devdrv trust W:
@@ -56,14 +57,15 @@ Steps:
   2. Copy the worktrees (…) and the clones (…) beside their new places in W:\proofkin, gently: …
   3. Point profile worker's work folder at W:\proofkin, as proofkin profile set work-dir does: …
   4. Copy CARGO_HOME (…) to W:\proofkin\caches\cargo and RUSTUP_HOME (…) to W:\proofkin\caches\rustup gently, as above, and compare each copy with its original.
-  5. Point CARGO_HOME and RUSTUP_HOME at the copies for your account, and PATH at … in place of …:
-       reg add HKCU\Environment /v Path /t REG_EXPAND_SZ /d … /f
+  5. Point CARGO_HOME and RUSTUP_HOME at the copies for your account, and PATH at … in place of …, through the registry, keeping every other entry as it is:
+       set PATH in HKCU\Environment (REG_EXPAND_SZ) to: …
        setx CARGO_HOME W:\proofkin\caches\cargo
        setx RUSTUP_HOME W:\proofkin\caches\rustup
   6. Remove the originals of CARGO_HOME (…) and RUSTUP_HOME (…), following no link: a link goes, never what it leads to.
 Notes:
   - Antivirus exclusions stay as they are: what antivirus scans is each organization's security decision, and Proofkin never changes it. On a Dev Drive, Defender scans in performance mode, after each write.
   - the pnpm store (…) stays where it is: no variable moves it; move it to the Dev Drive by its own setting.
+  - The setup makes the work folder W:\proofkin so that only your account, SYSTEM and administrators may use it, as your account's own folders are: no other account on this machine can change what runs from it.
   - Close the terminals and editors that run these toolchains until the setup is done: they use the old folders.
 Nothing changed: --dry-run only shows the steps.
 ```
@@ -85,25 +87,40 @@ and later, unless the organization's policy turns them off); elsewhere it says w
 nothing. Work folders on a Dev Drive Windows trusts stay where they are.
 
 1. **Make a Dev Drive.** It asks where its file goes and how large it may grow (see above).
-   It makes a dynamic VHDX, which grows as it fills, attaches it (`diskpart`), formats it as a
-   Dev Drive (`format /DevDrv`), trusts it (`fsutil devdrv trust`), and gives it the highest
-   free drive letter. A scheduled task, `Proofkin\Mount work drive`, run by SYSTEM when Windows
-   starts, does nothing but mount it (`Mount-DiskImage`). These steps need elevation: Windows
-   asks once, for all of them, to run this program again as an administrator with only those
-   steps.
+   It makes the folder that holds the file so that only SYSTEM and administrators may use it,
+   since SYSTEM mounts the file at start-up: a folder there already must be theirs, and not a
+   link (a junction or symbolic link), and gets the same permissions; one another account made
+   stops the step. It makes a dynamic VHDX, which grows as it fills, attaches it (`diskpart`,
+   with a script file, so it stops at the first command that fails), checks with Windows'
+   storage cmdlets that the drive letter is a partition of that VHDX with no file system yet,
+   formats it as a Dev Drive (`format /DevDrv`), trusts it (`fsutil devdrv trust`), and gives
+   it the highest free drive letter. A scheduled task, `Proofkin\Mount work drive`, run by
+   SYSTEM when Windows starts, does nothing but mount it (`Mount-DiskImage`). These steps need
+   elevation: Windows asks once, for all of them, to run this program again as an
+   administrator with only those steps.
 2. **Copy the worktrees and clones** beside their new places on it, gently (see [How it
-   copies](#how-it-copies)), and compare each copy with its original.
+   copies](#how-it-copies)), and compare each copy with its original. It makes the work folder,
+   `<drive>:\proofkin`, so that only your account, SYSTEM and administrators may use it, as
+   your account's own folders are, whatever the drive's root lets every account do: no other
+   account can change the worktrees, clones and caches there, nor what runs from them. A work
+   folder there already must be your account's, SYSTEM's or the administrators', and not a
+   link.
 3. **Point the profile's work folder** at `<drive>:\proofkin`, as `proofkin profile set
    work-dir` does: the worktrees go to `<drive>:\proofkin\worktrees\<profile>`, the clones to
-   `<drive>:\proofkin\repos\<profile>`, their shared folders and linked repositories follow,
-   git's links to the worktrees are repaired, and the originals are removed.
+   `<drive>:\proofkin\repos\<profile>`, their shared folders and linked repositories follow, and
+   so do those of the other profiles that point into them (its digital workers'), git's links
+   to the worktrees are repaired, and the originals are removed.
 4. **Copy the caches** to `<drive>:\proofkin\caches`: `CARGO_HOME`, `RUSTUP_HOME`, and the
    caches of npm, Yarn, pip, uv, Go, NuGet and Gradle where they exist, and compare them.
 5. **Point their variables at the copies** for your account (`setx`), and `PATH` at the new
-   `CARGO_HOME\bin` in place of the old one (`reg add HKCU\Environment`). No junction is left
-   behind. The pnpm store and the Maven repository have no variable that moves them: the
-   setup names them, and they stay.
-6. **Remove the caches' originals.**
+   `CARGO_HOME\bin` in place of the old one: your account's own `PATH` (`HKCU\Environment`), read
+   and written through the registry as Unicode, of the type it has, every other entry as it is
+   (none of a tool's text, which a console's code page would change), then running programs are
+   told, as `setx` does. No junction is left behind. The pnpm store and the Maven repository
+   have no variable that moves them: the setup names them, and they stay.
+6. **Remove the caches' originals.** One an earlier setup couldn't remove (a file in it was
+   open) goes in a later setup only while its copy has all it holds, compared again: what a
+   program that used the old folder wrote in it since keeps it there, and the setup says so.
 
 Then open a new terminal, or sign out and in, so programs see the new variables, and check
 the result with `proofkin doctor --profile <profile>`. Close the terminals and editors that
@@ -198,7 +215,10 @@ It refuses, asking and changing nothing:
 
 A dry run shows its steps all the same, and ends with the reason (*Not now: …*). A real run
 also refuses, before it shows its steps, a work folder that `proofkin profile set work-dir`
-refuses ([setting it](work-folder.md#setting-it)).
+refuses ([setting it](work-folder.md#setting-it), [when a change is
+refused](work-folder.md#when-a-change-is-refused)): among them, while the agent of another
+profile whose shared folders point into the profile's clones, such as its digital worker's,
+runs. It holds those profiles too until it is done, so none of their agents starts meanwhile.
 
 Before it shows its steps, a real run or a dry run also refuses, saying why:
 
@@ -210,9 +230,9 @@ Before it shows its steps, a real run or a dry run also refuses, saying why:
   (D: to Z:); a `--to` folder that isn't an absolute path on a Dev Drive Windows trusts, or one
   fsutil can't tell is (unelevated, on most machines), or has too little room for what moves
   (`--to` can't be combined with `--vhdx` or `--size`); a Dev Drive an earlier setup made that
-  isn't mounted (start Windows again: the task mounts it); an account's environment `reg query`
-  can't read, or whose PATH isn't text, when it moves `CARGO_HOME`: the PATH it wrote would lose
-  the entries of the one there;
+  isn't mounted (start Windows again: the task mounts it); an account's own `PATH` the registry
+  can't give as text, when it moves `CARGO_HOME`: the PATH it wrote would lose the entries of
+  the one there;
 - in WSL: a folder that isn't an absolute path, is under `/mnt/`, or has too little room for
   what moves.
 
@@ -222,9 +242,9 @@ The setup never changes antivirus exclusions, on any OS: what antivirus scans is
 organization's security decision, and the setup says so. On a Dev Drive, Defender still
 scans, in performance mode: after each write rather than during it. The elevated process the
 setup starts runs only the steps that make its Dev Drive and the start-up task, exactly as the
-setup builds them (`diskpart`, `format`, `fsutil devdrv trust` and `schtasks`, from the folder
-Windows says is its system folder, not one the environment names), and refuses anything else
-before it runs a thing.
+setup builds them (`diskpart`, its check of the drive with Windows' own PowerShell, `format`,
+`fsutil devdrv trust` and `schtasks`, from the folder Windows says is its system folder, not
+one the environment names), and refuses anything else before it runs a thing.
 
 ## After the move
 

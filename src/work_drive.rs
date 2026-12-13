@@ -145,18 +145,91 @@ impl OsCommand {
 /// What the elevated process does, in order (see [`Machine::run_elevated`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Elevated {
-    /// Makes a folder, and those above it, as an administrator.
+    /// Makes the folder that holds the Dev Drive's file, and those above it that aren't there,
+    /// as an administrator, each with a protected DACL that lets only SYSTEM and administrators
+    /// use it, so no other account can change the file SYSTEM mounts at start-up. One there
+    /// already must be theirs and no link (a junction or symbolic link), and gets that DACL.
     MakeFolder(PathBuf),
+    /// Runs diskpart on `script`, which the elevated process writes in a new file in `folder`
+    /// (the one [`Elevated::MakeFolder`] made): with `/s`, diskpart stops at the first command
+    /// that fails, and so does the batch.
+    Diskpart {
+        folder: PathBuf,
+        script: String,
+    },
+    /// Checks that drive `letter` is a partition of the disk image `vhdx`, attached, as Windows'
+    /// storage cmdlets say, and has no file system yet: so the format that follows formats the
+    /// new Dev Drive, never another volume that has the letter.
+    CheckDrive {
+        vhdx: PathBuf,
+        letter: char,
+    },
     Run(OsCommand),
 }
 
 impl Elevated {
     fn lines(&self) -> Vec<String> {
         match self {
-            Self::MakeFolder(path) => vec![format!("make the folder {}", path.display())],
+            Self::MakeFolder(path) => vec![format!(
+                "make the folder {}, which only SYSTEM and administrators may use",
+                path.display()
+            )],
+            Self::Diskpart { folder, script } => {
+                let mut lines = vec![format!(
+                    "diskpart /s, with a script it writes in {}, reading:",
+                    folder.display()
+                )];
+                lines.extend(
+                    script
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(|line| format!("  {line}")),
+                );
+                lines
+            }
+            Self::CheckDrive { vhdx, letter } => vec![format!(
+                "check that {letter}: is the partition diskpart made of {}, with no file system \
+                 yet",
+                vhdx.display()
+            )],
             Self::Run(command) => command.lines(),
         }
     }
+
+    /// The program it runs, if any, as the elevated process runs it: diskpart's script is in a
+    /// file it names as it runs, and the check runs Windows' own PowerShell.
+    fn command(&self) -> Option<OsCommand> {
+        match self {
+            Self::MakeFolder(_) => None,
+            Self::Diskpart { script, .. } => {
+                Some(OsCommand::new("diskpart", &["/s"]).reading(script))
+            }
+            Self::CheckDrive { vhdx, letter } => Some(OsCommand::new(
+                "powershell",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &check_drive_script(vhdx, *letter),
+                ],
+            )),
+            Self::Run(command) => Some(command.clone()),
+        }
+    }
+}
+
+/// The PowerShell that fails, saying why, unless drive `letter` is a partition of the disk
+/// image `vhdx`, attached: its disk is the image's, by Windows' storage cmdlets.
+fn check_drive_script(vhdx: &Path, letter: char) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $image = Get-DiskImage -ImagePath {}; \
+         $part = Get-Partition -DriveLetter {letter} -ErrorAction SilentlyContinue; \
+         if (-not $image.Attached -or $null -eq $part -or $part.DiskNumber -ne $image.Number) \
+         {{ throw '{letter}: is not a partition of the disk image diskpart attached' }}",
+        single_quoted(&vhdx.to_string_lossy())
+    )
 }
 
 /// The machine the setup changes: the program's is [`SystemMachine`]; tests fake it, so no
@@ -178,6 +251,17 @@ pub trait Machine {
     /// The Windows folder, as Windows itself says rather than the environment, which the
     /// account may change: where the start-up task's PowerShell is (Windows).
     fn windows_folder(&self) -> Option<PathBuf>;
+    /// The account's own PATH (Windows), as the registry keeps it: none when the account has
+    /// none; why not, when it can't be read, or isn't text.
+    fn account_path(&self) -> Result<Option<AccountPath>, String>;
+    /// Writes the account's own PATH (Windows), then tells running programs the environment
+    /// changed, as setx does.
+    fn set_account_path(&self, path: &AccountPath) -> Result<(), String>;
+    /// Makes the work folder `folder`, and those above it, unless it is there: on Windows so
+    /// that only the account, SYSTEM and administrators may use it, as the account's own folders
+    /// are, so no other account on the machine can change what runs from it. One there already
+    /// must be theirs, and no link.
+    fn make_work_folder(&self, folder: &Path) -> Result<(), String>;
     /// How its copies keep it responsive.
     fn pace(&self) -> &dyn Pace;
 }
@@ -349,13 +433,17 @@ enum Action {
         work_dir: PathBuf,
         caches: Vec<CacheMove>,
     },
-    /// Points their variables, and PATH with `path`, at the copies.
+    /// Points their variables, and the account's PATH as `path` moves it, at the copies.
     SwitchCaches {
         caches: Vec<CacheMove>,
-        path: Option<OsCommand>,
+        path: Option<PathMove>,
     },
-    /// Removes the caches' originals.
-    RemoveCaches(Vec<CacheMove>),
+    /// Removes the caches' originals; with `leftover`, those an earlier setup left, each only
+    /// while its copy has all it holds.
+    RemoveCaches {
+        caches: Vec<CacheMove>,
+        leftover: bool,
+    },
     /// Makes `folders`, writes a [`NEVER_INDEX`] file in each of `markers`, and runs
     /// `commands`.
     Exclude {
@@ -369,18 +457,8 @@ impl Action {
     /// The OS commands it runs, in order.
     fn os_commands(&self) -> Vec<OsCommand> {
         match self {
-            Self::MakeDrive { batch, .. } => batch
-                .iter()
-                .filter_map(|item| match item {
-                    Elevated::Run(command) => Some(command.clone()),
-                    Elevated::MakeFolder(_) => None,
-                })
-                .collect(),
-            Self::SwitchCaches { caches, path } => path
-                .iter()
-                .cloned()
-                .chain(caches.iter().map(setx))
-                .collect(),
+            Self::MakeDrive { batch, .. } => batch.iter().filter_map(Elevated::command).collect(),
+            Self::SwitchCaches { caches, .. } => caches.iter().map(setx).collect(),
             Self::Exclude { commands, .. } => commands.clone(),
             _ => Vec::new(),
         }
@@ -458,12 +536,15 @@ pub(crate) fn setup(
     if blocked.is_none() {
         blocked = setup.why_not(running, plan.moves_caches)?;
     }
+    // Held, with the profile, until the setup is done: the other profiles whose shared folders
+    // follow its clones, whose agents mustn't write in them once they are copied.
+    let mut followers = crate::work_dir::Followers::default();
     if !options.dry_run {
         if let Some(why) = blocked {
             bail!("{why}");
         }
         if let Some(work_dir) = &plan.work_dir {
-            crate::work_dir::check_change(profile, work_dir, setup.env.as_deref())?;
+            followers = crate::work_dir::check_change(profile, work_dir, setup.env.as_deref())?;
         }
     }
     show(&plan, out);
@@ -478,7 +559,8 @@ pub(crate) fn setup(
         out("Nothing changed.".to_owned());
         return Ok(Outcome::Declined);
     }
-    setup.carry_out(&plan, out)?;
+    setup.carry_out(&plan, &followers, out)?;
+    drop(followers);
     drop(held);
     out("Done.".to_owned());
     for line in &plan.after {
@@ -651,18 +733,32 @@ fn setx(cache: &CacheMove) -> OsCommand {
     OsCommand::new("setx", &[&cache.variable, &cache.to.to_string_lossy()])
 }
 
-/// A value of `name` in what `reg query` printed: its type and its data.
-fn registry_value(said: &str, name: &str) -> Option<(String, String)> {
-    said.lines().find_map(|line| {
-        let mut parts = line.trim_start().splitn(3, "    ");
-        let (key, kind) = (parts.next()?, parts.next()?.trim());
-        let value = parts
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(['\r', '\n']);
-        (key.trim().eq_ignore_ascii_case(name) && kind.starts_with("REG_"))
-            .then(|| (kind.to_owned(), value.to_owned()))
-    })
+/// The account's own PATH, as the registry keeps it (`HKCU\Environment`'s `Path`), read and
+/// written through the registry API as Unicode, never through a tool's text, which a console's
+/// code page would change: whether its variables expand (`REG_EXPAND_SZ`; else `REG_SZ`), and
+/// its text, with them unexpanded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountPath {
+    pub expand: bool,
+    pub value: String,
+}
+
+impl AccountPath {
+    /// How the owner reads a change to it.
+    fn line(&self) -> String {
+        let kind = match self.expand {
+            true => "REG_EXPAND_SZ",
+            false => "REG_SZ",
+        };
+        format!(r"set PATH in HKCU\Environment ({kind}) to: {}", self.value)
+    }
+}
+
+/// Where the account's PATH has `old` and gets `new` (CARGO_HOME's `bin` folders).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathMove {
+    old: PathBuf,
+    new: PathBuf,
 }
 
 /// `text` with each `%NAME%` that `facts` has a variable for replaced by its value.
@@ -730,50 +826,27 @@ fn new_path(facts: &dyn OsFacts, value: &str, old: &Path, new: &Path) -> String 
     path.join(";")
 }
 
-/// The command that puts `new` on the owner's PATH in place of `old`: the PATH of their account
-/// as `reg query` lists their environment, changed by [`new_path`]; none there is an empty one.
-/// Refused when their environment can't be read, or its PATH isn't text: the PATH it wrote
-/// would lose the entries of the one there.
-fn path_command(facts: &dyn OsFacts, old: &Path, new: &Path) -> Result<OsCommand> {
-    let said = facts
-        .run("reg", &["query", r"HKCU\Environment"])
-        .map_err(|error| {
-            let why = match error {
-                ToolError::Missing => "reg isn't on this machine".to_owned(),
-                ToolError::Failed(said) => format!("reg query said {:?}", said.trim()),
-            };
-            anyhow!(
-                "couldn't read your account's PATH ({why}), to put {} on it in place of {}: \
-                 nothing changed",
-                new.display(),
-                old.display()
-            )
-        })?;
-    let (kind, value) = match registry_value(&said, "Path") {
-        Some((kind, value)) if kind == "REG_SZ" || kind == "REG_EXPAND_SZ" => (kind, value),
-        Some((kind, _)) => bail!(
-            "your account's PATH is a {kind}, not text, so the setup can't put {} on it in place \
-             of {}: nothing changed",
+/// The account's PATH with `moving.new` in place of `moving.old`: its own PATH as the registry
+/// keeps it, changed by [`new_path`]; none there is an empty one. Refused when it can't be read
+/// as text: the PATH it wrote would lose the entries of the one there.
+fn path_change(machine: &dyn Machine, moving: &PathMove) -> Result<AccountPath> {
+    let (old, new) = (&moving.old, &moving.new);
+    let now = machine.account_path().map_err(|why| {
+        anyhow!(
+            "couldn't read your account's PATH as text ({why}), to put {} on it in place of {}: \
+             nothing changed",
             new.display(),
             old.display()
-        ),
-        None => ("REG_EXPAND_SZ".to_owned(), String::new()),
-    };
-    let value = new_path(facts, &value, old, new);
-    Ok(OsCommand::new(
-        "reg",
-        &[
-            "add",
-            r"HKCU\Environment",
-            "/v",
-            "Path",
-            "/t",
-            &kind,
-            "/d",
-            &value,
-            "/f",
-        ],
-    ))
+        )
+    })?;
+    let now = now.unwrap_or(AccountPath {
+        expand: true,
+        value: String::new(),
+    });
+    Ok(AccountPath {
+        value: new_path(machine.facts(), &now.value, old, new),
+        ..now
+    })
 }
 
 /// The elevated steps that make `drive` and the task that mounts it at start-up: on Windows
@@ -811,8 +884,12 @@ fn drive_batch(drive: &Drive, system_root: &Path) -> Result<Vec<Elevated>> {
         parent_of(Os::Windows, &drive.vhdx).context("the Dev Drive's file has no folder")?;
     let volume = format!("{letter}:");
     Ok(vec![
-        Elevated::MakeFolder(folder),
-        Elevated::Run(OsCommand::new("diskpart", &[]).reading(&script)),
+        Elevated::MakeFolder(folder.clone()),
+        Elevated::Diskpart { folder, script },
+        Elevated::CheckDrive {
+            vhdx: drive.vhdx.clone(),
+            letter,
+        },
         Elevated::Run(
             OsCommand::new(
                 "format",
@@ -901,10 +978,15 @@ fn decode_batch(text: &str) -> Result<Vec<Elevated>> {
 /// The Dev Drive a batch of [`drive_batch`]'s makes, and the Windows folder its start-up task's
 /// PowerShell is in, as its diskpart script and its task's command name them.
 fn batch_drive(batch: &[Elevated]) -> Option<(Drive, PathBuf)> {
-    let [_, Elevated::Run(diskpart), .., Elevated::Run(task)] = batch else {
+    let [
+        _,
+        Elevated::Diskpart { script, .. },
+        ..,
+        Elevated::Run(task),
+    ] = batch
+    else {
         return None;
     };
-    let script = diskpart.input.as_deref()?;
     let first = script
         .lines()
         .next()?
@@ -976,9 +1058,9 @@ pub fn run_elevated_batch(encoded: &str, report: &Path) -> Result<bool> {
     let windows =
         system::windows_folder().context("only Windows runs the setup's steps elevated")?;
     run_batch(&batch, &windows, report, &mut |item| match item {
-        Elevated::MakeFolder(path) => fs::create_dir_all(path)
-            .map(|()| String::new())
-            .map_err(|e| e.to_string()),
+        Elevated::MakeFolder(path) => system::make_private_folder(path).map(|()| String::new()),
+        Elevated::Diskpart { folder, script } => system::diskpart(folder, script),
+        Elevated::CheckDrive { vhdx, letter } => system::check_drive(&windows, vhdx, *letter),
         Elevated::Run(command) => system::run(command).map_err(|error| match error {
             ToolError::Missing => format!("{} isn't on this machine", command.program),
             ToolError::Failed(said) => said,
@@ -1219,6 +1301,14 @@ impl Setup<'_> {
             bytes += sizes.0 + sizes.1;
         }
         let (work_dir, drive) = self.windows_target(record.as_ref(), folders_off, bytes)?;
+        if facts.real_path(&work_dir).is_none() {
+            plan.notes.push(format!(
+                "The setup makes the work folder {} so that only your account, SYSTEM and \
+                 administrators may use it, as your account's own folders are: no other account \
+                 on this machine can change what runs from it.",
+                work_dir.display()
+            ));
+        }
         if let Some(drive) = drive {
             let root = self
                 .machine
@@ -1280,10 +1370,9 @@ impl Setup<'_> {
             let path = moves
                 .iter()
                 .find(|cache| cache.variable == "CARGO_HOME")
-                .map(|cargo| {
-                    let old = under(Os::Windows, &cargo.from, &["bin"]);
-                    let new = under(Os::Windows, &cargo.to, &["bin"]);
-                    (old, new)
+                .map(|cargo| PathMove {
+                    old: under(Os::Windows, &cargo.from, &["bin"]),
+                    new: under(Os::Windows, &cargo.to, &["bin"]),
                 });
             let copies: Vec<String> = moves
                 .iter()
@@ -1311,21 +1400,28 @@ impl Setup<'_> {
                 },
             });
             let variables: Vec<String> = moves.iter().map(|c| c.variable.clone()).collect();
-            let path_change = path
+            // The PATH as it reads now; it is read again just before it is written.
+            let path_now = path
                 .as_ref()
-                .map(|(old, new)| path_command(facts, old, new))
+                .map(|moving| path_change(self.machine, moving))
                 .transpose()?;
             let action = Action::SwitchCaches {
                 caches: moves.clone(),
-                path: path_change,
+                path: path.clone(),
             };
+            let commands = path_now
+                .iter()
+                .map(AccountPath::line)
+                .chain(action.os_commands().iter().flat_map(OsCommand::lines))
+                .collect();
             plan.steps.push(Step {
                 what: format!(
                     "Point {} at the copies for your account{}:",
                     listed(&variables),
                     match &path {
-                        Some((old, new)) => format!(
-                            ", and PATH at {} in place of {}",
+                        Some(PathMove { old, new }) => format!(
+                            ", and PATH at {} in place of {}, through the registry, keeping \
+                             every other entry as it is",
                             new.display(),
                             old.display()
                         ),
@@ -1333,14 +1429,10 @@ impl Setup<'_> {
                     }
                 ),
                 title: "point the caches' variables at the copies".to_owned(),
-                commands: action
-                    .os_commands()
-                    .iter()
-                    .flat_map(OsCommand::lines)
-                    .collect(),
+                commands,
                 action,
             });
-            plan.steps.push(remove_step(moves, "following no link"));
+            plan.steps.push(remove_step(moves, false));
             plan.moves_caches = true;
             plan.notes.push(
                 "Close the terminals and editors that run these toolchains until the setup is \
@@ -1354,8 +1446,7 @@ impl Setup<'_> {
             );
         }
         if !leftover.is_empty() {
-            plan.steps
-                .push(remove_step(leftover, "which an earlier setup moved"));
+            plan.steps.push(remove_step(leftover, true));
         }
         if plan.steps.is_empty() {
             plan.nothing = Some(
@@ -1747,8 +1838,14 @@ impl Setup<'_> {
         plan
     }
 
-    /// Does `plan`'s steps in order, saying what each does.
-    fn carry_out(&self, plan: &Plan, out: &mut dyn FnMut(String)) -> Result<()> {
+    /// Does `plan`'s steps in order, saying what each does, while it holds `followers`, the
+    /// other profiles whose shared folders follow the profile's clones.
+    fn carry_out(
+        &self,
+        plan: &Plan,
+        followers: &crate::work_dir::Followers,
+        out: &mut dyn FnMut(String),
+    ) -> Result<()> {
         let copies = plan.steps.iter().any(|step| {
             matches!(
                 step.action,
@@ -1769,14 +1866,18 @@ impl Setup<'_> {
             match &step.action {
                 Action::MakeDrive { batch, record } => self.make_drive(batch, record, out)?,
                 Action::CopyFolders { work_dir } => self.copy_folders(work_dir, out)?,
-                Action::SwitchFolders { work_dir } => self.switch_folders(work_dir, out)?,
+                Action::SwitchFolders { work_dir } => {
+                    self.switch_folders(work_dir, followers, out)?;
+                }
                 Action::CopyCaches { work_dir, caches } => {
                     self.copy_caches(work_dir, caches, out)?;
                 }
                 Action::SwitchCaches { caches, path } => {
                     self.switch_caches(caches, path.as_ref(), out)?;
                 }
-                Action::RemoveCaches(caches) => self.remove_caches(caches, out)?,
+                Action::RemoveCaches { caches, leftover } => {
+                    self.remove_caches(caches, *leftover, out)?;
+                }
                 Action::Exclude {
                     folders,
                     markers,
@@ -1855,22 +1956,69 @@ impl Setup<'_> {
     ) -> Result<()> {
         out(format!("  copying {} to {}", from.display(), to.display()));
         let copied = {
-            let mut said = |event: Event| {
-                out(match event {
-                    Event::Paused(load) => format!(
-                        "  paused: the processors are {load}% busy; the copy goes on once they \
-                         are under {BUSY_PERCENT}%"
-                    ),
-                    Event::Resumed => "  going on".to_owned(),
-                });
-            };
+            let mut said = |event: Event| out(paced(event, "the copy"));
             copy::copy_verified(from, to, follow, links, self.machine.pace(), &mut said)?
         };
         out(copied_text(&copied));
         Ok(())
     }
 
+    /// Why `cache`'s original, which an earlier setup left, stays: what of it its copy hasn't
+    /// got, which a program that used the old folder may have written since the copy; none
+    /// when its copy has all it holds, and it can go.
+    fn kept_original(
+        &self,
+        cache: &CacheMove,
+        links: &[(PathBuf, PathBuf)],
+        out: &mut dyn FnMut(String),
+    ) -> Option<String> {
+        let (from, to) = (&cache.from, &cache.to);
+        out(format!(
+            "  comparing {} with its copy, {}",
+            from.display(),
+            to.display()
+        ));
+        let missing = {
+            let mut said = |event: Event| out(paced(event, "the comparison"));
+            copy::not_in_copy(from, to, links, self.machine.pace(), &mut said)
+        };
+        let missing = match missing {
+            Ok(missing) => missing,
+            Err(error) => {
+                return Some(format!(
+                    "couldn't compare it with its copy, {}: {error:#}",
+                    to.display()
+                ));
+            }
+        };
+        let [first, rest @ ..] = missing.as_slice() else {
+            return None;
+        };
+        let first = crate::work_dir::rebase(first, to, from).unwrap_or_else(|| first.clone());
+        Some(format!(
+            "its copy, {}, hasn't got {} as it is there{}, which a program that used the old \
+             folder may have written since the copy: keep what you need of it, then remove it",
+            to.display(),
+            first.display(),
+            match rest.len() {
+                0 => String::new(),
+                n => format!(", nor {n} other things"),
+            }
+        ))
+    }
+
+    /// Makes the work folder `work_dir` (see [`Machine::make_work_folder`]).
+    fn make_work_folder(&self, work_dir: &Path) -> Result<()> {
+        self.machine.make_work_folder(work_dir).map_err(|why| {
+            anyhow!(
+                "couldn't make the work folder {}: {why}",
+                work_dir.display()
+            )
+        })
+    }
+
     fn copy_folders(&self, work_dir: &Path, out: &mut dyn FnMut(String)) -> Result<()> {
+        self.make_work_folder(work_dir)?;
         crate::work_dir::check(work_dir)?;
         let moves = crate::work_dir::pending(self.profile, work_dir, self.env.as_deref())?;
         if moves.is_empty() {
@@ -1892,9 +2040,15 @@ impl Setup<'_> {
         Ok(())
     }
 
-    fn switch_folders(&self, work_dir: &Path, out: &mut dyn FnMut(String)) -> Result<()> {
+    fn switch_folders(
+        &self,
+        work_dir: &Path,
+        followers: &crate::work_dir::Followers,
+        out: &mut dyn FnMut(String),
+    ) -> Result<()> {
+        let env = self.env.as_deref();
         let change =
-            crate::work_dir::set_held(self.profile, Some(work_dir), self.env.as_deref(), adopt)?;
+            crate::work_dir::set_held(self.profile, Some(work_dir), env, adopt, followers)?;
         for line in change.lines() {
             out(format!("  {line}"));
         }
@@ -1954,6 +2108,7 @@ impl Setup<'_> {
                 record.caches.push(cache.clone());
             }
         })?;
+        self.make_work_folder(work_dir)?;
         let links = links_of(
             caches
                 .iter()
@@ -1983,11 +2138,16 @@ impl Setup<'_> {
     fn switch_caches(
         &self,
         caches: &[CacheMove],
-        path: Option<&OsCommand>,
+        path: Option<&PathMove>,
         out: &mut dyn FnMut(String),
     ) -> Result<()> {
-        if let Some(command) = path {
-            self.run_command(command, out)?;
+        if let Some(moving) = path {
+            // Read again: the account's PATH may have changed while the caches were copied.
+            let path = path_change(self.machine, moving)?;
+            out(format!("  {}", path.line()));
+            self.machine
+                .set_account_path(&path)
+                .map_err(|why| anyhow!("couldn't set your account's PATH: {why}"))?;
         }
         for cache in caches {
             self.run_command(&setx(cache), out)?;
@@ -2002,7 +2162,17 @@ impl Setup<'_> {
         Ok(())
     }
 
-    fn remove_caches(&self, caches: &[CacheMove], out: &mut dyn FnMut(String)) -> Result<()> {
+    fn remove_caches(
+        &self,
+        caches: &[CacheMove],
+        leftover: bool,
+        out: &mut dyn FnMut(String),
+    ) -> Result<()> {
+        let links = links_of(
+            caches
+                .iter()
+                .map(|cache| (cache.from.as_path(), cache.to.as_path())),
+        );
         for cache in caches {
             let from = &cache.from;
             // Removing what is its copy, or holds it, would lose the cache.
@@ -2015,10 +2185,19 @@ impl Setup<'_> {
                 ));
                 continue;
             }
-            let link = fs::symlink_metadata(from)
-                .is_ok_and(|meta| meta.file_type().is_symlink())
-                .then(|| fs::read_link(from).ok())
-                .flatten();
+            let is_link =
+                fs::symlink_metadata(from).is_ok_and(|meta| meta.file_type().is_symlink());
+            let link = is_link.then(|| fs::read_link(from).ok()).flatten();
+            // A program that used the old folder may have written in one an earlier setup
+            // left, since the copy: it goes only while its copy has all it holds. A link goes
+            // as it is, losing nothing.
+            if leftover
+                && !is_link
+                && let Some(why) = self.kept_original(cache, &links, out)
+            {
+                out(format!("  note: {} stays: {why}", from.display()));
+                continue;
+            }
             if let Err(error) = copy::remove_tree(from) {
                 out(format!(
                     "  note: {} stays: {error}; remove it once nothing has it open",
@@ -2065,12 +2244,21 @@ impl Setup<'_> {
     }
 }
 
-/// The step that removes `caches`' originals.
-fn remove_step(caches: Vec<CacheMove>, which: &str) -> Step {
+/// The step that removes `caches`' originals: with `leftover`, those an earlier setup moved,
+/// each once its copy is found to hold all it does.
+fn remove_step(caches: Vec<CacheMove>, leftover: bool) -> Step {
     let named: Vec<String> = caches
         .iter()
         .map(|cache| format!("{} ({})", cache.what, cache.from.display()))
         .collect();
+    let which = match leftover {
+        true => {
+            "which an earlier setup moved, each once it is compared with its copy again and \
+             found to hold nothing its copy hasn't got (a program that used the old folder may \
+             have written in it since)"
+        }
+        false => "following no link",
+    };
     Step {
         what: format!(
             "Remove the originals of {}, {which}: a link goes, never what it leads to.",
@@ -2078,7 +2266,18 @@ fn remove_step(caches: Vec<CacheMove>, which: &str) -> Step {
         ),
         title: "remove the caches' originals".to_owned(),
         commands: Vec::new(),
-        action: Action::RemoveCaches(caches),
+        action: Action::RemoveCaches { caches, leftover },
+    }
+}
+
+/// What a copy, or a comparison, `what`, says as it pauses or goes on.
+fn paced(event: Event, what: &str) -> String {
+    match event {
+        Event::Paused(load) => format!(
+            "  paused: the processors are {load}% busy; {what} goes on once they are under \
+             {BUSY_PERCENT}%"
+        ),
+        Event::Resumed => "  going on".to_owned(),
     }
 }
 
@@ -2137,6 +2336,20 @@ mod tests {
         /// Drive roots by letter, which the elevated steps make as mounting the drive would;
         /// other drives' are `L:\`.
         roots: Vec<(char, PathBuf)>,
+        /// The account's PATH as its registry keeps it, or why it can't be read; and each
+        /// PATH written to it, in order.
+        path: RefCell<Result<Option<AccountPath>, String>>,
+        paths_written: RefCell<Vec<AccountPath>>,
+        /// The work folders it was asked to make, in order.
+        work_folders: RefCell<Vec<PathBuf>>,
+    }
+
+    /// The account's PATH a test machine's registry keeps, with its variables unexpanded.
+    fn account_path(value: &str) -> Result<Option<AccountPath>, String> {
+        Ok(Some(AccountPath {
+            expand: true,
+            value: value.to_owned(),
+        }))
     }
 
     impl FakeMachine {
@@ -2149,16 +2362,18 @@ mod tests {
                 failing: Vec::new(),
                 letters: vec!['E', 'W'],
                 roots: Vec::new(),
+                path: RefCell::new(account_path(
+                    r"C:\Users\me\.cargo\bin;%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;",
+                )),
+                paths_written: RefCell::default(),
+                work_folders: RefCell::default(),
             }
         }
 
         /// Every command it was asked to run, elevated or not, as the owner reads them.
         fn commands(&self) -> Vec<String> {
             let elevated = self.elevated.borrow();
-            let batches = elevated.iter().flatten().filter_map(|item| match item {
-                Elevated::Run(command) => Some(command.clone()),
-                Elevated::MakeFolder(_) => None,
-            });
+            let batches = elevated.iter().flatten().filter_map(Elevated::command);
             batches
                 .chain(self.ran.borrow().iter().cloned())
                 .map(|command| command.lines().join("\n"))
@@ -2210,6 +2425,21 @@ mod tests {
             OsFacts::var(&self.facts, "SystemRoot").map(PathBuf::from)
         }
 
+        fn account_path(&self) -> Result<Option<AccountPath>, String> {
+            self.path.borrow().clone()
+        }
+
+        fn set_account_path(&self, path: &AccountPath) -> Result<(), String> {
+            self.paths_written.borrow_mut().push(path.clone());
+            *self.path.borrow_mut() = Ok(Some(path.clone()));
+            Ok(())
+        }
+
+        fn make_work_folder(&self, folder: &Path) -> Result<(), String> {
+            self.work_folders.borrow_mut().push(folder.to_path_buf());
+            fs::create_dir_all(folder).map_err(|error| error.to_string())
+        }
+
         fn pace(&self) -> &dyn Pace {
             &self.pace
         }
@@ -2252,7 +2482,7 @@ mod tests {
     const TRUSTED: &str = "This is a trusted developer volume.\n";
 
     /// A Windows machine whose Proofkin home `home` is on C:, which isn't a Dev Drive, with the
-    /// account's CARGO_HOME, RUSTUP_HOME and pnpm store there, and its PATH.
+    /// account's CARGO_HOME, RUSTUP_HOME and pnpm store there.
     fn windows(home: &Path) -> Fake {
         Fake::new(Os::Windows)
             .var("USERPROFILE", r"C:\Users\me")
@@ -2269,16 +2499,6 @@ mod tests {
             .volume(&text(home), r"C:\", "NTFS")
             .answer("fsutil devdrv query", Ok(ALLOWED))
             .answer("fsutil devdrv query C:", Ok(NOT_DEV_DRIVE))
-            .answer(
-                r"reg query HKCU\Environment",
-                Ok(
-                    "\r\nHKEY_CURRENT_USER\\Environment\r\n    OneDrive    REG_EXPAND_SZ    \
-                    C:\\Users\\me\\OneDrive\r\n    Path    REG_EXPAND_SZ    \
-                    C:\\Users\\me\\.cargo\\bin;%USERPROFILE%\\AppData\\Local\\Microsoft\\\
-                    WindowsApps;\r\n    TEMP    REG_EXPAND_SZ    \
-                    %USERPROFILE%\\AppData\\Local\\Temp\r\n\r\n",
-                ),
-            )
     }
 
     /// WSL whose Proofkin home `home` is on Windows' file system, under /mnt/, as is the
@@ -2343,8 +2563,8 @@ mod tests {
                     "that does nothing but mount it when Windows starts. Both need elevation: ",
                     "Windows asks once.",
                 ),
-                r"make the folder C:\ProgramData\Proofkin",
-                "diskpart, reading:",
+                r"make the folder C:\ProgramData\Proofkin, which only SYSTEM and administrators may use",
+                r"diskpart /s, with a script it writes in C:\ProgramData\Proofkin, reading:",
                 concat!(
                     r#"create vdisk file="C:\ProgramData\Proofkin\work-drive.vhdx" "#,
                     "maximum=102400 type=expandable",
@@ -2374,12 +2594,13 @@ mod tests {
                 ),
                 concat!(
                     "5. Point CARGO_HOME and RUSTUP_HOME at the copies for your account, and ",
-                    r"PATH at W:\proofkin\caches\cargo\bin in place of C:\Users\me\.cargo\bin:",
+                    r"PATH at W:\proofkin\caches\cargo\bin in place of C:\Users\me\.cargo\bin, ",
+                    "through the registry, keeping every other entry as it is:",
                 ),
                 concat!(
-                    r"reg add HKCU\Environment /v Path /t REG_EXPAND_SZ /d ",
+                    r"set PATH in HKCU\Environment (REG_EXPAND_SZ) to: ",
                     r"W:\proofkin\caches\cargo\bin;%USERPROFILE%\AppData\Local\Microsoft\",
-                    "WindowsApps; /f",
+                    "WindowsApps;",
                 ),
                 r"setx CARGO_HOME W:\proofkin\caches\cargo",
                 r"setx RUSTUP_HOME W:\proofkin\caches\rustup",
@@ -2393,6 +2614,7 @@ mod tests {
             ],
         );
         assert!(machine.commands().is_empty(), "{:?}", machine.commands());
+        assert!(machine.paths_written.borrow().is_empty());
         assert!(owner.asked.borrow().is_empty(), "a dry run asks nothing");
         assert!(!home.path().join(RECORD).exists());
         assert_eq!(profile.reload().unwrap().config.work_dir, None);
@@ -2678,12 +2900,9 @@ mod tests {
         fs::create_dir_all(&rustup).unwrap();
         fs::write(rustup.join("settings.toml"), "toolchain").unwrap();
         let drive = root.path().join("W");
-        // As Windows writes the account's PATH.
+        // The account's PATH, with an entry that isn't ASCII, as its registry keeps it.
         let old_bin = format!("{}\\bin", text(&cargo));
-        let path = format!(
-            "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    \
-             {old_bin};C:\\tools\r\n"
-        );
+        let code = r"C:\Users\José\AppData\Local\Programs\Microsoft VS Code\bin";
         let facts = Fake::new(Os::Windows)
             .var("CARGO_HOME", &text(&cargo))
             .var("RUSTUP_HOME", &text(&rustup))
@@ -2698,12 +2917,12 @@ mod tests {
             .volume(&text(&drive), r"W:\", "ReFS")
             .answer("fsutil devdrv query", Ok(ALLOWED))
             .answer("fsutil devdrv query C:", Ok(NOT_DEV_DRIVE))
-            .answer("fsutil devdrv query W:", Ok(TRUSTED))
-            .answer(r"reg query HKCU\Environment", Ok(path.as_str()));
+            .answer("fsutil devdrv query W:", Ok(TRUSTED));
         let mut machine = FakeMachine::new(facts);
         machine.letters = vec!['W'];
         machine.roots = vec![('W', drive.clone())];
         machine.failing = vec!["setx RUSTUP_HOME".to_owned()];
+        machine.path = RefCell::new(account_path(&format!(r"{old_bin};{code};C:\tools")));
 
         let owner = Answers::new(&["", "", "y"]);
         let (outcome, said) = run_setup(&profile, &Options::default(), &machine, &owner);
@@ -2777,21 +2996,15 @@ mod tests {
                 .collect()
         };
         let new_bin = text(&caches.join("cargo").join("bin"));
-        let path = format!(r"{new_bin};C:\tools");
         assert_eq!(
-            args("reg", "add"),
-            [[
-                "add",
-                r"HKCU\Environment",
-                "/v",
-                "Path",
-                "/t",
-                "REG_EXPAND_SZ",
-                "/d",
-                path.as_str(),
-                "/f"
-            ]]
+            *machine.paths_written.borrow(),
+            [AccountPath {
+                expand: true,
+                value: format!(r"{new_bin};{code};C:\tools"),
+            }],
+            "every other entry as it was, its own text unchanged"
         );
+        assert!(args("reg", "add").is_empty() && args("reg", "query").is_empty());
         let cargo_home = text(&caches.join("cargo"));
         assert_eq!(
             args("setx", "CARGO_HOME"),
@@ -2825,7 +3038,13 @@ mod tests {
             "wdavdaemon",
         ];
         let programs = [
-            "diskpart", "format", "fsutil", "schtasks", "reg", "setx", "tmutil",
+            "diskpart",
+            "powershell",
+            "format",
+            "fsutil",
+            "schtasks",
+            "setx",
+            "tmutil",
         ];
         let options = dry_run();
         let owner = Answers::default();
@@ -2901,19 +3120,20 @@ mod tests {
     fn step_command(batch: &mut [Elevated], at: usize) -> &mut OsCommand {
         match &mut batch[at] {
             Elevated::Run(command) => command,
-            Elevated::MakeFolder(_) => panic!("step {at} makes a folder"),
+            _ => panic!("step {at} runs no command of its own"),
         }
     }
 
     /// #2268: the elevated process runs a batch only when it is exactly the steps the setup
     /// builds for a Dev Drive, its start-up task's PowerShell in the Windows folder as Windows
     /// says, not as the account's environment may: a start-up task that runs something else, a
-    /// format of another volume, an fsutil step more (one that changes which filters, such as
-    /// Defender's, attach to Dev Drives), a diskpart script with commands more (smuggled in by
-    /// a file name with a line break) or PowerShell from another folder is refused before it
-    /// runs a thing, and never overwrites a report that is there. The setup refuses such a
-    /// file name itself, and keeps a quote in one inside the task's PowerShell string. What it
-    /// runs, it runs in order until a step fails, and reports.
+    /// format of another volume, a check of another drive before the format or none, an fsutil
+    /// step more (one that changes which filters, such as Defender's, attach to Dev Drives), a
+    /// diskpart script with commands more (smuggled in by a file name with a line break) or
+    /// PowerShell from another folder is refused before it runs a thing, and never overwrites a
+    /// report that is there. The setup refuses such a file name itself, and keeps a quote in
+    /// one inside the task's PowerShell string. What it runs, it runs in order until a step
+    /// fails, and reports: no format runs once the check of its drive failed.
     #[test]
     fn the_elevated_process_runs_only_the_setups_own_dev_drive_steps() {
         let dir = tempfile::tempdir().unwrap();
@@ -2927,10 +3147,17 @@ mod tests {
         let genuine =
             drive_batch(&drive(r"C:\ProgramData\Proofkin\work-drive.vhdx"), root).unwrap();
         let mut other_task = genuine.clone();
-        *step_command(&mut other_task, 4).args.last_mut().unwrap() =
+        *step_command(&mut other_task, 5).args.last_mut().unwrap() =
             r"C:\Windows\System32\cmd.exe /c net user mallory /add".to_owned();
         let mut other_volume = genuine.clone();
-        step_command(&mut other_volume, 2).args[0] = "C:".to_owned();
+        step_command(&mut other_volume, 3).args[0] = "C:".to_owned();
+        let mut other_check = genuine.clone();
+        other_check[2] = Elevated::CheckDrive {
+            vhdx: PathBuf::from(r"C:\ProgramData\Proofkin\work-drive.vhdx"),
+            letter: 'C',
+        };
+        let mut no_check = genuine.clone();
+        no_check.remove(2);
         let mut one_more = genuine.clone();
         one_more.push(Elevated::Run(OsCommand::new(
             "fsutil",
@@ -2953,6 +3180,8 @@ mod tests {
         for (batch, what) in [
             (&other_task, "a task that runs something else"),
             (&other_volume, "a format of C:"),
+            (&other_check, "a check of C: before the format"),
+            (&no_check, "a format with no check of its drive before it"),
             (&one_more, "an fsutil step more"),
             (&smuggled, "diskpart commands smuggled in by a line break"),
             (&elsewhere, "PowerShell from another folder"),
@@ -2975,7 +3204,7 @@ mod tests {
 
         // A quote ends a PowerShell string: the task's string keeps it, doubled.
         let quoted = drive_batch(&drive("C:\\Dev Drives\\it\u{2019}s.vhdx"), root).unwrap();
-        let Elevated::Run(task) = &quoted[4] else {
+        let Elevated::Run(task) = &quoted[5] else {
             panic!("{quoted:?}");
         };
         let mount = task.args.last().unwrap();
@@ -2991,17 +3220,24 @@ mod tests {
         let all = run_batch(&genuine, root, &report, &mut |item| {
             ran.push(item.clone());
             match ran.len() {
-                3 => Err("Access is denied.".to_owned()),
+                3 => Err("W: is not a partition of the disk image diskpart attached".to_owned()),
                 _ => Ok(String::new()),
             }
         })
         .unwrap();
         assert!(!all);
-        assert_eq!(ran, genuine[..3]);
+        assert_eq!(
+            ran,
+            genuine[..3],
+            "no format once the check of its drive failed"
+        );
         assert_eq!(
             read_report(&report).unwrap(),
-            "make the folder C:\\ProgramData\\Proofkin: done\ndiskpart: done\nformat W: /DevDrv \
-             /Q /V:Proofkin failed: Access is denied."
+            "make the folder C:\\ProgramData\\Proofkin, which only SYSTEM and administrators may \
+             use: done\ndiskpart /s, with a script it writes in C:\\ProgramData\\Proofkin: \
+             done\ncheck that W: is the partition diskpart made of \
+             C:\\ProgramData\\Proofkin\\work-drive.vhdx, with no file system yet failed: W: is \
+             not a partition of the disk image diskpart attached"
         );
         let mut again = 0;
         assert!(
@@ -3151,42 +3387,126 @@ mod tests {
     }
 
     /// #2268: the setup puts the new CARGO_HOME\bin on the account's PATH from the account's
-    /// environment as `reg query` lists it, and refuses, before it shows its steps, when it
-    /// can't read it: the PATH it wrote would lose every entry of the one there. An account
-    /// with no PATH of its own gets one with only the new folder.
+    /// own PATH as its registry keeps it, read and written as Unicode through the registry,
+    /// never as a tool prints it, so every other entry keeps its text, one that isn't ASCII
+    /// too. It refuses, before it shows its steps, when it can't read it as text: the PATH it
+    /// wrote would lose every entry of the one there. An account with no PATH of its own gets
+    /// one with only the new folder.
     #[test]
     fn the_setup_never_writes_a_path_it_couldnt_read() {
         let home = tempfile::tempdir().unwrap();
         let profile = profile_in(home.path());
-        let query = r"reg query HKCU\Environment";
-        let unreadable = windows(home.path()).answer(
-            query,
-            Err(ToolError::Failed("ERROR: Access is denied.".into())),
-        );
-        let machine = FakeMachine::new(unreadable);
-        let (outcome, said) = run_setup(&profile, &dry_run(), &machine, &Answers::default());
-        let error = format!("{:#}", outcome.unwrap_err());
-        assert_says(
-            &error,
-            &[
-                "couldn't read your account's PATH (reg query said \"ERROR: Access is denied.\")",
-                ": nothing changed",
-            ],
-        );
-        assert!(!said.contains("Steps:"), "{said}");
+        let machine = FakeMachine::new(windows(home.path()));
+        for why in [
+            "Access is denied. (os error 5)",
+            "it is a REG_BINARY, not text",
+        ] {
+            *machine.path.borrow_mut() = Err(why.to_owned());
+            let (outcome, said) = run_setup(&profile, &dry_run(), &machine, &Answers::default());
+            let error = format!("{:#}", outcome.unwrap_err());
+            assert_says(
+                &error,
+                &[
+                    &format!("couldn't read your account's PATH as text ({why})"),
+                    ": nothing changed",
+                ],
+            );
+            assert!(!said.contains("Steps:"), "{said}");
+        }
 
-        let no_path = windows(home.path()).answer(
-            query,
-            Ok("\r\nHKEY_CURRENT_USER\\Environment\r\n    TEMP    REG_EXPAND_SZ    C:\\Temp\r\n"),
-        );
-        let machine = FakeMachine::new(no_path);
+        *machine.path.borrow_mut() = Ok(None);
         let (outcome, said) = run_setup(&profile, &dry_run(), &machine, &Answers::default());
         assert_eq!(outcome.unwrap(), Outcome::Shown, "{said}");
         assert_says(
             &said,
-            &[
-                r"reg add HKCU\Environment /v Path /t REG_EXPAND_SZ /d W:\proofkin\caches\cargo\bin /f",
-            ],
+            &[r"set PATH in HKCU\Environment (REG_EXPAND_SZ) to: W:\proofkin\caches\cargo\bin"],
         );
+
+        *machine.path.borrow_mut() = Ok(Some(AccountPath {
+            expand: false,
+            value: r"C:\Users\me\.cargo\bin;C:\Programme\Größe\bin;D:\工具".to_owned(),
+        }));
+        let (outcome, said) = run_setup(&profile, &dry_run(), &machine, &Answers::default());
+        assert_eq!(outcome.unwrap(), Outcome::Shown, "{said}");
+        assert_says(
+            &said,
+            &[concat!(
+                r"set PATH in HKCU\Environment (REG_SZ) to: W:\proofkin\caches\cargo\bin;",
+                r"C:\Programme\Größe\bin;D:\工具"
+            )],
+        );
+        assert!(machine.paths_written.borrow().is_empty());
+    }
+
+    /// #2268: an original a setup left behind (a file in it was open as it removed it) goes,
+    /// in a later setup, only while its copy has all it holds: what a program that used the old
+    /// folder wrote in it since the copy keeps it there, and the setup says so; what the copy
+    /// holds more, written since with the new variables, is no reason to keep it, and stays.
+    #[test]
+    fn a_leftover_original_goes_only_while_its_copy_has_all_it_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let profile = profile_in(&home);
+        let (from, to) = (root.path().join("old"), root.path().join("new"));
+        for dir in [&from, &to] {
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            fs::write(dir.join("config.toml"), "kept").unwrap();
+        }
+        fs::write(to.join("bin").join("new.exe"), "installed since").unwrap();
+        fs::write(from.join("credentials.toml"), "written since").unwrap();
+        let cache = CacheMove {
+            what: "CARGO_HOME".to_owned(),
+            variable: "CARGO_HOME".to_owned(),
+            from: from.clone(),
+            to: to.clone(),
+            switched: true,
+        };
+        let record = Record {
+            drive: None,
+            work_dir: root.path().join("work"),
+            caches: vec![cache.clone()],
+        };
+        save_record(&home, &record).unwrap();
+        let machine = FakeMachine::new(Fake::new(Os::Windows));
+        let (options, owner) = (Options::default(), Answers::default());
+        let setup = Setup {
+            profile: &profile,
+            env: None,
+            home: home.clone(),
+            machine: &machine,
+            owner: &owner,
+            options: &options,
+        };
+        let remove = || {
+            let mut said = Vec::new();
+            let caches = [cache.clone()];
+            setup
+                .remove_caches(&caches, true, &mut |line| said.push(line))
+                .unwrap();
+            said.join("\n")
+        };
+
+        let said = remove();
+        assert_says(
+            &said,
+            &[&format!(
+                "note: {} stays: its copy, {}, hasn't got {} as it is there",
+                from.display(),
+                to.display(),
+                from.join("credentials.toml").display()
+            )],
+        );
+        assert!(from.join("credentials.toml").is_file());
+        assert_eq!(load_record(&home).unwrap(), Some(record));
+
+        fs::remove_file(from.join("credentials.toml")).unwrap();
+        let said = remove();
+        assert_says(&said, &[&format!("removed {}", from.display())]);
+        assert!(!from.exists());
+        assert_eq!(
+            fs::read_to_string(to.join("bin").join("new.exe")).unwrap(),
+            "installed since"
+        );
+        assert!(load_record(&home).unwrap().unwrap().caches.is_empty());
     }
 }

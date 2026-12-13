@@ -71,8 +71,10 @@ pub(crate) struct Machine {
     budget_env: Option<usize>,
     /// The machine's check slots, for its report.
     check_slots: Option<u32>,
-    /// For an agent in WSL, its Windows host's machine ID (see [`crate::machine_link`]).
-    host: Option<String>,
+    /// For an agent in WSL, its link to its Windows host (see [`crate::machine_link`]), and
+    /// when it last registered there; none yet: at its next report.
+    host: Option<crate::machine_link::HostLink>,
+    renewed: Mutex<Option<std::time::Instant>>,
 }
 
 /// The tasks the agents on one machine run at once, all together; without it, each agent
@@ -119,6 +121,7 @@ impl Machine {
                 .ok()
                 .and_then(|slots| u32::try_from(slots.get()).ok()),
             host: None,
+            renewed: Mutex::default(),
         })
     }
 
@@ -127,10 +130,28 @@ impl Machine {
         &self.id
     }
 
-    /// Reports `host`, the machine ID of the Windows that hosts this agent in WSL, as the
-    /// machine it runs on (#2268).
-    pub fn with_host(self, host: Option<String>) -> Self {
+    /// Reports `host`'s machine ID, that of the Windows that hosts this agent in WSL, as the
+    /// machine it runs on (#2268), and renews its registration there every
+    /// [`crate::machine_link::RENEW_EVERY`] as it reports.
+    pub fn with_host(self, host: Option<crate::machine_link::HostLink>) -> Self {
         Self { host, ..self }
+    }
+
+    /// Registers this agent again as its Windows host's guest, when it is time to.
+    fn renew_host_link(&self) {
+        let Some(link) = &self.host else { return };
+        let mut renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
+        if renewed.is_some_and(|at| at.elapsed() < crate::machine_link::RENEW_EVERY) {
+            return;
+        }
+        *renewed = Some(std::time::Instant::now());
+        if let Err(error) = link.renew() {
+            eprintln!(
+                "could not register this agent again as its Windows host's guest, in {}: \
+                 {error}",
+                link.registration.display()
+            );
+        }
     }
 
     /// Reports the volumes and size of the agent's worktrees in `dir` too, and holds tasks
@@ -323,7 +344,7 @@ impl Machine {
             check_slots: self.check_slots,
             limits: self.limits(),
             owner: None,
-            host: self.host.clone(),
+            host: self.host.as_ref().map(|link| link.id.clone()),
             guests: Vec::new(),
             moved: None,
             joined_from: None,
@@ -352,6 +373,7 @@ impl Machine {
         drop(queue);
         // The agents in WSL that run here, and what moving work folders here freed (#2268).
         load.guests = crate::machine_link::guests(&self.home);
+        self.renew_host_link();
         load.moved = crate::work_folders::antivirus::move_report(
             &self.home,
             load.task_budget,

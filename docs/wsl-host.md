@@ -22,7 +22,11 @@ keep there (`machine-id`), and registers its own endpoint ID in that home's `mac
 folder. Its machine report then names the Windows machine as its host, and the Windows agents'
 reports name it among their machine's guests.
 
-It reads its host again each time it starts. Outside WSL, an agent has no host.
+It reads its host again each time it starts, and registers again every hour while it runs: the
+Windows agents forget a registration that wasn't renewed for a day, as the agent that made it
+stopped long ago. An agent whose `PROOFKIN_HOME` names a Proofkin home other than its account's
+own (as each test's does) never registers, and says so, so a test's agents never take a real
+one's place among the guests a host reports. Outside WSL, an agent has no host.
 
 ## When it can't
 
@@ -38,6 +42,7 @@ budget: …*
 | `no agent has run on its Windows yet: /mnt/c/Users/me/.proofkin/machine-id isn't there` | Start an agent on Windows once, then this one again. |
 | `/mnt/c/Users/me/.proofkin/machine-id doesn't hold a machine ID`, `couldn't read …` | The file isn't a machine ID, or WSL can't read it. Windows' own agents refuse a file that isn't one too: remove it, and the next agent that starts on Windows makes a new one. |
 | `couldn't register it in /mnt/c/Users/me/.proofkin/machine-guests: …` | Let your account write Windows' Proofkin home from WSL, then start the agent again. |
+| `PROOFKIN_HOME names a Proofkin home other than the account's own, as a test's does, …` | The agent runs with another home than `~/.proofkin`. Leave `PROOFKIN_HOME` unset (or set it to that folder) where the agent starts, then start it again. |
 
 ## What the boss counts
 
@@ -58,6 +63,10 @@ machine. Then, for that boss:
   agent, whose own budget caps only its own tasks.
 - The WSL agent's own floors and ceiling stay its own, and so does its own task budget, which
   caps only its own tasks, on the agent itself.
+- Tasks count by Proofkin home, so every other agent of a confirmed WSL agent's home gets the
+  same machine, though the host's report doesn't name it: an owner's digital worker whose start
+  couldn't read the host, say. Its own limits stay its own, and its report adds nothing more to
+  the count, so the home's tasks count once, against the host's budget.
 
 What a WSL agent reports can't join it to another machine, nor take from that machine's budget:
 a link the host doesn't confirm, a link to a machine the boss doesn't see, a link to a machine
