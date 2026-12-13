@@ -47,8 +47,10 @@ impl State {
     }
 }
 
-/// [`State::holds`] for `profile`'s boss: none while Fix main first is off. An unreadable
-/// `fix-main.json` holds nothing: the boss's looks, which read it too, say why.
+/// [`State::holds`] for `profile`'s boss: none while Fix main first is turned off. An agent on
+/// which it is off by default, a worker, holds none either: its looks stop watching the issues
+/// it took (see [`super::look`]). An unreadable `fix-main.json` holds nothing: the boss's looks,
+/// which read it too, say why.
 pub fn holding(profile: &Profile, slug: &str, closes: &[String]) -> Option<u64> {
     if profile.config.fix_main_first_off {
         return None;
@@ -187,6 +189,8 @@ mod tests {
             real_ms: None,
             revert: None,
             overdue_told: false,
+            comment: None,
+            acted_ms: None,
         }
     }
 
@@ -196,6 +200,7 @@ mod tests {
             "acme/app".into(),
             Issues {
                 issues: issues.into_iter().collect(),
+                ..Issues::default()
             },
         );
         state

@@ -2075,7 +2075,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans checks local\|ci\|auto --profile P` | Where steps whose work goes to a pull request step run the checks their folder's pull request CI also runs: on the worker (the default), [left to that CI](#pull-request-steps-opening-the-pull-request-from-the-plan), or whichever finished them faster |
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans model-refusal <minutes> --profile P` | For how long placement skips a peer for a model its provider refused when a step's session started there (30 minutes by default; [more](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)) |
-| `proofkin plans fix-main-first off --profile P` | Stop the boss taking `P0` issues, triaging them and starting their plans ([Fix main first](docs/fix-main-first.md), on by default); use `on` to turn it back on |
+| `proofkin plans fix-main-first off --profile P` | Stop the boss taking `P0` issues, triaging them and starting their plans ([Fix main first](docs/fix-main-first.md), on by default for an agent that runs plans, off for a worker); use `on` to turn it on, or neither to see whether it is on for that agent and why |
 | `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
@@ -3478,9 +3478,9 @@ Automatic resumes are on by default. Change this in the **Plans** card or with
 `resume: off` to its text. Manual resumes are still available. How to tell that a resume
 happened, or is still to come: [Did it resume?](docs/troubleshooting.md#did-it-resume)
 
-**Fix main first** (#1879, on by default): the boss takes the open issues labeled `P0` of
-the repositories it links as urgent work, triages them, starts the plan that fixes main and
-holds other merges until it passes; see [Fix main first](#fix-main-first) below.
+**Fix main first** (#1879, on by default for a boss): the boss takes the open issues labeled
+`P0` of the repositories it links as urgent work, triages them, starts the plan that fixes main
+and holds other merges until it passes; see [Fix main first](#fix-main-first) below.
 
 The boss can also [answer your plan sign-offs](#squads-and-plans) when you turn on **delegated
 sign-offs** in the **Plans** card or run `proofkin plans delegate on --profile boss`.
@@ -3708,10 +3708,19 @@ the plan that fixes it, and holds other merges until main passes. The details:
   each issue once, across restarts too, comments on it that it took it and what it will do,
   and says so in the feed and the audit log. It takes a `P0` issue a person opened only when
   its author can push to the repository.
+- **One agent per issue.** Your agents share your GitHub account, so the take comment ends with
+  a hidden marker naming the agent's endpoint id. An agent leaves an issue another of your
+  agents took to that one, posting no take comment of its own, and takes it over only once that
+  agent hasn't acted on it for an hour (the one that took it refreshes its marker every 20
+  minutes). [More](docs/fix-main-first.md#one-agent-per-issue).
 - **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
-  links a run of the repository that failed on main, the boss first looks for a newer run of
-  that workflow on main that passed. Without one, it re-runs the run's failed jobs once
-  (`gh run rerun RUN --failed`) and waits for the result.
+  links a run of the repository that failed on main: if another of your agents or a person
+  already re-ran that run, its newer attempt answers it, and the boss re-runs nothing and waits
+  for that attempt's result. Else the boss looks for a newer run of that workflow on main that
+  passed. Without one, it re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
+  waits for the result; if GitHub refuses because a re-run already runs (HTTP 403, *This
+  workflow is already running*), it waits for that one. Neither is a verdict by itself: the
+  issue is judged from that attempt's result, flaky if it passed and real if it failed.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
@@ -3753,10 +3762,16 @@ the plan that fixes it, and holds other merges until main passes. The details:
   failing, *main is failing (#7): plan 41, 2 pull requests held*, and one for each flaky issue
   whose plan hasn't ended, *flaky: #8*, each linking its issue. A plan drafted from a `P0`
   issue links it first on its card, as *P0 issue #7*.
-- **The setting.** On by default. Turn it off or on in **Settings › GitHub and the tracker ›
-  Fix main first**, with `proofkin plans fix-main-first off|on --profile boss`, or with
-  `PUT /api/plans/fix-main-first` (`{"enabled": false}`). When it is off, nothing happens: the
-  boss takes no issue, re-runs nothing, drafts no plan, holds no merge and proposes no revert.
+- **The setting.** Only a boss runs Fix main first by default. An agent is a boss when it runs
+  plans for you: it has squads, workers on its allowlist that it delegates to (peers it doesn't
+  let delegate to it), or plan runs of its own. A worker, which only runs the tasks its boss
+  delegates to it, has it off by default and leaves `P0` issues to its boss. Your choice
+  overrides the default, for a boss or a worker: `proofkin plans fix-main-first on|off
+  --profile NAME`, **Settings › GitHub and the tracker › Fix main first** (it shows *On* or
+  *Off* as it stands for the agent, set or by default, as `proofkin plans fix-main-first
+  --profile NAME` without `on` or `off` does, with why), or `PUT /api/plans/fix-main-first`
+  (`{"enabled": false}`). When it is off, nothing happens: the agent takes no issue, re-runs
+  nothing, drafts no plan, holds no merge and proposes no revert.
 
 **Priority labels.** A repository's priority labels set how soon a plan for one of its issues
 runs, in the priorities of [plan priority](#plan-priority). They need no setting.

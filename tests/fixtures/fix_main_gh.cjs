@@ -1,10 +1,16 @@
 // Fake gh for Fix main first (#1879, tests/fix_main.rs): GitHub's REST API for one repository,
 // acme/app, read from state.json next to this script, and written back as the boss changes it.
-// `state.issues` are its issues; `state.runs` its workflow runs, the failed jobs of which a
-// re-run gives the result `state.rerun[id]` says; `state.compare["A...B"]` the commits between
-// two commits; `state.permissions[login]` what an account may do there (an account it doesn't
-// name is unknown: 404). Every API call is logged to calls.jsonl, comments also to
-// `state.comments`.
+// `state.issues` are its issues; `state.runs` its workflow runs, each at its latest attempt with
+// its earlier ones in `attempts`, the failed jobs of which a re-run gives the result
+// `state.rerun[id]` says. With `state.rerun_first[id]`, another agent re-runs them a moment
+// before the boss does: that attempt runs, so GitHub refuses the boss's (HTTP 403 "This
+// workflow is already running"), as it refuses any re-run of a run that runs.
+// `state.compare["A...B"]` are the commits between two commits; `state.permissions[login]` what
+// an account may do there (an account it doesn't name is unknown: 404). Every API call is
+// logged to calls.jsonl, comments also to `state.comments`: each with its id, issue, body,
+// author (`state.login`, else alice, the account the agents share) and dates, which a test may
+// set. With `state.comment_first[number]` (`{ author, body }`), another agent comments on issue
+// `number` a moment before the boss's next comment there, as when both take it at once.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -50,8 +56,51 @@ const issueJson = (issue) => ({
   user: { login: issue.author, type: issue.author.endsWith("[bot]") ? "Bot" : "User" },
 });
 const runJson = (run) => ({ ...run, html_url: `${url}/actions/runs/${run.id}` });
+// Starts `run`'s next attempt with `changes`, keeping the one it was at in `run.attempts`.
+const nextAttempt = (run, ...changes) => {
+  const { run_attempt, status, conclusion } = run;
+  run.attempts = [...(run.attempts ?? []), { run_attempt, status, conclusion }];
+  Object.assign(run, { run_attempt: run_attempt + 1 }, ...changes);
+};
 const issueOf = (number) => state.issues.find((issue) => issue.number === Number(number));
+// Adds comment `text` of `author` on `issue`, posted now.
+const addComment = (issue, text, author) => {
+  const comments = state.comments ?? [];
+  const now = new Date().toISOString();
+  const comment = {
+    id: Math.max(0, ...comments.map((c) => c.id ?? 0)) + 1,
+    issue: issue.number,
+    body: text,
+    author,
+    created_at: now,
+    updated_at: now,
+  };
+  state.comments = [...comments, comment];
+  return comment;
+};
+const commentJson = (comment) => ({
+  id: comment.id,
+  body: comment.body,
+  user: { login: comment.author },
+  created_at: comment.created_at,
+  updated_at: comment.updated_at,
+  html_url: `${url}/issues/${comment.issue}#issuecomment-${comment.id}`,
+});
 
+if (rest[0] === "issues" && rest[1] === "comments") {
+  const comment = (state.comments ?? []).find((c) => c.id === Number(rest[2]));
+  if (!comment) refuse(404, "Not Found");
+  if (method === "PATCH") {
+    Object.assign(comment, { body: body.body, updated_at: new Date().toISOString() });
+    save();
+    reply(commentJson(comment));
+  }
+  if (method === "DELETE") {
+    state.comments = state.comments.filter((c) => c !== comment);
+    save();
+    reply({});
+  }
+}
 if (rest[0] === "issues") {
   if (rest.length === 1 && method === "GET") {
     const label = params.get("labels");
@@ -63,10 +112,24 @@ if (rest[0] === "issues") {
   const issue = issueOf(rest[1]);
   if (!issue) refuse(404, "Not Found");
   if (rest.length === 2 && method === "GET") reply(issueJson(issue));
+  if (rest[2] === "comments" && method === "GET") {
+    const perPage = Number(params.get("per_page") ?? 30);
+    const page = Number(params.get("page") ?? 1);
+    reply((state.comments ?? [])
+      .filter((c) => c.issue === issue.number)
+      .sort((a, b) => a.id - b.id)
+      .slice((page - 1) * perPage, page * perPage)
+      .map(commentJson));
+  }
   if (rest[2] === "comments" && method === "POST") {
-    state.comments = [...(state.comments ?? []), { issue: issue.number, body: body.body }];
+    const first = (state.comment_first ?? {})[issue.number];
+    if (first) {
+      delete state.comment_first[issue.number];
+      addComment(issue, first.body, first.author ?? "alice");
+    }
+    const comment = addComment(issue, body.body, state.login ?? "alice");
     save();
-    reply({ id: state.comments.length });
+    reply(commentJson(comment));
   }
   if (rest[2] === "labels" && method === "POST") {
     for (const name of body.labels) if (!issue.labels.includes(name)) issue.labels.push(name);
@@ -85,10 +148,23 @@ if (rest[0] === "actions" && rest[1] === "runs") {
   const run = state.runs.find((r) => r.id === Number(rest[2]));
   if (!run) refuse(404, "Not Found");
   if (rest.length === 3 && method === "GET") reply(runJson(run));
+  if (rest[3] === "attempts" && rest.length === 5 && method === "GET") {
+    const number = Number(rest[4]);
+    const attempt = number === run.run_attempt
+      ? run
+      : (run.attempts ?? []).find((a) => a.run_attempt === number);
+    if (!attempt) refuse(404, "Not Found");
+    reply(runJson({ ...run, ...attempt }));
+  }
   if (rest[3] === "rerun-failed-jobs" && method === "POST") {
+    if ((state.rerun_first ?? {})[run.id]) {
+      delete state.rerun_first[run.id];
+      nextAttempt(run, { status: "in_progress", conclusion: null });
+      save();
+    }
+    if (run.status !== "completed") refuse(403, "This workflow is already running");
     // GitHub re-runs a run's failed jobs as its next attempt.
-    Object.assign(run, { run_attempt: run.run_attempt + 1, status: "completed" },
-      (state.rerun ?? {})[run.id] ?? {});
+    nextAttempt(run, { status: "completed" }, (state.rerun ?? {})[run.id] ?? {});
     save();
     reply({});
   }

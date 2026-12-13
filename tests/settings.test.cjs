@@ -48,8 +48,9 @@
 //   what was typed, Cancel puts the name back, clearing it goes back to the fallback, and the
 //   stand-in's General tab shows and changes the same name.
 // fix-main: GitHub and the tracker › Fix main first (#1879), after Cancel CI on conflicts: on by
-//   default, it says a revert asks first and how to change its limit, and turns off and on
-//   through its own API, saying "Saving…" and showing a refusal inline.
+//   default for an agent that runs plans and off for a worker (#2347), it says a revert asks
+//   first and how to change its limit, and turns off and on through its own API, saying
+//   "Saving…" and showing a refusal inline.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -1679,15 +1680,16 @@ async function fixMainCases() {
   S.initSettings(win);
   await loadAll();
   go("#settings/github");
-  // In GitHub and the tracker, after Cancel CI on conflicts: on by default, and it says what it
-  // does, that a revert asks first, and how to change the revert's limit.
+  // In GitHub and the tracker, after Cancel CI on conflicts: on by default for an agent that runs
+  // plans, off for a worker, and it says what it does, that a revert asks first, and how to
+  // change the revert's limit.
   const box = $('[data-setting="fix-main-first"]');
   assert.ok($("#settings-github").contains(box));
   assert.equal(box.previousElementSibling, $('[data-setting="cancel-ci"]'), "after Cancel CI on conflicts");
   assert.equal(words($("#setting-fix-main-first-h")), "Fix main first");
   const button = $("#plan-fix-main-first");
   const hint = words($("#plan-fix-main-first-hint"));
-  assert.ok(hint.startsWith("On by default."), hint);
+  assert.ok(hint.startsWith("On by default for an agent that runs plans (it has squads, workers or plan runs of its own), off for a worker."), hint);
   assert.ok(hint.includes("you can still choose Merge anyway on a held pull request's card"), hint);
   assert.ok(hint.includes("it asks you before reverting the pull request that broke main"), hint);
   assert.ok(hint.includes("proofkin plans fix-main-first on --revert-after MINUTES --profile"), hint);

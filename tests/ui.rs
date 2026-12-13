@@ -19123,8 +19123,9 @@ fn the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_to
 }
 
 /// GitHub and the tracker › Fix main first (#1879), after Cancel CI on conflicts: on by
-/// default, it says a revert asks first and how to change its limit, and turns off and on
-/// through its own API, saying "Saving…" and showing a refusal inline.
+/// default for an agent that runs plans and off for a worker (#2347), it says a revert asks first
+/// and how to change its limit, and turns off and on through its own API, saying "Saving…" and
+/// showing a refusal inline.
 #[test]
 fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
     settings_cases("fix-main");

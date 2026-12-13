@@ -12,12 +12,12 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use proofkin::Profile;
 use proofkin::audit::{AuditLog, AuditRecord, FixMainEvent};
 use proofkin::fix_main::hold::{health, holding};
 use proofkin::fix_main::{self, Boss, LivePlan, State, Verdict};
-use proofkin::plan::{Plan, Priority};
+use proofkin::plan::{Plan, Priority, SquadStore};
 use proofkin::plan_draft::Subject;
+use proofkin::{Access, Profile, TrustedPeer};
 use serde_json::{Value, json};
 
 const DIR: &str = "PROOFKIN_TEST_FIX_MAIN_GH_DIR";
@@ -65,12 +65,13 @@ fn with_fake_gh(test: &str, run: impl AsyncFnOnce(&Path)) {
     );
 }
 
-/// Profile boss, signed in to GitHub as alice, linking acme/app.
-fn boss(home: &Path) -> Profile {
+/// Profile `name`, signed in to GitHub as alice, the account its owner's agents share, linking
+/// acme/app: with no squads, no allowlist and no plans, it is no boss yet.
+fn agent(home: &Path, name: &str) -> Profile {
     use proofkin::github::{Repo, RepoStore};
     use proofkin::profile::GithubAuth;
 
-    let mut profile = Profile::open_in(&home.join("profiles"), "boss").unwrap();
+    let mut profile = Profile::open_in(&home.join("profiles"), name).unwrap();
     profile.config.github = Some(GithubAuth::Gh {
         user: "alice".into(),
         host: "github.com".into(),
@@ -88,6 +89,73 @@ fn boss(home: &Path) -> Profile {
     .save(&profile.repos_path())
     .unwrap();
     profile
+}
+
+/// `profile` gets squad devs, of worker: it runs plans for its owner.
+fn with_squad(profile: Profile) -> Profile {
+    let mut squads = SquadStore::default();
+    squads.set("devs", vec!["worker".into()]).unwrap();
+    squads.save(&profile.squads_path()).unwrap();
+    profile
+}
+
+/// Profile boss: an [`agent`] with a squad, so Fix main first is on by default.
+fn boss(home: &Path) -> Profile {
+    with_squad(agent(home, "boss"))
+}
+
+/// `profile`'s allowlist gets peer `name`, which may delegate to it (`delegates`), as a worker's
+/// boss may, or not, as a boss's worker.
+fn allow(profile: &Profile, name: &str, delegates: bool) {
+    profile
+        .update_trust(|trust| {
+            trust.allow(TrustedPeer {
+                name: name.into(),
+                id: proofkin::SecretKey::generate().public(),
+                addrs: Default::default(),
+                can_delegate: delegates,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 60,
+                access: Access::Full,
+                shares: vec!["app".into()],
+                m365: None,
+                own: true,
+                github: None,
+                agents: Vec::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// `profile`'s agent's endpoint id, which its take comments' markers name.
+fn id(profile: &Profile) -> iroh::EndpointId {
+    profile.identity().unwrap().public()
+}
+
+/// Whether comment `body` ends with the marker of `profile`'s agent.
+fn marked_by(body: &str, profile: &Profile) -> bool {
+    let marker = format!("<!-- proofkin-fix-main-taken-by: {} ", id(profile));
+    body.lines()
+        .last()
+        .is_some_and(|line| line.starts_with(&marker))
+}
+
+/// Puts on issue 7 a take comment of another agent of the owner (`by`), as alice, posted and
+/// last refreshed `idle_mins` minutes ago.
+fn taken_by_another(gh: &Path, by: iroh::EndpointId, idle_mins: i64) {
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(idle_mins)).to_rfc3339();
+    change_state(gh, |state| {
+        state["comments"] = json!([{
+            "id": 1, "issue": 7, "author": "alice", "created_at": at, "updated_at": at,
+            "body": format!(
+                "Proofkin's boss took this issue (Fix main first): it re-runs the failed jobs of \
+                 run 100 once.\n\n<!-- proofkin-fix-main-taken-by: {by} 1 -->"
+            ),
+        }]);
+    });
 }
 
 /// The fake gh's state: `issues`, the workflow runs of acme/app (ci's run 90 passed on
@@ -185,6 +253,50 @@ fn reruns(gh: &Path) -> usize {
         .filter(|c| c.ends_with("/rerun-failed-jobs"))
         .count()
 }
+
+/// Run 100 in the fake gh's `state`.
+fn run_100(state: &mut Value) -> &mut Value {
+    state["runs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|run| run["id"] == 100)
+        .unwrap()
+}
+
+/// Another agent, or a person, re-ran the failed jobs of run 100, which failed on attempt 1:
+/// its attempt 2 is `status`, with `conclusion`.
+fn rerun_by_another(gh: &Path, status: &str, conclusion: Option<&str>) {
+    change_state(gh, |state| {
+        let run = run_100(state);
+        run["attempts"] = json!([
+            { "run_attempt": 1, "status": "completed", "conclusion": "failure" }
+        ]);
+        run["run_attempt"] = json!(2);
+        run["status"] = json!(status);
+        run["conclusion"] = json!(conclusion);
+    });
+}
+
+/// Run 100's latest attempt ends with `conclusion`.
+fn attempt_ends(gh: &Path, conclusion: &str) {
+    change_state(gh, |state| {
+        let run = run_100(state);
+        run["status"] = json!("completed");
+        run["conclusion"] = json!(conclusion);
+    });
+}
+
+/// What the feed says as the boss waits for a re-run of run 100 that another agent or a person
+/// started.
+const WAITS: &str = "Fix main first: run 100 of acme/app is being re-run already, by another \
+                     agent or a person, so the boss waits for that attempt's result";
+/// How issue #7's verdict comment starts once attempt 2 of run 100 passed, or failed.
+const PASSED: &str = "**Flaky**: the re-run of the failed jobs of \
+                      [run 100](https://github.com/acme/app/actions/runs/100) passed (attempt 2)";
+const FAILED: &str = "**Real**: the re-run of the failed jobs of \
+                      [run 100](https://github.com/acme/app/actions/runs/100) failed again \
+                      (attempt 2)";
 
 /// The audit's Fix main first records, as `(event, issue)`.
 fn audited(profile: &Profile) -> Vec<(FixMainEvent, u64)> {
@@ -1013,4 +1125,680 @@ fn a_revert_asks_the_owner_first() {
             ]
         );
     });
+}
+
+/// Issue #2347: a worker, with no squads and no plans of its own, whose allowlist has only its
+/// boss (which delegates to it), doesn't run Fix main first by default: look after look, it asks
+/// GitHub nothing, and takes, comments on and drafts nothing.
+#[test]
+fn a_worker_without_squads_or_plans_takes_no_p0_issue_by_default() {
+    with_fake_gh(
+        "a_worker_without_squads_or_plans_takes_no_p0_issue_by_default",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let worker = agent(home.path(), "worker");
+            allow(&worker, "boss", true);
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+
+            assert!(!fix_main::on(&worker));
+            let fake = FakeBoss::default();
+            for _ in 0..2 {
+                let looked = fix_main::look(&worker, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            assert_eq!(calls(gh), Vec::<String>::new());
+            assert!(comments(gh, 7).is_empty());
+            assert!(fake.drafts().is_empty() && fake.feed().is_empty());
+            assert!(audited(&worker).is_empty());
+            assert_eq!(State::load(&worker).unwrap(), State::default());
+        },
+    );
+}
+
+/// Issue #2347: Fix main first is on by default for an agent that runs plans for its owner. Each
+/// of three bosses takes the P0 issue, its take comment marked with its endpoint id: one with a
+/// squad, one whose allowlist has a worker it delegates to (a peer it doesn't let delegate to
+/// it), and one with a saved run of a plan of its own.
+#[test]
+fn a_boss_with_squads_workers_or_plan_runs_takes_p0_issues_by_default() {
+    with_fake_gh(
+        "a_boss_with_squads_workers_or_plan_runs_takes_p0_issues_by_default",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let squads = with_squad(agent(home.path(), "squads"));
+            let delegating = agent(home.path(), "delegating");
+            allow(&delegating, "worker", false);
+            let planned = agent(home.path(), "planned");
+            let run = planned.runs_dir().join("20261212-120000-abcde");
+            fs::create_dir_all(&run).unwrap();
+            let saved = json!({ "id": "20261212-120000-abcde", "plan": 41 });
+            fs::write(run.join("run.json"), saved.to_string()).unwrap();
+
+            for boss in [&squads, &delegating, &planned] {
+                assert!(fix_main::on(boss), "{}", boss.name);
+                seed(
+                    gh,
+                    json!([ci_issue()]),
+                    json!({ "status": "in_progress", "conclusion": null }),
+                );
+                let fake = FakeBoss::default();
+                let looked = fix_main::look(boss, &fake).await.unwrap();
+                assert!(
+                    looked.problems.is_empty(),
+                    "{}: {:?}",
+                    boss.name,
+                    looked.problems
+                );
+                let took = comments(gh, 7);
+                assert_eq!(took.len(), 1, "{}: {took:?}", boss.name);
+                assert!(marked_by(&took[0], boss), "{}: {}", boss.name, took[0]);
+                assert!(fake.said("Fix main first: took P0 issue acme/app#7"));
+                assert_eq!(reruns(gh), 1, "{}", boss.name);
+            }
+        },
+    );
+}
+
+/// Issue #2347: `proofkin plans fix-main-first off` turns Fix main first off for a boss, which
+/// then asks GitHub nothing, and `on` turns it on for a worker, which then takes the P0 issue;
+/// the profile keeps each as its owner set it.
+#[test]
+fn fix_main_first_on_or_off_overrides_the_default_either_way() {
+    with_fake_gh(
+        "fix_main_first_on_or_off_overrides_the_default_either_way",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let boss = boss(home.path());
+            boss.set_fix_main_first(false).unwrap();
+            let boss = boss.reload().unwrap();
+            assert_eq!(boss.config.fix_main_first(), Some(false));
+            assert!(!fix_main::on(&boss));
+            seed(
+                gh,
+                json!([ci_issue()]),
+                json!({ "status": "in_progress", "conclusion": null }),
+            );
+            fix_main::look(&boss, &FakeBoss::default()).await.unwrap();
+            assert_eq!(calls(gh), Vec::<String>::new());
+
+            let worker = agent(home.path(), "worker");
+            allow(&worker, "boss", true);
+            worker.set_fix_main_first(true).unwrap();
+            let worker = worker.reload().unwrap();
+            assert_eq!(worker.config.fix_main_first(), Some(true));
+            assert!(fix_main::on(&worker));
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&worker, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let took = comments(gh, 7);
+            assert_eq!(took.len(), 1, "{took:?}");
+            assert!(marked_by(&took[0], &worker), "{}", took[0]);
+            assert_eq!(reruns(gh), 1);
+        },
+    );
+}
+
+/// Issue #2347: `proofkin plans fix-main-first`, without on or off, shows whether Fix main first
+/// is on for the profile's agent and why: off by default for a worker, on by default for a
+/// boss, and as its owner set it once they did, which showing leaves as it is.
+#[test]
+fn plans_fix_main_first_shows_whether_it_is_on_for_the_agent_and_why() {
+    let home = tempfile::tempdir().unwrap();
+    let worker = agent(home.path(), "worker");
+    allow(&worker, "boss", true);
+    boss(home.path());
+    let shown = |name: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", home.path())
+            .args(["plans", "fix-main-first", "--profile", name])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let said = shown("worker");
+    assert!(
+        said.starts_with(
+            "Fix main first is off for 'worker', by default: it runs no plans for you, so it \
+             leaves P0 issues to its boss. Turn it on with: proofkin plans fix-main-first on \
+             --profile worker"
+        ),
+        "{said}"
+    );
+    let said = shown("boss");
+    assert!(
+        said.starts_with(
+            "Fix main first is on for 'boss', by default: it runs plans for you (it has squads, \
+             workers it delegates to or plan runs of its own). If no fix merged within 120 \
+             minutes"
+        ),
+        "{said}"
+    );
+    worker.set_fix_main_first(true).unwrap();
+    let said = shown("worker");
+    assert!(
+        said.starts_with("Fix main first is on for 'worker', as you set it."),
+        "{said}"
+    );
+    assert_eq!(worker.reload().unwrap().config.fix_main_first(), Some(true));
+}
+
+/// Issue #2347: two bosses of one owner link acme/app and share its GitHub account. The first to
+/// look takes P0 issue #7, and the hidden marker of its take comment names its endpoint id. The
+/// second reads that marker and leaves the issue to it, look after look: it keeps who took it,
+/// says so in its feed once, and posts, re-runs and drafts nothing.
+#[test]
+fn of_two_agents_linking_a_repository_one_takes_its_p0_issue_and_the_other_leaves_it() {
+    with_fake_gh(
+        "of_two_agents_linking_a_repository_one_takes_its_p0_issue_and_the_other_leaves_it",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let first = boss(home.path());
+            let second = with_squad(agent(home.path(), "office"));
+            seed(
+                gh,
+                json!([ci_issue()]),
+                json!({ "status": "in_progress", "conclusion": null }),
+            );
+            let (one, two) = (FakeBoss::default(), FakeBoss::default());
+            fix_main::look(&first, &one).await.unwrap();
+            for _ in 0..2 {
+                let looked = fix_main::look(&second, &two).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+
+            let took = comments(gh, 7);
+            assert_eq!(took.len(), 1, "{took:?}");
+            assert!(marked_by(&took[0], &first), "{}", took[0]);
+            assert_eq!(reruns(gh), 1);
+            let kept = State::load(&second).unwrap();
+            let issues = &kept.repos["acme/app"];
+            assert!(issues.issues.is_empty(), "{:?}", issues.issues);
+            assert_eq!(issues.others[&7].by, id(&first));
+            assert_eq!(
+                two.feed(),
+                [format!(
+                    "Fix main first: leaving P0 issue acme/app#7 (CI is failing on main) to agent \
+                     {}, which took it first",
+                    id(&first).fmt_short()
+                )]
+            );
+            assert!(two.drafts().is_empty() && audited(&second).is_empty());
+            let first_kept = State::load(&first).unwrap();
+            assert_eq!(first_kept.open_issues("acme/app").len(), 1);
+        },
+    );
+}
+
+/// Issue #2347: P0 issue #7 gets one take comment, look after look: of the boss that took it,
+/// of another boss that looks between, and of the boss again once its fix-main.json is lost, as
+/// it finds its own marker and goes on with the issue.
+#[test]
+fn a_p0_issue_gets_one_take_comment_across_repeated_looks() {
+    with_fake_gh(
+        "a_p0_issue_gets_one_take_comment_across_repeated_looks",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let first = boss(home.path());
+            let second = with_squad(agent(home.path(), "office"));
+            seed(
+                gh,
+                json!([ci_issue()]),
+                json!({ "status": "in_progress", "conclusion": null }),
+            );
+            let (one, two) = (FakeBoss::default(), FakeBoss::default());
+            for _ in 0..3 {
+                fix_main::look(&first, &one).await.unwrap();
+                fix_main::look(&second, &two).await.unwrap();
+            }
+            fs::remove_file(State::path(&first)).unwrap();
+            let looked = fix_main::look(&first, &FakeBoss::default()).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+
+            let took = comments(gh, 7);
+            assert_eq!(took.len(), 1, "{took:?}");
+            assert!(marked_by(&took[0], &first), "{}", took[0]);
+            let kept = State::load(&first).unwrap();
+            let taken = &kept.repos["acme/app"].issues[&7];
+            assert!(taken.commented && taken.comment.is_some(), "{taken:?}");
+            assert_eq!(reruns(gh), 1);
+        },
+    );
+}
+
+/// Issue #2347: another agent of the owner takes P0 issue #7 at the same moment as the boss, its
+/// take comment landing just before the boss's. Reading the comments again, the boss finds that
+/// the first take holds the issue: it deletes its own take comment and leaves the issue to that
+/// agent for an hour at least. Its feed says only that, its audit log keeps no take, and it
+/// re-runs nothing, also at its next look.
+#[test]
+fn of_two_takes_at_the_same_moment_the_later_deletes_its_comment_and_leaves_the_issue() {
+    with_fake_gh(
+        "of_two_takes_at_the_same_moment_the_later_deletes_its_comment_and_leaves_the_issue",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            let first = proofkin::SecretKey::generate().public();
+            change_state(gh, |state| {
+                state["comment_first"] = json!({ "7": {
+                    "author": "alice",
+                    "body": format!(
+                        "Proofkin's boss took this issue (Fix main first): it re-runs the failed \
+                         jobs of run 100 once.\n\n<!-- proofkin-fix-main-taken-by: {first} 1 -->"
+                    ),
+                } });
+            });
+
+            let fake = FakeBoss::default();
+            let before = chrono::Utc::now().timestamp_millis().unsigned_abs();
+            for _ in 0..2 {
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            let said = comments(gh, 7);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].ends_with(&format!("{first} 1 -->")), "{}", said[0]);
+            assert!(
+                calls(gh).contains(&"DELETE repos/acme/app/issues/comments/2".to_owned()),
+                "{:?}",
+                calls(gh)
+            );
+            assert_eq!(
+                fake.feed(),
+                [format!(
+                    "Fix main first: leaving P0 issue acme/app#7 (CI is failing on main) to agent \
+                     {}, which took it first",
+                    first.fmt_short()
+                )]
+            );
+            assert!(audited(&profile).is_empty());
+            assert_eq!(reruns(gh), 0);
+            let kept = State::load(&profile).unwrap();
+            assert!(kept.repos["acme/app"].issues.is_empty());
+            let other = &kept.repos["acme/app"].others[&7];
+            assert_eq!(other.by, first);
+            assert!(
+                other.acted_ms >= before,
+                "left for an hour from now at least"
+            );
+        },
+    );
+}
+
+/// Issue #2347: another agent of the owner took P0 issue #7, and its take comment, posted as
+/// alice, hasn't changed for 90 minutes: it hasn't acted on the issue for over an hour. The boss
+/// takes it over: its own take comment says so and carries its marker, the feed and the audit
+/// log say it took it, and it triages the issue.
+#[test]
+fn a_taker_idle_for_over_an_hour_is_taken_over() {
+    with_fake_gh("a_taker_idle_for_over_an_hour_is_taken_over", async |gh| {
+        let home = tempfile::tempdir().unwrap();
+        let profile = boss(home.path());
+        seed(
+            gh,
+            json!([ci_issue()]),
+            json!({ "status": "in_progress", "conclusion": null }),
+        );
+        let idle = proofkin::SecretKey::generate().public();
+        taken_by_another(gh, idle, 90);
+
+        let fake = FakeBoss::default();
+        let looked = fix_main::look(&profile, &fake).await.unwrap();
+        assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+        let said = comments(gh, 7);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[1].starts_with(&format!(
+                "Proofkin's boss took this issue over (Fix main first) from agent `{}`, which \
+                 hadn't acted on it for ",
+                idle.fmt_short()
+            )),
+            "{}",
+            said[1]
+        );
+        assert!(marked_by(&said[1], &profile), "{}", said[1]);
+        assert!(
+            fake.said(&format!(
+                "Fix main first: took P0 issue acme/app#7 (CI is failing on main) over from \
+                 agent {}, which hadn't acted on it for ",
+                idle.fmt_short()
+            )),
+            "{:?}",
+            fake.feed()
+        );
+        assert_eq!(audited(&profile), [(FixMainEvent::Taken, 7)]);
+        assert_eq!(reruns(gh), 1);
+        let kept = State::load(&profile).unwrap();
+        assert_eq!(kept.open_issues("acme/app").len(), 1);
+        assert!(kept.repos["acme/app"].others.is_empty());
+    });
+}
+
+/// Issue #2347: another agent of the owner took P0 issue #7 and last acted on it 50 minutes ago,
+/// within the hour: the boss leaves the issue to it, keeping who took it and when it last acted,
+/// and its feed says so once. Look after look, it posts, re-runs and drafts nothing.
+#[test]
+fn a_taker_idle_for_less_than_an_hour_is_not_taken_over() {
+    with_fake_gh(
+        "a_taker_idle_for_less_than_an_hour_is_not_taken_over",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            let active = proofkin::SecretKey::generate().public();
+            taken_by_another(gh, active, 50);
+
+            let fake = FakeBoss::default();
+            for _ in 0..2 {
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            assert_eq!(comments(gh, 7).len(), 1);
+            assert_eq!(reruns(gh), 0);
+            let kept = State::load(&profile).unwrap();
+            assert!(kept.open_issues("acme/app").is_empty());
+            let other = &kept.repos["acme/app"].others[&7];
+            assert_eq!(other.by, active);
+            let now = chrono::Utc::now().timestamp_millis().unsigned_abs();
+            let idle = now - other.acted_ms;
+            assert!((50 * 60_000..51 * 60_000).contains(&idle), "{idle}");
+            assert_eq!(
+                fake.feed(),
+                [format!(
+                    "Fix main first: leaving P0 issue acme/app#7 (CI is failing on main) to agent \
+                     {}, which took it first",
+                    active.fmt_short()
+                )]
+            );
+            assert!(fake.drafts().is_empty() && audited(&profile).is_empty());
+        },
+    );
+}
+
+/// Issue #2347: the boss that took P0 issue #7 and started plan 41 for it refreshes its take
+/// comment's marker once 20 minutes passed since it last acted, keeping one take comment. Once
+/// another agent of the owner took the issue over (the boss's marker unchanged for two hours),
+/// the boss's next refresh sees it: it leaves the issue to that agent, holds no merge for it
+/// any more, and its feed says so, and that plan 41 goes on until the owner stops it.
+#[test]
+fn a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it() {
+    with_fake_gh(
+        "a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            let fake = FakeBoss::default();
+            fix_main::look(&profile, &fake).await.unwrap();
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(7));
+            let acted_before = |minutes: u64| {
+                let mut kept = State::load(&profile).unwrap();
+                let taken = kept.repos.get_mut("acme/app").unwrap().issues.get_mut(&7);
+                let taken = taken.unwrap();
+                taken.acted_ms = taken.acted_ms.map(|ms| ms - minutes * 60_000);
+                fs::write(State::path(&profile), serde_json::to_vec(&kept).unwrap()).unwrap();
+            };
+
+            acted_before(25);
+            let took = comments(gh, 7)[0].clone();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert!(calls(gh).contains(&"PATCH repos/acme/app/issues/comments/1".to_owned()));
+            let refreshed = comments(gh, 7)[0].clone();
+            assert_ne!(refreshed, took);
+            assert!(marked_by(&refreshed, &profile), "{refreshed}");
+            let text = |body: &str| body.lines().next().unwrap().to_owned();
+            assert_eq!(text(&refreshed), text(&took));
+            assert_eq!(
+                comments(gh, 7)
+                    .iter()
+                    .filter(|c| c.contains("proofkin-fix-main-taken-by"))
+                    .count(),
+                1
+            );
+
+            let over = proofkin::SecretKey::generate().public();
+            let long_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            let now = chrono::Utc::now().to_rfc3339();
+            change_state(gh, |state| {
+                let comments = state["comments"].as_array_mut().unwrap();
+                comments[0]["created_at"] = json!(long_ago);
+                comments[0]["updated_at"] = json!(long_ago);
+                comments.push(json!({
+                    "id": 99, "issue": 7, "author": "alice", "created_at": now,
+                    "updated_at": now,
+                    "body": format!(
+                        "Proofkin's boss took this issue over (Fix main first).\n\n\
+                         <!-- proofkin-fix-main-taken-by: {over} 1 -->"
+                    ),
+                }));
+            });
+            acted_before(25);
+            let before = comments(gh, 7).len();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(comments(gh, 7).len(), before);
+            let kept = State::load(&profile).unwrap();
+            assert!(kept.repos["acme/app"].issues.is_empty());
+            assert_eq!(kept.repos["acme/app"].others[&7].by, over);
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+            assert!(
+                fake.said(&format!(
+                    "Fix main first: agent {} took P0 issue acme/app#7 (CI is failing on main) \
+                     over, so this agent no longer acts on it; plan 41, which it started for the \
+                     issue, goes on until you stop it",
+                    over.fmt_short()
+                )),
+                "{:?}",
+                fake.feed()
+            );
+        },
+    );
+}
+
+/// Issue #2347: the boss re-runs the failed jobs of run 100, issue #7's, just after another
+/// agent did, so GitHub refuses it (HTTP 403 "This workflow is already running"). That is no
+/// verdict: the boss posts none and waits for that attempt, saying so in the feed, also at a
+/// look while it still runs. Once the attempt ended with `conclusion`, the boss's next look
+/// judges from it, re-running nothing more.
+async fn refused_as_already_running(gh: &Path, profile: &Profile, conclusion: &str) -> FakeBoss {
+    seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+    change_state(gh, |state| state["rerun_first"] = json!({ "100": true }));
+    let fake = FakeBoss::default();
+    for _ in 0..2 {
+        let looked = fix_main::look(profile, &fake).await.unwrap();
+        assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+        assert!(looked.soon, "it looks again soon for that attempt's result");
+        assert_eq!(
+            comments(gh, 7).len(),
+            1,
+            "no verdict: {:?}",
+            comments(gh, 7)
+        );
+    }
+    assert!(fake.said(WAITS), "{:?}", fake.feed());
+    let kept = State::load(profile).unwrap();
+    assert_eq!(kept.repos["acme/app"].issues[&7].verdict, None);
+
+    attempt_ends(gh, conclusion);
+    let looked = fix_main::look(profile, &fake).await.unwrap();
+    assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+    assert_eq!(reruns(gh), 1, "the boss asked once, and GitHub refused it");
+    fake
+}
+
+/// Issue #2347: GitHub refuses the boss's re-run as already running, and the attempt another
+/// agent started passes: issue #7 is flaky, never real (see [`refused_as_already_running`]).
+#[test]
+fn a_rerun_refused_as_already_running_waits_for_that_attempt_and_its_pass_is_flaky() {
+    with_fake_gh(
+        "a_rerun_refused_as_already_running_waits_for_that_attempt_and_its_pass_is_flaky",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = refused_as_already_running(gh, &profile, "success").await;
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(PASSED), "{said:?}");
+            assert!(!said.iter().any(|c| c.starts_with("**Real**")), "{said:?}");
+            assert_eq!(labels(gh, 7), ["flaky"]);
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::Flaky)
+            );
+            let plan = Plan::parse(&fake.started()[0]).unwrap();
+            assert_eq!(plan.priority, Some(Priority::High));
+        },
+    );
+}
+
+/// Issue #2347: GitHub refuses the boss's re-run as already running, and the attempt another
+/// agent started fails: issue #7 is a real break, from that attempt's result (see
+/// [`refused_as_already_running`]).
+#[test]
+fn a_rerun_refused_as_already_running_waits_for_that_attempt_and_its_failure_is_real() {
+    with_fake_gh(
+        "a_rerun_refused_as_already_running_waits_for_that_attempt_and_its_failure_is_real",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = refused_as_already_running(gh, &profile, "failure").await;
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(FAILED), "{said:?}");
+            assert_eq!(labels(gh, 7), ["P0"]);
+            assert_eq!(State::load(&profile).unwrap().failing("acme/app"), Some(7));
+            let plan = Plan::parse(&fake.started()[0]).unwrap();
+            assert_eq!(plan.priority, Some(Priority::Urgent));
+        },
+    );
+}
+
+/// Issue #2347: another agent, or a person, re-ran the failed jobs of run 100 before the boss
+/// took issue #7, and that attempt, 2, still runs. Whoever started it, it answers the triage:
+/// the boss re-runs nothing, waits for it and says so in the feed, then judges from its result:
+/// passed, the issue is flaky; failed, it is real.
+#[test]
+fn a_newer_attempt_someone_else_started_answers_the_triage_without_a_rerun() {
+    with_fake_gh(
+        "a_newer_attempt_someone_else_started_answers_the_triage_without_a_rerun",
+        async |gh| {
+            for (conclusion, verdict, words) in [
+                ("success", Verdict::Flaky, PASSED),
+                ("failure", Verdict::Real, FAILED),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+                rerun_by_another(gh, "in_progress", None);
+                let fake = FakeBoss::default();
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+                assert!(looked.soon, "it looks again soon for that attempt's result");
+                assert_eq!(comments(gh, 7).len(), 1, "{:?}", comments(gh, 7));
+                assert!(fake.said(WAITS), "{:?}", fake.feed());
+
+                attempt_ends(gh, conclusion);
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+                assert_eq!(reruns(gh), 0, "{conclusion}");
+                let said = comments(gh, 7);
+                assert!(said[1].starts_with(words), "{said:?}");
+                let kept = State::load(&profile).unwrap();
+                assert_eq!(kept.repos["acme/app"].issues[&7].verdict, Some(verdict));
+            }
+        },
+    );
+}
+
+/// Issue #2347, as on #2333: the boss took issue #7 while run 100's attempt 1 still ran, so its
+/// record has no re-run. Then attempt 1 failed, and another agent's re-run of its failed jobs
+/// passed. The boss's next look asks for no re-run, as the run has no failed job, and finds the
+/// issue flaky, not real.
+#[test]
+fn a_record_without_a_rerun_takes_a_passed_newer_attempt_as_flaky_not_real() {
+    with_fake_gh(
+        "a_record_without_a_rerun_takes_a_passed_newer_attempt_as_flaky_not_real",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            change_state(gh, |state| {
+                let run = run_100(state);
+                run["status"] = json!("in_progress");
+                run["conclusion"] = Value::Null;
+            });
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let kept = State::load(&profile).unwrap();
+            let taken = &kept.repos["acme/app"].issues[&7];
+            assert_eq!((taken.verdict, taken.rerun), (None, None));
+
+            rerun_by_another(gh, "completed", Some("success"));
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 0);
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(PASSED), "{said:?}");
+            assert!(!said.iter().any(|c| c.starts_with("**Real**")), "{said:?}");
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::Flaky)
+            );
+            assert_eq!(kept.failing("acme/app"), None);
+        },
+    );
+}
+
+/// Issue #2347: a person who can push opens P0 issue #9 about run 100, which failed on main on
+/// its attempt 1 and which another agent or a person has re-run since: its attempt 2 runs. The
+/// run failed on main, so the issue is triaged from that attempt, not taken as urgent work
+/// naming no failed run: the boss re-runs nothing, waits for it, and finds the issue flaky once
+/// it passed.
+#[test]
+fn a_persons_p0_issue_naming_a_run_re_run_since_is_triaged_from_that_attempt() {
+    with_fake_gh(
+        "a_persons_p0_issue_naming_a_run_re_run_since_is_triaged_from_that_attempt",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let issue = json!({
+                "number": 9, "title": "Main is broken", "author": "alice", "labels": ["P0"],
+                "body": "CI fails on main: https://github.com/acme/app/actions/runs/100",
+            });
+            seed(gh, json!([issue]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "in_progress", None);
+
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let took = comments(gh, 9);
+            assert!(
+                took[0].contains("a person opened it with P0 about run 100, which failed on main"),
+                "{took:?}"
+            );
+            assert!(fake.said(WAITS), "{:?}", fake.feed());
+
+            attempt_ends(gh, "success");
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 0);
+            let said = comments(gh, 9);
+            assert!(said[1].starts_with(PASSED), "{said:?}");
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&9].verdict,
+                Some(Verdict::Flaky)
+            );
+        },
+    );
 }
