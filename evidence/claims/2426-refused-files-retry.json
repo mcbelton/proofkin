@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-REFUSED-RETRY-2426",
+      "area": "security",
+      "claim": "In a worktree, an attempt whose work changed a file its task may not change (here a skill of .proofkin/ its step doesn't name, written past the model's file tools) doesn't fail the task while it has attempts left: nothing of that attempt is committed, the task's report says the next attempt came after it and names each such file with why, the progress says the attempt is told what failed (files it may not change), and the next attempt is told each file and why, to put it back as it was when the task started (or delete it, if it added it) and keep the rest of its work. Once it has, the task commits only that other work (issue #2426).",
+      "tests": [
+        "agents::an_attempt_that_changes_a_file_its_task_may_not_change_is_told_to_put_it_back"
+      ]
+    }
+  ]
+}

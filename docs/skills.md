@@ -188,7 +188,10 @@ of it:
   A peer never approves a pull request that touches `.proofkin/**` on its own (see the
   never-approve paths in the [README](../README.md)), and a model's file tools may read
   `.proofkin/` but change a file there only when its plan step names that file as one it
-  changes (see [What tasks may do](../README.md#what-tasks-may-do)): people decide what a
+  changes; in a `--worktrees` folder, a task whose work changed any other file there, by any
+  means (a shell command, Codex), has its next attempt put it back, and when its last attempt
+  leaves one, fails and commits none of its work
+  (see [What tasks may do](../README.md#what-tasks-may-do)): people decide what a
   repository's skills say, and review and merge every change to them (Learn this
   repository's draft is only proposed, by a pull request its owner opens). The boss never
   merges on its own a plan's pull request that changes `.proofkin/`, even with automatic

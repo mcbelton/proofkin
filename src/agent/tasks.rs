@@ -1345,6 +1345,9 @@ impl Inner {
             // Its commits are by the folder's owner, signed when their git signs (#1208).
             wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
                 .await;
+            // Its model's work is committed only if the task may change every file of it,
+            // however the model changed it: in `.proofkin/`, the files its step names (#2426).
+            wt.limit_to_step(&task.changes);
             // If the task stops before its work is committed (it is cancelled, or this agent
             // stops), what the model changed stays on the task's branch.
             let (subject, own) = commit_subject(task);
@@ -1876,9 +1879,40 @@ Your task:
             window_used = ran.context.or(window_used);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
             reports.push(ran.output);
-            // Nothing is committed with conflict markers: an attempt that leaves any fails, and
-            // the next one is told where they are.
             if let Some(wt) = &mut worktree {
+                // What the model changed, by any means (its file tools, a shell command, Codex,
+                // its own commits), is checked before anything of it is committed or signed: a
+                // file the task may not change fails the attempt, and the next is told to put
+                // each back and keep the rest; the last fails the task, and none of its work is
+                // kept (#2426).
+                let refused = wt
+                    .step_refusals()
+                    .await
+                    .context("checking the files the model changed")?;
+                if !refused.is_empty() {
+                    if used < attempts {
+                        let said = crate::worktree::refusals_said(&refused);
+                        reports.push(format!(
+                            "Attempt {} of {attempts}, after the model changed files its task \
+                             may not change: {}",
+                            used + 1,
+                            said.join("; ")
+                        ));
+                        failed_before = vec!["files it may not change".to_owned()];
+                        stopped_before = false;
+                        prompt.prompt = crate::evidence::refused_prompt(&asked, &said);
+                        continue;
+                    }
+                    let mut why = crate::worktree::refused_work(&refused);
+                    let made = changes_made(&workiq_sessions);
+                    if !made.is_empty() {
+                        why += &format!("\n\n{made}");
+                    }
+                    let why = with_task_notes(why, &updates);
+                    bail!("{why}");
+                }
+                // Nothing is committed with conflict markers: an attempt that leaves any fails,
+                // and the next one is told where they are.
                 let found = wt
                     .conflict_markers()
                     .await

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-SHELL-WORDS-2426",
+      "area": "security",
+      "claim": "A task's shell command, on Copilot and on Claude, names no .proofkin folder but its workspace's own: a word with a .proofkin folder anywhere in its path is refused unless the word starts with it (alone, after ./ or .\\, or after a Git revision's colon, as in git show HEAD:.proofkin/plan-conventions.md, origin/main:, abc1234: or the index's :, but not on a drive such as c:) and doesn't lead into .proofkin/profiles, in any letter case, with either slash, as an option's value or a switch too, as Windows also reads the name (on a drive, with a trailing dot, as a stream, or by its short name PROOFK~1), and as a name with a wildcard (*, ?, [) that could match .proofkin or profiles (.proofk?n, profile?, p*, .proofk[a-z]n). A name of only *s and dots (*, *.*, **) counts as .proofkin only where its path goes on into profiles, so ls src/*, cat crates/*/Cargo.toml and wc -l src/**/*.rs still run. A command with a word that names a .proofkin folder, the workspace's own too, has no other word that leads into profiles (cd .proofkin; type profiles\\<name>\\codex\\auth.json, Join-Path ... '.proofkin' 'profiles', C:profiles, -Path:profiles), as it may go into the folder first. These are refused for leading to Proofkin's profiles before the command is checked for the home folder, whose names now also include %HOMEDRIVE%, %HOMEPATH%, GetFolderPath and USERPROFILE anywhere ([Environment]::GetFolderPath('UserProfile'), GetEnvironmentVariable('USERPROFILE')). So a path the shell builds (cmd /c type %HOMEDRIVE%%HOMEPATH%\\.proofkin\\profiles\\<name>\\codex\\auth.json, $(...)/.proofkin, ~me/.proofkin), a cd to the home folder before type .proofkin\\profiles\\<name>\\claude\\.credentials.json or before cd .proofkin; type profiles\\..., and mklink /J x %HOMEDRIVE%%HOMEPATH%\\.proofkin are refused, as is .proofkin/profiles/x, while type .proofkin\\plan-conventions.md still runs (issue #2426).",
+      "tests": [
+        "lib::llm::policy::a_shell_command_names_no_proofkin_folder_but_the_workspaces_own",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    }
+  ]
+}
