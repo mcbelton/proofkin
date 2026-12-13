@@ -36,9 +36,10 @@ For each step:
 | `totals` | Its time, executions, attempts, rounds, moves, cancellations, refusals, tool calls, edits, files changed and usage, added up | The fields above |
 
 A step's wall time runs from when it can start (the steps it comes after are done) until it
-ends. A run that goes on keeps, while a step runs, what its time goes to now and since when
-(`open`), so the time up to each write is counted, and a run that goes on after a restart
-takes up from there.
+ends, leaving out the time the boss's machine slept (see
+[where the time goes](#where-the-time-goes)). A run that goes on keeps, while a step runs, what
+its time goes to now and since when (`open`), so the time up to each write is counted, and a
+run that goes on after a restart takes up from there.
 
 For each execution (`executions`):
 
@@ -90,6 +91,16 @@ under `checks`, which adds up to `checks_ms`:
 | `other_ms` | Anything else: the boss placing it, its member committing, a pull request step opening its pull request, an availability step waiting for its peer to finish its work | Everything else |
 
 A wait for the same task across a restart of the boss counts as what it waited for then.
+
+The time the boss's machine sleeps ([#243](https://github.com/mcbelton/proofkin/issues/243)) is
+none of the parts, nor the wall time. What its steps did then, the boss didn't see, and the
+limits it holds them to (a step's grace for its member, the cap on one model run) count only
+awake time. A ticker tells the ledger every 10 seconds that the machine is awake. When the
+ledger next hears from the run or the ticker more than 25 seconds after the machine was last
+seen awake (longer than a tick may take, as the boss's waits count a tick), the machine slept
+since then. That time goes to `asleep_ms`, beside the wall time, in the step and in the
+execution, round and attempt it went to, and their time goes on from then. The stats' shares
+and the [bottleneck flags](#bottleneck-flags) leave it out.
 
 ### Totals
 

@@ -334,7 +334,10 @@ fn placed_often(ledger: &RunLedger) -> Vec<Flag> {
         let mut placed: Vec<&Execution> = own(ledger, step).collect();
         placed.sort_by_key(|e| e.placed_unix_ms);
         let window = &placed[busiest(&placed)];
-        let (Some(first), Some(last)) = (window.first(), window.last()) else {
+        // The flag's fix pins the step to the member it ended on: its last placement, which may
+        // come after the window.
+        let (Some(first), Some(last), Some(ended)) = (window.first(), window.last(), placed.last())
+        else {
             continue;
         };
         let placements = window.len() as u64;
@@ -376,8 +379,8 @@ fn placed_often(ledger: &RunLedger) -> Vec<Flag> {
             span(PLACED_WITHIN_MS),
         );
         let pin = match step.kind {
-            StepKind::PullRequest => format!("pr @{}:<folder>", last.member),
-            _ => format!("@{}:<folder>", last.member),
+            StepKind::PullRequest => format!("pr @{}:<folder>", ended.member),
+            _ => format!("@{}:<folder>", ended.member),
         };
         let fix = format!(
             "Keep step {id} on one member: pin it there, `{pin}`, so it waits for a free slot \
@@ -1099,7 +1102,8 @@ mod tests {
     /// Issue #2267, flag 1 (#2266): a step placed more than 3 times within 10 minutes is
     /// flagged, with the members it went to in order and the moves and refusals between them,
     /// and so are a pull request step's rounds once its pull request was open. The fix pins it
-    /// to the member it ended on, in the plan's terms.
+    /// to the member it ended on, in the plan's terms: its last placement, though that came
+    /// after the busy 10 minutes.
     #[test]
     fn placed_often_flags_a_step_or_its_rounds_placed_more_than_three_times_in_ten_minutes() {
         let mut build = step(
@@ -1108,13 +1112,15 @@ mod tests {
                 task("w1", 0, TaskEnd::Moved),
                 task("w2", 2, TaskEnd::Moved),
                 task("w1", 4, TaskEnd::Refused),
-                task("w2", 6, TaskEnd::Finished),
+                task("w2", 6, TaskEnd::Moved),
+                task("w3", 20, TaskEnd::Finished),
             ],
         );
         build.events = vec![
             event(1, EventKind::Moved, "w1", Reason::Boss),
             event(3, EventKind::Moved, "w2", Reason::Boss),
             event(5, EventKind::Refused, "w1", Reason::HourlyLimit),
+            event(7, EventKind::Moved, "w2", Reason::Boss),
         ];
         let mut opened = task("w1", 30, TaskEnd::Moved);
         opened.pull_request = true;
@@ -1154,7 +1160,7 @@ mod tests {
         );
         assert_eq!(
             build.fix,
-            "Keep step build on one member: pin it there, `@w2:<folder>`, so it waits for a \
+            "Keep step build on one member: pin it there, `@w3:<folder>`, so it waits for a \
              free slot instead of moving; or add a member on another machine to its squad, or \
              raise the machine's task budget (`proofkin agent limits --machine-tasks`)."
         );

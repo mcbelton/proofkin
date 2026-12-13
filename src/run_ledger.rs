@@ -12,7 +12,9 @@
 //! - the wall time, split into what it went to ([`Split`]): the plan's waits, a free slot or
 //!   the member's hourly limit, the member (away or reconnecting), the model, each check by
 //!   name, the pull request's CI, and anything else. The boss reads that from the step's state
-//!   and from what its member reports of it as it comes; the parts add up to the wall time;
+//!   and from what its member reports of it as it comes; the parts add up to the wall time.
+//!   The time the boss's machine slept is kept apart ([`Split::asleep_ms`]): none of the parts,
+//!   nor the wall time;
 //! - how each attempt ended, as the retrospective has it ([`AttemptEnd`]), how each task ended
 //!   ([`TaskEnd`]), and each move, cancellation and refusal with its time, member and kind
 //!   ([`Event`]);
@@ -22,6 +24,12 @@
 //!
 //! It totals them ([`Totals`]) per step, per run ([`RunLedger::runs`]) and per issue: the
 //! run's and each step's ([`RunLedger::issues`]).
+//!
+//! The boss's machine may sleep while a run goes on (#243). What its steps did then, the boss
+//! didn't see, and the limits it holds them to count only awake time (a step's grace for its
+//! member, the cap on one model run), so a run's ledger keeps that time out of its steps'
+//! times: a ticker tells it every [`AWAKE_TICK`] that the machine is awake, and time since it
+//! was last seen awake longer than a tick may take ([`crate::awake::counted`]) went to sleep.
 //!
 //! It keeps only times, counts, ids, members, models and check names, and kinds of ending or
 //! reason: never a prompt or an output, a tool's arguments, nor a file's contents or path, and
@@ -40,7 +48,7 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -70,6 +78,9 @@ pub const MAX_VALUES: usize = 250_000;
 /// How often the ledger is written at most while only what its steps do changes: what they
 /// start and end is written at once.
 const WRITE_EVERY_MS: u64 = 15_000;
+/// How often a run's ledger is told the boss's machine is awake (see [`Ledger::open`]): as
+/// often as [`crate::awake`]'s waits tick.
+const AWAKE_TICK: Duration = crate::awake::TICK;
 /// The most executions and events a step keeps, rounds an execution keeps and check results
 /// an attempt keeps, so a step placed over and over (#2266) keeps its ledger's size bounded.
 const MAX_EXECUTIONS: usize = 500;
@@ -109,7 +120,8 @@ pub enum Part {
 }
 
 /// A wall time, split into what it went to: the parts add up to it, and the checks by name to
-/// their part (see [`Split::adds_up`]).
+/// their part (see [`Split::adds_up`]). The time the boss's machine slept is kept beside it
+/// ([`Split::asleep_ms`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Split {
@@ -131,6 +143,10 @@ pub struct Split {
     pub ci_ms: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub other_ms: u64,
+    /// The time the boss's machine slept (#243): none of the parts, nor the wall time. What the
+    /// step did then the boss didn't see, and its limits count only awake time.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub asleep_ms: u64,
 }
 
 impl Split {
@@ -165,6 +181,7 @@ impl Split {
             (&mut self.checks_ms, other.checks_ms),
             (&mut self.ci_ms, other.ci_ms),
             (&mut self.other_ms, other.other_ms),
+            (&mut self.asleep_ms, other.asleep_ms),
         ] {
             *at = at.saturating_add(more);
         }
@@ -979,24 +996,46 @@ fn close_segment(step: &mut StepLedger, run: &str, now: u64) {
         return;
     };
     let ms = now.saturating_sub(open.since_unix_ms);
-    let (part, check) = (open.part, open.check.as_deref());
-    step.time
-        .entry(run.to_owned())
-        .or_default()
-        .add(part, check, ms);
+    let check = open.check.as_deref();
+    each_split(step, run, &open, |split| split.add(open.part, check, ms));
+}
+
+/// Keeps the time from `from` to `to`, while the boss's machine slept, out of what `step`'s
+/// time goes to: that ends at `from`, the time to `to` goes to [`Split::asleep_ms`] where it
+/// went, and it goes on from `to`.
+fn sleep_segment(step: &mut StepLedger, run: &str, from: u64, to: u64) {
+    let Some(open) = step.open.clone() else {
+        return;
+    };
+    let from = from.max(open.since_unix_ms);
+    close_segment(step, run, from);
+    let ms = to.saturating_sub(from);
+    each_split(step, run, &open, |split| {
+        split.asleep_ms = split.asleep_ms.saturating_add(ms);
+    });
+    step.open = Some(Open {
+        since_unix_ms: to.max(from),
+        ..open
+    });
+}
+
+/// Does `what` to each split that the time `open` says goes to in `step`: the step's in run
+/// `run`, and those of the execution, round and attempt it goes to.
+fn each_split(step: &mut StepLedger, run: &str, open: &Open, mut what: impl FnMut(&mut Split)) {
+    what(step.time.entry(run.to_owned()).or_default());
     let Some(execution) = open.execution.and_then(|at| step.executions.get_mut(at)) else {
         return;
     };
-    execution.split.add(part, check, ms);
+    what(&mut execution.split);
     let attempts = match open.round.and_then(|at| execution.rounds.get_mut(at)) {
         Some(round) => {
-            round.split.add(part, check, ms);
+            what(&mut round.split);
             &mut round.attempts
         }
         None => &mut execution.attempts,
     };
     if let Some(attempt) = open.attempt.and_then(|n| attempt_mut(attempts, n)) {
-        attempt.split.add(part, check, ms);
+        what(&mut attempt.split);
     }
 }
 
@@ -1082,6 +1121,10 @@ struct Book {
     failed: Option<String>,
     /// Its run ended: nothing changes it any more.
     done: bool,
+    /// When the boss's machine was last seen awake: by the ticker that tells the ledger so (see
+    /// [`Ledger::open`]), or by what its run told it since. None while nothing tells it so: a
+    /// long wait then isn't taken for a sleep.
+    awake_ms: Option<u64>,
 }
 
 /// A run's ledger, as its run keeps it (see the module's doc). The default keeps nothing: a run
@@ -1102,9 +1145,13 @@ impl std::fmt::Debug for Ledger {
 impl Ledger {
     /// The ledger of run `run`, kept in `runs_dir` (`runs/<run>/metrics.json`): the one it has
     /// there already when it goes on after its agent restarted, else, for a run that resumes run
-    /// `resumes`, that run's, else a new one.
+    /// `resumes`, that run's, else a new one. Opened on a tokio runtime, a ticker there tells it
+    /// every [`AWAKE_TICK`] that the boss's machine is awake, until its run ends, so the time the
+    /// machine sleeps is kept out of its steps' times (see [`Split::asleep_ms`]).
     pub fn open(runs_dir: &Path, run: &str, resumes: Option<&str>) -> Self {
-        Self::open_with(runs_dir, run, resumes, system_clock())
+        let ledger = Self::open_with(runs_dir, run, resumes, system_clock());
+        ledger.watch();
+        ledger
     }
 
     /// [`Ledger::open`], with `clock` telling the time.
@@ -1147,7 +1194,45 @@ impl Ledger {
             dirty: false,
             failed: None,
             done: false,
+            awake_ms: None,
         }))))
+    }
+
+    /// Starts the ticker that tells the ledger the boss's machine is awake (see
+    /// [`Ledger::open`]), on the current tokio runtime: none outside one. It stops once the run
+    /// ended or nothing keeps the ledger.
+    fn watch(&self) {
+        let (Some(book), Ok(runtime)) = (&self.0, tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let watched = Arc::downgrade(book);
+        self.awake();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(AWAKE_TICK).await;
+                let Some(book) = watched.upgrade() else {
+                    return;
+                };
+                if !Ledger(Some(book)).awake() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The boss's machine is awake now, as its ticker tells the ledger: whether the run goes on.
+    fn awake(&self) -> bool {
+        let Some(book) = &self.0 else {
+            return false;
+        };
+        let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
+        if book.done {
+            return false;
+        }
+        book.woke();
+        let now = book.now();
+        book.awake_ms.get_or_insert(now);
+        true
     }
 
     /// The ledger, its run's plan having ID `plan` in the web UI that runs it.
@@ -1162,6 +1247,7 @@ impl Ledger {
         if let Some(book) = &self.0 {
             let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
             if !book.done {
+                book.woke();
                 edit(&mut book);
             }
         }
@@ -1227,6 +1313,25 @@ impl Ledger {
 impl Book {
     fn now(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// Keeps the time since the boss's machine was last seen awake out of its steps' times when
+    /// that is longer ago than a tick of [`AWAKE_TICK`] may take: as [`crate::awake`] counts
+    /// such a tick, the machine slept. It is seen awake now.
+    fn woke(&mut self) {
+        let Some(seen) = self.awake_ms else {
+            return;
+        };
+        let now = self.now();
+        let took = Duration::from_millis(now.saturating_sub(seen));
+        if crate::awake::counted(AWAKE_TICK, took) < took {
+            let run = self.ledger.run.clone();
+            for step in self.ledger.steps.values_mut() {
+                sleep_segment(step, &run, seen, now);
+            }
+            self.dirty = true;
+        }
+        self.awake_ms = Some(now.max(seen));
     }
 
     fn tracked(&mut self, tracked: &TrackedRun) {
@@ -3063,6 +3168,95 @@ mod tests {
         assert_eq!(rest.kind, StepKind::Availability);
         assert_eq!(rest.time["r1"], split(&[(Part::Other, 20 * 60)], &[]));
         assert_eq!(rest.executions[0].split.member_ms, 0);
+        let flags = crate::run_bottlenecks::flags(&saved, &Default::default());
+        assert!(flags.is_empty(), "{flags:#?}");
+    }
+
+    /// Issue #2267: the time the boss's machine sleeps (#243) is kept out of its steps' times,
+    /// which the stats' shares and the bottleneck flags read, as the limits it holds its steps
+    /// to count only awake time. A ticker tells the ledger every 10 s that the machine is awake.
+    /// The first the ledger hears after a sleep, the run's look or the ticker, it keeps the time
+    /// since the machine was last seen awake apart, as asleep_ms, in the step and in the
+    /// execution and attempt it went to, and their time goes on from then. A step that waited
+    /// for a free slot, then for its member, while the machine slept for hours gets no
+    /// slot_waits or member_wait flag, nor does its attempt, whose model timed out after 8
+    /// minutes of awake time, get a model_time_cap flag.
+    #[test]
+    fn a_sleep_of_the_bosss_machine_is_kept_out_of_its_steps_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let time = Time::new();
+        // The machine is awake for `secs`, its ticker telling the ledger so every 10 s.
+        let ticking = |ledger: &Ledger, secs: u64| {
+            for _ in 0..secs / 10 {
+                time.pass(10);
+                ledger.awake();
+            }
+        };
+        let plan = Plan::parse("build @w1:app Build it").unwrap();
+        let ledger = Ledger::open_with(dir.path(), "r1", None, time.clock());
+        ledger.awake();
+        ledger.begin(&plan, &RunPauses::default());
+        ledger.state("build", &StepState::Waiting);
+        let folder = Progress {
+            waiting: Some(Waiting::Folder),
+            ..said(Phase::Queued, "waiting for a free app folder on #devs")
+        };
+        ledger.state("build", &StepState::WaitingForPeer { progress: folder });
+        ticking(&ledger, 60);
+        // It sleeps 2 hours, 4 s after its ticker last said it was awake: the clock jumps, and
+        // the run's look is the first the ledger hears after.
+        time.pass(4 + 2 * 3600);
+        ledger.tick();
+        ticking(&ledger, 30);
+        ledger.state("build", &running("w1", None));
+        ledger.placed("build", "w1", Some(1));
+        let mut report = ledger.watching("build", |_| {});
+        let working = on_attempt(1, Phase::Running, "attempt 1 of 1: the model is working");
+        report(working.clone());
+        ticking(&ledger, 280);
+        // 20 s since its ticker last said so is no sleep: a tick may end late.
+        time.pass(20);
+        report(said(
+            Phase::Reconnecting,
+            "lost the connection to w1; waiting up to 600 s for it to come back",
+        ));
+        ticking(&ledger, 60);
+        // It sleeps an hour while the step waits for w1: its ticker is the first to hear after.
+        time.pass(3600);
+        ledger.awake();
+        report(working);
+        ticking(&ledger, 120);
+        let reason = AttemptEnd::ModelTimedOut;
+        report(Observation::AttemptEnded { reason }.progress(1, 1));
+        let timed_out = delivered(false, used(1.0, 100));
+        ledger.task_ended("build", "w1", &timed_out, TaskEnd::Failed, None);
+        let failed = StepState::failed(Some("w1".into()), "its model timed out".into());
+        ledger.state("build", &failed);
+        ledger.finish(&record("r1", &plan, &[("build", failed)], &[]));
+
+        let saved = RunLedger::load(dir.path(), "r1").unwrap();
+        assert_adds_up(&saved);
+        let asleep = |mut split: Split, secs: u64| {
+            split.asleep_ms = secs * S;
+            split
+        };
+        let build = &saved.steps["build"];
+        let parts = [(Part::Slot, 90), (Part::Model, 420), (Part::Member, 60)];
+        assert_eq!(
+            build.time["r1"],
+            asleep(split(&parts, &[]), 4 + 2 * 3600 + 3600)
+        );
+        let worked = asleep(split(&parts[1..], &[]), 3600);
+        let [execution] = build.executions.as_slice() else {
+            panic!("{:?}", build.executions);
+        };
+        assert_eq!(execution.split, worked);
+        let [attempt] = execution.attempts.as_slice() else {
+            panic!("{:?}", execution.attempts);
+        };
+        assert_eq!((attempt.end, &attempt.split), (Some(reason), &worked));
+        let totals = &saved.totals.time;
+        assert_eq!((totals.wall_ms, totals.asleep_ms), (570 * S, 10_804 * S));
         let flags = crate::run_bottlenecks::flags(&saved, &Default::default());
         assert!(flags.is_empty(), "{flags:#?}");
     }
