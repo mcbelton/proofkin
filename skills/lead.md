@@ -52,8 +52,14 @@ describe them. Then use the `proofkin-lead` tools for what the code doesn't say:
 - `board_items`: the items on the project's board.
 - `read_issue`: an issue with its sub-issues and the issues it needs. Read it before you file
   one, so you don't file the same thing twice.
-- `read_pull_request`: a pull request with its checks (and the failing job's log), its review
-  threads and its diff.
+- `read_pull_request`: a pull request with every file it changes (with its additions and
+  deletions), its checks (and the failing job's log), its review threads and its diff. A
+  large pull request's diff is cut: its `diff_note` says where, and which files it leaves
+  out.
+- `read_pull_request_file`: one file a pull request changes, by its path as
+  `read_pull_request` lists it: its patch (`mode` `patch`), or the whole file at the pull
+  request's head (`mode` `head`), a page at a time (`page`); or the list of the files it
+  changes (`mode` `files`), when `read_pull_request` lists only the first page of a long one.
 - `get_run`: a saved evidence run's verdict and report.
 - `lessons`: the owner's decisions, pinned first, then what earlier runs taught about
   planning. Read them before you write a plan.
@@ -171,7 +177,14 @@ even when you act on your own, and ends your turn.
 
 Read the pull request with `read_pull_request` first: its diff, its checks, its threads, and
 every commit, including those added later by CI fixes and maintenance rounds, which get read
-too. Then go through this checklist:
+too. A large pull request's diff is cut: its `diff_note` says where, which files it leaves out
+and the `read_pull_request_file` calls that read them. A long list of files is cut too: its
+`files_note` says how to list the rest (`mode` `files`). Read the rest of the file the diff
+stopped in and each file it leaves out that the review needs, a page at a time; read a file
+whole at the head (`mode` `head`) when its patch doesn't show enough of it, or GitHub gives
+none. Your tool calls are counted: read the source and its tests before generated files and
+lock files, and say in the review's body which files you didn't read. Then go through this
+checklist:
 
 - **Correctness**: does it do what its issue says, and what could it break (callers, saved
   files from older versions, other platforms, concurrent use)?

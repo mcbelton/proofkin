@@ -264,6 +264,49 @@ it reviews, and a review that comes too late isn't posted:
     approval answers `offered: true`, and the offer follows at once as the next request: the
     lead's next turn waits for your answer to it.
 
+## Reading a large pull request
+
+A lead reads a pull request of any size (issue
+[#2406](https://github.com/mcbelton/proofkin/issues/2406)): one whose diff is too long to
+read at once, it reads a file at a time.
+
+- **Every file is listed.** `read_pull_request` lists every file the pull request changes,
+  from every page of GitHub's files API (which lists 3,000 at most), each with its status,
+  additions and deletions, as `files`, even when its diff is cut. A file GitHub gives no
+  patch for (a binary file, or one too large) says `no patch`. A list longer than 20,000
+  characters (some 250 to 400 files) can't fill the answer: `files` has its first page, and
+  `files_note` says how many files the pull request changes and the call that lists the
+  others (`"mode": "files"`, `"page": 2`), a page at a time.
+- **The diff says where it stops.** Its `diff` is the files' patches, in that order, cut at
+  the end of a line after at most 40,000 characters: fewer when the rest of the answer (its
+  body, checks, failed job's log and threads) leaves less room in what one tool call
+  returns, so the answer is never cut short of where the note says. `diff_note`, before the
+  files, says whether the diff is whole, or where it was cut: in which file, after which
+  line of its patch, which files it leaves out, and the exact `read_pull_request_file`
+  calls that read the rest of that file and the next one, and how to read each other.
+- **A file at a time, a page at a time.** `read_pull_request_file` reads one file the pull
+  request changes, by its path (`number`, `path`, `mode`, and `repo` when it isn't the
+  session's folder's): its patch (`"mode": "patch"`), or the whole file at the pull
+  request's head commit (`"mode": "head"`, up to 1 MB, as GitHub's contents API gives a
+  file). A long one comes in pages of at most 40,000 characters, each ending at the end of a
+  line (`"page": 2` for the second): each says which page it is, of how many, its lines, and
+  the call that reads the next. A file GitHub gives no patch for is read whole at the head
+  instead; a binary file isn't shown, and a file the pull request removes isn't at its head
+  (its patch shows what it removed). A file neither mode reads (one it removes, or one over
+  1 MB, that has no patch) is refused, saying so. With `"mode": "files"` and no path, it
+  lists the files the pull request changes as `read_pull_request` does, a page of the list
+  at a time: put together, the pages have every file once.
+- **Only what the pull request changes.** It reads with GET requests only, through the
+  profile's GitHub account, as `read_pull_request` does: the pull request's files, its head
+  commit, and the file at that commit. A repository this agent doesn't link is refused
+  before any request, and a path the pull request doesn't change is refused, saying which
+  files it does change. Paths are compared exactly: one from the root (`/src/app.rs`),
+  through `..` or `.`, or in other letter case is refused too.
+
+Each page is one of the turn's tool calls (30 by default, up to 40: see
+[its budgets](../README.md#how-a-lead-works)), so a lead reads the source and its tests
+before generated files, and its review says which files it didn't read.
+
 ## At hand and archived
 
 An agent keeps at most 20 sessions at hand: those it lists, and whose lead takes turns.

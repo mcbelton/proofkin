@@ -128,7 +128,7 @@ pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
 /// The lead tools: those that read, then those that plan, then those that change (those of the
 /// owner's decisions last), then the release tools, then those that keep what the boss runs
 /// going (see [`upkeep`]).
-const TOOLS: [&str; 32] = [
+const TOOLS: [&str; 33] = [
     "state",
     "get_plan",
     "get_step",
@@ -136,6 +136,7 @@ const TOOLS: [&str; 32] = [
     "board_items",
     "read_issue",
     "read_pull_request",
+    github::READ_FILE,
     "get_run",
     "lessons",
     develop::READ_ATTACHMENT,
@@ -408,8 +409,9 @@ pub(in crate::ui) mod tests {
     /// and how its issues and pull requests are (open, unless set); the checks of its pull
     /// requests' heads (by number) and those re-run; its issues as read_issue reads them, where
     /// set, and those closed, with their comment; its pull requests as pull_request_state reads
-    /// them, where set (else open, as acme/app's "Export orders as CSV"). While `held` is true,
-    /// read_issue waits until it is false again.
+    /// them, where set (else open, as acme/app's "Export orders as CSV"); and the files of the
+    /// pull requests of the repositories the profile links, read through `rest`. While `held`
+    /// is true, read_issue waits until it is false again.
     #[derive(Default)]
     pub(super) struct FakeGithub {
         pub(super) filed: Mutex<Vec<IssueToFile>>,
@@ -421,7 +423,141 @@ pub(in crate::ui) mod tests {
         pub(super) closed: Mutex<Vec<(String, u64, String)>>,
         pub(super) pulls: Mutex<HashMap<u64, github::PullState>>,
         pub(super) held: tokio::sync::watch::Sender<bool>,
+        pub(super) rest: Arc<FakeRest>,
         release: Arc<FakeReleases>,
+    }
+
+    /// GitHub's REST API as a lead reads the files of a pull request through it (see
+    /// [`github::read_file`]): what each GET endpoint answers, and the endpoints asked, in
+    /// order.
+    #[derive(Default)]
+    pub(super) struct FakeRest {
+        pub(super) answers: Mutex<HashMap<String, Value>>,
+        pub(super) asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl crate::attachments::links::Reader for FakeRest {
+        async fn get(&self, endpoint: &str) -> Result<Value> {
+            self.asked.lock().unwrap().push(endpoint.to_owned());
+            let answer = self.answers.lock().unwrap().get(endpoint).cloned();
+            answer.with_context(|| format!("GET {endpoint}: Not Found (HTTP 404)"))
+        }
+    }
+
+    /// The head commit of acme/app's pull request #12 (see [`FakeRest::large_pull`]).
+    pub(super) const PULL_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// Page `page` of the files acme/app's pull request #12 changes, as GitHub's files API
+    /// lists them.
+    pub(super) fn files_page(page: usize) -> String {
+        format!("repos/acme/app/pulls/12/files?per_page=100&page={page}")
+    }
+
+    /// The lines of src/late.rs at the head of acme/app's pull request #12: 2,000 of 39
+    /// characters, without their newlines.
+    pub(super) fn late_lines() -> Vec<String> {
+        (1..=2000)
+            .map(|n| format!("{:<39}", format!("late.rs line {n}")))
+            .collect()
+    }
+
+    impl FakeRest {
+        /// acme/app's pull request #12, whose diff is too large for read_pull_request: the 120
+        /// files it changes, over two pages of GitHub's files API, are README.md (a line
+        /// changed), assets/logo.png (added, binary: no patch), src/big.rs (added, a 1,001-line
+        /// patch of 40,018 characters), src/f000.rs to src/f115.rs (a line changed each) and
+        /// src/late.rs (added: [`late_lines`], at the pull request's head [`PULL_HEAD`] too).
+        pub(super) fn large_pull(&self) {
+            fn file(
+                path: &str,
+                status: &str,
+                lines: (usize, usize),
+                patch: Option<String>,
+            ) -> Value {
+                let mut file = json!({
+                    "filename": path,
+                    "status": status,
+                    "additions": lines.0,
+                    "deletions": lines.1,
+                    "changes": lines.0 + lines.1,
+                });
+                if let Some(patch) = patch {
+                    file["patch"] = json!(patch);
+                }
+                file
+            }
+            fn added(lines: &[String]) -> Option<String> {
+                let added: Vec<String> = lines.iter().map(|line| format!("+{line}")).collect();
+                Some(format!(
+                    "@@ -0,0 +1,{} @@\n{}",
+                    lines.len(),
+                    added.join("\n")
+                ))
+            }
+            let big: Vec<String> = (1..=1000)
+                .map(|n| format!("{:<38}", format!("big.rs line {n}")))
+                .collect();
+            let mut files = vec![
+                file(
+                    "README.md",
+                    "modified",
+                    (1, 1),
+                    Some("@@ -1 +1 @@\n-# App\n+# App, larger".to_owned()),
+                ),
+                file("assets/logo.png", "added", (0, 0), None),
+                file("src/big.rs", "added", (1000, 0), added(&big)),
+            ];
+            for n in 0..116 {
+                let patch = format!("@@ -1 +1 @@\n-old {n}\n+new {n}");
+                files.push(file(
+                    &format!("src/f{n:03}.rs"),
+                    "modified",
+                    (1, 1),
+                    Some(patch),
+                ));
+            }
+            files.push(file(
+                "src/late.rs",
+                "added",
+                (2000, 0),
+                added(&late_lines()),
+            ));
+            let mut answers = self.answers.lock().unwrap();
+            answers.insert(files_page(1), json!(files[..100]));
+            answers.insert(files_page(2), json!(files[100..]));
+            answers.insert(
+                "repos/acme/app/pulls/12".to_owned(),
+                json!({ "number": 12, "head": { "sha": PULL_HEAD } }),
+            );
+            // GitHub gives a file's content in base64, in lines of 60 characters.
+            let content = |bytes: &[u8]| {
+                let encoded = data_encoding::BASE64.encode(bytes);
+                let lines: Vec<&str> = encoded
+                    .as_bytes()
+                    .chunks(60)
+                    .map(|line| std::str::from_utf8(line).unwrap())
+                    .collect();
+                json!({
+                    "type": "file",
+                    "size": bytes.len(),
+                    "encoding": "base64",
+                    "content": lines.join("\n"),
+                })
+            };
+            let late: String = late_lines()
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect();
+            answers.insert(
+                format!("repos/acme/app/contents/src/late.rs?ref={PULL_HEAD}"),
+                content(late.as_bytes()),
+            );
+            answers.insert(
+                format!("repos/acme/app/contents/assets/logo.png?ref={PULL_HEAD}"),
+                content(b"\x89PNG\r\n\x1a\n"),
+            );
+        }
     }
 
     /// The commit at the head of acme/app's main.
@@ -595,6 +731,16 @@ pub(in crate::ui) mod tests {
                 bail!("this agent isn't signed in to GitHub for {repo}");
             }
             Ok((self.release.clone(), "acme/app".to_owned()))
+        }
+
+        fn reader(
+            &self,
+            profile: &Profile,
+            folder: &str,
+            repo: Option<&str>,
+        ) -> Result<(Arc<dyn crate::attachments::links::Reader>, String)> {
+            let repo = github::linked(profile, folder, repo)?;
+            Ok((self.rest.clone(), repo.slug))
         }
 
         async fn review_pull_request(

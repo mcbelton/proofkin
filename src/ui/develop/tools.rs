@@ -36,7 +36,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// How much of one tool result the model reads, in characters: an attachment read again whole
 /// (at most [`crate::attachments::MAX_TEXT_CHARS`]), with room for its heading.
-const MAX_TOOL_TEXT: usize = crate::attachments::MAX_TEXT_CHARS + 2_000;
+pub(super) const MAX_TOOL_TEXT: usize = crate::attachments::MAX_TEXT_CHARS + 2_000;
 
 /// The lead tools' address, opening their listener on 127.0.0.1 the first time.
 pub(super) async fn listen(s: &Arc<Shared>) -> Result<SocketAddr> {
@@ -262,13 +262,67 @@ pub(super) fn tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "read_pull_request",
-            "description": "A pull request: its state, its checks with the failing job's log, \
-                            its open review threads and its diff (cut short).",
+            "description": format!(
+                "A pull request: its state, the files it changes with their status, additions \
+                 and deletions (the first page of a long list: files_note says how to list the \
+                 others), its checks with the failing job's log, its open review threads, and \
+                 its diff, made of the files' patches and cut to fit. diff_note says whether \
+                 the diff is whole, or where it was cut, which files it leaves out and the {} \
+                 calls that read them.",
+                github::READ_FILE
+            ),
             "inputSchema": number(
                 "pull request",
                 "The pull request's repository as owner/name (a linked one); leave it out for \
                  this session's folder.",
             ),
+        }),
+        json!({
+            "name": github::READ_FILE,
+            "description": format!(
+                "One file a pull request changes, by its path as read_pull_request lists it: \
+                 its patch (mode patch), or the whole file at the pull request's head commit \
+                 (mode head); or, with mode files and no path, the list of the files it changes \
+                 that read_pull_request's files starts. A long one comes a page at a time, at \
+                 most {} characters a page: the answer says which page it is, how many there \
+                 are and how to read the next. Read the files read_pull_request's diff leaves \
+                 out with it, and read whole at the head a file GitHub gives no patch for (too \
+                 large, or binary, which isn't shown). Any path the pull request doesn't change \
+                 is refused, saying which files it changes.",
+                github::PAGE_CHARS
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The pull request's number.",
+                    },
+                    "repo": text(
+                        "The pull request's repository as owner/name (a linked one); leave it \
+                         out for this session's folder.",
+                    ),
+                    "path": text(
+                        "The file's path in the repository, as read_pull_request lists it (none \
+                         in mode files).",
+                    ),
+                    "mode": {
+                        "type": "string",
+                        "enum": ["patch", "head", "files"],
+                        "description": "patch: the file's patch in the pull request; head: \
+                                        the whole file at the pull request's head commit; \
+                                        files: the list of the files the pull request changes.",
+                    },
+                    "page": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Which page of a long patch, file or list to read: the \
+                                        first when left out.",
+                    },
+                },
+                "required": ["number", "mode"],
+            },
         }),
         json!({
             "name": "get_run",
@@ -987,6 +1041,12 @@ fn doing(name: &str, arguments: &Value) -> String {
         ("board_items", _) => "Reading the board".to_owned(),
         ("read_issue", Some(n)) => format!("Reading issue #{n}"),
         ("read_pull_request", Some(n)) => format!("Reading pull request #{n}"),
+        (github::READ_FILE, Some(n))
+            if arguments.get("mode").and_then(Value::as_str) == Some("files") =>
+        {
+            format!("Listing the files of pull request #{n}")
+        }
+        (github::READ_FILE, Some(n)) => format!("Reading a file of pull request #{n}"),
         ("get_run", _) => "Reading a run".to_owned(),
         ("lessons", _) => "Reading the lessons from earlier runs".to_owned(),
         (develop::READ_ATTACHMENT, _) => "Reading an attachment of yours again".to_owned(),
@@ -1028,6 +1088,13 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
                 .github()
                 .read_pull_request(&profile, &tools.folder, repo, number)
                 .await
+        }
+        github::READ_FILE => {
+            let (repo, read) = (repo_arg(args)?, github::FileRead::parse(args)?);
+            let (reader, slug) = s.develop.github().reader(&profile, &tools.folder, repo)?;
+            github::read_file(&*reader, &slug, &read)
+                .await
+                .map(Value::String)
         }
         "get_run" => get_run(s, args),
         "lessons" => Ok(lessons(&profile, tools.here)),
@@ -1126,7 +1193,9 @@ fn read_attachment(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Fixture, fixture, post_mcp, refused_after, secret};
+    use super::super::tests::{
+        Fixture, files_page, fixture, post_mcp, refused_after, secret, tools_of, use_tool,
+    };
     use super::*;
 
     #[tokio::test]
@@ -1436,6 +1505,104 @@ mod tests {
                 .unwrap()
                 .contains("this turn has made the 40 tool calls a turn may"),
             "{last}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// READ-FILE-2 (#2406): read_pull_request_file reads only a file that a pull request of a
+    /// repository this agent links changes. The lead's model reads a later file of a large pull
+    /// request with it, and the list of its files (mode files, with no path), as external
+    /// content. A path the pull request doesn't change is refused, saying which files it
+    /// changes, with nothing read but its list of files: one that names a file it changes
+    /// another way (from the root, through `..` or `.`, or in other letter case) too. A
+    /// repository this agent doesn't link is refused before any request: the live GitHub
+    /// refuses it before it even looks for the profile's GitHub account.
+    #[tokio::test]
+    async fn only_a_file_that_a_pull_request_of_a_linked_repository_changes_is_read() {
+        let f = fixture(false).await;
+        let profile = f.server.shared.info.profile.clone();
+        crate::github::RepoStore {
+            repos: vec![crate::github::Repo {
+                name: "app".to_owned(),
+                slug: "acme/app".to_owned(),
+                host: crate::github::default_host().to_owned(),
+                path: f._root.path().join("app"),
+                branch: "main".to_owned(),
+            }],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        let rest = &f.github.rest;
+        rest.large_pull();
+        let id = f.session().await;
+        let tools = tools_of(&f, &id, Mode::AskFirst);
+
+        let late = json!({ "number": 12, "path": "src/late.rs", "mode": "patch", "page": 2 });
+        let (failed, said) = use_tool(&f, &tools, github::READ_FILE, late).await;
+        assert!(!failed, "{said}");
+        assert!(
+            said.starts_with(
+                "<external_content source=\"lead tool read_pull_request_file\">\nsrc/late.rs \
+                 (added, +2000 -0), which pull request acme/app#12 changes: its patch, page 2 \
+                 of 3: lines 977-1951 of 2001. Read the next with read_pull_request_file "
+            ),
+            "{said}"
+        );
+        assert!(said.contains("\n\n+late.rs line 976 "), "{said}");
+
+        let list = json!({ "number": 12, "mode": "files" });
+        let (failed, said) = use_tool(&f, &tools, github::READ_FILE, list).await;
+        assert!(!failed, "{said}");
+        assert!(
+            said.starts_with(
+                "<external_content source=\"lead tool read_pull_request_file\">\nThe files pull \
+                 request acme/app#12 changes, all 120.\n\nREADME.md: modified, +1 -1\n\
+                 assets/logo.png: added, +0 -0, no patch\n"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("\nsrc/late.rs: added, +2000 -0\n"), "{said}");
+
+        for path in [
+            "src/main.rs",
+            "/src/late.rs",
+            "../app/src/late.rs",
+            "src/../src/late.rs",
+            "./src/late.rs",
+            "SRC/LATE.RS",
+            "src/Late.rs",
+        ] {
+            rest.asked.lock().unwrap().clear();
+            let other = json!({ "number": 12, "path": path, "mode": "head" });
+            let (failed, said) = use_tool(&f, &tools, github::READ_FILE, other).await;
+            assert!(failed, "{said}");
+            assert!(
+                said.contains(&format!(
+                    "{path} isn't a file pull request acme/app#12 changes: it changes these \
+                     120: README.md, assets/logo.png, src/big.rs, src/f000.rs, "
+                )),
+                "{said}"
+            );
+            assert!(said.contains(", src/f115.rs, src/late.rs\n"), "{said}");
+            assert_eq!(*rest.asked.lock().unwrap(), [files_page(1), files_page(2)]);
+        }
+
+        rest.asked.lock().unwrap().clear();
+        let elsewhere =
+            json!({ "number": 12, "repo": "evil/app", "path": "src/late.rs", "mode": "patch" });
+        let (failed, said) = use_tool(&f, &tools, github::READ_FILE, elsewhere).await;
+        assert!(failed, "{said}");
+        assert!(
+            said.contains("evil/app isn't a repository this agent links"),
+            "{said}"
+        );
+        assert!(rest.asked.lock().unwrap().is_empty());
+        // This profile isn't signed in to GitHub: the live GitHub never got that far.
+        let refused = LiveGithub.reader(&profile, "app", Some("evil/app")).err();
+        let refused = refused.expect("a repository this agent doesn't link is refused");
+        assert_eq!(
+            format!("{refused:#}"),
+            "evil/app isn't a repository this agent links"
         );
         f.agent.shutdown().await;
     }
