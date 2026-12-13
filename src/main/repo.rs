@@ -345,6 +345,9 @@ async fn connect_repo(args: ConnectArgs) -> Result<()> {
              one, or add --yes"
         );
     }
+    // A work repository is cloned only on managed machines (#2311): this one's digital workers
+    // by what it is.
+    super::device::find_out(&me).await;
     let store = OsCredentialStore::new(me.clone());
     let cli = Cli::for_host(host);
     let peers = PeersThroughUi { me: me.clone() };
@@ -707,6 +710,8 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let checks = proofkin::shares::parse_checks(&checks)?;
+            // A work repository is cloned only on a managed machine (#2311).
+            super::device::find_out(&profile).await;
             let (repo, _) = link(&profile, &repo, name.as_deref(), access, checks).await?;
             println!(
                 "profile '{}': linked {} ({}) as folder '{}' at {} (at most {access}, a worktree per task)",
@@ -767,6 +772,8 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
                 Some(worker) => proofkin::workers::worker_of(&me, worker)?,
                 None => me.clone(),
             };
+            // A work repository is made for a managed machine only (#2311).
+            super::device::find_out(&target).await;
             let planned = repo_new::plan(&target, &new).await?;
             println!("{}", planned.summary);
             println!("  first commit: {}", planned.files.join(", "));

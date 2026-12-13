@@ -22,7 +22,10 @@ work on it:
 A token goes to the OS credential store, never to the profile's files. A squad's members, and
 the workers you name, that are your own peers on other machines get it too (see
 [On your own peers' machines](#on-your-own-peers-machines)); a squad's other members are named
-and left out: link the repository on their agents.
+and left out: link the repository on their agents. A work repository (on Azure Repos, on a
+GitHub Enterprise host such as GHE.com, or reached with an account you marked with
+`proofkin github work`) is cloned only on members whose machines are company-managed: the others
+are named and left out too, with why ([Work repositories](work-repositories.md)).
 
 [Use Proofkin on your repository in 10 minutes](get-started.md) walks through it from
 installing Proofkin, with adding a digital worker first. To start from a new repository
@@ -129,6 +132,7 @@ again*:
 devbox2: az isn't signed in as alice@example.com: run `az login --allow-no-subscriptions --tenant <tenant>` there, then Connect again
 laptop: gh isn't signed in to github.com as alice: run `gh auth login --hostname github.com` there as alice, then Connect again
 devbox3: it is offline: start its agent there, then Connect again
+devbox4: a machine not known to be managed, so it isn't cloned there: work repositories stay on managed machines; if it is company-managed, run `proofkin agent device managed` there and start its agent again (upgrading an older release), then Connect again
 ```
 
 | Why | What to run there |
@@ -145,6 +149,8 @@ devbox3: it is offline: start its agent there, then Connect again
 | The account can't reach the repository from there | Fix what the line says, such as `az extension add --name azure-devops`, or the account's access to the repository. |
 | It already has a folder by that name | Nothing there: pick another folder name (`--as`, or **Folder name**). |
 | The repository uses a token | Nothing there: connect it with gh auth or az login instead. |
+| Its machine is personal, and the repository is a [work repository](work-repositories.md) (*a personal machine, so it isn't cloned there: work repositories stay on managed machines*) | Nothing there: a work repository goes only to members on company-managed machines. |
+| Its machine isn't known to be managed, and the repository is a work repository (*a machine not known to be managed, so it isn't cloned there*): its agent couldn't tell, as on Linux, or it runs a release from before this rule | If the machine is company-managed, `proofkin agent device managed --profile <its profile>` there, and start its agent again (upgrade an older release), then Connect again. For a digital worker on your machine, run it with your own profile. |
 
 The line gives the real names: your name and id on its allowlist, its profile, your az sign-in's
 tenant, and the host. `proofkin repo connect` also names each peer with

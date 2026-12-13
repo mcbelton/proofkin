@@ -166,6 +166,7 @@ impl JoinArgs {
         } else {
             None
         };
+        check_work_repos(&profile, &invite, github.as_ref()).await?;
         check_provider(&profile, provider, bridge).await?;
         let models = &mut profile.config.models;
         if let Some(model) = &invite.setup.model {
@@ -694,6 +695,45 @@ async fn github_account(profile: &mut Profile) -> Result<GithubCredentials> {
     profile.github()
 }
 
+/// That this machine may clone each repository `invite` has it clone with `github` (#2311, see
+/// [`crate::work_guard::check_clone`]): a work repository, by this profile's accounts or as the
+/// invite says (the boss's accounts make it one), only where it is company-managed, as its owner
+/// set it or, when they set nothing, as it is found out now. Writes nothing.
+async fn check_work_repos(
+    profile: &Profile,
+    invite: &Invite,
+    github: Option<&GithubCredentials>,
+) -> Result<()> {
+    let Some(github) = github else {
+        return Ok(());
+    };
+    let work = crate::work_guard::WorkAccounts::of(profile)?;
+    let mut found = false;
+    for folder in &invite.setup.shares {
+        let Some(repo) = folder.repo.as_deref() else {
+            continue;
+        };
+        let (host, slug) = parse_repo(repo, &github.host)?;
+        let repo = crate::repo_account::RepoRef { host, slug };
+        if !folder.work && work.reason_of(&repo).is_none() {
+            continue;
+        }
+        if !found && profile.machine_settings()?.device.is_none() {
+            let management = crate::device::detect().await.unwrap_or_else(|error| {
+                eprintln!(
+                    "could not tell whether this machine is company-managed, so a work \
+                     repository isn't cloned here (set it with proofkin agent device): {error:#}"
+                );
+                crate::device::Management::Unknown
+            });
+            crate::device::remember_found(management);
+            found = true;
+        }
+        crate::work_guard::check_clone(profile, &repo, folder.work)?;
+    }
+    Ok(())
+}
+
 async fn check_provider(profile: &Profile, provider: Provider, bridge: &Path) -> Result<()> {
     if !profile.is_configured(provider) {
         return Err(profile.not_signed_in(provider));
@@ -929,4 +969,98 @@ async fn refresh_folders(repos: &RepoStore, github: Option<&GithubCredentials>) 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Management;
+    use crate::invite::{DEFAULT_LIFETIME, Setup, create_with_ticket};
+    use crate::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef, WorkAccount};
+
+    /// `proofkin join` never clones on a personal machine a repository the boss's accounts make
+    /// a work repository (#2311), here one on github.com connected to an account the boss marks
+    /// as work, though the joining profile, a fresh one, marks no account: the boss's invite
+    /// says it is one. A managed machine may clone it, and a personal one the boss's personal
+    /// repositories.
+    #[tokio::test]
+    async fn join_refuses_a_work_repo_only_its_inviter_marks() {
+        let home = tempfile::tempdir().unwrap();
+        let mut boss = Profile::open_in(&home.path().join("boss"), "boss").unwrap();
+        boss.config.github = Some(GithubAuth::Gh {
+            user: "alice".into(),
+            host: DEFAULT_GITHUB_HOST.into(),
+        });
+        boss.save().unwrap();
+        let connected = RepoAccounts {
+            accounts: vec![Connected {
+                repo: RepoRef {
+                    host: DEFAULT_GITHUB_HOST.into(),
+                    slug: "contoso/app".into(),
+                },
+                account: RepoAccount::GhAuth {
+                    user: "alice-contoso".into(),
+                },
+            }],
+        };
+        fs::write(
+            RepoAccounts::path(&boss.dir),
+            serde_json::to_string(&connected).unwrap(),
+        )
+        .unwrap();
+        let work = WorkAccount::new(DEFAULT_GITHUB_HOST, "alice-contoso").unwrap();
+        assert!(boss.mark_work_account(&work, true).unwrap());
+        let invite = |name: &str, shares: &[&str]| {
+            let shares: Vec<String> = shares.iter().map(|s| (*s).to_owned()).collect();
+            let setup = Setup::from_args(&shares, &[], None, None).unwrap();
+            let code = create_with_ticket(&boss, Some(name), setup, DEFAULT_LIFETIME, |id| {
+                Ok(crate::Ticket {
+                    name: "boss".into(),
+                    addr: id.into(),
+                })
+            })
+            .unwrap();
+            Invite::parse(&code).unwrap()
+        };
+        let both = invite("laptop", &["app=contoso/app", "blog=alice/blog"]);
+        let marked: Vec<(&str, bool)> = both
+            .setup
+            .shares
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.work))
+            .collect();
+        assert_eq!(marked, [("app", true), ("blog", false)]);
+
+        let github = GithubCredentials {
+            user: "alice-contoso".into(),
+            host: DEFAULT_GITHUB_HOST.into(),
+            token: "join-token".into(),
+        };
+        let laptop = Profile::open_in(&home.path().join("machines"), "laptop").unwrap();
+        laptop.save().unwrap();
+        laptop.set_device(Some(Management::Personal)).unwrap();
+        assert!(
+            crate::work_guard::WorkAccounts::of(&laptop)
+                .unwrap()
+                .reason(DEFAULT_GITHUB_HOST, "contoso/app")
+                .is_none(),
+            "the joining profile can't tell by itself"
+        );
+        let refused = check_work_repos(&laptop, &both, Some(&github))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{refused:#}"),
+            "github.com/contoso/app is a work repository (the agent that asks for it says so), \
+             and this is a personal machine: work repositories stay on managed machines."
+        );
+        let personal = invite("laptop2", &["blog=alice/blog"]);
+        check_work_repos(&laptop, &personal, Some(&github))
+            .await
+            .unwrap();
+        laptop.set_device(Some(Management::Managed)).unwrap();
+        check_work_repos(&laptop, &both, Some(&github))
+            .await
+            .unwrap();
+    }
 }

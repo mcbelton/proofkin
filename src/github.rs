@@ -224,9 +224,33 @@ pub async fn link(
     link_url(profile, &creds, &url, &host, &slug, name, access, checks).await
 }
 
-/// [`link`] from an explicit clone URL.
+/// [`link`] from an explicit clone URL. A work repository is cloned only where this machine is
+/// company-managed for `profile`, whatever asks for it (see
+/// [`crate::work_guard::check_clone`], #2311); elsewhere it is refused, saying why.
 #[allow(clippy::too_many_arguments)]
 pub async fn link_url(
+    profile: &crate::Profile,
+    creds: &GithubCredentials,
+    url: &str,
+    host: &str,
+    slug: &str,
+    name: Option<&str>,
+    access: crate::Access,
+    checks: std::collections::BTreeMap<String, String>,
+) -> Result<(Repo, crate::shares::ShareStore)> {
+    let repo = crate::repo_account::RepoRef {
+        host: host.to_owned(),
+        slug: slug.to_owned(),
+    };
+    crate::work_guard::check_clone(profile, &repo, false)?;
+    link_url_unchecked(profile, creds, url, host, slug, name, access, checks).await
+}
+
+/// [`link_url`] without its check that a work repository stays on a managed machine: only for a
+/// copy no member works in or gets, as the owner's own reading copy that Connect a repository
+/// reads (see [`crate::repo_connect`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn link_url_unchecked(
     profile: &crate::Profile,
     creds: &GithubCredentials,
     url: &str,

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "DEVICE-SHOWN-2311-1",
+      "area": "ui",
+      "claim": "A member's card under Connected peers says, in its Details before its machine line, whether its machine is company-managed, personal or not known to be managed, as its hello last told the boss (`device` in GET /api/state), and how the member knows it: found on the machine, or set by its owner; then the Microsoft Dev Box it is (`devbox`), with how it knows it, when it told one. A personal machine and one not known to be managed say that work repositories and Microsoft 365 content stay off them; one whose hello told nothing, as an older peer's, also says how to say it is managed (`proofkin agent device managed --profile <its profile>` there, then start its agent again). Text only, and no style attributes (issues #2311, #886).",
+      "tests": [
+        "ui::ui_member_card_shows_device_and_devbox"
+      ]
+    },
+    {
+      "id": "DEVICE-SHOWN-2311-2",
+      "area": "setup",
+      "claim": "`proofkin doctor` says, for each profile on the machine, whether the machine is company-managed as its agent tells its bosses, and how it knows it: as `dsregcmd /status` (Windows) or `profiles status -type enrollment` (macOS) says, or as its owner set it with `proofkin agent device`, which wins both ways, with what the machine says beside it; or that it is unknown, why (the command says nothing it can read, didn't answer or failed, or the agent finds it out only on Windows and macOS) and the command that sets it. A personal or unknown machine says that work repositories and Microsoft 365 content stay off it. Then the Microsoft Dev Box its owner set with `proofkin agent devbox`, or that none is set and how to set it. A digital worker goes by its owner's settings where it sets none (issues #2311, #886).",
+      "tests": [
+        "lib::setup::doctor_shows_device_and_devbox"
+      ]
+    }
+  ]
+}

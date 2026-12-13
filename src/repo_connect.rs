@@ -30,6 +30,10 @@
 //! why and what to run there, and the others go on. When only such peers work on it, the
 //! stages after the clone read the owner's own copy of it ([`Connector::reading_copy`]).
 //!
+//! A work repository (#2311, see [`crate::work_guard`]) is cloned only on company-managed
+//! machines: the clone stage leaves the others out, a digital worker by this machine and a peer
+//! by what its hello last told, naming each one and why.
+//!
 //! [`recognize`] reads the URL's host: GitHub (github.com or a GitHub Enterprise Server), whose
 //! repositories connect to a gh auth account or a GitHub token, or Azure DevOps (dev.azure.com
 //! or an organization's visualstudio.com), whose repositories connect to an az login account
@@ -778,6 +782,64 @@ impl<'a> Connector<'a> {
         })
     }
 
+    /// The digital workers and own peers of `workers` and `peers` whose machines are
+    /// company-managed, which alone get `repo`, a work repository as `reason` says (#2311). Each
+    /// other one is named in `skipped`, after a line saying why `repo` is one, with why it is
+    /// left out and what to run when its machine is managed after all: a digital worker by this
+    /// machine (see [`crate::device::management_of`]), a peer by what its hello last told.
+    fn managed_only(
+        &self,
+        repo: &RepoRef,
+        reason: &crate::work_guard::WorkReason,
+        workers: Vec<Profile>,
+        peers: Vec<String>,
+        skipped: &mut Vec<String>,
+    ) -> Result<(Vec<Profile>, Vec<String>)> {
+        use crate::device::Management;
+        use crate::work_guard::{WORK_REPOS_STAY, not_managed};
+        // `fix`: what to do when its machine isn't known to be managed, but is.
+        let left_out = |name: &str, management: Management, fix: &str| {
+            let machine = not_managed(management)?;
+            let fix = match management {
+                Management::Unknown => format!("; if it is company-managed, {fix}"),
+                _ => String::new(),
+            };
+            Some(format!(
+                "{name}: {machine}, so it isn't cloned there: {WORK_REPOS_STAY}{fix}"
+            ))
+        };
+        let mut lines = Vec::new();
+        let here = format!(
+            "run `proofkin agent device managed --profile {}`, then Connect again",
+            self.owner.name
+        );
+        let mut managed_workers = Vec::new();
+        for worker in workers {
+            let management = crate::device::management_of(&worker)?;
+            match left_out(&worker.name, management, &here) {
+                Some(line) => lines.push(line),
+                None => managed_workers.push(worker),
+            }
+        }
+        let trust = self.owner.trust()?;
+        let there = "run `proofkin agent device managed` there and start its agent again \
+                     (upgrading an older release), then Connect again";
+        let mut managed_peers = Vec::new();
+        for peer in peers {
+            match left_out(&peer, trust.management_of(&peer), there) {
+                Some(line) => lines.push(line),
+                None => managed_peers.push(peer),
+            }
+        }
+        if !lines.is_empty() {
+            skipped.push(format!(
+                "{repo} is a work repository ({reason}): only managed machines get it"
+            ));
+            skipped.extend(lines);
+        }
+        Ok((managed_workers, managed_peers))
+    }
+
     /// Asks the owner's own peer `peer` (see [`member`]): its answer, or why it can't or didn't.
     async fn ask_member(&self, peer: &str, ask: MemberAsk) -> Result<MemberAnswer> {
         let members = self.members.ok_or_else(|| {
@@ -817,6 +879,10 @@ impl<'a> Connector<'a> {
             folder: folder.to_owned(),
             account: checked.account.clone(),
             tenant,
+            // Its account may be one only the owner marks as a work account (#2311).
+            work: crate::work_guard::WorkAccounts::of(self.owner)?
+                .reason_of(repo)
+                .is_some(),
         })
     }
 
@@ -892,7 +958,9 @@ impl<'a> Connector<'a> {
 
     /// The owner's own copy of `repo`, which the stages after the clone read when only the
     /// owner's own peers work on it, as their clones are on other machines: cloned the first
-    /// time with the repository's account into the owner's profile, and shared with no one.
+    /// time with the repository's account into the owner's profile, and shared with no one. As
+    /// no member works in it or gets it, a work repository's is cloned on the owner's machine
+    /// whether it is managed or not (#2311).
     async fn reading_copy(&self, repo: &RepoRef, request: &Request) -> Result<(Profile, Repo)> {
         let reading = Profile::open_in(&self.owner.dir.join(READING_DIR), READING_PROFILE)?;
         if let Some(clone) = linked_on(&reading, repo)? {
@@ -905,7 +973,7 @@ impl<'a> Connector<'a> {
             Some(url) => url.clone(),
             None => clone_url(repo, &creds)?,
         };
-        let (clone, _) = crate::github::link_url(
+        let (clone, _) = crate::github::link_url_unchecked(
             &reading,
             &creds,
             &url,
@@ -928,6 +996,20 @@ impl<'a> Connector<'a> {
             peers,
             mut skipped,
         } = self.team(request)?;
+        // A work repository goes only to managed machines (#2311): the others are left out,
+        // each named with why.
+        let (workers, peers) =
+            match crate::work_guard::WorkAccounts::of(self.owner)?.reason_of(&repo) {
+                Some(reason) => {
+                    let (workers, peers) =
+                        self.managed_only(&repo, &reason, workers, peers, &mut skipped)?;
+                    if workers.is_empty() && peers.is_empty() {
+                        bail!("{}", skipped.join("; "));
+                    }
+                    (workers, peers)
+                }
+                None => (workers, peers),
+            };
         let folder = self.folder(request, &repo)?;
         let mut on = Vec::new();
         // The peers that have a clone of it they don't share with the owner yet.
@@ -2730,6 +2812,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
         owner.save().unwrap();
+        // A work repository: its digital worker is on this machine, which is company-managed.
+        owner
+            .set_device(Some(crate::device::Management::Managed))
+            .unwrap();
         let worker = owner.create_digital_worker("builder", None).unwrap();
         let repo_dir = tmp.path().join("origin");
         std::fs::create_dir_all(&repo_dir).unwrap();

@@ -628,7 +628,8 @@ pub(crate) fn check_resume_members(
 /// placement leaves out for another reason (see [`left_out`]) fails saying why, not that the
 /// peer isn't connected. A squad step isn't started on a member about to be away, if another
 /// can take it (#1943). A pull request step follows `branch`, where a member counts its rounds
-/// once (#2205).
+/// once (#2205). Work in a work repository's folder, or carrying Microsoft 365 content
+/// (`m365`), goes only to a company-managed machine (#2311, see [`super::managed`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_peer(
     agent: &Agent,
@@ -642,6 +643,7 @@ pub(super) fn pick_peer(
     holder: Option<&str>,
     branch: Option<&str>,
     gate_folders: bool,
+    m365: bool,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     // Not to a peer gone on purpose that is still closing its connection (#1309).
@@ -713,23 +715,29 @@ pub(super) fn pick_peer(
         now,
         &chrono::Local,
     );
-    super::absences::around(&peers, &leaving, |peers| {
-        choose_peer_with(
-            step,
-            peers,
-            squads,
-            &loads.by_peer,
-            &loads.pending_by_machine,
-            heavy,
-            maker,
-            history,
-            agent.machine_id().as_deref(),
-            agent.work_off(),
-            &agent.upgrade_drains(),
-            holder,
-            folders.as_ref(),
-            &route_refusal,
-        )
+    // Never on a member whose machine isn't company-managed, for work that stays on managed
+    // machines (#2311).
+    let kept_off =
+        super::managed::kept_off(step, &peers, squads, &fresh_recipients(agent, ctx), m365);
+    super::managed::around(step, &peers, squads, &kept_off, |peers| {
+        super::absences::around(peers, &leaving, |peers| {
+            choose_peer_with(
+                step,
+                peers,
+                squads,
+                &loads.by_peer,
+                &loads.pending_by_machine,
+                heavy,
+                maker,
+                history,
+                agent.machine_id().as_deref(),
+                agent.work_off(),
+                &agent.upgrade_drains(),
+                holder,
+                folders.as_ref(),
+                &route_refusal,
+            )
+        })
     })
 }
 
@@ -867,7 +875,9 @@ pub fn squad_member(
 }
 
 /// A standalone squad task's member and the reason when machine load changes the pick. A task
-/// with images goes only to a member that takes them (see [`squad_choice_with`]).
+/// with images goes only to a member that takes them (see [`squad_choice_with`]). One in a work
+/// repository's folder, by the owner's work accounts too, or with Microsoft 365 content or Work
+/// IQ (`mcp=workiq`) goes only to a member on a company-managed machine (#2311).
 pub fn squad_choice(
     agent: &Agent,
     squads: &SquadStore,
@@ -896,7 +906,15 @@ pub fn squad_choice_with(
     step.mcp = task.mcp.clone();
     step.model = task.model.clone();
     step.effort = task.effort.clone();
-    let ctx = RunContext::default();
+    // Which folders are work repositories' goes by the owner's work accounts too, as a plan
+    // step's does (#2311).
+    let ctx = RunContext {
+        recipients: Recipients {
+            work: agent.work_accounts(),
+            ..Recipients::default()
+        },
+        ..RunContext::default()
+    };
     let history = CheckHistory::default();
     let route = StepRoute {
         tried: tried.clone(),
@@ -923,6 +941,8 @@ pub fn squad_choice_with(
         None,
         None,
         false,
+        // Work IQ is Microsoft 365 content, which its model reads there (#2311).
+        !task.m365.is_empty() || step.uses_workiq_tools(),
         takes_images,
     )
 }
@@ -1043,6 +1063,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
                 false,
                 |_| None,
             )

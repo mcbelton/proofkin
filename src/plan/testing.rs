@@ -178,3 +178,22 @@ pub(super) async fn boss_with(peer: &str) -> Agent {
     .expect("the stand-in connects and says how busy it is");
     agent
 }
+
+/// Keeps in `trust` that the allowlisted peer `id`'s hello told it is on a machine that is
+/// `management` (#2311), as the boss keeps it.
+pub(super) fn told_machine(
+    trust: &mut crate::trust::TrustStore,
+    id: &iroh::EndpointId,
+    management: crate::device::Management,
+) {
+    use crate::device::{DeviceFact, Facts, Source};
+    let facts = Facts {
+        device: Some(DeviceFact {
+            management,
+            source: Source::Found,
+        }),
+        devbox: None,
+    };
+    trust.remember_device(id, facts);
+    assert_eq!(trust.management_by_id(id), management, "allowlisted");
+}

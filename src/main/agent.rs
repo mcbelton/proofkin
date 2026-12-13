@@ -126,6 +126,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     proofkin::work_dir::ready(&profile)?;
     // Before anything starts: a profile in use refuses to start under a new identity.
     let key = profile.identity()?;
+    // Whether this machine is company-managed, and the Dev Box it is, which its hello tells its
+    // bosses (#2311, #886): found out while the rest starts.
+    let machine_facts = tokio::spawn(device::machine_facts(profile.clone()));
     // The owner-pause listing belongs to this agent's connections, not an earlier run.
     if let Err(error) = std::fs::remove_file(profile.peer_pause_reports_path())
         && error.kind() != std::io::ErrorKind::NotFound
@@ -197,6 +200,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         }
         config.role = profile.config.role.clone();
         config.display_name = profile.chosen_name();
+        config.device = machine_facts.await?;
         config.models = profile.models();
         config.worktrees_dir = profile.worktrees_dir();
         // It cleans what its tasks leave by itself, by its owner's limits (#1614).

@@ -36,6 +36,30 @@ pub(super) enum GithubCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Mark a GitHub account as a work account, or with --off unmark it; without a login, list
+    /// the accounts marked. A repository reached with a work account (connected to it, or
+    /// connected to none and reached with the profile's own account) is a work repository, as
+    /// those on GitHub Enterprise hosts and Azure Repos are: its folders stay on
+    /// company-managed machines, never on a personal one or one not known to be managed
+    /// (proofkin agent device). A digital worker uses its owner's.
+    #[command(after_help = "\
+examples:
+  proofkin github work --profile alice
+  proofkin github work alice-contoso --profile alice
+  proofkin github work alice-contoso --off --profile alice
+  proofkin github work alice --host github.com --profile alice")]
+    Work {
+        /// The account's GitHub login.
+        login: Option<String>,
+        /// Its GitHub host (default: the profile's GitHub host, else github.com).
+        #[arg(long, requires = "login")]
+        host: Option<String>,
+        /// Unmark it: it isn't a work account.
+        #[arg(long, requires = "login")]
+        off: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Show the SSH signing key this profile's agent proves its GitHub account to peers with
     /// (made on first use), to register to the account as a signing key; --add registers it.
     #[command(after_help = "\
@@ -191,16 +215,60 @@ pub(super) async fn run_github(command: GithubCommand) -> Result<()> {
                 ),
                 Err(e) => println!("{e:#}"),
             }
+            let work = profile.work_accounts()?;
             println!("GitHub CLI accounts on this machine:");
             for a in proofkin::github::gh_accounts() {
                 println!(
-                    "  {}@{}{} (scopes: {})",
+                    "  {}@{}{}{} (scopes: {})",
                     a.login,
                     a.host,
                     if a.active { ", active" } else { "" },
+                    if work.iter().any(|w| w.is(&a.host, &a.login)) {
+                        ", work account"
+                    } else {
+                        ""
+                    },
                     a.scopes.join(", ")
                 );
             }
+        }
+        GithubCommand::Work {
+            login,
+            host,
+            off,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let name = &profile.name;
+            let Some(login) = login else {
+                let work = profile.work_accounts()?;
+                if work.is_empty() {
+                    println!(
+                        "profile '{name}': no GitHub account is marked as a work account; \
+                         repositories on GitHub Enterprise hosts and Azure Repos are work \
+                         repositories all the same"
+                    );
+                } else {
+                    let work: Vec<String> = work.iter().map(ToString::to_string).collect();
+                    println!("profile '{name}': work accounts: {}", work.join(", "));
+                }
+                return Ok(());
+            };
+            let host = host
+                .or_else(|| profile.github_host())
+                .unwrap_or_else(|| DEFAULT_GITHUB_HOST.to_owned());
+            let account = proofkin::repo_account::WorkAccount::new(&host, &login)?;
+            let changed = profile.mark_work_account(&account, !off)?;
+            let said = match (off, changed) {
+                (false, true) => format!(
+                    "{account} is a work account: the repositories reached with it stay on \
+                     company-managed machines"
+                ),
+                (false, false) => format!("{account} was a work account already"),
+                (true, true) => format!("{account} isn't a work account"),
+                (true, false) => format!("{account} wasn't a work account"),
+            };
+            println!("profile '{name}': {said}");
         }
         GithubCommand::CopilotReview { setting, profile } => {
             let profile = Profile::open(&profile.name)?;

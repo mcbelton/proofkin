@@ -19203,6 +19203,342 @@ fn a_peer_card_shows_its_footprint_and_last_cleanup_in_its_details() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// #2311, #886: a member's card says whether its machine is company-managed and how it knows it
+/// (found on the machine, or set by its owner), and its Microsoft Dev Box if it has one, as its
+/// hello last told the boss (`device` and `devbox` in GET /api/state). A personal machine, and
+/// one not known to be managed (a hello that tells nothing, as an older peer's), say that work
+/// repositories and Microsoft 365 content stay off them, the latter how to say it is managed.
+/// The page state of a boss with three such members is drawn on ui/index.html's peers card in
+/// node (tests/peer-device.test.cjs).
+#[tokio::test]
+async fn ui_member_card_shows_device_and_devbox() {
+    use proofkin::device::{DevBox, DevBoxFact, DeviceFact, Facts, Management, Source};
+
+    let home = tempfile::tempdir().unwrap();
+    let boss_key = SecretKey::generate();
+    let allow = |name: &str, id: iroh::EndpointId| TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    };
+    let machine = |management, source| Some(DeviceFact { management, source });
+    let devbox = DevBoxFact {
+        devbox: DevBox::new("contoso-dc", "proofkin", "w1-box-1").unwrap(),
+        source: Source::Set,
+    };
+    let hellos = [
+        (
+            "w1",
+            Facts {
+                device: machine(Management::Managed, Source::Found),
+                devbox: Some(devbox),
+            },
+        ),
+        (
+            "w2",
+            Facts {
+                device: machine(Management::Personal, Source::Set),
+                devbox: None,
+            },
+        ),
+        // An older peer's hello tells nothing of its machine.
+        ("w3", Facts::default()),
+    ];
+    let mut config = AgentConfig::new("boss", boss_key.clone());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut members = Vec::new();
+    for (name, facts) in hellos {
+        let key = SecretKey::generate();
+        let mut member = AgentConfig::new(name, key.clone());
+        member.network = Network::Local;
+        member.bind = Some("127.0.0.1:0".parse().unwrap());
+        member.trust.allow(allow("boss", boss_key.public()));
+        member.device = facts;
+        config.trust.allow(allow(name, key.public()));
+        members.push(Agent::bind(member).await.unwrap());
+    }
+    let (boss, events) = Agent::bind(config).await.unwrap();
+    for (member, _) in &members {
+        boss.connect(member.addr()).await.unwrap();
+    }
+    wait_until(
+        "the boss knows what its members told of their machines",
+        || boss.peers().len() == 3 && boss.trusted().devices.len() == 2,
+    )
+    .await;
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "boss").unwrap(),
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        boss.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let page = ChatPage {
+        agent: boss,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    };
+
+    let response = page.call("GET", "/api/state", None).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let state = response.json();
+    let told = |name: &str| {
+        let peer = state["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|peer| peer["name"] == name)
+            .unwrap_or_else(|| panic!("{state}"));
+        (peer["device"].clone(), peer["devbox"].clone())
+    };
+    assert_eq!(
+        told("w1"),
+        (
+            json!({ "management": "managed", "source": "found" }),
+            json!({
+                "dev_center": "contoso-dc", "project": "proofkin", "name": "w1-box-1",
+                "source": "set",
+            }),
+        )
+    );
+    assert_eq!(
+        told("w2"),
+        (
+            json!({ "management": "personal", "source": "set" }),
+            Value::Null
+        )
+    );
+    assert_eq!(told("w3"), (Value::Null, Value::Null));
+
+    // Their cards, drawn from that state.
+    let shown = home.path().join("page-state.json");
+    let page_state = json!({
+        "me": state["me"], "peers": state["peers"], "trusted": state["trusted"],
+    });
+    std::fs::write(&shown, page_state.to_string()).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-device.test.cjs"))
+        .arg(&shown)
+        .output()
+        .expect("node must be installed to run the member card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    page.agent.shutdown().await;
+    for (member, _) in members {
+        member.shutdown().await;
+    }
+}
+
+/// #2311: a task sent by hand to a squad with an attachment that holds Microsoft 365 content,
+/// here a knowledge topic marked with its label, skips the member whose machine is personal, as
+/// a plan step's placement does, and goes to the member on a managed machine, its card saying
+/// why, though the other comes first by name and both are granted the label. An attachment
+/// without such content still goes to the personal member. A squad of none but such members
+/// refuses it before anything is sent, naming each.
+#[tokio::test]
+async fn squad_task_with_m365_attachment_skips_personal_member() {
+    use proofkin::device::{DeviceFact, Facts, Management, Source};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let kb = profile.knowledge();
+    let marked = proofkin::knowledge::with_mark("The launch is in May.", &["General".to_owned()]);
+    kb.write("launch", &marked, "").unwrap();
+    kb.write("style", "Write short sentences.", "").unwrap();
+    let boss_key = SecretKey::generate();
+    // The boss counts each member as its own and grants it the label.
+    let entry = |name: &str, id: iroh::EndpointId, boss: bool| TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: boss,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 100,
+        access: Access::ReadOnly,
+        shares: vec!["data".into()],
+        m365: (!boss).then(|| proofkin::M365Grant {
+            labels: vec!["General".into()],
+            tools: false,
+        }),
+        own: !boss,
+        github: None,
+        agents: Vec::new(),
+    };
+    let mut config = AgentConfig::new("boss", boss_key.clone());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut members = Vec::new();
+    for (name, management) in [
+        ("belton-devbox-ai", Management::Personal),
+        ("devbox2", Management::Managed),
+    ] {
+        let key = SecretKey::generate();
+        let mut member = AgentConfig::new(name, key.clone());
+        member.network = Network::Local;
+        member.bind = Some("127.0.0.1:0".parse().unwrap());
+        member.trust.allow(entry("boss", boss_key.public(), true));
+        member.executor = Some(Arc::new(Echo));
+        member.shares = ShareStore::with_data(home.path().join(name));
+        member.device = Facts {
+            device: Some(DeviceFact {
+                management,
+                source: Source::Found,
+            }),
+            devbox: None,
+        };
+        config.trust.allow(entry(name, key.public(), false));
+        members.push(Agent::bind(member).await.unwrap());
+    }
+    let (boss, events) = Agent::bind(config).await.unwrap();
+    for (member, _) in &members {
+        boss.connect(member.addr()).await.unwrap();
+    }
+    wait_until(
+        "the boss knows what its members told of their machines",
+        || {
+            let trust = boss.trusted();
+            boss.peers().len() == 2
+                && trust.management_of("belton-devbox-ai") == Management::Personal
+                && trust.management_of("devbox2") == Management::Managed
+        },
+    )
+    .await;
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        boss.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let page = ChatPage {
+        agent: boss,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    };
+    for (squad, members) in [
+        ("devs", json!(["belton-devbox-ai", "devbox2"])),
+        ("home", json!(["belton-devbox-ai"])),
+    ] {
+        let body = json!({ "name": squad, "members": members });
+        let made = page.call("POST", "/api/squads", Some(body)).await;
+        assert_eq!(made.status, 200, "{}", made.body);
+    }
+    let send = |squad: &str, topic: &str| {
+        json!({
+            "provider": "copilot", "target": format!("#{squad}"),
+            "prompt": "Write the launch notes", "attachments": { "topics": [topic] },
+        })
+    };
+    // Waits until the task `started` is done: where it ran.
+    let ran = async |started: &Value| {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let state = page.call("GET", "/api/state", None).await.json();
+                let done = state["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|task| task["id"] == started["id"] && task["status"] == "done")
+                    .map(|task| task["target"].clone());
+                if let Some(target) = done {
+                    return target;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the task ran")
+    };
+
+    let started = page
+        .call("POST", "/api/tasks", Some(send("devs", "launch")))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    assert_eq!(started["target"], "devbox2", "{started}");
+    assert_eq!(
+        started["progress"]["text"],
+        "on devbox2: belton-devbox-ai skipped: a personal machine; Microsoft 365 content stays \
+         on managed machines",
+        "{started}"
+    );
+    assert_eq!(ran(&started).await, "devbox2");
+
+    // Without Microsoft 365 content, the personal member takes it, first by name.
+    let plain = page
+        .call("POST", "/api/tasks", Some(send("devs", "style")))
+        .await;
+    assert_eq!(plain.status, 200, "{}", plain.body);
+    let plain = plain.json();
+    assert_eq!(plain["target"], "belton-devbox-ai", "{plain}");
+    assert_eq!(ran(&plain).await, "belton-devbox-ai");
+
+    let refused = page
+        .call("POST", "/api/tasks", Some(send("home", "launch")))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "waiting for a member of #home on a managed machine: belton-devbox-ai skipped: a \
+         personal machine; Microsoft 365 content stays on managed machines"
+    );
+    page.agent.shutdown().await;
+    for (member, _) in members {
+        member.shutdown().await;
+    }
+}
+
 /// The connected peers list groups peers by machine, older agents last: each machine shows
 /// its CPU, memory available out of total, disk free, tasks out of its budget (the one its
 /// agents report, or the sum of their slots), checks out of its check slots, and a warning

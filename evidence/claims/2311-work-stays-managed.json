@@ -1,0 +1,63 @@
+{
+  "claims": [
+    {
+      "id": "WORK-STAYS-MANAGED-2311-1",
+      "area": "repository accounts",
+      "claim": "A repository is a work repository when it is connected with a work account: it is on a GitHub host other than github.com (GitHub Enterprise, such as a GHE.com host), on Azure Repos (dev.azure.com or an organization's visualstudio.com), or reached with a GitHub account its owner marks as a work account with `proofkin github work LOGIN [--host H] [--off] --profile P`: the account it is connected to or, connected to none, the profile's own GitHub account. A digital worker goes by its owner's marks, Azure Repos has no account to mark, and every other repository is personal, also once its account is unmarked. When what the owner keeps of the accounts can't be read, every repository counts as a work one (issue #2311).",
+      "tests": [
+        "lib::work_guard::work_repo_from_ghe_host",
+        "lib::work_guard::work_repo_from_azure_repos",
+        "lib::work_guard::work_repo_from_account_marked_work"
+      ]
+    },
+    {
+      "id": "WORK-STAYS-MANAGED-2311-2",
+      "area": "repos",
+      "claim": "A work repository's folder is never cloned on a machine that is personal or not known to be managed, whatever asks for it: the owner's agent asking a member whether it could clone it or to clone it (Connect a repository), also when only the owner's agent knows it is one; a link of it on the machine itself (`proofkin repo link`, `proofkin start`, a digital worker's clone, a new repository); a new repository a peer asks it to link; and `proofkin join`, whose invite says which repositories the boss's accounts make work ones, as the joining profile marks no account of its own. Each refusal names the repository, why it is a work repository and what the machine is, and on a machine not known to be managed the command that says it is managed; nothing is cloned or shared. A managed machine clones it, and a personal one keeps cloning personal repositories with no setting needed (issue #2311).",
+      "tests": [
+        "lib::repo_connect::member::work_folder_not_cloned_on_personal_or_unknown_member",
+        "lib::join::join_refuses_a_work_repo_only_its_inviter_marks"
+      ]
+    },
+    {
+      "id": "WORK-STAYS-MANAGED-2311-3",
+      "area": "connect a repository",
+      "claim": "`proofkin repo connect URL --squad S` leaves each member whose machine isn't company-managed out of a work repository, naming it and why after a line saying why the repository is a work one: a digital worker by what its owner set of this machine, a peer by what its hello last told, and for one not known to be managed what to run there. The members left out are never asked, the managed ones clone it, and a squad of none but such members is refused, naming each (issue #2311).",
+      "tests": [
+        "lib::repo_connect::member::repo_connect_leaves_out_personal_member"
+      ]
+    },
+    {
+      "id": "WORK-STAYS-MANAGED-2311-4",
+      "area": "squads",
+      "claim": "Squad placement skips a member whose machine is personal or not known to be managed for a step in a work repository's folder, and for a task sent by hand to a squad there, judging the folder by the owner's work accounts either way, and the step's card says why (\"belton-devbox-ai skipped: a personal machine; work repositories stay on managed machines\"), placing it on a managed member; for a personal repository's folder it keeps such members as before (issue #2311).",
+      "tests": [
+        "agents::placement_skips_personal_member_for_work_folder",
+        "agents::placement_keeps_personal_member_for_personal_repo",
+        "agents::squad_task_skips_personal_member_for_marked_work_repo"
+      ]
+    },
+    {
+      "id": "WORK-STAYS-MANAGED-2311-5",
+      "area": "plans",
+      "claim": "The plan check refuses a step pinned to a member whose machine is personal or not known to be managed in a folder there that is a work repository's, with or without a fallback squad (`or #squad`), saying why the repository is a work one and what to do; and a squad step once none of its online members that can run it is on a managed machine. A pinned step on a managed member, a personal repository's folder or the data folder passes (issue #2311).",
+      "tests": [
+        "lib::plan::managed::plan_check_refuses_work_step_pinned_to_personal_member"
+      ]
+    },
+    {
+      "id": "WORK-STAYS-MANAGED-2311-6",
+      "area": "work-iq",
+      "claim": "Work IQ and work carrying Microsoft 365 content never go to a member whose machine is personal or not known to be managed: a step with `workiq=`, a step given the results of an `@workiq` step, a step that reads Microsoft 365 through its folder's Work IQ server (`mcp=workiq`), a sign-off of such results and work holding Microsoft 365 labels. Squad placement skips such members for it, for a plan's step and for a task sent by hand to a squad, also one whose attachments hold such content, the card saying why (\"belton-devbox-ai skipped: a personal machine; Microsoft 365 content stays on managed machines\"); a step pinned to one fails, saying why; and the plan check refuses it when pinned to one, with or without a fallback squad. A member on such a machine serves its own Work IQ to no peer's task, its owner's boss's or one granted `--m365-tools`, refusing it before its model runs. A message's or step's attachment holding Microsoft 365 content is refused before anything is sent to such a peer, even one whose grant covers its labels; sent to a squad, it goes to a member on a managed machine, and is refused while none is online. Personal work still goes to such members (issue #2311).",
+      "tests": [
+        "agents::m365_work_not_sent_to_personal_member",
+        "lib::plan::managed::plan_check_refuses_m365_step_pinned_to_personal_member",
+        "lib::plan::managed::plan_check_refuses_work_iq_step_pinned_to_personal_member",
+        "agents::squad_task_with_work_iq_skips_personal_member",
+        "ui::squad_task_with_m365_attachment_skips_personal_member",
+        "workiq_gateway::a_member_not_on_a_managed_machine_serves_no_work_iq",
+        "lib::attachments::a_peer_gets_no_topic_beyond_its_scope_nor_a_label_beyond_its_grant"
+      ]
+    }
+  ]
+}

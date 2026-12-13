@@ -219,6 +219,24 @@ impl Inner {
                         self.name
                     );
                 }
+                // Microsoft 365 content stays on company-managed machines, as this agent
+                // tells its bosses its machine is (#2311).
+                let management = self.device.management();
+                if let Some(machine) = crate::work_guard::not_managed(management) {
+                    let fix = match management {
+                        crate::device::Management::Unknown => {
+                            "; if it is company-managed, run `proofkin agent device managed` \
+                             there and start its agent again"
+                        }
+                        _ => "",
+                    };
+                    bail!(
+                        "MCP server '{server}' in '{}' is Work IQ, and {} is {machine}: {}{fix}",
+                        share.name,
+                        self.name,
+                        crate::work_guard::M365_STAYS
+                    );
+                }
                 self.workiq_audience(id, &name)?;
             }
             mcp.insert(server.clone(), def.clone());

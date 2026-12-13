@@ -1029,6 +1029,17 @@ pub fn preflight(
                 }
             }
         }
+        // Work stays on company-managed machines (#2311): never pinned to a member whose
+        // machine isn't, for Microsoft 365 content or a work repository's folder there, with a
+        // fallback squad or not.
+        let m365 = step.m365.is_some() || via_workiq;
+        if matches!(step.target, Target::Peer(_)) {
+            for peer in &candidates {
+                if let Some(why) = super::managed::pinned_refusal(step, peer, recipients, m365) {
+                    report(Some(step), true, why);
+                }
+            }
+        }
         if step.approve {
             continue;
         }
@@ -1061,6 +1072,27 @@ pub fn preflight(
             report(Some(step), true, message);
         } else if let Some(note) = pull_request_routing_note(step, &candidates) {
             report(Some(step), false, note);
+        }
+        // Placement skips the members whose machines aren't company-managed for work that stays
+        // on managed machines (#2311): it can't run when that is every member that can run it.
+        if let Target::Squad(name) = &step.target {
+            let kept: Vec<String> = able
+                .iter()
+                .filter_map(|peer| {
+                    let why = super::managed::refusal(step, peer, recipients, m365)?;
+                    Some(format!("{} skipped: {why}", peer.name))
+                })
+                .collect();
+            if !kept.is_empty() && kept.len() == able.len() {
+                report(
+                    Some(step),
+                    true,
+                    format!(
+                        "no online member of #{name} that can run it is on a managed machine: {}",
+                        kept.join("; ")
+                    ),
+                );
+            }
         }
         if let Some(why) = checks_own_work(plan, step, &able, peers, squads, skills) {
             report(Some(step), false, why);
@@ -1491,10 +1523,12 @@ fn checks_own_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::Management;
     use crate::knowledge::with_mark;
     use crate::llm::Access;
     use crate::plan::testing::{
-        any_peer, checked_peers, machine_with, missing_pnpm, rust_toolchain, worktree_peers,
+        any_peer, checked_peers, machine_with, missing_pnpm, rust_toolchain, told_machine,
+        worktree_peers,
     };
     use crate::plan::{NamedIssue, Squad};
     use crate::shares::ShareInfo;
@@ -2914,6 +2948,8 @@ ship after build pr #any:app",
             github: None,
             agents: Vec::new(),
         });
+        // On a managed machine: only its grant can keep Microsoft 365 content from it.
+        told_machine(&mut trust, &peer.id, Management::Managed);
         let mut recipients = Recipients::new(trust, Vec::new());
         recipients.profile = Some("boss".into());
         let errors = |text: &str, recipients: &Recipients| -> Vec<String> {
@@ -3025,6 +3061,8 @@ ship after build pr #any:app",
                 github: None,
                 agents: Vec::new(),
             });
+            // On managed machines: only their grants can keep Microsoft 365 content from them.
+            told_machine(&mut trust, &p.id, Management::Managed);
         }
         let helper = peers[3].id;
         let mut recipients = Recipients::new(trust, vec![helper]);
@@ -3176,6 +3214,8 @@ ship after build pr #any:app",
                 github: None,
                 agents: Vec::new(),
             });
+            // On managed machines: only their grants can keep Microsoft 365 content from them.
+            told_machine(&mut trust, &p.id, Management::Managed);
         }
         let id = |name: &str| peers.iter().find(|p| p.name == name).unwrap().id;
         let recipients = Recipients::new(trust, vec![id("helper")]);
