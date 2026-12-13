@@ -100,6 +100,8 @@ function editCases() {
     "join after core,docs @w1:app apply=core,docs Join them",
   );
   assert.equal(ok(D.disconnect(fan, "docs", "join")), fan.replace("after core,docs @w1:app apply=core,docs", "after core @w1:app apply=core"));
+  // Its list isn't one step: setting what it applies would drop the others, so it is refused.
+  for (const from of ["docs", null]) assert.match(D.setApply(fan, "join", from).error, /join joins the work of core, docs/);
   assert.equal(ok(D.removeStep(fan, "core")), lines("docs @w2:app Change the docs", "join after docs @w1:app apply=docs Join them"));
   assert.equal(ok(D.renameStep(fan, "docs", "guide")),
     fan.replace("docs @w2:app", "guide @w2:app").replace("after core,docs @w1:app apply=core,docs", "after core,guide @w1:app apply=core,guide"));

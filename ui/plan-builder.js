@@ -632,8 +632,17 @@ const planBuilder = (() => {
         mcp.includes(m), (on) => { toggle(s, "mcp", m)(on); changed(true); }))));
       set += mcp.length > 0;
     }
-    const applied = planText.valuesOf(s, "apply")[0] ?? "";
-    if (!s.team && ((folder?.worktrees && s.after.length) || applied)) {
+    const appliedAll = planText.valuesOf(s, "apply");
+    const applied = appliedAll[0] ?? "";
+    if (!s.team && appliedAll.length > 1) {
+      // A fan-in (#2309): one choice would drop the others it joins, so its list, in order, is
+      // shown as it is and changed in the plan's text.
+      const joins = el("input", { type: "text", class: "mono", readonly: true });
+      joins.value = appliedAll.join(", ");
+      items.push(field(`${k}-apply`, "Start from", joins,
+        `A fan-in: it starts from what ${applied} changed and merges the others' work onto it, in this order. Change the list in the plan's text (apply=)`));
+      set += 1;
+    } else if (!s.team && ((folder?.worktrees && s.after.length) || applied)) {
       const apply = el("select", {}, el("option", { value: "", text: "Nothing: start from the folder as it is" }),
         ...s.after.map((d) => el("option", { value: d, text: `What ${d} changed (its commit)` })));
       apply.value = applied;

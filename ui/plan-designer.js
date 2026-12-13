@@ -197,6 +197,9 @@ const planDesigner = (() => {
   /// and so runs after it.
   function setApply(text, id, from) {
     return onStep(text, id, (s, steps) => {
+      // A fan-in's list (#2309) isn't one step: one choice would drop the others it joins.
+      const applied = planText.valuesOf(s, "apply");
+      if (applied.length > 1) return { error: `Step ${id} joins the work of ${applied.join(", ")}: change its apply= in the plan's text.` };
       if (!from) {
         planText.setValues(s, "apply", null);
         return { said: `${id} applies no other step's work` };
@@ -1068,7 +1071,14 @@ const planDesigner = (() => {
         ? `Each is an arrow into ${s.id}: it starts once they are done.${circular.size ? " Steps that run after it aren't listed." : ""}`
         : "No other step it could run after." }),
       html("p", { class: "form-error", role: "alert", "data-error": "after" })));
-    if (planText.takesOption(s, "apply")) {
+    const joins = planText.valuesOf(s, "apply");
+    if (joins.length > 1) {
+      // A fan-in (#2309): its list, in order, as it is; one choice would drop the others.
+      const list = html("input", { type: "text", class: "mono", readonly: true });
+      list.value = joins.join(", ");
+      fields.push(field(d, "apply", "Applies the work of", list,
+        `A fan-in: it starts from ${joins[0]}'s work and merges the others' onto it, in this order. Change the list in the plan's text (apply=)`));
+    } else if (planText.takesOption(s, "apply")) {
       const from = [...new Set([...s.after, ...(applyOf(s) ? [applyOf(s)] : [])])];
       fields.push(selectField(d, "apply", "Applies the work of", [["", "No step: it starts from the folder as it is"], ...from.map((o) => [o, o])],
         applyOf(s) ?? "", (v) => change(d, "apply", setApply(d.opts.getText(), s.id, v || null)),

@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-FAN-IN-VERSIONS-2309",
+      "area": "plans",
+      "claim": "A fan-in counts earlier work as shared, or as there already, only in the version its steps were built on: the boss records what the work each step it sent started from was made on, so a step done in parallel before a sign-off's rework, built on the reworked step's earlier version, is merged whole, and what the rework changed reaches the fan-in's model as conflicts instead of being undone; a reworked step it applies after it is merged too. Work built on the version there is still merged once, and a step sent before the boss started is taken to have started from what the plan says.",
+      "tests": [
+        "lib::plan::fan_in::a_fan_in_shares_only_the_version_of_earlier_work_its_steps_were_built_on"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-DELETES-2309",
+      "area": "plans",
+      "claim": "When a fan-in merges work that deletes a file the work there changed, or changes a file the work there deleted or renamed, which git's three-way merge can't merge, the file is left in its worktree as the side that changed it has it, without markers, and listed with the conflicts; its model's prompt says which side deleted it and where the other's version is, rather than the task failing. A deletion of a file gone already, or a rename both made, is done.",
+      "tests": [
+        "lib::worktree::a_delete_or_rename_that_meets_a_change_is_left_for_the_model_and_one_made_twice_is_done",
+        "lib::evidence::a_fan_ins_prompt_says_which_side_deleted_each_file_left_without_markers"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-START-FROM-2309",
+      "area": "plans",
+      "claim": "In the Builder and the Graph tab, a fan-in's step shows every step it applies, in order, read-only, where a step that applies one shows its Start from choice: the Graph tab refuses to set a fan-in's apply= to one step or none, saying to change it in the plan's text, so a fan-in can't lose the others it joins.",
+      "tests": [
+        "ui::each_graph_edit_rewrites_the_plan_text_and_keeps_its_comments",
+        "ui::the_plan_view_shows_parallel_steps_and_the_fan_in_that_joins_them"
+      ]
+    }
+  ]
+}

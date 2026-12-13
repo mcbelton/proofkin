@@ -1841,19 +1841,63 @@ fn joined_work(first: &str, merged: &[&str]) -> String {
 }
 
 /// The prompt for a task that applies the work of several steps (a fan-in, #2309) whose
-/// merging left conflicts in files `named` (Markdown): it starts from the work of step
-/// `first`, with that of the steps `merged` merged onto it in order; it resolves them first,
-/// then does the task.
-pub fn fan_in_prompt(task: &str, named: &str, first: &str, merged: &[&str]) -> String {
+/// merging left conflicts in files `named` (Markdown; empty if none has markers) and files one
+/// side deleted and the other changed (`deleted`, as [`deleted_note`] says each): it starts
+/// from the work of step `first`, with that of the steps `merged` merged onto it in order; it
+/// resolves them first, then does the task.
+pub fn fan_in_prompt(
+    task: &str,
+    named: &str,
+    first: &str,
+    merged: &[&str],
+    deleted: &[String],
+) -> String {
     let task = task
         .strip_prefix(crate::boundary::DIRECTIVE)
         .unwrap_or(task);
+    let marked = if named.is_empty() {
+        String::new()
+    } else {
+        format!(" These files have conflicts, marked `<<<<<<<`, `=======` and `>>>>>>>`: {named}.")
+    };
+    let deleted = if deleted.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " These files were deleted on one side and changed on the other, with no markers: \
+             {}. Keep or delete each as both sides' intent needs.",
+            deleted.join("; ")
+        )
+    };
     crate::boundary::guard(&format!(
-        "## Merge conflicts in the work this step joins\n\nThis step starts from {}. These \
-         files have conflicts, marked `<<<<<<<`, `=======` and `>>>>>>>`: {named}. Resolve each \
-         first, keeping both sides' intent, then do the task.\n\n---\n{task}",
+        "## Merge conflicts in the work this step joins\n\nThis step starts from {}.{marked}\
+         {deleted} Resolve each first, keeping both sides' intent, then do the task.\n\n---\n\
+         {task}",
         joined_work(first, merged)
     ))
+}
+
+/// What a fan-in's prompt (#2309) says of a file the merge of step `step`'s work left as one
+/// side changed it, the other having deleted or renamed it.
+pub fn deleted_note(step: &str, file: &crate::worktree::Deleted) -> String {
+    let code = |name: &str| crate::worktree::conflicts_named(&[name.to_owned()]);
+    if file.by_merged {
+        format!(
+            "step {} deleted {}, which the work it was merged onto changed: that version is \
+             left there",
+            code(step),
+            code(&file.path)
+        )
+    } else {
+        format!(
+            "the work step {} was merged onto deleted or renamed {}, which step {} changed: its \
+             version is left at {}",
+            code(step),
+            code(&file.path),
+            code(step),
+            code(&file.left)
+        )
+    }
 }
 
 /// What a fan-in's result (#2309) says of the work it started from: the work of step `first`,
@@ -1940,6 +1984,39 @@ pub(crate) fn refused_prompt(task: &str, refused: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2309: a fan-in's prompt says which side deleted each file git couldn't merge
+    /// three ways and where the other's version is, without claiming markers in it; with
+    /// markers too, both are named.
+    #[test]
+    fn a_fan_ins_prompt_says_which_side_deleted_each_file_left_without_markers() {
+        let gone = |by_merged, left: &str| crate::worktree::Deleted {
+            path: "a.txt".into(),
+            left: left.into(),
+            by_merged,
+        };
+        let notes = [
+            deleted_note("docs", &gone(true, "a.txt")),
+            deleted_note("tests", &gone(false, "b.txt")),
+        ];
+        let prompt = fan_in_prompt("Join them", "", "core", &["docs", "tests"], &notes);
+        assert!(!prompt.contains("marked `<<<<<<<`"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "These files were deleted on one side and changed on the other, with no \
+                 markers: step `docs` deleted `a.txt`, which the work it was merged onto \
+                 changed: that version is left there; the work step `tests` was merged onto \
+                 deleted or renamed `a.txt`, which step `tests` changed: its version is left \
+                 at `b.txt`. Keep or delete each as both sides' intent needs. Resolve each first"
+            ),
+            "{prompt}"
+        );
+        let both = fan_in_prompt("Join them", "`c.txt`", "core", &["docs"], &notes[..1]);
+        assert!(
+            both.contains("`<<<<<<<`, `=======` and `>>>>>>>`: `c.txt`. These files were deleted"),
+            "{both}"
+        );
+    }
 
     fn record(key: &SecretKey) -> Evidence {
         let requester = SecretKey::generate().public();

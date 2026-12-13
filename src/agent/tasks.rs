@@ -1402,6 +1402,9 @@ impl Inner {
             .as_ref()
             .filter(|fan_in| !fan_in.merges.is_empty() && task.patch.is_some());
         let mut joined: Vec<String> = Vec::new();
+        // Files one side deleted and the other changed, with no markers: what its model is told.
+        let mut deleted: Vec<String> = Vec::new();
+        let mut left: Vec<String> = Vec::new();
         if let (Some(fan_in), Some(wt)) = (fan_in, &worktree) {
             for work in &fan_in.merges {
                 let merged = wt
@@ -1412,6 +1415,10 @@ impl Inner {
                     if !joined.contains(&path) {
                         joined.push(path);
                     }
+                }
+                for file in &merged.deleted {
+                    deleted.push(crate::evidence::deleted_note(&work.step, file));
+                    left.push(file.left.clone());
                 }
             }
         }
@@ -1606,7 +1613,7 @@ impl Inner {
             conflicts.extend(
                 joined
                     .iter()
-                    .filter(|p| !applied.conflicts.contains(p))
+                    .filter(|p| !applied.conflicts.contains(p) && !left.contains(p))
                     .cloned(),
             );
             crate::evidence::fan_in_prompt(
@@ -1614,6 +1621,7 @@ impl Inner {
                 &crate::worktree::conflicts_named(&conflicts),
                 &fan_in.first,
                 &merged_steps,
+                &deleted,
             )
         } else {
             crate::evidence::merge_prompt(

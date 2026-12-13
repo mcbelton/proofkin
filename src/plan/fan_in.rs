@@ -3,7 +3,7 @@
 //! onto it in the order `apply=` names them. Work they share from an earlier step is merged
 //! once: each goes with the part of it already there, so only what it adds is merged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{Plan, Step, StepState};
 use crate::llm::{FanIn, StepWork};
@@ -69,12 +69,20 @@ fn work_in(plan: &Plan, id: &str) -> Vec<String> {
 /// from, which `base_patch` gives, by `RUN:STEP`), so that only what it adds is merged; one
 /// whose work is there already isn't merged again. Fails with the name of a step it applies
 /// that left no patch.
+///
+/// Work counts as shared, or there already, only in the version that is there: `built_on`
+/// has what each step this run sent started from (see [`BuiltOn`]), so that one built on a
+/// version of a step's work that was done again since (a sign-off's rework, say) is merged
+/// whole, and what changed between them reaches the worker as conflicts rather than being
+/// undone. A step without a record is taken to have started from what the plan says, as its
+/// work now is. Also gives what `step` starts from, for `built_on`.
 pub(super) fn applied_work(
     plan: &Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
     base_patch: impl Fn(&str) -> Option<String>,
-) -> Result<(Option<String>, Option<FanIn>), String> {
+    built_on: &HashMap<String, BuiltOn>,
+) -> Result<(Option<String>, Option<FanIn>, BuiltOn), String> {
     let patch_of = |work: &str| match work.strip_prefix("base=") {
         Some(base) => base_patch(base),
         None => match states.get(work) {
@@ -82,26 +90,56 @@ pub(super) fn applied_work(
             _ => None,
         },
     };
+    // The work in `id`'s patch, each by the version of it that is there.
+    let has = |id: &str| -> BuiltOn {
+        let Some(recorded) = built_on.get(id) else {
+            return work_in(plan, id)
+                .into_iter()
+                .filter_map(|work| patch_of(&work).map(|patch| (work, version(&patch))))
+                .collect();
+        };
+        let mut has = recorded.clone();
+        if let Some(patch) = patch_of(id) {
+            has.insert(id.to_owned(), version(&patch));
+        }
+        has
+    };
     let Some((first, others)) = step.apply.split_first() else {
-        return Ok((None, None));
+        let base = step.base.as_ref().map(|base| format!("base={base}"));
+        let from = base.iter().flat_map(|base| has(base)).collect();
+        return Ok((None, None, from));
     };
     let patch = patch_of(first).ok_or_else(|| first.clone())?;
-    let mut there = work_in(plan, first);
+    let mut there = has(first);
+    // The work the plan says is there: that of a step that left no patch is.
+    let mut planned = work_in(plan, first);
+    // Work there in two versions: neither counts as there.
+    let mut mixed = Vec::new();
     let mut merges = Vec::new();
     for other in others {
-        if there.contains(other) {
+        let Some(theirs) = patch_of(other) else {
+            if planned.contains(other) {
+                continue;
+            }
+            return Err(other.clone());
+        };
+        if there.get(other) == Some(&version(&theirs)) {
             continue;
         }
-        let theirs = patch_of(other).ok_or_else(|| other.clone())?;
-        let made = work_in(plan, other);
-        // Of the earlier work in it that is there already, that of the step with the most.
+        planned.extend(work_in(plan, other));
+        let made = has(other);
+        // Of the earlier work in it that is there already, in the same version as now, that of
+        // the step with the most.
         let mut shared: Option<(usize, String)> = None;
-        for earlier in made.iter().skip(1).filter(|w| there.contains(w)) {
+        for earlier in work_in(plan, other).iter().skip(1) {
+            let Some(made_on) = made.get(earlier).filter(|v| there.get(earlier) == Some(v)) else {
+                continue;
+            };
             let size = work_in(plan, earlier).len();
             if shared.as_ref().is_some_and(|(most, _)| *most >= size) {
                 continue;
             }
-            if let Some(patch) = patch_of(earlier) {
+            if let Some(patch) = patch_of(earlier).filter(|p| version(p) == *made_on) {
                 shared = Some((size, patch));
             }
         }
@@ -110,9 +148,16 @@ pub(super) fn applied_work(
             patch: theirs,
             shared: shared.map(|(_, patch)| patch),
         });
-        for work in made {
-            if !there.contains(&work) {
-                there.push(work);
+        for (work, made_on) in made {
+            match there.get(&work) {
+                Some(v) if *v != made_on => {
+                    there.remove(&work);
+                    mixed.push(work);
+                }
+                None if !mixed.contains(&work) => {
+                    there.insert(work, made_on);
+                }
+                _ => {}
             }
         }
     }
@@ -120,7 +165,19 @@ pub(super) fn applied_work(
         first: first.clone(),
         merges,
     });
-    Ok((Some(patch), fan_in))
+    Ok((Some(patch), fan_in, there))
+}
+
+/// The work a step's patch was made on (see [`applied_work`]): each step's, or earlier run's
+/// (`base=RUN:STEP`), by the [`version`] of its patch then.
+pub(super) type BuiltOn = BTreeMap<String, u64>;
+
+/// Which version of a step's work `patch` is.
+fn version(patch: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    patch.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -180,7 +237,12 @@ mod tests {
         .collect();
         let step = |id: &str| plan.steps.iter().find(|s| s.id == id).unwrap();
         let base = |base: &str| (base == "r1:x").then(|| "X".to_owned());
-        let (patch, fan_in) = applied_work(&plan, step("join"), &states, base).unwrap();
+        // No step has a record: each started from what the plan says.
+        let applied = |id: &str, states: &BTreeMap<String, StepState>| {
+            applied_work(&plan, step(id), states, base, &HashMap::new())
+                .map(|(patch, fan_in, _)| (patch, fan_in))
+        };
+        let (patch, fan_in) = applied("join", &states).unwrap();
         assert_eq!(patch.as_deref(), Some("A+C"));
         let fan_in = fan_in.unwrap();
         assert_eq!(fan_in.first, "c");
@@ -189,28 +251,61 @@ mod tests {
             [work("d", "D", None), work("b", "A+B", Some("A"))]
         );
         // b's work has a's: nothing is left to merge.
-        assert_eq!(
-            applied_work(&plan, step("again"), &states, base),
-            Ok((Some("A+B".into()), None))
-        );
-        let (patch, fan_in) = applied_work(&plan, step("g"), &states, base).unwrap();
+        assert_eq!(applied("again", &states), Ok((Some("A+B".into()), None)));
+        let (patch, fan_in) = applied("g", &states).unwrap();
         assert_eq!(patch.as_deref(), Some("X+E"));
         assert_eq!(fan_in.unwrap().merges, [work("f", "X+F", Some("X"))]);
         // One step, as before: its patch alone.
-        assert_eq!(
-            applied_work(&plan, step("b"), &states, base),
-            Ok((Some("A".into()), None))
-        );
-        assert_eq!(
-            applied_work(&plan, step("a"), &states, base),
-            Ok((None, None))
-        );
+        assert_eq!(applied("b", &states), Ok((Some("A".into()), None)));
+        assert_eq!(applied("a", &states), Ok((None, None)));
         let mut empty = states.clone();
         empty.extend([done("d", None)]);
-        assert_eq!(
-            applied_work(&plan, step("join"), &empty, base),
-            Err("d".to_owned())
-        );
+        assert_eq!(applied("join", &empty), Err("d".to_owned()));
+    }
+
+    /// Issue #2309: after a sign-off's rework, a step done in parallel keeps work built on
+    /// the step's earlier version. A fan-in merges it whole, rather than as what it adds to the
+    /// version there now, which would undo the rework without a conflict; and the reworked step
+    /// it applies after it isn't taken as there already. Work built on the version there is
+    /// still shared.
+    #[test]
+    fn a_fan_in_shares_only_the_version_of_earlier_work_its_steps_were_built_on() {
+        let plan = Plan::parse(
+            "core @w1:app Write the export\n\
+             docs after core @w1:app apply=core Document its API\n\
+             tests after core @w1:app apply=core Test it\n\
+             ok after core approve @me Is the export right?\n\
+             join after core,docs,ok @w1:app apply=core,docs Join them\n\
+             back after core,docs,ok @w1:app apply=docs,core Join them the other way\n\
+             both after docs,tests @w1:app apply=docs,tests Join the two",
+        )
+        .unwrap();
+        let step = |id: &str| plan.steps.iter().find(|s| s.id == id).unwrap();
+        let no_base = |_: &str| None;
+        let mut states: BTreeMap<String, StepState> = [done("core", Some("V1"))].into();
+        let mut built_on = HashMap::new();
+        for id in ["core", "docs", "tests"] {
+            let (_, _, from) = applied_work(&plan, step(id), &states, no_base, &built_on).unwrap();
+            built_on.insert(id.to_owned(), from);
+        }
+        states.extend([done("docs", Some("V1+D")), done("tests", Some("V1+T"))]);
+        let (_, fan_in, _) =
+            applied_work(&plan, step("both"), &states, no_base, &built_on).unwrap();
+        assert_eq!(fan_in.unwrap().merges, [work("tests", "V1+T", Some("V1"))]);
+        // The approver asks for changes: core is done again; docs keeps its work.
+        states.extend([done("core", Some("V2"))]);
+        let (patch, fan_in, _) =
+            applied_work(&plan, step("join"), &states, no_base, &built_on).unwrap();
+        assert_eq!(patch.as_deref(), Some("V2"));
+        assert_eq!(fan_in.unwrap().merges, [work("docs", "V1+D", None)]);
+        let (patch, fan_in, _) =
+            applied_work(&plan, step("back"), &states, no_base, &built_on).unwrap();
+        assert_eq!(patch.as_deref(), Some("V1+D"));
+        assert_eq!(fan_in.unwrap().merges, [work("core", "V2", None)]);
+        // Without a record, as before: what the plan says.
+        let (_, fan_in, _) =
+            applied_work(&plan, step("join"), &states, no_base, &HashMap::new()).unwrap();
+        assert_eq!(fan_in.unwrap().merges, [work("docs", "V1+D", Some("V2"))]);
     }
 
     /// `apply=` reads as it was saved before fan-ins, a step's name or null, and as a list;

@@ -1536,6 +1536,11 @@ async function fanInCases() {
   };
   await fire(tab("Builder"), "click");
   await settle();
+  // Its Start from shows the fan-in's list, in order, read-only: one choice would drop the others.
+  const startFrom = $("#plan-builder").querySelector('[data-key="s2-apply"]');
+  assert.equal(startFrom.localName, "input");
+  assert.equal(startFrom.value, "core, docs");
+  assert.ok(startFrom.hasAttribute("readonly"));
   const waits = $("#plan-builder").querySelector('[data-key="s2-after-docs"]');
   assert.equal(waits.checked, true);
   waits.checked = false;

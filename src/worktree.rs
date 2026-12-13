@@ -116,11 +116,26 @@ impl Handover {
 
 /// How [`Worktree::apply`] applied a patch: as it was, or, when the repository had moved on
 /// since its work was made, merged onto the worktree's commit, with the files that didn't
-/// merge cleanly (they have conflict markers).
+/// merge cleanly (they have conflict markers, but for those in `deleted`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
     pub merged: bool,
     pub conflicts: Vec<String>,
+    /// Of those, the files a merge of another step's work ([`Worktree::merge_work`]) found
+    /// deleted on one side and changed on the other: they have no markers.
+    pub deleted: Vec<Deleted>,
+}
+
+/// A file one side of a fan-in's merge (see [`Worktree::merge_work`]) deleted, or renamed, and
+/// the other changed: the changed version is left in the worktree, for the model to resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deleted {
+    /// The file as it was before either changed it.
+    pub path: String,
+    /// Where the changed version is left: `path`, or where the merged work renamed it to.
+    pub left: String,
+    /// The work merged deleted it, and the work there changed it; else the other way round.
+    pub by_merged: bool,
 }
 
 pub(crate) enum BaseMove {
@@ -673,6 +688,98 @@ fn numstat_paths(listing: &str) -> Vec<String> {
         }
     }
     paths
+}
+
+/// One file's part of a patch: its text, from its `diff --git` line, the paths it changes from
+/// and to (they differ in a rename), and what it does to the file.
+struct FilePart<'a> {
+    text: &'a str,
+    old: String,
+    new: String,
+    created: bool,
+    deleted: bool,
+    /// The version of the file its work was made on, and its mode (its `index` line).
+    old_blob: Option<String>,
+    mode: Option<String>,
+}
+
+/// How a part of a patch merged onto work in a worktree meets it (see
+/// [`Worktree::merge_work`]).
+enum Overlap {
+    /// Not in a way git can't merge.
+    None,
+    /// What it does is done there already: it deletes a file that is gone, or renames one as
+    /// the work there did.
+    Done,
+    /// It deletes a file the work there changed.
+    DeletedHere,
+    /// It changes a file the work there deleted or renamed.
+    GoneThere,
+}
+
+/// `patch`'s parts, one per file, `listing` its `git apply --numstat -z` output (which names
+/// the file each leaves); none if they can't be told apart.
+fn file_parts<'a>(patch: &'a str, listing: &str) -> Option<Vec<FilePart<'a>>> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    let paths = numstat_paths(listing);
+    if starts.first() != Some(&0) || starts.len() != paths.len() {
+        return None;
+    }
+    starts.push(patch.len());
+    let mut parts = Vec::new();
+    for (range, path) in starts.windows(2).zip(paths) {
+        let text = &patch[range[0]..range[1]];
+        let mut part = FilePart {
+            text,
+            old: path.clone(),
+            new: path,
+            created: false,
+            deleted: false,
+            old_blob: None,
+            mode: None,
+        };
+        for line in text.lines().skip(1) {
+            if ["@@", "--- ", "GIT binary patch", "Binary files "]
+                .iter()
+                .any(|start| line.starts_with(start))
+            {
+                break;
+            }
+            if line.starts_with("new file mode ") || line.starts_with("copy from ") {
+                part.created = true;
+            } else if let Some(old) = line.strip_prefix("rename from ") {
+                // A quoted path is left to git.
+                if old.starts_with('"') {
+                    return None;
+                }
+                part.old = old.to_owned();
+            } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
+                part.deleted = true;
+                part.mode = Some(mode.trim().to_owned());
+            } else if let Some(mode) = line.strip_prefix("old mode ") {
+                part.mode = Some(mode.trim().to_owned());
+            } else if let Some(index) = line.strip_prefix("index ") {
+                let mut fields = index.split_whitespace();
+                part.old_blob = fields
+                    .next()
+                    .and_then(|ids| ids.split("..").next())
+                    .filter(|id| id.bytes().any(|b| b != b'0'))
+                    .map(str::to_owned);
+                if let Some(mode) = fields.next() {
+                    part.mode = Some(mode.to_owned());
+                }
+            }
+        }
+        parts.push(part);
+    }
+    Some(parts)
 }
 
 /// The files and lines `git diff --check` output `report` says have conflict markers.
@@ -1571,6 +1678,12 @@ impl Worktree {
     /// step's both build on), both made from the worktree's commit: only what `patch` adds to
     /// it is merged, from the files as `shared` leaves them, so that work isn't merged twice.
     /// When either doesn't apply to that commit as it is, all of `patch` is merged.
+    ///
+    /// Git merges neither a deletion of a file the work there changed, nor a change to a file
+    /// it deleted or renamed, three ways: each such file is left in the worktree as the side that
+    /// changed it has it (the work merged: made from the version its work was made on) and listed
+    /// in [`Applied::deleted`] and with the conflicts, for the model. A deletion of a file that
+    /// is gone already, or a rename both made, is done.
     pub async fn merge_work(
         &self,
         patch: &str,
@@ -1584,7 +1697,133 @@ impl Worktree {
         if own.trim().is_empty() {
             return Ok(Applied::default());
         }
-        self.apply_with(&own, changes, true).await
+        let file = self.path.with_extension("joined.patch");
+        std::fs::write(&file, &own)?;
+        let listing = self.refusals(&own, &file.to_string_lossy(), changes).await;
+        let _ = std::fs::remove_file(&file);
+        let Some(parts) = file_parts(&own, &listing?) else {
+            return self.apply_with(&own, changes, true).await;
+        };
+        let mut rest = String::new();
+        let mut deleted = Vec::new();
+        let mut theirs = Vec::new();
+        for part in &parts {
+            match self.overlap(part).await? {
+                Overlap::None => rest.push_str(part.text),
+                Overlap::Done => {}
+                Overlap::DeletedHere => deleted.push(Deleted {
+                    path: part.old.clone(),
+                    left: part.old.clone(),
+                    by_merged: true,
+                }),
+                Overlap::GoneThere => {
+                    deleted.push(Deleted {
+                        path: part.old.clone(),
+                        left: part.new.clone(),
+                        by_merged: false,
+                    });
+                    theirs.push(part);
+                }
+            }
+        }
+        // Made before anything changes, so that nothing does if they can't be.
+        let versions = self.versions_of(&theirs).await?;
+        let mut applied = if rest.trim().is_empty() {
+            Applied::default()
+        } else {
+            self.apply_with(&rest, changes, true).await?
+        };
+        if let Some(index) = versions {
+            let mut args = vec!["checkout-index", "-f", "--"];
+            args.extend(theirs.iter().map(|part| part.new.as_str()));
+            index.git(&args).await?;
+        }
+        for file in deleted {
+            applied.merged = true;
+            if !applied.conflicts.contains(&file.left) {
+                applied.conflicts.push(file.left.clone());
+            }
+            applied.deleted.push(file);
+        }
+        Ok(applied)
+    }
+
+    /// How `part` of a patch merged onto the work in the worktree meets it: whether it deletes a
+    /// file that work changed, or changes one it no longer has, which git can't merge.
+    async fn overlap(&self, part: &FilePart<'_>) -> Result<Overlap> {
+        if part.created {
+            return Ok(Overlap::None);
+        }
+        let has = |path: &str| std::fs::symlink_metadata(self.path.join(path)).is_ok();
+        if part.deleted {
+            if !has(&part.old) {
+                return Ok(Overlap::Done);
+            }
+            let Some(blob) = &part.old_blob else {
+                return Ok(Overlap::None);
+            };
+            let now = git(&self.path, &self.hooks, &["hash-object", "--", &part.old]).await?;
+            return Ok(if now.trim().starts_with(blob.as_str()) {
+                Overlap::None
+            } else {
+                Overlap::DeletedHere
+            });
+        }
+        if has(&part.old) {
+            return Ok(Overlap::None);
+        }
+        Ok(match (&part.old_blob, has(&part.new)) {
+            // A rename that changes nothing in the file, made there too.
+            (None, true) if part.old != part.new => Overlap::Done,
+            (Some(_), false) => Overlap::GoneThere,
+            _ => Overlap::None,
+        })
+    }
+
+    /// The versions of the files `parts` change, as they leave them, made from the versions
+    /// their work was made on, in an index of their own; none without parts. Fails when the
+    /// repository lacks one of those versions.
+    async fn versions_of(&self, parts: &[&FilePart<'_>]) -> Result<Option<IndexCopy<'_>>> {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let index = IndexCopy {
+            worktree: self,
+            path: std::path::absolute(self.path.with_extension("theirs.index"))?,
+        };
+        index.git(&["read-tree", "--empty"]).await?;
+        let mut patch = String::new();
+        for part in parts {
+            let blob = part.old_blob.as_deref().unwrap_or_default();
+            let made_on = format!("{blob}^{{blob}}");
+            let blob = git(
+                &self.path,
+                &self.hooks,
+                &["rev-parse", "--verify", "-q", &made_on],
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "merging {}: the version its work was made on isn't in this repository",
+                    part.old
+                )
+            })?;
+            let mode = part.mode.as_deref().unwrap_or("100644");
+            let entry = format!("{mode},{},{}", blob.trim(), part.old);
+            index
+                .git(&["update-index", "--add", "--cacheinfo", &entry])
+                .await?;
+            patch.push_str(part.text);
+        }
+        let file = self.path.with_extension("theirs.patch");
+        std::fs::write(&file, &patch)?;
+        let file_arg = file.to_string_lossy().into_owned();
+        let made = index
+            .git(&["apply", "--cached", "--whitespace=nowarn", &file_arg])
+            .await;
+        let _ = std::fs::remove_file(&file);
+        made.context("making the merged work's version of a file the work there no longer has")?;
+        Ok(Some(index))
     }
 
     /// What `patch` adds to `shared`, both made from the worktree's commit, as a patch from
@@ -1642,29 +1881,11 @@ impl Worktree {
         changes: &[String],
         over_work: bool,
     ) -> Result<Applied> {
-        if patch.lines().any(|l| {
-            let l = l.trim_end();
-            (l.starts_with("new file mode ") || l.starts_with("new mode ")) && l.ends_with("120000")
-        }) {
-            bail!("the patch creates a symbolic link, which tasks may not do");
-        }
         let file = self.path.with_extension("incoming.patch");
         std::fs::write(&file, patch)?;
         let file_arg = file.to_string_lossy().into_owned();
         let result = async {
-            let listing = git(
-                &self.path,
-                &self.hooks,
-                &["apply", "--numstat", "-z", &file_arg],
-            )
-            .await
-            .context("reading the patch from the earlier step")?;
-            let workspace = Workspace::new(&self.path)?.with_changes(changes);
-            for path in numstat_paths(&listing) {
-                if let Some(reason) = workspace.check_write(&path) {
-                    bail!("the patch may not change {path}: {reason}");
-                }
-            }
+            self.refusals(patch, &file_arg, changes).await?;
             if git(
                 &self.path,
                 &self.hooks,
@@ -1682,6 +1903,32 @@ impl Worktree {
         .await;
         let _ = std::fs::remove_file(&file);
         result
+    }
+
+    /// Fails if `patch` (in file `file_arg`) would create a symlink or write a file a task's
+    /// model may not write (see [`Worktree::apply_for_step`]); else its `git apply --numstat
+    /// -z` listing.
+    async fn refusals(&self, patch: &str, file_arg: &str, changes: &[String]) -> Result<String> {
+        if patch.lines().any(|l| {
+            let l = l.trim_end();
+            (l.starts_with("new file mode ") || l.starts_with("new mode ")) && l.ends_with("120000")
+        }) {
+            bail!("the patch creates a symbolic link, which tasks may not do");
+        }
+        let listing = git(
+            &self.path,
+            &self.hooks,
+            &["apply", "--numstat", "-z", file_arg],
+        )
+        .await
+        .context("reading the patch from the earlier step")?;
+        let workspace = Workspace::new(&self.path)?.with_changes(changes);
+        for path in numstat_paths(&listing) {
+            if let Some(reason) = workspace.check_write(&path) {
+                bail!("the patch may not change {path}: {reason}");
+            }
+        }
+        Ok(listing)
     }
 
     /// Merges `patch` (in file `file_arg`), which doesn't apply as it is, onto the worktree's
@@ -1727,6 +1974,7 @@ impl Worktree {
         Ok(Applied {
             merged: true,
             conflicts,
+            deleted: Vec::new(),
         })
     }
 
@@ -3002,6 +3250,24 @@ pub(crate) mod tests {
         base: &str,
         works: &[&str],
     ) -> (tempfile::TempDir, tempfile::TempDir, Vec<String>) {
+        let works = works
+            .iter()
+            .map(|work| {
+                let work = work.to_string();
+                Box::new(move |wt: &Path| std::fs::write(wt.join("a.txt"), &work).unwrap()) as Work
+            })
+            .collect();
+        works_by(base, works).await
+    }
+
+    /// A change a task makes to its worktree's files.
+    type Work = Box<dyn Fn(&Path)>;
+
+    /// As [`works_on`], each task changing its worktree's files as one of `works` does.
+    async fn works_by(
+        base: &str,
+        works: Vec<Work>,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Vec<String>) {
         let repo = repo().await;
         let root = tempfile::tempdir().unwrap();
         let hooks = repo.path().join("hooks");
@@ -3013,7 +3279,7 @@ pub(crate) mod tests {
             let wt = Worktree::create(repo.path(), root.path(), &branch)
                 .await
                 .unwrap();
-            std::fs::write(wt.path.join("a.txt"), work).unwrap();
+            work(&wt.path);
             let (_, patch) = wt.commit(&format!("task {i}")).await.unwrap();
             patches.push(patch.unwrap());
         }
@@ -3069,6 +3335,84 @@ pub(crate) mod tests {
         again.apply(first).await.unwrap();
         let merged = again.merge_work(other, None, &[]).await.unwrap();
         assert_eq!(merged.conflicts, ["a.txt"]);
+    }
+
+    /// Issue #2309: git merges neither a deletion of a file changed there nor a change to a file
+    /// gone there three ways. A fan-in's merge leaves such a file as the side that changed it
+    /// has it, without markers, lists it with the conflicts and says which side deleted it; a
+    /// deletion of a file gone already is done, and so is a rename both made. A rename merged
+    /// onto a change git merges by itself. The worktree's own index stays as it is.
+    #[tokio::test]
+    async fn a_delete_or_rename_that_meets_a_change_is_left_for_the_model_and_one_made_twice_is_done()
+     {
+        const CHANGED: &str = "1\nTWO\n3\n";
+        let (repo, root, patches) = works_by(
+            "1\n2\n3\n",
+            vec![
+                Box::new(|wt| std::fs::remove_file(wt.join("a.txt")).unwrap()),
+                Box::new(|wt| std::fs::write(wt.join("a.txt"), CHANGED).unwrap()),
+                Box::new(|wt| std::fs::rename(wt.join("a.txt"), wt.join("b.txt")).unwrap()),
+            ],
+        )
+        .await;
+        let [delete, change, rename] = &patches[..] else {
+            panic!("{patches:?}");
+        };
+        let fan_in = |n: u32| {
+            let branch = format!("p2p/boss/fan-{n}");
+            let (repo, root) = (repo.path().to_owned(), root.path().to_owned());
+            async move { Worktree::create(&repo, &root, &branch).await.unwrap() }
+        };
+        let read = |wt: &Worktree, path: &str| std::fs::read_to_string(wt.path.join(path)).ok();
+        let left = |by_merged| {
+            let (path, left) = ("a.txt".to_owned(), "a.txt".to_owned());
+            vec![Deleted {
+                path,
+                left,
+                by_merged,
+            }]
+        };
+        // The work merged deletes a file the first changed: that version stays.
+        let wt = fan_in(1).await;
+        wt.apply(change).await.unwrap();
+        let merged = wt.merge_work(delete, None, &[]).await.unwrap();
+        let expected = Applied {
+            merged: true,
+            conflicts: vec!["a.txt".into()],
+            deleted: left(true),
+        };
+        assert_eq!(merged, expected);
+        assert_eq!(read(&wt, "a.txt").as_deref(), Some(CHANGED));
+        assert_eq!(staged(&wt).await, "");
+        // The first deleted, or renamed, a file the work merged changes: its version is left.
+        for (n, first) in [(2, delete), (3, rename)] {
+            let wt = fan_in(n).await;
+            wt.apply(first).await.unwrap();
+            let merged = wt.merge_work(change, None, &[]).await.unwrap();
+            assert_eq!(
+                (merged.conflicts, merged.deleted),
+                (vec!["a.txt".into()], left(false))
+            );
+            assert_eq!(read(&wt, "a.txt").as_deref(), Some(CHANGED));
+            assert_eq!(staged(&wt).await, "");
+        }
+        // Deleted, or renamed, on both sides: done.
+        for (n, work) in [(4, delete), (5, rename)] {
+            let wt = fan_in(n).await;
+            wt.apply(work).await.unwrap();
+            assert_eq!(
+                wt.merge_work(work, None, &[]).await.unwrap(),
+                Applied::default()
+            );
+            assert_eq!(read(&wt, "a.txt"), None);
+        }
+        let wt = fan_in(6).await;
+        wt.apply(change).await.unwrap();
+        assert_eq!(
+            wt.merge_work(rename, None, &[]).await.unwrap(),
+            Applied::default()
+        );
+        assert_eq!(read(&wt, "b.txt").as_deref(), Some(CHANGED));
     }
 
     /// Issue #2309: when the other step's work changed the lines the first's did, merging it

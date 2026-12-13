@@ -1230,6 +1230,9 @@ pub(crate) async fn run_plan_reporting(
     let mut holder_waits = Box::new(HolderWaits::new(agent.branch_holds(ctx.plan)));
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: Box<HashMap<String, String>> = Box::default();
+    // What the work each step this run sent started from was made on (#2309): a fan-in merges
+    // only work made on the versions there.
+    let mut built_on: Box<HashMap<String, fan_in::BuiltOn>> = Box::default();
     // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
     let control_run = ctx.run_id.clone().or_else(|| {
         plan.steps
@@ -2554,10 +2557,12 @@ pub(crate) async fn run_plan_reporting(
                     let runs_dir = ctx.recipients.runs_dir.as_deref();
                     let earlier_run =
                         |base: &str| runs_dir.and_then(|dir| base_patch(dir, base).ok());
-                    match fan_in::applied_work(plan, step, &states, earlier_run) {
-                        Ok((patch, fan_in)) => {
+                    let mut started_from = None;
+                    match fan_in::applied_work(plan, step, &states, earlier_run, &built_on) {
+                        Ok((patch, fan_in, from)) => {
                             task.patch = patch;
                             task.fan_in = fan_in;
+                            started_from = Some(from);
                         }
                         Err(missing) if kept_work.is_none() => {
                             let state = fail(format!(
@@ -2593,6 +2598,7 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(rework) = rework {
                         if rework.patch.is_some() {
                             task.fan_in = None;
+                            started_from = None;
                         }
                         task.patch = rework.patch.clone().or(task.patch.take());
                         task.prompt = format!("{}\n\n{}", task.prompt, rework_text(rework));
@@ -2606,6 +2612,7 @@ pub(crate) async fn run_plan_reporting(
                         task.patch = Some(patch);
                         task.fan_in = None;
                         task.kept_work = true;
+                        started_from = None;
                         again = Some(card);
                     }
                     let route = routes.get(&step.id);
@@ -2621,8 +2628,14 @@ pub(crate) async fn run_plan_reporting(
                         // Its diff includes any earlier work applied to the stopped task.
                         if kept.patch.is_some() {
                             task.fan_in = None;
+                            started_from = None;
                         }
                         task.patch = kept.patch.clone().or(task.patch.take());
+                    }
+                    // Work it goes on with from an earlier task keeps what that one's started
+                    // from.
+                    if let Some(from) = started_from {
+                        built_on.insert(step.id.clone(), from);
                     }
                     if rework.is_some() || handoff.is_some() || !attached.is_empty() {
                         let guarded = crate::boundary::guard(&task.prompt);
