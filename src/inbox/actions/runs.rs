@@ -393,6 +393,28 @@ pub struct Runs {
     /// Each handler's calls on its last day, by the kind it handles.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub used: BTreeMap<String, Used>,
+    /// The requests a handler's built-in couldn't read on their triage, which wait before they
+    /// are due again (see [`Unread`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Unread>,
+}
+
+/// A request a handler's built-in couldn't read (see [`super::builtin::BuiltIn::gather`]) on a
+/// triage, as it failed the last time: the handler goes on with its other requests, and this
+/// one waits before it is due again, longer each time in a row (see
+/// [`super::engine::due`]). A run on the request ends its wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    /// The handler, by the kind it handles.
+    pub handler: String,
+    pub request: String,
+    /// The revision of the request, and when it was triaged, that it couldn't be read on.
+    pub revision: u32,
+    pub triaged: u64,
+    /// When it last couldn't, in seconds since the Unix epoch.
+    pub at: u64,
+    /// How many times in a row it couldn't.
+    pub times: u32,
 }
 
 impl Runs {
@@ -434,6 +456,51 @@ impl Runs {
         })
     }
 
+    /// How the built-in of the handler of the kind `handler` last couldn't read the revision
+    /// `revision` of request `request`, triaged at `triaged`, if it couldn't since a run on it
+    /// (see [`Unread`]).
+    pub fn unread_of(
+        &self,
+        handler: &str,
+        request: &str,
+        revision: u32,
+        triaged: u64,
+    ) -> Option<&Unread> {
+        self.unread.iter().find(|unread| {
+            unread.handler.eq_ignore_ascii_case(handler)
+                && unread.request == request
+                && unread.revision == revision
+                && unread.triaged == triaged
+        })
+    }
+
+    /// Notes at `at` that the built-in of the handler of the kind `handler` couldn't read the
+    /// revision `revision` of request `request`, triaged at `triaged`: once more in a row, on
+    /// the same triage, or for the first time.
+    pub fn note_unread(
+        &mut self,
+        handler: &str,
+        request: &str,
+        revision: u32,
+        triaged: u64,
+        at: u64,
+    ) {
+        let times = self
+            .unread_of(handler, request, revision, triaged)
+            .map_or(0, |unread| unread.times);
+        self.unread.retain(|unread| {
+            !(unread.handler.eq_ignore_ascii_case(handler) && unread.request == request)
+        });
+        self.unread.push(Unread {
+            handler: handler.to_owned(),
+            request: request.to_owned(),
+            revision,
+            triaged,
+            at,
+            times: times.saturating_add(1),
+        });
+    }
+
     /// The runs on request `id`, newest first.
     pub fn of_request(&self, id: &str) -> Vec<&Run> {
         let mut runs: Vec<&Run> = self.runs.iter().filter(|run| run.request == id).collect();
@@ -473,9 +540,16 @@ impl Runs {
     }
 
     /// Keeps `run`, with a new ID, its texts' secrets redacted, those it would post on a pull
-    /// request's lines too (see [`redacted_at`]), and each cut; returns its ID.
+    /// request's lines too (see [`redacted_at`]), and each cut; returns its ID. A run on a
+    /// triage ends its request's wait for its handler (see [`Unread`]).
     pub fn record(&mut self, run: Run) -> String {
         let id = self.new_id();
+        if run.follow.is_none() {
+            self.unread.retain(|unread| {
+                !(unread.handler.eq_ignore_ascii_case(&run.handler)
+                    && unread.request == run.request)
+            });
+        }
         let notes = |notes: Vec<String>| -> Vec<String> {
             notes
                 .iter()
@@ -510,11 +584,14 @@ impl Runs {
     }
 
     /// Removes at `now` each run made longer ago than the retention period of
-    /// `retention_secs`. Returns how many it removed.
+    /// `retention_secs`, and each request's wait noted longer ago. Returns how many runs it
+    /// removed.
     pub fn prune(&mut self, now: u64, retention_secs: u64) -> usize {
         let before = self.runs.len();
         self.runs
             .retain(|run| now.saturating_sub(run.at) <= retention_secs);
+        self.unread
+            .retain(|unread| now.saturating_sub(unread.at) <= retention_secs);
         before - self.runs.len()
     }
 

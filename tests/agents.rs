@@ -2177,6 +2177,779 @@ async fn the_boss_keeps_the_operating_system_each_peers_hello_tells() {
     assert_eq!(boss.trusted().os_of("worker"), Some(std::env::consts::OS));
 }
 
+/// A member's hello tells its bosses whether its machine is company-managed, and whether it
+/// found that out or its owner set it (#2311): the boss keeps it with the member, live and in
+/// its saved allowlist, also while the member is offline.
+#[tokio::test]
+async fn hello_tells_boss_device_managed() {
+    use proofkin::device::{DeviceFact, Facts, Management, Source};
+
+    let home = tempfile::tempdir().unwrap();
+    let saved = Profile::open_in(home.path(), "boss").unwrap();
+    let mut worker = Node::new("worker");
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    saved
+        .update_trust(|trust| {
+            trust.peers.clone_from(&boss.trust.peers);
+            Ok(())
+        })
+        .unwrap();
+    let managed = DeviceFact {
+        management: Management::Managed,
+        source: Source::Found,
+    };
+    let (worker, _we) = worker
+        .start_with(|config| {
+            config.device = Facts {
+                device: Some(managed),
+                devbox: None,
+            }
+        })
+        .await;
+    let (boss, _be) = boss
+        .start_with(|config| config.key_profile = Some(saved.clone()))
+        .await;
+    boss.connect(worker.addr()).await.unwrap();
+    let told = |trust: &TrustStore| trust.device_facts("worker").and_then(|f| f.device);
+    let kept = || saved.trust().ok().and_then(|trust| told(&trust));
+    timeout(wait(), async {
+        while told(&boss.trusted()) != Some(managed) || kept() != Some(managed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss keeps what the worker's hello told, live and saved");
+    worker.shutdown().await;
+    wait_for_peers(&boss, 0).await;
+    assert_eq!(boss.trusted().management_of("worker"), Management::Managed);
+    assert_eq!(kept(), Some(managed));
+}
+
+/// A hello from an older peer, which tells nothing of its machine, leaves the member unknown and
+/// with no Dev Box (#2311, #886): what a newer release of it told before goes, and the boss takes
+/// its connection as before.
+#[tokio::test]
+async fn old_hello_leaves_member_unknown() {
+    use proofkin::device::{DevBox, DevBoxFact, DeviceFact, Facts, Management, Source};
+
+    let key = SecretKey::generate();
+    let mut boss = Node::new("boss");
+    boss.trust.allow(TrustedPeer {
+        name: "member".into(),
+        id: key.public(),
+        addrs: BTreeSet::new(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    // What a newer release of the member told before.
+    assert!(boss.trust.remember_device(
+        &key.public(),
+        Facts {
+            device: Some(DeviceFact {
+                management: Management::Managed,
+                source: Source::Found,
+            }),
+            devbox: Some(DevBoxFact {
+                devbox: DevBox::new("contoso-dc", "proofkin", "member-box-1").unwrap(),
+                source: Source::Set,
+            }),
+        },
+    ));
+    let (boss, _be) = boss.start().await;
+    assert_eq!(boss.trusted().management_of("member"), Management::Managed);
+
+    let member = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(key)
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let (_conn, _send, _recv) = timeout(wait(), async {
+        let conn = member
+            .connect(boss.addr(), proofkin::protocol::ALPN)
+            .await
+            .unwrap();
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        // An older peer's hello: nothing of its machine.
+        let hello = serde_json::json!({
+            "type": "hello", "name": "member", "addr": member.addr(), "os": "windows",
+        });
+        send.write_all(hello.to_string().as_bytes()).await.unwrap();
+        send.write_all(b"\n").await.unwrap();
+        (conn, send, recv)
+    })
+    .await
+    .expect("the member said hello");
+    wait_for_peers(&boss, 1).await;
+    let trust = boss.trusted();
+    assert_eq!(trust.management_of("member"), Management::Unknown);
+    assert_eq!(trust.devbox_of("member"), None);
+    assert_eq!(trust.device_facts("member"), None);
+    assert_eq!(trust.os_of("member"), Some("windows"));
+    member.close().await;
+}
+
+/// A member's hello tells its own bosses the Microsoft Dev Box its machine is, as its owner set
+/// it (#886), and the boss keeps it with the member while it is offline. Another person's boss,
+/// which doesn't get the machine's readings, learns whether the machine is managed, but not its
+/// Dev Box.
+#[tokio::test]
+async fn hello_tells_boss_member_devbox() {
+    use proofkin::device::{DevBox, DevBoxFact, DeviceFact, Facts, Management, Source};
+
+    let mut worker = Node::new("worker");
+    let mut boss = Node::new("boss");
+    let mut carol = Node::new("carol");
+    mutual(&mut worker, &mut boss);
+    mutual(&mut worker, &mut carol);
+    worker.trust.set_other_person(carol.id(), true);
+    let devbox = DevBoxFact {
+        devbox: DevBox::new("contoso-dc", "proofkin", "worker-box-1").unwrap(),
+        source: Source::Set,
+    };
+    let personal = DeviceFact {
+        management: Management::Personal,
+        source: Source::Set,
+    };
+    let facts = Facts {
+        device: Some(personal),
+        devbox: Some(devbox.clone()),
+    };
+    let (worker, _we) = worker.start_with(|config| config.device = facts).await;
+    let (boss, _be) = boss.start().await;
+    let (carol, _ce) = carol.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    carol.connect(worker.addr()).await.unwrap();
+    let told = |agent: &Agent| agent.trusted().device_facts("worker").cloned();
+    timeout(wait(), async {
+        while told(&boss).and_then(|f| f.devbox) != Some(devbox.clone())
+            || told(&carol).and_then(|f| f.device) != Some(personal)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both bosses keep what the worker's hello told them");
+    assert_eq!(told(&boss).unwrap().device, Some(personal));
+    assert_eq!(told(&carol).unwrap().devbox, None, "another person's boss");
+    worker.shutdown().await;
+    wait_for_peers(&boss, 0).await;
+    assert_eq!(boss.trusted().devbox_of("worker"), Some(&devbox.devbox));
+}
+
+/// Runs the program as the agent of `home`'s profile `name`, on this machine only, and gives it
+/// with the address its ticket says.
+async fn start_profile_agent(
+    home: &std::path::Path,
+    name: &str,
+) -> (tokio::process::Child, iroh::EndpointAddr) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut agent = join_command(
+        home,
+        &[
+            "--name",
+            name,
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut lines = BufReader::new(agent.stdout.take().unwrap()).lines();
+    let ticket = timeout(wait(), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(ticket) = line.strip_prefix("ticket: ") {
+                return proofkin::Ticket::parse(ticket).unwrap();
+            }
+        }
+        panic!("{name} stopped before it printed its ticket");
+    })
+    .await
+    .expect("the agent printed its ticket");
+    // What it prints later is read, so it never waits on a full pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    (agent, ticket.addr)
+}
+
+/// `proofkin agent devbox --dev-center D --project P --name N` sets the Microsoft Dev Box a
+/// member's agent tells its bosses (#886): its boss keeps it with the member, as its owner set
+/// it. Names that aren't ones are refused, changing nothing; once `--clear` forgets it, the
+/// member's next hello takes it from its boss too.
+#[tokio::test]
+async fn agent_devbox_sets_member_devbox() {
+    use proofkin::device::{DevBox, Source};
+
+    let home = tempfile::tempdir().unwrap();
+    let cli = |args: &[&str]| join_output(join_command(home.path(), args));
+    let out = cli(&[
+        "agent",
+        "devbox",
+        "--dev-center",
+        "contoso-dc",
+        "--project",
+        "proofkin",
+        "--name",
+        "worker-box-1",
+        "--profile",
+        "worker",
+    ])
+    .await;
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success()
+            && said.contains(
+                "this machine is Dev Box worker-box-1 in project proofkin of dev center contoso-dc"
+            ),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = cli(&[
+        "agent",
+        "devbox",
+        "--dev-center",
+        "contoso-dc",
+        "--project",
+        "proofkin",
+        "--name",
+        "[box](https://example.com)",
+        "--profile",
+        "worker",
+    ])
+    .await;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("isn't one: use 3 to 63 letters"),
+        "{error}"
+    );
+    let devbox = DevBox::new("contoso-dc", "proofkin", "worker-box-1").unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    assert_eq!(
+        profile.machine_settings().unwrap().devbox,
+        Some(devbox.clone())
+    );
+
+    let boss = Node::new("boss");
+    let boss_id = boss.id();
+    let (boss, _be) = boss.start().await;
+    profile
+        .update_trust(|trust| {
+            trust.allow(TrustedPeer {
+                name: "boss".into(),
+                id: boss_id,
+                addrs: BTreeSet::new(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 0,
+                access: Access::ReadOnly,
+                shares: Vec::new(),
+                m365: None,
+                own: false,
+                github: None,
+                agents: Vec::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    let (mut worker, addr) = start_profile_agent(home.path(), "worker").await;
+    boss.allow(TrustedPeer {
+        name: "worker".into(),
+        id: addr.id,
+        addrs: addr.addrs.into_iter().collect(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    let told = || {
+        boss.trusted()
+            .device_facts("worker")
+            .and_then(|f| f.devbox.clone())
+    };
+    timeout(wait(), async {
+        while told().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the boss keeps the Dev Box the worker's hello told");
+    let kept = told().unwrap();
+    assert_eq!((&kept.devbox, kept.source), (&devbox, Source::Set));
+    stop_join_agent(&mut worker).await;
+    wait_for_peers(&boss, 0).await;
+
+    let out = cli(&["agent", "devbox", "--clear", "--profile", "worker"]).await;
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("no Dev Box is set"),
+        "{said}"
+    );
+    let (mut worker, addr) = start_profile_agent(home.path(), "worker").await;
+    boss.connect(addr).await.unwrap();
+    timeout(wait(), async {
+        while told().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker's next hello tells no Dev Box");
+    stop_join_agent(&mut worker).await;
+}
+
+/// What a member's hello tells its bosses of a machine that is `management` (#2311).
+fn machine_told(management: proofkin::device::Management) -> proofkin::device::Facts {
+    proofkin::device::Facts {
+        device: Some(proofkin::device::DeviceFact {
+            management,
+            source: proofkin::device::Source::Found,
+        }),
+        devbox: None,
+    }
+}
+
+/// Waits until `boss` knows from their hellos that each of its peers `names` is on a managed
+/// machine (#2311).
+async fn knows_managed(boss: &Agent, names: &[&str]) {
+    wait_until(|| {
+        let trust = boss.trusted();
+        names
+            .iter()
+            .all(|name| trust.management_of(name) == proofkin::device::Management::Managed)
+    })
+    .await;
+}
+
+/// A boss and its squad #devs of two members (see [`squad_on_two_machines`]).
+struct TwoMachines {
+    boss: Agent,
+    /// belton-devbox-ai, then devbox2.
+    members: Vec<Agent>,
+    squads: SquadStore,
+    /// Each agent's events, kept while it runs.
+    _events: Vec<UnboundedReceiver<Event>>,
+}
+
+/// A boss with squad #devs of two members serving Copilot (#2311): belton-devbox-ai, whose
+/// hello tells its machine is personal, and devbox2, whose hello tells its machine is managed.
+/// Each shares its data folder with the boss, and folder "app", a clone of `slug` on `host`. The
+/// boss knows both machines and both folders' repository when it returns.
+async fn squad_on_two_machines(dir: &Path, host: &str, slug: &str) -> TwoMachines {
+    squad_on_two_machines_with(dir, host, slug, |_| {}, |_| {}).await
+}
+
+/// [`squad_on_two_machines`], with `set_boss` setting the boss up further and `set_member` each
+/// member.
+async fn squad_on_two_machines_with(
+    dir: &Path,
+    host: &str,
+    slug: &str,
+    set_boss: impl FnOnce(&mut AgentConfig),
+    set_member: impl Fn(&mut AgentConfig),
+) -> TwoMachines {
+    use proofkin::device::Management;
+    let mut boss = Node::new("boss");
+    let mut nodes = Vec::new();
+    for (name, management) in [
+        ("belton-devbox-ai", Management::Personal),
+        ("devbox2", Management::Managed),
+    ] {
+        let mut node = Node::new(name).serving(vec![Provider::Copilot]);
+        mutual(&mut node, &mut boss);
+        let folder = dir.join(name).join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let share = node.shares.add("app", &folder, Access::Full).unwrap();
+        let repos_path = dir.join(name).join("repos.json");
+        proofkin::github::RepoStore {
+            repos: vec![proofkin::github::Repo {
+                name: "app".into(),
+                slug: slug.into(),
+                host: host.into(),
+                path: share.path.clone(),
+                branch: "main".into(),
+            }],
+        }
+        .save(&repos_path)
+        .unwrap();
+        node.grant("boss", Access::Full, &["app", DATA_SHARE]);
+        nodes.push((node, repos_path, management));
+    }
+    let (boss, boss_events) = boss.start_with(set_boss).await;
+    let (mut members, mut events) = (Vec::new(), vec![boss_events]);
+    for (node, repos_path, management) in nodes {
+        let (agent, agent_events) = node
+            .start_with(|config| {
+                config.repos_path = Some(repos_path);
+                config.device = machine_told(management);
+                set_member(config);
+            })
+            .await;
+        boss.connect(agent.addr()).await.unwrap();
+        members.push(agent);
+        events.push(agent_events);
+    }
+    wait_for_peers(&boss, 2).await;
+    wait_until(|| {
+        let trust = boss.trusted();
+        trust.management_of("belton-devbox-ai") == Management::Personal
+            && trust.management_of("devbox2") == Management::Managed
+            && boss.peers().iter().all(|peer| {
+                peer.shares
+                    .iter()
+                    .any(|share| share.name == "app" && share.repo.is_some())
+            })
+    })
+    .await;
+    let mut squads = SquadStore::default();
+    squads
+        .set("devs", vec!["belton-devbox-ai".into(), "devbox2".into()])
+        .unwrap();
+    TwoMachines {
+        boss,
+        members,
+        squads,
+        _events: events,
+    }
+}
+
+/// Runs `plan` on `boss` for squads `squads` in `ctx`: how each step ended, and the text each
+/// step's card showed while it ran, by step.
+async fn run_with_cards(
+    boss: &Agent,
+    squads: &SquadStore,
+    plan: &str,
+    ctx: &RunContext,
+) -> (
+    std::collections::BTreeMap<String, StepState>,
+    Vec<(String, String)>,
+) {
+    let plan = Plan::parse(plan).unwrap();
+    let mut cards = Vec::new();
+    let states = run_plan_with(boss, squads, &plan, ctx, |id, state| {
+        if let StepState::Running {
+            progress: Some(progress),
+            ..
+        } = state
+        {
+            cards.push((id.to_owned(), progress.text.clone()));
+        }
+    })
+    .await;
+    (states, cards)
+}
+
+/// Squad placement skips a member whose machine is personal for a step in a work repository's
+/// folder, here a clone of a repository on a GHE.com host (#2311), and the step's card says
+/// why: the step goes to the member whose machine is managed, though the other comes first by
+/// name.
+#[tokio::test]
+async fn placement_skips_personal_member_for_work_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "contoso.ghe.com", "acme/app").await;
+    let (states, cards) = run_with_cards(
+        &squad.boss,
+        &squad.squads,
+        "work #devs:app do it",
+        &RunContext::default(),
+    )
+    .await;
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "devbox2"),
+        "{:?}",
+        states["work"]
+    );
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; work repositories stay \
+               on managed machines";
+    assert!(
+        cards
+            .iter()
+            .any(|(step, text)| step == "work" && text.contains(why)),
+        "{cards:?}"
+    );
+}
+
+/// Squad placement keeps a member whose machine is personal for a personal repository (#2311):
+/// a step in its folder, a clone of a repository on github.com that no work account reaches,
+/// goes to it, first by name, as before, and its card names no member skipped.
+#[tokio::test]
+async fn placement_keeps_personal_member_for_personal_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "github.com", "acme/app").await;
+    let (states, cards) = run_with_cards(
+        &squad.boss,
+        &squad.squads,
+        "work #devs:app do it",
+        &RunContext::default(),
+    )
+    .await;
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "belton-devbox-ai"),
+        "{:?}",
+        states["work"]
+    );
+    assert!(
+        cards.iter().all(|(_, text)| !text.contains("skipped")),
+        "{cards:?}"
+    );
+}
+
+/// Work carrying Microsoft 365 content never goes to a member whose machine is personal
+/// (#2311): a squad step given the results of a `@workiq` step and a squad step with `workiq=`
+/// each skip it, their cards saying why, and go to the member on a managed machine; one pinned
+/// to it fails, saying why. Personal work still goes to it, first by name.
+#[tokio::test]
+async fn m365_work_not_sent_to_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "github.com", "acme/app").await;
+    // Both are the owner's own digital workers: no grant keeps the content from either.
+    let workers = squad.members.iter().map(Agent::id).collect();
+    let work = FakeWork::new(vec![workiq_file("f1", "General", "Launch is in May.", 0.9)]);
+    let ctx = RunContext {
+        run_id: Some("r1".into()),
+        recipients: proofkin::plan::Recipients::new(TrustStore::default(), workers),
+        work_context: Some(work),
+        ..RunContext::default()
+    };
+    let plan = "ask @workiq What changed in the launch?\n\
+                use after ask #devs Write it up\n\
+                find #devs workiq=files Find the launch budget\n\
+                solo after ask @belton-devbox-ai Write it up alone\n\
+                note #devs Write a note";
+    let (states, cards) = run_with_cards(&squad.boss, &squad.squads, plan, &ctx).await;
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; Microsoft 365 content \
+               stays on managed machines";
+    for id in ["use", "find"] {
+        assert!(
+            matches!(&states[id], StepState::Done { peer, .. } if peer == "devbox2"),
+            "{id}: {:?}",
+            states[id]
+        );
+        assert!(
+            cards
+                .iter()
+                .any(|(step, text)| step == id && text.contains(why)),
+            "{id}: {cards:?}"
+        );
+    }
+    let StepState::Failed { error, .. } = &states["solo"] else {
+        panic!("{:?}", states["solo"]);
+    };
+    assert!(
+        error.contains(
+            "belton-devbox-ai is a personal machine; Microsoft 365 content stays on managed \
+             machines"
+        ),
+        "{error}"
+    );
+    assert!(
+        matches!(&states["note"], StepState::Done { peer, .. } if peer == "belton-devbox-ai"),
+        "{:?}",
+        states["note"]
+    );
+}
+
+/// A task sent by hand to a squad (the web UI's, the terminal's `/delegate #squad`) in a work
+/// repository's folder skips a member whose machine is personal (#2311) also when only the
+/// boss's accounts make it one, as a plan step does: here a clone of a repository on github.com
+/// that the boss reaches with its own GitHub account, once that account is marked as work.
+/// Unmarked, the repository is personal, and the task goes to that member, first by name.
+#[tokio::test]
+async fn squad_task_skips_personal_member_for_marked_work_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = Profile::open_in(&dir.path().join("profiles"), "boss").unwrap();
+    profile.config.github = Some(proofkin::profile::GithubAuth::Gh {
+        user: "alice-contoso".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    let saved = profile.clone();
+    let squad = squad_on_two_machines_with(
+        dir.path(),
+        "github.com",
+        "contoso/app",
+        |config| config.key_profile = Some(saved),
+        |_| {},
+    )
+    .await;
+    let task = LlmTask::new(Provider::Copilot, "do it").in_share("app");
+    let none = std::collections::HashSet::new();
+    let choose =
+        || proofkin::plan::squad_choice(&squad.boss, &squad.squads, "devs", &task, &none).unwrap();
+    let personal = choose();
+    assert_eq!(personal.peer.name, "belton-devbox-ai", "{:?}", personal.why);
+
+    let work = proofkin::repo_account::WorkAccount::new("github.com", "alice-contoso").unwrap();
+    assert!(profile.mark_work_account(&work, true).unwrap());
+    let skipped = choose();
+    assert_eq!(skipped.peer.name, "devbox2", "{:?}", skipped.why);
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; work repositories stay \
+               on managed machines";
+    assert!(
+        skipped
+            .why
+            .as_deref()
+            .is_some_and(|text| text.contains(why)),
+        "{:?}",
+        skipped.why
+    );
+}
+
+/// A task sent by hand to a squad that asks for Work IQ (`mcp=workiq`) skips a member whose
+/// machine is personal (#2311), as a plan step does: its model would read Microsoft 365 content
+/// there. Both members' folder "app", a personal repository's clone, offers the boss Work IQ;
+/// without it, the task goes to that member, first by name.
+#[tokio::test]
+async fn squad_task_with_work_iq_skips_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines_with(
+        dir.path(),
+        "github.com",
+        "acme/app",
+        |_| {},
+        |config| {
+            let mut workiq = McpServer::workiq(Vec::new());
+            workiq.peers = vec!["boss".into()];
+            config.shares.add_mcp("app", "workiq", workiq).unwrap();
+        },
+    )
+    .await;
+    wait_until(|| {
+        squad.boss.peers().iter().all(|peer| {
+            peer.shares
+                .iter()
+                .any(|share| share.name == "app" && share.mcp.iter().any(|m| m == "workiq"))
+        })
+    })
+    .await;
+    let none = std::collections::HashSet::new();
+    let mut task = LlmTask::new(Provider::Copilot, "find the launch budget").in_share("app");
+    let choose = |task: &LlmTask| {
+        proofkin::plan::squad_choice(&squad.boss, &squad.squads, "devs", task, &none).unwrap()
+    };
+    let plain = choose(&task);
+    assert_eq!(plain.peer.name, "belton-devbox-ai", "{:?}", plain.why);
+
+    task.mcp = vec!["workiq".into()];
+    let skipped = choose(&task);
+    assert_eq!(skipped.peer.name, "devbox2", "{:?}", skipped.why);
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; Microsoft 365 content \
+               stays on managed machines";
+    assert!(
+        skipped
+            .why
+            .as_deref()
+            .is_some_and(|text| text.contains(why)),
+        "{:?}",
+        skipped.why
+    );
+}
+
+/// The results of a step in a work repository's folder stay on managed machines too (#2311),
+/// here a clone of a repository on a GHE.com host: a later squad step without a folder, given
+/// them, skips a member whose machine is personal, its card saying why, and goes to the member
+/// on a managed machine; a sign-off of them asked of the personal member fails, saying why.
+#[tokio::test]
+async fn work_results_not_sent_to_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "contoso.ghe.com", "acme/app").await;
+    let plan = "build #devs:app do it\n\
+                notes after build #devs Summarize it\n\
+                ok after build approve @belton-devbox-ai Is it right?";
+    let (states, cards) =
+        run_with_cards(&squad.boss, &squad.squads, plan, &RunContext::default()).await;
+    assert!(
+        matches!(&states["notes"], StepState::Done { peer, .. } if peer == "devbox2"),
+        "{:?}",
+        states["notes"]
+    );
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; work repositories stay \
+               on managed machines";
+    assert!(
+        cards
+            .iter()
+            .any(|(step, text)| step == "notes" && text.contains(why)),
+        "{cards:?}"
+    );
+    let StepState::Failed { error, .. } = &states["ok"] else {
+        panic!("{:?}", states["ok"]);
+    };
+    assert!(
+        error.contains(
+            "belton-devbox-ai is a personal machine; work repositories stay on managed machines"
+        ),
+        "{error}"
+    );
+}
+
+/// A task sent by hand in a work repository's folder, here a clone of a repository on a GHE.com
+/// host, never runs on a member whose machine isn't company-managed (#2311), as squad placement
+/// holds it: the boss refuses it for such a member, saying why and what to do, as the web UI,
+/// another agent's delegation and the terminal's `/delegate` do before sending it; sent anyway,
+/// the member refuses it itself, before its model runs. In its data folder, or on the managed
+/// member, it goes as before.
+#[tokio::test]
+async fn hand_task_in_work_folder_not_sent_to_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "contoso.ghe.com", "acme/app").await;
+    let boss = &squad.boss;
+    let peer = |name: &str| boss.peers().into_iter().find(|p| p.name == name).unwrap();
+    let (personal, managed) = (peer("belton-devbox-ai"), peer("devbox2"));
+    let in_app = LlmTask::new(Provider::Copilot, "do it").in_share("app");
+    assert_eq!(
+        proofkin::plan::hand_refusal(boss, Some("app"), &personal).as_deref(),
+        Some(
+            "belton-devbox-ai is a personal machine, and folder 'app' there is a work repository \
+             (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed \
+             machines. Send it to a member on a managed machine."
+        )
+    );
+    assert_eq!(
+        proofkin::plan::hand_refusal(boss, Some("app"), &managed),
+        None
+    );
+    assert_eq!(proofkin::plan::hand_refusal(boss, None, &personal), None);
+
+    let refused = boss
+        .delegate(personal.id, in_app.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains(
+            "folder 'app' on belton-devbox-ai holds contoso.ghe.com/acme/app, a work repository \
+             (it is on GitHub Enterprise, contoso.ghe.com), and belton-devbox-ai is a personal \
+             machine: work repositories stay on managed machines"
+        ),
+        "{refused:#}"
+    );
+    boss.delegate(managed.id, in_app).await.unwrap();
+    boss.delegate(personal.id, LlmTask::new(Provider::Copilot, "do it"))
+        .await
+        .unwrap();
+}
+
 /// `proofkin peers revoke` drops a peer at once and tells it (#1211): the boss ignores the
 /// worker's key and closes its connection, and the worker's owner sees that the boss dropped
 /// it.
@@ -9264,6 +10037,9 @@ fn join_command(home: &std::path::Path, args: &[&str]) -> tokio::process::Comman
             ("PROOFKIN_SECRET_STORE", std::ffi::OsStr::new("file")),
             ("PROOFKIN_GH", home.join("gh-not-installed").as_os_str()),
         ])
+        // Tests a Proofkin agent's service runs (a folder's checks) inherit its mark: an agent
+        // started here with it would take no commands from its stdin, nor stop when it closes.
+        .env_remove("PROOFKIN_SERVICE")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     command
@@ -9707,15 +10483,16 @@ async fn join_sets_up_a_worker_once_and_its_plan_step_runs_the_invited_check() {
         "{error}"
     );
     assert!(!error.contains(&code));
-    // The admitted laptop's hello saves its OS in the background (#1781), before or after
-    // `trusted` was read: leave that out.
-    let without_os = |mut trust: TrustStore| {
+    // The admitted laptop's hello saves its OS (#1781) and what it tells of its machine (#2311)
+    // in the background, before or after `trusted` was read: leave those out.
+    let without_hello_facts = |mut trust: TrustStore| {
         trust.os.clear();
+        trust.devices.clear();
         trust
     };
     assert_eq!(
-        without_os(boss_profile.trust().unwrap()),
-        without_os(trusted.clone())
+        without_hello_facts(boss_profile.trust().unwrap()),
+        without_hello_facts(trusted.clone())
     );
     assert!(replay.trust().unwrap().peers.is_empty());
 
@@ -11340,10 +12117,13 @@ async fn boss_and_their_peer(configure: impl FnOnce(&mut Node)) -> (Agent, Agent
     let mut boss = Node::new("boss");
     mutual(&mut theirs, &mut boss);
     configure(&mut boss);
-    let (theirs, _te) = theirs.start().await;
+    // On a managed machine: only its grant and sharing scopes keep content from it (#2311).
+    let managed = machine_told(proofkin::device::Management::Managed);
+    let (theirs, _te) = theirs.start_with(|config| config.device = managed).await;
     let (boss, _be) = boss.start().await;
     boss.connect(theirs.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
+    knows_managed(&boss, &["theirs"]).await;
     (theirs, boss)
 }
 
@@ -11749,10 +12529,13 @@ async fn a_step_with_microsoft_365_content_is_checked_again_when_its_task_is_sen
     };
     boss.trust.peers[0].m365 = grant(&["General", "HR"]);
     let worker_id = worker.id();
-    let (worker, _we) = worker.start().await;
+    // On a managed machine: only its grant can keep the content from it (#2311).
+    let managed = machine_told(proofkin::device::Management::Managed);
+    let (worker, _we) = worker.start_with(|config| config.device = managed).await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
+    knows_managed(&boss, &["worker"]).await;
     let home = tempfile::tempdir().unwrap();
     let kb = KnowledgeBase::new(home.path());
     kb.write("hr-notes", &with_mark("Pay bands", &["HR".into()]), "")
@@ -12014,12 +12797,15 @@ async fn boss_with_helper_and_partner(labels: &[&str]) -> (Agent, Vec<Agent>, En
         tools: false,
     });
     let helper_id = helper.id();
-    let (helper, _he) = helper.start().await;
-    let (partner, _pe) = partner.start().await;
+    // On managed machines: only grants can keep Microsoft 365 content from them (#2311).
+    let managed = || machine_told(proofkin::device::Management::Managed);
+    let (helper, _he) = helper.start_with(|config| config.device = managed()).await;
+    let (partner, _pe) = partner.start_with(|config| config.device = managed()).await;
     let (boss, _be) = boss.start().await;
     boss.connect(helper.addr()).await.unwrap();
     boss.connect(partner.addr()).await.unwrap();
     wait_for_peers(&boss, 2).await;
+    knows_managed(&boss, &["helper", "partner"]).await;
     (boss, vec![helper, partner], helper_id)
 }
 
@@ -12904,9 +13690,12 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
         tools: false,
     });
     let (boss, _be) = boss.start().await;
-    let (alice, _ae) = alice.start().await;
+    // On a managed machine: only her grant can keep the content from her (#2311).
+    let managed = machine_told(proofkin::device::Management::Managed);
+    let (alice, _ae) = alice.start_with(|config| config.device = managed).await;
     boss.connect(alice.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
+    knows_managed(&boss, &["alice"]).await;
 
     let plan = Plan::parse(
         "draft @workiq What changed in the launch?\n\
@@ -18124,12 +18913,15 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
     let (analyst, _ae) = analyst.start().await;
     let (boss, _be) = boss.start().await;
     let (partner, _pe) = partner.start().await;
-    let (reviewer, _re) = reviewer.start().await;
+    // On a managed machine: only its grant can keep the content from it (#2311).
+    let managed = machine_told(proofkin::device::Management::Managed);
+    let (reviewer, _re) = reviewer.start_with(|config| config.device = managed).await;
     boss.connect(analyst.addr()).await.unwrap();
     boss.connect(reviewer.addr()).await.unwrap();
     partner.connect(analyst.addr()).await.unwrap();
     wait_for_peers(&boss, 2).await;
     wait_for_peers(&partner, 1).await;
+    knows_managed(&boss, &["reviewer"]).await;
 
     // Its owner gets all of it; the signed evidence says what it held, never its text.
     let plan =
@@ -18445,13 +19237,16 @@ async fn a_teams_results_go_back_only_to_a_requester_who_may_have_what_they_hold
         tools: false,
     });
     let boss_id = boss.id();
-    let (helper, _he) = helper.start().await;
+    // On a managed machine: only its grant can keep the lead's HR topic from it (#2311).
+    let managed = machine_told(proofkin::device::Management::Managed);
+    let (helper, _he) = helper.start_with(|config| config.device = managed).await;
     let (lead, _le) = lead.start().await;
     let (boss, _be) = boss.start().await;
     lead.connect(helper.addr()).await.unwrap();
     boss.connect(lead.addr()).await.unwrap();
     wait_for_peers(&lead, 2).await;
     wait_for_peers(&boss, 1).await;
+    knows_managed(&lead, &["helper"]).await;
     wait_until(|| {
         let shares = &boss.peers()[0].shares;
         ["app", "hr"]

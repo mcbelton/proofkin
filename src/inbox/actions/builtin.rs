@@ -1,17 +1,21 @@
 //! The built-in handlers' extension points (#2188): what a built-in handler adds to the engine
 //! for the handler the owner makes from it (see [`super::Handler::of_builtin`]). The pull
-//! request reviews of #2189 plug in here (see [`super::pr_review`]), and the work items to pull
-//! requests of #2193 will (see [`all`]).
+//! request reviews of #2189 (see [`super::pr_review`]) and the assigned work of #2193, an issue
+//! or a work item assigned to the owner to plan (see [`super::assigned_work`]), plug in here
+//! (see [`all`]).
 //!
 //! A built-in handler names the kind of request it handles, which triage's catalog then lists
 //! with what it covers (see [`crate::inbox::triage::actions`]); gives the actions a handler
-//! made from it takes, with their policies, and whether it starts in practice (see
-//! [`BuiltIn::mode`]), until the owner changes them; checks the settings of its own a handler
-//! made from it keeps (see [`BuiltIn::settings`]); adds instructions of its own before the
-//! owner's; and reads what its model needs about a request, with the request's accounts (see
-//! [`BuiltIn::gather`]): a pull request's diff and threads, a work item's fields. What it reads
-//! reaches the model only as data, each piece in an envelope of its own (see
-//! [`crate::boundary`]), never as instructions, as the request's items do.
+//! made from it takes, with their policies, whether it starts in practice (see
+//! [`BuiltIn::mode`]) and its follow, until the owner changes them; checks the settings of its
+//! own a handler made from it keeps (see [`BuiltIn::settings`]); adds instructions of its own
+//! before the owner's; and reads what its model needs about a request, with the request's
+//! accounts (see [`BuiltIn::gather`]): a pull request's diff and threads, a work item's fields.
+//! What it reads reaches the model only as data, each piece in an envelope of its own (see
+//! [`crate::boundary`]), never as instructions, as the request's items do. It may act on less
+//! of the request than Proofkin's rules allowed (see [`Scope`]): its model is offered actions
+//! only on what it acts on, and when that is nothing, the run is refused, saying why, and no
+//! model is asked.
 //!
 //! What it reads can also tell it, by its own rules, not to act on the request (see
 //! [`Declined`]): a pull request too big for #2189's reviews, or the owner's own. Its run is
@@ -39,6 +43,7 @@ use anyhow::ensure;
 use serde_json::{Map, Value};
 
 use super::act::Action;
+use super::assigned_work::AssignedWork;
 use super::handlers::{ActionKind, ActionPolicy, Follow, Handler, Mode};
 use crate::inbox::{Item, Ref, Request};
 use crate::profile::Profile;
@@ -99,10 +104,11 @@ pub trait BuiltIn: Send + Sync {
 
     /// What it reads about the request `about` gives for the model, with the request's
     /// accounts: what the model gets, each piece in an envelope of its own, as data, cut to
-    /// [`MAX_MATERIAL_CHARS`]; with what its own rules decided (see [`Ruled`]); or why its own
-    /// rules decline the request (see [`Declined`]); or what it waits for (see
-    /// [`Gathered::Waiting`]). Or why it couldn't read, in words, which stops the run: the
-    /// request is due again at a later look.
+    /// [`MAX_MATERIAL_CHARS`], and what of the request it acts on when that is less than
+    /// Proofkin's rules allowed (see [`Scope`]); with what its own rules decided (see
+    /// [`Ruled`]); or why its own rules decline the request (see [`Declined`]); or what it
+    /// waits for (see [`Gathered::Waiting`]). Or why it couldn't read, in words, which stops
+    /// the run: the request is due again later (see [`super::engine::due`]).
     async fn gather(&self, about: &About<'_>) -> Result<Gathered, String>;
 
     /// Why its handler's run on `request` waits at `now`, in seconds since the Unix epoch, for
@@ -117,6 +123,12 @@ pub trait BuiltIn: Send + Sync {
     /// [`super::Follow`]): none, for one that doesn't follow what its requests name.
     fn follow(&self) -> Option<Follow> {
         None
+    }
+
+    /// Fails, saying why, unless a handler made from it can follow as `follow` says: any follow
+    /// by default.
+    fn check_follow(&self, _follow: &Follow) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// What a change to what its handler's follow follows is to it, by the names of the facts
@@ -144,8 +156,12 @@ pub enum Round {
 /// What a built-in handler read about a request (see [`BuiltIn::gather`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gathered {
-    /// What its model gets about the request.
-    Read(Vec<Material>),
+    /// What its model gets about the request, and what of the request it acts on, when that is
+    /// less than Proofkin's rules allowed (see [`Scope`]): none for all of it.
+    Read {
+        material: Vec<Material>,
+        scope: Option<Scope>,
+    },
     /// What its model gets about the request, with the proposals its own rules made.
     Ruled(Ruled),
     /// Its own rules decline the request: no model is asked.
@@ -231,7 +247,8 @@ pub struct ReplyTo {
 /// What a built-in handler reads about a request with.
 pub struct About<'a> {
     pub profile: &'a Profile,
-    /// The handler made from it that runs, with its settings (see [`Handler::settings`]).
+    /// The handler made from it that runs, as the owner configured it: its policies in each
+    /// repository, and its settings (see [`Handler::settings`]).
     pub handler: &'a Handler,
     pub request: &'a Request,
     /// The items Proofkin's rules let the handler act for (see [`super::rules`]).
@@ -269,11 +286,31 @@ pub struct Material {
     pub text: String,
 }
 
+/// What of a request a built-in handler acts on, of what Proofkin's rules allowed it: the
+/// things the request names that it acts on (of [`About::refs`]), the repository triage named
+/// when it acts there too (of [`About::repo`]), and what it left out, each with why, in words
+/// that name no one. It narrows only: what the rules left out stays out. Its model is offered
+/// actions on what it acts on only (and on the threads the request was asked in); when that is
+/// nothing, the run is refused, saying why, and no model is asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub refs: Vec<Ref>,
+    pub repo: Option<String>,
+    pub left_out: Vec<String>,
+    /// The repository (`host/slug`) whose work a thing of `refs` is, when that isn't the one it
+    /// is in: an issue of the GitHub repository another keeps its work items in. The policies
+    /// of the actions on it are that repository's.
+    pub work_of: Vec<(Ref, String)>,
+}
+
 /// The built-in handlers Proofkin has: #2189's pull request reviews (see
-/// [`super::pr_review`]), whose reviews run as plans the agent's web UI starts; #2193 adds its
-/// work items to pull requests.
+/// [`super::pr_review`]), whose reviews run as plans the agent's web UI starts, and #2193's
+/// assigned work (see [`AssignedWork`]).
 pub fn all() -> Vec<Arc<dyn BuiltIn>> {
-    vec![Arc::new(super::pr_review::PrReview::served())]
+    vec![
+        Arc::new(super::pr_review::PrReview::served()),
+        Arc::new(AssignedWork),
+    ]
 }
 
 /// The built-in handler called `name`, in any case, among `builtins`.

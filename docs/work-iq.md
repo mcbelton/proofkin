@@ -238,6 +238,13 @@ nothing else of the conversation does.
 - **Checked twice**: the plan check fails a step that would send marked content to a peer
   without a grant, or above its labels, naming the step, the peer and the grant to add. The
   runner checks again when it sends each task, and filters by labels then.
+- **Managed machines only** (#2311): a grant isn't enough. Marked content goes only to a member
+  whose machine is company-managed, by what its hello last told, your own digital workers
+  included ([Work repositories and company-managed machines](work-repositories.md#microsoft-365-content)).
+  Squad placement skips a machine that is personal or not known to be managed for a step that
+  carries it, the plan check refuses a step pinned to one, with a grant or without, and a
+  sign-off or an attachment of such content is refused too. An agent on such a machine serves
+  its own Work IQ to no peer's task either, whatever its `--m365-tools` grant.
 - **Sharing scopes on top** (#1551): every knowledge topic also has a sharing scope, which says
   which peers a plan step may give it to (`private`, `own`, `peers` or `any`; see
   [Sharing your knowledge with peers](knowledge-sharing.md)). A topic whose mark has no label
@@ -372,8 +379,11 @@ token:
 - The server is called `workiq`, so a plan knows a step with `mcp=workiq` reads Microsoft
   365 content whose labels it never learns: the step is marked `unknown`, and nothing made
   from it goes to a peer.
-- Peers' tasks get it only with the `--m365-tools` grant, within that peer's labels. Codex
-  tasks can't use MCP servers, so they can't use it either.
+- Peers' tasks get it only with the `--m365-tools` grant, within that peer's labels, and only
+  while this agent's machine is company-managed, as its hello tells: on a personal machine, or
+  one not known to be managed, it refuses every peer's task that asks for it, its owner's own
+  boss's too ([more](work-repositories.md#microsoft-365-content)). Codex tasks can't use MCP
+  servers, so they can't use it either.
 
 ### 7. Changes in Microsoft 365
 

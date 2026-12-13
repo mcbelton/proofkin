@@ -38,12 +38,14 @@
 //! [`settle`]). Each change made, or tried, goes in the agent's audit log, never with what it
 //! says (see [`InboxActRecord`]), and what it made is kept, so that the owner can undo it where
 //! its host allows (see [`super::undo`]). A proposal of an action Proofkin doesn't take stays
-//! as it is.
+//! as it is. A plan the assigned-work handler started is followed through from then on (see
+//! [`super::assigned_work::through`]).
 
 use anyhow::Result;
 use chrono::Local;
 
 use super::act::{self, Acting, Action, Change, Made};
+use super::assigned_work::through;
 use super::engine::Tools;
 use super::handlers::{ActionKind, AutoWhen, Budget, Handler, Handlers, Policy};
 use super::runs::{
@@ -481,7 +483,7 @@ fn finish(
 ) -> Result<Status> {
     let now = seconds(tools.clock);
     let mut again = false;
-    let (status, ended) = match made {
+    let (status, mut ended) = match made {
         Made::Done { link, made } => {
             let link = link.filter(|link| link.starts_with("https://"));
             (
@@ -493,7 +495,6 @@ fn finish(
                 },
             )
         }
-        Made::Failed(why) => (Status::Failed, Ended::new(now, &format!("Not made: {why}"))),
         // Made, as far as it got: what it made is kept, so that it can be undone.
         Made::Partly { link, made, why } => {
             let link = link.filter(|link| link.starts_with("https://"));
@@ -506,6 +507,7 @@ fn finish(
                 },
             )
         }
+        Made::Failed(why) => (Status::Failed, Ended::new(now, &format!("Not made: {why}"))),
         Made::Again(why) => {
             again = true;
             let text = format!("Not made: {why}; its handler runs on the request again");
@@ -517,6 +519,13 @@ fn finish(
             (Status::Uncertain, Ended::new(now, &text))
         }
     };
+    // A plan the assigned-work handler started is followed through (#2193).
+    if status == Status::Done
+        && let Err(e) = through::start(profile, run, change, &ended.made, now)
+    {
+        let text = format!("{}; its follow-through didn't start: {e:#}", ended.text);
+        ended.text = Ended::new(now, &text).text;
+    }
     Runs::update(profile, |runs| {
         let acted = proposal_at(runs, &run.id, at).and_then(|p| p.acted.as_mut());
         if let Some(acted) = acted {

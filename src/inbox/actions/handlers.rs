@@ -741,8 +741,9 @@ impl Handler {
     /// tools are checked as a stand-in topic's are; it takes at least one action; approving
     /// automatically is set only for repositories the owner names (see
     /// [`Handler::check_auto_approvals`] for when they may); its follow and budget are within
-    /// their bounds; and its settings are its built-in's (see [`BuiltIn::settings`]), none for
-    /// a kind of the owner's own.
+    /// their bounds, its follow one its built-in can follow (see [`BuiltIn::check_follow`]);
+    /// and its settings are its built-in's (see [`BuiltIn::settings`]), none for a kind of the
+    /// owner's own.
     pub fn check_fields(
         &self,
         profile: &Profile,
@@ -760,6 +761,9 @@ impl Handler {
         self.check_actions().map_err(|e| ("actions", e))?;
         if let Some(follow) = &self.follow {
             follow.check().map_err(|e| ("follow", e))?;
+            if let Some(builtin) = self.builtin_in(builtins) {
+                builtin.check_follow(follow).map_err(|e| ("follow", e))?;
+            }
         }
         self.budget.check().map_err(|e| ("budget", e))?;
         self.check_settings(builtins).map_err(|e| ("settings", e))

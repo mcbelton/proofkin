@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ASSIGNED-WORK-UNREADABLE",
+      "area": "inbox",
+      "claim": "A request the assigned-work handler can't read doesn't hold up its other requests (#2193), against a fake model, a fake gh and the fake az: an issue GitHub says isn't there (HTTP 404) and a work item Azure Boards says isn't there (TF401232) are left out, each with why, so the runs on their requests are refused and no model is asked, while the requests after them are handled on the same look. A read that fails otherwise (GitHub's server error) makes no run on its request while the handler goes on with its others: the request is due again at the next look, then waits before the one after, reading nothing meanwhile, and is handled once it can be read.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::a_request_that_cant_be_read_doesnt_hold_up_the_handlers_others"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-SHARED-TRACKER",
+      "area": "inbox",
+      "claim": "An issue of a GitHub repository that two repositories on for the owner's Inbox keep their work items in (#2193) is the work of the one triage named, and goes by that repository's policies, not the tracker's, against a fake model, a fake planner and a fake gh: with plans at auto but ask in one of them, an issue triaged to that one is drafted for it and waits for the owner's sign-off, starting nothing, while one triaged to the other starts there at once and replies on the tracker's issue. An issue triaged to neither is left out, naming both repositories, and no model is asked.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::an_issue_in_a_tracker_two_repositories_share_is_the_work_of_the_one_triage_named"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-THROUGH-ON-ITS-OWN",
+      "area": "inbox",
+      "claim": "Each plan the assigned-work handler started from one request is followed through on its own (#2193), against a fake model, a fake planner and a fake gh: when one plan's pull request is closed without being merged, its follow-through hands the request over to the owner, with its note on its issue, and the other plan's follow-through goes on through that hand-over, reporting its pull request approved on its issue. That issue gets no other plan while it does, even once the owner has the request triaged again, whose run offers its model the other issue only. When the request then leaves the Inbox, as its retention period removes it, the follow-through goes on without it, and once its pull request merged it says so on its issue and is done.",
+      "tests": [
+        "lib::inbox::actions::following_through::each_plan_of_a_request_is_followed_through_on_its_own_past_the_others_hand_over"
+      ]
+    }
+  ]
+}

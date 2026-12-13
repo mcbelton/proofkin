@@ -13,12 +13,15 @@
 //! computes whether a pull request conflicts on its own time) is left out, so the last one read
 //! stands. The messages that came new in a thread from people of the organization reach the
 //! model only as data, in envelopes, and are never kept (see [`News`]).
+//!
+//! A follow-through of the assigned-work handler (#2193) reads its issue's or work item's state
+//! and, once it found it, its plan's pull request (see [`through`]).
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::{Seen, Thing};
+use super::{Seen, Thing, Through};
 use crate::inbox::actions::act::{Repository, mail_id_ok};
 use crate::inbox::sources::{self, Meter, Stop, mail};
 use crate::inbox::{cut, redacted};
@@ -71,6 +74,8 @@ pub(super) struct Read {
     pub me: Option<String>,
     /// A mail's conversation, when the look read it.
     pub conversation: Option<String>,
+    /// A follow-through's pull request, once the look found it (see [`through`]).
+    pub pull: Option<u64>,
 }
 
 /// Why a look didn't read what it follows.
@@ -121,17 +126,7 @@ pub(super) async fn read(
         }
         Thing::Issue { repo, number } => {
             let repository = reached(reading, repo).await?;
-            let slug = &repository.repo().slug;
-            let endpoint = format!("repos/{slug}/issues/{number}");
-            let issue = repository
-                .github("GET", &endpoint, None)
-                .await
-                .map_err(failed)?;
-            let mut facts = BTreeMap::new();
-            put(&mut facts, "state", issue["state"].as_str());
-            if issue["state"].as_str() == Some("closed") {
-                put(&mut facts, "reason", issue["state_reason"].as_str());
-            }
+            let facts = issue(&repository, *number).await.map_err(failed)?;
             Ok(Read {
                 facts,
                 ..Read::default()
@@ -445,6 +440,138 @@ async fn work_item(repository: &Repository, id: u64) -> Result<BTreeMap<String, 
     Ok(facts)
 }
 
+/// The facts of issue `number` of `repository` on GitHub: its state, and why it closed once it
+/// is closed.
+async fn issue(repository: &Repository, number: u64) -> Result<BTreeMap<String, String>, String> {
+    let slug = &repository.repo().slug;
+    let endpoint = format!("repos/{slug}/issues/{number}");
+    let issue = repository.github("GET", &endpoint, None).await?;
+    let mut facts = BTreeMap::new();
+    put(&mut facts, "state", issue["state"].as_str());
+    if issue["state"].as_str() == Some("closed") {
+        put(&mut facts, "reason", issue["state_reason"].as_str());
+    }
+    Ok(facts)
+}
+
+/// The most pull requests of a repository a follow-through reads to find its plan's: the
+/// newest, a page of its host's list.
+const MAX_PULLS_LISTED: usize = 100;
+
+/// Reads what the follow-through `through` follows with `reading` (#2193): `thing`, the issue or
+/// work item its plan started for, then that plan's pull request in the repository it works in,
+/// each with its repository's account. Its facts: the issue's or work item's, each named `item
+/// …` (`item state`, an issue's `item reason` once it is closed, a work item's `item
+/// category`); then, once it found its pull request (see [`find_pull`]), which it is (`pull
+/// request`) and its facts, as a pull request follow reads them.
+pub(super) async fn through(
+    reading: &Reading<'_>,
+    thing: &Thing,
+    through: &Through,
+) -> Result<Read, Missed> {
+    let item = match thing {
+        Thing::Issue { repo, number } => issue(&reached(reading, repo).await?, *number).await,
+        Thing::WorkItem { repo, id } => work_item(&reached(reading, repo).await?, *id).await,
+        _ => Err(format!(
+            "a follow-through follows an issue or a work item, not {}",
+            thing.describe()
+        )),
+    };
+    let mut facts: BTreeMap<String, String> = item
+        .map_err(failed)?
+        .into_iter()
+        .map(|(name, value)| (format!("item {name}"), value))
+        .collect();
+    let repository = reached(reading, &through.repo).await?;
+    let pull = match through.pull {
+        Some(number) => Some(number),
+        None => find_pull(reading.profile, &repository, &through.run)
+            .await
+            .map_err(failed)?,
+    };
+    if let Some(number) = pull {
+        let read = if repository.on_github() {
+            github_pull(&repository, number).await
+        } else {
+            azure_pull(&repository, number).await
+        };
+        facts.extend(read.map_err(failed)?);
+        let named = format!("{}#{number}", through.repo);
+        put(&mut facts, "pull request", Some(&named));
+    }
+    Ok(Read {
+        facts,
+        pull,
+        ..Read::default()
+    })
+}
+
+/// The pull request of `repository` that the plan that started as run `run` opened, if it is
+/// open yet: of its newest [`MAX_PULLS_LISTED`], the oldest whose description names that run,
+/// or a saved run that resumes it (see [`plan_runs`]), as a pull request step's description
+/// does ("… their plan 12 (run `<run>`)").
+async fn find_pull(
+    profile: &Profile,
+    repository: &Repository,
+    run: &str,
+) -> Result<Option<u64>, String> {
+    let runs = plan_runs(profile, run)?;
+    let names_run = |text: &str| {
+        runs.iter()
+            .any(|run| text.contains(&format!("(run `{run}`)")))
+    };
+    let (listed, body, number) = if repository.on_github() {
+        let slug = &repository.repo().slug;
+        let endpoint = format!(
+            "repos/{slug}/pulls?state=all&sort=created&direction=desc&per_page={MAX_PULLS_LISTED}"
+        );
+        let listed = repository.github("GET", &endpoint, None).await?;
+        (listed, "body", "number")
+    } else {
+        let azure = repository.azure()?;
+        let args = [
+            "repos".to_owned(),
+            "pr".to_owned(),
+            "list".to_owned(),
+            format!("--organization={}", azure.organization_url()),
+            format!("--project={}", azure.project),
+            format!("--repository={}", azure.repository),
+            "--status=all".to_owned(),
+            format!("--top={MAX_PULLS_LISTED}"),
+            "--output".to_owned(),
+            "json".to_owned(),
+        ];
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        (repository.az(&args).await?, "description", "pullRequestId")
+    };
+    Ok(listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pull| pull[body].as_str().is_some_and(names_run))
+        .filter_map(|pull| pull[number].as_u64())
+        .min())
+}
+
+/// The runs of the plan that started as run `run`, as `profile` saved them: it, then each saved
+/// run that resumes the one before, so that the pull request a resumed plan opened is found
+/// too. A run that is still running has none: it is resumed only once it ended.
+fn plan_runs(profile: &Profile, run: &str) -> Result<Vec<String>, String> {
+    crate::profile::validate_name(run).map_err(|e| format!("its plan's run: {e:#}"))?;
+    let mut runs = vec![run.to_owned()];
+    let dir = profile.runs_dir();
+    if !dir.join(run).join("run.json").exists() {
+        return Ok(runs);
+    }
+    let saved = crate::runs::RunRecord::list(&dir).map_err(|e| format!("{e:#}"))?;
+    while let Some(next) = saved.iter().find(|summary| {
+        summary.resumes.as_deref() == runs.last().map(String::as_str) && !runs.contains(&summary.id)
+    }) {
+        runs.push(next.id.clone());
+    }
+    Ok(runs)
+}
+
 /// Whether `id`, a chat's, a channel's, a team's, a message's or a conversation's, can go in a
 /// Microsoft Graph path: one word, without a path's or a query's separators.
 fn id_ok(id: &str) -> bool {
@@ -572,6 +699,7 @@ async fn mail_thread(
         news,
         me: None,
         conversation: Some(conversation),
+        pull: None,
     })
 }
 
@@ -695,6 +823,7 @@ async fn teams_thread(
         news,
         me: read_me,
         conversation: None,
+        pull: None,
     })
 }
 

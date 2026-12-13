@@ -332,6 +332,13 @@ pub(super) fn start_task_with(
     let told = super::images::checked(&body.images)?;
     task.images = crate::images::as_told(&body.images, &told);
     let images = !task.images.is_empty();
+    // The Microsoft 365 labels of what its attachments hold go with a task (see
+    // [`LlmTask::m365`]) from the start, so a squad's placement skips the members whose machines
+    // aren't company-managed, as it does a plan step's (#2311), and moves it to none of them.
+    let labels = crate::attachments::labels(&attached);
+    if !chat {
+        task.m365 = labels.clone();
+    }
     enum Route {
         Local(Arc<dyn Executor>),
         Peer(iroh::EndpointId, String),
@@ -378,15 +385,27 @@ pub(super) fn start_task_with(
                         .takes_images(p.id, task.provider, task.model.as_deref())
                         .is_ok()
             };
-            let peer = s
+            let serving: Vec<PeerInfo> = s
                 .agent
                 .peers()
                 .into_iter()
                 .filter(|p| p.capabilities.contains(&body.provider))
-                .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
-                .ok_or_else(|| {
-                    bad_request(format!("no connected peer serves {}", body.provider))
-                })?;
+                .collect();
+            // A work repository's folder goes only to a member on a company-managed machine
+            // (#2311): the others are left out, and why is said when none is left.
+            let refused =
+                |p: &PeerInfo| crate::plan::hand_refusal(&s.agent, task.share.as_deref(), p);
+            let peer =
+                serving
+                    .iter()
+                    .filter(|p| refused(p).is_none())
+                    .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
+                    .cloned()
+                    .ok_or_else(|| {
+                        bad_request(serving.first().and_then(refused).unwrap_or_else(|| {
+                            format!("no connected peer serves {}", body.provider)
+                        }))
+                    })?;
             if let Some(pause) = peer.pause() {
                 return Err(bad_request(pause.to_string()));
             }
@@ -423,6 +442,11 @@ pub(super) fn start_task_with(
             };
             if let Some(pause) = peer.pause() {
                 return Err(bad_request(pause.to_string()));
+            }
+            // A work repository's folder goes only to a member on a company-managed machine
+            // (#2311), also when sent to it by hand.
+            if let Some(why) = crate::plan::hand_refusal(&s.agent, task.share.as_deref(), &peer) {
+                return Err(bad_request(why));
             }
             if chat {
                 if !s.agent.chat_context_peers().contains(&peer.id) {
@@ -483,10 +507,19 @@ pub(super) fn start_task_with(
             Route::Squad(squad, choice) => {
                 let connected = s.agent.peers();
                 let squads = s.squads.lock().unwrap().clone();
+                // Placement moves Microsoft 365 content to no member whose machine isn't
+                // company-managed (#2311): none of those may run it.
+                let trust = s.agent.trusted();
+                let may_run = |peer: &PeerInfo| {
+                    task.m365.is_empty()
+                        || crate::work_guard::not_managed(trust.management_by_id(&peer.id))
+                            .is_none()
+                };
                 let mut runners: Vec<(iroh::EndpointId, String)> = squads
                     .online(squad, &connected)
                     .unwrap_or_default()
                     .into_iter()
+                    .filter(|peer| may_run(peer))
                     .map(|peer| (peer.id, peer.name.clone()))
                     .collect();
                 if !runners.iter().any(|(id, _)| *id == choice.peer.id) {
@@ -498,7 +531,6 @@ pub(super) fn start_task_with(
         if let Some(why) = attachments_refusal(s, &attached, &runners) {
             return Err(bad_request(why));
         }
-        let labels = crate::attachments::labels(&attached);
         if chat && !runners.is_empty() && !labels.is_empty() {
             // A peer answers a question without Microsoft 365 context: it would refuse it.
             return Err(bad_request(
@@ -510,9 +542,6 @@ pub(super) fn start_task_with(
             asked_prompt = Some(task.prompt.clone());
         }
         task.prompt = crate::attachments::with_prompt(&task.prompt, &attached);
-        if !chat {
-            task.m365 = labels;
-        }
     }
     let kind = if chat {
         crate::agent::WorkKind::ChatQuestion

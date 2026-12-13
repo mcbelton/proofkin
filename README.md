@@ -33,8 +33,9 @@ An agent never uses the machine's global Copilot/Claude/Codex sign-in. See
 (`proofkin auth login workiq`), a plan step can start from cited results from your mail,
 meetings, files and Teams (`workiq=`). A step can also ask Microsoft 365 Copilot or one of
 your organization's agents (`@workiq`), and `proofkin kb import workiq` keeps what it finds
-as knowledge. Work data stays with you: a peer gets it only with your grant and within the
-sensitivity labels you choose, and every call is audited. See
+as knowledge. Work data stays with you: a peer gets it only with your grant, within the
+sensitivity labels you choose and on a [company-managed
+machine](#company-managed-machines-and-work-repositories), and every call is audited. See
 [Microsoft 365 work context (Work IQ)](#microsoft-365-work-context-work-iq) for setup, your
 admin's steps and a first plan.
 
@@ -253,7 +254,7 @@ repository are built in the tests with test keys.
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
@@ -1148,6 +1149,10 @@ with this agent**, or was waiting to start again; choose **Online** to start it 
   and its releases stay; see [Agent factory](docs/agent-factory.md)).
 - Work stays private unless shared: a peer reaches only the folders the worker or owner
   explicitly shares with that peer.
+- **Its machine.** A worker tells its bosses what it set of its machine itself, else what its
+  owner set (`proofkin agent device`, `proofkin agent devbox`), else what its agent finds out.
+  Work repositories and Microsoft 365 content go to it only while that machine is
+  [company-managed](#company-managed-machines-and-work-repositories).
 - **Memory:** `proofkin worker memory tester --context glossary,architecture --lessons
   tester-lessons` copies those topics of alice's knowledge base (`proofkin kb`, with their
   Microsoft 365 marks) to the worker and puts them in front of every task it serves (at
@@ -1200,6 +1205,13 @@ would use that half, or when you press Stop. You approve
 sensitivity label and a link to the message. Nothing is kept of the messages read or of a
 rejected draft. Run it in the dialog's Where it listens tab, or with `proofkin standin learn`:
 see [Learn from this place](docs/stand-in.md#learn-from-this-place).
+
+**Assigned issues and work items** (preview, [#2193](https://github.com/mcbelton/proofkin/issues/2193)):
+a handler made from the Inbox's built-in **assigned-work** one takes the GitHub issues and Azure
+Boards work items assigned to you in your connected repositories, proposes a plan for each that
+runs only on the members you allow there, replies on the item once it starts, and follows it
+until its pull request merges. See
+[Assigned issues and work items](docs/stand-in.md#assigned-issues-and-work-items).
 
 ## Internet P2P
 
@@ -1862,7 +1874,12 @@ If a check program can't run `--version` successfully within 10 seconds, join li
 the checks that need it. If a required tool or sign-in is missing, no worker setup is saved.
 Repositories are linked like `proofkin repo link`, with a worktree per editing task and pull
 request steps enabled. Each invited folder gets the listed checks and allows one editing task
-at a time.
+at a time. A [work repository](docs/work-repositories.md#what-makes-a-repository-a-work-repository)
+is linked only on a [company-managed machine](#company-managed-machines-and-work-repositories):
+join refuses one before it sets anything up, saying so (run `proofkin agent device managed
+--profile NAME` first when the machine is managed and its agent can't tell). The invite says
+which of its repositories the boss's accounts make work ones, as the joining profile marks no
+account of its own.
 
 The boss admits the worker for chat only. Once the boss accepts, the worker allows the
 boss to delegate tasks with full access in the invited folders only. Join prints the start
@@ -1991,6 +2008,68 @@ peer sends and how the boss places work by it.
 `lib::trust::machine_readings_go_to_own_peers_and_to_another_persons_only_once_opted_in` and
 `lib::trust::a_rotated_key_keeps_the_machine_readings_choice` check the default and that the
 choice is kept (claim MACHINE-READINGS-1).
+
+### Company-managed machines and work repositories
+
+A member's hello tells its bosses whether its machine is **company-managed**, and which
+Microsoft Dev Box it is ([#2311](https://github.com/mcbelton/proofkin/issues/2311),
+[#886](https://github.com/mcbelton/proofkin/issues/886)). **Work repositories** and Microsoft 365
+content stay on managed machines; personal and open-source work goes to every member as before,
+with no setting needed. [docs/work-repositories.md](docs/work-repositories.md) has the whole
+rule; this is what to know and what to run.
+
+- **The agent finds out as it starts.** On Windows it reads `dsregcmd /status`: the machine is
+  managed when it is Entra joined, domain joined or enrolled in mobile device management (MDM,
+  as the MDM enrollments Windows keeps list it), and personal when it is none of those. One only
+  Entra *registered* (a work account added to it) and not enrolled is unknown, as `dsregcmd`
+  names the tenant's MDM whether it enrolled the machine or not. On macOS it reads `profiles
+  status -type enrollment`: managed when it is
+  enrolled in MDM. Elsewhere, or when the command fails or says nothing it can read, the machine
+  is **unknown**, which counts as not managed for work that stays on managed machines. So a
+  Linux machine, even a company's, is unknown until its owner says what it is.
+- **Its owner can say, and what they say wins over detection.** `proofkin agent device
+  managed|personal --profile P` sets it, `proofkin agent device --profile P` shows what the
+  agent tells and how it knows, and `--clear` goes back to what the agent finds out. A Dev Box
+  doesn't say on the machine which one it is, so its owner names it: `proofkin agent devbox
+  --dev-center NAME --project NAME --name NAME --profile P` (`--clear` forgets it). A running
+  agent tells its bosses when it starts again, and a digital worker goes by its owner's settings
+  where it sets none.
+- **What the boss learns.** Every boss learns whether the machine is managed or personal, and
+  how the member knows it (found on the machine, or set by its owner). Only a boss that gets the
+  machine's readings learns the Dev Box: your own bosses always, another person's once you share
+  them (`proofkin peers machine-readings`). The boss keeps it in its allowlist, so it knows while
+  the member is offline. A member on an older release tells neither, so it is unknown, with no
+  Dev Box, until it upgrades.
+- **Where it shows.** A peer's card under **Connected peers** says in its **Details** whether its
+  machine is company-managed, personal or not known to be managed, how that is known, and its Dev
+  Box (`device` and `devbox` of each peer in `GET /api/state`). `proofkin doctor` shows the same
+  for this machine, for each profile: how it found out (`dsregcmd /status`, `profiles status
+  -type enrollment` or your setting) or why it is unknown and the command that sets it, then the
+  Dev Box.
+- **What stays on managed machines.** A repository connected with a work account is a work
+  repository: one on a GitHub Enterprise host such as GHE.com, one on Azure Repos, or one reached
+  with a GitHub account you mark as work (`proofkin github work LOGIN --profile P`). Its folder
+  is never cloned on a personal or unknown member, `proofkin repo connect <url> --squad S` leaves
+  such members out, naming each and why, squad placement skips them (for plan steps and for
+  tasks you send to a squad), and the plan check refuses a step pinned to one
+  ([Squads and plans](#squads-and-plans), [Connect a repository](#connect-a-repository)). So do
+  the steps and sign-offs given its steps' results, its pull requests' peer reviews and
+  approvals, and tasks you send by hand, which a member that isn't managed also refuses itself
+  ([more](docs/work-repositories.md#what-stays-on-managed-members)). Work
+  IQ and other Microsoft 365 content never go to one either, with a grant or without: a member
+  on such a machine serves its own Work IQ (`mcp=workiq`) to no peer's task
+  ([more](docs/work-repositories.md#microsoft-365-content)).
+
+```powershell
+proofkin agent device managed --profile devbox2     # a company machine the agent can't read, such as a Linux one
+proofkin agent device personal --profile laptop     # your own laptop, though a work account is on it
+proofkin agent devbox --dev-center contoso-dc --project proofkin --name devbox2-box-1 --profile devbox2
+proofkin github work alice-contoso --profile boss   # the repositories this GitHub account reaches are work
+```
+
+Each skip and refusal says why and what to do
+([the messages](docs/troubleshooting.md#what-the-messages-mean)); the tests that check them are
+listed in [docs/work-repositories.md](docs/work-repositories.md#tests).
 
 ### Unusual delegation
 
@@ -2689,6 +2768,24 @@ report after api,tests @helper Write a one-paragraph status report
   sentence that says not to, in backticks, or merely mentioned. A member whose system isn't
   known yet might run it, so there is no warning until every member's is known. It's a
   warning: the plan runs.
+- **Work stays on managed machines.** A squad or `#any` step in the folder of a
+  [work repository](docs/work-repositories.md#what-makes-a-repository-a-work-repository), or
+  one that carries Microsoft 365 content (`workiq=`, the results of a `@workiq` step, or work
+  holding Microsoft 365 labels), skips a member whose machine is personal or not known to be
+  company-managed, by what its hello last told the boss
+  ([Company-managed machines](#company-managed-machines-and-work-repositories)), and says why:
+  *on devbox2: belton-devbox-ai skipped: a personal machine; work repositories stay on managed
+  machines*. It says *a machine not known to be managed* for an unknown one, and *Microsoft 365
+  content stays on managed machines* for that content. While no online member of the squad on a
+  managed machine can take it, it waits at the boss (*waiting for a member of #devs on a managed
+  machine: …*). The plan check refuses a step pinned to such a member, with `or #squad` or
+  without, and a squad step once none of its online members that can run it is on a managed
+  machine (*belton-devbox-ai is a personal machine, and folder 'app' there is a work repository
+  (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed machines. Pin
+  the step to a member on a managed machine.*); a pinned step the check didn't see fails when it
+  is sent, saying why (*belton-devbox-ai is a personal machine; work repositories stay on managed
+  machines*). Steps in a personal repository's folder, or the data folder, go to every member as
+  before, with no setting needed ([messages](docs/troubleshooting.md#what-the-messages-mean)).
 - **`#any`** is a squad that is built in: every peer on your allowlist, so a plan needs no
   squad set up, and a peer you allow later is in it at once. A step on `#any:folder` (or
   `#any`, for the `data` folder) goes where a step on a squad of all of them would: the
@@ -4643,15 +4740,20 @@ notes @helper workiq=meetings,email What was decided about the launch? Answer in
   source as chips.
 - The plan check needs the profile's Work IQ sign-in (`proofkin auth login workiq`), and a
   target that is one of your digital workers or a peer you granted Microsoft 365 content with
-  `proofkin peers allow <id> --name <name> --m365 <labels>`.
+  `proofkin peers allow <id> --name <name> --m365 <labels>`, on a company-managed machine: a
+  member whose machine is personal or not known to be managed gets no Microsoft 365 content,
+  with a grant or without ([work stays on managed
+  machines](docs/work-repositories.md#microsoft-365-content)).
 - A step with `workiq=` is marked as having Microsoft 365 content, like one with a marked
   `context=` topic. A peer only gets results whose sensitivity labels its grant includes;
-  your own workers get all that Work IQ allows. When the step goes to your own worker, the
+  your own workers get all that Work IQ allows, on managed machines. When the step goes to
+  your own worker, the
   labels are only known once it runs, so a later step for a peer gets a plan check
   **warning**, and is checked again when it is sent: it is refused if what was found has
   labels beyond the peer's grant.
 - Work IQ labels files and mail, but gives meetings, Teams chats and people no label
-  information, so those go only to your own workers, never to a peer. People results also
+  information, so those go only to your own workers on managed machines, never to a peer.
+  People results also
   come without Work IQ's decision on whether they may be handed out (`contentProtection`).
   They are directory entries (name, title, link) you can already see, so your own workers
   get them as if Work IQ had allowed them, and nothing made from them goes to a peer (they
@@ -7324,7 +7426,11 @@ license GitHub doesn't know are refused before anything is made. Once made, the 
 links to the repository on GitHub and offers **Open Lead** (a plan in the new folder) and
 **New from an idea** (a [flow from an idea](#from-an-idea) in it). **Link it on** can link
 it on one of your digital workers instead, with full access for you and pull request steps,
-ready for a flow from an idea.
+ready for a flow from an idea. A repository made with an account on a GitHub Enterprise host,
+or one you marked as a work account (`proofkin github work`), is a
+[work repository](docs/work-repositories.md#what-makes-a-repository-a-work-repository): it is made
+and linked only on a [company-managed machine](#company-managed-machines-and-work-repositories),
+so a worker or peer on another is refused, and a squad's member on one is left out, saying why.
 
 ```powershell
 proofkin repo create shop --starter node --profile alice                  # asks, then makes it
@@ -7360,6 +7466,23 @@ proofkin repo connect https://github.com/acme/shop --worker builder --gh-user al
 proofkin repo connect https://dev.azure.com/acme/shop/_git/shop --worker builder --az-user alice@example.com --profile alice
 proofkin repo show shop --profile alice   # how well Proofkin fits it
 ```
+
+A **work repository** (on a GitHub Enterprise host such as GHE.com, on Azure Repos, or reached
+with a GitHub account you marked with `proofkin github work`) is cloned only on members on
+[company-managed machines](#company-managed-machines-and-work-repositories).
+`proofkin repo connect <url> --squad S` leaves each personal and each unknown member of the squad
+out of it, naming it and why, and the managed members go on. The web UI's Connect lists them the
+same way in its clone stage:
+
+```text
+dev.azure.com/acme/app/app is a work repository (it is on Azure Repos): only managed machines get it
+builder: a personal machine, so it isn't cloned there: work repositories stay on managed machines
+laptop: a machine not known to be managed, so it isn't cloned there: work repositories stay on managed machines; if it is company-managed, run `proofkin agent device managed` there and start its agent again (upgrading an older release), then Connect again
+```
+
+The members left out aren't asked, a squad of none but such members is refused with those lines,
+and a personal repository goes to every member as before
+([Work repositories](docs/work-repositories.md)).
 
 Its last stage shows how well Proofkin fits the repository, as `proofkin repo show <folder>`
 and `GET /api/repos/{folder}/fit` do at any time: a row each for Host, Tracker, CI, Merge
@@ -10048,8 +10171,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them).
 - **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
   it is, its Proofkin version and whether it's older than this boss. **Details** opens the
-  rest: its endpoint id, providers, machine, upgrade hints and its buttons (**Availability**,
-  **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list updates.
+  rest: its endpoint id, providers, whether its machine is company-managed (found on the
+  machine or set by its owner) and its Dev Box, its machine, upgrade hints and its buttons
+  (**Availability**, **Pause**, **Machine limits…**, **Upgrade**). It stays open as the list
+  updates.
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
     composer and the tasks. Its sections are **This agent** (name and identity, your name,
@@ -10532,7 +10657,10 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
   - **Run task** and **Chat**: the agent that runs the task. A task for a squad or `#any`
     goes to a member whose model takes images, and only that member gets them. A task with
     documents, topics or links for a squad is refused unless every connected member it may
-    move to may have them, and never moves to one that may not.
+    move to may have them, and never moves to one that may not. One whose attachments hold
+    Microsoft 365 content moves to no member whose machine isn't company-managed, as squad
+    placement skips those for it ([Company-managed
+    machines](#company-managed-machines-and-work-repositories)).
   - **Plan**: the turn that drafts the plan gets them on every try. Running the plan keeps
     the images with it and gives them to each step a model runs. Through the API,
     `step_images` picks each step's own images (see the table below). A step's images go
@@ -11367,7 +11495,8 @@ Work IQ CLI says its EULA is not accepted`, with the fix below.
 | A billing or spending policy error | Step 4. |
 | `sign in again` after a while | The refresh token expired or was revoked: `proofkin auth login workiq ...` again. |
 | `the daily Work IQ budget ... is used up` | Wait for tomorrow, or raise it: `proofkin workiq budget --per-day N --profile P`. |
-| A step for a peer is refused for its Microsoft 365 content | The peer's grant doesn't cover those labels: `peers allow <peer> --m365 <labels>`, or send the step to your own worker. |
+| A step for a peer is refused for its Microsoft 365 content | The peer's grant doesn't cover those labels: `peers allow <peer> --m365 <labels>`, or send the step to your own worker on a managed machine. |
+| A step, sign-off or attachment is refused with *Microsoft 365 content stays on managed machines* | The member's machine is personal or not known to be managed, so it gets no Microsoft 365 content, grant or not. Send it to a member on a managed machine, or, if its machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again ([more](docs/work-repositories.md#microsoft-365-content), [the messages](docs/troubleshooting.md#what-the-messages-mean)). |
 | `kb import workiq` writes nothing | Every result was withheld because Work IQ didn't mark it `allowed`; try another query. |
 | `the retrieve tool reported an error: An error occurred invoking 'retrieve'` | If a step or import used Work IQ's `copilot` search (`all` or a list with `connectors`), Proofkin tries `grounding` once without connectors, unless `connectors` was the only source. If it still fails, follow the `grounding` error. For connectors alone, try rewording the query; for a query that doesn't need connectors, name the other sources to search (`workiq=email,files`, or `--from email,files`). |
 
@@ -11624,9 +11753,19 @@ kept plans change.
     isn't there is an error that says so, naming the plan's steps.
   - `board_items`: the tracker board, as `GET /api/tracker/items` returns it.
   - `read_issue`: an issue on GitHub with its sub-issues and needs.
-  - `read_pull_request`: a pull request's state, checks (with the failing job's log as a
-    CI-fix round shows it: whole, or an excerpt of its first failures and its last lines),
-    review threads and diff, cut to a size.
+  - `read_pull_request`: a pull request's state, the files it changes with their status,
+    additions and deletions (every one, or the first page of a long list, which `files_note`
+    says how to list on), its checks (with the failing job's log as a CI-fix round shows
+    it: whole, or an excerpt of its first failures and its last lines), review threads and
+    diff. The diff is made of the files' patches and cut to fit, and its `diff_note` says
+    where it was cut, which files it leaves out and how to read them, the next one by its
+    path or the rest of the diff a page at a time (see
+    [Reading a large pull request](docs/develop-sessions.md#reading-a-large-pull-request)).
+  - `read_pull_request_file`: one file a pull request changes, by its path: its patch, or
+    the whole file at the pull request's head commit, a page of at most 40,000 characters at
+    a time; or, in mode `files`, the list of the files it changes, a page at a time; or, in
+    mode `diff`, its whole diff, a page at a time, which reads a large pull request in the
+    fewest calls. Only a file the pull request changes, in a repository this agent links.
   - `get_run`: a plan or task run, as the Runs page shows it.
   - `lessons`: your decisions first (not for a turn that runs on a peer), then the lessons
     the plan drafter reads.
@@ -12962,7 +13101,12 @@ the pull request until it is done. It starts in practice, drafting everything fo
 grade; see [Reviews it's asked for](docs/stand-in.md#reviews-its-asked-for) and
 [pull request reviews](docs/inbox.md#pull-request-reviews). Its form under
 **Settings › Inbox** (or `proofkin inbox action set pr-review --mode live`) sets it, and
-`proofkin inbox action follows list|stop|extend` manages what it follows.
+`proofkin inbox action follows list|stop|extend` manages what it follows. Start a handler
+from the built-in **assigned-work** handler to have Proofkin propose a plan for each issue or
+Azure Boards work item assigned to you in your repositories, run it only on the members you
+allow there, with a pull request, reply on the work once it starts, and follow it until its
+pull request merges, reporting progress there ([Work items](docs/inbox.md#work-items)). Its
+settings are under Settings › Inbox, and in `proofkin inbox assigned-work`.
 
 See [docs/inbox.md](docs/inbox.md) for its sources and budget, a repository's Inbox settings,
 triage and its grading, the handlers with their policies, actions and follows, the commands,
@@ -13060,9 +13204,13 @@ and its data table.
   `peers allow ... --m365 General,Public,unlabeled` lets a peer receive Work IQ context
   with only those sensitivity labels (`unlabeled` allows content Work IQ says has no label;
   content with no label information, such as meetings and chats, goes to no peer), and
-  `--m365-tools` also lets its tasks use your Work IQ, read only. `--m365 off` on its own
+  `--m365-tools` also lets its tasks use your Work IQ, read only, while this machine is
+  company-managed ([more](docs/work-repositories.md#microsoft-365-content)). `--m365 off` on its own
   removes the grant (among label names, `off` is refused); allowing the peer again without
-  `--m365` keeps it. Your own digital workers get everything you can read.
+  `--m365` keeps it. Your own digital workers get everything you can read, while their machines
+  are company-managed: a member on a personal machine, or one not known to be managed, gets no
+  Microsoft 365 content, whatever its grant ([work stays on managed
+  machines](docs/work-repositories.md#microsoft-365-content)).
 - MCP servers and Microsoft 365 content act as you, so they are off for other people's peers
   (peers that aren't [your own](#your-own-peers), including entries with no account or with
   only your login typed for them) until you name or confirm them. An MCP offer reaches only your own
@@ -13089,7 +13237,8 @@ and its data table.
   or no grant for one of its labels, naming the step, the peer, the labels and the
   `peers allow ... --m365` command that grants them. The check is made again before each task
   is sent, and the step fails with the same message if the grant changed. Your own digital
-  workers are never refused.
+  workers are never refused for a grant; one on a machine that isn't company-managed is refused
+  all the same ([work stays on managed machines](docs/work-repositories.md#microsoft-365-content)).
 - Your knowledge goes to peers only within its sharing scope (#1551,
   [Sharing your knowledge with peers](docs/knowledge-sharing.md)). Each topic, and each skill
   of your own, is `private`, `own`, `peers` or `any`; a plan step's prompt takes it to the peer
@@ -14187,6 +14336,7 @@ table covers install, sign-in and connection errors.
 | `<provider> is not signed in for profile '<p>'` | The agent's profile has no account for that provider; run the printed `auth login` command. Agents never borrow the machine's global sign-in. |
 | `no GitHub CLI token for <user> on <host>` | Sign that account in to gh: `gh auth login --hostname <host>` (or `proofkin github login --new --host <host> --profile <p>`), then check `gh auth status`. |
 | `the GitHub account <user> can't use projects yet` | Its token lacks the `project` scope the tracker's board needs: **Grant access** on the Tracker card, or `proofkin github grant project --profile <p>`. |
+| `<repo> is a work repository (<why>), and this is a personal machine: work repositories stay on managed machines.` (or `a machine not known to be managed`) | `proofkin repo link`, `start`, `join`, `repo create` or Connect refused to clone a work repository (on a GitHub Enterprise host, on Azure Repos, or reached with an account you marked with `proofkin github work`) on a machine that isn't company-managed. Work on it from a member on a managed machine. If this machine is company-managed, run `proofkin agent device managed --profile <p>` and try again ([work repositories](docs/work-repositories.md), [the messages](docs/troubleshooting.md#what-the-messages-mean)). |
 | `Copilot rejected this profile's token` | The token is invalid, expired, or the account has no Copilot access. Sign in again with `auth login copilot`. |
 | Windows Firewall prompt on first run | Allow it for direct (faster) connections; if blocked, agents still connect through the relays. |
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
@@ -14246,7 +14396,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 
 ## Layout
 
-- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, and its operating system, `peers`, `chat`, `private_chat`, `task_request` (with a turn's or task's images, only to the peer that runs it), `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
+- [src/protocol.rs](src/protocol.rs): wire messages (`hello` with addresses, capabilities, models and the models its accounts offer, its operating system, and whether its machine is company-managed and its Dev Box, `peers`, `chat`, `private_chat`, `task_request` (with a turn's or task's images, only to the peer that runs it), `task_result`, `task_cancel`, `task_progress`, `load`, `shares`, `models`; unknown types are ignored) and the `p2pagents/1` ALPN; chat context uses a separate, one-shot stream
 - [src/agent.rs](src/agent.rs): `Agent` node on an iroh endpoint: allowlist enforcement, dialing, gossip, auto-reconnect, broadcast, task delegation with permissions and hourly limits, task slots and queue, live progress and load reports, the task grace for dropped peers, shutdown (telling peers)
 - [src/awake.rs](src/awake.rs): waits that count only the time the machine is awake (the task grace, a model run's limit, `timeout=`)
 - [src/watchdog.rs](src/watchdog.rs): the runtime-stall watchdog: a task on the agent's runtime beats every second, and a thread of its own says on stderr when the beats stop for 30 s of awake time and when they go on again
@@ -14281,7 +14431,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/standin/sources.rs](src/standin/sources.rs), [src/knowledge/link_source.rs](src/knowledge/link_source.rs) and [src/ui/standin_sources.rs](src/ui/standin_sources.rs): a stand-in topic's sources (files, links and Microsoft 365 searches, each kept as a private knowledge base topic), their limits, refreshes and weekly refresh; fetching a link under its address, redirect, size and time rules; and their web UI API (`/api/standin/topics/{name}/sources`)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
-- [src/inbox.rs](src/inbox.rs) and [src/inbox/](src/inbox): the [Inbox](docs/inbox.md): its items and requests (`inbox/requests.json`, owner-only), each connected repository's Inbox settings, its sources with their checkpoints and budgets, triage and its grades, how requests show, and the daily digest; [src/inbox/actions/](src/inbox/actions): its handlers, the engine that runs them, Proofkin's rules for them, the policies their proposals go by, the actions they take and undo, the built-in handlers' extension points and #2189's pull request reviews (`pr_review.rs`, with their review task and what it reads in `pr_review/`), and their follows; [src/main/inbox.rs](src/main/inbox.rs): `proofkin inbox`; [src/ui/inbox.rs](src/ui/inbox.rs) and [ui/inbox.js](ui/inbox.js): its API and the Inbox panel
+- [src/inbox.rs](src/inbox.rs) and [src/inbox/](src/inbox): the [Inbox](docs/inbox.md): its items and requests (`inbox/requests.json`, owner-only), each connected repository's Inbox settings, its sources with their checkpoints and budgets, triage and its grades, how requests show, and the daily digest; [src/inbox/actions/](src/inbox/actions): its handlers, the engine that runs them, Proofkin's rules for them, the policies their proposals go by, the actions they take and undo, the built-in handlers' extension points, #2189's pull request reviews (`pr_review.rs`, with their review task and what it reads in `pr_review/`) and the assigned-work handler, and their follows; [src/main/inbox.rs](src/main/inbox.rs): `proofkin inbox`; [src/ui/inbox.rs](src/ui/inbox.rs) and [ui/inbox.js](ui/inbox.js): its API and the Inbox panel
 - [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
@@ -14345,6 +14495,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them, how the plan check warns where a plan departs from them, and how a plan changes them
 - [docs/model-policy.md](docs/model-policy.md) and [src/models/policy.rs](src/models/policy.rs): the model policy ([#2269](https://github.com/mcbelton/proofkin/issues/2269)): the model, reasoning effort and context window each kind of plan step runs on, picked from what its target's members offer, what the plan drafter is told of each target's models, their costs and the picks there, the owner's own models in plan conventions (`models:`), and the plan check's refusal of a model or effort no member offers and its estimate of each step's premium requests; and the model and effort a pull request step's CI-fix and review rounds pick by what each is about ([src/pulls/round_model.rs](src/pulls/round_model.rs))
 - [docs/usual-absences.md](docs/usual-absences.md), [src/presence.rs](src/presence.rs) and [src/plan/absences.rs](src/plan/absences.rs): how the boss learns when each peer is usually away, how long it expects a step to take, how it places squad steps around those absences, and what the Peers pane gets of them
+- [docs/work-repositories.md](docs/work-repositories.md), [src/device.rs](src/device.rs), [src/work_guard.rs](src/work_guard.rs) and [src/plan/managed.rs](src/plan/managed.rs): [company-managed machines and work repositories](#company-managed-machines-and-work-repositories) ([#2311](https://github.com/mcbelton/proofkin/issues/2311)): what a member tells its bosses of its machine (managed, personal or unknown, found by `dsregcmd` or `profiles` or set with `proofkin agent device`, and the Dev Box it is, set with `proofkin agent devbox`), what makes a repository a work repository (a GitHub Enterprise host, Azure Repos, or an account marked with `proofkin github work`), and how clones, Connect a repository, squad placement, the plan check, sign-offs and attachments keep work repositories and Microsoft 365 content on managed machines
 - [docs/pull-request-branch-holder.md](docs/pull-request-branch-holder.md), [src/plan/holder_waits.rs](src/plan/holder_waits.rs), [src/plan/remakes.rs](src/plan/remakes.rs) and [src/agent/upgrade_holds.rs](src/agent/upgrade_holds.rs): a pull request step that waits for the member holding its branch while it is away or restarts onto an upgrade, a resume that ships it from the kept work on another member while that member stays away, and the boss holding back that member's upgrade until the step has taken the branch
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))
 - [docs/agent-factory.md](docs/agent-factory.md) and [docs/agent-factory/](docs/agent-factory): the design for the agent factory: agents described in plain words, evaluated, released signed and deployed as digital workers, with its spec, API contract, architecture, threat model and test plan (being built, tracked in [#175](https://github.com/mcbelton/proofkin/issues/175))

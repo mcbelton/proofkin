@@ -33,12 +33,12 @@
 //!   or an issue. Everything they post carries the AI label, and goes only to askers in the
 //!   owner's organization and to places outsiders can't read, checked again when it is made.
 //!   Built-in handlers, such as #2189's pull request reviews (see [`pr_review`]) and #2193's
-//!   work items to pull requests, plug in through [`builtin`], and reach the actions there. A
-//!   built-in's own rules may decline a request before any model is asked: a pull request too
-//!   big to review, or the owner's own, gets a polite reply and is handed over to the owner.
-//!   They may also decide proposals themselves, as #2189's reviews post a review's findings as
-//!   threads and approve a clean one, while the model writes the reply; and a request waits
-//!   while what they started for it runs, such as a review on the owner's squad.
+//!   assigned work (see [`assigned_work`]), plug in through [`builtin`], and reach the actions
+//!   there. A built-in's own rules may decline a request before any model is asked: a pull
+//!   request too big to review, or the owner's own, gets a polite reply and is handed over to
+//!   the owner. They may also decide proposals themselves, as #2189's reviews post a review's
+//!   findings as threads and approve a clean one, while the model writes the reply; and a
+//!   request waits while what they started for it runs, such as a review on the owner's squad.
 //! - The owner undoes a change made, where its host allows (see [`undo`]): a reply or a
 //!   comment deleted, an approval withdrawn, a work item deleted, an issue closed.
 //! - A handler with a follow follows what a request it ran on named (a pull request, a work item
@@ -46,7 +46,9 @@
 //!   and a number of runs (see [`follows`]): it looks every so often with the account the host
 //!   needs, or listens to a pull request's events on github.com, and a change runs the handler
 //!   again on what changed. Past its bounds, it tells the people it was acting with that the
-//!   owner takes over, and hands the request over to them.
+//!   owner takes over, and hands the request over to them. The assigned-work handler follows
+//!   each plan it started through instead, until its pull request merges, reporting progress on
+//!   its issue or work item (see [`assigned_work::through`]).
 //!
 //! The handlers and their runs are the owner's alone, as the Inbox is (see
 //! [`crate::inbox::owners_only`]): they stay on the owner's machine, in owner-only files, and
@@ -54,6 +56,7 @@
 //! squad gets the pull request's own texts and diff, never the request's items.
 
 pub mod act;
+pub mod assigned_work;
 pub mod builtin;
 pub mod engine;
 pub mod follows;
@@ -66,10 +69,11 @@ pub mod runs;
 mod tests;
 pub mod undo;
 
-pub use act::{Acting, Action, Change, Draft, Made, Planner, Started};
-pub use builtin::{About, BuiltIn, Declined, Gathered, Material, ReplyTo, Ruled, Ruling};
+pub use act::{Acting, Action, Change, Draft, ItemText, Made, Planner, Started};
+pub use assigned_work::AssignedWork;
+pub use builtin::{About, BuiltIn, Declined, Gathered, Material, ReplyTo, Ruled, Ruling, Scope};
 pub use engine::{Engine, Looked, Tools, spawn};
-pub use follows::{FollowStatus, Followed, Follows, Listener, Seen, Thing, Watched};
+pub use follows::{FollowStatus, Followed, Follows, Listener, Seen, Thing, Through, Watched};
 pub use handlers::{
     ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers, Mode,
     Policy, Refused, Saved, Until, Where,

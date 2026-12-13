@@ -572,8 +572,9 @@ fn plain(text: &str, markdown: bool) -> String {
 /// the comments in its discussion (`comments`, oldest first, of `total`): its title, then its
 /// description, acceptance criteria and discussion as plain text (see [`plain`]), each comment
 /// with who wrote it and when. People wrote it: it is redacted and cut as an issue's text is
-/// (see [`read_text`]), and the drafter reads it as external content.
-pub(super) fn for_draft(
+/// (see [`read_text`]), and the drafter reads it as external content. The Inbox's assigned-work
+/// handler reads a work item so too (see [`crate::inbox::actions::assigned_work`]).
+pub(crate) fn for_draft(
     project: &BoardsProject,
     id: u64,
     shown: &Value,

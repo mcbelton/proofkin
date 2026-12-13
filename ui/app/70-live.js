@@ -82,6 +82,7 @@ async function loadState() {
     typeof loadIdeas === "function" ? loadIdeas() : null,
     typeof loadInbox === "function" ? loadInbox() : null,
     typeof loadInboxHandlers === "function" ? loadInboxHandlers() : null,
+    typeof loadInboxAssigned === "function" ? loadInboxAssigned() : null,
     typeof loadTunnel === "function" ? loadTunnel() : null]);
 }
 
@@ -706,7 +707,7 @@ function init() {
     openScheduleDialog();
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#run-stats-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",

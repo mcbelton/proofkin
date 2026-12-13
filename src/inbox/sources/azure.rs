@@ -100,7 +100,7 @@ fn projects(repos: &[OnRepo]) -> Vec<Project<'_>> {
 }
 
 /// `text` as a WIQL string, its quotes doubled.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
@@ -312,7 +312,7 @@ async fn work_items(
 
 /// A person as Azure DevOps gives one: their name and unique name, from an identity or from
 /// `Name <name@example.com>`.
-fn person(value: Option<&Value>) -> (String, String) {
+pub(crate) fn person(value: Option<&Value>) -> (String, String) {
     match value {
         Some(Value::Object(_)) => {
             let value = value.unwrap_or(&Value::Null);

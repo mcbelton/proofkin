@@ -1237,6 +1237,7 @@ async fn run_connection(
 
     let advertised_upgrade = inner.allows_peer_upgrade(&peer_id);
     let advertised_control = inner.allows_peer_control(&peer_id);
+    let own_facts = inner.device_for(&peer_id);
     let hello = Message::Hello {
         name: inner.name.clone(),
         version: Some(inner.upgrades.version.clone()),
@@ -1270,6 +1271,8 @@ async fn run_connection(
         os: Some(std::env::consts::OS.to_owned()),
         display_name: inner.display_name.lock().unwrap().clone(),
         tasks: Some(inner.held_tasks(&peer_id)),
+        device: own_facts.device,
+        devbox: own_facts.devbox,
     };
     if let Message::Hello { catalog, .. } = &hello {
         inner
@@ -1312,6 +1315,8 @@ async fn run_connection(
         os,
         display_name,
         tasks,
+        device,
+        devbox,
     } = serde_json::from_str(&first)?
     else {
         bail!("expected hello");
@@ -1331,6 +1336,9 @@ async fn run_connection(
     if let Some(os) = os {
         inner.remember_os(peer_id, &os);
     }
+    // What it tells of its machine replaces what it told before: an older peer's hello tells
+    // nothing, which leaves it unknown and with no Dev Box (#2311, #886).
+    inner.remember_device(peer_id, crate::device::Facts { device, devbox });
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let close = Arc::new(Notify::new());

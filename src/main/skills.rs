@@ -114,6 +114,55 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Show or set whether this machine is company-managed, as this agent tells its bosses when
+    /// it connects: managed when it is Entra joined, domain joined or enrolled in mobile device
+    /// management, which the agent finds out as it starts on Windows (dsregcmd /status) and
+    /// macOS (profiles status -type enrollment); elsewhere it is unknown. What you set wins over
+    /// what it finds out, for this profile's digital workers too; --clear goes back to it. A
+    /// running agent tells its bosses when it starts again.
+    #[command(after_help = "\
+examples:
+  proofkin agent device --profile alice
+  proofkin agent device personal --profile alice
+  proofkin agent device managed --profile alice
+  proofkin agent device --clear --profile alice")]
+    Device {
+        /// managed or personal.
+        #[arg(value_enum, conflicts_with = "clear")]
+        setting: Option<proofkin::device::Management>,
+        /// Forget your setting: the agent finds it out again.
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Show or set the Microsoft Dev Box this machine is, as this agent tells its bosses when it
+    /// connects: its dev center, its project and its name. A Dev Box doesn't say on the machine
+    /// which one it is, so only what you set names it, for this profile's digital workers too;
+    /// --clear forgets it. Your own bosses learn it, and another person's only when you share
+    /// this machine's readings with it (proofkin peers machine-readings). A running agent tells
+    /// its bosses when it starts again.
+    #[command(after_help = "\
+examples:
+  proofkin agent devbox --profile alice
+  proofkin agent devbox --dev-center contoso-dc --project proofkin --name alice-box-1 --profile alice
+  proofkin agent devbox --clear --profile alice")]
+    Devbox {
+        /// The dev center the Dev Box is in.
+        #[arg(long, value_name = "NAME", requires_all = ["project", "name"], conflicts_with = "clear")]
+        dev_center: Option<String>,
+        /// The project it is in, in that dev center.
+        #[arg(long, value_name = "NAME", requires_all = ["dev_center", "name"], conflicts_with = "clear")]
+        project: Option<String>,
+        /// The Dev Box's own name.
+        #[arg(long, requires_all = ["dev_center", "project"], conflicts_with = "clear")]
+        name: Option<String>,
+        /// Forget the Dev Box: the agent tells its bosses of none.
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -197,7 +246,7 @@ pub(super) fn run_skill(command: SkillCommand) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
+pub(super) async fn run_agent_command(command: AgentCommand) -> Result<()> {
     let uses = |a: &proofkin::skills::AgentDef| {
         [("skills", &a.skills), ("MCP servers", &a.mcp)]
             .into_iter()
@@ -338,6 +387,26 @@ pub(super) fn run_agent_command(command: AgentCommand) -> Result<()> {
             }
             println!("  housekeeping: {}", config.housekeeping.summary());
             println!("  priority: {}", config.honor_priority.summary());
+        }
+        AgentCommand::Device {
+            setting,
+            clear,
+            profile,
+        } => super::device::run_device(setting, clear, &profile).await?,
+        AgentCommand::Devbox {
+            dev_center,
+            project,
+            name,
+            clear,
+            profile,
+        } => {
+            let devbox = match (dev_center, project, name) {
+                (Some(dev_center), Some(project), Some(name)) => {
+                    Some(proofkin::device::DevBox::new(&dev_center, &project, &name)?)
+                }
+                _ => None,
+            };
+            super::device::run_devbox(devbox, clear, &profile)?
         }
     }
     Ok(())

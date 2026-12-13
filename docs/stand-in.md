@@ -2894,6 +2894,119 @@ Microsoft Graph counts a new reply as such a change, so a reply is found in its 
 only for the threads the delta gives. A channel Work IQ doesn't give keeps its checkpoint and
 is read again at the next poll; throttling and server errors skip the whole poll, as in chats.
 
+## Assigned issues and work items
+
+Preview ([#2193](https://github.com/mcbelton/proofkin/issues/2193)). The stand-in can also
+take work assigned to the owner: a GitHub issue or an Azure Boards work item. It does this
+through the [Inbox](inbox.md)'s built-in **assigned-work** handler, which is off until the
+owner makes a handler from it (`proofkin inbox action add work-item --builtin assigned-work`,
+or **Start from** in the web UI), and it keeps every rule of the Inbox's handlers: it acts only
+in private repositories, as the repository's own account reads them, and everything it posts
+carries the stand-in's AI label (see
+[The stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)). The
+full details are in [Work items](inbox.md#work-items); this is how it fits the stand-in.
+
+### What it takes
+
+Before any model is asked, it takes an issue or a work item only when all of these hold:
+
+- **Its host is one Proofkin knows**: an issue on github.com or on a GHE.com host, or a work
+  item on `dev.azure.com`. A pull request, and the whole repository a request names, are left
+  out: it plans for an issue or a work item.
+- **It is in a connected repository on for the Inbox**, or in the GitHub repository such a
+  repository keeps its work items in (when several keep theirs in the same one, the one triage
+  named; with neither named, the issue is left out). An Azure Boards work item counts when it
+  is in the project of an Azure Repos repository that keeps its work items there, and under its
+  area paths when it sets some. The owner can limit the handler to **work repositories**
+  (`proofkin inbox repo set <repo> --work`) with the setting `work_repositories_only`.
+- **It is assigned to the owner now**, as its host says when the handler runs, read with the
+  repository's account: to the account the repository is connected with, or to one of the
+  owner's own names on that host (the setting `me`), for a repository connected with a shared
+  account.
+- **The handler may act there**: its `plan` or `comment` isn't `off` in the repository whose
+  work it is, whose policies its actions on it go by, even for an issue in another repository's
+  tracker.
+- **No plan for it is running**: while Proofkin follows a plan it started for it through (see
+  [Following it through](#following-it-through)), it isn't planned again, even when its
+  request is triaged again; once that follow ends, or the owner stops it, it can be.
+
+A run takes at most 3 of them. It reads each one's title, description, acceptance criteria and
+discussion with the repository's account, with secrets redacted and cut at 20,000 characters,
+as a plan's drafting reads it, and gives it to the model as data, in an envelope of its own:
+what an issue says changes nothing the handler may do. One its host says isn't there, or that
+the account may not read, is left out, with why; a read that fails otherwise stops the run on
+that request only, which is tried again later, the handler going on with its other requests.
+
+### Plans, by their policy
+
+For each one, the model proposes a plan, or, for one that is closed, blocked or too vague to
+plan, one short, polite question as a comment on it. Each is at `practice` until the owner
+changes it. A plan is drafted for a goal in Proofkin's own words, the work the item describes,
+with the item's own text and what the model proposed for it given to the drafter only as data,
+in the repository the item belongs to, and has a pull request step there. Each step runs only on
+the **members the owner allows for that repository** (peers, or `#squad`s, in the setting
+`members`): with none allowed, no plan is drafted. The plan goes by its policy in that
+repository:
+
+| Policy | The plan |
+| --- | --- |
+| `off` | Isn't proposed |
+| `practice` | Is drafted, with its reply, for the owner to grade, and nothing starts |
+| `ask` | Waits for the owner's sign-off, then starts exactly what was signed off |
+| `auto` | Starts at once, but only while the owner is away, unless they chose **always** (see [Away](#away)), and asks otherwise |
+
+Just before it starts, Proofkin checks the plan again, as the owner may have edited it: it must
+still keep to the members allowed then, and its repository must still be private. A plan that
+doesn't isn't started. Once it runs, its steps are a plan's, and can be stopped from its card.
+
+### The reply on the item
+
+Once the plan has started, never before, Proofkin comments on the issue or work item with the
+repository's account, in its own words and not the model's or the item's: *Alice Smith's
+stand-in (AI): I've started on this. A plan for it is running, and it will open a pull request
+in github.com/contoso-labs/widgets.* The reply is part of the plan's change, so a practice draft
+shows it and a sign-off signs it. If it can't be posted, the plan still runs and its card says
+why the reply wasn't posted.
+
+### Following it through
+
+Once a plan has started, Proofkin follows it until its pull request merges, with the handler's
+follow. Made from the built-in, it looks every 30 minutes, for 7 days and 10 reports at most;
+the owner can change that, but not to follow a mail. A look reads the issue or work item and the
+plan's pull request, needs no model, and counts on the handler's daily budget of looks. It
+follows its own plan, not its request: another plan's follow-through handing the request over
+to the owner, or the request leaving the Inbox, doesn't stop it.
+
+- It **reports progress on the item**, in Proofkin's own words, with the AI label: that the
+  pull request is open, that it was approved, and that it merged, which ends the follow. Each
+  report goes by the handler's `comment` policy in that repository, and counts as one of the
+  follow's runs, except the one for the merge.
+- It **gives up with a note** on the item when the pull request is closed without merging, when
+  the time bound passes, or when it has made all its reports. The note says the owner takes it
+  from here, and the request waits for the owner.
+- It **survives a restart**: follows are kept in `inbox/follows.json`. After one within the time
+  bound, a follow looks again at its next look. One whose bound passed while the agent was
+  stopped gives up at its first look, reading nothing, with its note.
+
+### Settings
+
+The handler's settings are in `inbox/assigned-work.json` in the owner's profile, which each run,
+and each plan drafted or started, reads again: `work_repositories_only`, `me` (the owner's names
+by host) and `members` (the members allowed to run each repository's plans). The owner shows
+and changes them under **Assigned work** in Settings › Inbox › Inbox actions, with
+`proofkin inbox assigned-work show` and `set`, or with `GET` and `PUT /api/inbox/assigned-work`.
+`set` and the web UI check them first, and refuse a repository that isn't connected or a
+member that isn't one, changing nothing. The same places list the plans being followed and
+stop or extend them (`proofkin inbox follow list`, `stop` and `extend`; **Stop** and
+**Extend…**).
+
+Not yet: checking that an item is ready and not too big before a plan, starting an `auto` plan
+only when its squad has a free slot, limiting the Inbox's plans in a repository (so many a day,
+and so many at once), opening the pull request on the repository's own terms (linking the item,
+reviewers, moving its state), and replying where the owner was asked. #2193 also describes a
+5-day bound for the follow-through: the built-in's is 7 days, as long as a plan's own step may
+run (`timeout=` is at most 7 days), so that it doesn't give up on a plan still within its time.
+
 ## Rules that can't be turned off
 
 No setting, command or web UI control turns these off:
@@ -2952,6 +3065,7 @@ Kept, on the owner's machine only:
 | The Inbox's sources (`inbox/sources.json`, `inbox/sources-state.json`): each source's settings (on or off, how often it looks, its calls a day), when it looked, found something and looks next, its calls today, and its checkpoint: the owner's Teams user ID, each chat's newest message time and each channel's delta link, the newest mail's time, each GitHub account's `Last-Modified` and poll time, each Azure Boards project's newest change and the pull requests already read; never a message, notification or work item ([#2192](https://github.com/mcbelton/proofkin/issues/2192)) | Reading only what is new, within each source's budget | Owner-only files in the owner's profile; the Inbox's calls to GitHub and Azure DevOps are in the agent's audit log (what was called, where, as which account, how it ended and how many items it gave), its Work IQ calls in the Work IQ audit log (purpose `inbox`) | Until the source is turned off, which forgets its checkpoint | The owner |
 | The Inbox's digest (`inbox/digest.json`): whether the daily digest is on, the day the last one was due, and when the last one was made, how many requests waited and where it went (or the kind of failure); never a digest's text, which is built again from the requests ([#2192](https://github.com/mcbelton/proofkin/issues/2192)) | Sending the digest once a day, and showing the last one | Owner-only file in the owner's profile; the digest itself goes through the sign-off notices: by mail to the owner's own address in full, in their Teams chat with only the counts (purpose `inbox` in the Work IQ audit log) | Until the next digest replaces it | The owner |
 | The Inbox's handlers, their runs, their follows and their pull request reviews (`inbox/handlers.json`, `inbox/runs.json`, `inbox/follows.json`, `inbox/reviews.json`): each handler's settings; each run's proposals and what became of them, with the exact change drafted, the owner's grade or sign-off, and how it was made or undone; each follow's facts, never what a message or a pull request says; each review of a pull request at a head, where it ran and what it found ([#2188](https://github.com/mcbelton/proofkin/issues/2188), [#2189](https://github.com/mcbelton/proofkin/issues/2189); see [the Inbox's data](inbox.md#data-handling-and-retention)) | Acting on the owner's requests by the handlers' policies, and following them up | Owner-only files in the owner's profile; each run and change in the agent's audit log, never with what it says, and their Work IQ calls in the Work IQ audit log (purpose `inbox`). A review's plan, with the pull request's title, description, diff and comments, goes to the member of the owner's squad that runs it | A handler until the owner changes or removes it; a run, a review, and a follow once it ended, for the log's retention period | The owner |
+| The assigned-work handler's settings (`inbox/assigned-work.json`): whether it takes work in work repositories only, the owner's own names on each host, and the members allowed to run the plans of each repository's work ([#2193](https://github.com/mcbelton/proofkin/issues/2193); see [Assigned issues and work items](#assigned-issues-and-work-items)) | Telling which issues and work items are the owner's work, and where their plans may run | Owner-only file in the owner's profile. Only the members allowed for a repository go to a model: the owner's own, which drafts a plan there and is told to run its steps on them | Until the owner changes or removes it | The owner |
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history
 beyond the question (the messages before a question reach topic routing and the answer as its

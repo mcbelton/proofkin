@@ -532,8 +532,10 @@ function settingsApply(hash, focus = true) {
   // Repository accounts and Repository trackers (#2197) are read as the page opens: only
   // Settings shows them.
   if (!before.open && typeof loadRepoAccounts === "function") loadRepoAccounts().then(settingsRefresh, () => {});
-  // So are the Inbox's handlers (#2188): another of the owner's tabs may have changed them.
+  // So are the Inbox's handlers (#2188) and the assigned-work handler's settings (#2193):
+  // another of the owner's tabs may have changed them.
   if (!before.open && typeof loadInboxHandlers === "function") loadInboxHandlers().then(settingsRefresh, () => {});
+  if (!before.open && typeof loadInboxAssigned === "function") loadInboxAssigned().catch(() => {});
   const search = document.getElementById("settings-search");
   if (before.section !== route.section && search.value) search.value = "";
   settingsShow();

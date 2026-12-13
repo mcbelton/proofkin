@@ -14,8 +14,9 @@
 //! sign-off (see [`edit_proposal`], [`sign_off`] and [`decline_proposal`]), undoes a change one
 //! made, where its host allows (see [`undo`]), and lists their follows, stopping or extending
 //! each (see [`list_follows`]). Triaging a request again gives one a handler handed over to the
-//! owner back to the handlers. While the web UI runs, it drafts and starts the plans the
-//! handlers propose (see [`serve_plans`]).
+//! owner back to the handlers. The built-in assigned-work handler's settings, and the work it
+//! follows through, are shown and changed here too (see [`assigned_work`]). While the web UI
+//! runs, it drafts and starts the plans the handlers propose (see [`serve_plans`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -32,8 +33,8 @@ use super::{ApiError, AppState, Shared, internal};
 use crate::audit::AuditLog;
 use crate::inbox::actions::{
     self, ActionKind, ActionPolicy, AutoWhen, Budget, BuiltIn, Edit, Follow, Follows, Grading,
-    Handler, HandlerChange, Handlers, Planner, Policy, Proposal, Refusal, Run, Runs, Started,
-    Tools, Until, Where, act, builtin, follows,
+    Handler, HandlerChange, Handlers, ItemText, Planner, Policy, Proposal, Refusal, Run, Runs,
+    Started, Tools, Until, Where, act, assigned_work, builtin, follows,
 };
 use crate::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State as RequestState, WorkItems, digest,
@@ -659,11 +660,69 @@ pub(super) async fn extend_follow(
     Ok(Json(json!({ "follow": view::follow_json(&extended) })))
 }
 
+/// The assigned-work handler's settings (see [`assigned_work::to_json`]).
+fn assigned_work_of(profile: &Profile) -> Result<Value, ApiError> {
+    assigned_work::to_json(profile).map_err(failed)
+}
+
+/// The assigned-work handler's settings and the work it follows through (see
+/// [`assigned_work_of`]).
+pub(super) async fn assigned_work(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    Ok(Json(assigned_work_of(&profile)?))
+}
+
+/// Changes the assigned-work handler's settings, as `proofkin inbox assigned-work set` does:
+/// `{"work_repositories_only", "me", "members"}`, each given replacing what they have, `me` the
+/// owner's names by host and `members` the members of each repository, peers by name and squads
+/// as `#squad` (see [`assigned_work::set`]). Answers them as [`assigned_work`] does. Refused,
+/// changing nothing, with 400 naming the field.
+pub(super) async fn set_assigned_work(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let body = object("settings", &body)?;
+    only(
+        "settings",
+        body,
+        &["work_repositories_only", "me", "members"],
+    )?;
+    let named = |field: &str, value: &Value| -> Result<BTreeMap<String, Vec<String>>, ApiError> {
+        match value {
+            Value::Null => Ok(BTreeMap::new()),
+            Value::Object(by) => by
+                .iter()
+                .map(|(key, listed)| Ok((key.clone(), list(&format!("{field}.{key}"), listed)?)))
+                .collect(),
+            _ => Err(refused(
+                field,
+                format!("{field} is an object: each key with its list"),
+            )),
+        }
+    };
+    let mut change = assigned_work::SettingsChange::default();
+    if let Some(only) = body.get("work_repositories_only") {
+        change.work_repositories_only = Some(switch("work_repositories_only", only)?);
+    }
+    if let Some(me) = body.get("me") {
+        change.me = named("me", me)?;
+        change.all_me = true;
+    }
+    if let Some(members) = body.get("members") {
+        change.members = named("members", members)?;
+        change.all_members = true;
+    }
+    assigned_work::set(&profile, change).map_err(|(field, e)| refused(field, format!("{e:#}")))?;
+    Ok(Json(assigned_work_of(&profile)?))
+}
+
 /// The plans of the owner's Inbox handlers, which this agent's web UI drafts and starts while
 /// it runs (see [`Planner`]): drafted by the profile's own model as Plan › Draft drafts one,
-/// and started as Run plan starts one, from the Inbox. The repositories a plan works in are
-/// those its folders are in, as the members that may run its steps report them, as the plan
-/// check reads them.
+/// and started as Run plan starts one, from the Inbox. An issue or a work item a handler read
+/// already goes to the drafter as it read it, as data, and isn't read again. The repositories a
+/// plan works in are those its folders are in, as the members that may run its steps report
+/// them, as the plan check reads them.
 struct Plans(Weak<Shared>);
 
 /// Why a plan isn't drafted or started once the web UI stopped.
@@ -671,13 +730,23 @@ const STOPPED: &str = "the agent's web UI stopped";
 
 #[async_trait::async_trait]
 impl Planner for Plans {
-    async fn draft(&self, goal: &str, issue: Option<&str>) -> Result<String, String> {
+    async fn draft(
+        &self,
+        goal: &str,
+        issue: Option<&str>,
+        read: Option<&ItemText>,
+    ) -> Result<String, String> {
         let s = self.0.upgrade().ok_or(STOPPED)?;
         let ask: crate::plan_draft::Ask =
             serde_json::from_value(json!({ "goal": goal, "issue": issue }))
                 .map_err(|e| format!("{e}"))?;
         let by = format!("{} (from the Inbox)", super::factory::owner(&s));
-        let drafted = super::draft_plan(&s, ask, &by, false)
+        let read = read.map(|read| crate::tracker::IssueForDraft {
+            text: read.text.clone(),
+            parent: None,
+            labels: read.labels.clone(),
+        });
+        let drafted = super::ops::draft_plan_read(&s, ask, read, &by)
             .await
             .map_err(|(_, Json(body))| {
                 body["error"]

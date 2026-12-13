@@ -126,6 +126,26 @@ pub enum Message {
         /// requesters send every task again, as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tasks: Option<Vec<u64>>,
+        /// Whether the sender's machine is company-managed, and whether it found that out or its
+        /// owner set it (#2311, see [`crate::device`]): the receiver keeps it with the sender.
+        /// Absent while it is unknown, and on older peers; one this release can't read counts as
+        /// absent.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "readable"
+        )]
+        device: Option<crate::device::DeviceFact>,
+        /// The Microsoft Dev Box the sender's machine is, and whether it found that out or its
+        /// owner set it (#886): told only to receivers that get its machine's readings (its
+        /// owner's own peers, and another person's it opted in, #1214). Absent otherwise, when it
+        /// is none, and on older peers; one this release can't read counts as absent.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "readable"
+        )]
+        devbox: Option<crate::device::DevBoxFact>,
     },
     Peers {
         addrs: Vec<EndpointAddr>,
@@ -1635,6 +1655,15 @@ fn known_priority<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_default())
 }
 
+/// A value as a peer sends it: one this release can't read, from a newer peer, is none, and the
+/// message it came in still reads.
+fn readable<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// One of the receiver's tasks waiting for a slot of the sender (see [`Message::Load`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedTask {
@@ -2999,11 +3028,57 @@ mod tests {
             os: Some("linux".into()),
             display_name: Some("Belton Albert".into()),
             tasks: Some(vec![12, 40]),
+            device: Some(crate::device::DeviceFact {
+                management: crate::device::Management::Managed,
+                source: crate::device::Source::Found,
+            }),
+            devbox: Some(crate::device::DevBoxFact {
+                devbox: crate::device::DevBox::new("contoso-dc", "proofkin", "alice-box-1")
+                    .unwrap(),
+                source: crate::device::Source::Set,
+            }),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), msg);
         let said = r#","offers":{"claude":[{"id":"claude-opus-5.5","name":"Claude Opus 5.5","efforts":["high","max"]}]}"#;
         assert!(json.contains(said), "{json}");
+        let device_said = r#","device":{"management":"managed","source":"found"}"#;
+        let devbox_said = r#","devbox":{"dev_center":"contoso-dc","project":"proofkin","name":"alice-box-1","source":"set"}"#;
+        assert!(
+            json.contains(device_said) && json.contains(devbox_said),
+            "{json}"
+        );
+        // A receiver that doesn't know the machine's facts, as an older boss, reads the rest.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            Hello {
+                name: String,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        assert!(matches!(
+            serde_json::from_str::<Older>(&json).unwrap(),
+            Older::Hello { name } if name == "a"
+        ));
+        // Facts a newer peer tells in a form this release can't read count as untold.
+        let newer = json
+            .replace(
+                device_said,
+                r#","device":{"management":"managed","source":"guessed"}"#,
+            )
+            .replace(devbox_said, r#","devbox":"alice-box-1""#);
+        let Message::Hello {
+            name,
+            device,
+            devbox,
+            ..
+        } = serde_json::from_str(&newer).unwrap()
+        else {
+            panic!("a hello");
+        };
+        assert!(name == "a" && device.is_none() && devbox.is_none());
         // An older peer's hello has no models or offers: it reads as saying nothing.
         let older = json.replace(said, "").replace(
             r#","models":{"claude":{"default":"claude-sonnet-5.5","allowed":["claude-sonnet-5.5","claude-opus-5.5"],"effort":"max","efforts":["high","max"]}}"#,
@@ -3024,6 +3099,8 @@ mod tests {
             .replace(r#","os":"linux""#, "")
             .replace(r#","display_name":"Belton Albert""#, "")
             .replace(r#","tasks":[12,40]"#, "")
+            .replace(device_said, "")
+            .replace(devbox_said, "")
             .replace(r#","version":"0.35.0""#, "");
         assert!(
             !older.contains("models") && !older.contains("offers"),
@@ -3048,6 +3125,8 @@ mod tests {
             os,
             display_name,
             tasks,
+            device,
+            devbox,
             ..
         } = serde_json::from_str(&older).unwrap()
         else {
@@ -3072,6 +3151,8 @@ mod tests {
                 && os.is_none()
                 && display_name.is_none()
                 && tasks.is_none()
+                && device.is_none()
+                && devbox.is_none()
         );
         // One older than efforts reads as no default effort, and any allowed.
         let no_effort = json.replace(r#","effort":"max","efforts":["high","max"]"#, "");

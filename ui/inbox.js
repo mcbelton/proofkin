@@ -19,7 +19,11 @@
 // forbidden, saying an organization may require a human reviewer), when auto acts, a built-in
 // handler's own settings (#2189's pull request reviews: their size limit, reviews a day, squad
 // and the reply's tone), its follow and its daily budget. Each handler's card lists what it
-// follows now, with Stop and Extend… (#2189). Under each request, the panel shows
+// follows now, with Stop and Extend… (#2189). After them, the built-in assigned-work handler's
+// settings (#2193, GET /api/inbox/assigned-work): whether it takes work in work repositories
+// only, the owner's names on each host and the members that may run each repository's plans,
+// which Change… saves whole (PUT /api/inbox/assigned-work); and each plan it follows through
+// until its pull request merges, with Extend… and Stop. Under each request, the panel shows
 // what its handlers did: its follows (GET /api/inbox/follows) with where they stand, their next
 // look and their deadline, Stop and Extend…; and its handlers' runs (GET /api/inbox/runs), each
 // proposal with what became of it by its policy: a practice draft to grade as the stand-in's
@@ -86,10 +90,23 @@ const inboxState = {
    * couldn't be read. */
   offer: null,
   offerError: "",
+  /** GET /api/inbox/assigned-work's answer: { settings, error, follows }, the assigned-work
+   * handler's settings and the plans it follows through (#2193); null until it loads, and on a
+   * digital worker's agent. Why it couldn't be read, in the agent's words. */
+  assigned: null,
+  assignedError: "",
+  /** What a follow-through's button waits on ("stop" or "extend"), its error in the agent's
+   * words, and its open Extend… form ({ hours, runs, busy, error }), each by the follow's id. */
+  assignedBusy: new Map(),
+  assignedErrors: new Map(),
+  assignedForms: new Map(),
+  /** The button that opened the assigned-work settings dialog. */
+  assignedOpener: null,
   /** Answers older than the last request are dropped. */
   seq: 0,
   reposSeq: 0,
   handlersSeq: 0,
+  assignedSeq: 0,
 };
 
 /** Where requests stand, in the order the panel lists them, each with its chip. */
@@ -2001,8 +2018,9 @@ function inboxHandlerSyncFollow() {
 }
 
 /** A built-in handler picked brings its kind, and what a handler made from it starts with: its
- * mode, actions and follow, and its own settings at their defaults, which the owner can change
- * before adding it. A kind of the owner's own is typed. */
+ * mode, actions and follow, when it has one, such as the assigned-work handler's follow-through
+ * (#2193), and its own settings at their defaults, which the owner can change before adding it.
+ * A kind of the owner's own is typed. */
 function inboxHandlerPickBuiltin() {
   const builtin = inboxBuiltin($("#inbox-handler-builtin").value);
   const kind = $("#inbox-handler-kind");
@@ -2202,6 +2220,345 @@ async function submitInboxHandler(e) {
   }
 }
 
+// ---------- the assigned-work handler: Settings › Inbox › Inbox actions (#2193) ----------
+
+/** Loads the assigned-work handler's settings and the plans it follows through into Settings ›
+ * Inbox › Inbox actions. A digital worker's agent refuses them, and the part stays hidden
+ * without a word; another failure shows there, in the agent's words. */
+async function loadInboxAssigned() {
+  const seq = ++inboxState.assignedSeq;
+  try {
+    const answer = await api("/api/inbox/assigned-work");
+    if (seq !== inboxState.assignedSeq) return;
+    inboxState.assigned = answer;
+    inboxState.assignedError = "";
+  } catch (err) {
+    if (seq !== inboxState.assignedSeq) return;
+    inboxState.assigned = null;
+    inboxState.assignedError = err.status === 403 ? "" : `The assigned-work settings can't be read: ${err.message}`;
+  }
+  renderInboxAssigned();
+}
+
+/** `by`, names by host or members by repository, in words: "github.com: alice-gh; …", or
+ * `none` when it has none. */
+function inboxAssignedWords(by, none) {
+  const each = Object.entries(by ?? {}).map(([key, names]) => `${key}: ${names.join(", ")}`);
+  return each.length ? each.join("; ") : none;
+}
+
+/** Draws the assigned-work part: its settings, or why they can't be read, then each plan it
+ * follows through, newest first, with Extend… and Stop while it follows. Focus stays on the
+ * control it was on. */
+function renderInboxAssigned() {
+  const part = $("#inbox-assigned");
+  if (!part) return;
+  const answer = inboxState.assigned;
+  part.hidden = !inboxState.available || (!answer && !inboxState.assignedError);
+  if (part.hidden) return;
+  const active = document.activeElement;
+  const kept = part.contains(active) ? active.dataset.assignedFocus : null;
+  $("#inbox-assigned-change").hidden = !answer;
+  const invalid = answer?.error ? `Its settings aren't valid, so it doesn't run until you fix them: ${answer.error}` : "";
+  $("#inbox-assigned-error").textContent = inboxState.assignedError || invalid;
+  const settings = answer?.settings;
+  const facts = settings ? [
+    ["Work repositories only", settings.work_repositories_only ? "Yes" : "No: every repository on for your Inbox"],
+    ["Your names", inboxAssignedWords(settings.me, "None: work assigned to the accounts your repositories are connected with")],
+    ["Members", inboxAssignedWords(settings.members, "None: no plan is drafted for any repository's work")],
+  ] : [];
+  $("#inbox-assigned-settings").replaceChildren(...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", {}, ...wholeWords(value))]));
+  const follows = answer?.follows ?? [];
+  const none = answer ? [el("li", { class: "empty muted small", text: "Nothing yet. Each plan it starts is followed here until its pull request merges." })] : [];
+  $("#inbox-assigned-follows").replaceChildren(...(follows.length ? follows.map(inboxAssignedFollowNode) : none));
+  if (kept) part.querySelector(`[data-assigned-focus="${kept}"]`)?.focus();
+}
+
+/** Follow-through `f`'s card: what it follows and until when, where it stands, its runs and
+ * looks, its next look and its deadline (or when it ended), why and what showed it was done;
+ * then its Extend… form when open, and Extend… and Stop while it follows. */
+function inboxAssignedFollowNode(f) {
+  const id = `inbox-assigned-f-${f.id}`;
+  const busy = inboxState.assignedBusy.get(f.id);
+  const following = f.status === "following";
+  const form = following ? inboxState.assignedForms.get(f.id) : null;
+  const look = INBOX_FOLLOW_STATES[f.status] ?? { text: f.status, chip: "waiting" };
+  const when = following ? [...inboxFollowWhen(f), `stops by ${stamp(f.deadline_ms)}`]
+    : f.ended_ms ? [`ended ${stamp(f.ended_ms)}`] : [];
+  const meta = [
+    `${f.runs} of ${f.max_runs} ${f.max_runs === 1 ? "run" : "runs"}`,
+    `${f.looks} ${f.looks === 1 ? "look" : "looks"}`,
+    ...when,
+  ].join(" · ");
+  const button = (name, text, attrs) => el("button", {
+    type: "button", class: "btn small", "data-assigned-focus": `${f.id}-${name}`, "aria-describedby": `${id}-what`, disabled: Boolean(busy), ...attrs,
+  }, text);
+  return el("li", { class: "inbox-follow", "data-follow": f.id, "data-state": f.status },
+    el("div", { class: "inbox-follow-top" },
+      el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-assigned-focus": `${f.id}-what` },
+        ...wholeWords(`${f.what} until ${f.until_shown}`)),
+      el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
+    el("p", { class: "task-meta" }, ...wholeWords(meta)),
+    f.why ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(f.why))) : null,
+    f.evidence ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(`What showed it: ${f.evidence}`))) : null,
+    form ? inboxAssignedExtendForm(f, form) : null,
+    el("p", { class: "form-error", id: `${id}-error`, role: "alert", text: inboxState.assignedErrors.get(f.id) ?? "" }),
+    following ? el("div", { class: "inbox-answer-buttons" },
+      button("extend", "Extend…", {
+        "aria-expanded": form ? "true" : "false", "aria-controls": `${id}-extend`, title: "Give it more time or more runs",
+        onclick: () => inboxAssignedToggleExtend(f),
+      }),
+      button("stop", busy === "stop" ? "Stopping…" : "Stop", { "data-icon": "stop", onclick: () => inboxAssignedStop(f) })) : null);
+}
+
+/** Focus on the assigned-work part's control `key`. */
+function inboxAssignedFocus(key) {
+  document.querySelector(`#inbox-assigned [data-assigned-focus="${key}"]`)?.focus();
+}
+
+/** Keeps follow-through `follow` as the agent answered with it, here and under its request in
+ * the Inbox panel. */
+function inboxAssignedKeep(follow) {
+  if (!follow) return;
+  const follows = inboxState.assigned?.follows ?? [];
+  const at = follows.findIndex((x) => x.id === follow.id);
+  if (at >= 0) follows[at] = follow;
+  inboxKeepFollow(follow);
+  renderInbox();
+}
+
+/** Opens follow-through `f`'s Extend… form, or closes it. */
+function inboxAssignedToggleExtend(f) {
+  if (inboxState.assignedForms.has(f.id)) {
+    inboxAssignedCloseExtend(f);
+    return;
+  }
+  inboxState.assignedForms.set(f.id, { hours: "", runs: "", busy: false, error: "" });
+  inboxState.assignedErrors.delete(f.id);
+  renderInboxAssigned();
+  inboxAssignedFocus(`${f.id}-hours`);
+}
+
+/** Closes follow-through `f`'s Extend… form, unless it saves, focus going back to Extend…. */
+function inboxAssignedCloseExtend(f) {
+  if (inboxState.assignedForms.get(f.id)?.busy) return;
+  inboxState.assignedForms.delete(f.id);
+  renderInboxAssigned();
+  inboxAssignedFocus(`${f.id}-extend`);
+}
+
+/** Follow-through `f`'s Extend… form: more hours and more runs, each with its bound, then
+ * Cancel and Extend; Escape closes it. */
+function inboxAssignedExtendForm(f, form) {
+  const id = `inbox-assigned-f-${f.id}`;
+  const latest = f.started_ms + INBOX_FOLLOW_MAX_HOURS * 3600 * 1000;
+  const number = (name, label, hint) => {
+    const input = el("input", {
+      type: "number", min: "0", step: "1", inputmode: "numeric", id: `${id}-${name}`, value: form[name],
+      "data-assigned-focus": `${f.id}-${name}`, disabled: form.busy, "aria-describedby": `${id}-${name}-hint ${id}-extend-error`,
+    });
+    input.addEventListener("input", () => {
+      form[name] = input.value;
+    });
+    return el("div", { class: "field" },
+      el("label", { for: input.id, text: label }),
+      input,
+      el("span", { class: "muted small", id: `${id}-${name}-hint`, text: hint }));
+  };
+  const node = el("form", { class: "inbox-answer-form", id: `${id}-extend`, novalidate: true, "aria-label": `Extend the follow-through of ${f.what}` },
+    el("div", { class: "form-grid" },
+      number("hours", "More hours", `Never past ${stamp(latest)}, 14 days after it started.`),
+      number("runs", "More runs", `It has ${f.max_runs}; never more than 100.`)),
+    el("p", { class: "form-error", id: `${id}-extend-error`, role: "alert", text: form.error }),
+    el("div", { class: "form-actions" },
+      el("button", { type: "button", class: "btn small", "data-assigned-focus": `${f.id}-extend-cancel`, disabled: form.busy, onclick: () => inboxAssignedCloseExtend(f) }, "Cancel"),
+      el("button", { type: "submit", class: "btn small primary", "data-assigned-focus": `${f.id}-extend-save`, disabled: form.busy }, form.busy ? "Extending…" : "Extend")));
+  node.addEventListener("submit", (e) => {
+    e.preventDefault();
+    return inboxAssignedExtend(f);
+  });
+  node.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || form.busy) return;
+    e.preventDefault();
+    e.stopPropagation();
+    inboxAssignedCloseExtend(f);
+  });
+  return node;
+}
+
+/** Extends follow-through `f` by the hours and runs its form asks for: whole numbers, not both
+ * none. Extend says "Extending…" meanwhile; a refusal shows in the form in the agent's words,
+ * keeping what was typed. */
+async function inboxAssignedExtend(f) {
+  const form = inboxState.assignedForms.get(f.id);
+  if (!form || form.busy) return;
+  const hours = inboxWhole(form.hours);
+  const runs = inboxWhole(form.runs);
+  const wrong = hours === null ? "hours" : runs === null ? "runs" : !hours && !runs ? "hours" : null;
+  if (wrong) {
+    form.error = hours === null || runs === null ? "Give whole numbers of hours and runs." : "Give the hours or the runs to add.";
+    renderInboxAssigned();
+    inboxAssignedFocus(`${f.id}-${wrong}`);
+    return;
+  }
+  const body = {};
+  if (hours) body.hours = hours;
+  if (runs) body.runs = runs;
+  form.busy = true;
+  form.error = "";
+  inboxState.assignedBusy.set(f.id, "extend");
+  renderInboxAssigned();
+  try {
+    const answer = await api(`/api/inbox/follows/${encodeURIComponent(f.id)}/extend`, { method: "POST", body: JSON.stringify(body) });
+    inboxState.assignedForms.delete(f.id);
+    inboxState.assignedBusy.delete(f.id);
+    inboxAssignedKeep(answer.follow);
+    renderInboxAssigned();
+    inboxAssignedFocus(`${f.id}-extend`);
+    toast(`Extended the follow-through of ${f.what}`);
+  } catch (err) {
+    inboxState.assignedBusy.delete(f.id);
+    form.busy = false;
+    form.error = err.message;
+    renderInboxAssigned();
+    inboxAssignedFocus(`${f.id}-${err.body?.field === "runs" ? "runs" : "hours"}`);
+  }
+}
+
+/** Stops follow-through `f` once the owner confirms: it looks and reports no more. Stop says
+ * "Stopping…" meanwhile; a refusal shows on its card, in the agent's words. */
+async function inboxAssignedStop(f) {
+  if (inboxState.assignedBusy.has(f.id)) return;
+  const ok = await confirmDialog({
+    title: `Stop following ${f.what} through?`,
+    body: "It looks no more, and reports nothing more on the issue or work item. Its plan runs on.",
+    confirm: "Stop following",
+    danger: true,
+    focusFallback: () => document.querySelector(`#inbox-assigned [data-assigned-focus="${f.id}-stop"]`) ?? $("#inbox-assigned-h"),
+  });
+  if (!ok) return;
+  inboxState.assignedBusy.set(f.id, "stop");
+  inboxState.assignedErrors.delete(f.id);
+  renderInboxAssigned();
+  let stopped = false;
+  try {
+    const answer = await api(`/api/inbox/follows/${encodeURIComponent(f.id)}/stop`, { method: "POST" });
+    inboxAssignedKeep(answer.follow);
+    stopped = true;
+  } catch (err) {
+    inboxState.assignedErrors.set(f.id, err.message);
+  } finally {
+    inboxState.assignedBusy.delete(f.id);
+    renderInboxAssigned();
+  }
+  inboxAssignedFocus(`${f.id}-${stopped ? "what" : "stop"}`);
+}
+
+/** `by`, names by host or members by repository, one a line as the dialog takes them:
+ * "github.com: alice-gh, alice". */
+function inboxAssignedLines(by) {
+  return Object.entries(by ?? {}).map(([key, names]) => `${key}: ${names.join(", ")}`).join("\n");
+}
+
+/** The dialog's lines `text` as names by host or members by repository: each line a key, a
+ * colon (not one of a URL's "://") and its names, separated by commas; a key without names is
+ * left out. `{ by }`, or `{ wrong }`, the first line that isn't one. */
+function inboxAssignedParse(text) {
+  const by = {};
+  for (const raw of String(text ?? "").split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^(.+?)\s*:(?!\/\/)\s*(.*)$/.exec(line);
+    if (!m) return { wrong: line };
+    const names = m[2].split(",").map((name) => name.trim()).filter(Boolean);
+    if (names.length) by[m[1]] = [...(by[m[1]] ?? []), ...names];
+  }
+  return { by };
+}
+
+/** Opens the assigned-work settings dialog from `opener`, filled with the settings as the agent
+ * last answered them (none when they aren't valid). */
+function openInboxAssigned(opener) {
+  const answer = inboxState.assigned;
+  if (!answer) return;
+  const settings = answer.settings ?? {};
+  inboxAssignedClearErrors();
+  $("#inbox-assigned-only").checked = Boolean(settings.work_repositories_only);
+  $("#inbox-assigned-me").value = inboxAssignedLines(settings.me);
+  $("#inbox-assigned-members").value = inboxAssignedLines(settings.members);
+  inboxState.assignedOpener = opener;
+  $("#inbox-assigned-dialog").showModal();
+  $("#inbox-assigned-only").focus();
+}
+
+/** Clears the dialog's errors. */
+function inboxAssignedClearErrors() {
+  for (const node of document.querySelectorAll("#inbox-assigned-form .form-error")) node.textContent = "";
+  for (const node of document.querySelectorAll("#inbox-assigned-form [aria-invalid]")) node.removeAttribute("aria-invalid");
+}
+
+/** Says `message` under the dialog's field `field` ("me" or "members"), marks it and focuses it. */
+function inboxAssignedInvalid(field, message) {
+  $(`#inbox-assigned-${field}-error`).textContent = message;
+  const control = $(`#inbox-assigned-${field}`);
+  control.setAttribute("aria-invalid", "true");
+  control.focus();
+}
+
+/** Saves the dialog's settings whole with PUT /api/inbox/assigned-work: what it leaves out goes.
+ * A line that isn't one is said under its field, sending nothing. Its button says "Saving…"
+ * meanwhile; a refusal shows under the field the agent names, in its words, keeping what was
+ * typed. */
+async function submitInboxAssigned(e) {
+  e.preventDefault();
+  const save = $("#inbox-assigned-save");
+  if (save.disabled) return;
+  inboxAssignedClearErrors();
+  const me = inboxAssignedParse($("#inbox-assigned-me").value);
+  if (me.wrong !== undefined) {
+    inboxAssignedInvalid("me", `Write a host, a colon, then your names there: “${me.wrong}” isn't one.`);
+    return;
+  }
+  const members = inboxAssignedParse($("#inbox-assigned-members").value);
+  if (members.wrong !== undefined) {
+    inboxAssignedInvalid("members", `Write a repository, a colon, then its members: “${members.wrong}” isn't one.`);
+    return;
+  }
+  const body = { work_repositories_only: $("#inbox-assigned-only").checked, me: me.by, members: members.by };
+  const label = save.textContent;
+  save.disabled = true;
+  save.textContent = "Saving…";
+  try {
+    inboxState.assigned = await api("/api/inbox/assigned-work", { method: "PUT", body: JSON.stringify(body) });
+    inboxState.assignedError = "";
+    renderInboxAssigned();
+    $("#inbox-assigned-dialog").close();
+    toast("Saved the assigned-work settings");
+  } catch (err) {
+    const field = String(err.body?.field ?? "").split(".")[0];
+    if (field === "me" || field === "members") inboxAssignedInvalid(field, err.message);
+    else showRequestError($("#inbox-assigned-dialog-error"), err);
+  } finally {
+    save.disabled = false;
+    save.textContent = label;
+  }
+}
+
+/** Wires the assigned-work part and its dialog (guarded with the page's others). */
+function initInboxAssigned() {
+  $("#inbox-assigned-change").addEventListener("click", (e) => openInboxAssigned(e.currentTarget));
+  $("#inbox-assigned-form").addEventListener("submit", submitInboxAssigned);
+  $("#inbox-assigned-cancel").addEventListener("click", () => $("#inbox-assigned-dialog").close());
+  for (const id of ["me", "members"]) {
+    $(`#inbox-assigned-${id}`).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
+  $("#inbox-assigned-dialog").addEventListener("close", () => {
+    const opener = inboxState.assignedOpener;
+    inboxState.assignedOpener = null;
+    (opener?.isConnected && !opener.hidden ? opener : $("#inbox-assigned-h"))?.focus();
+  });
+}
+
 /** Wires Settings › Inbox › Inbox actions and its dialog (guarded with the page's others). */
 function initInboxHandlers() {
   $("#inbox-handler-add").addEventListener("click", (e) => openInboxHandler(null, e.currentTarget));
@@ -2263,4 +2620,5 @@ function initInbox() {
     opener?.focus();
   });
   if ($("#inbox-handler-dialog")) initInboxHandlers();
+  if ($("#inbox-assigned-dialog")) initInboxAssigned();
 }

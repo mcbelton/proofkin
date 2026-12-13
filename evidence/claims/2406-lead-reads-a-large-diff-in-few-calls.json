@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "READ-FILE-5",
+      "area": "lead sessions",
+      "claim": "A lead reads a large pull request whole within a turn's tool calls, however many files it changes (issue #2406). read_pull_request_file in mode diff, with no path, reads the pull request's whole diff, its files' patches in the order read_pull_request lists them, in pages of at most 40,000 characters that end at the end of a line, each saying which page it is of how many, its lines, the files they are in and the exact call that reads the next; read_pull_request's diff_note gives the exact call that reads the rest of a cut diff, from the page it stopped in. Put together with the diff read_pull_request shows, the pages are the whole diff, and a page past the last is refused. A pull request shaped as #2399, of 30 files and some 535 KB of patches, one of them without a patch and four pages long at its head, is read whole in 19 tool calls with read_pull_request and a review, of the 30 a turn makes by default.",
+      "tests": [
+        "lib::ui::develop::github::a_pull_request_of_many_files_is_read_whole_within_a_turns_tool_calls"
+      ]
+    },
+    {
+      "id": "READ-FILE-6",
+      "area": "lead sessions",
+      "claim": "read_pull_request_file lists the files a pull request changes once while its head and base commits stay where they are (issue #2406): each call reads the pull request first, for those commits, and a turn's later calls of the same pull request, in any mode, read nothing more of its list of files. Once a push moves its head, or its base moves, its files are listed again.",
+      "tests": [
+        "lib::ui::develop::github::a_pull_requests_files_are_listed_again_only_once_its_head_or_base_moves"
+      ]
+    }
+  ]
+}

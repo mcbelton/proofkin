@@ -31,14 +31,20 @@
 //! A follow keeps facts (states, commit IDs, counts and times), never what a message or a pull
 //! request says, but for an owner's condition, the evidence the model quoted to show it was met
 //! (see [`Followed::evidence`]).
+//!
+//! The assigned-work handler (#2193) follows through instead (see [`Through`] and
+//! [`crate::inbox::actions::assigned_work::through`]): not from a run on a triage, but from each
+//! plan it started for an issue or a work item, it follows that issue or work item and the pull
+//! request the plan opens, and reports progress on it in Proofkin's own words, with no model.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use super::handlers::{Handler, MAX_FOLLOW_RUNS, MAX_FOR_HOURS, Until};
+use super::handlers::{Follow, Handler, MAX_FOLLOW_RUNS, MAX_FOR_HOURS, Until};
 use super::policies::Refusal;
 use super::rules::{Allowed, Rules};
 use crate::inbox::{Ref, Request, Source, cut, redacted};
@@ -195,6 +201,22 @@ impl Seen {
     }
 }
 
+/// What a follow-through of the assigned-work handler follows besides its issue or work item
+/// (#2193): the plan the handler started for it, and the pull request that plan opens (see
+/// [`crate::inbox::actions::assigned_work::through`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Through {
+    /// The repository the plan works in, where its pull request opens (`host/slug`).
+    pub repo: String,
+    /// The plan, as the agent's web UI that started it numbers it.
+    pub plan: u64,
+    /// The run it started as: its pull request's description names it.
+    pub run: String,
+    /// Its pull request in `repo`, once a look found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<u64>,
+}
+
 /// Whether a follow listens to what it follows on github.com (see [`listen`]), as the agent
 /// last told it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +302,10 @@ pub struct Followed {
     /// or why there was none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// For a follow-through of the assigned-work handler (#2193): the plan it started for what
+    /// it follows, and that plan's pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<Through>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -287,6 +313,47 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Followed {
+    /// The follow `id` of `handler`, by its `follow`, of `thing` for request `request`, from
+    /// `now`: following, with nothing seen yet.
+    fn new(
+        id: String,
+        handler: &Handler,
+        follow: &Follow,
+        request: &str,
+        thing: Thing,
+        now: u64,
+    ) -> Self {
+        let hours = u64::from(follow.for_hours.clamp(1, MAX_FOR_HOURS));
+        Self {
+            id,
+            handler: handler.kind.clone(),
+            request: request.to_owned(),
+            thing,
+            until: follow.until.clone(),
+            every_mins: follow.every_mins,
+            max_runs: follow.max_runs,
+            started: now,
+            deadline: now + hours * HOUR,
+            status: FollowStatus::Following,
+            runs: 0,
+            looks: 0,
+            why: String::new(),
+            ended: None,
+            next: None,
+            paused: None,
+            woken: None,
+            looked: None,
+            seen: None,
+            failures: 0,
+            missed: None,
+            evidence: None,
+            listening: None,
+            me: None,
+            note: None,
+            through: None,
+        }
+    }
+
     /// Whether it follows still.
     pub fn following(&self) -> bool {
         self.status == FollowStatus::Following
@@ -333,17 +400,52 @@ impl Followed {
         self.woken = Some(note(&why));
     }
 
+    /// What it follows, in words: "pull request github.com/x/y#12"; for a follow-through, its
+    /// issue or work item and its plan's pull request: "issue github.com/x/y#5 and its pull
+    /// request github.com/x/y#12".
+    pub fn what(&self) -> String {
+        let what = self.thing.describe();
+        match &self.through {
+            None => what,
+            Some(Through {
+                repo,
+                pull: Some(number),
+                ..
+            }) => format!("{what} and its pull request {repo}#{number}"),
+            Some(Through { repo, plan, .. }) => {
+                format!("{what} and the pull request its plan {plan} opens in {repo}")
+            }
+        }
+    }
+
     /// In words: "pull request github.com/x/y#12 until its pull request is approved:
     /// following, 1 of 5 runs".
     pub fn describe(&self) -> String {
         format!(
             "{} until {}: {}, {} of {} runs",
-            self.thing.describe(),
+            self.what(),
             self.until.describe(),
             self.status.name(),
             self.runs,
             self.max_runs
         )
+    }
+
+    /// The follow as the web UI's API and `proofkin inbox follow list --json` answer it: as
+    /// kept, with what it follows, until when and where it stands in words, and its times in
+    /// milliseconds since the Unix epoch.
+    pub fn to_json(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        let ms = |secs: u64| json!(secs.saturating_mul(1000));
+        value["what"] = json!(self.what());
+        value["until_shown"] = json!(self.until.describe());
+        value["shown"] = json!(self.describe());
+        value["started_ms"] = ms(self.started);
+        value["deadline_ms"] = ms(self.deadline);
+        value["next_ms"] = self.next.map_or(Value::Null, ms);
+        value["looked_ms"] = self.looked.map_or(Value::Null, ms);
+        value["ended_ms"] = self.ended.map_or(Value::Null, ms);
+        value
     }
 }
 
@@ -508,35 +610,41 @@ pub(super) fn start(
             return Ok(false);
         }
         let id = follows.new_id();
-        let hours = u64::from(follow.for_hours.clamp(1, MAX_FOR_HOURS));
-        follows.follows.push(Followed {
-            id,
-            handler: handler.kind.clone(),
-            request: request.id.clone(),
-            thing,
-            until: follow.until.clone(),
-            every_mins: follow.every_mins,
-            max_runs: follow.max_runs,
-            started: now,
-            deadline: now + hours * HOUR,
-            status: FollowStatus::Following,
-            runs: 0,
-            looks: 0,
-            why: String::new(),
-            ended: None,
-            next: None,
-            paused: None,
-            woken: None,
-            looked: None,
-            seen: None,
-            failures: 0,
-            missed: None,
-            evidence: None,
-            listening: None,
-            me: None,
-            note: None,
-        });
+        let started = Followed::new(id, handler, follow, &request.id, thing, now);
+        follows.follows.push(started);
         Ok(true)
+    })
+}
+
+/// Starts following through, at `now`, on `thing`, an issue or a work item of request
+/// `request` that `handler`'s plan `through` started for (#2193, see
+/// [`crate::inbox::actions::assigned_work::through`]), when the handler has a follow and doesn't
+/// follow `thing` for the request already. Returns its ID when it started one.
+pub(in crate::inbox::actions) fn start_through(
+    profile: &Profile,
+    handler: &Handler,
+    request: &str,
+    thing: Thing,
+    through: Through,
+    now: u64,
+) -> Result<Option<String>> {
+    let Some(follow) = &handler.follow else {
+        return Ok(None);
+    };
+    Follows::update(profile, |follows| {
+        let followed = follows.following().any(|f| {
+            f.handler.eq_ignore_ascii_case(&handler.kind)
+                && f.request == request
+                && f.thing == thing
+        });
+        if followed {
+            return Ok(None);
+        }
+        let id = follows.new_id();
+        let mut started = Followed::new(id.clone(), handler, follow, request, thing, now);
+        started.through = Some(through);
+        follows.follows.push(started);
+        Ok(Some(id))
     })
 }
 
@@ -614,12 +722,16 @@ pub fn extend(profile: &Profile, id: &str, hours: u32, runs: u32) -> Result<Foll
 
 /// Whether one of `profile`'s follows follows still, so that the agent keeps Work IQ at hand:
 /// a follow reads a mail or Teams thread through it, and any follow may post its note in one
-/// when it hands its request over, where its handler last replied (see [`watch`]).
+/// when it hands its request over, where its handler last replied (see [`watch`]). A
+/// follow-through reads and posts on its issue or work item only, with its repository's
+/// account, so it needs none.
 pub fn wants_workiq(profile: &Profile) -> Result<bool> {
     if !Follows::path(profile).exists() {
         return Ok(false);
     }
-    Ok(Follows::load(profile)?.following().next().is_some())
+    let follows = Follows::load(profile)?;
+    let mut following = follows.following();
+    Ok(following.any(|follow| follow.through.is_none()))
 }
 
 /// Removes from `profile`'s follows at `now` each that ended longer ago than the retention

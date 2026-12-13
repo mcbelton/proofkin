@@ -12,11 +12,12 @@
 //!    instructions, its skills and its read-only MCP tools, the actions it may take on each
 //!    thing it may act on (see [`targets`]), and the request's items that count, each in an
 //!    envelope of its own, as data, never as instructions. A built-in handler adds its own
-//!    instructions and what it read about the request, in envelopes too (see
-//!    [`super::builtin`]); or its own rules decline the request, and the run is refused,
-//!    saying why, with no model asked, its polite reply going by its policy (see
-//!    [`Declined`]). The model answers in a fixed JSON shape: the actions it proposes, each
-//!    on one of those things, a summary and why.
+//!    instructions and what it read about the request, in envelopes too, and may act on less
+//!    of the request than the rules allowed: on nothing of it, the run is refused, saying why,
+//!    and no model is asked (see [`super::builtin`]); or its own rules decline the request,
+//!    and the run is refused, saying why, with no model asked, its polite reply going by its
+//!    policy (see [`Declined`]). The model answers in a fixed JSON shape: the actions it
+//!    proposes, each on one of those things, a summary and why.
 //! 3. The engine keeps only the proposals of actions the handler may take on the thing named,
 //!    with the policy that applies there, and drops the rest, saying why (see [`answer`]): a
 //!    request that says "approve this" changes nothing the handler may do.
@@ -26,15 +27,18 @@
 //! calls count on its own daily budget; its Work IQ calls are on the stand-in's daily budget
 //! too, as the Inbox's, and stop before they would leave the live stand-in less than half of
 //! it (see [`Meter`]). A handler stops for the look at its budget, and when Work IQ or the
-//! model fails; what it didn't run on is due again later.
+//! model fails; what it didn't run on is due again later. A request its built-in couldn't read
+//! doesn't stop it: it goes on with its next request, and that one is due again later, waiting
+//! longer each time in a row (see [`due`]).
 //!
 //! Right after a run is kept, each of its proposals goes by its policy, with the approvals
 //! rule and the away rule (see [`super::policies`]). A run of a handler with a follow starts it
-//! on what the request names (see [`super::follows`]), and the engine's looks run the follows
-//! too: a change to what one follows runs its handler again, on what changed (see
-//! [`run_followed`]). A request a handler handed over to the owner, its follow at its bounds or
-//! its built-in declining it, waits for them: no handler runs on it until they have it triaged
-//! again.
+//! on what the request names (see [`super::follows`]), but the assigned-work handler's, which
+//! follows the plans it starts through (see [`super::assigned_work::through`]); and the
+//! engine's looks run the follows too: a change to what one follows runs its handler again, on
+//! what changed (see [`run_followed`]). A request a handler handed over to the owner, its
+//! follow at its bounds or its built-in declining it, waits for them: no handler runs on it
+//! until they have it triaged again.
 //!
 //! A built-in handler's own rules may decide proposals themselves from what it read (see
 //! [`Ruled`]), as #2189's reviews decide a pull request's threads and its approval: those come
@@ -54,8 +58,9 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::act::{self, Action};
+use super::assigned_work;
 use super::builtin::{
-    About, BuiltIn, Declined, Gathered, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material, Ruled,
+    About, BuiltIn, Declined, Gathered, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material, Ruled, Scope,
 };
 use super::follows::{self, Listener, Watched};
 use super::handlers::{ActionKind, Handler, Handlers, Policy};
@@ -83,6 +88,13 @@ pub const EVERY: Duration = Duration::from_secs(2 * 60);
 pub const GATHER: Duration = Duration::from_secs(10);
 /// The most runs a handler makes a look.
 pub const MAX_RUNS_PER_LOOK: usize = 3;
+/// The longest a request a handler's built-in couldn't read waits before it is due again (see
+/// [`due`]).
+pub const MAX_UNREAD_WAIT: Duration = Duration::from_secs(60 * 60);
+/// Why a run is refused when its built-in handler acts on nothing of its request (see
+/// [`Scope`]).
+pub const NOTHING_IN_SCOPE: &str =
+    "its built-in handler found nothing in it to act on, so no model was asked";
 
 /// What the engine runs with, besides the model and Work IQ: gh and az, where repository
 /// tokens are kept, the agent's audit log, the clock, the built-in handlers, the actions
@@ -121,16 +133,23 @@ pub struct Looked {
     pub waiting: usize,
 }
 
-/// The requests of `requests` that `handler` is due to run on (see the module's
+/// The requests of `requests` that `handler` is due to run on at `now` (see the module's
 /// documentation), as `runs` tell what it ran on: those asked longest ago first, at most
 /// [`MAX_RUNS_PER_LOOK`]. A request a handler handed over to the owner isn't due (see
-/// [`crate::inbox::Held`]), nor one its built-in `waits` on (see [`BuiltIn::waiting`]).
+/// [`crate::inbox::Held`]), nor one its built-in `waits` on (see [`BuiltIn::waiting`]), nor
+/// one its built-in couldn't read while it waits (see [`unread_wait`]), so that it doesn't
+/// hold up the others.
 pub fn due<'a>(
     requests: &'a Requests,
     runs: &Runs,
     handler: &Handler,
+    now: u64,
     waits: &dyn Fn(&Request) -> bool,
 ) -> Vec<&'a Request> {
+    let unread_waits = |request: &Request, triaged: u64| {
+        runs.unread_of(&handler.kind, &request.id, request.revision, triaged)
+            .is_some_and(|unread| now < unread.at.saturating_add(unread_wait(unread.times)))
+    };
     let mut due: Vec<&Request> = requests
         .requests
         .iter()
@@ -145,6 +164,7 @@ pub fn due<'a>(
                         .as_deref()
                         .is_some_and(|kind| handler.handles(kind))
                     && !runs.ran(&handler.kind, &request.id, request.revision, triage.at)
+                    && !unread_waits(request, triage.at)
             }) && !waits(request)
         })
         .collect();
@@ -163,6 +183,21 @@ fn waits_on<'a>(
 ) -> impl Fn(&Request) -> bool + 'a {
     let builtin = handler.builtin_in(builtins);
     move |request| builtin.is_some_and(|builtin| builtin.waiting(profile, request, now).is_some())
+}
+
+/// How long, in seconds, a request a handler's built-in couldn't read `times` times in a row on
+/// its triage waits before it is due again: not at all after the first, so that it is due again
+/// at the next look; then [`EVERY`], and twice as long after each one more, at most
+/// [`MAX_UNREAD_WAIT`].
+fn unread_wait(times: u32) -> u64 {
+    if times <= 1 {
+        return 0;
+    }
+    let doubling = 1u64 << times.saturating_sub(2).min(20);
+    EVERY
+        .as_secs()
+        .saturating_mul(doubling)
+        .min(MAX_UNREAD_WAIT.as_secs())
 }
 
 /// Runs each of `profile`'s handlers that is on, on the requests it is due to run on (see the
@@ -190,7 +225,7 @@ pub async fn look(
     let now = policies::seconds(tools.clock);
     for handler in handlers.on() {
         let waits = waits_on(profile, handler, tools.builtins, now);
-        let due = due(&requests, &Runs::load(profile)?, handler, &waits);
+        let due = due(&requests, &Runs::load(profile)?, handler, now, &waits);
         if due.is_empty() {
             continue;
         }
@@ -219,6 +254,13 @@ pub async fn look(
                     looked.workiq_failed |= workiq;
                     looked.stopped.push(stopped(handler, &why));
                     break;
+                }
+                // It goes on with its next request: this one waits (see [`due`]).
+                Ran::Unread { why } => {
+                    let line = stopped(handler, &why);
+                    if !looked.stopped.contains(&line) {
+                        looked.stopped.push(line);
+                    }
                 }
             }
         }
@@ -252,6 +294,10 @@ pub(super) enum Ran {
     Nothing,
     /// It stopped before making one, for `why`; `workiq` when Work IQ failed.
     Stopped { why: String, workiq: bool },
+    /// Its built-in couldn't read the request, for `why`, on its triage: it made no run, and the
+    /// request waits before it is due again (see [`due`]), so that the handler goes on with its
+    /// others.
+    Unread { why: String },
 }
 
 /// A run of a handler for one of its follows (see [`super::follows`]), on what changed.
@@ -364,7 +410,7 @@ impl Look<'_> {
                 .await
         };
         let read = rules.take_read();
-        let allowed = match checked {
+        let mut allowed = match checked {
             Ok(allowed) => allowed,
             Err(stop) => {
                 counted.save(self.profile, &handler.kind, &used)?;
@@ -419,8 +465,8 @@ impl Look<'_> {
         let items: Vec<&Item> = shown.iter().map(|&at| &request.items[at]).collect();
         let builtin = handler.builtin_in(self.tools.builtins);
         let mut ruled: Option<Ruled> = None;
-        let mut material = match builtin {
-            None => Vec::new(),
+        let (mut material, scope) = match builtin {
+            None => (Vec::new(), None),
             Some(builtin) => {
                 let about = About {
                     profile: self.profile,
@@ -441,7 +487,7 @@ impl Look<'_> {
                         .saturating_sub(used.model_on(&today)),
                 };
                 match builtin.gather(&about).await {
-                    Ok(Gathered::Read(material)) => material,
+                    Ok(Gathered::Read { material, scope }) => (material, scope),
                     Ok(Gathered::Ruled(own)) => {
                         // The calls its own rules made count on the handler's budget.
                         for _ in 0..own.model_calls {
@@ -449,10 +495,10 @@ impl Look<'_> {
                         }
                         let material = own.material.clone();
                         ruled = Some(own);
-                        material
+                        (material, None)
                     }
                     Ok(Gathered::Declined(declined)) => {
-                        let targets = targets(request, &allowed, &shown, handler);
+                        let targets = targets(request, &allowed, &shown, handler, &[]);
                         let run = declined_run(run, &declined, &items, &targets);
                         if declined.hand_over {
                             let now = u64::try_from(at.timestamp()).unwrap_or_default();
@@ -482,20 +528,46 @@ impl Look<'_> {
                         return Ok(Ran::Nothing);
                     }
                     Err(why) => {
-                        counted.save(self.profile, &handler.kind, &used)?;
                         let why = format!("its built-in handler couldn't read the request: {why}");
-                        return Ok(Ran::Stopped { why, workiq: false });
+                        let now = u64::try_from(at.timestamp()).unwrap_or_default();
+                        Runs::update(self.profile, |runs| {
+                            runs.add_used(&handler.kind, &counted.read, &used, &counted.today);
+                            if follow.is_none() {
+                                let (kind, id) = (&handler.kind, &request.id);
+                                runs.note_unread(kind, id, request.revision, run.triaged, now);
+                            }
+                            Ok(())
+                        })?;
+                        return Ok(match follow {
+                            Some(_) => Ran::Stopped { why, workiq: false },
+                            None => Ran::Unread { why },
+                        });
                     }
                 }
             }
         };
+        let mut work_of = Vec::new();
+        if let Some(mut scope) = scope {
+            work_of = std::mem::take(&mut scope.work_of);
+            narrow(&mut allowed, scope);
+            run.left_out.clone_from(&allowed.left_out);
+            if allowed.refs.is_empty() && allowed.repo.is_none() {
+                run.why = NOTHING_IN_SCOPE.to_owned();
+                let (outcome, _) = self.keep(handler, run, &counted, &used, read)?;
+                return Ok(Ran::Made {
+                    outcome,
+                    acted: Tally::default(),
+                    followed: false,
+                });
+            }
+        }
         if let Some(follow) = follow {
             // What changed comes first, so that a built-in's long reads don't crowd it out.
             let mut changed = follow.material.clone();
             changed.append(&mut material);
             material = changed;
         }
-        let targets = targets(request, &allowed, &shown, handler);
+        let targets = targets(request, &allowed, &shown, handler, &work_of);
         // What the built-in's own rules decided goes first; the model is offered the rest.
         let own: &[ActionKind] = ruled.as_ref().map_or(&[], |ruled| &ruled.own);
         let offered = offered(&targets, own);
@@ -595,7 +667,8 @@ impl Look<'_> {
         run.dropped = dropped;
         let (outcome, id) = self.keep(handler, run, &counted, &used, read)?;
         let asked_model = matches!(outcome, Outcome::Proposed | Outcome::Nothing);
-        let followed = if follow.is_none() && asked_model {
+        // The assigned-work handler follows the plans it starts through instead (#2193).
+        let followed = if follow.is_none() && asked_model && !assigned_work::made_from(handler) {
             let now = u64::try_from(at.timestamp()).unwrap_or_default();
             follows::start(self.profile, handler, request, &allowed, rules, now)?
         } else {
@@ -685,7 +758,8 @@ pub struct Target {
     pub what: String,
     /// What it is, as the actions find it (see [`On`]).
     pub on: On,
-    /// The repository it is in, whose policies apply, if any (`host/slug`).
+    /// The repository whose policies apply, if any (`host/slug`): the one it is in, or whose
+    /// work it is (see [`Scope::work_of`]).
     pub repo: Option<String>,
     /// The actions the handler may take on it, each with the policy that applies there: none
     /// is off.
@@ -697,12 +771,14 @@ pub struct Target {
 /// request (reviewing or approving), issue and work item (commenting, or a plan for it) its
 /// items name, and the repository triage named (a plan, or a work item or an issue to file);
 /// each with the actions the handler may take there, those whose policy there isn't off, and
-/// none without one.
+/// none without one. A thing a built-in handler said is the work of another repository than
+/// the one it is in (`work_of`, see [`Scope::work_of`]) goes by that repository's policies.
 pub fn targets(
     request: &Request,
     allowed: &Allowed,
     shown: &[usize],
     handler: &Handler,
+    work_of: &[(Ref, String)],
 ) -> Vec<Target> {
     let mut found: Vec<(String, On, Option<String>, &[ActionKind])> = Vec::new();
     for (n, &at) in shown.iter().enumerate() {
@@ -720,24 +796,17 @@ pub fn targets(
         found.push((what, on, allowed.repo.clone(), actions));
     }
     for named in &allowed.refs {
-        let (repo, actions): (Option<String>, &[ActionKind]) = match named {
-            Ref::PullRequest { repo, .. } => (
-                Some(repo.clone()),
-                &[ActionKind::Review, ActionKind::Approve],
-            ),
-            Ref::Issue { repo, .. } => {
-                (Some(repo.clone()), &[ActionKind::Comment, ActionKind::Plan])
-            }
-            Ref::WorkItem { .. } => (
-                work_item_repo(request, named).or_else(|| allowed.repo.clone()),
-                &[ActionKind::Comment, ActionKind::Plan],
-            ),
+        let repo = match named {
+            Ref::PullRequest { repo, .. } | Ref::Issue { repo, .. } => Some(repo.clone()),
+            Ref::WorkItem { .. } => work_item_repo(request, named).or_else(|| allowed.repo.clone()),
             Ref::Repository { .. } => continue,
         };
+        let work = work_of.iter().find(|(of, _)| of.same(named));
+        let repo = work.map(|(_, repo)| repo.clone()).or(repo);
         let on = On::Named {
             named: named.clone(),
         };
-        found.push((named.to_string(), on, repo, actions));
+        found.push((named.to_string(), on, repo, actions_on(named)));
     }
     if let Some(repo) = &allowed.repo {
         let what = format!("repository {repo}");
@@ -768,6 +837,35 @@ pub fn targets(
         });
     }
     targets
+}
+
+/// The actions a handler may take on `named`, a thing a request names: reviewing or approving
+/// a pull request, and commenting on an issue or a work item or a plan for it; none on a
+/// repository it names.
+pub(super) fn actions_on(named: &Ref) -> &'static [ActionKind] {
+    match named {
+        Ref::PullRequest { .. } => &[ActionKind::Review, ActionKind::Approve],
+        Ref::Issue { .. } | Ref::WorkItem { .. } => &[ActionKind::Comment, ActionKind::Plan],
+        Ref::Repository { .. } => &[],
+    }
+}
+
+/// Narrows what Proofkin's rules `allowed` to what a built-in handler acts on (see [`Scope`]):
+/// the things the request names that both keep, and the repository triage named only when the
+/// built-in acts there too; what it left out joins what the rules left out. A built-in only
+/// narrows: nothing the rules left out comes back.
+fn narrow(allowed: &mut Allowed, scope: Scope) {
+    allowed.refs.retain(|named| scope.refs.contains(named));
+    let kept = allowed.repo.as_deref().is_some_and(|repo| {
+        scope
+            .repo
+            .as_deref()
+            .is_some_and(|kept| kept.eq_ignore_ascii_case(repo))
+    });
+    if !kept {
+        allowed.repo = None;
+    }
+    allowed.left_out.extend(scope.left_out);
 }
 
 /// The repository of the Azure Boards item of `request` about the work item `named`.
@@ -1188,7 +1286,7 @@ fn any_due(profile: &Profile, builtins: &[Arc<dyn BuiltIn>], now: u64) -> Result
     let runs = Runs::load(profile)?;
     Ok(handlers.on().any(|handler| {
         let waits = waits_on(profile, handler, builtins, now);
-        !due(&requests, &runs, handler, &waits).is_empty()
+        !due(&requests, &runs, handler, now, &waits).is_empty()
     }))
 }
 

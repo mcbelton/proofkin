@@ -52,6 +52,21 @@ GitHub account (`proofkin github login`), a digital worker's its owner's. The pr
 account is so the default for linking new repositories on its host, not every repository's
 account: a repository on another host, or one you connect to another account, uses its own.
 
+## Work accounts
+
+A repository is a [work repository](work-repositories.md) when it is connected with a work
+account, and its folder then goes only to members on company-managed machines. Azure Repos, and
+every GitHub host but github.com (GitHub Enterprise, such as a GHE.com host), are work accounts
+as they are. On github.com you say which of your accounts is your company's:
+`proofkin github work LOGIN [--host H] --profile P` marks one (`--off` unmarks it; without a
+login the command lists the marked ones, and `proofkin github status` tags them *work account*).
+A repository reached with a marked account, the one it was connected to or, connected to none,
+the profile's own GitHub account on its host, is a work repository. One connected with a token
+names no account, and the token may be a marked account's, so it is a work repository as soon as
+an account on its host is marked as work (connect it with gh auth for its account to decide). The marks are
+kept in the profile (`profile.json`), not in `repo-accounts.json`, and a digital worker goes by
+its owner's.
+
 ## Trackers and their accounts
 
 A run's tracker (issue #2197) is chosen per repository: each repository maps to one tracker, its

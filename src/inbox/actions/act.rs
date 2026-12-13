@@ -11,7 +11,8 @@
 //!   work item of the project's backlog type in Azure Boards (see [`repos`]);
 //! - [`Plan`] drafts a plan with the owner's model, for the repository, an issue or a work
 //!   item, and starts it on their peers, through the agent's web UI, once it works in that
-//!   repository alone (see [`plans`]).
+//!   repository alone (see [`plans`]); the assigned-work handler's plans keep to its rules too,
+//!   and reply on their issue or work item once they start (see [`super::assigned_work`]).
 //!
 //! An action drafts the exact change it would make for a proposal (see [`Action::draft`]):
 //! where exactly it acts, as it names it (a chat and the message it answers, a pull request and
@@ -58,8 +59,8 @@ mod plans;
 mod replies;
 mod repos;
 
+pub use plans::{ItemText, Plan, Planner, Started, goal_in, serve, works_only_in};
 pub(super) use plans::{NO_PLANNER, served};
-pub use plans::{Plan, Planner, Started, goal_in, serve, works_only_in};
 pub(super) use replies::mail_id_ok;
 pub use replies::{Reply, ReplyMail};
 pub use repos::{Answer, Approve, Comment, File, KEEPS_APPROVALS, Review, ThreadAt};
@@ -207,15 +208,18 @@ pub enum Made {
     /// Made, or undone, with a link to what it made when it has one, and what it made, as its
     /// action names it, to undo it (see [`Action::undo`]): null when there is nothing to undo.
     Done { link: Option<String>, made: Value },
-    /// Not made, or not undone, as it says.
-    Failed(String),
-    /// Made only in part, as `why` says: what it made (see [`Made::Done`]) is kept, so that
-    /// what it posted is known as its own and can be undone.
+    /// Made only in part, as `why` says: a plan the assigned-work handler started whose reply on
+    /// its issue or work item wasn't posted (see [`super::assigned_work`]), or a review whose
+    /// host refused an answer or a resolution on its threads. With a link to what it made when
+    /// it has one, and what it made (see [`Made::Done`]), which is kept, so that what it posted
+    /// is known as its own and can be undone.
     Partly {
         link: Option<String>,
         made: Value,
         why: String,
     },
+    /// Not made, or not undone, as it says.
+    Failed(String),
     /// Not made, as it says, because what it acts on moved since the run that proposed it, such
     /// as a pull request whose head moved since its review (#2189): its handler runs on the
     /// request again (see [`super::runs::Run::again`]).

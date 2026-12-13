@@ -365,6 +365,9 @@ impl Env {
         }
         command
             .envs(self.vars.iter().map(|(var, value)| (*var, value.as_str())))
+            // Tests a Proofkin agent's service runs (a folder's checks) inherit its mark: an
+            // agent started here with it would take no commands from its stdin.
+            .env_remove("PROOFKIN_SERVICE")
             .args(args)
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -514,6 +517,14 @@ async fn helper(boss: EndpointId, dir: &Path) -> (Agent, Arc<Model>) {
     config.executor = Some(model.clone());
     config.shares = ShareStore::with_data(data);
     config.worktrees_dir = dir.join("worktrees");
+    // On a managed machine: only its grant keeps Microsoft 365 content from it (#2311).
+    config.device = proofkin::device::Facts {
+        device: Some(proofkin::device::DeviceFact {
+            management: proofkin::device::Management::Managed,
+            source: proofkin::device::Source::Found,
+        }),
+        devbox: None,
+    };
     let (agent, mut events) = Agent::bind(config).await.unwrap();
     tokio::spawn(async move { while events.recv().await.is_some() {} });
     (agent, model)
