@@ -3211,6 +3211,12 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
   there only if that peer, or a member of that squad, can run it: its provider, folder,
   checks and access. Sign-off, team, availability and `@workiq` steps don't move, nor a
   pull request step before its pull request is open.
+- **A step goes to the peer you move it to, even one it was on before.** A member of its
+  squad that turned it down, say, or that it moved off, takes it. If that peer can't take it
+  for another reason, the step fails saying why, not that the peer isn't connected: when its
+  folder can't take the work the step's last member kept, say (*its kept work needs edit
+  access in a folder shared with --worktrees; 'app' on w1 isn't*). The same holds for a
+  step a lead session moves, or its plan pins to a peer.
 - **A pull request step follows the branch.** The pull request step that opens a moved
   step's work goes to the peer that made it, as the routing rules for squads say, so the
   move is refused when that peer can't open it (*for pull request step ship (folder 'app'
