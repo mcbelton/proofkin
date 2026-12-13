@@ -3,7 +3,7 @@
 // Data Explorer's. It needs no network or sign-in. Every tools/call it receives is appended
 // to the file ARGS_MCP_LOG names, as one JSON line {name, arguments}: what reached it.
 import { appendFileSync } from "node:fs";
-import { createInterface } from "node:readline";
+import { serve } from "./fake_mcp.mjs";
 
 const LOG = process.env.ARGS_MCP_LOG;
 const tool = (name, arg, values) => ({
@@ -23,34 +23,11 @@ const TOOLS = [
   tool("kusto_query", "query"),
 ];
 
-const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
-
-createInterface({ input: process.stdin }).on("line", (line) => {
-  let message;
-  try {
-    message = JSON.parse(line);
-  } catch {
-    return;
-  }
-  const { id, method, params = {} } = message;
-  if (id === undefined || id === null) return; // a notification
-  let result;
-  if (method === "initialize") {
-    result = {
-      protocolVersion: params.protocolVersion ?? "2025-06-18",
-      capabilities: { tools: {} },
-      serverInfo: { name: "args", version: "1.0.0" },
-    };
-  } else if (method === "tools/list") {
-    result = { tools: TOOLS };
-  } else if (method === "tools/call") {
+serve({
+  name: "args",
+  tools: TOOLS,
+  call: (params) => {
     if (LOG) appendFileSync(LOG, `${JSON.stringify({ name: params.name, arguments: params.arguments })}\n`);
-    result = { content: [{ type: "text", text: `ran ${params.name} ${JSON.stringify(params.arguments)}` }] };
-  } else if (method === "ping") {
-    result = {};
-  } else {
-    send({ jsonrpc: "2.0", id, error: { code: -32601, message: `no method ${method}` } });
-    return;
-  }
-  send({ jsonrpc: "2.0", id, result });
+    return { content: [{ type: "text", text: `ran ${params.name} ${JSON.stringify(params.arguments)}` }] };
+  },
 });

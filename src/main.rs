@@ -825,7 +825,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Invite(args)) => args.run(),
         Some(Command::Join(args)) => run_join(args).await,
         Some(Command::Share(command)) => run_share(command).await,
-        Some(Command::Mcp(command)) => run_mcp(command),
+        Some(Command::Mcp(command)) => run_mcp(command).await,
         Some(Command::Plugin(command)) => run_plugin(command).await,
         Some(Command::Worker(command)) => run_worker(command),
         Some(Command::Workiq(command)) => run_workiq(command).await,
