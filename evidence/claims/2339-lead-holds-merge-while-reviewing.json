@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "HOLD-1",
+      "area": "lead sessions",
+      "claim": "A lead holds the merge of a pull request a plan will merge while it reviews it (issue #2339). hold_merge holds the merge of the pull request step of a plan running here that merges the pull request, as Hold merge does, and is a change like the others: in a session that asks first the owner is asked, and nothing is held until they approve; in one that acts on its own it is held at once. The hold is in the session's name (\"lead session ...\"), in the activity and the audit (\"Merge held by lead session ... from the web UI: step ship of run run-5 (its pull request)\"), and kept in the profile's develop/holds.json. A pull request no plan running here merges, one that merged (saying when), and one held already are refused at once, and the owner isn't asked. The review posted with no threads and no request for changes releases the hold, which the audit says; one with threads keeps it until the step's next review round ends (the end of a CI round doesn't release it); a request for changes with no thread, which no review round addresses, keeps it past that round, until the owner releases it or a later review finds nothing, as the lead is told; and a step that ended holds nothing. Rejecting the review releases it, and the lead is told so, as does deleting the session. Only the lead's own hold is released: one the owner took after releasing it stays. The web UI's approval card for hold_merge names the pull request and says what the hold does and what releases it.",
+      "tests": [
+        "lib::ui::develop::holds::the_hold_is_asked_for_first_and_made_once_the_owner_approves",
+        "lib::ui::develop::holds::the_hold_is_made_without_asking_when_the_session_acts_on_its_own",
+        "lib::ui::develop::holds::the_hold_is_released_once_a_review_with_no_threads_is_posted",
+        "lib::ui::develop::holds::the_hold_is_kept_after_a_review_with_threads_until_the_steps_review_round",
+        "lib::ui::develop::holds::the_hold_is_released_when_the_review_is_rejected_or_the_session_deleted",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "HOLD-2",
+      "area": "lead sessions",
+      "claim": "review_pull_request reads its pull request's state when it runs (issue #2339): when the lead calls it, even in a session that acts on its own, and when the owner approves it. On a pull request that merged or closed without merging meanwhile, nothing is posted, the lead is told when (\"merged at 2026-12-12 19:09:31 UTC (6 minutes ago)\"), the merge hold taken for the review is released, and the owner is offered to file the review's findings as an issue instead: a file_issue request that always asks, titled \"Review findings on acme/app#12: <the pull request's title>\", a bug when the review asked for changes and a task otherwise, its body the review's text and each comment under the lines it is about, with which pull request it was for and how and when that ended (instead_of). When the owner approves a review whose pull request closed meanwhile, the offer follows their answer at once and no turn of the lead's runs until they answer it; approved, the issue is filed. The web UI's card for the offer says which pull request (linked) merged or closed without merging, when and how long ago.",
+      "tests": [
+        "lib::ui::develop::holds::a_review_of_a_pull_request_that_merged_meanwhile_offers_an_issue_instead",
+        "lib::ui::develop::holds::a_review_of_a_pull_request_that_closed_meanwhile_gets_the_same_offer",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

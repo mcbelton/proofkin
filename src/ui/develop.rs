@@ -20,35 +20,42 @@
 //! signs the turn's answer as it does a task's. Both agents' audits name the session.
 //!
 //! The change tools (file an issue, run a plan now or once an issue or pull request closes,
-//! cancel a task, resume a run, cancel an automatic resume, review a pull request, and those
-//! that keep what the boss runs going, see [`upkeep`]: move a step that hasn't started, pause
-//! or resume a step, re-run a failed or cancelled check, close an issue whose work merged) ask
-//! the owner first: the call ends the turn with a request the owner approves or rejects (`POST
-//! /api/develop/approvals/{id}`), and the outcome is the lead's next turn. A session may let
-//! the lead act on its own instead. The release tools (see [`release`]: the notes since the
-//! last release, the version bump's plan, publishing the release, upgrading peers with the
-//! batch's live checks) always ask first, even then. So do the tools that change the owner's
-//! decisions (see [`remember`]: remember, update, forget), which propose a change from the
-//! owner's own words in the session, never from external content: the owner approves it,
-//! rewords it or rejects it, and each answer is audited. Each change is in the activity and the
-//! audit, naming the session. The lead's turns are limited a day, in time and in tool calls
-//! (see [`Settings`]). A review never approves a pull request, and no tool merges one.
+//! cancel a task, resume a run, cancel an automatic resume, hold a pull request's merge for a
+//! review, review a pull request, and those that keep what the boss runs going, see [`upkeep`]:
+//! move a step that hasn't started, pause or resume a step, re-run a failed or cancelled check,
+//! close an issue whose work merged) ask the owner first: the call ends the turn with a request
+//! the owner approves or rejects (`POST /api/develop/approvals/{id}`), and the outcome is the
+//! lead's next turn. A session may let the lead act on its own instead. The release tools (see
+//! [`release`]: the notes since the last release, the version bump's plan, publishing the
+//! release, upgrading peers with the batch's live checks) always ask first, even then. So do
+//! the tools that change the owner's decisions (see [`remember`]: remember, update, forget),
+//! which propose a change from the owner's own words in the session, never from external
+//! content: the owner approves it, rewords it or rejects it, and each answer is audited. Each
+//! change is in the activity and the audit, naming the session. The lead's turns are limited a
+//! day, in time and in tool calls (see [`Settings`]). A review never approves a pull request,
+//! and no tool merges one. A lead holds the merge of a pull request a plan will merge while it
+//! reviews it, and a review of one that merged or closed meanwhile isn't posted: the owner is
+//! offered to file its findings as an issue instead (see [`holds`]).
 //!
 //! A session follows through on what it made (see [`follow`]): what happens to its plans,
-//! their pull requests and its issues gives its lead a turn of its own. One session may keep
-//! watch over everything the boss runs instead (see [`watch`]): every run, pull request and
-//! issue wakes it, and a sweep tells it what makes no event. What it never does (approve or
-//! merge a pull request, answer a sign-off, change `.proofkin/`, act on a peer the owner doesn't
-//! own) its tools refuse, whatever its mode (see [`never`]). Plans waiting for an issue or a
-//! pull request, and a release's live checks waiting for its peers to upgrade, are kept and
-//! started by [`after`].
+//! their pull requests and its issues gives its lead a turn of its own. A plan the lead asks to
+//! draft is drafted in the background (see [`drafts`]): `draft_plan` answers with its id at
+//! once, and the draft's end wakes the lead with the plan, or with why it wasn't drafted. One
+//! session may keep watch over everything the boss runs instead (see [`watch`]): every run,
+//! pull request and issue wakes it, and a sweep tells it what makes no event. What it never
+//! does (approve or merge a pull request, answer a sign-off, change `.proofkin/`, act on a peer
+//! the owner doesn't own) its tools refuse, whatever its mode (see [`never`]). Plans waiting
+//! for an issue or a pull request, and a release's live checks waiting for its peers to
+//! upgrade, are kept and started by [`after`].
 
 pub(super) mod after;
 mod changes;
 mod cost;
+mod drafts;
 pub(super) mod follow;
 mod github;
 mod here;
+mod holds;
 pub(super) mod kept;
 mod never;
 mod reads;
@@ -121,7 +128,7 @@ pub(super) const TOOLS_SERVER: &str = "proofkin-lead";
 /// The lead tools: those that read, then those that plan, then those that change (those of the
 /// owner's decisions last), then the release tools, then those that keep what the boss runs
 /// going (see [`upkeep`]).
-const TOOLS: [&str; 31] = [
+const TOOLS: [&str; 32] = [
     "state",
     "get_plan",
     "get_step",
@@ -140,6 +147,7 @@ const TOOLS: [&str; 31] = [
     "cancel_task",
     "resume_run",
     "cancel_retry",
+    holds::TOOL,
     "review_pull_request",
     "remember",
     "update",
@@ -191,6 +199,8 @@ pub(super) struct Leads {
     deleted: Arc<Notify>,
     /// The releases the lead's `release_publish` is publishing.
     release: release::Releases,
+    /// The plans the lead's `draft_plan` drafts in the background.
+    drafts: drafts::Drafts,
 }
 
 struct Turn {
@@ -222,7 +232,8 @@ struct ToolSession {
     /// The most tool calls the turn may make, and how many it made.
     limit: usize,
     made: AtomicUsize,
-    calls: Mutex<Vec<ToolCall>>,
+    /// Its calls, each kept from when it was made (see [`tools::Calls`]).
+    calls: Mutex<tools::Calls>,
     /// The change the turn asks the owner to approve; `asked` is told when there is one.
     pending: Mutex<Option<Approval>>,
     asked: Notify,
@@ -294,13 +305,13 @@ impl Leads {
     }
 
     /// Closes turn `turn`'s lead tools: its bearer is refused from now on. Returns the calls
-    /// it made, and the change it asks the owner to approve, if it asks.
+    /// it made, each with its error if it has one (a call still running hadn't answered), and
+    /// the change it asks the owner to approve, if it asks.
     fn close_tools(&self, turn: &str) -> (Vec<ToolCall>, Option<Approval>) {
         self.tools()
             .remove(turn)
             .map(|tools| {
-                let calls =
-                    std::mem::take(&mut *tools.calls.lock().unwrap_or_else(|e| e.into_inner()));
+                let calls = tools.calls().close();
                 let pending = tools
                     .pending
                     .lock()
@@ -396,7 +407,9 @@ pub(in crate::ui) mod tests {
     /// GitHub as the lead tools read it, with the issues they filed, the reviews they posted
     /// and how its issues and pull requests are (open, unless set); the checks of its pull
     /// requests' heads (by number) and those re-run; its issues as read_issue reads them, where
-    /// set, and those closed, with their comment.
+    /// set, and those closed, with their comment; its pull requests as pull_request_state reads
+    /// them, where set (else open, as acme/app's "Export orders as CSV"). While `held` is true,
+    /// read_issue waits until it is false again.
     #[derive(Default)]
     pub(super) struct FakeGithub {
         pub(super) filed: Mutex<Vec<IssueToFile>>,
@@ -406,6 +419,8 @@ pub(in crate::ui) mod tests {
         pub(super) reran: Mutex<Vec<github::CheckRun>>,
         pub(super) issues: Mutex<HashMap<u64, Value>>,
         pub(super) closed: Mutex<Vec<(String, u64, String)>>,
+        pub(super) pulls: Mutex<HashMap<u64, github::PullState>>,
+        pub(super) held: tokio::sync::watch::Sender<bool>,
         release: Arc<FakeReleases>,
     }
 
@@ -615,6 +630,27 @@ pub(in crate::ui) mod tests {
                 state.unwrap_or(after::ItemState::Open),
             ))
         }
+
+        async fn pull_request_state(
+            &self,
+            _: &Profile,
+            _: &str,
+            repo: Option<&str>,
+            number: u64,
+        ) -> Result<github::PullState> {
+            if let Some(pull) = self.pulls.lock().unwrap().get(&number) {
+                return Ok(pull.clone());
+            }
+            let repo = repo.unwrap_or("acme/app").to_owned();
+            Ok(github::PullState {
+                url: format!("https://github.com/{repo}/pull/{number}"),
+                title: "Export orders as CSV".to_owned(),
+                repo,
+                number,
+                state: after::ItemState::Open,
+                closed_ms: None,
+            })
+        }
         async fn file_issue(&self, _: &Profile, issue: &IssueToFile) -> Result<Filed> {
             self.filed.lock().unwrap().push(issue.clone());
             Ok(Filed {
@@ -673,6 +709,7 @@ pub(in crate::ui) mod tests {
         }
 
         async fn read_issue(&self, _: &Profile, repo: Option<&str>, number: u64) -> Result<Value> {
+            let _ = self.held.subscribe().wait_for(|held| !held).await;
             if let Some(issue) = self.issues.lock().unwrap().get(&number) {
                 return Ok(issue.clone());
             }
@@ -706,7 +743,7 @@ pub(in crate::ui) mod tests {
     pub(super) struct Seen {
         /// The lead tools' address and the bearer the turn got.
         pub(super) url: String,
-        authorization: String,
+        pub(super) authorization: String,
         pub(super) prompt: String,
         /// Whether the checkout it read had the folder's file, and wasn't the folder.
         pub(super) checkout: bool,
@@ -741,7 +778,11 @@ pub(in crate::ui) mod tests {
         }
     }
 
-    async fn post_mcp(url: &str, headers: &[(&str, &str)], body: Value) -> (u16, String) {
+    pub(super) async fn post_mcp(
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> (u16, String) {
         let client = crate::workiq::client::http_client_builder(Duration::from_secs(10))
             .unwrap()
             .no_proxy()
@@ -876,7 +917,7 @@ pub(in crate::ui) mod tests {
     }
 
     pub(super) struct Fixture {
-        _root: tempfile::TempDir,
+        pub(super) _root: tempfile::TempDir,
         pub(super) agent: Agent,
         pub(super) server: UiServer,
         pub(super) lead: Arc<FakeLead>,
@@ -987,7 +1028,7 @@ pub(in crate::ui) mod tests {
 
     /// An agent on `root` (made by an earlier fixture, or new), its lead's turns making the
     /// tool calls of `script` (see [`Fixture::script`]), its config changed by `configure`.
-    async fn fixture_in(
+    pub(super) async fn fixture_in(
         root: tempfile::TempDir,
         hang: bool,
         script: Vec<Vec<(&'static str, Value)>>,
@@ -1727,15 +1768,14 @@ pub(in crate::ui) mod tests {
         arguments: Value,
     ) -> (bool, String) {
         let params = json!({ "name": name, "arguments": arguments });
-        let result = call(&f.shared(), tools, &params).await;
+        let result = call(&f.shared(), tools, &params, None).await;
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         (result["isError"] == true, text.to_owned())
     }
 
-    /// Saves the request for approval `tools`' turn made in its session, as the turn's end
-    /// does, and approves it as the owner does; what came of it. The lead's next turn answers
-    /// "Done.".
-    pub(super) async fn approve_asked(f: &Fixture, tools: &ToolSession) -> Value {
+    /// Saves the request for approval `tools`' turn made in its session, as the turn's end does:
+    /// the request's id, and how many messages the session has with it.
+    pub(super) fn save_asked(f: &Fixture, tools: &ToolSession) -> (String, usize) {
         let approval = tools
             .pending
             .lock()
@@ -1743,7 +1783,7 @@ pub(in crate::ui) mod tests {
             .take()
             .expect("the turn asks the owner to approve a change");
         let request = approval.id.clone();
-        let calls = std::mem::take(&mut *tools.calls.lock().unwrap());
+        let calls = tools.calls().close();
         let (asked, ()) = Sessions::of(&f.server.shared.info.profile)
             .update(&tools.session, |session| {
                 session.answer(Message::asking(approval, calls, now()));
@@ -1751,11 +1791,19 @@ pub(in crate::ui) mod tests {
             })
             .unwrap()
             .unwrap();
+        (request, asked.messages.len())
+    }
+
+    /// Saves the request for approval `tools`' turn made in its session, as the turn's end
+    /// does, and approves it as the owner does; what came of it. The lead's next turn answers
+    /// "Done.".
+    pub(super) async fn approve_asked(f: &Fixture, tools: &ToolSession) -> Value {
+        let (request, messages) = save_asked(f, tools);
         f.script(vec![vec![]]);
         let reply = f.answer(&request, true, None).await.unwrap();
         assert!(reply.get("next_turn").is_none(), "{reply}");
         // The owner's answer, then the lead's next turn.
-        f.messages(&tools.session, asked.messages.len() + 2).await;
+        f.messages(&tools.session, messages + 2).await;
         reply
     }
 

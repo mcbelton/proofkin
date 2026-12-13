@@ -298,7 +298,7 @@ impl Upkeep {
 }
 
 /// What a plan control's refusal says.
-fn refusal((_, Json(body)): ApiError) -> anyhow::Error {
+pub(super) fn refusal((_, Json(body)): ApiError) -> anyhow::Error {
     anyhow!("{}", body["error"].as_str().unwrap_or("it was refused"))
 }
 

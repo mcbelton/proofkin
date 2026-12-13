@@ -1,18 +1,21 @@
 //! The lead tools' MCP server on 127.0.0.1: the tools a turn's model sees, its calls
 //! checked against the turn's bearer and budget, and each tool run.
 
+use std::time::Instant;
+
 use super::*;
 
 /// The lead tools that change something: they ask the owner first, unless the session lets
 /// the lead act on its own (the release tools and those of the owner's decisions ask first even
 /// then).
-const CHANGE_TOOLS: [&str; 19] = [
+const CHANGE_TOOLS: [&str; 20] = [
     "file_issue",
     "run_plan",
     "run_plan_after",
     "cancel_task",
     "resume_run",
     "cancel_retry",
+    holds::TOOL,
     "review_pull_request",
     "remember",
     "update",
@@ -115,11 +118,15 @@ async fn handle(
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return reply(Value::Null, Err((-32700, "the request isn't JSON".into())));
     };
+    let params = message.get("params").cloned().unwrap_or(json!({}));
     let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
-        // A notification (`notifications/initialized`, ...): nothing to answer.
+        // A notification (`notifications/initialized`, ...): nothing to answer. A cancellation
+        // says the model stopped waiting for one of its calls.
+        if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            cancelled(&s, &tools, &params);
+        }
         return StatusCode::ACCEPTED.into_response();
     };
-    let params = message.get("params").cloned().unwrap_or(json!({}));
     let outcome = match message.get("method").and_then(Value::as_str) {
         Some("initialize") => Ok(json!({
             "protocolVersion": params
@@ -134,7 +141,7 @@ async fn handle(
         })),
         Some("ping") => Ok(json!({})),
         Some("tools/list") => Ok(json!({ "tools": tools_list() })),
-        Some("tools/call") => Ok(call(&s, &tools, &params).await),
+        Some("tools/call") => Ok(call(&s, &tools, &params, Some(&id)).await),
         Some(other) => Err((-32601, format!("the lead tools have no method {other}"))),
         None => Err((-32600, "the request has no method".into())),
     };
@@ -312,10 +319,16 @@ pub(super) fn tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "draft_plan",
-            "description": "Have a model write a plan from a goal in plain words, an issue, or \
-                            a plan and a note saying what should change. The plan is checked \
-                            and written again while it has errors. It runs nothing: it returns \
-                            the plan and its problems.",
+            "description": format!(
+                "Have a model write a plan from a goal in plain words, an issue, or a plan and a \
+                 note saying what should change. The plan is checked and written again while it \
+                 has errors. It runs nothing. Drafting takes 10 to 30 minutes or more, so it \
+                 runs in the background: the call answers at once with the draft's id, and you \
+                 end your turn telling the owner. When the draft ends, you wake with the plan \
+                 and its check's problems (a Plan drafted event), or with why it wasn't drafted \
+                 (Plan not drafted). A session drafts at most {} plans at once, one per issue.",
+                develop::MAX_DRAFTS
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -476,14 +489,23 @@ pub(super) fn tools_list() -> Vec<Value> {
                 "required": ["run"],
             },
         }),
+        holds::tool(),
         json!({
             "name": "review_pull_request",
             "description": "Post a review on a pull request through this agent's GitHub \
                             account: a comment for each finding on its line (a review thread \
                             each) and a body, as a plain comment or a request for changes. It \
-                            never approves a pull request and never merges one. It is a \
-                            change: unless this session lets you act on your own, it asks the \
-                            owner first and ends your turn.",
+                            never approves a pull request and never merges one. It reads the \
+                            pull request's state first: on one that merged or closed meanwhile \
+                            it posts nothing, and offers the owner to file the review's \
+                            findings as an issue instead, which asks them first even when you \
+                            act on your own and ends your turn. Posted, it releases the merge \
+                            hold you took with hold_merge when it opens no thread and asks for \
+                            no changes; after threads the hold stays until the step's review \
+                            round has addressed them, and after a request for changes with no \
+                            thread, which no round addresses, until the owner releases it or \
+                            your next review finds nothing. It is a change: unless this session \
+                            lets you act on your own, it asks the owner first and ends your turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -617,9 +639,262 @@ fn tool_result(text: String, error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": error })
 }
 
-/// Calls lead tool `params.name` for `tools`' turn: what it read (secrets redacted) is
-/// recorded with the turn and goes to the model as external content.
-pub(super) async fn call(s: &Arc<Shared>, tools: &ToolSession, params: &Value) -> Value {
+/// How much of the reason a model's MCP client gives for cancelling a call a turn's list
+/// keeps, in characters.
+const MAX_REASON_CHARS: usize = 300;
+
+/// A turn's lead tool calls, in the order its model made them, each kept from when it was made
+/// (#2326): the turn lists every one, with its error when it failed, was refused, timed out or
+/// hadn't answered when the turn ended.
+#[derive(Default)]
+pub(super) struct Calls {
+    made: Vec<Called>,
+    /// The turn ended and took them: what ends later is kept no more.
+    closed: bool,
+}
+
+/// One call of a turn's, and how it is going.
+struct Called {
+    call: ToolCall,
+    /// Its JSON-RPC id, from the model's own MCP client (none: a peer passed the call on): a
+    /// cancellation names the call by it.
+    request: Option<Value>,
+    started: Instant,
+    state: CallState,
+}
+
+/// How a kept call is going.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallState {
+    Running,
+    /// The model stopped waiting for it while it ran, which its record says.
+    Abandoned,
+    Ended,
+}
+
+impl Calls {
+    /// Keeps call `name` with `arguments` (`request`: its JSON-RPC id), made now, while the
+    /// list has room: its place in the list.
+    fn begin(&mut self, name: &str, arguments: Value, request: Option<&Value>) -> Option<usize> {
+        if self.closed || self.made.len() >= develop::MAX_TOOL_CALLS {
+            return None;
+        }
+        self.made.push(Called {
+            call: ToolCall {
+                name: name.to_owned(),
+                arguments,
+                result: String::new(),
+                error: false,
+            },
+            request: request.cloned(),
+            started: Instant::now(),
+            state: CallState::Running,
+        });
+        Some(self.made.len() - 1)
+    }
+
+    /// Keeps call `name` with `arguments`, refused before it ran, with why (`why`).
+    fn refused(&mut self, name: &str, arguments: Value, why: &str) {
+        if let Some(at) = self.begin(name, arguments, None) {
+            self.answered(at, why, true);
+        }
+    }
+
+    /// Call `at` answered `result`, or failed with it (`error`). One the model stopped waiting
+    /// for keeps why, and says what it answered later, which the model didn't read.
+    fn answered(&mut self, at: usize, result: &str, error: bool) {
+        let Some(called) = self.live(at) else {
+            return;
+        };
+        let after = seconds(called.started);
+        let result = match called.state {
+            CallState::Abandoned if error => format!(
+                "{}. It failed {after} s after it was called: {result}",
+                called.call.result
+            ),
+            CallState::Abandoned => format!(
+                "{}. It answered {after} s after it was called, which the model didn't read:\n\
+                 {result}",
+                called.call.result
+            ),
+            _ => {
+                called.call.error = error;
+                result.to_owned()
+            }
+        };
+        called.call.result = develop::cut(&result, develop::MAX_TOOL_RESULT);
+        called.state = CallState::Ended;
+    }
+
+    /// The model stopped waiting for its call `request` (by its JSON-RPC id), as its MCP client
+    /// said, for `reason` if it gave one: the call is listed as timed out, or cancelled for
+    /// another reason. Whether a running call had that id.
+    fn abandoned(&mut self, request: &Value, reason: Option<&str>) -> bool {
+        if self.closed || request.is_null() {
+            return false;
+        }
+        let waiting = self.made.iter_mut().rev().find(|called| {
+            called.state == CallState::Running && called.request.as_ref() == Some(request)
+        });
+        let Some(called) = waiting else {
+            return false;
+        };
+        called.call.result = stopped_waiting(&called.call.name, called.started, reason);
+        called.call.error = true;
+        called.state = CallState::Abandoned;
+        true
+    }
+
+    /// Call `at` stopped before it answered: its model's MCP client closed the request, having
+    /// stopped waiting for it, or its tool broke (`broke`).
+    fn stopped(&mut self, at: usize, broke: bool) {
+        let Some(called) = self.live(at) else {
+            return;
+        };
+        if called.state == CallState::Running {
+            called.call.result = if broke {
+                format!(
+                    "{} broke after {} s, before it answered",
+                    called.call.name,
+                    seconds(called.started)
+                )
+            } else {
+                stopped_waiting(&called.call.name, called.started, None)
+            };
+            called.call.error = true;
+        }
+        called.state = CallState::Ended;
+    }
+
+    /// The turn's calls as it ends: one still running is listed as not answered. Nothing is
+    /// kept from now on.
+    pub(super) fn close(&mut self) -> Vec<ToolCall> {
+        self.closed = true;
+        std::mem::take(&mut self.made)
+            .into_iter()
+            .map(|mut called| {
+                if called.state == CallState::Running {
+                    called.call.result = format!(
+                        "{} hadn't answered when the turn ended, {} s after it was called",
+                        called.call.name,
+                        seconds(called.started)
+                    );
+                    called.call.error = true;
+                }
+                called.call
+            })
+            .collect()
+    }
+
+    /// Call `at`, unless it or the turn has ended.
+    fn live(&mut self, at: usize) -> Option<&mut Called> {
+        if self.closed {
+            return None;
+        }
+        self.made
+            .get_mut(at)
+            .filter(|called| called.state != CallState::Ended)
+    }
+}
+
+impl ToolSession {
+    pub(super) fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The whole seconds since `started`, rounded.
+fn seconds(started: Instant) -> u64 {
+    u64::try_from((started.elapsed().as_millis() + 500) / 1000).unwrap_or(u64::MAX)
+}
+
+/// Why call `name`, made at `started`, failed: the model stopped waiting for its answer, as
+/// its MCP client does once its time for one runs out, or for `reason`, the client's words,
+/// when they say another.
+fn stopped_waiting(name: &str, started: Instant, reason: Option<&str>) -> String {
+    let after = seconds(started);
+    let timed_out = |reason: &str| {
+        let reason = reason.to_lowercase();
+        ["timed out", "timeout", "time out"]
+            .iter()
+            .any(|words| reason.contains(words))
+    };
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) if !timed_out(reason) => format!(
+            "{name} was cancelled after {after} s: {}",
+            develop::cut(&crate::redact::redact(reason).0, MAX_REASON_CHARS)
+        ),
+        _ => format!("{name} timed out after {after} s: the model stopped waiting for its answer"),
+    }
+}
+
+/// A call being run, kept in its turn's list: dropped before it answered (its model's MCP
+/// client stopped waiting for it and closed its request, or its tool broke), the list says so,
+/// and the turn's status goes back to Thinking.
+struct Calling<'a> {
+    s: &'a Shared,
+    tools: &'a ToolSession,
+    /// Its place in the turn's list (none: the list had no room).
+    at: Option<usize>,
+    answered: bool,
+}
+
+impl Calling<'_> {
+    /// It answered `result`, or failed with it (`error`).
+    fn answered(mut self, result: &str, error: bool) {
+        self.answered = true;
+        if let Some(at) = self.at {
+            self.tools.calls().answered(at, result, error);
+        }
+    }
+}
+
+impl Drop for Calling<'_> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        let broke = std::thread::panicking();
+        if let Some(at) = self.at {
+            self.tools.calls().stopped(at, broke);
+        }
+        if !broke {
+            set_status(self.s, &self.tools.session, &self.tools.turn, "Thinking");
+        }
+    }
+}
+
+/// The model of `tools`' turn stopped waiting for one of its calls, as its MCP client says
+/// with a cancellation (`params`): the turn's list says so, and its status goes back to
+/// Thinking.
+fn cancelled(s: &Shared, tools: &ToolSession, params: &Value) {
+    let reason = params.get("reason").and_then(Value::as_str);
+    if tools.calls().abandoned(&params["requestId"], reason) {
+        set_status(s, &tools.session, &tools.turn, "Thinking");
+    }
+}
+
+/// The arguments of call `name` as its turn's list keeps them: a proposal to change the
+/// owner's decisions with its secrets redacted.
+fn kept_arguments(name: &str, arguments: &Value) -> Value {
+    if remember::TOOLS.contains(&name) {
+        remember::redacted(arguments)
+    } else {
+        arguments.clone()
+    }
+}
+
+/// Calls lead tool `params.name` for `tools`' turn (`request`: the call's JSON-RPC id, from the
+/// model's own MCP client): what it read (secrets redacted) goes to the model as external
+/// content. The call is kept in the turn's list from when it is made, so the list has every
+/// call, each with its error when it fails or is refused, and one the model stops waiting for
+/// says it timed out.
+pub(super) async fn call(
+    s: &Arc<Shared>,
+    tools: &ToolSession,
+    params: &Value,
+    request: Option<&Value>,
+) -> Value {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -630,19 +905,32 @@ pub(super) async fn call(s: &Arc<Shared>, tools: &ToolSession, params: &Value) -
         .filter(|a| a.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if !TOOLS.contains(&name.as_str()) {
-        return tool_result(format!("the lead tools have no tool {name:?}"), true);
+    let refused = if !TOOLS.contains(&name.as_str()) {
+        Some(format!("the lead tools have no tool {name:?}"))
+    } else if tools.made.fetch_add(1, Ordering::SeqCst) >= tools.limit {
+        Some(format!(
+            "this turn has made the {} tool calls a turn may: answer the owner with what you \
+             have",
+            tools.limit
+        ))
+    } else {
+        None
+    };
+    if let Some(why) = refused {
+        tools
+            .calls()
+            .refused(&name, kept_arguments(&name, &arguments), &why);
+        return tool_result(why, true);
     }
-    if tools.made.fetch_add(1, Ordering::SeqCst) >= tools.limit {
-        return tool_result(
-            format!(
-                "this turn has made the {} tool calls a turn may: answer the owner with what \
-                 you have",
-                tools.limit
-            ),
-            true,
-        );
-    }
+    let at = tools
+        .calls()
+        .begin(&name, kept_arguments(&name, &arguments), request);
+    let calling = Calling {
+        s,
+        tools,
+        at,
+        answered: false,
+    };
     set_status(s, &tools.session, &tools.turn, &doing(&name, &arguments));
     let (text, error) = match run_tool(s, tools, &name, &arguments).await {
         Ok(Value::String(text)) => (text, false),
@@ -653,30 +941,14 @@ pub(super) async fn call(s: &Arc<Shared>, tools: &ToolSession, params: &Value) -
         Err(e) => (format!("{e:#}"), true),
     };
     let text = crate::redact::redact(&text).0;
-    {
-        let mut calls = tools.calls.lock().unwrap_or_else(|e| e.into_inner());
-        if calls.len() < develop::MAX_TOOL_CALLS {
-            // A proposal to change the owner's decisions is kept with its secrets redacted.
-            let arguments = if remember::TOOLS.contains(&name.as_str()) {
-                remember::redacted(&arguments)
-            } else {
-                arguments
-            };
-            // An attachment read again stays with its message (#1840): the call's record says
-            // what was read, never its text.
-            let result = if name == develop::READ_ATTACHMENT && !error {
-                text.lines().next().unwrap_or_default().to_owned()
-            } else {
-                develop::cut(&text, develop::MAX_TOOL_RESULT)
-            };
-            calls.push(ToolCall {
-                name: name.clone(),
-                arguments,
-                result,
-                error,
-            });
-        }
-    }
+    // An attachment read again stays with its message (#1840): the call's record says what was
+    // read, never its text.
+    let kept = if name == develop::READ_ATTACHMENT && !error {
+        text.lines().next().unwrap_or_default()
+    } else {
+        &text
+    };
+    calling.answered(kept, error);
     let asks = tools
         .pending
         .lock()
@@ -710,13 +982,14 @@ fn doing(name: &str, arguments: &Value) -> String {
         ("lessons", _) => "Reading the lessons from earlier runs".to_owned(),
         (develop::READ_ATTACHMENT, _) => "Reading an attachment of yours again".to_owned(),
         ("check_plan", _) => "Checking a plan".to_owned(),
-        ("draft_plan", _) => "Drafting a plan".to_owned(),
+        ("draft_plan", _) => "Starting to draft a plan".to_owned(),
         ("file_issue", _) => "Filing an issue".to_owned(),
         ("run_plan", _) => "Running a plan".to_owned(),
         ("run_plan_after", _) => "Keeping a plan to run later".to_owned(),
         ("cancel_task", _) => "Cancelling a task".to_owned(),
         ("resume_run", _) => "Resuming a run".to_owned(),
         ("cancel_retry", _) => "Cancelling an automatic resume".to_owned(),
+        (holds::TOOL, Some(n)) => format!("Holding the merge of pull request #{n}"),
         ("review_pull_request", Some(n)) => format!("Reviewing pull request #{n}"),
         ("remember", _) => "Proposing a decision of yours to remember".to_owned(),
         ("update", _) => "Proposing a change to a decision of yours".to_owned(),
@@ -755,7 +1028,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
             s.agent.settle_peers().await;
             Ok(super::plan_check(s, &plan).await)
         }
-        "draft_plan" => draft(s, tools, args).await,
+        "draft_plan" => drafts::start(s, tools, args),
         // Before the other change tools: a proposal is made from the owner's own words only.
         name if remember::TOOLS.contains(&name) => {
             let proposal = remember::propose(s, tools, name, args)?;
@@ -842,40 +1115,9 @@ fn read_attachment(
     )))
 }
 
-/// The `draft_plan` tool: the session's provider and model write it. For a turn that runs on a
-/// peer, the drafter reads none of the owner's decisions: its plan goes back to the peer's
-/// model (see [`crate::plan_draft::Request::for_peer`]).
-async fn draft(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Result<Value> {
-    let mut ask = args.clone();
-    ask["provider"] = json!(tools.origin.provider);
-    if let Some(model) = &tools.origin.model {
-        ask["model"] = json!(model);
-    }
-    if let Some(project) = &tools.origin.project
-        && ask.get("project").is_none_or(Value::is_null)
-    {
-        ask["project"] = json!(project);
-    }
-    let ask: crate::plan_draft::Ask =
-        serde_json::from_value(ask).map_err(|e| anyhow!("the arguments don't fit: {e}"))?;
-    let drafted = super::draft_plan(s, ask, &tools.origin.by(), !tools.here)
-        .await
-        .map_err(|(_, Json(body))| {
-            anyhow!(
-                "{}",
-                body["error"].as_str().unwrap_or("drafting the plan failed")
-            )
-        })?;
-    let mut answer = json!(drafted);
-    if drafted.untracked {
-        answer["notice"] = json!(crate::plan_draft::UNTRACKED_NOTICE);
-    }
-    Ok(answer)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{fixture, refused_after, secret};
+    use super::super::tests::{Fixture, fixture, post_mcp, refused_after, secret};
     use super::*;
 
     #[tokio::test]
@@ -944,6 +1186,199 @@ mod tests {
 
         // The turn has ended: its token reaches nothing any more.
         assert_eq!(refused_after(&f.lead).await, 404);
+        f.agent.shutdown().await;
+    }
+
+    /// Waits until session `id`'s running turn says `status`.
+    async fn says(f: &Fixture, id: &str, status: &str) {
+        for _ in 0..600 {
+            let Json(session) = get(State(f.shared()), Path(id.to_owned())).await.unwrap();
+            if session["turn"]["status"] == status {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("session {id}'s turn never said {status:?}");
+    }
+
+    /// A call reading issue `number`, as JSON-RPC request `id`.
+    fn read_issue(id: u64, number: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "read_issue", "arguments": { "number": number } },
+        })
+    }
+
+    /// CALLS-1 (#2326): a call the model stops waiting for is listed with its error, as timed
+    /// out after the seconds it ran, and the turn's status goes back to Thinking: one whose
+    /// request its MCP client closed once its time for it ran out, and one its client cancelled
+    /// (notifications/cancelled), which also says what it answered later, secrets redacted.
+    #[tokio::test]
+    async fn a_call_the_model_stopped_waiting_for_is_listed_as_timed_out_after_its_seconds() {
+        let f = fixture(true).await;
+        f.github.held.send_replace(true);
+        let id = f.session().await;
+        let started = f.lead.started.notified();
+        let _ = f.ask(&id, "Where are issues 7 and 8?").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), started)
+            .await
+            .unwrap();
+        let (url, authorization) = {
+            let seen = f.lead.seen.lock().unwrap();
+            (seen.url.clone(), seen.authorization.clone())
+        };
+        let auth = [("Authorization", authorization.as_str())];
+
+        // Its client stops waiting for the first after 2 seconds, closing its request.
+        let impatient = crate::workiq::client::http_client_builder(Duration::from_secs(2))
+            .unwrap()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let sent = impatient
+            .post(&url)
+            .header("Authorization", &authorization)
+            .header("Content-Type", "application/json")
+            .body(read_issue(1, 7).to_string())
+            .send();
+        let given_up = tokio::spawn(async move { sent.await.unwrap_err().is_timeout() });
+        says(&f, &id, "Reading issue #7").await;
+        assert!(given_up.await.unwrap(), "the client stopped waiting");
+        says(&f, &id, "Thinking").await;
+
+        // It cancels the second, which answers later.
+        let late = tokio::spawn({
+            let (url, authorization) = (url.clone(), authorization.clone());
+            async move {
+                let auth = [("Authorization", authorization.as_str())];
+                post_mcp(&url, &auth, read_issue(2, 8)).await
+            }
+        });
+        says(&f, &id, "Reading issue #8").await;
+        let cancelled = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 2, "reason": "McpError: MCP error -32001: Request timed out" },
+        });
+        assert_eq!(post_mcp(&url, &auth, cancelled).await.0, 202);
+        says(&f, &id, "Thinking").await;
+        f.github.held.send_replace(false);
+        assert_eq!(late.await.unwrap().0, 200);
+
+        let Json(ended) = cancel(State(f.shared()), Path(id.clone())).await.unwrap();
+        let calls = ended["messages"][1]["tools"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "{ended}");
+        for (call, number) in calls.iter().zip([7, 8]) {
+            assert_eq!(call["name"], "read_issue", "{call}");
+            assert_eq!(call["arguments"], json!({ "number": number }));
+            assert_eq!(call["error"], true, "{call}");
+        }
+        let closed = calls[0]["result"].as_str().unwrap();
+        let after = closed
+            .strip_prefix("read_issue timed out after ")
+            .and_then(|rest| rest.strip_suffix(" s: the model stopped waiting for its answer"))
+            .and_then(|secs| secs.parse::<u64>().ok());
+        assert!(after.is_some_and(|secs| secs >= 1), "{closed}");
+        let answered = calls[1]["result"].as_str().unwrap();
+        assert!(
+            answered.starts_with("read_issue timed out after "),
+            "{answered}"
+        );
+        assert!(
+            answered.contains(" s: the model stopped waiting for its answer. It answered "),
+            "{answered}"
+        );
+        assert!(
+            answered.contains(" s after it was called, which the model didn't read:\n{"),
+            "{answered}"
+        );
+        assert!(answered.contains("\"number\": 8"), "{answered}");
+        assert!(!answered.contains(&secret()), "{answered}");
+        f.agent.shutdown().await;
+    }
+
+    /// CALLS-1 (#2326): a call that fails is listed with its error where the model made it,
+    /// whatever failed: its tool, a tool the lead tools don't have, or the calls a turn may
+    /// make, each as the model was told; and a call still running when its turn ran out of
+    /// time says it hadn't answered.
+    #[tokio::test]
+    async fn a_failed_call_is_listed_with_its_error_refused_or_cut_off_by_the_turns_end_too() {
+        let f = fixture(false).await;
+        let limits = Settings {
+            turns_per_day: 200,
+            turn_minutes: 20,
+            tool_calls: 2,
+        };
+        let _ = set_settings(State(f.shared()), Json(limits)).await.unwrap();
+        let id = f.session().await;
+        f.script(vec![vec![
+            ("read_pull_request", json!({ "number": 9 })),
+            ("no_such_tool", json!({ "number": 9 })),
+            ("state", json!({})),
+            ("lessons", json!({})),
+        ]]);
+        let _ = f.ask(&id, "What is going on?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let calls = session["messages"][1]["tools"].as_array().unwrap();
+        let listed: Vec<_> = calls
+            .iter()
+            .map(|call| (call["name"].as_str().unwrap(), call["error"] == true))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("read_pull_request", true),
+                ("no_such_tool", true),
+                ("state", false),
+                ("lessons", true),
+            ],
+            "{session}"
+        );
+        assert_eq!(calls[1]["arguments"], json!({ "number": 9 }));
+        let told: Vec<String> = f
+            .lead
+            .seen
+            .lock()
+            .unwrap()
+            .scripted
+            .iter()
+            .map(|reply| reply["content"][0]["text"].as_str().unwrap().to_owned())
+            .collect();
+        for (at, why) in [
+            (0, "there is no pull request #9 in acme/app"),
+            (1, "the lead tools have no tool \"no_such_tool\""),
+            (3, "this turn has made the 2 tool calls a turn may"),
+        ] {
+            let result = calls[at]["result"].as_str().unwrap();
+            assert!(result.contains(why), "{result}");
+            assert!(told[at].contains(why), "{}", told[at]);
+        }
+
+        // A call still running when its turn runs out of time.
+        f.server
+            .shared
+            .develop
+            .turn_limit
+            .set(Duration::from_secs(2))
+            .unwrap();
+        f.github.held.send_replace(true);
+        f.script(vec![vec![("read_issue", json!({ "number": 7 }))]]);
+        let _ = f.ask(&id, "Where is issue 7?").await.unwrap();
+        let session = f.messages(&id, 4).await;
+        let ended = &session["messages"][3];
+        assert_eq!(ended["ended"], "timed_out", "{ended}");
+        let calls = ended["tools"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{ended}");
+        assert_eq!(calls[0]["name"], "read_issue");
+        assert_eq!(calls[0]["error"], true);
+        let cut_off = calls[0]["result"].as_str().unwrap();
+        let after = cut_off
+            .strip_prefix("read_issue hadn't answered when the turn ended, ")
+            .and_then(|rest| rest.strip_suffix(" s after it was called"))
+            .and_then(|secs| secs.parse::<u64>().ok());
+        assert!(after.is_some(), "{cut_off}");
         f.agent.shutdown().await;
     }
 }

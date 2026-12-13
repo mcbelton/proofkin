@@ -30,6 +30,8 @@ pub(super) enum Change {
     },
     /// A stopped run's automatic resume cancelled.
     CancelRetry(String),
+    /// A pull request's merge held for the lead's review (see [`holds`]).
+    HoldMerge(holds::Hold),
     ReviewPullRequest {
         repo: Option<String>,
         review: Review,
@@ -279,6 +281,7 @@ impl Change {
                 Ok(Self::ResumeRun { run, ask })
             }
             "cancel_retry" => Ok(Self::CancelRetry(run_arg(args)?)),
+            holds::TOOL => holds::Hold::parse(args).map(Self::HoldMerge),
             "review_pull_request" => Ok(Self::ReviewPullRequest {
                 repo: repo_arg(args)?.map(str::to_owned),
                 review: Review::parse(args)?,
@@ -344,6 +347,7 @@ impl Change {
                 }
             }
             Self::CancelRetry(run) => format!("cancel the automatic resume of run {run}"),
+            Self::HoldMerge(hold) => hold.summary(),
             Self::ReviewPullRequest { repo, review } => {
                 let what = if review.changes {
                     "a review requesting changes"
@@ -392,7 +396,9 @@ fn run_arg(args: &Value) -> Result<String> {
 /// never makes (see [`never`]), whatever its mode; a plan is checked (refused with its errors).
 /// Then it is made at once when the session lets the lead act on its own (never a release
 /// tool's, a change to the owner's decisions, nor a plan that runs on another person's peers:
-/// those always ask); else the owner is asked, which ends the turn.
+/// those always ask); else the owner is asked, which ends the turn. A review of a pull request
+/// that merged or closed meanwhile isn't posted: the owner is offered to file its findings as
+/// an issue instead, which always asks (#2339, see [`holds::offer`]).
 pub(super) async fn change_or_ask(
     s: &Arc<Shared>,
     tools: &ToolSession,
@@ -401,6 +407,11 @@ pub(super) async fn change_or_ask(
 ) -> Result<Value> {
     if let Some(why) = never::refused(s, &tools.session, &change) {
         bail!("{why}");
+    }
+    if let Change::ReviewPullRequest { repo, review } = &change
+        && let Some(closed) = holds::closed(s, &tools.origin, repo.as_deref(), review).await?
+    {
+        return offer_instead(tools, &closed);
     }
     let plan = match &change {
         Change::RunPlan(text) | Change::RunPlanAfter(text, _) => Some(text.as_str()),
@@ -423,19 +434,22 @@ pub(super) async fn change_or_ask(
         Vec::new()
     };
     if on_its_own && others.is_empty() {
-        let done = carry_out(s, &tools.origin, &change, args).await?;
+        let done = match carry_out(s, &tools.origin, &change, args).await {
+            Ok(done) => done,
+            // It merged or closed after it was read above.
+            Err(e) => match e.downcast::<holds::Closed>() {
+                Ok(closed) => return offer_instead(tools, &closed),
+                Err(e) => return Err(e),
+            },
+        };
         return Ok(json!({ "done": done.text, "result": done.result }));
     }
     // The owner isn't asked for what couldn't be made now.
     if let Change::Upkeep(upkeep) = &change {
         upkeep.check(s, &tools.origin).await?;
     }
-    let mut pending = tools.pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.is_some() {
-        bail!(
-            "you asked the owner to approve a change already, and may ask for one a turn: end \
-             your turn now"
-        );
+    if let Change::HoldMerge(hold) = &change {
+        holds::holdable(s, &tools.origin, hold).await?;
     }
     let summary = change.summary();
     let named = others
@@ -449,17 +463,20 @@ pub(super) async fn change_or_ask(
              other people's peers waits for you, even in a session that acts on its own."
         )
     });
-    *pending = Some(Approval {
-        id: develop::new_id(),
-        tool: tool_of(&change).to_owned(),
-        arguments: args.clone(),
-        summary: summary.clone(),
-        state: Decision::Waiting,
-        why,
-        note: None,
-        outcome: None,
-        decided_ms: None,
-    });
+    ask_owner(
+        tools,
+        Approval {
+            id: develop::new_id(),
+            tool: tool_of(&change).to_owned(),
+            arguments: args.clone(),
+            summary: summary.clone(),
+            state: Decision::Waiting,
+            why,
+            note: None,
+            outcome: None,
+            decided_ms: None,
+        },
+    )?;
     let always = if releases && tools.mode == Mode::OnItsOwn {
         " A release tool always asks first, even when you act on your own.".to_owned()
     } else if changes_decisions && tools.mode == Mode::OnItsOwn {
@@ -476,6 +493,34 @@ pub(super) async fn change_or_ask(
     Ok(Value::String(format!(
         "The owner is asked to approve this: {summary}.{always} Your turn ends now; their \
          answer will be your next message."
+    )))
+}
+
+/// Makes `approval` the change `tools`' turn asks the owner to approve: refused when it asked
+/// for one already.
+fn ask_owner(tools: &ToolSession, approval: Approval) -> Result<()> {
+    let mut pending = tools.pending.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_some() {
+        bail!(
+            "you asked the owner to approve a change already, and may ask for one a turn: end \
+             your turn now"
+        );
+    }
+    *pending = Some(approval);
+    Ok(())
+}
+
+/// Asks the owner, instead of posting `closed`'s review on its pull request that merged or
+/// closed, to file the review's findings as an issue (see [`holds::offer`]): an offer, so it
+/// asks even when the session acts on its own.
+fn offer_instead(tools: &ToolSession, closed: &holds::Closed) -> Result<Value> {
+    let offer = holds::offer(closed);
+    let summary = offer.summary.clone();
+    ask_owner(tools, offer)?;
+    Ok(Value::String(format!(
+        "The review wasn't posted: {closed}. The owner is asked to approve this instead: \
+         {summary}. An offer always asks first, even when you act on your own. Your turn ends \
+         now; their answer will be your next message."
     )))
 }
 
@@ -518,6 +563,7 @@ fn tool_of(change: &Change) -> &'static str {
         Change::CancelTask(_) => "cancel_task",
         Change::ResumeRun { .. } => "resume_run",
         Change::CancelRetry(_) => "cancel_retry",
+        Change::HoldMerge(_) => holds::TOOL,
         Change::ReviewPullRequest { .. } => "review_pull_request",
         Change::Release(release) => release.tool(),
         Change::Decisions(proposal) => proposal.tool(),
@@ -643,37 +689,70 @@ pub(super) async fn carry_out(
             }
         }
         Change::CancelRetry(run) => (None, cancel_retry(s, run)),
+        Change::HoldMerge(hold) => holds::carry_out(s, origin, hold).await,
         Change::ReviewPullRequest { repo, review } => {
-            let profile = s.profile_now();
-            let posted = s
-                .develop
-                .github()
-                .review_pull_request(&profile, &origin.folder, repo.as_deref(), review)
-                .await;
-            let outcome = posted.map(|posted| {
-                let what = if posted.changes {
-                    "requested changes on"
-                } else {
-                    "commented on"
-                };
-                let n = review.comments.len();
-                Done {
-                    text: format!(
-                        "{what} pull request {}#{} with {n} line comment{}",
-                        posted.repo,
-                        review.number,
-                        if n == 1 { "" } else { "s" }
-                    ),
-                    result: json!(posted),
-                }
-            });
-            (None, outcome)
+            (None, post_review(s, origin, repo.as_deref(), review).await)
         }
         Change::Release(release) => release::carry_out(s, origin, release, arguments).await,
         Change::Upkeep(upkeep) => upkeep::carry_out(s, origin, upkeep).await,
     };
     record(s, origin, change, arguments, task_id, &outcome);
     outcome
+}
+
+/// Posts `review` on its pull request of `repo` (none: `origin`'s folder's), unless that merged
+/// or closed meanwhile ([`holds::Closed`], #2339). Then the merge hold its session took for the
+/// review is released, or left for what the review asks to address (see [`holds::reviewed`]).
+async fn post_review(
+    s: &Shared,
+    origin: &Origin,
+    repo: Option<&str>,
+    review: &Review,
+) -> Result<Done> {
+    if let Some(closed) = holds::closed(s, origin, repo, review).await? {
+        return Err(closed.into());
+    }
+    let profile = s.profile_now();
+    let posted = s
+        .develop
+        .github()
+        .review_pull_request(&profile, &origin.folder, repo, review)
+        .await?;
+    let what = if posted.changes {
+        "requested changes on"
+    } else {
+        "commented on"
+    };
+    let n = review.comments.len();
+    let mut text = format!(
+        "{what} pull request {}#{} with {n} line comment{}",
+        posted.repo,
+        review.number,
+        if n == 1 { "" } else { "s" }
+    );
+    let mut result = json!(posted);
+    let findings = holds::Findings::of(review);
+    match holds::reviewed(s, origin, &posted.repo, review.number, findings) {
+        Some(holds::Reviewed::Released) => {
+            text.push_str(", and released its merge hold");
+            result["merge_hold"] = json!("released");
+        }
+        Some(holds::Reviewed::Kept { step }) => {
+            let until = if findings == holds::Findings::Threads {
+                format!("step {step}'s review round has addressed the review")
+            } else {
+                format!(
+                    "the owner releases it on step {step}'s card, or a later review finds \
+                     nothing: no review round addresses a request for changes with no line \
+                     comment"
+                )
+            };
+            text.push_str(&format!(", and its merge stays held until {until}"));
+            result["merge_hold"] = json!("held");
+        }
+        None => {}
+    }
+    Ok(Done { text, result })
 }
 
 /// Cancels the automatic resume coming for run `run` (see [`crate::resume::automatic`]).

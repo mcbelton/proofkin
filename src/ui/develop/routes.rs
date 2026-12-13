@@ -160,12 +160,14 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
         .ok_or_else(not_found)
 }
 
-/// A session as the page shows it, with its running turn's live status, what its turns used
-/// (and each turn's cost: see [`cost::costs`]), the change its lead waits for the owner to
-/// approve, and its watch (see [`watch::view`]).
+/// A session as the page shows it, with its running turn's live status, the plans its lead is
+/// drafting (`drafting`, see [`drafts`]), what its turns used (and each turn's cost: see
+/// [`cost::costs`]), the change its lead waits for the owner to approve, and its watch (see
+/// [`watch::view`]).
 pub(super) fn view(s: &Shared, session: &Session) -> Value {
     let mut view = serde_json::to_value(session).unwrap_or_else(|_| json!({}));
     view["turn"] = s.develop.turn_view(&session.id).unwrap_or(Value::Null);
+    view["drafting"] = json!(session.follow.drafts);
     view["usage"] = json!(session.usage());
     view["waiting"] = json!(session.waiting());
     view["follow"] = follow::view(session);
@@ -338,8 +340,9 @@ pub(in crate::ui) async fn get(
 }
 
 /// `DELETE /api/develop/sessions/{id}`: stops its turn, if one runs, and deletes it (at
-/// hand or archived); `POST /api/develop/sessions/{id}/undelete` brings it back within
-/// `undo_ms`, after which it is removed from the disk (see [`kept::watch`]).
+/// hand or archived), releasing the merges its lead held for its reviews (see [`holds`]);
+/// `POST /api/develop/sessions/{id}/undelete` brings it back within `undo_ms`, after which it
+/// is removed from the disk (see [`kept::watch`]).
 pub(in crate::ui) async fn delete(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -356,6 +359,7 @@ pub(in crate::ui) async fn delete(
         return Err(not_found());
     }
     follow::forget(&s, &id);
+    holds::session_deleted(&s, &id);
     kept::deleted(&s);
     s.send(json!({ "type": "develop", "session": id, "deleted": true }));
     Ok(Json(json!({
@@ -472,7 +476,9 @@ pub(in crate::ui) enum Answer {
 /// Answers the lead's request `id`: makes the change if the owner approves, records the
 /// answer in its session and starts the lead's next turn with it. Returns the session,
 /// what came of it (`outcome`, and `result` for a change made) and, if the next turn
-/// couldn't start, why (`next_turn`).
+/// couldn't start, why (`next_turn`). A review whose pull request merged or closed meanwhile
+/// isn't posted: the session asks the owner instead to file its findings as an issue (see
+/// [`holds::offer`]), and the lead's next turn waits for that answer (`offered`).
 pub(in crate::ui) async fn decide(
     s: &AppState,
     id: &str,
@@ -501,15 +507,18 @@ pub(in crate::ui) async fn decide(
     }
     let origin = Origin::of(&session);
     let asked = &approval.summary;
+    // The issue the owner is offered instead of a review that couldn't be posted.
+    let mut offer = None;
     let (state, note, made, result, text) = match answer {
         Answer::Reject(note) => {
             remember::rejected(s, &origin, &approval);
+            let released = holds::rejected(s, &origin, &approval).unwrap_or_default();
             (
                 Decision::Rejected,
                 note,
                 None,
                 Value::Null,
-                format!("I rejected your request to {asked}."),
+                format!("I rejected your request to {asked}.{released}"),
             )
         }
         Answer::Approve(note) => {
@@ -533,16 +542,22 @@ pub(in crate::ui) async fn decide(
                     done.result,
                     format!("I approved your request to {asked}: {}.", done.text),
                 ),
-                Err(e) => (
-                    Decision::Approved,
-                    note,
-                    Some(made),
-                    Value::Null,
-                    format!(
-                        "I approved your request to {asked}, but it failed: {}",
-                        crate::redact::redact(&format!("{e:#}")).0
-                    ),
-                ),
+                Err(e) => {
+                    let text = match e.downcast_ref::<holds::Closed>() {
+                        Some(closed) => {
+                            offer = Some(holds::offer(closed));
+                            format!(
+                                "I approved your request to {asked}, but it wasn't posted: \
+                                 {closed}. Its findings are offered as an issue instead."
+                            )
+                        }
+                        None => format!(
+                            "I approved your request to {asked}, but it failed: {}",
+                            crate::redact::redact(&format!("{e:#}")).0
+                        ),
+                    };
+                    (Decision::Approved, note, Some(made), Value::Null, text)
+                }
             }
         }
         Answer::Reworded { decision, note } => {
@@ -611,15 +626,29 @@ pub(in crate::ui) async fn decide(
     };
     let message = Message::decided(id, &text, made, now());
     let saved = store.update(&session.id, |session| {
-        session.decide(id, state, note, message)
+        let added = session.decide(id, state, note, message)?;
+        // The offer is the lead's request now: the owner answers it before the lead's turn.
+        let offered = match offer {
+            Some(offer) if added => {
+                session.answer(Message::asking(offer, Vec::new(), now()));
+                true
+            }
+            _ => false,
+        };
+        Ok(offered)
     });
-    let session = match saved {
-        Ok(Some((session, _))) => session,
+    let (session, offered) = match saved {
+        Ok(Some(saved)) => saved,
         Ok(None) => return Err(not_found()),
         Err(e) => return Err(bad_request(format!("{e:#}"))),
     };
     s.send(json!({ "type": "develop", "session": session.id }));
     let mut reply = json!({ "outcome": text, "result": result });
+    if offered {
+        reply["session"] = view(s, &session);
+        reply["offered"] = json!(true);
+        return Ok(reply);
+    }
     match begin(s, &session.id, None) {
         Ok(session) => reply["session"] = view(s, &session),
         Err((_, Json(error))) => {

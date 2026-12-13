@@ -25,7 +25,8 @@
 //! the runs that resume them), their steps and pull requests, and the issues it filed and
 //! its runs are tracked on. What happens to them is gathered for [`BATCH_MS`] and then gives
 //! the lead a turn of its own, at most [`MAX_WAKES_PER_HOUR`] an hour, unless the owner
-//! paused it.
+//! paused it. A plan the lead asked to draft is drafted in the background (see [`Drafting`]):
+//! its end wakes the lead at once, with the plan or why it wasn't drafted.
 //!
 //! One session per profile may keep watch instead (#1814, see [`Watch`]): its scope is
 //! everything the boss runs, whoever started it, and a sweep every [`SWEEP_MS`] tells it what
@@ -83,6 +84,11 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const MAX_PENDING: usize = 50;
 /// How much of one event a session keeps, in characters.
 const MAX_EVENT_CHARS: usize = 1_000;
+/// How much of the end of a plan the lead asked to draft a session keeps, in characters: the
+/// plan and its check's problems, or why it wasn't drafted (#2326).
+pub const MAX_DRAFTED_CHARS: usize = 30_000;
+/// The most plans a session's lead drafts at once (#2326).
+pub const MAX_DRAFTS: usize = 3;
 /// The most runs and issues a session follows; the oldest are let go first.
 const MAX_FOLLOWED_RUNS: usize = 50;
 const MAX_FOLLOWED_ISSUES: usize = 100;
@@ -392,10 +398,25 @@ pub struct FollowThrough {
     /// The events it was told of already, by key (a pull request opened, a head ready…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<String>,
+    /// The plans its lead asked to draft that are being drafted, oldest first (#2326): each
+    /// wakes the lead when it ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafts: Vec<Drafting>,
 }
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// A plan the lead asked to draft (`draft_plan`), drafted in the background (#2326).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drafting {
+    pub id: String,
+    /// The issue or work item it is for, as the lead named it (`#2324`, `owner/repo#N` or
+    /// `ado:organization/project#N`); none for a goal, or a plan to change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    pub started_ms: u64,
 }
 
 /// A plan run a session follows: the plan's task id here, and the run's id.
@@ -436,6 +457,11 @@ pub enum EventKind {
     ReleasePublished,
     /// A release the lead asked to publish wasn't published: why.
     ReleaseNotPublished,
+    /// A plan the lead asked to draft (`draft_plan`) is drafted: the plan and its check's
+    /// problems (#2326).
+    PlanDrafted,
+    /// A plan the lead asked to draft wasn't drafted: why.
+    PlanNotDrafted,
     /// What a session keeping watch is told besides (#1814): a step paused by its owner.
     StepPaused,
     /// A step waits for a person.
@@ -482,11 +508,16 @@ pub struct Event {
 }
 
 impl Event {
-    /// An event, its text cut at [`MAX_EVENT_CHARS`].
+    /// An event, its text cut at [`MAX_EVENT_CHARS`]; the end of a plan's draft at
+    /// [`MAX_DRAFTED_CHARS`], so the lead gets the plan whole.
     pub fn new(kind: EventKind, text: &str, at_ms: u64) -> Self {
+        let most = match kind {
+            EventKind::PlanDrafted | EventKind::PlanNotDrafted => MAX_DRAFTED_CHARS,
+            _ => MAX_EVENT_CHARS,
+        };
         Self {
             kind,
-            text: cut(text.trim(), MAX_EVENT_CHARS),
+            text: cut(text.trim(), most),
             at_ms,
         }
     }
@@ -566,6 +597,18 @@ impl FollowThrough {
             self.pending.remove(0);
             self.left_out += 1;
         }
+        true
+    }
+
+    /// [`FollowThrough::add`], due at once with what gathered before it: what the lead waits
+    /// for (the end of a plan it asked to draft) wakes it without gathering more, within the
+    /// hourly limit.
+    pub fn add_now(&mut self, event: Event, key: Option<&str>) -> bool {
+        let at_ms = event.at_ms;
+        if !self.add(event, key, 0) {
+            return false;
+        }
+        self.due_ms = Some(self.due_ms.map_or(at_ms, |due| due.min(at_ms)));
         true
     }
 
@@ -683,8 +726,9 @@ pub struct Message {
     /// The model that answered, as its provider said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The lead tools the turn called, in order, their results cut. On the owner's answer
-    /// to a request for approval: the change that was made, and what it returned.
+    /// The lead tool calls the turn made, in the order it made them, their results cut: every
+    /// one, the failed ones too (#2326). On the owner's answer to a request for approval: the
+    /// change that was made, and what it returned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolCall>,
     /// What the model used for the turn, as its provider reported it.
@@ -831,7 +875,9 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: Value,
     /// What it returned (secrets redacted), cut at [`MAX_TOOL_RESULT`]; for an attachment read
-    /// again ([`READ_ATTACHMENT`]), only which one it read, never its text.
+    /// again ([`READ_ATTACHMENT`]), only which one it read, never its text. For a call that
+    /// failed: why (its tool's error, why it was refused, or that it timed out or hadn't
+    /// answered when the turn ended).
     pub result: String,
     #[serde(default)]
     pub error: bool,
@@ -1322,22 +1368,23 @@ pub fn prompt(
     let changes = match session.mode {
         Mode::AskFirst => {
             "Changes: ask first. A change tool (file_issue, run_plan, run_plan_after, \
-             cancel_task, resume_run, cancel_retry, review_pull_request, move_step, pause_step, \
-             resume_step, rerun_check, close_issue, release_notes, release_bump, \
+             cancel_task, resume_run, cancel_retry, hold_merge, review_pull_request, move_step, \
+             pause_step, resume_step, rerun_check, close_issue, release_notes, release_bump, \
              release_publish, upgrade_peers) asks the owner to approve the change and ends your \
              turn; their answer is your next message. So do remember, update and forget, which \
              change the owner's decisions from their own words in this session."
         }
         Mode::OnItsOwn => {
             "Changes: on your own. The change tools (file_issue, run_plan, run_plan_after, \
-             cancel_task, resume_run, cancel_retry, review_pull_request, move_step, pause_step, \
-             resume_step, rerun_check, close_issue) make their change at once; say what you \
-             changed. The release tools (release_notes, release_bump, release_publish, \
+             cancel_task, resume_run, cancel_retry, hold_merge, review_pull_request, move_step, \
+             pause_step, resume_step, rerun_check, close_issue) make their change at once; say \
+             what you changed. The release tools (release_notes, release_bump, release_publish, \
              upgrade_peers) always ask the owner to approve first and end your turn; their \
              answer is your next message. So does a plan you run, keep or resume that runs on \
-             another person's peer, or a step you move from or to one, and so do remember, \
-             update and forget, which change the owner's decisions from their own words in this \
-             session."
+             another person's peer, or a step you move from or to one, a review whose pull \
+             request merged or closed meanwhile (the owner is offered its findings as an issue \
+             instead), and so do remember, update and forget, which change the owner's \
+             decisions from their own words in this session."
         }
     };
     let woken = session
@@ -1352,9 +1399,9 @@ pub fn prompt(
          briefly that nothing needs doing."
     } else if woken {
         "## What happened to what you made\n\nThe owner sent no message: this turn is yours \
-         because something changed in the plans you ran, their pull requests or the issues \
-         you made. Follow through on it within your mode, or say briefly that nothing needs \
-         doing."
+         because something changed in the plans you ran or asked to draft, their pull requests \
+         or the issues you made. Follow through on it within your mode, or say briefly that \
+         nothing needs doing."
     } else {
         "## The owner's new message"
     };
@@ -1428,7 +1475,7 @@ static KEPT: Kind = Kind {
     lock: "sessions",
     one: "session",
     many: "lead sessions",
-    kept_at_hand: "pinned, keeping watch, answering or waiting for your approval",
+    kept_at_hand: "pinned, keeping watch, answering, drafting a plan or waiting for your approval",
     busy: "the lead is answering in this session: wait for its answer or cancel it",
     most_at_hand: MAX_SESSIONS,
     most_archived: MAX_ARCHIVED,
@@ -1472,11 +1519,16 @@ impl Shelved for Session {
         Session::last_activity_ms(self)
     }
 
-    /// A session whose lead waits for the owner's approval, or that keeps watch, stays at
-    /// hand.
+    /// A session whose lead waits for the owner's approval or drafts a plan, or that keeps
+    /// watch, stays at hand.
     fn held(&self) -> Option<&'static str> {
         if self.waiting().is_some() {
             return Some("the lead waits for your approval in this session: answer it first");
+        }
+        if !self.follow.drafts.is_empty() {
+            return Some(
+                "the lead is drafting a plan in this session: wait until the draft wakes it",
+            );
         }
         self.keeps_watch()
             .then_some("this session keeps watch: stop it first")

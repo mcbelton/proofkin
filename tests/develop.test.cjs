@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
-const { app, loadApp, take } = require("./app-loader.cjs");
+const { app, loadApp, statement, take } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
@@ -64,7 +64,7 @@ const sandbox = {
   }),
   setTimeout, clearTimeout, console,
 };
-loadApp(sandbox);
+loadApp(sandbox, statement("const relative ="));
 // The page's functions these cases replace: what the Develop tab calls outside it.
 Object.assign(sandbox, {
   showAuthError: () => assert.fail("the agent refused the page's token"),
@@ -758,6 +758,33 @@ async function newToolCases() {
   assert.deepEqual(card().querySelectorAll(".develop-facts dd").map((d) => d.textContent), ["#4", "Comment", "0 comments"]);
   assert.equal(card().querySelector(".develop-review-comments"), null);
 
+  // A lead holds a pull request's merge while it reviews it, and offers to file the findings of
+  // a review whose pull request merged or closed meanwhile as an issue instead (#2339).
+  show(ask("a7", "hold_merge", { number: 12, repo: "acme/api" }));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: Hold a pull request's merge");
+  assert.deepEqual(card().querySelectorAll(".develop-facts dd").map((d) => d.textContent), ["acme/api#12"]);
+  assert.match(card().textContent, /the boss doesn't merge it while the lead reviews it/);
+  assert.match(card().textContent, /a request for changes with no thread stays held until you release it or a later review finds nothing\./);
+  assert.match(card().textContent, /Rejecting the review, or deleting this session, releases it too\./);
+  assert.ok(button(card(), "Approve") && button(card(), "Reject…"));
+  const merged = Date.now() - 6 * 60_000;
+  const pullUrl = "https://github.com/acme/api/pull/12";
+  show(ask("a8", "file_issue", {
+    title: "Review findings on acme/api#12: Add X", kind: "bug", body: "Checked X: one finding.",
+    instead_of: { repo: "acme/api", number: 12, url: pullUrl, state: "merged", at_ms: merged },
+  }));
+  assert.equal(card().querySelector("h3").textContent, "Waiting for your approval: File an issue");
+  const offered = card().querySelector("p");
+  assert.equal(offered.textContent, `Pull request acme/api#12 merged at T${merged} (6 minutes ago), before the lead's review of it was posted, so the review wasn't posted: this files its findings as an issue instead.`);
+  assert.equal(offered.querySelector("a").getAttribute("href"), pullUrl);
+  assert.equal(offered.querySelector("time").textContent, `T${merged}`);
+  assert.deepEqual(card().querySelectorAll(".develop-facts dd").map((d) => d.textContent), ["Review findings on acme/api#12: Add X", "bug"]);
+  show(ask("a9", "file_issue", { title: "Review findings on acme/api#12", kind: "task", body: "B",
+    instead_of: { repo: "acme/api", number: 12, state: "closed" } }));
+  assert.equal(card().querySelector("p").textContent, "Pull request acme/api#12 closed without merging, before the lead's review of it was posted, so the review wasn't posted: this files its findings as an issue instead.");
+  show(ask("a10", "file_issue", { title: "Add X", kind: "feature", body: "B" }));
+  assert.doesNotMatch(card().textContent, /review/, "an issue of the lead's own says nothing of a review");
+
   // What happened says when a kept plan started, or won't.
   const woke = { role: "event", at_ms: 800, text: "", events: [
     { kind: "plan_started", text: "The plan you kept with run_plan_after started as plan 9 (run r9).", at_ms: 790 },
@@ -836,6 +863,33 @@ async function releaseCases() {
   assert.match(live.textContent, /Still waiting for worker to run v1\.3\.0/);
   routes = { "GET /api/develop/waiting": () => ({ body: { waiting: [] } }) };
   await vm.runInContext("loadDevelopAfter()", sandbox);
+}
+
+async function draftCases() {
+  // A plan the lead drafts in the background holds no turn open: while it is drafted, the
+  // session says so, with when it started, and the owner may write meanwhile (#2326).
+  const drafting = [{ id: "d1", issue: "#2324", started_ms: 850 }, { id: "d2", started_ms: 860 }];
+  D.developShow(view({ mode: "ask_first", messages: [lead("I'm drafting the plan for #2324.", 845)], drafting }));
+  assert.equal($("#develop-drafting").textContent,
+    "Drafting a plan for #2324 (started T850) · Drafting a plan (started T860)");
+  assert.equal($("#develop-drafting").getAttribute("role"), "status");
+  assert.equal($("#develop-turn-status").textContent, "", "no turn waits for the draft");
+  assert.ok($("#develop-cancel").hidden);
+  assert.equal(D.developComposer(true), "");
+
+  // Its end wakes the lead: the plan drafted, with its lines, or why it wasn't drafted.
+  const drafted = "The plan for #2324 you asked to draft at 2026-12-12 18:48:00 UTC is drafted (draft d1, in 2 tries). "
+    + "Its check found no problems.\n\nThe plan:\nok approve @me Approve the release";
+  const failed = "The plan you asked to draft at 2026-12-12 18:50:00 UTC wasn't drafted: the model didn't answer";
+  const woke = { role: "event", at_ms: 900, text: "", events: [
+    { kind: "plan_drafted", text: drafted, at_ms: 890 },
+    { kind: "plan_not_drafted", text: failed, at_ms: 895 },
+  ] };
+  D.developShow(view({ mode: "ask_first", messages: [woke], drafting: [] }));
+  assert.equal($("#develop-drafting").textContent, "");
+  assert.deepEqual(feed.querySelector(".develop-event").querySelectorAll("li").map((li) => li.textContent), [
+    `Plan drafted: ${drafted}`, `Plan not drafted: ${failed}`,
+  ]);
 }
 
 async function waitingCases() {
@@ -1049,10 +1103,11 @@ async function peerCases() {
   await peerCases();
   await newToolCases();
   await releaseCases();
+  await draftCases();
   await waitingCases();
   wiringCases();
   await modeSwitchCases();
-  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards, the plans waiting to start and the mode switch it is in");
+  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards, the plans its lead drafts, the plans waiting to start and the mode switch it is in");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

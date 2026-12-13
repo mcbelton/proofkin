@@ -153,7 +153,7 @@ pub(super) async fn resume_step_route(
 /// 404 for a plan that isn't running here or an unknown step, a 400 for a step that isn't a
 /// pull request step, and a 409 for one that already is so or a step that ended. `from` is
 /// where the ask came from (#1198), as the audit record and the activity say.
-fn hold_merge(
+pub(super) fn hold_merge(
     shared: &Shared,
     plan: u64,
     step: &str,

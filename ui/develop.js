@@ -107,7 +107,8 @@ const developState = {
 const DEVELOP_TOOLS = {
   file_issue: "File an issue", run_plan: "Run a plan", cancel_task: "Cancel a task",
   run_plan_after: "Run a plan after an issue or pull request", resume_run: "Resume a run",
-  cancel_retry: "Cancel an automatic resume", review_pull_request: "Review a pull request",
+  cancel_retry: "Cancel an automatic resume", hold_merge: "Hold a pull request's merge",
+  review_pull_request: "Review a pull request",
   release_notes: "Save the release's changes", release_bump: "Run the release plan",
   release_publish: "Publish a release", upgrade_peers: "Upgrade peers, then run the live checks",
   remember: "Remember a decision of yours", update: "Change a decision of yours", forget: "Forget a decision of yours",
@@ -126,6 +127,7 @@ const DEVELOP_EVENTS = {
   step_cancelled: "Step cancelled", auto_resumed: "Resumed on its own", plan_done: "Plan ended", issue_closed: "Issue closed",
   plan_started: "Waiting plan started", plan_not_started: "Waiting plan not started",
   release_published: "Release published", release_not_published: "Release not published",
+  plan_drafted: "Plan drafted", plan_not_drafted: "Plan not drafted",
   // What wakes the session keeping watch besides (#1814).
   step_paused: "Step paused", person_needed: "Waits for a person", signoff_waits: "Sign-off waits",
   ci_cancelled: "CI cancelled", conflict: "Conflicts", rounds_ran_out: "Rounds ran out", resume_coming: "Resumes soon",
@@ -1313,7 +1315,7 @@ function developShowPlan(plan) {
 }
 
 /** The running turn: what the lead does now (polite, said once per change), since when, its
- * activity and Cancel turn. */
+ * activity and Cancel turn; and the plans the lead is drafting, which hold no turn open. */
 function renderDevelopTurn() {
   const turn = developState.open?.turn;
   developSetText($("#develop-turn-status"), turn ? `Lead: ${turn.status}` : "");
@@ -1324,6 +1326,15 @@ function renderDevelopTurn() {
   cancel.disabled = developState.cancelling;
   developSetText(cancel, developState.cancelling ? "Cancelling…" : "Cancel turn");
   $("#develop-turn-activity").replaceChildren(...(turn?.activity ? taskActivityNode(turn.activity) : []));
+  developSetText($("#develop-drafting"), developDraftingWords(developState.open));
+}
+
+/** The plans `session`'s lead is drafting in the background (#2326), each "Drafting a plan for
+ * #N (started HH:MM)"; "" when it drafts none. */
+function developDraftingWords(session) {
+  return (session?.drafting ?? [])
+    .map((d) => `Drafting a plan${d.issue ? ` for ${d.issue}` : ""} (started ${stamp(d.started_ms)})`)
+    .join(" · ");
 }
 
 /** What the session's turns used, and the lead's budgets. */
@@ -1602,6 +1613,17 @@ function developApprovalNode(approval, session) {
   const args = approval.arguments ?? {};
   const what = [];
   if (approval.tool === "file_issue") {
+    // Offered instead of a review whose pull request merged or closed meanwhile (#2339).
+    const instead = args.instead_of;
+    if (instead) {
+      const pull = `${instead.repo ?? ""}#${instead.number ?? ""}`;
+      const ended = instead.state === "merged" ? "merged" : "closed without merging";
+      const at = Number.isFinite(instead.at_ms)
+        ? [" at ", el("time", { text: stamp(instead.at_ms) }), ` (${fromNow(instead.at_ms / 1000)})`] : [];
+      what.push(el("p", { class: "small" }, "Pull request ",
+        instead.url ? externalLink(instead.url, pull, `Pull request ${pull}`) : pull, ` ${ended}`, ...at,
+        ", before the lead's review of it was posted, so the review wasn't posted: this files its findings as an issue instead."));
+    }
     what.push(el("dl", { class: "develop-facts" },
       el("dt", { text: "Title" }), el("dd", { text: args.title ?? "" }),
       el("dt", { text: "Kind" }), el("dd", { text: args.kind ?? "" }),
@@ -1637,6 +1659,10 @@ function developApprovalNode(approval, session) {
     if (args.note) what.push(el("p", { class: "small" }, el("strong", { text: "Its note for the work sent back: " }), args.note));
   } else if (approval.tool === "cancel_retry") {
     what.push(el("p", { text: `Cancel the automatic resume of run ${args.run ?? ""}: it won't be resumed on its own.` }));
+  } else if (approval.tool === "hold_merge") {
+    what.push(el("dl", { class: "develop-facts" },
+      el("dt", { text: "Pull request" }), el("dd", { text: `${args.repo ? args.repo : ""}#${args.number ?? ""}` })));
+    what.push(el("p", { class: "small", text: "As Hold merge on its step's card does: the step keeps the pull request ready, and the boss doesn't merge it while the lead reviews it. Its review posted with no threads and no request for changes releases it; with threads, the step's review round releases it once it has addressed them, and a request for changes with no thread stays held until you release it or a later review finds nothing. Rejecting the review, or deleting this session, releases it too." }));
   } else if (approval.tool === "review_pull_request") {
     const where = `${args.repo ? args.repo : ""}#${args.number ?? ""}`;
     const comments = Array.isArray(args.comments) ? args.comments : [];
@@ -1851,8 +1877,9 @@ async function developDecide(approval, { approve, note = "", decision = null }, 
     });
     developState.deciding = null;
     toast(!approve ? "Rejected: the lead is told, with your note"
-      : decision === null ? "Approved: the lead is told what came of it"
-        : "Approved as you edited it: the lead is told what came of it");
+      : res.offered ? "Approved, but its pull request merged or closed meanwhile, so nothing was posted: answer the offer to file its findings as an issue"
+        : decision === null ? "Approved: the lead is told what came of it"
+          : "Approved as you edited it: the lead is told what came of it");
     developShow(res.session);
     if (res.next_turn && res.restarting) {
       // The agent restarts in a moment (#1800): a notice to go on once it's back, not a failure.

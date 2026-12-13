@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "CALLS-1",
+      "area": "lead sessions",
+      "claim": "A lead turn lists every tool call its model made, in the order it made them, each with its error (issue #2326). A call the model stopped waiting for is listed as timed out after the seconds it ran (\"read_issue timed out after 2 s: the model stopped waiting for its answer\"), and the turn's status goes back to Thinking: one whose request the model's MCP client closed once its time for it ran out, and one the client cancelled (notifications/cancelled), which also says what it answered later, which the model didn't read, secrets redacted. A call that failed is listed with why, as the model was told: its tool's error, a tool the lead tools don't have, and a call past the tool calls a turn may make; and a call still running when the turn ran out of time says so (\"read_issue hadn't answered when the turn ended, 2 s after it was called\").",
+      "tests": [
+        "lib::ui::develop::tools::a_call_the_model_stopped_waiting_for_is_listed_as_timed_out_after_its_seconds",
+        "lib::ui::develop::tools::a_failed_call_is_listed_with_its_error_refused_or_cut_off_by_the_turns_end_too"
+      ]
+    }
+  ]
+}

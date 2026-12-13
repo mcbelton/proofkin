@@ -464,7 +464,7 @@ fn answer_call(s: &Arc<Shared>, tools: &Arc<ToolSession>, mut request: LeadCall)
         } else {
             match request.method.as_str() {
                 "tools/list" => Ok(json!({ "tools": tools_list() })),
-                "tools/call" => Ok(call(&s, &tools, &params).await),
+                "tools/call" => Ok(call(&s, &tools, &params, None).await),
                 other => Err(format!("the lead tools have no method {other}")),
             }
         };
@@ -834,7 +834,17 @@ mod tests {
         ]]);
         let _ = f.ask(&id, "What is going on?").await.unwrap();
         let session = f.messages(&id, 2).await;
-        assert_eq!(session["messages"][1]["tools"].as_array().unwrap().len(), 2);
+        // The third is refused, and listed with why.
+        let calls = session["messages"][1]["tools"].as_array().unwrap();
+        let failed: Vec<_> = calls.iter().map(|call| call["error"].clone()).collect();
+        assert_eq!(failed, [false, false, true], "{session}");
+        assert!(
+            calls[2]["result"]
+                .as_str()
+                .unwrap()
+                .contains("the 2 tool calls a turn may"),
+            "{session}"
+        );
         let third = f.lead.seen.lock().unwrap().scripted[2].clone();
         assert_eq!(third["isError"], true);
         assert!(
@@ -1036,7 +1046,17 @@ mod tests {
         ]]);
         let _ = f.ask(&id, "What is going on?").await.unwrap();
         let session = f.messages(&id, 2).await;
-        assert_eq!(session["messages"][1]["tools"].as_array().unwrap().len(), 2);
+        // The third is refused, and listed with why.
+        let calls = session["messages"][1]["tools"].as_array().unwrap();
+        let failed: Vec<_> = calls.iter().map(|call| call["error"].clone()).collect();
+        assert_eq!(failed, [false, false, true], "{session}");
+        assert!(
+            calls[2]["result"]
+                .as_str()
+                .unwrap()
+                .contains("the 2 tool calls a turn may"),
+            "{session}"
+        );
         let third = w.lead.seen.lock().unwrap().scripted[2].clone();
         assert_eq!(third["isError"], true);
         assert!(

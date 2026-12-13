@@ -1,7 +1,9 @@
 # Keeping lead sessions
 
 How an agent keeps the [lead sessions](../README.md#the-lead-tab) of its **Lead** tab,
-the list that shows them, and the API the list reads them through.
+the list that shows them, and the API the list reads them through. It also says what each
+turn cost and called, how a lead drafts plans in the background, and how it holds a pull
+request's merge while it reviews it.
 
 ## The list
 
@@ -23,8 +25,8 @@ Under it:
   Escape) leaves it. A title the agent refuses (empty, or over 80 characters) says why under
   it, keeping what you typed.
 - **Pin** keeps a session at the top and never archives it to make room; **Unpin** undoes it.
-- **Archive** moves a session to the archive (not while its lead answers or waits for you,
-  nor while it keeps watch); an archived session has **Restore** instead.
+- **Archive** moves a session to the archive (not while its lead answers, drafts a plan or
+  waits for you, nor while it keeps watch); an archived session has **Restore** instead.
 - **Delete** removes the session at once. **Undo**, above the list, brings it back where it
   was for ten minutes.
 
@@ -100,14 +102,159 @@ the session's usage so far, and on Copilot `premium`, with the turn's `model` (t
 when the provider named none, `null` when neither did) and its `multiplier` (`null` where it
 isn't known).
 
+## What each turn called
+
+Under each of the lead's answers, the lead tool calls its turn made are listed, folded, in the
+order its model made them, each with its arguments and what it returned (cut to 4,000
+characters). Every call is listed, up to 40 a turn (issue
+[#2326](https://github.com/mcbelton/proofkin/issues/2326)), including those that didn't
+answer, which are marked **failed**, with why:
+
+- **Its tool failed**, or refused what it was asked: its error, as the lead was told.
+- **It was refused before it ran**: a tool the lead tools don't have, or a call past the
+  tool calls a turn may make (30 by default, up to 40: see
+  [its budgets](../README.md#how-a-lead-works)).
+- **The model stopped waiting for it**, as its MCP client does once its time for one call
+  runs out: "read_pull_request timed out after 120 s: the model stopped waiting for its
+  answer". The turn's status goes back to Thinking. The client may cancel the call instead
+  of closing its request, and then the call goes on: a reason that isn't a timeout shows as
+  "read_pull_request was cancelled after 45 s: …", in the client's words (secrets redacted),
+  and if the call answers before the turn ends, its line also says what it answered, or how
+  it failed, which the lead didn't read.
+- **It was still running when the turn ended** (out of time, cancelled, or asking you to
+  approve a change): "read_issue hadn't answered when the turn ended, 1200 s after it was
+  called".
+
+A turn on a peer lists each call as this agent ran it: the peer doesn't say when its model
+stops waiting for one.
+
+## Plans a lead drafts
+
+A lead drafts a plan with `draft_plan`, as the Plan box drafts one (issue
+[#2326](https://github.com/mcbelton/proofkin/issues/2326)): from a goal in plain words, from
+an issue or an Azure Boards work item (`issue`), or from a plan and a note saying what should
+change (`plan` and `note`), in the session's project unless it names another. The drafter
+takes 10 to 30 minutes or more for a plan of several steps at high reasoning: longer than a
+turn may run (20 minutes by default) and than the model's MCP client waits for one tool call.
+So the draft runs in the background, and the lead doesn't wait for it:
+
+- **The call answers at once.** `draft_plan` returns the draft's id (`draft`, with
+  `drafting: true`), the `issue` it is for, when it `started` and a line saying what happens
+  next, and the lead tells you it is drafting and ends its turn. No turn waits for the draft,
+  so its time counts in no turn's minutes. What the draft needs first is checked before it
+  starts, so the lead hears of a refusal in the same turn: the arguments, the project it
+  names, the profile's sign-in to the session's provider, the model, and that this agent
+  takes new work (it doesn't while a restart you asked for waits). What fails later, such as
+  an issue that can't be read, ends the draft as not drafted.
+- **The session says so.** While it runs, the session shows "Drafting a plan for #2324
+  (started 18:48)" under the running turn's line ("Drafting a plan (started 18:48)" for a
+  goal, or a plan to change), in a status that screen readers announce, whether or not a
+  turn runs; several drafts share the line, separated by " · ".
+  `GET /api/develop/sessions/{id}` has the drafts in `drafting`: each with its `id`, the
+  `issue` it is for (none for a goal, or a plan to change) and `started_ms`. You may write to
+  the lead meanwhile.
+- **Its end wakes the lead.** The session's follow-through wakes the lead at once, not after
+  the 2 minutes other events gather (the 12 wakes an hour still count), with what gathered
+  before it. The **What happened** row says one of two things, as external content:
+  - **Plan drafted**: how many tries it took (the model writes the plan again while its
+    check finds errors, at most 3 tries), what the check found (each error, warning and
+    note, with its step) and the plan whole, with its lines. A plan whose last try still has
+    errors comes back with them. The text is kept up to 30,000 characters, where other
+    events are cut at 1,000.
+  - **Plan not drafted**: why, with secrets redacted ("the model didn't answer: …").
+
+  The lead then asks you to run the plan (`run_plan`: an approval card with the plan and its
+  check, unless the session acts on its own) or drafts it again with the plan and a note, as
+  you asked. The activity says how each draft ended: `Drafted a plan with copilot's model in
+  2 tries for lead session "…": 0 errors, 1 warning`, as it does for the Plan box's, or
+  `Lead: the plan for #2324 wasn't drafted (lead session "…"): why`. A plan drafted is in
+  the audit too, by the lead session.
+- **Limits.** A session drafts at most 3 plans at once, and one at a time for an issue:
+  `draft_plan` refuses more, saying why (for an issue, which draft and since when). It
+  refuses too while the session's follow-through is paused, since the draft's end couldn't
+  wake the lead: **Resume follow-through** first. A draft that ends while it is paused is
+  dropped with what waits, and the activity says the lead wasn't told.
+- **Restarts and deletion.** A session isn't archived while its lead drafts a plan, and the
+  draft holds the agent busy, as the Plan box's does, so a restart you ask for waits for
+  it. If the agent stops anyway, the session keeps the draft, and once the agent is back the
+  lead wakes with **Plan not drafted**: "the agent stopped while it was being drafted". A
+  draft that ends while its session is deleted is told when you undo the deletion: "it
+  ended while this session was deleted, so how it went wasn't kept".
+- **On a peer.** When the lead's turn runs on a peer, the draft still runs on this agent, as
+  the Plan box's does, but the drafter reads none of your decisions: the plan goes back to
+  the peer's model.
+
+## Pull requests a lead reviews
+
+Asked to review a pull request, a lead may take a few minutes to read it and write its
+review, and the boss merges a pull request as soon as it is ready. So a review could land on
+a pull request that had already merged (issue
+[#2339](https://github.com/mcbelton/proofkin/issues/2339)). The lead holds the merge while
+it reviews, and a review that comes too late isn't posted:
+
+- **The lead holds the merge first.** Asked to review an open pull request that a step of a
+  plan running here will merge, the lead first calls `hold_merge` (`number`, and `repo` when
+  it isn't the session's folder's). It holds the step's merge as **Hold merge** on its card
+  does: the step keeps the pull request up to date and ready, and the boss doesn't merge it.
+  - It is a change like the others. While the session asks first, an approval card ("Hold a
+    pull request's merge") names the pull request and says what the hold does and what
+    releases it, and nothing is held until you approve it; when the session acts on its own,
+    it is held at once.
+  - The hold is in the lead session's name: the step's card says **Merge held**, held by
+    `lead session "…"`, with **Release hold…**, the **Merging** card in Settings lists it,
+    and the activity and the audit say who held it and released it (`Merge held by lead
+    session "…" from the web UI: step ship of run …`).
+  - A pull request that no running plan merges, one that merged or closed, and one held
+    already are refused at once, without asking you: the lead reviews it as it is, and a hold
+    someone else took stays theirs.
+- **The hold ends with the review.** The merge stays held while you read the review's card.
+  Once the review is posted:
+  - with no threads and no request for changes, the hold is released, and the boss merges
+    the pull request once it is ready;
+  - with threads, the merge stays held until the end of the step's next review round: the
+    round addresses the threads, then releases the hold. Another round (CI, a conflict)
+    doesn't. A review round already running when the review is posted counts as the next
+    one: its end releases the hold, though it didn't address the review;
+  - with a request for changes but no thread, no review round addresses it (rounds act on
+    review threads), so the merge stays held until you release it on the step's card, or a
+    later review of the lead's finds nothing.
+
+  When no review round comes (the step's rounds are used up, say), the hold stays too, until
+  you release it or a later review finds nothing. Rejecting the review releases the hold,
+  and the lead is told so; so does deleting the session, and the pull request merging or
+  closing before the review is posted (see below). A hold whose step ends is forgotten. Only
+  the lead's own hold is released: if you release it and hold the merge yourself, yours
+  stays. The holds are kept in the profile's `develop/holds.json`, so a restart keeps them.
+- **The review reads the pull request's state when it runs.** `review_pull_request` asks
+  GitHub how the pull request is when the lead calls it, even in a session that acts on its
+  own, and again when you approve it. If it merged, or closed without merging, meanwhile:
+  - nothing is posted, and the merge hold taken for the review is released;
+  - the lead is told when it ended ("pull request acme/app#12 merged at 2026-12-12 19:09:31
+    UTC (6 minutes ago), before the review was posted"), and its turn ends with an offer to
+    file the review's findings as an issue instead;
+  - the offer is a card that always waits for you, even in a session that acts on its own.
+    It says which pull request merged or closed and when ("Pull request acme/app#12 merged
+    at 7:09 PM (6 minutes ago), before the lead's review of it was posted, so the review
+    wasn't posted: this files its findings as an issue instead"), then the issue: titled
+    "Review findings on acme/app#12: …" with the pull request's title, a bug when the review
+    asked for changes and a task otherwise. Its body says which pull request it was for and
+    how and when that ended, gives the review's text and each comment under the file and
+    lines it is about, and ends with a Done when: each finding is fixed, or answered with
+    why it stands. Approve it and the issue is filed, as any issue the lead files is; reject
+    it, with a note, and the lead is told;
+  - when you approve a review whose pull request ended after the lead asked for it, your
+    approval answers `offered: true`, and the offer follows at once as the next request: the
+    lead's next turn waits for your answer to it.
+
 ## At hand and archived
 
 An agent keeps at most 20 sessions at hand: those it lists, and whose lead takes turns.
 Starting one past that archives the session least recently active, so none is dropped. A
 session isn't archived to make room while it is pinned, while it keeps watch (see
-[Keeping watch](../README.md#keeping-watch)), while its lead is answering, or
-while it waits for your approval; if every session at hand is one of those, a new one is
-refused until you unpin, archive or delete one.
+[Keeping watch](../README.md#keeping-watch)), while its lead is answering or drafting a plan
+(see [Plans a lead drafts](#plans-a-lead-drafts)), or while it waits for your approval; if
+every session at hand is one of those, a new one is refused until you unpin, archive or
+delete one.
 
 An archived session keeps its conversation: you can read it, find it, rename it and delete
 it, but its lead takes no turn and it follows nothing it made until you restore it.
@@ -131,7 +278,9 @@ Each session in `GET /api/develop/sessions` (and in the archive and search resul
 `title`, `named_by`, `folder` (and `peer`, when its turns run on one), `pinned`,
 `archived_ms` (when it was archived), `last_activity_ms` (when its last message was written)
 and `state`: `answering` while its lead's turn runs, `waiting` while the lead waits for your
-approval, and `idle` otherwise.
+approval, and `idle` otherwise. A session whose lead drafts a plan in the background is
+`idle` too, as no turn runs: only its page says it drafts (see
+[Plans a lead drafts](#plans-a-lead-drafts)).
 
 ## Deleting, with an undo
 
