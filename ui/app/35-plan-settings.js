@@ -551,8 +551,8 @@ const autoLimitsSetting = upgradeToggle("auto-limits", (enabled) =>
 // you, only a topic without labels that isn't marked personal.
 const delegateKnowledgeSetting = upgradeToggle("delegate-knowledge", (enabled) =>
   `Turn ${enabled ? "off" : "on"} delegated knowledge approvals`);
-// Fix main first (#1879), on by default: the boss takes P0 issues as urgent work and holds other
-// merges while main is failing.
+// Fix main first (#1879), on by default for an agent that runs plans (#2347): the boss takes P0
+// issues as urgent work and holds other merges while main is failing.
 const fixMainFirstSetting = upgradeToggle("fix-main-first", (enabled) =>
   `Turn ${enabled ? "off" : "on"} Fix main first`);
 

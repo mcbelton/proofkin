@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-RERUN-ALREADY-RUNNING",
+      "area": "fix main first",
+      "claim": "Issue #2347: GitHub refusing the boss's re-run of a P0 issue's failed run because another agent's re-run already runs (HTTP 403 \"This workflow is already running\") is no verdict. The boss posts none, says in its feed that it waits for that attempt, and looks again soon, also while the attempt still runs. Once it passed, the issue is flaky and never real; once it failed, the issue is real; neither asks for another re-run. Only a 403 whose message says the run is already running counts: another 403, or another status saying so, is a refusal of its own.",
+      "tests": [
+        "fix_main::a_rerun_refused_as_already_running_waits_for_that_attempt_and_its_pass_is_flaky",
+        "fix_main::a_rerun_refused_as_already_running_waits_for_that_attempt_and_its_failure_is_real",
+        "lib::fix_main::github::only_a_403_saying_the_run_is_already_running_means_another_rerun_runs"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-NEWER-ATTEMPT",
+      "area": "fix main first",
+      "claim": "Issue #2347: an attempt of a P0 issue's failed run later than the one it failed on answers the triage, whoever started it, and the boss never re-runs a run with no failed job. When another agent or a person re-ran the failed jobs before the boss took the issue, the boss re-runs nothing: it waits while that attempt runs, saying so in its feed, then finds the issue flaky if the attempt passed and real if it failed. A record that still has no re-run after another agent's re-run passed, as on #2333, asks for no re-run either: the issue is flaky, not real. A person's P0 issue naming a run that failed on main and was re-run since is triaged from that attempt too, not taken as urgent work naming no failed run.",
+      "tests": [
+        "fix_main::a_newer_attempt_someone_else_started_answers_the_triage_without_a_rerun",
+        "fix_main::a_record_without_a_rerun_takes_a_passed_newer_attempt_as_flaky_not_real",
+        "fix_main::a_persons_p0_issue_naming_a_run_re_run_since_is_triaged_from_that_attempt"
+      ]
+    }
+  ]
+}

@@ -579,12 +579,17 @@ pub struct ProfileConfig {
     /// Don't automatically resume plans that stop for a machine reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_resume_off: bool,
-    /// Turn Fix main first off (#1879, `proofkin plans fix-main-first off`): on by default, the
-    /// boss takes the open `P0` issues of its linked repositories as urgent work, tells a flaky
-    /// test from a real break and drafts and starts the plan that fixes it (see
-    /// [`crate::fix_main`]).
+    /// Turn Fix main first off (#1879, `proofkin plans fix-main-first off`): the boss takes the
+    /// open `P0` issues of its linked repositories as urgent work, tells a flaky test from a real
+    /// break and drafts and starts the plan that fixes it (see [`crate::fix_main`]). Without
+    /// this or [`ProfileConfig::fix_main_first_on`], it is on only for an agent that runs plans
+    /// for its owner (#2347, see [`crate::fix_main::on`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix_main_first_off: bool,
+    /// Turn Fix main first on (#2347, `proofkin plans fix-main-first on`), also for an agent that
+    /// runs no plans for its owner, as a worker does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_main_first_on: bool,
     /// How long after the boss found main really broken it proposes reverting the pull request
     /// that broke it, when no fix merged meanwhile (#1879, `proofkin plans fix-main-first on
     /// --revert-after MINUTES`): [`DEFAULT_FIX_MAIN_REVERT_MINS`] when none. The revert always
@@ -820,6 +825,18 @@ impl ProfileConfig {
         self.plan_merge_queue_batch
             .unwrap_or(DEFAULT_MERGE_BATCH)
             .max(1)
+    }
+
+    /// Fix main first as its owner set it: on, off, or none when they didn't, which leaves it to
+    /// the default (see [`crate::fix_main::on`]).
+    pub fn fix_main_first(&self) -> Option<bool> {
+        if self.fix_main_first_off {
+            Some(false)
+        } else if self.fix_main_first_on {
+            Some(true)
+        } else {
+            None
+        }
     }
 
     /// How long after main really broke, with no fix merged, the boss proposes a revert (see
@@ -1192,11 +1209,13 @@ impl Profile {
         profile.write_config()
     }
 
-    /// Turns Fix main first on or off (see [`ProfileConfig::fix_main_first_off`]).
+    /// Turns Fix main first on or off, whatever its default for this agent (see
+    /// [`ProfileConfig::fix_main_first`]).
     pub fn set_fix_main_first(&self, on: bool) -> Result<()> {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.fix_main_first_off = !on;
+        profile.config.fix_main_first_on = on;
         profile.write_config()
     }
 

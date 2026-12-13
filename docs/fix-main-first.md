@@ -2,9 +2,10 @@
 
 When main fails, the repository's workflows open an issue labeled `P0` (#1877): "CI is failing
 on main", "Windows CI is failing on main", "UX check is failing on main". They comment on it
-when main fails again, and close it once main passes. With **Fix main first** on (the default),
-the boss takes these issues as urgent work: it tells a flaky test from a real break, and drafts
-and starts the plan that fixes it, ahead of feature work.
+when main fails again, and close it once main passes. With **Fix main first** on (the default
+for a boss, see [The setting](#the-setting)), the boss takes these issues as urgent work: it
+tells a flaky test from a real break, and drafts and starts the plan that fixes it, ahead of
+feature work.
 
 ## What it watches
 
@@ -22,17 +23,50 @@ it took, whether each is real, flaky or urgent, and its plan. Taking one, it:
 - says so in the feed (*Fix main first: took P0 issue acme/app#7 (CI is failing on main): …*);
 - keeps it in the audit log (*The boss took P0 issue acme/app#7 (Fix main first)*).
 
+## One agent per issue
+
+Your agents share your GitHub account, and each boss that links a repository looks at its `P0`
+issues. So that one of them acts on each issue, the comment that takes it ends with a hidden
+marker naming the agent's endpoint id (`<!-- proofkin-fix-main-taken-by: … -->`). Only markers
+in comments of your account count.
+
+- Before it takes an issue, an agent reads the issue's comments. If another of your agents took
+  it, it leaves the issue to that one, keeps who took it in its `fix-main.json`, and says so in
+  its feed once (*Fix main first: leaving P0 issue acme/app#7 (CI is failing on main) to
+  belton-devbox, which took it first*). For that issue it re-runs, comments and drafts nothing,
+  and holds no merge: only the agent that took it holds its plans' merges while main is failing.
+- While an agent acts on an issue, no other agent posts a take comment on it, and the agent
+  never posts a second one itself.
+- While the issue is open, the agent that took it refreshes its marker every 20 minutes, so the
+  others see it still acts on it, also while its plan runs for hours.
+- An agent that hasn't acted on an issue for an hour (it stopped, or Fix main first is off
+  there) may be taken over by another, whose comment says so (*Proofkin's boss took this issue
+  over (Fix main first) from agent `…`, which hadn't acted on it for 75 minutes: …*). The agent
+  taken over sees it when it next refreshes its marker, and leaves the issue; a plan it started
+  for it goes on until you stop it.
+- Two agents that take an issue at the same moment each read its comments again: the first take
+  holds it, and the other deletes its comment and leaves the issue, its feed and audit log
+  saying no take.
+
 ## The triage
 
 An issue a workflow opened about a failed run on main (its author is a bot, such as
 `github-actions[bot]`, and its text links the run) is triaged first, and so is a person's `P0`
 issue that links a run of the repository that failed on its default branch:
 
-1. If main already has a newer run of that workflow that passed, that answers it.
-2. Otherwise the boss re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
-   waits for the result.
+1. If the run was re-run already, by another of your agents or a person (its latest attempt is
+   later than the one it failed on), that attempt answers it: the boss re-runs nothing, and
+   while the attempt runs it waits for its result (*Fix main first: run 100 of acme/app is
+   being re-run already, by another agent or a person, so the boss waits for that attempt's
+   result…*).
+2. Else, if main already has a newer run of that workflow that passed, that answers it.
+3. Otherwise the boss re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
+   waits for the result. It re-runs only a run whose latest attempt failed: never one that
+   passed or still runs. If GitHub refuses because a re-run already runs (HTTP 403, *This
+   workflow is already running*), that is no verdict: the boss waits for that re-run, as in 1.
+   Any other refusal makes the issue real.
 
-**Flaky** (the re-run, or the newer run, passed):
+**Flaky** (the re-run, whoever started it, or the newer run, passed):
 
 - the boss comments so on the issue, with the run;
 - labels the issue `flaky` and removes `P0`;
@@ -40,11 +74,11 @@ issue that links a run of the repository that failed on its default branch:
   why each test fails without a change (a race, a lost wake-up, a hang, an order between tests
   or state they share) and fixes that cause. It never raises a timeout or adds a retry.
 
-**Real** (the re-run failed again): the boss comments so, and drafts a plan at priority
-**urgent** from the issue. Its goal names the failing tests (the issue's *Failing tests* list),
-the failing commit, the last commit main passed on, and the pull requests merged between. Its
-first step finds which merge broke main by testing the merges in that range, and ends its
-result with the line `Broke main: #N`. Then the plan fixes the break forward, in a pull
+**Real** (the re-run, whoever started it, failed again): the boss comments so, and drafts a plan
+at priority **urgent** from the issue. Its goal names the failing tests (the issue's *Failing
+tests* list), the failing commit, the last commit main passed on, and the pull requests merged
+between. Its first step finds which merge broke main by testing the merges in that range, and
+ends its result with the line `Broke main: #N`. Then the plan fixes the break forward, in a pull
 request. It doesn't revert a pull request on its own: a revert is the owner's to decide (see
 [The revert](#the-revert)).
 
@@ -129,19 +163,28 @@ proofkin plans fix-main-first on --revert-after 60 --profile boss
 
 ## The setting
 
-**Fix main first** is on by default. Off, the boss takes no issue, re-runs nothing and drafts
-no plan for one. Turn it off or on in **Settings › GitHub and the tracker › Fix main first**,
-or:
+**Fix main first** is on by default only for a boss: an agent that runs plans for you, with
+squads, with workers on its allowlist that it delegates to (peers it doesn't let delegate to
+it), or with plan runs of its own. It is off by default for a worker, which runs the tasks its
+boss delegates to it: the boss takes the `P0` issues. Off, the agent takes no issue, re-runs
+nothing and drafts no plan for one, and no longer watches the issues it took: they hold no merge.
+`proofkin plans fix-main-first on|off` overrides that default, for a boss or a worker, and the
+choice stays until you change it. **Settings › GitHub and the tracker › Fix main
+first** shows it as it stands for the agent, set or by default, and so does
+`proofkin plans fix-main-first` without `on` or `off`, which also says why (*Fix main first is
+off for 'worker', by default: it runs no plans for you, so it leaves P0 issues to its boss…*).
+Change it there, or:
 
 ```
+proofkin plans fix-main-first --profile boss
 proofkin plans fix-main-first off --profile boss
 proofkin plans fix-main-first on --profile boss
 ```
 
 The web UI's API has it as `GET`/`PUT /api/plans/fix-main-first` (`{"enabled": true,
-"revert_after_mins": 120}`; `revert_after_mins` is optional in a `PUT`). On, the boss acts on
-its own for the triage and the plan, and holds merges while main is failing; a revert still
-asks you first.
+"revert_after_mins": 120}`; `revert_after_mins` is optional in a `PUT`). `GET` says whether it is
+on for the agent, set or by default. On, the boss acts on its own for the triage and the plan,
+and holds merges while main is failing; a revert still asks you first.
 
 ## Priority from labels
 

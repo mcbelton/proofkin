@@ -221,7 +221,7 @@ const SETTINGS = [
   },
   {
     id: "fix-main-first", section: "github", name: "Fix main first",
-    what: "The boss takes the P0 issues of its linked repositories as urgent work, holds other merges while main is really failing, and asks you before a revert. On by default.",
+    what: "The boss takes the P0 issues of its linked repositories as urgent work, holds other merges while main is really failing, and asks you before a revert. On by default for an agent that runs plans, off for a worker.",
     words: "p0 main failing broken ci flaky triage urgent hold merge anyway revert issue 1879",
     value: ({ fixMainFirst }) => settingsOnOff(fixMainFirst),
   },

@@ -439,8 +439,10 @@ pub(super) async fn change_auto_resume_setting(
 }
 
 /// Whether the boss takes the open `P0` issues of its linked repositories as urgent work,
-/// triages them and starts their plans on its own (#1879, Fix main first), on by default; and
-/// how long after main really broke, with no fix merged, it proposes a revert (`revert_after_mins`).
+/// triages them and starts their plans on its own (#1879, Fix main first): as its owner set it,
+/// else only for an agent that runs plans for its owner (#2347, see [`crate::fix_main::on`]);
+/// and how long after main really broke, with no fix merged, it proposes a revert
+/// (`revert_after_mins`).
 pub(super) async fn fix_main_first_setting(
     State(s): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
@@ -450,7 +452,7 @@ pub(super) async fn fix_main_first_setting(
 
 fn fix_main_first_json(profile: &Profile) -> Value {
     json!({
-        "enabled": !profile.config.fix_main_first_off,
+        "enabled": crate::fix_main::on(profile),
         "revert_after_mins": profile.config.fix_main_revert_after().as_secs() / 60,
     })
 }
@@ -717,4 +719,29 @@ pub(super) fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::
             s.run_lists.changed();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #2347: `GET /api/plans/fix-main-first`, which Settings shows, says whether Fix main
+    /// first is on for the agent: off by default for a worker, on by default once the agent runs
+    /// plans (it has a squad), and as its owner set it, whatever the default.
+    #[test]
+    fn the_fix_main_first_setting_says_whether_it_is_on_for_the_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        profile.save().unwrap();
+        assert_eq!(fix_main_first_json(&profile)["enabled"], false);
+
+        let mut squads = crate::plan::SquadStore::default();
+        squads.set("devs", vec!["worker".into()]).unwrap();
+        squads.save(&profile.squads_path()).unwrap();
+        assert_eq!(fix_main_first_json(&profile)["enabled"], true);
+
+        profile.set_fix_main_first(false).unwrap();
+        let profile = profile.reload().unwrap();
+        assert_eq!(fix_main_first_json(&profile)["enabled"], false);
+    }
 }

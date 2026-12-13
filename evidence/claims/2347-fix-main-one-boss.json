@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-BOSS-DEFAULT",
+      "area": "fix main first",
+      "claim": "Issue #2347: Fix main first is on by default only for an agent that runs plans for its owner. One with a squad, one whose allowlist has a worker it delegates to (a peer it doesn't let delegate to it) and one with a saved run of a plan of its own each take the P0 issue. A worker with no squads and no plans of its own, whose allowlist lets its boss delegate to it, asks GitHub nothing and takes, comments on and drafts nothing. proofkin plans fix-main-first off turns it off for a boss, and on turns it on for a worker, which then takes the issue. Without on or off, proofkin plans fix-main-first shows whether it is on for the agent and why: off by default for a worker, on by default for a boss, and as its owner set it once they did. GET /api/plans/fix-main-first, which Settings shows, says the same: off by default for a worker, on once it has a squad, and off once its owner turned it off.",
+      "tests": [
+        "fix_main::a_worker_without_squads_or_plans_takes_no_p0_issue_by_default",
+        "fix_main::a_boss_with_squads_workers_or_plan_runs_takes_p0_issues_by_default",
+        "fix_main::fix_main_first_on_or_off_overrides_the_default_either_way",
+        "fix_main::plans_fix_main_first_shows_whether_it_is_on_for_the_agent_and_why",
+        "lib::ui::settings::the_fix_main_first_setting_says_whether_it_is_on_for_the_agent"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-ONE-AGENT-PER-ISSUE",
+      "area": "fix main first",
+      "claim": "Issue #2347: of two agents of one owner that link a repository and share its GitHub account, one acts on each P0 issue. The take comment ends with a hidden marker naming the agent's endpoint id; the other agent reads it and leaves the issue to that one, keeping who took it and saying so in its feed once, and posts, re-runs and drafts nothing. The issue gets one take comment across repeated looks of both agents, and after its taker lost its fix-main.json, as it finds its own marker and goes on. Agents that take an issue at the same moment agree the first take holds it: the later one deletes its take comment and leaves the issue for an hour at least, its feed and audit log saying no take, and re-runs nothing. Only a marker on the last line of a comment of the account the agent comments with counts.",
+      "tests": [
+        "fix_main::of_two_agents_linking_a_repository_one_takes_its_p0_issue_and_the_other_leaves_it",
+        "fix_main::a_p0_issue_gets_one_take_comment_across_repeated_looks",
+        "fix_main::of_two_takes_at_the_same_moment_the_later_deletes_its_comment_and_leaves_the_issue",
+        "lib::fix_main::takers::the_first_take_holds_an_issue_until_its_agent_is_idle_for_an_hour",
+        "lib::fix_main::takers::only_a_marker_ending_a_comment_of_the_agents_own_account_counts"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-TAKE-OVER",
+      "area": "fix main first",
+      "claim": "Issue #2347: another agent of the owner may take a P0 issue over only once the agent that took it hasn't acted on it for an hour. A taker whose take comment hasn't changed for 90 minutes is taken over: the new take comment says so and carries the new agent's marker, the feed and the audit log say it took the issue, and it triages it. A taker that acted on the issue 50 minutes ago keeps it: the other agent leaves it alone, look after look. The agent that took an issue refreshes its marker once 20 minutes passed since it last acted, keeping one take comment; once another agent took the issue over, its next refresh leaves the issue to that agent, holding no merge for it, and its feed says its plan for the issue goes on until the owner stops it.",
+      "tests": [
+        "fix_main::a_taker_idle_for_over_an_hour_is_taken_over",
+        "fix_main::a_taker_idle_for_less_than_an_hour_is_not_taken_over",
+        "fix_main::a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it",
+        "lib::fix_main::takers::the_first_take_holds_an_issue_until_its_agent_is_idle_for_an_hour"
+      ]
+    }
+  ]
+}
