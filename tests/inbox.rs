@@ -8,7 +8,7 @@ use std::path::Path;
 
 use proofkin::inbox::actions::{
     ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Followed, Follows, Handler, Handlers,
-    Policy, Run, Runs, Until, builtin,
+    Policy, Run, Runs, Until, assigned_work, builtin,
 };
 use proofkin::inbox::{
     Arrived, Item, RepoChange, Requests, Sender, Source, State, Triage, Verdict, repos,
@@ -801,6 +801,225 @@ fn the_inbox_action_commands_refuse_what_a_handler_cant_have_and_change_nothing(
     assert_eq!(std::fs::read(&path).unwrap(), kept);
 }
 
+/// `proofkin inbox assigned-work show` shows the built-in assigned-work handler's settings
+/// (#2193), saying what none of them means and, until the owner makes a handler from it, how to;
+/// then each plan it follows through, with that plan's pull request, its deadline and its next
+/// look. `set` changes only what it is given: a host in lower case with each of the owner's names
+/// once, and a repository named by its URL as the Inbox names it, with its members once and
+/// without their @; `--no-members` takes a repository's members away. A repository that isn't
+/// connected, a member that isn't one, a value without its key, taking away what isn't there,
+/// and nothing to change are refused, naming the option, and change nothing. `proofkin inbox
+/// follow list` lists every follow; `extend` gives one more hours and runs, and `stop` stops it,
+/// after which it can't be extended. A digital worker has none of it.
+#[test]
+fn the_assigned_work_commands_show_and_change_its_settings_and_its_follows() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join("profiles");
+    let profile = Profile::open_in(&profiles, "alice").unwrap();
+    let seeded = seed(&profile);
+    let home = home.path();
+    let path = assigned_work::Settings::path(&profile);
+
+    let shown = ok(home, "alice", &["assigned-work", "show"]);
+    assert_eq!(
+        shown,
+        "profile 'alice': the assigned-work handler's settings\n  work repositories only  no: \
+         in every repository on for your Inbox\n  your names              none: work assigned to \
+         the accounts your repositories are connected with\n  members                 none: \
+         no plan is drafted for any repository's work\nno handler is made from it yet: add one \
+         with: proofkin inbox action add work-item --builtin assigned-work --profile alice\nit \
+         follows 0 issues or work items through now\n"
+    );
+    assert!(!path.exists(), "showing them writes nothing");
+
+    let set = ok(
+        home,
+        "alice",
+        &[
+            "assigned-work",
+            "set",
+            "--work-repositories-only",
+            "on",
+            "--me",
+            "GitHub.com=alice-gh, Alice-GH",
+            "--members",
+            "https://github.com/contoso-labs/widgets=@devbox1,#work,devbox1",
+        ],
+    );
+    assert_eq!(
+        set,
+        format!(
+            "profile 'alice': changed the assigned-work handler's settings\n  work repositories \
+             only  yes\n  your names              github.com: alice-gh\n  members                 \
+             {WIDGETS}: devbox1, #work\n"
+        )
+    );
+    let saved = assigned_work::Settings::load(&profile).unwrap();
+    assert_eq!(saved.members_of(WIDGETS), ["devbox1", "#work"]);
+    assert_eq!(saved.names_on("github.com"), ["alice-gh"]);
+
+    let kept = std::fs::read(&path).unwrap();
+    let refusals: [(&[&str], &str); 6] = [
+        (
+            &["--members", "github.com/contoso-labs/site=devbox1"],
+            "--members: \"members\" names a repository: ",
+        ),
+        (
+            &["--members", "github.com/contoso-labs/widgets=dev box"],
+            "--members: \"dev box\" isn't a member",
+        ),
+        (
+            &["--members", "github.com/contoso-labs/widgets"],
+            "--members takes REPO=MEMBER,MEMBER",
+        ),
+        (
+            &["--me", "github.com=alice smith"],
+            "--me: \"alice smith\" isn't a login on github.com",
+        ),
+        (
+            &["--no-me", "dev.azure.com"],
+            "--me: you have no names on \"dev.azure.com\" to take away",
+        ),
+        (&[], "give a setting to change"),
+    ];
+    for (args, said) in refusals {
+        let (success, _, err) = inbox(home, "alice", &[&["assigned-work", "set"], args].concat());
+        assert!(!success, "{args:?} isn't refused");
+        assert!(err.contains(said), "{args:?}: {err}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), kept);
+
+    // A handler made from it, and a plan it follows through, besides another handler's follow.
+    ok(
+        home,
+        "alice",
+        &["action", "add", "work-item", "--builtin", "assigned-work"],
+    );
+    let now = proofkin::runs::unix_now();
+    let follow = |id: &str, handler: &str, thing: Value, through: Value| -> Followed {
+        serde_json::from_value(json!({
+            "id": id, "handler": handler, "request": seeded.waiting, "thing": thing,
+            "until": "pull-request-merged", "every_mins": 30, "max_runs": 10,
+            "started": now, "deadline": now + 168 * HOUR, "status": "following",
+            "through": through,
+        }))
+        .unwrap()
+    };
+    let issue = json!({ "kind": "issue", "repo": WIDGETS, "number": 5 });
+    let plan = json!({ "repo": WIDGETS, "plan": 7, "run": "run-7", "pull": 12 });
+    let pull = json!({ "kind": "pull-request", "repo": WIDGETS, "number": 9 });
+    Follows::update(&profile, |follows| {
+        follows
+            .follows
+            .push(follow("0a1b2c3d", "work-item", issue, plan));
+        follows
+            .follows
+            .push(follow("1b2c3d4e", "review", pull, Value::Null));
+        Ok(())
+    })
+    .unwrap();
+    let shown = ok(home, "alice", &["assigned-work", "show"]);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(lines.len(), 6, "{shown}");
+    assert!(!shown.contains("no handler is made from it yet"), "{shown}");
+    assert_eq!(lines[4], "it follows 1 issue or work item through now");
+    let through = format!(
+        "0a1b2c3d work-item: issue {WIDGETS}#5 and its pull request {WIDGETS}#12 until its pull \
+         request is merged: following, 0 of 10 runs; stops by "
+    );
+    assert!(lines[5].starts_with(&through), "{shown}");
+    let json = ok(home, "alice", &["assigned-work", "show", "--json"]);
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        json["settings"]["members"][WIDGETS],
+        json!(["devbox1", "#work"])
+    );
+    assert_eq!(json["error"], Value::Null);
+    let listed: Vec<&Value> = json["follows"].as_array().unwrap().iter().collect();
+    assert_eq!(listed.len(), 1, "{json}");
+    assert_eq!(listed[0]["through"]["pull"], 12);
+    assert_eq!(listed[0]["deadline_ms"], (now + 168 * HOUR) * 1000);
+
+    let follows = ok(home, "alice", &["follow", "list"]);
+    let lines: Vec<&str> = follows.lines().collect();
+    assert_eq!(
+        lines[0], "profile 'alice': 2 follows, 2 following",
+        "{follows}"
+    );
+    assert!(
+        lines[1].starts_with("1b2c3d4e review: pull request "),
+        "{follows}"
+    );
+    assert!(lines[2].starts_with(&through), "{follows}");
+    let extended = ok(
+        home,
+        "alice",
+        &[
+            "follow", "extend", "0a1b2c3d", "--hours", "24", "--runs", "2",
+        ],
+    );
+    assert!(
+        extended.starts_with("profile 'alice': extended the follow 0a1b2c3d\n"),
+        "{extended}"
+    );
+    let kept = Follows::load(&profile).unwrap();
+    let longer = kept.follows.iter().find(|f| f.id == "0a1b2c3d").unwrap();
+    assert_eq!((longer.deadline, longer.max_runs), (now + 192 * HOUR, 12));
+    let (refused, _, err) = inbox(home, "alice", &["follow", "extend", "0a1b2c3d"]);
+    assert!(!refused && err.contains("--hours: "), "{err}");
+    let stopped = ok(home, "alice", &["follow", "stop", "0a1b2c3d"]);
+    assert!(
+        stopped.starts_with("profile 'alice': stopped the follow 0a1b2c3d\n"),
+        "{stopped}"
+    );
+    assert!(
+        stopped.contains(": stopped, 0 of 12 runs; ended "),
+        "{stopped}"
+    );
+    let (refused, _, err) = inbox(
+        home,
+        "alice",
+        &["follow", "extend", "0a1b2c3d", "--hours", "1"],
+    );
+    assert!(!refused && err.contains("doesn't follow any more"), "{err}");
+
+    let taken = ok(
+        home,
+        "alice",
+        &[
+            "assigned-work",
+            "set",
+            "--no-members",
+            "GITHUB.COM/contoso-labs/widgets",
+        ],
+    );
+    assert!(
+        taken.ends_with(
+            "members                 none: no plan is drafted for any repository's work\n"
+        ),
+        "{taken}"
+    );
+    assert!(
+        assigned_work::Settings::load(&profile)
+            .unwrap()
+            .members
+            .is_empty()
+    );
+
+    let mut helper = Profile::open_in(&profiles, "helper").unwrap();
+    helper.config.owner = Some("alice".into());
+    helper.save().unwrap();
+    for args in [
+        &["assigned-work", "show"][..],
+        &["assigned-work", "set", "--work-repositories-only", "off"],
+        &["follow", "list"],
+    ] {
+        let (allowed, _, err) = inbox(home, "helper", args);
+        assert!(!allowed, "{args:?}");
+        assert!(err.contains("is a digital worker of 'alice'"), "{err}");
+    }
+}
+
 struct Response {
     status: u16,
     body: Value,
@@ -1354,6 +1573,150 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
     for (method, path, body) in &routes {
         let refused = call(port, Some(&token), method, path, body.clone()).await;
         assert_eq!(refused.status, 403, "{method} {path}: {}", refused.body);
+        let error = refused.body["error"].as_str().unwrap();
+        assert!(error.contains("is a digital worker of 'alice'"), "{error}");
+    }
+    worker.shutdown().await;
+}
+
+/// The assigned-work handler's settings API (#2193) answers only the owner's own session, as the
+/// Inbox's does: without a token, or with the token of agents connected over MCP or A2A, each
+/// route is refused and changes nothing; on a digital worker's agent each is forbidden. GET
+/// answers its settings, as they come until the owner changes them, and the plans it follows
+/// through, not other handlers' follows, each with its plan's pull request and its times in
+/// milliseconds. PUT replaces them whole, keeping a repository named by its URL as the Inbox
+/// names it and its members once, without their @, and answers them as GET does: what each run
+/// then reads. A repository that isn't connected, a member or a name that isn't one, a value of
+/// the wrong shape and a field it doesn't take are refused (400, naming the field) and change
+/// nothing. Settings that aren't valid are answered with why, and PUT can replace them.
+#[tokio::test]
+async fn the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let connected = call(port, owner, "POST", "/api/connect", Value::Null).await;
+    assert_eq!(connected.status, 200, "{}", connected.body);
+    let integration = connected.body["token"].as_str().unwrap().to_owned();
+    let route = "/api/inbox/assigned-work";
+    let url = format!("https://{WIDGETS}");
+    let change = json!({
+        "work_repositories_only": true,
+        "me": { "GitHub.com": ["alice-gh", "Alice-GH"] },
+        "members": { url: ["@devbox1", "#work", "devbox1"] },
+    });
+    let path = assigned_work::Settings::path(&profile);
+    for token in [None, Some(integration.as_str())] {
+        for (method, body) in [("GET", Value::Null), ("PUT", change.clone())] {
+            let denied = call(port, token, method, route, body).await;
+            assert_eq!(denied.status, 401, "{method}: {}", denied.body);
+        }
+    }
+    assert!(!path.exists());
+
+    let shown = call(port, owner, "GET", route, Value::Null).await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    let none = json!({ "work_repositories_only": false, "me": {}, "members": {} });
+    let expected = json!({ "settings": none, "error": null, "follows": [] });
+    assert_eq!(shown.body, expected);
+
+    let set = call(port, owner, "PUT", route, change).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let saved = json!({
+        "work_repositories_only": true,
+        "me": { "github.com": ["alice-gh"] },
+        "members": { WIDGETS: ["devbox1", "#work"] },
+    });
+    assert_eq!(set.body["settings"], saved);
+    let loaded = assigned_work::Settings::load(&profile).unwrap();
+    assert_eq!(serde_json::to_value(loaded).unwrap(), saved);
+
+    let kept = std::fs::read(&path).unwrap();
+    for (body, field) in [
+        (
+            json!({ "members": { "github.com/contoso-labs/site": ["devbox1"] } }),
+            "members",
+        ),
+        (json!({ "members": { WIDGETS: ["dev box"] } }), "members"),
+        (json!({ "me": { "github.com": ["alice smith"] } }), "me"),
+        (json!({ "me": ["alice-gh"] }), "me"),
+        (
+            json!({ "members": { WIDGETS: 5 } }),
+            "members.github.com/contoso-labs/widgets",
+        ),
+        (
+            json!({ "work_repositories_only": "yes" }),
+            "work_repositories_only",
+        ),
+        (json!({ "colour": "blue" }), "settings.colour"),
+    ] {
+        let refused = call(port, owner, "PUT", route, body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), kept);
+
+    // The plans it follows through, not another handler's follows.
+    let now = proofkin::runs::unix_now();
+    let follow = |id: &str, handler: &str, thing: Value, through: Value| -> Followed {
+        serde_json::from_value(json!({
+            "id": id, "handler": handler, "request": seeded.waiting, "thing": thing,
+            "until": "pull-request-merged", "every_mins": 30, "max_runs": 10,
+            "started": now, "deadline": now + 168 * HOUR, "status": "following",
+            "through": through,
+        }))
+        .unwrap()
+    };
+    let plan = json!({ "repo": WIDGETS, "plan": 7, "run": "run-7", "pull": 12 });
+    let issue = json!({ "kind": "issue", "repo": WIDGETS, "number": 5 });
+    let pull = json!({ "kind": "pull-request", "repo": WIDGETS, "number": 9 });
+    Follows::update(&profile, |follows| {
+        follows
+            .follows
+            .push(follow("0a1b2c3d", "work-item", issue, plan.clone()));
+        follows
+            .follows
+            .push(follow("1b2c3d4e", "review", pull, Value::Null));
+        Ok(())
+    })
+    .unwrap();
+    let shown = call(port, owner, "GET", route, Value::Null).await;
+    let follows = shown.body["follows"].as_array().unwrap();
+    assert_eq!(follows.len(), 1, "{}", shown.body);
+    let through = format!("issue {WIDGETS}#5 and its pull request {WIDGETS}#12");
+    assert_eq!(
+        (
+            &follows[0]["id"],
+            &follows[0]["what"],
+            &follows[0]["through"]
+        ),
+        (&json!("0a1b2c3d"), &json!(through), &plan)
+    );
+    assert_eq!(follows[0]["deadline_ms"], (now + 168 * HOUR) * 1000);
+
+    // Settings that aren't valid are answered with why; PUT replaces them whole.
+    let wrong = format!(r#"{{ "members": {{ "{WIDGETS}": ["dev box"] }} }}"#);
+    std::fs::write(&path, wrong).unwrap();
+    let shown = call(port, owner, "GET", route, Value::Null).await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(shown.body["settings"], Value::Null);
+    let why = shown.body["error"].as_str().unwrap();
+    assert!(why.contains("\"dev box\" isn't a member"), "{why}");
+    let whole = json!({ "members": { WIDGETS: ["#any"] } });
+    let fixed = call(port, owner, "PUT", route, whole).await;
+    assert_eq!(fixed.status, 200, "{}", fixed.body);
+    let members = &fixed.body["settings"]["members"];
+    assert_eq!(members, &json!({ WIDGETS: ["#any"] }));
+    agent.shutdown().await;
+
+    let mut helper = Profile::open_in(home.path(), "helper").unwrap();
+    helper.config.owner = Some("alice".into());
+    helper.save().unwrap();
+    let (worker, port, token) = web_ui(home.path(), &helper).await;
+    for (method, body) in [("GET", Value::Null), ("PUT", json!({ "me": {} }))] {
+        let refused = call(port, Some(&token), method, route, body).await;
+        assert_eq!(refused.status, 403, "{method}: {}", refused.body);
         let error = refused.body["error"].as_str().unwrap();
         assert!(error.contains("is a digital worker of 'alice'"), "{error}");
     }

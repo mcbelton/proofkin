@@ -72,8 +72,10 @@ pub fn choose_peer(
     )
 }
 
+/// A squad step waits at the boss, saying why: its members are paused, draining, full or kept
+/// off this machine, or none is on a managed machine (see [`super::managed`]).
 #[derive(Debug)]
-struct PausedSquad(String);
+pub(super) struct PausedSquad(pub(super) String);
 
 impl std::fmt::Display for PausedSquad {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

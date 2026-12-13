@@ -152,10 +152,37 @@ struct Chosen {
     info: ReviewerInfo,
 }
 
-/// What the boss found before asking: the request and who to ask.
+/// What the boss found before asking: the request, who to ask, and who it would have asked but
+/// doesn't, with why (#2311).
 pub(super) struct Prepared {
     ask: ReviewAsk,
     reviewers: Vec<Chosen>,
+    skipped: Vec<(String, String)>,
+}
+
+/// The reviewers to ask among `candidates`, as [`choose_reviewers`] picks them by `named`,
+/// `owners` and `workers`, never one `kept_off` says doesn't get the pull request (#2311): with
+/// each it would have asked otherwise, and why it doesn't.
+pub(super) fn reviewers_around(
+    named: Option<&[String]>,
+    candidates: &[Candidate],
+    owners: &[String],
+    workers: &[String],
+    kept_off: impl Fn(&str) -> Option<String>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let allowed: Vec<Candidate> = candidates
+        .iter()
+        .filter(|c| kept_off(&c.name).is_none())
+        .cloned()
+        .collect();
+    let skipped = choose_reviewers(named, candidates, owners, workers)
+        .into_iter()
+        .filter_map(|name| {
+            let why = kept_off(&name)?;
+            Some((name, why))
+        })
+        .collect();
+    (choose_reviewers(named, &allowed, owners, workers), skipped)
 }
 
 /// A step's pull request, reviewed by peers.
@@ -301,6 +328,21 @@ impl PeerReviews {
                 let reviews = self.steps.get_mut(&step)?;
                 match prepared {
                     Ok(Some(prepared)) => {
+                        // The card names each member left out, and why (#2311).
+                        for (peer, why) in &prepared.skipped {
+                            reviews.lines.retain(|l| &l.peer != peer);
+                            reviews.lines.push(PeerReviewLine {
+                                peer: peer.clone(),
+                                state: PeerReviewState::Skipped,
+                                engine: String::new(),
+                                model: None,
+                                since_ms: now_ms(),
+                                url: None,
+                                round: 0,
+                                error: Some(why.clone()),
+                                findings: 0,
+                            });
+                        }
                         reviews.prepared = Some(prepared);
                         ask_all(&mut self.jobs, agent, &profile, &step, reviews, 0);
                     }
@@ -492,13 +534,26 @@ impl PrepareJob {
             approvals::changed_paths_and_owners(&hub, &self.slug, self.pull.number, &base)
                 .await
                 .unwrap_or_default();
-        let chosen = choose_reviewers(named.as_deref(), &candidates, &owners, &self.workers);
+        // A work repository's pull request goes to no member whose machine isn't
+        // company-managed (#2311): the card names each it would have asked, and why not.
+        let work = crate::work_guard::WorkAccounts::or_strict(&self.profile);
+        let trust = self.agent.trusted();
+        let (chosen, skipped) = reviewers_around(
+            named.as_deref(),
+            &candidates,
+            &owners,
+            &self.workers,
+            |name| {
+                let (id, ..) = offering.iter().find(|(_, n, _)| n == name)?;
+                super::managed::reviewer_refusal(&work, &trust, &self.host, &self.slug, id)
+            },
+        );
         let reviewers: Vec<Chosen> = offering
             .into_iter()
             .filter(|(_, name, _)| chosen.contains(name))
             .map(|(id, name, info)| Chosen { id, name, info })
             .collect();
-        if reviewers.is_empty() {
+        if reviewers.is_empty() && skipped.is_empty() {
             return Ok(None);
         }
         for chosen in &reviewers {
@@ -528,6 +583,7 @@ impl PrepareJob {
                 round: 0,
             },
             reviewers,
+            skipped,
         }))
     }
 }
@@ -543,6 +599,44 @@ mod tests {
                 login: (*login).to_owned(),
             })
             .collect()
+    }
+
+    /// A member offering reviews of a work repository's pull requests isn't asked while its
+    /// machine isn't company-managed, as its hello told (#2311): the reviewer picked by itself,
+    /// here first by name, is the managed member instead, and one named in `reviewers=` isn't
+    /// asked at all; the card names each left out, and why. A personal repository's pull
+    /// request goes to it as before.
+    #[test]
+    fn a_personal_member_offering_reviews_of_a_work_repository_isnt_asked() {
+        use crate::device::Management;
+        let (trust, ids) = crate::plan::testing::told_machines(&[
+            ("belton-devbox-ai", Management::Personal),
+            ("devbox2", Management::Managed),
+        ]);
+        let offered = candidates(&[("belton-devbox-ai", "ai-gh"), ("devbox2", "box-gh")]);
+        let work = crate::work_guard::WorkAccounts::default();
+        let pick = |host: &str, named: Option<&[String]>| {
+            reviewers_around(named, &offered, &[], &[], |name| {
+                let at = offered.iter().position(|c| c.name == name)?;
+                crate::plan::managed::reviewer_refusal(&work, &trust, host, "acme/app", &ids[at])
+            })
+        };
+        let named = ["belton-devbox-ai".to_owned()];
+        let skipped = vec![(
+            "belton-devbox-ai".to_owned(),
+            "a personal machine; work repositories stay on managed machines".to_owned(),
+        )];
+        assert_eq!(
+            pick("contoso.ghe.com", None),
+            (vec!["devbox2".to_owned()], skipped.clone())
+        );
+        assert_eq!(pick("contoso.ghe.com", Some(&named)), (Vec::new(), skipped));
+        for named in [None, Some(&named[..])] {
+            assert_eq!(
+                pick("github.com", named),
+                (vec!["belton-devbox-ai".to_owned()], Vec::new())
+            );
+        }
     }
 
     #[test]

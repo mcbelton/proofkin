@@ -54,6 +54,7 @@ mod text;
 
 pub(super) use following::{resume, start};
 pub(crate) use pull_links::link_pull_request;
+pub(crate) use text::for_draft as work_item_text;
 
 /// How a plan's `tracker:` and a tracker link name an Azure DevOps project, before
 /// `<organization>/<project>`.

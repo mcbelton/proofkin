@@ -137,11 +137,11 @@ mod tracking;
 
 pub use api::{Api, GhApi, GqlError, Reply};
 pub use board::{AddItems, AddResult, Added};
-pub(crate) use boards::link_pull_request;
 pub use boards::{
     BOARDS_PREFIX, BoardsInfo, BoardsLink, BoardsProject, LinkedBoards, boards_link, boards_status,
     is_work_item_url, names_boards, prepare_boards_link, work_item_for_draft,
 };
+pub(crate) use boards::{link_pull_request, work_item_text};
 pub use cache::{BoardLink, CacheKey, CacheTiming, CachedItems, Connect, ItemCache, item_cache};
 use comments::{
     cell, clip, default_title, defused, done_comment, evidence_line, failed_comment, fenced,
@@ -1020,8 +1020,9 @@ fn issue_text(repo: &str, issue: &Issue) -> String {
 
 /// `text`, which people wrote in an issue or a work item (`what`) at `url`, as a model reads
 /// it: secrets redacted, cut at [`MAX_ISSUE_TEXT`] characters, saying how much is left out
-/// and where the whole of it is.
-fn read_text(text: &str, what: &str, url: &str) -> String {
+/// and where the whole of it is. The Inbox's assigned-work handler reads an issue so too (see
+/// [`crate::inbox::actions::assigned_work`]).
+pub(crate) fn read_text(text: &str, what: &str, url: &str) -> String {
     let text = crate::redact::redact(text.trim_end()).0;
     match text.char_indices().nth(MAX_ISSUE_TEXT) {
         Some((at, _)) => format!(

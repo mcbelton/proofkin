@@ -6,7 +6,9 @@
 //! A digital worker of the owner's links it in its own profile, as [`super::create_for_worker`]
 //! does. A connected peer's own agent links it when the owner's agent asks it, as
 //! [`super::create_on_peer`] does, and only as the peer's owner allows: the peer must let the
-//! owner control it, and its agent checks its own allowlist ([`super::check_link`]).
+//! owner control it, and its agent checks its own allowlist ([`super::check_link`]). A work
+//! repository goes only to a worker whose machine is company-managed (#2311, see
+//! [`crate::work_guard`]): a member of a squad that isn't is left out, saying why.
 //!
 //! [`can_link`] says at once, asking nothing, why a worker can't have one; [`check`] and
 //! [`plan`] also check the repository's name, asking each peer whether it could link it;
@@ -237,6 +239,23 @@ async fn plan_on(owner: &Owner<'_>, worker: &Worker, new: &NewRepo) -> Result<Pl
         Worker::Peer(peer) => {
             let planned =
                 super::plan_on_peer(owner.profile, &peer.name, &peer.folders, new).await?;
+            // A work repository goes only to a peer whose hello says it is company-managed
+            // (#2311): its own agent refuses one too, but an older one doesn't.
+            let repo = crate::repo_account::RepoRef {
+                host: planned.host.clone(),
+                slug: planned.slug.clone(),
+            };
+            if let Some(reason) =
+                crate::work_guard::WorkAccounts::of(owner.profile)?.reason_of(&repo)
+                && let Some(machine) =
+                    crate::work_guard::not_managed(owner.profile.trust()?.management_of(&peer.name))
+            {
+                bail!(
+                    "{} is {machine}, and {repo} would be a work repository ({reason}): {}",
+                    peer.name,
+                    crate::work_guard::WORK_REPOS_STAY
+                );
+            }
             let ask = LinkAsk {
                 host: planned.host.clone(),
                 slug: planned.slug.clone(),

@@ -363,6 +363,9 @@ pub enum PeerReviewState {
     CopilotRequested,
     Refused,
     Failed,
+    /// The boss didn't ask it, as its `error` says: it offers reviews of a work repository, and
+    /// its machine isn't company-managed (#2311).
+    Skipped,
 }
 
 impl From<ReviewOutcome> for PeerReviewState {

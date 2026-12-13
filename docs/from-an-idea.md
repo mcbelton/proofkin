@@ -50,6 +50,11 @@ that takes pull request steps on the worker you picked:
 - **A squad** gets it once, linked on each member that can have it, so the squad's steps run
   where it is. You're told why each other member doesn't get it.
 
+A new repository that is a [work repository](work-repositories.md) (made with an account on a
+GitHub Enterprise host such as GHE.com, or one you marked as a work account) goes only to workers
+on company-managed machines: a worker on a personal machine, or one not known to be managed, is
+refused before anything is made, and a squad's member on one is left out and named.
+
 Nothing is made before you confirm its name, visibility and owner (**Create and start**).
 
 ## 4. Reviewers

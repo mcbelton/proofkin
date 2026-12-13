@@ -326,7 +326,7 @@ pub(super) async fn draft_plan_route(
     let _work = super::new_work(&s.agent, crate::agent::WorkKind::PlanDraft)?;
     // What the owner attached in the Plan box, read here before the model is asked (#1840).
     let attached = super::tasks::gather(&s, std::mem::take(&mut ask.attachments)).await?;
-    draft_plan_attached(&s, ask, &by, false, attached, true)
+    draft_plan_attached(&s, ask, &by, false, attached, true, None)
         .await
         .map(Json)
 }
@@ -343,7 +343,20 @@ pub(super) async fn draft_plan(
     by: &str,
     for_peer: bool,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
-    draft_plan_attached(s, ask, by, for_peer, Vec::new(), false).await
+    draft_plan_attached(s, ask, by, for_peer, Vec::new(), false, None).await
+}
+
+/// [`draft_plan`] for the Inbox's handlers (see [`crate::inbox::actions::Planner`]): with
+/// `read`, the issue or work item `ask` names as a handler read it with its repository's
+/// account, which the drafter reads as it reads one it read itself, in an envelope of its own,
+/// and doesn't read again.
+pub(super) async fn draft_plan_read(
+    s: &Shared,
+    ask: crate::plan_draft::Ask,
+    read: Option<crate::tracker::IssueForDraft>,
+    by: &str,
+) -> Result<crate::plan_draft::Drafted, ApiError> {
+    draft_plan_attached(s, ask, by, false, Vec::new(), false, read).await
 }
 
 /// [`draft_plan`], with `attached`, the text of what the owner attached to the request (see
@@ -352,6 +365,8 @@ pub(super) async fn draft_plan(
 /// [`crate::plan_draft::Offer`]). With `related`, as for the owner's own draft in the Plan box,
 /// the model is also told the tracker's open issues that no plan running here works on, to take
 /// in those that touch the same work (#2309, see [`crate::plan_draft::open_issues`]).
+/// With `read`, the drafter uses the issue or work item already read by the handler
+/// (see [`draft_plan_read`]).
 async fn draft_plan_attached(
     s: &Shared,
     ask: crate::plan_draft::Ask,
@@ -359,6 +374,7 @@ async fn draft_plan_attached(
     for_peer: bool,
     attached: Vec<crate::attachments::AttachedText>,
     related: bool,
+    read: Option<crate::tracker::IssueForDraft>,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
     use crate::plan_draft;
     let started = SystemTime::now();
@@ -391,14 +407,16 @@ async fn draft_plan_attached(
     }
     let model = model.with_images(crate::images::as_told(&ask.images, &told));
     // An issue or work item it can't read is refused by its field, so the page says why there.
-    let issue = match &ask.issue {
-        Some(n) => Some(plan_draft::read_issue(&profile, n).await.map_err(|e| {
+    // One a handler read already isn't read again.
+    let issue = match (&ask.issue, read) {
+        (Some(_), Some(read)) => Some(read),
+        (Some(n), None) => Some(plan_draft::read_issue(&profile, n).await.map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("{e:#}"), "field": "issue" })),
             )
         })?),
-        None => None,
+        (None, _) => None,
     };
     s.agent.settle_peers().await;
     let squads = s.squads.lock().unwrap().clone();

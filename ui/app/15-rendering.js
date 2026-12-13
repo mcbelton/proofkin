@@ -347,6 +347,34 @@ function machineLine(peer) {
   });
 }
 
+/** What a connected peer's hello last told this boss of its machine (#2311, #886): whether it
+ * is company-managed, then the Microsoft Dev Box it is, each with how the peer knows it (found
+ * on the machine, or set by its owner). Work repositories and Microsoft 365 content stay off a
+ * personal machine and one not known to be managed (its agent couldn't tell, or its release
+ * doesn't say), as squad placement skips it: its line says so, and the unknown one how to say
+ * it is managed. */
+function peerDeviceNode(p) {
+  const how = (fact) => (fact.source === "set" ? "set by its owner" : "found on the machine");
+  const kind = { managed: "Company-managed machine", personal: "Personal machine" }[p.device?.management];
+  const box = p.devbox;
+  const command = "proofkin agent device managed --profile <its profile>";
+  return el("span", { class: "peer-device" },
+    el("span", {
+      class: "peer-managed",
+      title: "Company-managed: Entra joined, domain joined or enrolled in mobile device management. Work repositories and Microsoft 365 content go only to such machines.",
+      text: kind ? `${kind}: ${how(p.device)}`
+        : "Not known to be company-managed: its agent couldn't tell, or its release doesn't say",
+    }),
+    p.device?.management === "managed" ? null : el("span", { class: "muted small peer-kept-off" },
+      "Work repositories and Microsoft 365 content stay off it.",
+      kind ? null : [" If it is company-managed, run ", el("code", {}, ...wholeWords(command)),
+        " there and start its agent again (upgrading an older release)."]),
+    box ? el("span", {
+      class: "peer-devbox",
+      text: `Dev Box ${box.name} in project ${box.project} of dev center ${box.dev_center}: ${how(box)}`,
+    }) : null);
+}
+
 /** Bytes in GiB to a tenth, rounded down, as the worker says it: "1.4 GiB", "2 GiB". */
 function machineGib(bytes) {
   const tenths = Math.floor((bytes * 10) / 2 ** 30);
@@ -665,6 +693,8 @@ function renderPeers() {
               : el("span", { class: "badge neutral", text: "no providers" })),
           about ? el("span", { class: "peer-about", text: about }) : null,
           p.role ? peerDescription(p) : null,
+          // Whether its machine is company-managed, and its Dev Box (#2311, #886).
+          peerDeviceNode(p),
           machineLine(p),
           peerToolchainWarnings(p),
           peerGithubWarnings(p),

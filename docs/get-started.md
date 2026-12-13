@@ -124,7 +124,11 @@ repositories too). Give it:
   the permissions [Azure DevOps](azure-devops.md#the-permissions-it-needs) lists.
 - **The workers or the squad** that work on it. Each worker clones it. A squad's members
   that aren't your digital workers are named and left out: link the repository on their
-  agents.
+  agents. A work repository (on Azure Repos, on a GitHub Enterprise host such as GHE.com, or
+  reached with an account you marked with `proofkin github work`) is cloned only on workers
+  whose machine is company-managed: on one that is personal, or whose agent can't tell (a Linux
+  machine, say), the clone is refused until its owner says it is managed with
+  `proofkin agent device managed` ([Work repositories](work-repositories.md)).
 - **The folder** it is shared as on each worker. Empty means the repository's name.
 
 **Connect and review…** connects the account, then takes you through five stages. Each

@@ -434,6 +434,61 @@ pub struct Connected {
     pub account: RepoAccount,
 }
 
+/// A GitHub account its owner marks as a work account (`proofkin github work`, #2311): each
+/// repository reached with it is a work repository (see [`crate::work_guard`]). Kept in the
+/// profile (see [`crate::profile::ProfileConfig::work_accounts`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkAccount {
+    /// The GitHub host it is on.
+    pub host: String,
+    /// Its login there.
+    pub login: String,
+}
+
+impl WorkAccount {
+    /// `login` on `host`, both trimmed and the host in lower case, once each is valid: a GitHub
+    /// login, and a GitHub host's name. Azure Repos' repositories are work repositories
+    /// whatever their account, so it has none to mark.
+    pub fn new(host: &str, login: &str) -> Result<Self> {
+        let (host, login) = (host.trim().to_ascii_lowercase(), login.trim().to_owned());
+        let host_ok = !host.is_empty()
+            && host.len() <= 253
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
+        if !host_ok {
+            bail!("{host:?} isn't a GitHub host");
+        }
+        if RepoHost::of_host(&host) == RepoHost::AzureRepos {
+            bail!(
+                "{host} is Azure Repos, whose repositories are work repositories whatever their \
+                 account: there is no account to mark"
+            );
+        }
+        let login_ok = !login.is_empty()
+            && login.len() <= 100
+            && !login.starts_with('-')
+            && login
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        if !login_ok {
+            bail!("{login:?} isn't a GitHub login");
+        }
+        Ok(Self { host, login })
+    }
+
+    /// Whether it is `login` on `host`.
+    pub fn is(&self, host: &str, login: &str) -> bool {
+        self.host.eq_ignore_ascii_case(host) && self.login.eq_ignore_ascii_case(login)
+    }
+}
+
+impl fmt::Display for WorkAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.login, self.host)
+    }
+}
+
 /// The profile's `repo-accounts.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoAccounts {
@@ -1126,7 +1181,7 @@ fn unreachable(repo: &RepoRef, account: &str, out: &Output) -> anyhow::Error {
 }
 
 /// The HTTP status in gh's `gh: Not Found (HTTP 404)`.
-fn http_status(stderr: &str) -> Option<u16> {
+pub(crate) fn http_status(stderr: &str) -> Option<u16> {
     let (_, rest) = stderr.rsplit_once("(HTTP ")?;
     rest.get(..3)?.parse().ok()
 }

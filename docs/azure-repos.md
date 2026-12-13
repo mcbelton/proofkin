@@ -7,7 +7,10 @@ forms (see [Repository accounts](repository-accounts.md)). Its account is the on
 owner connected the repository to: an `az login` account or an Azure DevOps token. Everything
 goes through the Azure CLI (`az repos`, and `az devops invoke` for Azure DevOps' REST API where
 `az repos` has no command), with its `azure-devops` extension. [Azure DevOps](azure-devops.md)
-says which permissions that account needs.
+says which permissions that account needs. A repository on Azure Repos is a
+[work repository](work-repositories.md): its folder goes only to members on company-managed
+machines, so a machine that is personal, or whose agent can't tell (Linux, say) until its owner
+runs `proofkin agent device managed`, doesn't clone it.
 
 ## A pull request step
 

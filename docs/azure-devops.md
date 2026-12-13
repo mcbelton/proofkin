@@ -86,6 +86,10 @@ devbox2: az isn't signed in as alice@example.com: run `az login --allow-no-subsc
 - **The Azure CLI doesn't run there**: install it with its `azure-devops` extension, then run
   that `az login`.
 - **The extension is missing**: `az extension add --name azure-devops` there.
+- **Its machine isn't company-managed**: a repository on Azure Repos is a
+  [work repository](work-repositories.md), so a peer whose machine is personal, or not known to
+  be managed, is named and left out, saying why. If its machine is company-managed, run
+  `proofkin agent device managed` there and start its agent again.
 
 Then Connect again: the peers that have the folder keep it, and only the others clone it.
 
@@ -175,9 +179,11 @@ it couldn't read what the account may do, and offers nothing.
 Tracking runs in the project's [Azure Boards](#azure-boards) also needs **View work items in
 this node** and **Edit work items in this node** on the project's area path (token scope Work
 Items (Read & write)), and drafting a plan for one of its work items needs the first (Work Items
-(Read)): see [The account and its permissions](#the-account-and-its-permissions). On Azure Repos,
-a pull request step of such a run links its pull request to its Task with the repository's
-account, which needs both of them there too
+(Read)): see [The account and its permissions](#the-account-and-its-permissions). The Inbox's
+assigned-work handler needs the first too, to read the work items assigned to you
+([Work items assigned to you, in the Inbox](#work-items-assigned-to-you-in-the-inbox)). On Azure
+Repos, a pull request step of such a run links its pull request to its Task with the
+repository's account, which needs both of them there too
 ([Linking pull requests to their Tasks](#linking-pull-requests-to-their-tasks)).
 
 ## Branch policies
@@ -742,6 +748,30 @@ plan with a model](../README.md#drafting-a-plan-with-a-model)).
 A lead's `draft_plan` drafts with its session's provider and model, in the background (see
 [Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)): its end wakes the lead with
 the plan, its problems and the questions the draft leaves open, not the work item's text.
+
+### Work items assigned to you, in the Inbox
+
+The [Inbox](inbox.md)'s built-in **assigned-work** handler ([Work items](inbox.md#work-items),
+issue #2193) takes a work item assigned to you in the project of an Azure Repos repository on
+for your Inbox that keeps its work items there, under their area paths when it sets some. With
+that repository's account, which needs Work Items (Read) there, it reads the work item as the
+drafter does ([Drafting a plan for a work item](#drafting-a-plan-for-a-work-item)), and its
+state and tags. A work item is yours when Azure Boards says it is assigned to the user az
+signed in, or to one of the names you gave the handler for `dev.azure.com`. For a repository
+connected with a token, Proofkin asks Azure Boards whether the work item is assigned to the
+token's user, with a WIQL query (`@Me`) that goes to `az boards query` in a file. A work item
+of another project or area, or assigned to someone else, is left out before any model is asked,
+and its comments aren't read. The handler proposes a plan for each work item it takes, or a
+question as a comment on it, by its policies ([Policies](inbox.md#policies)). A plan is drafted
+from the work item as the handler read it, read again with the repository's account and named
+`ado:<organization>/<project>#N`, and runs only on the members you allow for the repository
+([Its plans](inbox.md#its-plans)). Once it starts, Proofkin replies on the work item with a
+comment of the repository's account, through `az devops invoke`, with your stand-in's AI label.
+It then follows the plan through until its pull request merges
+([Following it through](inbox.md#following-it-through)): each look reads the work item's state
+and, until it finds the plan's pull request, the repository's newest 100 (`az repos pr list
+--status=all --top=100`), and its progress reports and its note go on the work item as comments,
+the same way.
 
 ### How a Task's state follows its step
 

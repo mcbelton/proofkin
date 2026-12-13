@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 use proofkin::inbox::actions::{
-    self, ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers,
-    Policy, Until, builtin,
+    self, ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Followed, Follows, Handler,
+    HandlerChange, Handlers, Policy, Until, assigned_work, builtin, follows,
 };
 use proofkin::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State, WorkItems, digest, repos, view,
@@ -82,6 +82,104 @@ examples:
     /// what a request names until it is done.
     #[command(subcommand)]
     Action(InboxActionCommand),
+    /// The built-in assigned-work handler's settings (inbox/assigned-work.json): whether it
+    /// takes work only in work repositories, your own names on each host, and the members that
+    /// may run the plans of each repository's work; and the work it follows through.
+    #[command(subcommand)]
+    AssignedWork(InboxAssignedWorkCommand),
+    /// The handlers' follows: list them, stop one, or give one more hours or runs.
+    #[command(subcommand)]
+    Follow(InboxFollowCommand),
+}
+
+#[derive(Subcommand)]
+pub(super) enum InboxAssignedWorkCommand {
+    /// Show its settings, and the issues and work items it follows through with their plans'
+    /// pull requests.
+    #[command(after_help = "\
+examples:
+  proofkin inbox assigned-work show --profile alice
+  proofkin inbox assigned-work show --json --profile alice")]
+    Show {
+        /// Print them as JSON, as the web UI's API answers them.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Change its settings: what you leave out stays as it is.
+    #[command(after_help = "\
+examples:
+  proofkin inbox assigned-work set --members github.com/contoso-labs/widgets=devbox1,#work --profile alice
+  proofkin inbox assigned-work set --me github.com=alice-gh --me dev.azure.com=alice@contoso.com --profile alice
+  proofkin inbox assigned-work set --work-repositories-only on --no-members github.com/contoso-labs/widgets --profile alice
+Without members for a repository, no plan is drafted for its work. Name a repository as
+proofkin inbox repo list shows it, or by its URL; a peer by its name on your allowlist, a squad
+as #squad, and #any for every peer. The handler reads its settings again at each run, and each
+plan drafted or started.")]
+    Set {
+        /// Take work only in work repositories (proofkin inbox repo set <repo> --work), or, off,
+        /// in every repository on for the Inbox.
+        #[arg(long, value_enum)]
+        work_repositories_only: Option<Switch>,
+        /// Your own names on a host, as HOST=NAME,NAME: GitHub logins, or Azure DevOps user
+        /// names; replaces that host's (repeat for more hosts).
+        #[arg(long = "me", value_name = "HOST=NAMES")]
+        me: Vec<String>,
+        /// Forget your names on a host (repeat for more).
+        #[arg(long = "no-me", value_name = "HOST")]
+        no_me: Vec<String>,
+        /// The members that may run the plans of a repository's work, as REPO=MEMBER,MEMBER:
+        /// peers and #squads; replaces that repository's (repeat for more repositories).
+        #[arg(long = "members", value_name = "REPO=MEMBERS")]
+        members: Vec<String>,
+        /// No member may run the plans of a repository's work any more (repeat for more).
+        #[arg(long = "no-members", value_name = "REPO")]
+        no_members: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum InboxFollowCommand {
+    /// List the follows, newest first: what each follows and until when, where it stands, its
+    /// runs and looks, and when it looks next and stops at the latest.
+    #[command(after_help = "\
+examples:
+  proofkin inbox follow list --profile alice
+  proofkin inbox follow list --json --profile alice")]
+    List {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop a follow: it looks no more. Its handler goes on running on its request's triages.
+    Stop {
+        /// The follow's ID, as `proofkin inbox follow list` shows it.
+        id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Give a follow more hours or runs: never past 14 days from when it started, nor 100 runs.
+    #[command(after_help = "\
+examples:
+  proofkin inbox follow extend 3f9a1c07 --hours 24 --profile alice
+  proofkin inbox follow extend 3f9a1c07 --runs 5 --profile alice")]
+    Extend {
+        /// The follow's ID, as `proofkin inbox follow list` shows it.
+        id: String,
+        /// The hours to add.
+        #[arg(long, value_name = "HOURS", default_value_t = 0)]
+        hours: u32,
+        /// The runs to add.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        runs: u32,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand)]
@@ -691,6 +789,213 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
             );
         }
         InboxCommand::Action(command) => run_inbox_action(command)?,
+        InboxCommand::AssignedWork(command) => run_assigned_work(command)?,
+        InboxCommand::Follow(command) => run_follow(command)?,
+    }
+    Ok(())
+}
+
+/// `secs`, seconds since the Unix epoch, in the machine's time zone, to the minute.
+fn local(secs: u64) -> String {
+    let at = i64::try_from(secs)
+        .ok()
+        .and_then(|secs| chrono::TimeZone::timestamp_opt(&chrono::Local, secs, 0).single());
+    at.map_or_else(
+        || secs.to_string(),
+        |at| at.format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+/// `follow` in a line, as `proofkin inbox follow list` prints it: its ID, its handler, what it
+/// follows and until when, where it stands and its runs; then when it looks next and stops at
+/// the latest, or when and why it ended.
+fn follow_line(follow: &Followed) -> String {
+    let mut line = format!("{} {}: {}", follow.id, follow.handler, follow.describe());
+    if follow.following() {
+        if let Some(next) = follow.next {
+            line.push_str(&format!("; looks next {}", local(next)));
+        }
+        line.push_str(&format!("; stops by {}", local(follow.deadline)));
+    } else if let Some(ended) = follow.ended {
+        line.push_str(&format!("; ended {}", local(ended)));
+        if !follow.why.is_empty() {
+            line.push_str(&format!(": {}", follow.why));
+        }
+    }
+    line
+}
+
+/// A key and its names, as `--me` (HOST=NAME,NAME) and `--members` (REPO=MEMBER,MEMBER) take
+/// them.
+fn keyed(option: &str, shape: &str, given: &str) -> Result<(String, Vec<String>)> {
+    let Some((key, listed)) = given.split_once('=') else {
+        bail!("{option} takes {shape}, not {given:?}");
+    };
+    let listed: Vec<String> = listed
+        .split(',')
+        .map(str::trim)
+        .filter(|named| !named.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if key.trim().is_empty() || listed.is_empty() {
+        bail!("{option} takes {shape}, not {given:?}");
+    }
+    Ok((key.trim().to_owned(), listed))
+}
+
+fn run_assigned_work(command: InboxAssignedWorkCommand) -> Result<()> {
+    match command {
+        InboxAssignedWorkCommand::Show { json, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            if json {
+                let out = assigned_work::to_json(&profile)?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            let settings = assigned_work::Settings::load(&profile)?;
+            println!(
+                "profile '{}': the assigned-work handler's settings",
+                profile.name
+            );
+            print!("{}", settings.describe());
+            let handlers = Handlers::load(&profile)?;
+            if !handlers.handlers.iter().any(assigned_work::made_from) {
+                println!(
+                    "no handler is made from it yet: add one with: proofkin inbox action add {} --builtin {} --profile {}",
+                    assigned_work::KIND,
+                    assigned_work::NAME,
+                    profile.name
+                );
+            }
+            let follows = Follows::load(&profile)?;
+            let through: Vec<&Followed> = follows
+                .follows
+                .iter()
+                .rev()
+                .filter(|follow| follow.through.is_some())
+                .collect();
+            let following = through.iter().filter(|follow| follow.following()).count();
+            println!(
+                "it follows {following} issue{} or work item{} through now",
+                if following == 1 { "" } else { "s" },
+                if following == 1 { "" } else { "s" },
+            );
+            for follow in through {
+                println!("{}", follow_line(follow));
+            }
+        }
+        InboxAssignedWorkCommand::Set {
+            work_repositories_only,
+            me,
+            no_me,
+            members,
+            no_members,
+            profile,
+        } => {
+            let profile = owners_profile(&profile.name)?;
+            let mut change = assigned_work::SettingsChange {
+                work_repositories_only: work_repositories_only.map(|only| only == Switch::On),
+                ..assigned_work::SettingsChange::default()
+            };
+            for given in &me {
+                let (host, names) = keyed("--me", "HOST=NAME,NAME", given)?;
+                change.me.insert(host, names);
+            }
+            for host in no_me {
+                change.me.insert(host, Vec::new());
+            }
+            for given in &members {
+                let (repo, listed) = keyed("--members", "REPO=MEMBER,MEMBER", given)?;
+                change.members.insert(repo, listed);
+            }
+            for repo in no_members {
+                change.members.insert(repo, Vec::new());
+            }
+            if change == assigned_work::SettingsChange::default() {
+                bail!(
+                    "give a setting to change (proofkin inbox assigned-work set --help lists them)"
+                );
+            }
+            let set = assigned_work::set(&profile, change).map_err(|(field, e)| {
+                let option = match field {
+                    "work_repositories_only" => "--work-repositories-only",
+                    "me" => "--me",
+                    "members" => "--members",
+                    _ => return e,
+                };
+                anyhow!("{option}: {e:#}")
+            })?;
+            println!(
+                "profile '{}': changed the assigned-work handler's settings",
+                profile.name
+            );
+            print!("{}", set.describe());
+        }
+    }
+    Ok(())
+}
+
+fn run_follow(command: InboxFollowCommand) -> Result<()> {
+    match command {
+        InboxFollowCommand::List { json, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let follows = Follows::load(&profile)?;
+            if json {
+                let listed: Vec<_> = follows
+                    .follows
+                    .iter()
+                    .rev()
+                    .map(Followed::to_json)
+                    .collect();
+                let out = serde_json::json!({ "follows": listed });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            let following = follows.following().count();
+            match follows.follows.len() {
+                0 => println!(
+                    "profile '{}': no follows: a handler with a follow follows what its requests name",
+                    profile.name
+                ),
+                all => println!(
+                    "profile '{}': {all} follow{}, {following} following",
+                    profile.name,
+                    if all == 1 { "" } else { "s" }
+                ),
+            }
+            for follow in follows.follows.iter().rev() {
+                println!("{}", follow_line(follow));
+            }
+        }
+        InboxFollowCommand::Stop { id, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let stopped = follows::stop(&profile, &id, proofkin::runs::unix_now())?;
+            println!(
+                "profile '{}': stopped the follow {}",
+                profile.name, stopped.id
+            );
+            println!("{}", follow_line(&stopped));
+        }
+        InboxFollowCommand::Extend {
+            id,
+            hours,
+            runs,
+            profile,
+        } => {
+            let profile = owners_profile(&profile.name)?;
+            let extended =
+                follows::extend(&profile, &id, hours, runs).map_err(|e| match e
+                    .downcast_ref::<actions::Refusal>()
+                {
+                    Some(actions::Refusal::Bad(field, why)) => anyhow!("--{field}: {why}"),
+                    _ => e,
+                })?;
+            println!(
+                "profile '{}': extended the follow {}",
+                profile.name, extended.id
+            );
+            println!("{}", follow_line(&extended));
+        }
     }
     Ok(())
 }

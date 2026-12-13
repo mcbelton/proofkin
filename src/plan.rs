@@ -87,6 +87,7 @@ mod forecast;
 mod holder_waits;
 mod live_squads;
 mod m365;
+mod managed;
 pub mod merge_queue;
 mod merges;
 mod os_runs;
@@ -119,6 +120,7 @@ pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
+pub use managed::hand_refusal;
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
 pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at};
@@ -1171,6 +1173,10 @@ pub struct Recipients {
     /// [`base_patch`]), and squads learn from them how their members' checks did (see
     /// [`choose_peer`]).
     pub runs_dir: Option<std::path::PathBuf>,
+    /// Which repositories are work repositories, whose folders stay on company-managed
+    /// machines (#2311, see [`crate::work_guard`]): the profile's work accounts and connected
+    /// repositories. Without them, only Azure Repos and GitHub Enterprise ones are.
+    pub work: crate::work_guard::WorkAccounts,
 }
 
 impl Recipients {
@@ -1188,6 +1194,7 @@ impl Recipients {
             github: None,
             github_host: None,
             runs_dir: None,
+            work: Default::default(),
         }
     }
 
@@ -1209,6 +1216,7 @@ impl Recipients {
             github: profile.github_user(),
             github_host: profile.github_host(),
             runs_dir: Some(profile.runs_dir()),
+            work: crate::work_guard::WorkAccounts::or_strict(profile),
         }
     }
 

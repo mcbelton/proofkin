@@ -1113,6 +1113,9 @@ textarea { resize: vertical; }
 .peer-toolchain, .peer-github, .peer-models { display: flex; flex-direction: column; gap: 2px; }
 /* What a peer's work keeps on disk, then its last cleanup (#1614): a line each. */
 .peer-housekeeping { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+/* What a peer's hello told of its machine (#2311, #886): whether it is company-managed, what
+   stays off it, then its Dev Box: a line each. */
+.peer-device { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .peer .sub { margin-top: 3px; }
 .peer-desc { display: block; }
@@ -1533,6 +1536,13 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .inbox-handler-about { margin: 0; overflow-wrap: anywhere; }
 .inbox-handler-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+/* The assigned-work handler's settings (#2193), after the handlers: Change… at the end of its
+   head, its settings as facts, then each plan it follows through, a card as under a request. */
+.inbox-assigned { gap: 6px; margin-top: 8px; padding: 12px 14px; }
+.inbox-assigned .inbox-handler-head .btn { margin-inline-start: auto; }
+.inbox-assigned-follows-h { font-size: 12.5px; font-weight: 600; }
+.inbox-assigned .btn.small { margin-top: 0; }
+#inbox-assigned-error:empty { display: none; }
 /* The handler dialog: its sections, an action's policies under its box once it is ticked, each
    repository's own policy a row with Remove level with the fields. */
 #inbox-handler-dialog fieldset { min-width: 0; }

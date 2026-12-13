@@ -178,3 +178,39 @@ pub(super) async fn boss_with(peer: &str) -> Agent {
     .expect("the stand-in connects and says how busy it is");
     agent
 }
+
+/// Keeps in `trust` that the allowlisted peer `id`'s hello told it is on a machine that is
+/// `management` (#2311), as the boss keeps it.
+pub(super) fn told_machine(
+    trust: &mut crate::trust::TrustStore,
+    id: &iroh::EndpointId,
+    management: crate::device::Management,
+) {
+    use crate::device::{DeviceFact, Facts, Source};
+    let facts = Facts {
+        device: Some(DeviceFact {
+            management,
+            source: Source::Found,
+        }),
+        devbox: None,
+    };
+    trust.remember_device(id, facts);
+    assert_eq!(trust.management_by_id(id), management, "allowlisted");
+}
+
+/// An allowlist of peers `names`, each with a new id, whose hellos told their machines are the
+/// `Management` beside them (#2311), and their ids.
+pub(super) fn told_machines(
+    names: &[(&str, crate::device::Management)],
+) -> (crate::trust::TrustStore, Vec<iroh::EndpointId>) {
+    let mut trust = crate::trust::TrustStore::default();
+    let mut ids = Vec::new();
+    for (name, management) in names {
+        let id = iroh::SecretKey::generate().public();
+        let entry = serde_json::json!({ "name": name, "id": id });
+        trust.peers.push(serde_json::from_value(entry).unwrap());
+        told_machine(&mut trust, &id, *management);
+        ids.push(id);
+    }
+    (trust, ids)
+}

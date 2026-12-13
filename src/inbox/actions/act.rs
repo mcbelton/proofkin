@@ -11,7 +11,8 @@
 //!   work item of the project's backlog type in Azure Boards (see [`repos`]);
 //! - [`Plan`] drafts a plan with the owner's model, for the repository, an issue or a work
 //!   item, and starts it on their peers, through the agent's web UI, once it works in that
-//!   repository alone (see [`plans`]).
+//!   repository alone (see [`plans`]); the assigned-work handler's plans keep to its rules too,
+//!   and reply on their issue or work item once they start (see [`super::assigned_work`]).
 //!
 //! An action drafts the exact change it would make for a proposal (see [`Action::draft`]):
 //! where exactly it acts, as it names it (a chat and the message it answers, a pull request and
@@ -58,7 +59,7 @@ mod plans;
 mod replies;
 mod repos;
 
-pub use plans::{Plan, Planner, Started, goal_in, serve, works_only_in};
+pub use plans::{ItemText, Plan, Planner, Started, goal_in, serve, works_only_in};
 pub(super) use replies::mail_id_ok;
 pub use replies::{Reply, ReplyMail};
 pub(super) use repos::Repository;
@@ -196,6 +197,14 @@ pub enum Made {
     /// Made, or undone, with a link to what it made when it has one, and what it made, as its
     /// action names it, to undo it (see [`Action::undo`]): null when there is nothing to undo.
     Done { link: Option<String>, made: Value },
+    /// Made, but not all of it, as `why` says: a plan the assigned-work handler started whose
+    /// reply on its issue or work item wasn't posted (see [`super::assigned_work`]). With a
+    /// link to what it made when it has one, and what it made.
+    Partly {
+        link: Option<String>,
+        made: Value,
+        why: String,
+    },
     /// Not made, or not undone, as it says.
     Failed(String),
     /// Whether it was made, or undone, isn't known, as it says: check before trying again.

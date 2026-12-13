@@ -1243,6 +1243,14 @@ impl Shared {
             entry["check_costs"] = json!(history.costs(&peer.name));
             entry["telemetry_note"] = json!(note);
             entry["capacity_proposal"] = self.capacity.shown(&peer.name);
+            // What its hello last told of its machine (#2311, #886): whether it is
+            // company-managed (`management`: managed or personal) and the Microsoft Dev Box it
+            // is (`dev_center`, `project`, `name`), each with how it knows (`source`: found on
+            // the machine, or set by its owner). Null when it told neither: unknown, with no
+            // Dev Box, as an older peer.
+            let told = allowlist.devices.get(&peer.id.to_string());
+            entry["device"] = json!(told.and_then(|facts| facts.device));
+            entry["devbox"] = json!(told.and_then(|facts| facts.devbox.as_ref()));
         }
         let listed = |members: &[&str]| -> Vec<Value> {
             members
@@ -2665,6 +2673,10 @@ async fn start_inner(
         .route("/api/inbox/follows", get(inbox::list_follows))
         .route("/api/inbox/follows/{id}/stop", post(inbox::stop_follow))
         .route("/api/inbox/follows/{id}/extend", post(inbox::extend_follow))
+        .route(
+            "/api/inbox/assigned-work",
+            get(inbox::assigned_work).put(inbox::set_assigned_work),
+        )
         .route(
             "/api/connect",
             get(connect::state)

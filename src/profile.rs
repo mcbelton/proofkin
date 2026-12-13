@@ -712,6 +712,20 @@ pub struct ProfileConfig {
     /// when no member elsewhere can run it; such a step waits and says why.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_off: bool,
+    /// Whether this machine is company-managed, as its owner set it (`proofkin agent device
+    /// managed|personal`, #2311): it wins over what the agent finds out (see [`crate::device`]).
+    /// None: the agent finds it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::device::Management>,
+    /// The Microsoft Dev Box this machine is, as its owner set it (`proofkin agent devbox`,
+    /// #886). None: the agent tells its bosses of no Dev Box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devbox: Option<crate::device::DevBox>,
+    /// The GitHub accounts its owner marks as work accounts (`proofkin github work`, #2311):
+    /// the repositories reached with one are work repositories, which stay on managed machines
+    /// (see [`crate::work_guard`]). A digital worker uses its owner's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_accounts: Vec<crate::repo_account::WorkAccount>,
     /// Let the boss apply its own proposals for its peers' limits, within their owners'
     /// ranges (the Plans card's "Automatic limits", #1114); off, it only proposes them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1766,6 +1780,83 @@ impl Profile {
         let mut profile = self.reload()?;
         profile.config.work_off = off;
         profile.write_config()
+    }
+
+    /// Sets whether this machine is company-managed (see [`ProfileConfig::device`]), or with
+    /// None clears it, so the agent finds it out again.
+    pub fn set_device(&self, device: Option<crate::device::Management>) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.device = device;
+        profile.write_config()
+    }
+
+    /// Sets the Microsoft Dev Box this machine is (see [`ProfileConfig::devbox`]), or with None
+    /// clears it.
+    pub fn set_devbox(&self, devbox: Option<crate::device::DevBox>) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.devbox = devbox;
+        profile.write_config()
+    }
+
+    /// Marks `account` as a work account (see [`ProfileConfig::work_accounts`]), or with `work`
+    /// false unmarks it. Says whether that changed what is marked. A digital worker has none of
+    /// its own: it uses its owner's.
+    pub fn mark_work_account(
+        &self,
+        account: &crate::repo_account::WorkAccount,
+        work: bool,
+    ) -> Result<bool> {
+        if self.config.owner.is_some() {
+            bail!(
+                "digital worker '{}' uses its owner's accounts: mark the account on the owner's \
+                 profile",
+                self.name
+            );
+        }
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        let marked = &mut profile.config.work_accounts;
+        let had = marked.iter().any(|a| a.is(&account.host, &account.login));
+        if had == work {
+            return Ok(false);
+        }
+        if work {
+            marked.push(account.clone());
+        } else {
+            marked.retain(|a| !a.is(&account.host, &account.login));
+        }
+        profile.write_config()?;
+        Ok(true)
+    }
+
+    /// The GitHub accounts this profile's owner marks as work accounts (see
+    /// [`ProfileConfig::work_accounts`]): a digital worker's owner's. Fails when a digital
+    /// worker's owner's profile can't be read.
+    pub fn work_accounts(&self) -> Result<Vec<crate::repo_account::WorkAccount>> {
+        Ok(self.account_profile()?.config.work_accounts)
+    }
+
+    /// What this machine's owner set of it (`proofkin agent device`, `proofkin agent devbox`):
+    /// this profile's own settings, and for a digital worker, which runs on its owner's machine,
+    /// its owner's for each it sets nothing for. A setting that says nothing (an unknown
+    /// management, a Dev Box whose names aren't ones, both written by hand) counts as none.
+    /// Fails when a digital worker's owner's profile can't be read.
+    pub fn machine_settings(&self) -> Result<crate::device::Settings> {
+        let of = |config: &ProfileConfig| crate::device::Settings {
+            device: config
+                .device
+                .filter(|d| *d != crate::device::Management::Unknown),
+            devbox: config.devbox.clone().filter(|d| d.is_valid()),
+        };
+        let mut settings = of(&self.config);
+        if self.config.owner.is_some() {
+            let owners = of(&self.account_profile()?.config);
+            settings.device = settings.device.or(owners.device);
+            settings.devbox = settings.devbox.or(owners.devbox);
+        }
+        Ok(settings)
     }
 
     /// Lets the boss apply its proposals for its peers' limits itself, within their

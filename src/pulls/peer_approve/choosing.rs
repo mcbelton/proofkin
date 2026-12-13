@@ -15,6 +15,9 @@ pub enum PeerApprovalState {
     Declined,
     TimedOut,
     Failed,
+    /// The boss doesn't ask it, as its `reason` says: it approves a work repository, and its
+    /// machine isn't company-managed (#2311).
+    Skipped,
 }
 
 /// A step card's line on an approval asked of a peer: "src/: belton-devbox approves

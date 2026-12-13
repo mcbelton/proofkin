@@ -119,6 +119,15 @@ function cardCases() {
   assert.equal(timedOut.textContent, "src/: erin-agent approves if its owner agrees: no answer: no answer within 15 min");
   for (const n of [declined, timedOut]) assert.ok(classes(n).includes("warn-text"), "a decline or timeout warns");
 
+  // Not asked, as its machine isn't company-managed and the repository is a work one (#2311):
+  // why, as placement says it.
+  const [skipped] = lines(step([{ what: "approvals", peer: "belton-devbox-ai", mode: "auto", state: "skipped",
+    since_ms: NOW, reason: "a personal machine; work repositories stay on managed machines" }]));
+  assert.equal(skipped.textContent,
+    "belton-devbox-ai skipped: a personal machine; work repositories stay on managed machines");
+  assert.equal(skipped.attrs.title, `Since at ${NOW}`);
+  assert.ok(!classes(skipped).includes("warn-text"), "a skip isn't a failure");
+
   // None asked, or the step no longer runs: no line.
   assert.equal(lines(step(undefined)).length, 0);
   assert.equal(lines(step([])).length, 0);

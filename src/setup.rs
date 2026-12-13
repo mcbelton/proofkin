@@ -1218,11 +1218,63 @@ fn e2e_ready(profile: Option<&Profile>) -> bool {
     report(ok, "e2e (Playwright)", detail) || !needed
 }
 
+/// Doctor's lines for profile `profile`'s machine, as its agent tells its bosses (#2311, #886):
+/// whether it is company-managed and how it knows it (as its owner set it, else as `probe`, such
+/// as `dsregcmd /status` or `profiles status -type enrollment`, found it: `detected`), or that it
+/// is unknown, why, and how to set it; then the Microsoft Dev Box its owner set it is, or that
+/// none is set and how to set it. A digital worker goes by its owner's settings where it sets
+/// none.
+fn machine_lines(
+    profile: &Profile,
+    detected: &Result<crate::device::Management>,
+    probe: Option<&str>,
+) -> [String; 2] {
+    use crate::device::Management;
+    let name = &profile.name;
+    let line = |what: &str, said: &str| format!("  {what:<7} {name:<14} {said}");
+    let settings = match profile.machine_settings() {
+        Ok(settings) => settings,
+        Err(error) => {
+            let said = format!("what its owner set of this machine can't be read: {error:#}");
+            return [line("device", &said), line("devbox", &said)];
+        }
+    };
+    let found = crate::device::detected_words(detected, probe);
+    let stays_off = "work repositories and Microsoft 365 content stay off it";
+    let device = match (settings.device, detected) {
+        (Some(Management::Managed), _) => format!("managed, as you set it ({found})"),
+        (Some(management), _) => format!(
+            "{}, as you set it ({found}): {stays_off}",
+            management.as_str()
+        ),
+        (None, Ok(Management::Managed)) => {
+            format!("managed, as {} says", probe.unwrap_or("the machine"))
+        }
+        (None, Ok(Management::Personal)) => format!(
+            "personal, as {} says: {stays_off}",
+            probe.unwrap_or("the machine")
+        ),
+        (None, _) => format!(
+            "unknown: {found}; {stays_off} until you set it: proofkin agent device \
+             managed|personal --profile {name}"
+        ),
+    };
+    let devbox = match &settings.devbox {
+        Some(devbox) => format!("{devbox}, as you set it"),
+        None => format!(
+            "none set; to name the Microsoft Dev Box this machine is: proofkin agent devbox \
+             --dev-center NAME --project NAME --name NAME --profile {name}"
+        ),
+    };
+    [line("device", &device), line("devbox", &devbox)]
+}
+
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
 /// uses its self-hosted relays and lookup, and asks GitHub about its linked repositories. It
-/// checks the work folders of `profile`, else of each profile, for this OS (see
-/// [`work_folder_lines`]).
+/// says for each profile whether this machine is company-managed and its Dev Box (see
+/// [`machine_lines`]), and checks the work folders of `profile`, else of each profile, for this
+/// OS (see [`work_folder_lines`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1343,6 +1395,14 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     // Each profile's work folders, unless one is named: then only its own, with its checks.
     let every_profile = profile.is_none();
     let mut work_folders_of = Vec::new();
+    // Whether this machine is company-managed, as the agents of its profiles find it out
+    // (#2311): found out once for them all.
+    let probe = crate::device::probe_command();
+    let detected = if profiles.is_empty() {
+        Ok(crate::device::Management::Unknown)
+    } else {
+        crate::device::detect().await
+    };
     for name in profiles {
         let profile = Profile::open(&name)?;
         let signed: Vec<String> = [Provider::Copilot, Provider::Claude, Provider::Codex]
@@ -1360,6 +1420,9 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             "  workiq  {name:<14} {}",
             crate::workiq::account::describe(&profile)
         );
+        for line in machine_lines(&profile, &detected, probe.as_deref()) {
+            println!("{line}");
+        }
         if every_profile {
             work_folders_of.push(profile);
         }
@@ -1654,6 +1717,99 @@ mod tests {
         let rules = &kept.rules["github.com/acme/shop"];
         assert_eq!(rules.reviewers, 2);
         assert!(rules.unreadable.is_empty(), "{rules:?}");
+    }
+
+    /// #2311, #886: doctor says, for each profile, whether this machine is company-managed as
+    /// its agent tells its bosses, and how it knows it: as dsregcmd /status (profiles status
+    /// -type enrollment on macOS) says, as its owner set it, which wins both ways, or that it is
+    /// unknown, why and how to set it; then the Dev Box its owner set, or that none is and how to
+    /// set it. A digital worker goes by its owner's settings where it sets none. No command runs:
+    /// the test gives what finding out gave.
+    #[test]
+    fn doctor_shows_device_and_devbox() {
+        use crate::device::{DevBox, Management};
+        let home = tempfile::tempdir().unwrap();
+        let alice = Profile::open_in(home.path(), "alice").unwrap();
+        alice.save().unwrap();
+        let worker = alice.create_digital_worker("builder", None).unwrap();
+        let lines = |profile: &Profile, detected: Result<Management>, probe: Option<&str>| {
+            machine_lines(&profile.reload().unwrap(), &detected, probe)
+        };
+        let dsregcmd = Some("dsregcmd /status");
+        let stays_off = "work repositories and Microsoft 365 content stay off it";
+
+        // Found on the machine: by dsregcmd on Windows, by profiles on macOS.
+        assert_eq!(
+            lines(&alice, Ok(Management::Managed), dsregcmd),
+            [
+                "  device  alice          managed, as dsregcmd /status says",
+                "  devbox  alice          none set; to name the Microsoft Dev Box this machine \
+                 is: proofkin agent devbox --dev-center NAME --project NAME --name NAME \
+                 --profile alice",
+            ]
+        );
+        let profiles = Some("profiles status -type enrollment");
+        assert_eq!(
+            lines(&alice, Ok(Management::Personal), profiles)[0],
+            format!(
+                "  device  alice          personal, as profiles status -type enrollment says: \
+                 {stays_off}"
+            )
+        );
+        // Unknown: why, and how to set it.
+        let set_it = "until you set it: proofkin agent device managed|personal --profile alice";
+        let late = "dsregcmd /status didn't answer within 10 s";
+        for (detected, probe, why) in [
+            (
+                Ok(Management::Unknown),
+                dsregcmd,
+                "dsregcmd /status says nothing it can read",
+            ),
+            (
+                Ok(Management::Unknown),
+                None,
+                "the agent finds it out only on Windows and macOS",
+            ),
+            (Err(anyhow::anyhow!("{late}")), dsregcmd, late),
+        ] {
+            assert_eq!(
+                lines(&alice, detected, probe)[0],
+                format!("  device  alice          unknown: {why}; {stays_off} {set_it}")
+            );
+        }
+
+        // The owner's setting wins, both ways, with what the machine says beside it; the Dev
+        // Box is theirs to set.
+        alice.set_device(Some(Management::Personal)).unwrap();
+        let devbox = DevBox::new("contoso-dc", "proofkin", "alice-box-1").unwrap();
+        alice.set_devbox(Some(devbox)).unwrap();
+        let named = "alice-box-1 in project proofkin of dev center contoso-dc, as you set it";
+        assert_eq!(
+            lines(&alice, Ok(Management::Managed), dsregcmd),
+            [
+                format!(
+                    "  device  alice          personal, as you set it (dsregcmd /status says \
+                     managed): {stays_off}"
+                ),
+                format!("  devbox  alice          {named}"),
+            ]
+        );
+        alice.set_device(Some(Management::Managed)).unwrap();
+        assert_eq!(
+            lines(&alice, Ok(Management::Unknown), None)[0],
+            "  device  alice          managed, as you set it (the agent finds it out only on \
+             Windows and macOS)"
+        );
+        // A digital worker on the machine goes by its owner's settings.
+        assert_eq!(
+            lines(&worker, Ok(Management::Personal), dsregcmd),
+            [
+                "  device  builder        managed, as you set it (dsregcmd /status says \
+                 personal)"
+                    .to_owned(),
+                format!("  devbox  builder        {named}"),
+            ]
+        );
     }
 
     /// Issue #1319: on a Windows worker, doctor says whether a model step can link Rust code

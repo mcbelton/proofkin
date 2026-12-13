@@ -7,7 +7,7 @@
 use super::*;
 use crate::audit::InboxActRecord;
 use crate::inbox::actions::act::{
-    Approve, Comment, File, Plan, Planner, Reply, ReplyMail, Review, Started, goal_in,
+    Approve, Comment, File, ItemText, Plan, Planner, Reply, ReplyMail, Review, Started, goal_in,
 };
 use crate::inbox::actions::policies::{self as by_policy, Edit};
 use crate::inbox::actions::undo;
@@ -43,33 +43,53 @@ impl Transport for Posting {
 }
 
 /// A planner for the tests, as the agent's web UI is one (see [`Planner`]): it drafts a plan
-/// that names its goal and issue, says the plans work in the repositories the members report
-/// their folders in (`works_in`: [`WIDGETS`] unless a test says otherwise), and starts plans as
-/// plan 7, run `run-7`, noting each.
-struct Plans {
-    drafted: Mutex<Vec<(String, Option<String>)>>,
+/// that names its goal and issue, or the plan a test gives it (`drafts`), noting what it was
+/// asked and what it read of the issue or work item; says the plans work in the repositories
+/// the members report their folders in (`works_in`: [`WIDGETS`] unless a test says otherwise);
+/// and starts plans as plan 7, run `run-7`, or as the plans a test queues (`next`), noting
+/// each.
+pub(super) struct Plans {
+    pub(super) drafted: Mutex<Vec<(String, Option<String>)>>,
+    /// What it was given of the issue or work item of each plan it drafted, in order.
+    pub(super) read: Mutex<Vec<Option<ItemText>>>,
+    /// The plan it drafts, when a test gives one.
+    pub(super) drafts: Mutex<Option<String>>,
     works_in: Mutex<WorkRepos>,
-    started: Mutex<Vec<String>>,
+    pub(super) started: Mutex<Vec<String>>,
+    /// The plans and runs it starts next, in order, when a test queues them.
+    pub(super) next: Mutex<VecDeque<Started>>,
 }
 
 impl Default for Plans {
     fn default() -> Self {
         Self {
             drafted: Mutex::default(),
+            read: Mutex::default(),
+            drafts: Mutex::default(),
             works_in: Mutex::new(WorkRepos {
                 known: vec![repo_ref(WIDGETS)],
                 unknown: Vec::new(),
             }),
             started: Mutex::default(),
+            next: Mutex::default(),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl Planner for Plans {
-    async fn draft(&self, goal: &str, issue: Option<&str>) -> std::result::Result<String, String> {
+    async fn draft(
+        &self,
+        goal: &str,
+        issue: Option<&str>,
+        read: Option<&ItemText>,
+    ) -> std::result::Result<String, String> {
         let mut drafted = self.drafted.lock().unwrap();
         drafted.push((goal.to_owned(), issue.map(str::to_owned)));
+        self.read.lock().unwrap().push(read.cloned());
+        if let Some(plan) = self.drafts.lock().unwrap().clone() {
+            return Ok(plan);
+        }
         Ok(format!(
             "kind: task\nabout: {goal}\n\nstep fix @widgets: {goal} ({})\n",
             issue.unwrap_or("no issue")
@@ -82,10 +102,11 @@ impl Planner for Plans {
 
     async fn start(&self, text: &str) -> std::result::Result<Started, String> {
         self.started.lock().unwrap().push(text.to_owned());
-        Ok(Started {
+        let queued = self.next.lock().unwrap().pop_front();
+        Ok(queued.unwrap_or_else(|| Started {
             plan: 7,
             run: "run-7".into(),
-        })
+        }))
     }
 }
 
@@ -95,7 +116,7 @@ pub(super) struct Acts {
     pub(super) alice: Alice,
     pub(super) client: Client,
     posting: Arc<Posting>,
-    plans: Arc<Plans>,
+    pub(super) plans: Arc<Plans>,
     pub(super) actions: Vec<Arc<dyn Action>>,
 }
 
@@ -155,7 +176,7 @@ impl Acts {
     }
 
     /// Signs off the change proposal `n` (from 1) of `run` drafted, as it is now.
-    async fn sign_off(&self, run: &Run, n: usize) -> anyhow::Result<Proposal> {
+    pub(super) async fn sign_off(&self, run: &Run, n: usize) -> anyhow::Result<Proposal> {
         let digest = self.change(run, n).digest();
         let tools = self.tools();
         let client = Some(&self.client);
@@ -169,19 +190,19 @@ impl Acts {
     }
 
     /// The change proposal `n` (from 1) of `run` drafted, as it is kept now.
-    fn change(&self, run: &Run, n: usize) -> Change {
+    pub(super) fn change(&self, run: &Run, n: usize) -> Change {
         let kept = self.alice.runs().get(&run.id).cloned().unwrap();
         did(&kept, n).change.unwrap()
     }
 
     /// What Proofkin did with proposal `n` (from 1) of `run`, as it is kept now.
-    fn did(&self, run: &Run, n: usize) -> Acted {
+    pub(super) fn did(&self, run: &Run, n: usize) -> Acted {
         did(self.alice.runs().get(&run.id).unwrap(), n)
     }
 
     /// Has the members that may run the plans' steps report their folders in `repos`, so
     /// that the plans work there.
-    fn plans_work_in(&self, repos: &[&str]) {
+    pub(super) fn plans_work_in(&self, repos: &[&str]) {
         *self.plans.works_in.lock().unwrap() = WorkRepos {
             known: repos.iter().map(|repo| repo_ref(repo)).collect(),
             unknown: Vec::new(),
@@ -223,7 +244,7 @@ impl Acts {
     }
 
     /// The changes gh made: each one's method, endpoint and body.
-    fn gh_writes(&self) -> Vec<Value> {
+    pub(super) fn gh_writes(&self) -> Vec<Value> {
         let path = format!("{}.writes.jsonl", self.alice.gh_log.display());
         lines(Path::new(&path))
     }

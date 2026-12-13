@@ -728,6 +728,12 @@ impl Runner<'_> {
     fn may_have(&self, labels: &[String]) -> bool {
         may_have(self.recipients.audience_of(self.id).as_ref(), labels)
     }
+
+    /// Its machine in words when it isn't company-managed, by what its hello last told (#2311,
+    /// see [`crate::work_guard::not_managed`]): then it gets no Microsoft 365 content.
+    fn unmanaged(&self) -> Option<&'static str> {
+        crate::work_guard::not_managed(self.recipients.trust.management_by_id(self.id))
+    }
 }
 
 /// Whether `audience` (none: a peer without a Microsoft 365 grant) may have content with
@@ -745,8 +751,9 @@ pub(crate) fn may_have(audience: Option<&Audience>, labels: &[String]) -> bool {
 /// Why `attached` may not go to `runner`, the peer that would run its turn or task, if one of
 /// them may not: a knowledge topic outside its sharing scope for that peer, as `kb` has it now
 /// (a private one goes to no peer), or Microsoft 365 content whose labels the peer's grant
-/// doesn't cover. Names the attachment and why, never its text. The message is refused then,
-/// before anything of it is sent.
+/// doesn't cover, or that would go to a peer whose machine isn't company-managed (#2311). Names
+/// the attachment and why, never its text. The message is refused then, before anything of it
+/// is sent.
 pub fn refusal(
     attached: &[AttachedText],
     kb: &KnowledgeBase,
@@ -780,21 +787,32 @@ pub fn refusal(
                 ));
             }
         }
-        if let Some(labels) = &one.labels
-            && !runner.may_have(labels)
-        {
-            let command = runner
-                .recipients
-                .grant_command(runner.id, runner.name, labels);
-            return Some(format!(
-                "{} {} holds Microsoft 365 content (labels: {}) that {}, which would run this, \
-                 may not receive: its grant doesn't include them. Send the message without it, \
-                 or grant them with: {command}",
-                one.source.named(),
-                one.name,
-                labels.join(", "),
-                runner.name
-            ));
+        if let Some(labels) = &one.labels {
+            if !runner.may_have(labels) {
+                let command = runner
+                    .recipients
+                    .grant_command(runner.id, runner.name, labels);
+                return Some(format!(
+                    "{} {} holds Microsoft 365 content (labels: {}) that {}, which would run \
+                     this, may not receive: its grant doesn't include them. Send the message \
+                     without it, or grant them with: {command}",
+                    one.source.named(),
+                    one.name,
+                    labels.join(", "),
+                    runner.name
+                ));
+            }
+            if let Some(machine) = runner.unmanaged() {
+                return Some(format!(
+                    "{} {} holds Microsoft 365 content, and {}, which would run this, is \
+                     {machine}: {}. Send the message without it, or to a peer on a managed \
+                     machine",
+                    one.source.named(),
+                    one.name,
+                    runner.name,
+                    crate::work_guard::M365_STAYS
+                ));
+            }
         }
     }
     None
@@ -1024,8 +1042,11 @@ mod tests {
     /// scope for it (a private one goes to none), nor Microsoft 365 content its grant doesn't
     /// cover (content without label information goes to none); the refusal names the
     /// attachment, never its text. The owner's own peer and a granted one get what they may.
+    /// #2311: nor Microsoft 365 content its grant covers while its machine is personal or not
+    /// known to be managed, saying why; it still gets the rest.
     #[test]
     fn a_peer_gets_no_topic_beyond_its_scope_nor_a_label_beyond_its_grant() {
+        use crate::device::{DeviceFact, Facts, Management, Source as Found};
         use crate::knowledge::scope::Scope;
         use crate::plan::{Recipients, SquadStore};
         use crate::trust::{M365Grant, TrustStore, TrustedPeer};
@@ -1062,13 +1083,36 @@ mod tests {
         }
         let mine = peer("mine", true, &["General"]);
         let bob = peer("bob", false, &[]);
+        let laptop = peer("laptop", true, &["General"]);
+        let desk = peer("desk", true, &["General"]);
         let mut trust = TrustStore::default();
-        trust.peers.extend([mine.clone(), bob.clone()]);
+        trust
+            .peers
+            .extend([mine.clone(), bob.clone(), laptop.clone(), desk.clone()]);
+        // What their hellos told of their machines; desk's told nothing.
+        for (id, management) in [
+            (mine.id, Management::Managed),
+            (laptop.id, Management::Personal),
+        ] {
+            let device = Some(DeviceFact {
+                management,
+                source: Found::Found,
+            });
+            trust.remember_device(
+                &id,
+                Facts {
+                    device,
+                    devbox: None,
+                },
+            );
+        }
         let recipients = Recipients::new(trust, Vec::new());
         let squads = SquadStore::default();
-        let (mine, bob) = (
+        let (mine, bob, laptop, desk) = (
             runner(&mine, &recipients, &squads),
             runner(&bob, &recipients, &squads),
+            runner(&laptop, &recipients, &squads),
+            runner(&desk, &recipients, &squads),
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -1115,6 +1159,26 @@ mod tests {
             );
             assert!(why.contains("--m365"), "{why}");
             assert!(!why.contains(&attached.text), "{why}");
+        }
+        // Nor, granted it, to one whose machine isn't company-managed, which still gets the
+        // owner's topic.
+        for (runner, machine) in [
+            (&laptop, "a personal machine"),
+            (&desk, "a machine not known to be managed"),
+        ] {
+            assert_eq!(
+                refusal(std::slice::from_ref(&general), &kb, runner).as_deref(),
+                Some(
+                    format!(
+                        "document Plan.docx holds Microsoft 365 content, and {}, which would run \
+                         this, is {machine}: Microsoft 365 content stays on managed machines. \
+                         Send the message without it, or to a peer on a managed machine",
+                        runner.name
+                    )
+                    .as_str()
+                )
+            );
+            assert_eq!(refusal(roadmap, &kb, runner), None);
         }
         assert_eq!(
             labels(&[general, confidential, unknown]),

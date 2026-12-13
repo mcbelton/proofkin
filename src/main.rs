@@ -29,6 +29,8 @@ mod agent;
 mod audit;
 #[path = "main/auth.rs"]
 mod auth;
+#[path = "main/device.rs"]
+mod device;
 #[path = "main/github.rs"]
 mod github;
 #[path = "main/idea.rs"]
@@ -312,7 +314,8 @@ enum Command {
     /// audience, customer feedback document).
     #[command(subcommand)]
     Design(DesignCommand),
-    /// Sign a profile in to GitHub (an account of the GitHub CLI) for repositories.
+    /// Sign a profile in to GitHub (an account of the GitHub CLI) for repositories, and mark
+    /// its work accounts.
     #[command(subcommand)]
     Github(GithubCommand),
     /// Models: each provider's default model (tasks that name none run on it) and the
@@ -403,6 +406,7 @@ examples:
         registry: Option<String>,
     },
     /// Check this machine for everything agents need (CLIs, bridge, internet relay, profiles),
+    /// say for each profile whether it is company-managed and how it knows, and its Dev Box,
     /// and where each profile's work folders are for this OS. With --profile, also the Rust
     /// toolchain of its folders whose checks run Cargo, its self-hosted relays, and GitHub's
     /// answers about its linked repositories (access, SAML single sign-on, IP allow list,
@@ -925,7 +929,7 @@ async fn main() -> Result<ExitCode> {
         Some(Command::Kb(command)) => run_kb(command).await,
         Some(Command::Playbook(command)) => run_playbook(command),
         Some(Command::Skill(command)) => run_skill(command),
-        Some(Command::Agent(command)) => run_agent_command(command),
+        Some(Command::Agent(command)) => run_agent_command(command).await,
         Some(Command::Factory(command)) => proofkin::factory::cli::run(command).await,
         Some(Command::Spec(command)) => run_spec(command).await,
         Some(Command::Plan(command)) => run_plan_command(command).await,
@@ -1063,6 +1067,8 @@ async fn main() -> Result<ExitCode> {
             name,
             checks,
         }) => {
+            // A work repository it links is cloned only on a managed machine (#2311).
+            device::find_out(&Profile::open(&profile.name)?).await;
             let args = proofkin::start::StartArgs { repo, name, checks };
             proofkin::start::run(&profile.name, args).await
         }
