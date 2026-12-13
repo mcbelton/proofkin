@@ -13265,8 +13265,14 @@ Always enforced, at every level and for local tasks too:
   change a file there only when its plan step names that file as one it changes, counted as
   for the [overlap warnings](#squads-and-plans) (not a path after *Read first*, *Follow* or
   *see*). Earlier work a step applies (`apply=`, `base=`) follows the same rule, so a review
-  step that applies such a change names the file too. Credential files there stay refused,
-  named or not. Other tasks (**Run task**, a pull request step's review and CI-fix rounds)
+  step that applies such a change names the file too. In a `--worktrees` folder, so does all
+  of a task's work before it is committed, however its model made it (its file tools, a shell
+  command, Codex, a commit of its own): every file it changed, both paths of a move and new
+  files too, is checked as the file tools check a file they write. A task that changed a file
+  there its step doesn't name or another file no task may write, or added a symbolic link,
+  fails, its error naming each such file, and none of its work is committed, not even as
+  unfinished work (issue #2426). Credential files there stay refused, named or not. Other
+  tasks (**Run task**, a pull request step's review and CI-fix rounds)
   and steps sent by a boss from before this rule change nothing there. A worker from before
   this rule, and a Claude bridge from before it (`proofkin setup` installs the current one),
   refuse everything there, reads too. The boss never merges a pull request that changes
@@ -13845,7 +13851,14 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 
 On top of the sandbox, commands that name a URL, a path outside the workspace (other than
 the dependency sources above), the home folder (`~`, `$HOME`, `$env:USERPROFILE`,
-`%APPDATA%`, ...) or a credential file are refused before they run.
+`%APPDATA%`, ...) or a credential file are refused before they run. So is a word with a
+`.proofkin` folder anywhere in its path, unless the word starts with the workspace's own
+(`.proofkin/plan-conventions.md`, `./.proofkin/skills`) and doesn't lead into
+`.proofkin/profiles`: the shell may build the path before the folder
+(`%HOMEDRIVE%%HOMEPATH%\.proofkin`, `$(...)/.proofkin`) or go to the home folder first, and
+reach Proofkin's profiles (issue #2426). That counts in any letter case, with either slash,
+and as Windows also reads the name (`.proofkin.`, `.proofkin::$INDEX_ALLOCATION`,
+`PROOFK~1`), so name the workspace's `.proofkin/` from its top, not by its absolute path.
 
 When a served task finishes, fails, is cancelled, runs out of time, or the agent stops,
 the agent ends leftover processes that started during the task and are still working in
@@ -13872,12 +13885,14 @@ Limits to know:
 - **Searches see the whole workspace.** A `grep` over the workspace folder is approved as one
   request, so it can return lines from a `.env` inside it. Keep secrets out of the workspace
   you serve (or out of Git-ignored files in it).
-- **The `.proofkin/` rule binds the file tools and patches, not the shell or Codex.** At
+- **Without worktrees, the `.proofkin/` rule binds only the file tools and patches.** At
   `full`, a shell command may write any file in the workspace, as its sandbox allows: the
   scan of its text refuses URLs, credential files and paths outside the workspace that it
-  names, but can't tell what it writes, and Codex writes under its own sandbox. However a
-  change got there, the boss leaves you the merge of a pull request that changes
-  `.proofkin/`: check what it changed there before you merge it.
+  names, but can't tell what it writes, and Codex writes under its own sandbox. In a
+  `--worktrees` folder, what they wrote is checked before the task's work is committed
+  ([What tasks may do](#what-tasks-may-do)); in a folder without worktrees, it stays in the
+  folder with no commit to check. However a change got there, the boss leaves you the merge
+  of a pull request that changes `.proofkin/`: check what it changed there before you merge it.
 - **Codex** confines writes and network with its own sandbox, but its sandbox does not stop
   reads outside the workspace (and on Windows the sandbox is limited). Serve Codex only to
   peers you trust, or run that agent under a separate OS account or in a container.

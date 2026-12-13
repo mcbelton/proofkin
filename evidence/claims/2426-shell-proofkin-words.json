@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-SHELL-WORDS-2426",
+      "area": "security",
+      "claim": "A task's shell command, on Copilot and on Claude, names no .proofkin folder but its workspace's own: a word with a .proofkin folder anywhere in its path is refused unless the word starts with it (alone or after ./ or .\\) and doesn't lead into .proofkin/profiles, in any letter case, with either slash, as an option's value or a switch too, and as Windows also reads the name (on a drive, with a trailing dot, as a stream, or by its short name PROOFK~1). So a path the shell builds (cmd /c type %HOMEDRIVE%%HOMEPATH%\\.proofkin\\profiles\\<name>\\codex\\auth.json, $(...)/.proofkin, ~me/.proofkin), a cd to the home folder before type .proofkin\\profiles\\<name>\\claude\\.credentials.json, and mklink /J x %HOMEDRIVE%%HOMEPATH%\\.proofkin are refused, as is .proofkin/profiles/x, while type .proofkin\\plan-conventions.md still runs (issue #2426).",
+      "tests": [
+        "lib::llm::policy::a_shell_command_names_no_proofkin_folder_but_the_workspaces_own",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    }
+  ]
+}

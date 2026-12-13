@@ -61,6 +61,10 @@ const TEMPLATE_SUFFIXES = [".example", ".sample", ".template", ".dist"];
 // A repository's folder for Proofkin's plan conventions and skills: readable, but a task changes
 // a file there only when its step names it.
 const REPOSITORY_DIR = ".proofkin";
+// What the short name Windows gives a `.proofkin` folder (PROOFK~1) starts with, in lowercase.
+const SHORT_REPOSITORY_DIR = "proofk~";
+// The folder of Proofkin's home that holds its profiles.
+const PROFILES_DIR = "profiles";
 
 /** Resolves symlinks on the existing part of `path`. */
 function real(path) {
@@ -192,14 +196,76 @@ const HOME_REFS = [
 ];
 const NULL_DEVICES = ["/dev/null", "/dev/stdout", "/dev/stderr", "nul"];
 
+/**
+ * Whether a name in a word of a shell command ends where `rest`, the rest of the word, starts, as
+ * Windows reads the name: at the word's end or a slash, after any dots (which Windows drops), or
+ * at a `:` that starts a stream of it (as ends_name in src/llm/policy.rs).
+ */
+function endsName(rest) {
+  const after = rest.replace(/^\.+/, "");
+  return after === "" || /^[/\\:]/.test(after);
+}
+
+/**
+ * Whether the path `rest`, from a `.proofkin` folder, leads into its `profiles` folder once `.`
+ * and `..` are resolved (as leads_into_profiles in src/llm/policy.rs).
+ */
+function leadsIntoProfiles(rest) {
+  let depth = 0;
+  for (const name of rest.split(/[/\\]/)) {
+    if (name === "" || name === ".") continue;
+    if (name === "..") {
+      if (depth === 0) return false;
+      depth -= 1;
+    } else if (depth === 0 && name.startsWith(PROFILES_DIR) && endsName(name.slice(PROFILES_DIR.length))) {
+      return true;
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or null
+ * (as proofkin_word_refusal in src/llm/policy.rs). The shell may build the path before the folder
+ * (`%HOMEDRIVE%%HOMEPATH%\.proofkin`), and so reach Proofkin's own, whose profiles hold their
+ * tokens: a word may name one only as its first name (after `./` or `.\` too), the workspace's
+ * own top-level `.proofkin/`, and never lead into `.proofkin/profiles`. In any case, with either
+ * slash, as Windows reads a name, and by its short name (PROOFK~1).
+ */
+function proofkinWordRefusal(word) {
+  const lower = word.toLowerCase();
+  const start = lower.startsWith("./") || lower.startsWith(".\\") ? 2 : 0;
+  let named = lower.includes(SHORT_REPOSITORY_DIR);
+  let at = lower.indexOf(REPOSITORY_DIR);
+  while (!named && at !== -1) {
+    const rest = lower.slice(at + REPOSITORY_DIR.length);
+    const own = at === start && (rest === "" || /^[/\\]/.test(rest)) && !leadsIntoProfiles(rest);
+    named = endsName(rest) && !own;
+    at = lower.indexOf(REPOSITORY_DIR, at + REPOSITORY_DIR.length);
+  }
+  if (!named) return null;
+  return `${word} may lead to Proofkin's profiles: a shell command may name a .proofkin folder `
+    + "only at the start of a path, as the workspace's own .proofkin/ (.proofkin/plan-conventions.md), "
+    + "and never .proofkin/profiles";
+}
+
 /** Best-effort scan of a shell command (same rules as Workspace::check_command); not a sandbox. */
 export function commandRefusal(cwd, text) {
   if (typeof text !== "string" || !text) return "missing command";
   const lower = text.toLowerCase();
   if (lower.includes("://")) return "shell commands may not access URLs";
   if (HOME_REFS.some((r) => lower.includes(r))) return "shell commands may not reference the home folder";
-  for (const token of text.split(/[\s'"`;|&()<>,={}]+/)) {
-    if (!token || token.startsWith("-") || NULL_DEVICES.includes(token)) continue;
+  const tokens = text.split(/[\s'"`;|&()<>,={}]+/).filter(Boolean);
+  // Every word as written, options and switches too: the shell may build what comes before a
+  // `.proofkin` in it.
+  for (const token of tokens) {
+    const reason = proofkinWordRefusal(token);
+    if (reason) return reason;
+  }
+  for (const token of tokens) {
+    if (token.startsWith("-") || NULL_DEVICES.includes(token)) continue;
     if (process.platform === "win32" && token.startsWith("/")) continue;
     if (token === "~") return "shell commands may not reference the home folder";
     const reason = pathRefusal(cwd, token);

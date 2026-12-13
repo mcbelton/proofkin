@@ -18956,6 +18956,74 @@ async fn a_steps_task_carries_the_files_it_names_and_its_model_changes_only_thos
     assert_eq!(read(".proofkin/skills/x.md"), "kept\n");
 }
 
+/// #2426: on every provider, what a task's model changes in its worktree past its file tools
+/// (here a direct write, as a shell command or Codex makes one) is checked before its work is
+/// committed: a file in `.proofkin/` its step doesn't name fails the task, its error naming
+/// the file, and nothing is committed; a file there that its step names is committed.
+#[tokio::test]
+async fn a_tasks_work_with_a_proofkin_file_its_step_doesnt_name_fails_and_commits_nothing() {
+    let repo = git_repo();
+    let providers = vec![Provider::Copilot, Provider::Claude, Provider::Codex];
+    let mut worker = Node::new("worker").serving(providers.clone());
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let file = ".proofkin/skills/x.md";
+    let task = |provider| LlmTask::new(provider, format!("write {file}")).in_share("app");
+    for provider in providers {
+        let error = boss
+            .delegate(worker.id(), task(provider))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!(
+                "the model changed files its task may not change, so none of its work was \
+                 committed: {file} is in .proofkin/"
+            )),
+            "{provider}: {error}"
+        );
+        assert!(
+            error.contains("only when its step names the file"),
+            "{error}"
+        );
+    }
+    let log = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["log", "--all", "--format=%H", "--", ".proofkin"])
+        .output()
+        .unwrap();
+    assert!(log.status.success());
+    assert_eq!(String::from_utf8_lossy(&log.stdout), "", "a commit has it");
+
+    let mut named = task(Provider::Codex);
+    named.changes = vec![file.to_owned()];
+    let done = boss.delegate_verified(worker.id(), named).await.unwrap();
+    assert!(done.ok, "{}", done.output);
+    let record = done.evidence.unwrap().git.unwrap();
+    assert_eq!(record.files, [file]);
+    assert_eq!(
+        shown(repo.path(), &record.branch, file),
+        "made by the model\n"
+    );
+}
+
 /// A peer's model (a fake one) reviews the documents with the review-docs playbook: its step
 /// reads them with the code and the spec under the design-doc and code-review skills, and
 /// passes only once review/ai-review.md has the findings' form (review:findings). The review

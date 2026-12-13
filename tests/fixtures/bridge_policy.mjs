@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 const { pathRefusal, toolRefusal, claudeSandbox, claudeMcp, externalContent, wrapToolOutput, codexConfigModel, claudeEffort, claudeUsage, codexUsage } = await import("../../bridge/index.mjs");
 
@@ -77,7 +77,8 @@ writeFileSync(join(ws, ".proofkin", "plan-conventions.md"), "");
 writeFileSync(join(ws, ".proofkin", "skills", "x.md"), "");
 for (const doc of [".proofkin/plan-conventions.md", ".proofkin/skills/x.md", join(ws, ".proofkin", "skills", "x.md")]) {
   assert.equal(pathRefusal(ws, doc), null, doc);
-  assert.equal(toolRefusal(ws, "full", "Bash", { command: `cat ${doc}` }), null, doc);
+  // A shell command names it from the workspace's top, not by its absolute path (#2426, below).
+  if (!isAbsolute(doc)) assert.equal(toolRefusal(ws, "full", "Bash", { command: `cat ${doc}` }), null, doc);
 }
 const named = [".proofkin/plan-conventions.md"];
 const edit = (path, changes) => toolRefusal(ws, "workspace-write", "Edit", { file_path: path }, {}, false, [], changes);
@@ -131,6 +132,51 @@ for (const bad of [
   "type %USERPROFILE%\\x",
 ]) {
   assert.ok(toolRefusal(ws, "full", "Bash", { command: bad }), bad);
+}
+
+// #2426: a word of a shell command may name a .proofkin folder only as its first name, the
+// workspace's own top-level .proofkin/, and never lead into .proofkin/profiles: the shell may
+// build the path before it, or go to the home folder first, and reach Proofkin's own, whose
+// profiles hold their tokens. In any case, with either slash, as an option's value or a switch,
+// and as Windows reads a name: with a trailing dot, a stream or a short name.
+const bash = (command) => toolRefusal(ws, "full", "Bash", { command });
+for (const ok of [
+  String.raw`type .proofkin\plan-conventions.md`,
+  "cat .proofkin",
+  String.raw`Get-Content .\.PROOFKIN\Skills\x.md`,
+  "ls ./.proofkin/skills/",
+  "git diff -- .proofkin/",
+  "cat .proofkin/skills/../plan-conventions.md",
+  "cat .proofkin/profiles.md",
+  "ls .proofkin-tmp",
+]) {
+  assert.equal(bash(ok), null, ok);
+}
+for (const bad of [
+  // The issue's: a path the shell builds, a cd to the home folder, a link planted.
+  String.raw`cmd /c type %HOMEDRIVE%%HOMEPATH%\.proofkin\profiles\me\codex\auth.json`,
+  String.raw`cd ([Environment]::GetFolderPath('UserProfile')); type .proofkin\profiles\me\claude\.credentials.json`,
+  String.raw`mklink /J x %HOMEDRIVE%%HOMEPATH%\.proofkin`,
+  "cat .proofkin/profiles/x",
+  // Other paths the shell builds, and other folders than the workspace's own.
+  String.raw`Get-Content $env:SystemDrive\Users\me\.PROOFKIN\x`,
+  String.raw`Get-Content "$([Environment]::GetFolderPath('UserProfile'))\.proofkin\x"`,
+  "cat $(dirname $PWD)/.proofkin/x",
+  "cat ~me/.proofkin/x",
+  "cat src/.proofkin/x",
+  `cat ${join(ws, ".proofkin", "skills", "x.md")}`,
+  "cat ./.proofkin/Profiles/me/x",
+  String.raw`.\.proofkin\skills\..\.\profiles.\me\x`,
+  String.raw`Get-Content -Path:..\.proofkin\x`,
+  "cat /c/Users/me/.proofkin/x",
+  // As Windows reads a name: on a drive, with a trailing dot, a stream, a short name.
+  String.raw`type C:.proofkin\x`,
+  String.raw`type %HOMEPATH%\.proofkin.\x`,
+  String.raw`type %HOMEPATH%\.proofkin::$INDEX_ALLOCATION\x`,
+  String.raw`type .proofkin\profiles:$I30:$INDEX_ALLOCATION\me\x`,
+  String.raw`type %HOMEPATH%\PROOFK~1\x`,
+]) {
+  assert.match(bash(bad) ?? "", /may lead to Proofkin's profiles/, bad);
 }
 assert.match(toolRefusal(ws, "full", "WebFetch", { url: "https://x" }), /not allowed/);
 

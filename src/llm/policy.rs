@@ -25,6 +25,13 @@ const SENSITIVE_DIRS: &[&str] = &[
 /// when its step names the file as one it changes ([`Workspace::with_changes`]).
 const REPOSITORY_DIR: &str = ".proofkin";
 
+/// What the short name Windows gives a `.proofkin` folder (`PROOFK~1`) starts with, in
+/// lowercase: a shell command may name the folder by it ([`proofkin_word_refusal`]).
+const SHORT_REPOSITORY_DIR: &str = "proofk~";
+
+/// The folder of Proofkin's home that holds its profiles ([`crate::profile::profiles_root`]).
+const PROFILES_DIR: &str = "profiles";
+
 /// File names that usually hold secrets.
 const SENSITIVE_FILES: &[&str] = &[
     ".env",
@@ -822,8 +829,9 @@ impl Workspace {
     }
 
     /// Why the shell command `text` is refused, or `None`. Best effort only: it
-    /// catches plain URLs, paths outside the workspace (and the folders reads may be in)
-    /// and credential files named in the command, not obfuscated ones, so it is no sandbox.
+    /// catches plain URLs, paths outside the workspace (and the folders reads may be in),
+    /// credential files named in the command, and any `.proofkin` folder but the workspace's
+    /// own ([`proofkin_word_refusal`]), not obfuscated ones, so it is no sandbox.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -846,8 +854,14 @@ impl Workspace {
             return Some("shell commands may not reference the home folder".into());
         }
         let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
-        text.split(separators)
-            .filter(|t| !t.is_empty() && !t.starts_with('-'))
+        let words = text.split(separators).filter(|t| !t.is_empty());
+        // Every word as written, options and switches too: the shell may build what comes
+        // before a `.proofkin` in it.
+        if let Some(why) = words.clone().find_map(proofkin_word_refusal) {
+            return Some(why);
+        }
+        words
+            .filter(|t| !t.starts_with('-'))
             .filter(|t| !(cfg!(windows) && t.starts_with('/')))
             .filter(|t| !["/dev/null", "/dev/stdout", "/dev/stderr", "nul"].contains(t))
             .find_map(|t| {
@@ -968,6 +982,66 @@ fn same_file(named: &str, file: &str) -> bool {
     } else {
         named == file
     }
+}
+
+/// Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or
+/// `None`. The shell may build the path before the folder (`%HOMEDRIVE%%HOMEPATH%\.proofkin`,
+/// `$(...)/.proofkin`, `~me/.proofkin`), which no check of the word as a path sees, and so reach
+/// Proofkin's own, whose profiles hold their tokens. So a word may name a `.proofkin` folder only
+/// as its first name, alone or after `./` or `.\`: the workspace's own top-level one
+/// ([`REPOSITORY_DIR`]). And not even then when it leads into `.proofkin/profiles`, which a
+/// command that went to the home folder first (`cd`) would reach. Without regard to case, with
+/// either slash, wherever a name ends in `.proofkin`, and as Windows reads a name
+/// ([`ends_name`]) or by its short name (`PROOFK~1`).
+fn proofkin_word_refusal(word: &str) -> Option<String> {
+    let lower = word.to_lowercase();
+    let start = if lower.starts_with("./") || lower.starts_with(".\\") {
+        2
+    } else {
+        0
+    };
+    let named = lower.match_indices(REPOSITORY_DIR).any(|(at, _)| {
+        let rest = &lower[at + REPOSITORY_DIR.len()..];
+        let own = at == start
+            && (rest.is_empty() || rest.starts_with(['/', '\\']))
+            && !leads_into_profiles(rest);
+        ends_name(rest) && !own
+    });
+    (named || lower.contains(SHORT_REPOSITORY_DIR)).then(|| {
+        format!(
+            "{word} may lead to Proofkin's profiles: a shell command may name a .proofkin folder \
+             only at the start of a path, as the workspace's own .proofkin/ \
+             (.proofkin/plan-conventions.md), and never .proofkin/profiles"
+        )
+    })
+}
+
+/// Whether a name in a word of a shell command ends where `rest`, the rest of the word, starts,
+/// as Windows reads the name: at the word's end or at a slash, after any dots, which Windows
+/// drops from the end of a name, or at a `:`, which starts a stream of it
+/// (`.proofkin::$INDEX_ALLOCATION` is the folder itself).
+fn ends_name(rest: &str) -> bool {
+    let rest = rest.trim_start_matches('.');
+    rest.is_empty() || rest.starts_with(['/', '\\', ':'])
+}
+
+/// Whether the path `rest`, from a `.proofkin` folder, leads into its `profiles` folder
+/// ([`PROFILES_DIR`]): its first name there, once `.` and `..` are resolved, as Windows reads a
+/// name ([`ends_name`]).
+fn leads_into_profiles(rest: &str) -> bool {
+    let mut depth = 0usize;
+    for name in rest.split(['/', '\\']) {
+        match name {
+            "" | "." => {}
+            ".." if depth == 0 => return false,
+            ".." => depth -= 1,
+            name if depth == 0 && name.strip_prefix(PROFILES_DIR).is_some_and(ends_name) => {
+                return true;
+            }
+            _ => depth += 1,
+        }
+    }
+    false
 }
 
 /// The paths the `apply_patch` patch `patch` names: each file it adds, changes or deletes,
@@ -1249,6 +1323,68 @@ pub(crate) mod tests {
             "cd ~".to_owned(),
         ] {
             assert!(w.check_command(&bad).is_some(), "{bad} should be refused");
+        }
+    }
+
+    /// #2426: a word of a shell command may name a `.proofkin` folder only as its first name,
+    /// the workspace's own top-level `.proofkin/`, and never lead into `.proofkin/profiles`: the
+    /// shell may build the path before it (`%HOMEDRIVE%%HOMEPATH%`, `$env:`, `$(...)`,
+    /// `[Environment]::...`, `~me`), or go to the home folder first, and reach Proofkin's own,
+    /// whose profiles hold their tokens. In any case, with either slash, as an option's value or
+    /// a switch, and as Windows reads a name: with a trailing dot, a stream or a short name.
+    #[test]
+    fn a_shell_command_names_no_proofkin_folder_but_the_workspaces_own() {
+        let (ws, _outside, w) = setup();
+        write_files(
+            ws.path(),
+            &[".proofkin/plan-conventions.md", ".proofkin/skills/x.md"],
+        );
+        for ok in [
+            r"type .proofkin\plan-conventions.md",
+            "cat .proofkin",
+            r"Get-Content .\.PROOFKIN\Skills\x.md",
+            "ls ./.proofkin/skills/",
+            "git diff -- .proofkin/",
+            "cat .proofkin/skills/../plan-conventions.md",
+            "cat .proofkin/profiles.md",
+            "ls .proofkin-tmp",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        let skill = ws.path().join(".proofkin").join("skills").join("x.md");
+        let skill = format!("cat {}", skill.display());
+        for bad in [
+            // The issue's: a path the shell builds, a cd to the home folder, a link planted.
+            r"cmd /c type %HOMEDRIVE%%HOMEPATH%\.proofkin\profiles\me\codex\auth.json",
+            concat!(
+                r"cd ([Environment]::GetFolderPath('UserProfile')); ",
+                r"type .proofkin\profiles\me\claude\.credentials.json",
+            ),
+            r"mklink /J x %HOMEDRIVE%%HOMEPATH%\.proofkin",
+            "cat .proofkin/profiles/x",
+            // Other paths the shell builds, and other folders than the workspace's own.
+            r"Get-Content $env:SystemDrive\Users\me\.PROOFKIN\x",
+            r#"Get-Content "$([Environment]::GetFolderPath('UserProfile'))\.proofkin\x""#,
+            "cat $(dirname $PWD)/.proofkin/x",
+            "cat ~me/.proofkin/x",
+            "cat src/.proofkin/x",
+            skill.as_str(),
+            "cat ./.proofkin/Profiles/me/x",
+            r".\.proofkin\skills\..\.\profiles.\me\x",
+            r"Get-Content -Path:..\.proofkin\x",
+            "cat /c/Users/me/.proofkin/x",
+            // As Windows reads a name: on a drive, with a trailing dot, a stream, a short name.
+            r"type C:.proofkin\x",
+            r"type %HOMEPATH%\.proofkin.\x",
+            r"type %HOMEPATH%\.proofkin::$INDEX_ALLOCATION\x",
+            r"type .proofkin\profiles:$I30:$INDEX_ALLOCATION\me\x",
+            r"type %HOMEPATH%\PROOFK~1\x",
+        ] {
+            let why = w.check_command(bad).unwrap_or_default();
+            assert!(
+                why.contains("may lead to Proofkin's profiles"),
+                "{bad}: {why}"
+            );
         }
     }
 
@@ -1661,7 +1797,11 @@ pub(crate) mod tests {
         }
         for path in &readable {
             assert_eq!(w.check_read(path), None, "{path} should be readable");
-            assert_eq!(w.check_command(&format!("cat {path}")), None, "{path}");
+            // A shell command names it from the workspace's top, not by its absolute path
+            // (#2426: a_shell_command_names_no_proofkin_folder_but_the_workspaces_own).
+            if !Path::new(path).is_absolute() {
+                assert_eq!(w.check_command(&format!("cat {path}")), None, "{path}");
+            }
         }
         let mut secrets = vec![
             ".proofkin/x.pem",

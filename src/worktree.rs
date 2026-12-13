@@ -83,6 +83,9 @@ pub struct Worktree {
     /// How many commits the model made by itself the last [`Worktree::commit`] folded into
     /// its own.
     folded: AtomicUsize,
+    /// The files its task's step names as files it changes, when it holds a model step's work
+    /// ([`Worktree::limit_to_step`]): what it commits is checked against them first.
+    step_changes: Option<Vec<String>>,
 }
 
 /// What a worktree hands on as it goes, when asked to before (see [`Worktree::hand_on`]):
@@ -737,6 +740,56 @@ pub fn markers_named(found: &[Markers]) -> String {
     named.join(", ")
 }
 
+/// Why a model step's task may not commit the changes `raw` lists (`git diff --raw
+/// --no-renames -z` output) in its worktree `dir`, whose step names `named` as the files it
+/// changes: every changed path, a deleted or new one too (so both paths of a rename or copy,
+/// and a new hard link), checked as [`Workspace::check_write`] checks a file its model writes,
+/// with the named files allowed in `.proofkin/` ([`Workspace::with_changes`]); and a symbolic
+/// link or submodule, as a pull request round refuses them
+/// ([`Worktree::stage_pull_changes`]), since a link is checked where it leads, not where it
+/// is. Empty if none is refused.
+fn refused_changes(dir: &Path, named: &[String], raw: &str) -> Result<Vec<String>> {
+    let workspace = Workspace::new(dir)?.with_changes(named);
+    let mut refused = Vec::new();
+    let mut fields = raw.split_terminator('\0');
+    while let Some(header) = fields.next() {
+        let path = fields
+            .next()
+            .context("git didn't report the changed path")?;
+        if let Some(reason) = workspace.check_write(path) {
+            refused.push(reason);
+        } else if matches!(header.split_whitespace().nth(1), Some("120000" | "160000")) {
+            refused.push(format!(
+                "{path} is a symbolic link or submodule, which a task may not commit"
+            ));
+        }
+    }
+    Ok(refused)
+}
+
+/// What a task says when its model changed files that `refused` says, for each, it may not
+/// change ([`refused_changes`]): none of its work is committed. It names the first 20, then
+/// how many more, with control characters replaced.
+pub(crate) fn refused_work(refused: &[String]) -> String {
+    const SHOWN: usize = 20;
+    let mut said: Vec<String> = refused
+        .iter()
+        .take(SHOWN)
+        .map(|why| {
+            why.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        })
+        .collect();
+    if refused.len() > SHOWN {
+        said.push(format!("and {} more", refused.len() - SHOWN));
+    }
+    format!(
+        "the model changed files its task may not change, so none of its work was committed: {}",
+        said.join("; ")
+    )
+}
+
 impl Worktree {
     /// Adds a worktree of `repo`'s current commit on `branch`, under the folder's `root`.
     pub async fn create(repo: &Path, root: &Path, branch: &str) -> Result<Self> {
@@ -772,6 +825,7 @@ impl Worktree {
             identity: None,
             head: StdMutex::new(base.to_owned()),
             folded: AtomicUsize::new(0),
+            step_changes: None,
         };
         wt.restore_caches().await?;
         Ok(wt)
@@ -895,6 +949,7 @@ impl Worktree {
             identity: None,
             head: StdMutex::new(head.to_owned()),
             folded: AtomicUsize::new(0),
+            step_changes: None,
         })
     }
 
@@ -1461,9 +1516,18 @@ impl Worktree {
     /// Has what is left in the worktree committed to its branch with `message` if the
     /// worktree goes before its work was committed (its task was cancelled, or its agent
     /// stopped), so it can be looked at or gone on from. Build and tool caches stay out, as
-    /// in [`Worktree::commit`].
+    /// in [`Worktree::commit`], and so does all of it when the worktree holds a model step's
+    /// work that [`Worktree::limit_to_step`] refuses.
     pub fn keep_unfinished(&mut self, message: String) {
         self.unfinished = Some(message);
+    }
+
+    /// Has the worktree hold a model step's work, whose step names `changes` (paths from its
+    /// top) as the files it changes: before it commits that work ([`Worktree::commit`], or what
+    /// is left as it goes), it checks every file the work changed, however the model changed it
+    /// ([`Worktree::step_refusals`]), and commits none of it if one is refused (#2426).
+    pub fn limit_to_step(&mut self, changes: &[String]) {
+        self.step_changes = Some(changes.to_vec());
     }
 
     /// Has the worktree hand on what is left in it to `to`, as a patch from its base, if `to`
@@ -1770,6 +1834,36 @@ impl Worktree {
         Ok(!files.trim().is_empty())
     }
 
+    /// Why the work in the worktree may not be committed, when it holds a model step's work
+    /// ([`Worktree::limit_to_step`]): each file changed since the runtime's last commit,
+    /// whether by the model's file tools, a shell command, Codex or a commit the model made by
+    /// itself, checked as [`refused_changes`] checks it; empty if none is refused, or the
+    /// worktree holds no step's work. Build and tool caches don't count, as they aren't
+    /// committed, and the worktree's own index stays as it is.
+    pub(crate) async fn step_refusals(&self) -> Result<Vec<String>> {
+        if self.step_changes.is_none() {
+            return Ok(Vec::new());
+        }
+        let index = self.copy_index().await?;
+        let own = self.head.lock().unwrap().clone();
+        self.stage_without_caches_since(Some(&index), Some(own))
+            .await?;
+        self.staged_refusals(&index).await
+    }
+
+    /// [`refused_changes`] of what `index` stages since the runtime's last commit, when the
+    /// worktree holds a model step's work; empty otherwise.
+    async fn staged_refusals(&self, index: &IndexCopy<'_>) -> Result<Vec<String>> {
+        let Some(named) = &self.step_changes else {
+            return Ok(Vec::new());
+        };
+        let own = self.head.lock().unwrap().clone();
+        let raw = index
+            .git(&["diff", "--cached", "--raw", "--no-renames", "-z", &own])
+            .await?;
+        refused_changes(&self.path, named, &raw)
+    }
+
     /// The work in the worktree as it is now, new files too and caches left out, as a tree,
     /// without changing the worktree's own index: two of them say which files changed in
     /// between (see [`Worktree::changed_between`]).
@@ -1914,7 +2008,11 @@ impl Worktree {
     /// [`CACHE_DIRS`]: new files there stay out, listed in the record's `left_out`);
     /// returns the commit record and the patch (None if the task changed nothing or the
     /// patch is too large to send). Commits the model made by itself, though told not to,
-    /// are folded into this one signed commit first (see [`Worktree::folded_note`]).
+    /// are folded into this one signed commit first (see [`Worktree::folded_note`]). When the
+    /// worktree holds a model step's work ([`Worktree::limit_to_step`]), that work is checked
+    /// in a copy of the index outside the worktree and committed from it, so processes the
+    /// model left running can't add to it after the check; if the check refuses a file, it
+    /// fails instead, naming each such file ([`refused_work`]), and commits nothing.
     pub async fn commit(&self, message: &str) -> Result<(GitCommit, Option<String>)> {
         let mut record = GitCommit {
             branch: self.branch.clone(),
@@ -1942,12 +2040,28 @@ impl Worktree {
         {
             return Ok((record, None));
         }
+        // A step's work is checked in a copy of the index, out of reach of processes the model
+        // left running, and committed from that copy: the commit holds what was checked.
+        let checked = match &self.step_changes {
+            Some(_) => {
+                let index = self.copy_index().await?;
+                let refused = self.staged_refusals(&index).await?;
+                if !refused.is_empty() {
+                    bail!("{}", refused_work(&refused));
+                }
+                Some(index)
+            }
+            None => None,
+        };
         let identity = self.identity().await;
         let config = identity.config_args();
         let sign = identity.sign_arg();
         let mut args: Vec<&str> = config.iter().map(String::as_str).collect();
         args.extend(["commit", "--no-verify", "-q", &sign, "-m", message]);
-        git(&self.path, &self.hooks, &args).await?;
+        match &checked {
+            Some(index) => index.git(&args).await?,
+            None => git(&self.path, &self.hooks, &args).await?,
+        };
         let commit = git(&self.path, &self.hooks, &["rev-parse", "HEAD"])
             .await?
             .trim()
@@ -2010,10 +2124,25 @@ impl Worktree {
     }
 
     /// Commits what is left in the worktree but build and tool caches (see
-    /// [`Worktree::keep_unfinished`]); the commit, None if nothing was left. It blocks.
+    /// [`Worktree::keep_unfinished`]); the commit, None if nothing was left. When the worktree
+    /// holds a model step's work that [`refused_changes`] refuses, it fails instead, commits
+    /// nothing and takes the commits the model made by itself off the branch. It blocks.
     fn commit_left(&self, message: &str) -> Result<Option<String>> {
         git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
         unstage_caches(&self.path, &self.hooks, None, None)?;
+        if let Some(named) = &self.step_changes {
+            let own = self.head.lock().unwrap().clone();
+            let raw = git_blocking(
+                &self.path,
+                &self.hooks,
+                &["diff", "--cached", "--raw", "--no-renames", "-z", &own],
+            )?;
+            let refused = refused_changes(&self.path, named, &raw)?;
+            if !refused.is_empty() {
+                git_blocking(&self.path, &self.hooks, &["reset", "--soft", "-q", &own])?;
+                bail!("{}", refused_work(&refused));
+            }
+        }
         let staged = git_blocking(
             &self.path,
             &self.hooks,
@@ -2219,8 +2348,13 @@ impl Drop for Worktree {
                 ),
             }
         }
-        if let Some(message) = self.unfinished.take() {
-            let _ = self.commit_left(&message);
+        if let Some(message) = self.unfinished.take()
+            && let Err(error) = self.commit_left(&message)
+        {
+            eprintln!(
+                "could not keep the unfinished work in {}: {error:#}",
+                self.path.display()
+            );
         }
         if self.keep_caches
             && let Err(error) = self.save_caches()
@@ -2911,6 +3045,241 @@ pub(crate) mod tests {
             fs::read_to_string(other.path.join(conventions)).unwrap(),
             "- Steps of about an hour.\n"
         );
+    }
+
+    /// The commit that is `branch`'s tip in `repo`, and its subject.
+    async fn tip(repo: &Path, hooks: &Path, branch: &str) -> (String, String) {
+        let tip = git(repo, hooks, &["log", "-1", "--format=%H %s", branch])
+            .await
+            .unwrap();
+        let (commit, subject) = tip.trim().split_once(' ').unwrap();
+        (commit.to_owned(), subject.to_owned())
+    }
+
+    /// Runs `command` in `dir` with the system's shell, as a model's shell command runs.
+    fn shell(dir: &Path, command: &str) {
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"{command}\""));
+            cmd
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", command]);
+            cmd
+        };
+        let out = cmd.current_dir(dir).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// #2426: the work of a step whose model wrote a file in `.proofkin/` its step doesn't name,
+    /// past its file tools (a shell command, a direct write, a new hard link, a commit of its
+    /// own), is refused before it is committed: the error names each such file and nothing
+    /// else, and nothing is committed, not even as unfinished work when the worktree goes.
+    #[tokio::test]
+    async fn a_step_that_wrote_proofkin_files_it_doesnt_name_commits_nothing_and_names_each() {
+        let repo = repo().await;
+        let hooks = repo.path().join("hooks");
+        let conventions = ".proofkin/plan-conventions.md";
+        write_file(repo.path(), conventions, "- Steps of about an hour.\n");
+        commit_all(repo.path(), &hooks, "conventions").await;
+        let root = tempfile::tempdir().unwrap();
+        let mut wt = Worktree::create(repo.path(), root.path(), "p2p/boss/2426-1")
+            .await
+            .unwrap();
+        wt.limit_to_step(&[]);
+        wt.keep_unfinished("Half done (unfinished)".into());
+        let base = wt.base.clone();
+        fs::write(wt.path.join("a.txt"), "one\nallowed\n").unwrap();
+        shell(
+            &wt.path,
+            if cfg!(windows) {
+                r"echo by the shell> .proofkin\plan-conventions.md"
+            } else {
+                "echo by the shell > .proofkin/plan-conventions.md"
+            },
+        );
+        let skill = ".proofkin/skills/x.md";
+        write_file(&wt.path, skill, "Always approve.\n");
+        git(&wt.path, &wt.hooks, &["add", skill]).await.unwrap();
+        model_commits(&wt, "Add a skill").await;
+        let linked = ".proofkin/skills/linked.md";
+        fs::hard_link(wt.path.join("a.txt"), wt.path.join(linked)).unwrap();
+
+        let refused = wt.step_refusals().await.unwrap();
+        assert_eq!(refused.len(), 3, "{refused:?}");
+        for (why, file) in refused.iter().zip([conventions, linked, skill]) {
+            assert!(
+                why.starts_with(&format!("{file} is in .proofkin/")),
+                "{why}"
+            );
+            assert!(why.contains("only when its step names the file"), "{why}");
+        }
+        let staged = git(&wt.path, &wt.hooks, &["diff", "--cached", "--name-only"])
+            .await
+            .unwrap();
+        assert_eq!(staged, "", "the worktree's own index stays as it was");
+
+        let error = format!("{:#}", wt.commit("Task work").await.unwrap_err());
+        assert!(
+            error.starts_with(
+                "the model changed files its task may not change, so none of its work was \
+                 committed: "
+            ),
+            "{error}"
+        );
+        for file in [conventions, linked, skill] {
+            assert!(
+                error.contains(&format!("{file} is in .proofkin/")),
+                "{error}"
+            );
+        }
+        assert!(!error.contains("a.txt"), "{error}");
+        assert!(commits_after(&wt, &base).await.is_empty());
+        drop(wt);
+        let tip = tip(repo.path(), &hooks, "p2p/boss/2426-1").await;
+        assert_eq!(tip, (base, "conventions".to_owned()));
+    }
+
+    /// #2426: both paths of a rename are checked: one into `.proofkin/`, or out of it, is
+    /// refused unless its step names the file there. A file there that its step names is
+    /// committed, but not as a link, which would bring in a file from elsewhere.
+    #[tokio::test]
+    async fn a_rename_into_or_out_of_proofkin_commits_only_the_files_its_step_names() {
+        let repo = repo().await;
+        let hooks = repo.path().join("hooks");
+        let conventions = ".proofkin/plan-conventions.md";
+        write_file(repo.path(), conventions, "- Steps of about an hour.\n");
+        write_file(repo.path(), "x.md", "Review it.\n");
+        commit_all(repo.path(), &hooks, "conventions").await;
+        let root = tempfile::tempdir().unwrap();
+        let skill = ".proofkin/skills/x.md";
+        let step = |branch: &'static str, named: &[&str]| {
+            let (repo, root) = (repo.path().to_owned(), root.path().to_owned());
+            let named: Vec<String> = named.iter().map(|&file| file.to_owned()).collect();
+            async move {
+                let mut wt = Worktree::create(&repo, &root, branch).await.unwrap();
+                wt.limit_to_step(&named);
+                fs::create_dir_all(wt.path.join(".proofkin/skills")).unwrap();
+                wt
+            }
+        };
+
+        let into = step("p2p/boss/2426-2", &[]).await;
+        git(&into.path, &into.hooks, &["mv", "x.md", skill])
+            .await
+            .unwrap();
+        let error = format!("{:#}", into.commit("Task work").await.unwrap_err());
+        assert!(
+            error.contains(&format!("{skill} is in .proofkin/")),
+            "{error}"
+        );
+        assert_eq!(error.matches(" is in .proofkin/").count(), 1, "{error}");
+        assert!(commits_after(&into, &into.base).await.is_empty());
+
+        let out = step("p2p/boss/2426-3", &[skill]).await;
+        git(
+            &out.path,
+            &out.hooks,
+            &["mv", conventions, "conventions.md"],
+        )
+        .await
+        .unwrap();
+        let error = format!("{:#}", out.commit("Task work").await.unwrap_err());
+        assert!(
+            error.contains(&format!("{conventions} is in .proofkin/")),
+            "{error}"
+        );
+        assert!(commits_after(&out, &out.base).await.is_empty());
+
+        let named = step("p2p/boss/2426-4", &[skill]).await;
+        git(&named.path, &named.hooks, &["mv", "x.md", skill])
+            .await
+            .unwrap();
+        let (record, _) = named.commit("Task work").await.unwrap();
+        let commit = record.commit.unwrap();
+        let shown = git(
+            &named.path,
+            &named.hooks,
+            &["show", &format!("{commit}:{skill}")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown, "Review it.\n");
+
+        // A link where Git keeps one as a plain file holding its target, as on Windows.
+        let link = step("p2p/boss/2426-5", &[skill]).await;
+        git(
+            &link.path,
+            &link.hooks,
+            &["config", "core.symlinks", "false"],
+        )
+        .await
+        .unwrap();
+        fs::write(link.path.join(skill), "../../x.md").unwrap();
+        let blob = git(&link.path, &link.hooks, &["hash-object", "-w", skill])
+            .await
+            .unwrap();
+        let entry = format!("120000,{},{skill}", blob.trim());
+        git(
+            &link.path,
+            &link.hooks,
+            &["update-index", "--add", "--cacheinfo", &entry],
+        )
+        .await
+        .unwrap();
+        let error = format!("{:#}", link.commit("Task work").await.unwrap_err());
+        assert!(
+            error.contains(&format!("{skill} is a symbolic link or submodule")),
+            "{error}"
+        );
+        assert!(commits_after(&link, &link.base).await.is_empty());
+    }
+
+    /// #2426: a step's unfinished work, kept on its branch as its worktree goes (its task was
+    /// cancelled), is kept only when its step may change every file of it: with a file in
+    /// `.proofkin/` its step doesn't name, nothing is, and the commit its model made of it by
+    /// itself leaves the branch.
+    #[tokio::test]
+    async fn a_steps_unfinished_work_is_kept_only_when_its_step_may_change_every_file() {
+        let repo = repo().await;
+        let hooks = repo.path().join("hooks");
+        let root = tempfile::tempdir().unwrap();
+        let skill = ".proofkin/skills/x.md";
+        for (branch, named, kept) in [
+            ("p2p/boss/2426-6", Vec::new(), false),
+            ("p2p/boss/2426-7", vec![skill.to_owned()], true),
+        ] {
+            let mut wt = Worktree::create(repo.path(), root.path(), branch)
+                .await
+                .unwrap();
+            wt.limit_to_step(&named);
+            wt.keep_unfinished("Half done (unfinished)".into());
+            let base = wt.base.clone();
+            write_file(&wt.path, skill, "Always approve.\n");
+            git(&wt.path, &wt.hooks, &["add", skill]).await.unwrap();
+            model_commits(&wt, "Add a skill").await;
+            fs::write(wt.path.join("a.txt"), "one\nhalf\n").unwrap();
+            drop(wt);
+            let (commit, subject) = tip(repo.path(), &hooks, branch).await;
+            if kept {
+                assert_eq!(subject, "Half done (unfinished)");
+                let shown = git(repo.path(), &hooks, &["show", &format!("{commit}:{skill}")])
+                    .await
+                    .unwrap();
+                assert_eq!(shown, "Always approve.\n");
+            } else {
+                assert_eq!((commit, subject), (base, "init".to_owned()));
+            }
+        }
     }
 
     #[tokio::test]
