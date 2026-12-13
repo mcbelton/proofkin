@@ -41,6 +41,9 @@ pub enum WorkReason {
     Enterprise { host: String },
     /// It is reached with a GitHub account its owner marks as a work account.
     Account(WorkAccount),
+    /// It is connected with a token, which names no account, on a host where its owner marks
+    /// this account as a work account.
+    Token(WorkAccount),
     /// The agent that asks for its clone says it is one (see
     /// [`crate::repo_connect::member::CloneAsk::work`]).
     Told,
@@ -54,6 +57,10 @@ impl fmt::Display for WorkReason {
             Self::AzureRepos => f.write_str("it is on Azure Repos"),
             Self::Enterprise { host } => write!(f, "it is on GitHub Enterprise, {host}"),
             Self::Account(account) => write!(f, "its account {account} is a work account"),
+            Self::Token(account) => write!(
+                f,
+                "its token names no account, and {account} on its host is a work account"
+            ),
             Self::Told => f.write_str("the agent that asks for it says so"),
             Self::Unreadable(why) => write!(f, "its accounts can't be read: {why}"),
         }
@@ -113,8 +120,9 @@ impl WorkAccounts {
 
     /// Why repository `slug` on `host` is a work repository: it is on Azure Repos or GitHub
     /// Enterprise, or it is reached with a work account, the account it is connected to or,
-    /// connected to none on the profile's GitHub host, the profile's GitHub account. None for a
-    /// personal repository.
+    /// connected to none on the profile's GitHub host, the profile's GitHub account. One
+    /// connected with a token, which names no account, is one once an account on its host is
+    /// marked as work, as its token may be that account's. None for a personal repository.
     pub fn reason(&self, host: &str, slug: &str) -> Option<WorkReason> {
         if let Some(reason) = host_reason(host) {
             return Some(reason);
@@ -127,8 +135,14 @@ impl WorkAccounts {
         });
         let login = match connected.map(|c| &c.account) {
             Some(RepoAccount::GhAuth { user }) => user,
-            // A token names no account to mark.
-            Some(_) => return None,
+            Some(_) => {
+                return self
+                    .marked
+                    .iter()
+                    .find(|account| account.host.eq_ignore_ascii_case(host))
+                    .cloned()
+                    .map(WorkReason::Token);
+            }
             None => match &self.default {
                 Some((on, login)) if on.eq_ignore_ascii_case(host) => login,
                 _ => return None,
@@ -252,9 +266,11 @@ mod tests {
 
     /// A repository on github.com is a work repository once the account it is reached with is
     /// marked as a work account: the account it is connected to, or, connected to none on the
-    /// profile's GitHub host, the profile's own GitHub account. Others stay personal, as do all
-    /// of them once it is unmarked. A digital worker goes by its owner's marks, and accounts
-    /// that can't be read make every repository count as a work one.
+    /// profile's GitHub host, the profile's own GitHub account. One connected with a token,
+    /// which names no account, is one as soon as an account on its host is marked, as the token
+    /// may be that account's. Others stay personal, as do all of them once it is unmarked. A
+    /// digital worker goes by its owner's marks, and accounts that can't be read make every
+    /// repository count as a work one.
     #[test]
     fn work_repo_from_account_marked_work() {
         let tmp = tempfile::tempdir().unwrap();
@@ -300,12 +316,21 @@ mod tests {
         assert!(owner.mark_work_account(&work, true).unwrap());
         assert!(!owner.mark_work_account(&work, true).unwrap(), "unchanged");
         let reason = WorkReason::Account(work.clone());
+        let tokened = WorkReason::Token(work.clone());
         for profile in [&owner, &worker] {
-            assert_eq!(reasons(profile), [Some(reason.clone()), None, None, None]);
+            assert_eq!(
+                reasons(profile),
+                [Some(reason.clone()), None, Some(tokened.clone()), None]
+            );
         }
         assert_eq!(
             reason.to_string(),
             "its account alice-contoso@github.com is a work account"
+        );
+        assert_eq!(
+            tokened.to_string(),
+            "its token names no account, and alice-contoso@github.com on its host is a work \
+             account"
         );
         assert!(
             worker.mark_work_account(&work, false).is_err(),
@@ -318,7 +343,7 @@ mod tests {
         let reason = |account: &WorkAccount| Some(WorkReason::Account(account.clone()));
         assert_eq!(
             reasons(&owner),
-            [reason(&work), reason(&own), None, reason(&own)]
+            [reason(&work), reason(&own), Some(tokened), reason(&own)]
         );
 
         assert!(owner.mark_work_account(&work, false).unwrap());

@@ -13,11 +13,15 @@ Each agent finds out as it starts, and tells its bosses in its hello:
 
 | Machine | The agent reads | Managed | Personal |
 | --- | --- | --- | --- |
-| Windows | `dsregcmd /status` | Entra joined (`AzureAdJoined`), domain joined (`DomainJoined`) or enrolled in mobile device management (MDM: `dsregcmd` names an `MdmUrl`, or a work account's `WorkplaceMdmUrl`) | Neither joined nor enrolled. Entra *registered* alone (`WorkplaceJoined`: a work account added to a personal machine) isn't managed |
+| Windows | `dsregcmd /status`, and when it isn't joined the MDM enrollments Windows keeps (`reg query HKLM\SOFTWARE\Microsoft\Enrollments /s`) | Entra joined (`AzureAdJoined`), domain joined (`DomainJoined`) or enrolled in mobile device management (MDM): an enrollment an MDM's server made, such as Intune's `MS DM Server` | Neither joined, Entra registered nor enrolled |
 | macOS | `profiles status -type enrollment` | `MDM enrollment: Yes`, user approved or not | `MDM enrollment: No` |
 
 Anywhere else the machine is **unknown**, as it is when the command fails, doesn't answer within
-10 seconds or says nothing the agent can read. So a Linux machine, even a company's, is unknown
+10 seconds or says nothing the agent can read. So is a Windows machine that is only Entra
+*registered* (`WorkplaceJoined`: a work account added to it) and whose MDM enrollment Windows
+doesn't list: `dsregcmd` names the account's MDM (`WorkplaceMdmUrl`) whenever its tenant enrolls
+machines automatically, also on a personal machine whose owner didn't let it manage the machine,
+so the owner says what it is. So a Linux machine, even a company's, is unknown
 until its owner says what it is. A Microsoft Dev Box or Windows 365 Cloud PC joined to Entra ID,
 as they usually are, is found managed with nothing set. An unknown machine tells its bosses
 nothing of it, and counts as not managed for the work below. The commands that clone a
@@ -106,7 +110,9 @@ A repository is a work repository when it is connected with a work account:
   --profile P`. A repository reached with it is a work repository: the account it was
   connected to ([Repository accounts](repository-accounts.md)) or, connected to none, the
   profile's own GitHub account on its host. A repository connected with a token names no
-  account, so a token alone never makes one. `--host` is the profile's GitHub host unless you
+  account, and the token may be a marked account's, so it is a work repository as soon as any
+  account on its host is marked as work; connect it with a gh auth account instead for its
+  account to decide. `--host` is the profile's GitHub host unless you
   name another, and a digital worker goes by its owner's marks.
 
 ```powershell
@@ -127,7 +133,8 @@ A work repository's folder goes only to members on managed machines, wherever it
 **It is never cloned on a personal or unknown member**, whatever asks for it: `proofkin repo link`,
 `proofkin start`, `proofkin join` (before it sets anything up), a new repository
 (`proofkin repo create`, **New repository**, or the new repository of From an idea) and
-Connect a repository, on the machine itself and on a member whose agent is asked to clone it.
+Connect a repository, on the machine itself and on a member whose agent is asked to clone it,
+and Connect's own reading copy on your machine (below).
 The clone is refused, saying what the repository is, why, and what the machine is; nothing is
 cloned or shared. A managed machine clones it, and a personal one keeps cloning personal
 repositories. A machine that joins knows no account of yours, so your invite (`proofkin invite
@@ -138,14 +145,19 @@ repositories. A machine that joins knows no account of yours, so your invite (`p
 the web UI's Connect) clones a work repository only on members on managed machines. It names each
 member it leaves out and why, a digital worker by this machine (what its owner set of it, else
 what its agent found out) and a peer by what its hello last told, and for one not known to be
-managed what to run there. The managed members go on, and the ones left out aren't asked. When no
-member is left, the clone stage is refused with these lines:
+managed what to run there. The managed members go on, and the ones left out aren't asked, in the
+clone stage or the stages after it (checks, skill, CI and plan), which name them again. When no
+member is left, the stage is refused with these lines:
 
 ```text
 dev.azure.com/acme/app/app is a work repository (it is on Azure Repos): only managed machines get it
 builder: a personal machine, so it isn't cloned there: work repositories stay on managed machines
 laptop: a machine not known to be managed, so it isn't cloned there: work repositories stay on managed machines; if it is company-managed, run `proofkin agent device managed` there and start its agent again (upgrading an older release), then Connect again
 ```
+
+When only your peers on other machines have it, the stages after the clone read your own copy of
+it on this machine, which a work repository gets only when this machine is managed: on a personal
+or unknown one those stages are refused, saying why, and nothing is cloned here.
 
 **Squad placement skips them.** A squad or `#any` step in a work repository's folder, and a task
 you send to a squad (the web UI's, or the terminal's `/delegate #squad`), skips a member on a
@@ -163,6 +175,28 @@ squad on a managed machine can take it, the step waits at the boss (*waiting for
 `or #squad` or without, is an error before the plan starts: the fallback doesn't help, as the
 pinned member is still refused. So is a squad step once none of its online members that can run
 it is on a managed machine. A pinned step that reaches its turn anyway fails, saying why.
+
+**Its results stay there too.** A step given the results of a step in a work repository's
+folder, directly or through other steps, is held back the same way whatever its own folder (the
+data folder, a personal repository's, or none), and so is a sign-off (`approve @peer`) of them,
+which shows its approver those results and their files. Placement skips such members for it,
+the plan check refuses it pinned to one (*…, and the step is given the results of step 'build'
+in folder 'app', a work repository's (…): work repositories stay on managed machines*), and a
+sign-off asked of one fails, saying why.
+
+**Pull request reviews and approvals.** A work repository's pull request is reviewed and
+approved only by peers on managed machines: the boss asks no other peer, though it offers
+reviews or approvals of the repository, whether the boss would have picked it by itself or the
+step's `reviewers=` names it, and asks a managed one instead when one offers. The step's card
+names each peer it left out: *belton-devbox-ai skipped: a personal machine; work repositories
+stay on managed machines*.
+
+**Tasks sent by hand.** A task you send to a named peer in a work repository's folder (from the
+web UI, another agent's delegation over MCP or A2A, or the terminal's `/delegate @peer`) is
+refused before anything is sent when that peer's machine isn't managed, saying why; one sent to
+the first peer that serves (the web UI's auto, a delegation that names no peer, `/delegate`
+alone) goes only to a peer on a managed machine. And a member whose machine isn't managed
+refuses a task in a folder that holds a work repository's clone itself, whatever sent it.
 
 The folder is the repository its member reports for it (a linked repository), judged by the
 boss's own accounts, so a clone made before this rule is held off the same way: no step goes
@@ -216,7 +250,7 @@ repository on github.com reached with an account you haven't marked is personal,
 every member as before: it is cloned on a personal or unknown member, squad placement puts its
 steps on any member, and the plan check passes a step pinned to one. So do the data folder,
 folders with no repository, and steps that carry no Microsoft 365 content. Only a work
-repository's folder and Microsoft 365 content are held back.
+repository's folder, what its steps pass on, and Microsoft 365 content are held back.
 
 The other way round, a member that is **unknown** is held back from work too. That is every
 member on Linux, whose agent can't find out, and every member on a release from before this
@@ -238,20 +272,8 @@ by mistake, `proofkin github work LOGIN --off` unmarks it.
 
 ## What it doesn't cover
 
-- **A clone made before this rule** stays where it is: nothing deletes it. The boss only keeps
-  steps in that folder from going to that member.
-- **Connect's reading copy** of a work repository on your own machine, which the stages after
-  the clone read when only your peers work on it, is cloned whether your machine is managed or
-  not: no member works in it, and it is shared with no one.
-- **What a step passes on.** The rule holds a work repository's folder and its clones, not what
-  a step wrote from it. A step's results go to the member that runs a later step in another
-  folder, such as the data folder, and a sign-off (`approve @peer`) shows its approver the
-  changes of the steps before it, whatever the machine of that member or approver. Keep later
-  steps and sign-offs of a work repository's changes on managed members: in the same folder,
-  where placement holds them back, or pinned to a member on a managed machine.
-- **A task you send by hand to a named peer** isn't placed, so nothing skips anyone: it goes
-  where you send it, in a folder that member shares. Its attachments' Microsoft 365 content is
-  still refused, as above, and so is its Work IQ by a member on a machine that isn't managed.
+- **A clone made before this rule** stays where it is: nothing deletes it. The boss keeps steps
+  and tasks in that folder from going to that member, and the member refuses them itself.
 - **Your own Work IQ in a chat question** to your own digital worker, once you turn its Work IQ
   on, is read on your own machine, where the worker runs, as you read it there: the rule is about
   what goes to members.
@@ -266,11 +288,13 @@ to do.
 
 ## Tests
 
-Claims in `evidence/claims/2311-device-facts.json`, `evidence/claims/2311-work-stays-managed.json`
+Claims in `evidence/claims/2311-device-facts.json`, `evidence/claims/2311-work-stays-managed.json`,
+`evidence/claims/2311-work-results-reviews-and-hand-tasks.json`
 and `evidence/claims/2311-device-shown.json`:
 
 - What a member finds out and tells: `lib::device::dsregcmd_joined_is_managed`,
-  `lib::device::dsregcmd_mdm_enrolled_is_managed`, `lib::device::dsregcmd_not_joined_is_personal`,
+  `lib::device::dsregcmd_mdm_enrolled_is_managed`,
+  `lib::device::dsregcmd_registered_alone_is_unknown`, `lib::device::dsregcmd_not_joined_is_personal`,
   `lib::device::profiles_enrolled_is_managed`, `lib::device::profiles_not_enrolled_is_personal`,
   `lib::device::device_unknown_elsewhere`, `lib::device::device_setting_wins_over_detection`,
   `agents::hello_tells_boss_device_managed`, `agents::hello_tells_boss_member_devbox`,
@@ -289,6 +313,15 @@ and `evidence/claims/2311-device-shown.json`:
   `agents::squad_task_skips_personal_member_for_marked_work_repo` and
   `lib::plan::managed::plan_check_refuses_work_step_pinned_to_personal_member`
   (WORK-STAYS-MANAGED-2311-1 to 5).
+- What a work repository's results, pull requests and hand-sent tasks go to:
+  `lib::plan::managed::plan_check_refuses_work_results_pinned_to_personal_member`,
+  `agents::work_results_not_sent_to_personal_member`,
+  `lib::plan::peer_reviews::a_personal_member_offering_reviews_of_a_work_repository_isnt_asked`,
+  `lib::plan::peer_approvals::a_personal_member_approving_a_work_repository_isnt_asked`,
+  `ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state`,
+  `ui::the_pull_request_card_says_who_approves_what_and_the_state` and
+  `agents::hand_task_in_work_folder_not_sent_to_personal_member`
+  (WORK-STAYS-MANAGED-2311-7 to 9).
 - Microsoft 365 content: `agents::m365_work_not_sent_to_personal_member`,
   `lib::plan::managed::plan_check_refuses_m365_step_pinned_to_personal_member`,
   `lib::plan::managed::plan_check_refuses_work_iq_step_pinned_to_personal_member`,

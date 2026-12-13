@@ -2867,6 +2867,89 @@ async fn squad_task_with_work_iq_skips_personal_member() {
     );
 }
 
+/// The results of a step in a work repository's folder stay on managed machines too (#2311),
+/// here a clone of a repository on a GHE.com host: a later squad step without a folder, given
+/// them, skips a member whose machine is personal, its card saying why, and goes to the member
+/// on a managed machine; a sign-off of them asked of the personal member fails, saying why.
+#[tokio::test]
+async fn work_results_not_sent_to_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "contoso.ghe.com", "acme/app").await;
+    let plan = "build #devs:app do it\n\
+                notes after build #devs Summarize it\n\
+                ok after build approve @belton-devbox-ai Is it right?";
+    let (states, cards) =
+        run_with_cards(&squad.boss, &squad.squads, plan, &RunContext::default()).await;
+    assert!(
+        matches!(&states["notes"], StepState::Done { peer, .. } if peer == "devbox2"),
+        "{:?}",
+        states["notes"]
+    );
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; work repositories stay \
+               on managed machines";
+    assert!(
+        cards
+            .iter()
+            .any(|(step, text)| step == "notes" && text.contains(why)),
+        "{cards:?}"
+    );
+    let StepState::Failed { error, .. } = &states["ok"] else {
+        panic!("{:?}", states["ok"]);
+    };
+    assert!(
+        error.contains(
+            "belton-devbox-ai is a personal machine; work repositories stay on managed machines"
+        ),
+        "{error}"
+    );
+}
+
+/// A task sent by hand in a work repository's folder, here a clone of a repository on a GHE.com
+/// host, never runs on a member whose machine isn't company-managed (#2311), as squad placement
+/// holds it: the boss refuses it for such a member, saying why and what to do, as the web UI,
+/// another agent's delegation and the terminal's `/delegate` do before sending it; sent anyway,
+/// the member refuses it itself, before its model runs. In its data folder, or on the managed
+/// member, it goes as before.
+#[tokio::test]
+async fn hand_task_in_work_folder_not_sent_to_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "contoso.ghe.com", "acme/app").await;
+    let boss = &squad.boss;
+    let peer = |name: &str| boss.peers().into_iter().find(|p| p.name == name).unwrap();
+    let (personal, managed) = (peer("belton-devbox-ai"), peer("devbox2"));
+    let in_app = LlmTask::new(Provider::Copilot, "do it").in_share("app");
+    assert_eq!(
+        proofkin::plan::hand_refusal(boss, Some("app"), &personal).as_deref(),
+        Some(
+            "belton-devbox-ai is a personal machine, and folder 'app' there is a work repository \
+             (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed \
+             machines. Send it to a member on a managed machine."
+        )
+    );
+    assert_eq!(
+        proofkin::plan::hand_refusal(boss, Some("app"), &managed),
+        None
+    );
+    assert_eq!(proofkin::plan::hand_refusal(boss, None, &personal), None);
+
+    let refused = boss
+        .delegate(personal.id, in_app.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains(
+            "folder 'app' on belton-devbox-ai holds contoso.ghe.com/acme/app, a work repository \
+             (it is on GitHub Enterprise, contoso.ghe.com), and belton-devbox-ai is a personal \
+             machine: work repositories stay on managed machines"
+        ),
+        "{refused:#}"
+    );
+    boss.delegate(managed.id, in_app).await.unwrap();
+    boss.delegate(personal.id, LlmTask::new(Provider::Copilot, "do it"))
+        .await
+        .unwrap();
+}
+
 /// `proofkin peers revoke` drops a peer at once and tells it (#1211): the boss ignores the
 /// worker's key and closes its connection, and the worker's owner sees that the boss dropped
 /// it.

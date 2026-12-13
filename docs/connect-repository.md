@@ -105,7 +105,9 @@ makes each change on its machine.
 
 When only your peers work on it, the stages after the clone read your own copy of the
 repository instead of a worker's: it is cloned once, with the repository's account, into your
-profile (`repo-connect/reading`), and shared with no one. The first plan runs on the first
+profile (`repo-connect/reading`), and shared with no one. A [work
+repository](work-repositories.md)'s is read only when your machine is company-managed: on
+another, those stages are refused, saying why. The first plan runs on the first
 peer's folder.
 
 ### What each peer needs

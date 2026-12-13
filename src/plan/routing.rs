@@ -628,8 +628,9 @@ pub(crate) fn check_resume_members(
 /// placement leaves out for another reason (see [`left_out`]) fails saying why, not that the
 /// peer isn't connected. A squad step isn't started on a member about to be away, if another
 /// can take it (#1943). A pull request step follows `branch`, where a member counts its rounds
-/// once (#2205). Work in a work repository's folder, or carrying Microsoft 365 content
-/// (`m365`), goes only to a company-managed machine (#2311, see [`super::managed`]).
+/// once (#2205). Work in a work repository's folder, or carrying Microsoft 365 content or the
+/// results of a step in such a folder (`carries`), goes only to a company-managed machine
+/// (#2311, see [`super::managed`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_peer(
     agent: &Agent,
@@ -643,7 +644,7 @@ pub(super) fn pick_peer(
     holder: Option<&str>,
     branch: Option<&str>,
     gate_folders: bool,
-    m365: bool,
+    carries: &super::managed::Carries,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
     // Not to a peer gone on purpose that is still closing its connection (#1309).
@@ -718,7 +719,7 @@ pub(super) fn pick_peer(
     // Never on a member whose machine isn't company-managed, for work that stays on managed
     // machines (#2311).
     let kept_off =
-        super::managed::kept_off(step, &peers, squads, &fresh_recipients(agent, ctx), m365);
+        super::managed::kept_off(step, &peers, squads, &fresh_recipients(agent, ctx), carries);
     super::managed::around(step, &peers, squads, &kept_off, |peers| {
         super::absences::around(peers, &leaving, |peers| {
             choose_peer_with(
@@ -942,7 +943,10 @@ pub fn squad_choice_with(
         None,
         false,
         // Work IQ is Microsoft 365 content, which its model reads there (#2311).
-        !task.m365.is_empty() || step.uses_workiq_tools(),
+        &super::managed::Carries {
+            m365: !task.m365.is_empty() || step.uses_workiq_tools(),
+            work: None,
+        },
         takes_images,
     )
 }
@@ -1064,7 +1068,7 @@ mod tests {
                 None,
                 None,
                 false,
-                false,
+                &crate::plan::managed::Carries::default(),
                 |_| None,
             )
         };

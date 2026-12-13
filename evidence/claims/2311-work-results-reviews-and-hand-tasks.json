@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "WORK-STAYS-MANAGED-2311-7",
+      "area": "plans",
+      "claim": "The results of a step in a work repository's folder stay on company-managed machines, as the folder does: a later step given them, directly or through other steps, whatever its own folder or none, and a sign-off (`approve @peer`) of them never go to a member whose machine is personal or not known to be managed. Squad placement skips such members for such a step, its card saying why (\"belton-devbox-ai skipped: a personal machine; work repositories stay on managed machines\"); a sign-off asked of one fails, saying why; and the plan check refuses such a step or sign-off pinned to one, naming the step and folder its results come from and why that is a work repository, and a squad step once none of its online members that can run it is on a managed machine. On a managed member they pass, as do the same steps after a personal repository's step (issue #2311).",
+      "tests": [
+        "lib::plan::managed::plan_check_refuses_work_results_pinned_to_personal_member",
+        "agents::work_results_not_sent_to_personal_member"
+      ]
+    },
+    {
+      "id": "WORK-STAYS-MANAGED-2311-8",
+      "area": "pull requests",
+      "claim": "A work repository's pull request is reviewed and approved by peers on company-managed machines only: the boss asks no peer whose machine is personal or not known to be managed to review or approve it, though it offers that for the repository, whether it would have picked it by itself or `reviewers=` names it; it asks a managed one instead, if one offers, and the step's card names each peer left out and why (\"belton-devbox-ai skipped: a personal machine; work repositories stay on managed machines\"). A personal repository's pull request goes to such peers as before (issue #2311).",
+      "tests": [
+        "lib::plan::peer_reviews::a_personal_member_offering_reviews_of_a_work_repository_isnt_asked",
+        "lib::plan::peer_approvals::a_personal_member_approving_a_work_repository_isnt_asked",
+        "ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state",
+        "ui::the_pull_request_card_says_who_approves_what_and_the_state"
+      ]
+    },
+    {
+      "id": "WORK-STAYS-MANAGED-2311-9",
+      "area": "tasks",
+      "claim": "A task sent by hand in a work repository's folder never runs on a member whose machine is personal or not known to be managed: the boss refuses it for such a member before sending it, saying why and what to do, when it is sent to a named peer (the web UI, another agent's delegation over MCP or A2A, the terminal's `/delegate @peer`), and sends one to the first peer that serves (the web UI's auto, a delegation naming no peer, `/delegate` alone) only to a member on a managed machine. A member whose machine isn't managed refuses a task in a folder holding a work repository's clone itself, before its model runs, whatever sent it, saying which repository, why it is a work one and what its machine is. Tasks in its data folder, and on a managed member, go as before (issue #2311).",
+      "tests": [
+        "agents::hand_task_in_work_folder_not_sent_to_personal_member"
+      ]
+    }
+  ]
+}

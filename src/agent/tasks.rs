@@ -26,6 +26,41 @@ use crate::shares::{DATA_SHARE, Share, effective_access};
 use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
 
 impl Inner {
+    /// Why no task runs in `share` here (#2311), if none does: it holds the clone of a work
+    /// repository (by its host, or this agent's owner's work accounts), and this machine isn't
+    /// company-managed, as this agent tells its bosses. Says which, why, and what to do.
+    fn work_folder_refusal(&self, share: &Share) -> Option<String> {
+        let management = self.device.management();
+        let machine = crate::work_guard::not_managed(management)?;
+        let repos = self.linked_repos();
+        let repo = repos
+            .iter()
+            .find(|r| r.name == share.name && r.path == share.path)?;
+        let reason = self
+            .key_profile
+            .as_ref()
+            .map(crate::work_guard::WorkAccounts::or_strict)
+            .unwrap_or_default()
+            .reason(&repo.host, &repo.slug)?;
+        let fix = match management {
+            crate::device::Management::Unknown => {
+                "; if it is company-managed, run `proofkin agent device managed` there and start \
+                 its agent again"
+            }
+            _ => "",
+        };
+        Some(format!(
+            "folder '{}' on {} holds {}/{}, a work repository ({reason}), and {} is {machine}: \
+             {}{fix}",
+            share.name,
+            self.name,
+            repo.host,
+            repo.slug,
+            self.name,
+            crate::work_guard::WORK_REPOS_STAY
+        ))
+    }
+
     /// Checks the allowlist permission, the shared folder, the hourly quota and the caps on
     /// its owner's accounts for a task from `id`; returns where and with what access it may
     /// run, watches unusual delegation and counts the task in `run` toward `id`'s usage.
@@ -71,6 +106,12 @@ impl Inner {
                     self.name
                 )
             })?;
+        // A work repository's folder works only on a company-managed machine, as this agent
+        // tells its bosses its machine is (#2311): one cloned before that rule, or shared by
+        // hand, takes no task here, whatever sent it.
+        if let Some(why) = self.work_folder_refusal(&share) {
+            bail!("{why}");
+        }
         let mut access = effective_access(grant, share.max_access);
         let own = self.own();
         // The allowlist the one rule of the owner's own reads, with the marks saved now.

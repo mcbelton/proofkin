@@ -577,7 +577,8 @@ struct Linked {
     reading: bool,
     /// The owner's own peers that have it, each with its folder there.
     peers: Vec<(String, String)>,
-    /// Why each other peer doesn't, a line each.
+    /// Why each other member doesn't, a line each: also, for a work repository, why the members
+    /// whose machines aren't company-managed are left out (see [`Connector::managed_only`]).
     notes: Vec<String>,
 }
 
@@ -903,10 +904,25 @@ impl<'a> Connector<'a> {
     }
 
     /// Who of `request` has `repo`: each digital worker's clone (an error if one hasn't cloned
-    /// it), and each of the owner's own peers that has it, with why each other one doesn't.
-    /// When only peers work on it, the stages read the owner's reading copy.
+    /// it), and each of the owner's own peers that has it, with why each other one doesn't. As
+    /// the clone stage does, a work repository leaves out each member whose machine isn't
+    /// company-managed, naming it and why, and is refused when that leaves none (#2311). When
+    /// only peers work on it, the stages read the owner's reading copy.
     async fn linked(&self, repo: &RepoRef, request: &Request) -> Result<Linked> {
         let Team { workers, peers, .. } = self.team(request)?;
+        let mut notes = Vec::new();
+        let (workers, peers) =
+            match crate::work_guard::WorkAccounts::of(self.owner)?.reason_of(repo) {
+                Some(reason) => {
+                    let (workers, peers) =
+                        self.managed_only(repo, &reason, workers, peers, &mut notes)?;
+                    if workers.is_empty() && peers.is_empty() {
+                        bail!("{}", notes.join("; "));
+                    }
+                    (workers, peers)
+                }
+                None => (workers, peers),
+            };
         let mut clones = workers
             .into_iter()
             .map(|worker| {
@@ -919,7 +935,7 @@ impl<'a> Connector<'a> {
                 Ok((worker, clone))
             })
             .collect::<Result<Vec<_>>>()?;
-        let (mut has, mut notes) = (Vec::new(), Vec::new());
+        let mut has = Vec::new();
         for peer in peers {
             let asked = self
                 .ask_member(&peer, MemberAsk::Has { repo: repo.clone() })
@@ -958,10 +974,16 @@ impl<'a> Connector<'a> {
 
     /// The owner's own copy of `repo`, which the stages after the clone read when only the
     /// owner's own peers work on it, as their clones are on other machines: cloned the first
-    /// time with the repository's account into the owner's profile, and shared with no one. As
-    /// no member works in it or gets it, a work repository's is cloned on the owner's machine
-    /// whether it is managed or not (#2311).
+    /// time with the repository's account into the owner's profile, and shared with no one. A
+    /// work repository's is read only on a company-managed machine, as every clone of it is
+    /// (#2311): elsewhere it is refused, saying why, and nothing is cloned.
     async fn reading_copy(&self, repo: &RepoRef, request: &Request) -> Result<(Profile, Repo)> {
+        crate::work_guard::check_clone(self.owner, repo, false).with_context(|| {
+            format!(
+                "the stages after the clone read {repo} from a copy on this machine, as only \
+                 your peers have it"
+            )
+        })?;
         let reading = Profile::open_in(&self.owner.dir.join(READING_DIR), READING_PROFILE)?;
         if let Some(clone) = linked_on(&reading, repo)? {
             return Ok((reading, clone));
@@ -3010,6 +3032,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
         owner.save().unwrap();
+        // A work repository: its digital worker is on this machine, which is company-managed
+        // (#2311).
+        owner
+            .set_device(Some(crate::device::Management::Managed))
+            .unwrap();
         let worker = owner.create_digital_worker("builder", None).unwrap();
         let az_dir = tmp.path().join("az");
         let az = fake_az(&az_dir);
@@ -3200,6 +3227,11 @@ mod tests {
     ) -> (Profile, Cli, std::path::PathBuf) {
         let owner = Profile::open_in(&tmp.join("profiles"), "boss").unwrap();
         owner.save().unwrap();
+        // A work repository: its digital worker is on this machine, which is company-managed
+        // (#2311).
+        owner
+            .set_device(Some(crate::device::Management::Managed))
+            .unwrap();
         let worker = owner.create_digital_worker("builder", None).unwrap();
         let clone = tmp.join("clone");
         std::fs::create_dir_all(&clone).unwrap();

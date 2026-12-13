@@ -230,11 +230,37 @@ pub(super) struct Asking {
     ask: Box<ApproveAsk>,
 }
 
-/// What choosing found on a head: the peer to ask, or why none is asked yet.
+/// What choosing found on a head: the peer to ask, or why none is asked yet, and the peers it
+/// leaves out, with why (#2311).
 pub(super) struct Chosen {
     head: String,
     asking: Option<Asking>,
     why: Option<String>,
+    skipped: Vec<(ApproverCandidate, String)>,
+}
+
+/// The approvers among `offering` that a pull request may ask, and each `kept_off` leaves out,
+/// with why (#2311, see [`super::managed::reviewer_refusal`]).
+#[allow(clippy::type_complexity)]
+pub(super) fn approvers_around(
+    offering: Vec<(EndpointId, ApproverCandidate)>,
+    kept_off: impl Fn(&EndpointId) -> Option<String>,
+) -> (
+    Vec<(EndpointId, ApproverCandidate)>,
+    Vec<(ApproverCandidate, String)>,
+) {
+    let mut skipped = Vec::new();
+    let kept = offering
+        .into_iter()
+        .filter_map(|(id, candidate)| match kept_off(&id) {
+            Some(why) => {
+                skipped.push((candidate, why));
+                None
+            }
+            None => Some((id, candidate)),
+        })
+        .collect();
+    (kept, skipped)
 }
 
 /// A finished job of [`PeerApprovals`].
@@ -386,9 +412,31 @@ impl PeerApprovals {
             Job::Chose { step, chose } => {
                 let followed = self.steps.get_mut(&step)?;
                 match chose {
-                    Ok(Chosen { head, asking, why }) => {
+                    Ok(Chosen {
+                        head,
+                        asking,
+                        why,
+                        skipped,
+                    }) => {
                         if followed.track.at_head(&head) {
                             followed.lines.clear();
+                        }
+                        // The card names each peer left out, and why (#2311).
+                        for (candidate, why) in skipped {
+                            followed.lines.retain(|line| {
+                                line.peer != candidate.name
+                                    || line.state != PeerApprovalState::Skipped
+                            });
+                            followed.lines.push(PeerApprovalLine {
+                                what: "approvals".into(),
+                                peer: candidate.name,
+                                mode: candidate.mode,
+                                state: PeerApprovalState::Skipped,
+                                since_ms: now_ms(),
+                                reason: Some(why),
+                                url: None,
+                                comment_only: candidate.comment_only,
+                            });
                         }
                         match asking {
                             Some(asking) => {
@@ -612,6 +660,13 @@ impl ChooseJob {
                 Some((id, candidate))
             })
             .collect();
+        // A work repository's pull request goes to no peer whose machine isn't company-managed
+        // (#2311): those are left out, each with why.
+        let work = crate::work_guard::WorkAccounts::or_strict(&self.profile);
+        let trust = self.agent.trusted();
+        let (offering, skipped) = approvers_around(offering, |id| {
+            super::managed::reviewer_refusal(&work, &trust, &self.host, &self.slug, id)
+        });
         let candidates: Vec<ApproverCandidate> = offering.iter().map(|(_, c)| c.clone()).collect();
         // GitHub counts no approval by the author or the last pusher, nor a second one.
         let mut excluded: Vec<String> = [
@@ -640,6 +695,7 @@ impl ChooseJob {
                     head,
                     asking: None,
                     why: Some(why),
+                    skipped,
                 });
             }
             Choice::Nobody => {
@@ -647,6 +703,7 @@ impl ChooseJob {
                     head,
                     asking: None,
                     why: None,
+                    skipped,
                 });
             }
         };
@@ -690,6 +747,7 @@ impl ChooseJob {
                 ask: Box::new(ask),
             }),
             why: None,
+            skipped,
         })
     }
 }
@@ -721,6 +779,62 @@ mod tests {
             }],
             ..Approvals::default()
         }
+    }
+
+    /// A member that approves a work repository's pull requests isn't asked while its machine
+    /// isn't company-managed, as its hello told (#2311), though it owns the code and comes first:
+    /// the managed one is asked, and the card names the one left out, and why. Without a managed
+    /// one, no peer is asked. A personal repository's pull request asks it as before.
+    #[test]
+    fn a_personal_member_approving_a_work_repository_isnt_asked() {
+        use crate::device::Management;
+        let (trust, ids) = crate::plan::testing::told_machines(&[
+            ("ada", Management::Personal),
+            ("bob", Management::Managed),
+        ]);
+        let offering = vec![
+            (ids[0], candidate("ada", "ada-gh", ApproveMode::Auto)),
+            (ids[1], candidate("bob", "bob-gh", ApproveMode::Auto)),
+        ];
+        let work = crate::work_guard::WorkAccounts::default();
+        let asked = |host: &str, offering: Vec<(EndpointId, ApproverCandidate)>| {
+            let (kept, skipped) = approvers_around(offering, |id| {
+                crate::plan::managed::reviewer_refusal(&work, &trust, host, "acme/app", id)
+            });
+            let peers: Vec<ApproverCandidate> = kept.into_iter().map(|(_, c)| c).collect();
+            let needs = needs_of(&lacking(), &[], &BTreeMap::new());
+            let asked = match next_choice(
+                &Ok(String::new()),
+                &needs,
+                &peers,
+                Approvers::Auto,
+                &[],
+                &[],
+                &[],
+            ) {
+                Choice::Ask { candidate, .. } => Some(candidate.name),
+                _ => None,
+            };
+            let skipped: Vec<(String, String)> =
+                skipped.into_iter().map(|(c, why)| (c.name, why)).collect();
+            (asked, skipped)
+        };
+        let ada = vec![(
+            "ada".to_owned(),
+            "a personal machine; work repositories stay on managed machines".to_owned(),
+        )];
+        assert_eq!(
+            asked("contoso.ghe.com", offering.clone()),
+            (Some("bob".to_owned()), ada.clone())
+        );
+        assert_eq!(
+            asked("contoso.ghe.com", offering[..1].to_vec()),
+            (None, ada)
+        );
+        assert_eq!(
+            asked("github.com", offering),
+            (Some("ada".to_owned()), Vec::new())
+        );
     }
 
     #[test]

@@ -639,6 +639,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
         owner.save().unwrap();
+        // A work repository: the stages after the clone read the owner's own copy, on this
+        // machine, which is company-managed (#2311).
+        owner.set_device(Some(Management::Managed)).unwrap();
         let owner_id = iroh::SecretKey::generate().public();
         let repo_dir = tmp.path().join("origin");
         std::fs::create_dir_all(&repo_dir).unwrap();
@@ -1037,7 +1040,11 @@ mod tests {
     /// digital worker on this machine, which its owner set as personal, a peer whose hello told
     /// it is personal, and one whose hello told nothing of its machine, with what to run there.
     /// Only the managed peer is asked, and clones it. A squad of none but such members is
-    /// refused, naming each.
+    /// refused, naming each. The stages after the clone leave the same members out and don't
+    /// ask them: on this machine, not managed, they don't get the owner's own copy either, and
+    /// say why; once it is managed, they read that copy and save the checks on the managed peer
+    /// alone, naming the members left out, among them the digital worker its own setting makes
+    /// personal.
     #[tokio::test]
     async fn repo_connect_leaves_out_personal_member() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1185,6 +1192,76 @@ mod tests {
                 personal("belton-devbox-ai")
             ]
             .join("; ")
+        );
+
+        // The stages after the clone leave the same members out, and don't ask them. With only
+        // devbox2 left, they would read the owner's own copy on this machine, which isn't
+        // managed: refused too, saying why, and nothing is cloned here.
+        fake.asked.lock().unwrap().clear();
+        let refused = connector
+            .find(Stage::Checks, &squad("build"), None, "boss", &quiet())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{refused:#}"),
+            "the stages after the clone read dev.azure.com/acme/app/app from a copy on this \
+             machine, as only your peers have it: dev.azure.com/acme/app/app is a work \
+             repository (it is on Azure Repos), and this is a personal machine: work \
+             repositories stay on managed machines."
+        );
+        assert!(!owner.dir.join(crate::repo_connect::READING_DIR).exists());
+        assert_eq!(*fake.asked.lock().unwrap(), ["devbox2 has"]);
+        let refused = connector
+            .find(Stage::Checks, &squad("home"), None, "boss", &quiet())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with(work),
+            "a squad of none but such members: {refused:#}"
+        );
+
+        // On a managed machine, its digital worker set personal on its own: the stages read the
+        // owner's own copy, name the members left out, and save the checks on devbox2 alone.
+        owner.set_device(Some(Management::Managed)).unwrap();
+        builder.set_device(Some(Management::Personal)).unwrap();
+        fake.asked.lock().unwrap().clear();
+        let found = connector
+            .find(Stage::Checks, &squad("build"), None, "boss", &quiet())
+            .await
+            .unwrap();
+        for line in [
+            work.to_owned(),
+            personal("builder"),
+            personal("belton-devbox-ai"),
+            unknown.to_owned(),
+        ] {
+            assert!(has_line(&found.lines, &line), "{:?}", found.lines);
+        }
+        assert_eq!(
+            found.ask.as_deref(),
+            Some("Save the checks you keep on folder app of devbox2?")
+        );
+        let kept = BTreeMap::from([("test".to_owned(), "npm test".to_owned())]);
+        let answer = Answer {
+            checks: Some(kept.clone()),
+            ..Answer::default()
+        };
+        let done = connector
+            .apply(Stage::Checks, &squad("build"), &answer)
+            .await
+            .unwrap();
+        for line in [
+            "devbox2: folder app has the checks test".to_owned(),
+            personal("builder"),
+        ] {
+            assert!(has_line(&done.lines, &line), "{:?}", done.lines);
+        }
+        assert_eq!(devbox2.shares().unwrap().get("app").unwrap().checks, kept);
+        assert!(builder.shares().unwrap().get("app").is_none());
+        let asked = fake.asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().all(|ask| ask.starts_with("devbox2 ")),
+            "the members left out aren't asked: {asked:?}"
         );
     }
 

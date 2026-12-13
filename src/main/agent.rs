@@ -1637,7 +1637,9 @@ fn parse_task(rest: &str) -> Result<(LlmTask, Option<String>)> {
 
 /// The peer `/delegate` gives `task` to: the named one, the least busy member that can
 /// run it of a squad named `#squad` (and the squad's name), or the first that serves
-/// its provider.
+/// its provider. A work repository's folder goes only to a member on a company-managed
+/// machine (#2311): a named one that isn't is refused, saying why, and the first that serves
+/// is one that is.
 fn pick_peer(
     agent: &Agent,
     squads: &SquadStore,
@@ -1648,6 +1650,9 @@ fn pick_peer(
         let choice = proofkin::plan::squad_choice(agent, squads, squad, task, &Default::default())?;
         return Ok((task.clone(), choice, Some(squad.to_owned())));
     }
+    let refused = |peer: &proofkin::PeerInfo| {
+        proofkin::plan::hand_refusal(agent, task.share.as_deref(), peer)
+    };
     let peer = match name {
         Some(name) => agent
             .peers()
@@ -1658,12 +1663,28 @@ fn pick_peer(
                     .local_peer_pause(&name)
                     .map_or_else(|| anyhow!("no peer named {name}"), anyhow::Error::from)
             })?,
-        None => agent
-            .find_peer(task.provider)
-            .ok_or_else(|| anyhow!("no peer serves {}", task.provider))?,
+        None => {
+            let serving: Vec<proofkin::PeerInfo> = agent
+                .peers()
+                .into_iter()
+                .filter(|p| p.capabilities.contains(&task.provider))
+                .collect();
+            serving
+                .iter()
+                .filter(|p| refused(p).is_none())
+                .min_by_key(|p| p.pause().is_some())
+                .cloned()
+                .ok_or_else(|| match serving.first().and_then(refused) {
+                    Some(why) => anyhow!("{why}"),
+                    None => anyhow!("no peer serves {}", task.provider),
+                })?
+        }
     };
     if let Some(pause) = peer.pause() {
         return Err(pause.into());
+    }
+    if let Some(why) = refused(&peer) {
+        bail!("{why}");
     }
     let choice = Choice {
         peer,

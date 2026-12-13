@@ -237,6 +237,8 @@ function peerReviewNode(r) {
     copilot_requested: `${r.peer} asked GitHub's Copilot code review${again}`,
     refused: `${r.peer} didn't review: ${r.error ?? "it doesn't review this repository for this agent"}`,
     failed: `${r.peer} couldn't review${how}: ${r.error ?? "no reason given"}`,
+    // The boss didn't ask it (#2311): "belton-devbox-ai skipped: a personal machine; …".
+    skipped: `${r.peer} skipped: ${r.error ?? "not asked"}`,
   }[r.state] ?? `${r.peer}: ${r.state}`;
   const problem = r.state === "refused" || r.state === "failed";
   // Its link: the review, or the pull request GitHub's Copilot reviews.
@@ -252,6 +254,11 @@ function peerReviewNode(r) {
  * approves automatically: reviewing, 2 min", then how it ended, with a link to its approval.
  * A comment-only peer's decision is a comment, which approves nothing (#1209). */
 function peerApprovalNode(a) {
+  // The boss doesn't ask it (#2311): "belton-devbox-ai skipped: a personal machine; …".
+  if (a.state === "skipped") {
+    return el("p", { class: "task-progress peer-approval skipped", title: `Since ${stamp(a.since_ms)}` },
+      `${a.peer} skipped: ${a.reason ?? "not asked"}`);
+  }
   const how = a.mode === "ask" ? "approves if its owner agrees"
     : a.comment_only ? "comments automatically (comment-only)" : "approves automatically";
   const what = a.what === "approvals" ? "an approval" : a.what === "last push" ? "the last push" : a.what;

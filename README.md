@@ -2012,9 +2012,11 @@ with no setting needed. [docs/work-repositories.md](docs/work-repositories.md) h
 rule; this is what to know and what to run.
 
 - **The agent finds out as it starts.** On Windows it reads `dsregcmd /status`: the machine is
-  managed when it is Entra joined, domain joined or enrolled in mobile device management (MDM),
-  and personal otherwise (Entra *registered* alone, a work account added to a personal machine,
-  isn't managed). On macOS it reads `profiles status -type enrollment`: managed when it is
+  managed when it is Entra joined, domain joined or enrolled in mobile device management (MDM,
+  as the MDM enrollments Windows keeps list it), and personal when it is none of those. One only
+  Entra *registered* (a work account added to it) and not enrolled is unknown, as `dsregcmd`
+  names the tenant's MDM whether it enrolled the machine or not. On macOS it reads `profiles
+  status -type enrollment`: managed when it is
   enrolled in MDM. Elsewhere, or when the command fails or says nothing it can read, the machine
   is **unknown**, which counts as not managed for work that stays on managed machines. So a
   Linux machine, even a company's, is unknown until its owner says what it is.
@@ -2043,7 +2045,10 @@ rule; this is what to know and what to run.
   is never cloned on a personal or unknown member, `proofkin repo connect <url> --squad S` leaves
   such members out, naming each and why, squad placement skips them (for plan steps and for
   tasks you send to a squad), and the plan check refuses a step pinned to one
-  ([Squads and plans](#squads-and-plans), [Connect a repository](#connect-a-repository)). Work
+  ([Squads and plans](#squads-and-plans), [Connect a repository](#connect-a-repository)). So do
+  the steps and sign-offs given its steps' results, its pull requests' peer reviews and
+  approvals, and tasks you send by hand, which a member that isn't managed also refuses itself
+  ([more](docs/work-repositories.md#what-stays-on-managed-members)). Work
   IQ and other Microsoft 365 content never go to one either, with a grant or without: a member
   on such a machine serves its own Work IQ (`mcp=workiq`) to no peer's task
   ([more](docs/work-repositories.md#microsoft-365-content)).

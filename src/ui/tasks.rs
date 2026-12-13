@@ -385,15 +385,27 @@ pub(super) fn start_task_with(
                         .takes_images(p.id, task.provider, task.model.as_deref())
                         .is_ok()
             };
-            let peer = s
+            let serving: Vec<PeerInfo> = s
                 .agent
                 .peers()
                 .into_iter()
                 .filter(|p| p.capabilities.contains(&body.provider))
-                .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
-                .ok_or_else(|| {
-                    bad_request(format!("no connected peer serves {}", body.provider))
-                })?;
+                .collect();
+            // A work repository's folder goes only to a member on a company-managed machine
+            // (#2311): the others are left out, and why is said when none is left.
+            let refused =
+                |p: &PeerInfo| crate::plan::hand_refusal(&s.agent, task.share.as_deref(), p);
+            let peer =
+                serving
+                    .iter()
+                    .filter(|p| refused(p).is_none())
+                    .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
+                    .cloned()
+                    .ok_or_else(|| {
+                        bad_request(serving.first().and_then(refused).unwrap_or_else(|| {
+                            format!("no connected peer serves {}", body.provider)
+                        }))
+                    })?;
             if let Some(pause) = peer.pause() {
                 return Err(bad_request(pause.to_string()));
             }
@@ -430,6 +442,11 @@ pub(super) fn start_task_with(
             };
             if let Some(pause) = peer.pause() {
                 return Err(bad_request(pause.to_string()));
+            }
+            // A work repository's folder goes only to a member on a company-managed machine
+            // (#2311), also when sent to it by hand.
+            if let Some(why) = crate::plan::hand_refusal(&s.agent, task.share.as_deref(), &peer) {
+                return Err(bad_request(why));
             }
             if chat {
                 if !s.agent.chat_context_peers().contains(&peer.id) {

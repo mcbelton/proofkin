@@ -1068,12 +1068,21 @@ pub(crate) async fn run_plan_reporting(
         // pull request step and commits that work without its model.
         let remaking = route.is_some_and(|route| route.remake);
         // What it would be sent holds Microsoft 365 content (#2311): only a managed machine
-        // gets it, as the work it continues from goes with its labels.
+        // gets it, as the work it continues from goes with its labels. So do the results of a
+        // step in a work repository's folder.
         let kept_labels = route
             .and_then(|route| route.kept.as_ref())
             .map(|kept| kept.labels.clone())
             .unwrap_or_default();
-        let m365 = sent_labels(ctx, plan, states, step, &kept_labels).is_some();
+        let carries = super::managed::Carries {
+            m365: sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
+            work: super::managed::work_before(
+                plan,
+                step,
+                &agent.peers(),
+                &fresh_recipients(agent, ctx),
+            ),
+        };
         let squads = live.now();
         let pr_routes = PullRequestRoutes::new(plan, &squads);
         pick_peer(
@@ -1088,7 +1097,7 @@ pub(crate) async fn run_plan_reporting(
             branch_holder(&pr_routes, pull, step, states),
             pr_branch(plan, pull, step, states),
             true,
-            m365,
+            &carries,
             |peer| {
                 let refusal = if let Some(pull) = pull {
                     (!pull.accepts_peer(step, peer)).then(|| {
@@ -1799,16 +1808,26 @@ pub(crate) async fn run_plan_reporting(
                             let refused = approver.and_then(|id| {
                                 m365_refusal(agent, ctx, plan, &states, step, &[], &name, &id)
                                     .or_else(|| {
-                                        // What it shows holds Microsoft 365 content, which stays
-                                        // on managed machines (#2311).
-                                        sent_labels(ctx, plan, &states, step, &[])?;
-                                        let machine = crate::work_guard::not_managed(
-                                            agent.trusted().management_by_id(&id),
-                                        )?;
-                                        Some(format!(
-                                            "{name} is {machine}; {}",
-                                            crate::work_guard::M365_STAYS
-                                        ))
+                                        // What it shows holds Microsoft 365 content, or the
+                                        // results of a step in a work repository's folder,
+                                        // which stay on managed machines (#2311).
+                                        let recipients = fresh_recipients(agent, ctx);
+                                        let carries = super::managed::Carries {
+                                            m365: sent_labels(ctx, plan, &states, step, &[])
+                                                .is_some(),
+                                            work: super::managed::work_before(
+                                                plan,
+                                                step,
+                                                &agent.peers(),
+                                                &recipients,
+                                            ),
+                                        };
+                                        super::managed::sign_off_refusal(
+                                            &name,
+                                            &id,
+                                            &recipients,
+                                            &carries,
+                                        )
                                     })
                             });
                             if let Some(why) = refused {

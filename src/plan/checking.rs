@@ -1030,12 +1030,16 @@ pub fn preflight(
             }
         }
         // Work stays on company-managed machines (#2311): never pinned to a member whose
-        // machine isn't, for Microsoft 365 content or a work repository's folder there, with a
-        // fallback squad or not.
-        let m365 = step.m365.is_some() || via_workiq;
+        // machine isn't, for Microsoft 365 content, a work repository's folder there or the
+        // results of a step in one, with a fallback squad or not.
+        let carries = super::managed::Carries {
+            m365: step.m365.is_some() || via_workiq,
+            work: super::managed::work_before(plan, step, peers, recipients),
+        };
         if matches!(step.target, Target::Peer(_)) {
             for peer in &candidates {
-                if let Some(why) = super::managed::pinned_refusal(step, peer, recipients, m365) {
+                if let Some(why) = super::managed::pinned_refusal(step, peer, recipients, &carries)
+                {
                     report(Some(step), true, why);
                 }
             }
@@ -1079,7 +1083,7 @@ pub fn preflight(
             let kept: Vec<String> = able
                 .iter()
                 .filter_map(|peer| {
-                    let why = super::managed::refusal(step, peer, recipients, m365)?;
+                    let why = super::managed::refusal(step, peer, recipients, &carries)?;
                     Some(format!("{} skipped: {why}", peer.name))
                 })
                 .collect();

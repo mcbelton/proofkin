@@ -118,6 +118,7 @@ pub use controls::{
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
+pub use managed::hand_refusal;
 pub(crate) use parsing::parse_timeout;
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};

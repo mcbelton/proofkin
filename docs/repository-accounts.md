@@ -62,7 +62,8 @@ as they are. On github.com you say which of your accounts is your company's:
 login the command lists the marked ones, and `proofkin github status` tags them *work account*).
 A repository reached with a marked account, the one it was connected to or, connected to none,
 the profile's own GitHub account on its host, is a work repository. One connected with a token
-names no account to mark, so it is personal unless it is on one of those hosts. The marks are
+names no account, and the token may be a marked account's, so it is a work repository as soon as
+an account on its host is marked as work (connect it with gh auth for its account to decide). The marks are
 kept in the profile (`profile.json`), not in `repo-accounts.json`, and a digital worker goes by
 its owner's.
 

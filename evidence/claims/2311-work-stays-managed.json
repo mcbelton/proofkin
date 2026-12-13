@@ -3,7 +3,7 @@
     {
       "id": "WORK-STAYS-MANAGED-2311-1",
       "area": "repository accounts",
-      "claim": "A repository is a work repository when it is connected with a work account: it is on a GitHub host other than github.com (GitHub Enterprise, such as a GHE.com host), on Azure Repos (dev.azure.com or an organization's visualstudio.com), or reached with a GitHub account its owner marks as a work account with `proofkin github work LOGIN [--host H] [--off] --profile P`: the account it is connected to or, connected to none, the profile's own GitHub account. A digital worker goes by its owner's marks, Azure Repos has no account to mark, and every other repository is personal, also once its account is unmarked. When what the owner keeps of the accounts can't be read, every repository counts as a work one (issue #2311).",
+      "claim": "A repository is a work repository when it is connected with a work account: it is on a GitHub host other than github.com (GitHub Enterprise, such as a GHE.com host), on Azure Repos (dev.azure.com or an organization's visualstudio.com), or reached with a GitHub account its owner marks as a work account with `proofkin github work LOGIN [--host H] [--off] --profile P`: the account it is connected to or, connected to none, the profile's own GitHub account. One connected with a token, which names no account, is a work repository as soon as an account on its host is marked as work, so the guard fails closed. A digital worker goes by its owner's marks, Azure Repos has no account to mark, and every other repository is personal, also once its account is unmarked. When what the owner keeps of the accounts can't be read, every repository counts as a work one (issue #2311).",
       "tests": [
         "lib::work_guard::work_repo_from_ghe_host",
         "lib::work_guard::work_repo_from_azure_repos",
@@ -13,16 +13,17 @@
     {
       "id": "WORK-STAYS-MANAGED-2311-2",
       "area": "repos",
-      "claim": "A work repository's folder is never cloned on a machine that is personal or not known to be managed, whatever asks for it: the owner's agent asking a member whether it could clone it or to clone it (Connect a repository), also when only the owner's agent knows it is one; a link of it on the machine itself (`proofkin repo link`, `proofkin start`, a digital worker's clone, a new repository); a new repository a peer asks it to link; and `proofkin join`, whose invite says which repositories the boss's accounts make work ones, as the joining profile marks no account of its own. Each refusal names the repository, why it is a work repository and what the machine is, and on a machine not known to be managed the command that says it is managed; nothing is cloned or shared. A managed machine clones it, and a personal one keeps cloning personal repositories with no setting needed (issue #2311).",
+      "claim": "A work repository's folder is never cloned on a machine that is personal or not known to be managed, whatever asks for it: the owner's agent asking a member whether it could clone it or to clone it (Connect a repository), also when only the owner's agent knows it is one; a link of it on the machine itself (`proofkin repo link`, `proofkin start`, a digital worker's clone, a new repository); Connect's own reading copy on the owner's machine, which the stages after the clone read when only the owner's peers have it, those stages being refused, saying why; a new repository a peer asks it to link; and `proofkin join`, whose invite says which repositories the boss's accounts make work ones, as the joining profile marks no account of its own. Each refusal names the repository, why it is a work repository and what the machine is, and on a machine not known to be managed the command that says it is managed; nothing is cloned or shared. A managed machine clones it, and a personal one keeps cloning personal repositories with no setting needed (issue #2311).",
       "tests": [
         "lib::repo_connect::member::work_folder_not_cloned_on_personal_or_unknown_member",
+        "lib::repo_connect::member::repo_connect_leaves_out_personal_member",
         "lib::join::join_refuses_a_work_repo_only_its_inviter_marks"
       ]
     },
     {
       "id": "WORK-STAYS-MANAGED-2311-3",
       "area": "connect a repository",
-      "claim": "`proofkin repo connect URL --squad S` leaves each member whose machine isn't company-managed out of a work repository, naming it and why after a line saying why the repository is a work one: a digital worker by what its owner set of this machine, a peer by what its hello last told, and for one not known to be managed what to run there. The members left out are never asked, the managed ones clone it, and a squad of none but such members is refused, naming each (issue #2311).",
+      "claim": "`proofkin repo connect URL --squad S` leaves each member whose machine isn't company-managed out of a work repository, naming it and why after a line saying why the repository is a work one: a digital worker by what its owner set of this machine, or by its own setting, a peer by what its hello last told, and for one not known to be managed what to run there. The members left out are never asked, in the clone stage or the stages after it (checks, skill, CI, plan), which name them again and work with the managed members alone, the managed ones clone it, and a squad of none but such members is refused, naming each (issue #2311).",
       "tests": [
         "lib::repo_connect::member::repo_connect_leaves_out_personal_member"
       ]

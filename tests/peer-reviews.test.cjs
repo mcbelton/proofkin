@@ -121,6 +121,14 @@ function cardCases() {
   assert.equal(refused.textContent, "erin-agent didn't review: it doesn't review ada/app's pull requests for boss");
   for (const n of [failed, refused]) assert.ok(classes(n).includes("warn-text"));
 
+  // Not asked, as its machine isn't company-managed and the repository is a work one (#2311):
+  // why, as placement says it.
+  const [skipped] = lines(step([{ peer: "belton-devbox-ai", state: "skipped", engine: "", since_ms: NOW,
+    error: "a personal machine; work repositories stay on managed machines" }]));
+  assert.equal(skipped.textContent,
+    "belton-devbox-ai skipped: a personal machine; work repositories stay on managed machines");
+  assert.ok(!classes(skipped).includes("warn-text"), "a skip isn't a failure");
+
   // No reviews, or the step no longer runs: no line.
   assert.equal(lines(step(undefined)).length, 0);
   assert.equal(lines(step([])).length, 0);

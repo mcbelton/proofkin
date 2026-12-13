@@ -1,65 +1,113 @@
 //! Work stays on company-managed machines (#2311, see [`crate::work_guard`]): a step in a work
-//! repository's folder, or one that carries Microsoft 365 content (a `workiq=` step, one given
+//! repository's folder, one given the results of such a step (directly or through others, see
+//! [`work_before`]), or one that carries Microsoft 365 content (a `workiq=` step, one given
 //! the results of a `@workiq` step, or work holding Microsoft 365 labels), never goes to a member
 //! whose machine is personal or not known to be managed, by what its hello last told (see
-//! [`crate::trust::TrustStore::management_by_id`]). A squad step skips such members, and its card
-//! says why; one pinned to such a member fails, saying why, as the plan check refuses it (see
-//! [`super::preflight`]). Personal and open-source work goes to any member, as before.
+//! [`crate::trust::TrustStore::management_by_id`]); nor does a sign-off that shows such results.
+//! A squad step skips such members, and its card says why; one pinned to such a member fails,
+//! saying why, as the plan check refuses it (see [`super::preflight`]). Personal and open-source
+//! work goes to any member, as before.
 
 use anyhow::{Result, anyhow, bail};
+use iroh::EndpointId;
 
 use super::placement::{Choice, PausedSquad, pause_wait, waits_for_member};
-use super::{Recipients, SquadStore, Step, Target};
+use super::{Plan, Recipients, SquadStore, Step, Target, ancestors};
 use crate::agent::PeerInfo;
 use crate::device::Management;
-use crate::work_guard::{M365_STAYS, WORK_REPOS_STAY, not_managed};
+use crate::work_guard::{M365_STAYS, WORK_REPOS_STAY, WorkReason, not_managed};
 
-/// Why `step` doesn't go to `peer`, if it doesn't: `peer`'s machine isn't company-managed, and
-/// the step carries Microsoft 365 content (`m365`), or its folder there is a work repository's,
-/// as `recipients` tell. "a personal machine; work repositories stay on managed machines".
-pub(super) fn refusal(
+/// What a step carries that stays on company-managed machines, beside its own folder (#2311).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Carries {
+    /// Microsoft 365 content.
+    pub m365: bool,
+    /// The results of a step in a work repository's folder, in words (see [`work_before`]).
+    pub work: Option<String>,
+}
+
+/// The step in a work repository's folder whose results `step` is given, if any, in words
+/// (#2311): one it waits for, directly or through others, whose folder is a work repository's
+/// on a member among `peers` that shares it, as `recipients` tell. "step 'build' in folder
+/// 'app', a work repository's (it is on GitHub Enterprise, contoso.ghe.com)".
+pub(super) fn work_before(
+    plan: &Plan,
     step: &Step,
-    peer: &PeerInfo,
+    peers: &[PeerInfo],
     recipients: &Recipients,
-    m365: bool,
 ) -> Option<String> {
-    let machine = not_managed(recipients.trust.management_by_id(&peer.id))?;
-    if m365 {
-        return Some(format!("{machine}; {M365_STAYS}"));
-    }
-    let folder = step.share.as_deref()?;
+    let earlier = ancestors(plan, &step.id);
+    plan.steps
+        .iter()
+        .filter(|before| earlier.contains(&before.id))
+        .find_map(|before| {
+            let folder = before.share.as_deref()?;
+            let reason = peers
+                .iter()
+                .find_map(|peer| work_folder(peer, folder, recipients))?;
+            Some(format!(
+                "step '{}' in folder '{folder}', a work repository's ({reason})",
+                before.id
+            ))
+        })
+}
+
+/// Why `peer`'s folder `folder` is a work repository's, if it is, as `recipients` tell.
+fn work_folder(peer: &PeerInfo, folder: &str, recipients: &Recipients) -> Option<WorkReason> {
     let (host, slug) = peer
         .shares
         .iter()
         .find(|s| s.name == folder)?
         .repo_parts()?;
-    recipients.work.reason(host, slug)?;
+    recipients.work.reason(host, slug)
+}
+
+/// Why `step` doesn't go to `peer`, if it doesn't: `peer`'s machine isn't company-managed, and
+/// the step carries Microsoft 365 content or the results of a step in a work repository's
+/// folder (`carries`), or its own folder there is a work repository's, as `recipients` tell.
+/// "a personal machine; work repositories stay on managed machines".
+pub(super) fn refusal(
+    step: &Step,
+    peer: &PeerInfo,
+    recipients: &Recipients,
+    carries: &Carries,
+) -> Option<String> {
+    let machine = not_managed(recipients.trust.management_by_id(&peer.id))?;
+    if carries.m365 {
+        return Some(format!("{machine}; {M365_STAYS}"));
+    }
+    let own = || work_folder(peer, step.share.as_deref()?, recipients);
+    if carries.work.is_none() && own().is_none() {
+        return None;
+    }
     Some(format!("{machine}; {WORK_REPOS_STAY}"))
 }
 
 /// Why the plan check refuses `step` pinned to `peer` (#2311), if it does: `peer`'s machine isn't
-/// company-managed, and the step carries Microsoft 365 content (`m365`), or its folder there is
-/// a work repository's, as `recipients` tell. Says which, why the repository is a work one, and
-/// what to do.
+/// company-managed, and the step carries Microsoft 365 content, its folder there is a work
+/// repository's, or it is given the results of a step in one (`carries`), as `recipients` tell.
+/// Says which, why the repository is a work one, and what to do.
 pub(super) fn pinned_refusal(
     step: &Step,
     peer: &PeerInfo,
     recipients: &Recipients,
-    m365: bool,
+    carries: &Carries,
 ) -> Option<String> {
     let management = recipients.trust.management_by_id(&peer.id);
     let machine = not_managed(management)?;
-    let what = if m365 {
-        format!("the step carries Microsoft 365 content: {M365_STAYS}")
-    } else {
-        let folder = step.share.as_deref()?;
-        let (host, slug) = peer
-            .shares
-            .iter()
-            .find(|s| s.name == folder)?
-            .repo_parts()?;
-        let reason = recipients.work.reason(host, slug)?;
-        format!("folder '{folder}' there is a work repository ({reason}): {WORK_REPOS_STAY}")
+    let own = step
+        .share
+        .as_deref()
+        .and_then(|folder| Some((folder, work_folder(peer, folder, recipients)?)));
+    let what = match (carries.m365, own, &carries.work) {
+        (true, ..) => format!("the step carries Microsoft 365 content: {M365_STAYS}"),
+        (false, Some((folder, reason)), _) => {
+            format!("folder '{folder}' there is a work repository ({reason}): {WORK_REPOS_STAY}")
+        }
+        (false, None, Some(work)) => {
+            format!("the step is given the results of {work}: {WORK_REPOS_STAY}")
+        }
+        (false, None, None) => return None,
     };
     let name = &peer.name;
     let fix = match management {
@@ -81,14 +129,14 @@ pub(super) struct KeptOff {
     pub why: String,
 }
 
-/// The connected peers among `peers` that `step` would go to but doesn't, by [`refusal`]: the
-/// peer it is pinned to, or the online members of its squad.
+/// The connected peers among `peers` that `step` would go to but doesn't, by [`refusal`] for
+/// what it carries (`carries`): the peer it is pinned to, or the online members of its squad.
 pub(super) fn kept_off(
     step: &Step,
     peers: &[PeerInfo],
     squads: &SquadStore,
     recipients: &Recipients,
-    m365: bool,
+    carries: &Carries,
 ) -> Vec<KeptOff> {
     let members: Vec<&PeerInfo> = match &step.target {
         Target::Peer(name) => peers.iter().filter(|p| &p.name == name).collect(),
@@ -100,10 +148,78 @@ pub(super) fn kept_off(
         .filter_map(|peer| {
             Some(KeptOff {
                 name: peer.name.clone(),
-                why: refusal(step, peer, recipients, m365)?,
+                why: refusal(step, peer, recipients, carries)?,
             })
         })
         .collect()
+}
+
+/// Why a sign-off fails when its approver is `name` (`id`) (#2311), if it does: what it shows
+/// carries Microsoft 365 content or the results of a step in a work repository's folder
+/// (`carries`), and `name`'s machine isn't company-managed, as `recipients` tell. "belton-devbox-ai
+/// is a personal machine; work repositories stay on managed machines".
+pub(super) fn sign_off_refusal(
+    name: &str,
+    id: &EndpointId,
+    recipients: &Recipients,
+    carries: &Carries,
+) -> Option<String> {
+    let machine = not_managed(recipients.trust.management_by_id(id))?;
+    let stays = match carries {
+        Carries { m365: true, .. } => M365_STAYS,
+        Carries { work: Some(_), .. } => WORK_REPOS_STAY,
+        _ => return None,
+    };
+    Some(format!("{name} is {machine}; {stays}"))
+}
+
+/// Why the boss asks the member `id` neither to review nor to approve a pull request of
+/// repository `slug` on `host` (#2311), if it doesn't: it is a work repository, as `work`
+/// tells, and the member's machine isn't company-managed, as `trust` tells. "a personal machine;
+/// work repositories stay on managed machines".
+pub(super) fn reviewer_refusal(
+    work: &crate::work_guard::WorkAccounts,
+    trust: &crate::trust::TrustStore,
+    host: &str,
+    slug: &str,
+    id: &EndpointId,
+) -> Option<String> {
+    let machine = not_managed(trust.management_by_id(id))?;
+    work.reason(host, slug)?;
+    Some(format!("{machine}; {WORK_REPOS_STAY}"))
+}
+
+/// Why a task sent by hand in folder `share` (none: the data folder) doesn't go to `peer`
+/// (#2311), if it doesn't: its folder there is a work repository's, by `agent`'s work accounts
+/// too, and `peer`'s machine isn't company-managed, as its hello last told `agent`. Says why,
+/// and what to do. A task nothing places (one sent to a named peer, the first that serves its
+/// provider, or another agent's delegation) is held to it as a squad's member is.
+pub fn hand_refusal(
+    agent: &crate::agent::Agent,
+    share: Option<&str>,
+    peer: &PeerInfo,
+) -> Option<String> {
+    let folder = share?;
+    let management = agent.trusted().management_by_id(&peer.id);
+    let machine = not_managed(management)?;
+    let (host, slug) = peer
+        .shares
+        .iter()
+        .find(|s| s.name == folder)?
+        .repo_parts()?;
+    let reason = agent.work_accounts().reason(host, slug)?;
+    let name = &peer.name;
+    let fix = match management {
+        Management::Unknown => format!(
+            ", or, if {name}'s machine is company-managed, run `proofkin agent device managed` \
+             there and start its agent again"
+        ),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{name} is {machine}, and folder '{folder}' there is a work repository ({reason}): \
+         {WORK_REPOS_STAY}. Send it to a member on a managed machine{fix}."
+    ))
 }
 
 /// Where `step` goes, with `choose` placing it among the peers it is given: never to one of
@@ -285,6 +401,63 @@ mod tests {
                  machines"
             ]
         );
+    }
+
+    /// The plan check refuses a step pinned to a member whose machine isn't company-managed when
+    /// it is given the results of a step in a work repository's folder (#2311), whatever its own
+    /// folder: a sign-off of them and a later step, each saying which step and why; and a later
+    /// squad step once none of its online members that can run it is on a managed machine.
+    /// Pinned to the managed member they pass, as does a squad step a managed member can take,
+    /// and the same steps after a personal repository's step.
+    #[test]
+    fn plan_check_refuses_work_results_pinned_to_personal_member() {
+        let members = members("contoso.ghe.com/acme/app");
+        let refused = |step: &str| {
+            format!(
+                "{step}: belton-devbox-ai is a personal machine, and the step is given the results \
+                 of step 'build' in folder 'app', a work repository's (it is on GitHub Enterprise, \
+                 contoso.ghe.com): work repositories stay on managed machines. Pin the step to a \
+                 member on a managed machine."
+            )
+        };
+        let build = "build #devs:app Build it\n";
+        for (later, step) in [
+            (
+                "ok after build approve @belton-devbox-ai Is it right?",
+                "ok",
+            ),
+            ("notes after build @belton-devbox-ai Summarize it", "notes"),
+            (
+                "post after build @belton-devbox-ai:blog Write a post on it",
+                "post",
+            ),
+        ] {
+            assert_eq!(members.errors(&format!("{build}{later}")), [refused(step)]);
+        }
+        assert_eq!(
+            members.errors(&format!("{build}notes after build #home Summarize it")),
+            [
+                "notes: no online member of #home that can run it is on a managed machine: \
+                 belton-devbox-ai skipped: a personal machine; work repositories stay on managed \
+                 machines"
+            ]
+        );
+        for later in [
+            "ok after build approve @devbox2 Is it right?",
+            "notes after build @devbox2 Summarize it",
+            "notes after build #devs Summarize it",
+        ] {
+            let passes = format!("{build}{later}");
+            assert_eq!(members.errors(&passes), Vec::<String>::new(), "{passes}");
+        }
+        let personal = "build #devs:blog Write it\n";
+        for later in [
+            "ok after build approve @belton-devbox-ai Is it right?",
+            "notes after build #home Summarize it",
+        ] {
+            let passes = format!("{personal}{later}");
+            assert_eq!(members.errors(&passes), Vec::<String>::new(), "{passes}");
+        }
     }
 
     /// The plan check refuses a step that carries Microsoft 365 content pinned to a member whose

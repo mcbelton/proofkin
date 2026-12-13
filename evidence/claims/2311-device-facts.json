@@ -3,10 +3,11 @@
     {
       "id": "DEVICE-FACTS-2311-1",
       "area": "agents",
-      "claim": "A member finds out whether its machine is company-managed from samples of what the machine says, without running anything in its tests: on Windows from `dsregcmd /status`, managed when it is Entra joined (AzureAdJoined), domain joined (DomainJoined) or enrolled in mobile device management (an MdmUrl, or a work account's WorkplaceMdmUrl), personal otherwise, also when it is only Entra registered (WorkplaceJoined); on macOS from `profiles status -type enrollment`, managed when MDM enrollment says Yes (user approved or not), personal when it says No. Elsewhere than Windows and macOS no command runs and it is unknown, as it is where the command's output says nothing it can read; an unknown machine tells its bosses nothing of it (issue #2311).",
+      "claim": "A member finds out whether its machine is company-managed from samples of what the machine says, without running anything in its tests: on Windows from `dsregcmd /status`, managed when it is Entra joined (AzureAdJoined) or domain joined (DomainJoined), and otherwise from the MDM enrollments Windows keeps (`reg query HKLM\\SOFTWARE\\Microsoft\\Enrollments /s`), managed when an MDM's server enrolled it (an enrollment naming its provider and discovery service, enrolled), personal when it is neither joined, Entra registered nor enrolled. One only Entra registered (WorkplaceJoined) is unknown, saying why, whatever MDM URL dsregcmd names, as a tenant's automatic enrollment names one on machines it didn't enroll, and the enrollments Windows makes for itself or an enrollment that didn't finish don't count. On macOS from `profiles status -type enrollment`, managed when MDM enrollment says Yes (user approved or not), personal when it says No. Elsewhere than Windows and macOS no command runs and it is unknown, as it is where the command's output says nothing it can read; an unknown machine tells its bosses nothing of it (issue #2311).",
       "tests": [
         "lib::device::dsregcmd_joined_is_managed",
         "lib::device::dsregcmd_mdm_enrolled_is_managed",
+        "lib::device::dsregcmd_registered_alone_is_unknown",
         "lib::device::dsregcmd_not_joined_is_personal",
         "lib::device::profiles_enrolled_is_managed",
         "lib::device::profiles_not_enrolled_is_personal",

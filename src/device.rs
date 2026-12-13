@@ -5,10 +5,13 @@
 //! neither, as an older peer's, leaves the member unknown and with no Dev Box.
 //!
 //! A machine is managed when it is Entra joined, domain joined or enrolled in mobile device
-//! management (MDM). The agent finds that out as it starts: on Windows from `dsregcmd /status`,
-//! on macOS from `profiles status -type enrollment`. Elsewhere, or when the command fails or
-//! says nothing this module can read, it is unknown. Entra registered alone (a work account
-//! added to a personal machine) isn't managed. Its owner's setting wins over what it finds out.
+//! management (MDM). The agent finds that out as it starts: on Windows from `dsregcmd /status`
+//! and, for a machine that isn't joined, the MDM enrollments Windows keeps; on macOS from
+//! `profiles status -type enrollment`. Elsewhere, or when the command fails or says nothing this
+//! module can read, it is unknown. A Windows machine that is only Entra registered (a work
+//! account added to it) is unknown too unless Windows lists an MDM enrollment of it: dsregcmd
+//! names the account's MDM whenever its tenant sets one up, enrolled or not. Its owner's setting
+//! wins over what it finds out.
 //!
 //! A Dev Box doesn't say on the machine which dev center, project and name its dev center knows
 //! it by, so only its owner's setting names it.
@@ -230,6 +233,12 @@ fn probe(os: &str) -> Option<(&'static str, &'static [&'static str])> {
     }
 }
 
+/// The command that lists the MDM enrollments Windows keeps (see [`mdm_enrolled`]).
+const ENROLLMENTS: (&str, &[&str]) = (
+    "reg",
+    &["query", r"HKLM\SOFTWARE\Microsoft\Enrollments", "/s"],
+);
+
 /// The command this machine's agent finds out with whether it is managed, as typed
 /// (`dsregcmd /status`): none where it can't.
 pub fn probe_command() -> Option<String> {
@@ -241,24 +250,41 @@ fn typed((program, args): (&str, &[&str])) -> String {
     format!("{program} {}", args.join(" "))
 }
 
-/// Whether a machine on `os` is managed, as `output` says, its probe's output: unknown
-/// elsewhere than Windows and macOS.
-fn judge(os: &str, output: &str) -> Management {
+/// Whether a machine on `os` is managed, as `output` says, its probe's output, with on Windows
+/// the MDM enrollments it keeps (`enrollments`, see [`from_windows`]): unknown elsewhere than
+/// Windows and macOS. Fails for a Windows machine that is only Entra registered, saying why.
+fn judge(os: &str, output: &str, enrollments: Option<&str>) -> Result<Management> {
     match os {
-        "windows" => from_dsregcmd(output),
-        "macos" => from_profiles(output),
-        _ => Management::Unknown,
+        "windows" => from_windows(output, enrollments),
+        "macos" => Ok(from_profiles(output)),
+        _ => Ok(Management::Unknown),
     }
 }
 
-/// Finds out whether this machine is company-managed, from `dsregcmd /status` on Windows and
+/// Finds out whether this machine is company-managed, from `dsregcmd /status` on Windows, with
+/// the MDM enrollments Windows keeps when it says the machine isn't joined, and from
 /// `profiles status -type enrollment` on macOS: unknown elsewhere, and when the command says
-/// nothing this can read. Fails when the command can't run, fails or takes over 10 seconds.
+/// nothing this can read. Fails when the command can't run, fails or takes over 10 seconds, and
+/// for a Windows machine that is only Entra registered, which tells nothing of it (see
+/// [`from_windows`]).
 pub async fn detect() -> Result<Management> {
     let os = std::env::consts::OS;
-    let Some((program, args)) = probe(os) else {
+    let Some(probe) = probe(os) else {
         return Ok(Management::Unknown);
     };
+    let output = run_probe(probe).await?;
+    // Only the MDM enrollments Windows keeps tell more of a machine that isn't joined. Without
+    // them it is judged by dsregcmd alone.
+    let enrollments = match os {
+        "windows" if joined(&output) != Dsreg::Joined => run_probe(ENROLLMENTS).await.ok(),
+        _ => None,
+    };
+    judge(os, &output, enrollments.as_deref())
+}
+
+/// What command `(program, args)` writes, once it succeeds within [`PROBE_WAIT`]: fails when
+/// it can't run, fails or takes longer.
+async fn run_probe((program, args): (&str, &[&str])) -> Result<String> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
@@ -283,7 +309,7 @@ pub async fn detect() -> Result<Management> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(judge(os, &String::from_utf8_lossy(&output.stdout)))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// What finding out whether this machine is company-managed gave (`detected`, see [`detect`]),
@@ -306,33 +332,118 @@ pub fn detected_words(detected: &Result<Management>, probe: Option<&str>) -> Str
     }
 }
 
-/// Whether `dsregcmd /status` says the machine is managed: Entra joined (`AzureAdJoined`),
-/// domain joined (`DomainJoined`) or enrolled in MDM (an `MdmUrl`, or a work account's
-/// `WorkplaceMdmUrl`). Entra registered alone (`WorkplaceJoined`) isn't. Unknown when it says
-/// neither whether it is Entra joined nor whether it is domain joined.
-pub fn from_dsregcmd(output: &str) -> Management {
-    let (mut entra, mut domain, mut mdm) = (None, None, false);
+/// What `dsregcmd /status` says of a Windows machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dsreg {
+    /// Entra joined (`AzureAdJoined`) or domain joined (`DomainJoined`).
+    Joined,
+    /// Neither, but Entra registered (`WorkplaceJoined`): a work account was added to it.
+    Registered,
+    /// None of those.
+    Neither,
+    /// It says neither whether it is Entra joined nor whether it is domain joined.
+    Unreadable,
+}
+
+/// What `dsregcmd /status` (`output`) says of the machine.
+fn joined(output: &str) -> Dsreg {
+    let (mut entra, mut domain, mut registered) = (None, None, false);
     for line in output.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let (key, value) = (key.trim(), value.trim());
-        let yes = value.eq_ignore_ascii_case("yes");
-        if key.eq_ignore_ascii_case("AzureAdJoined") {
-            entra = Some(yes);
-        } else if key.eq_ignore_ascii_case("DomainJoined") {
-            domain = Some(yes);
-        } else if key.eq_ignore_ascii_case("MdmUrl") || key.eq_ignore_ascii_case("WorkplaceMdmUrl")
-        {
-            mdm |= !value.is_empty();
+        let yes = value.trim().eq_ignore_ascii_case("yes");
+        match key.trim() {
+            key if key.eq_ignore_ascii_case("AzureAdJoined") => entra = Some(yes),
+            key if key.eq_ignore_ascii_case("DomainJoined") => domain = Some(yes),
+            key if key.eq_ignore_ascii_case("WorkplaceJoined") => registered |= yes,
+            _ => {}
         }
     }
     match (entra, domain) {
-        (None, None) => Management::Unknown,
-        (Some(true), _) | (_, Some(true)) => Management::Managed,
-        _ if mdm => Management::Managed,
-        _ => Management::Personal,
+        (None, None) => Dsreg::Unreadable,
+        (Some(true), _) | (_, Some(true)) => Dsreg::Joined,
+        _ if registered => Dsreg::Registered,
+        _ => Dsreg::Neither,
     }
+}
+
+/// Whether a Windows machine is company-managed, as `dsregcmd /status` (`dsregcmd`) and the MDM
+/// enrollments Windows keeps (`enrollments`, as [`mdm_enrolled`] reads them; none when they
+/// couldn't be read) say: managed when it is Entra joined, domain joined or enrolled in MDM;
+/// personal when it is none of those, nor Entra registered. Unknown when dsregcmd says nothing
+/// this can read. A machine only Entra registered fails, saying why: whether its work account
+/// enrolled it in its tenant's MDM is for its owner to say, as dsregcmd names that MDM
+/// (`WorkplaceMdmUrl`) whether it enrolled the machine or not.
+pub fn from_windows(dsregcmd: &str, enrollments: Option<&str>) -> Result<Management> {
+    let joined = joined(dsregcmd);
+    if joined == Dsreg::Joined || enrollments.is_some_and(mdm_enrolled) {
+        return Ok(Management::Managed);
+    }
+    match joined {
+        Dsreg::Registered => bail!(
+            "dsregcmd /status says this machine is only Entra registered (a work account was \
+             added to it), and Windows lists no MDM enrollment of it: that doesn't tell whether \
+             it is company-managed"
+        ),
+        Dsreg::Neither => Ok(Management::Personal),
+        Dsreg::Joined | Dsreg::Unreadable => Ok(Management::Unknown),
+    }
+}
+
+/// Whether `reg query HKLM\SOFTWARE\Microsoft\Enrollments /s` (`listing`) lists an MDM
+/// enrollment of the machine: an enrollment (a key right under Enrollments) that an MDM's
+/// server made, as it names its provider (`ProviderID`, such as Intune's `MS DM Server`) and
+/// the discovery service it enrolled through (`DiscoveryServiceFullURL`), and that is enrolled
+/// (`EnrollmentState` 1). The enrollments Windows makes for itself name no such service, and
+/// don't count.
+pub fn mdm_enrolled(listing: &str) -> bool {
+    const KEY: &str = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\";
+    /// What an enrollment's key holds of what counts.
+    #[derive(Default)]
+    struct Enrollment {
+        provider: bool,
+        discovery: bool,
+        enrolled: bool,
+    }
+    let mut enrolled = false;
+    let mut current: Option<Enrollment> = None;
+    for line in listing.lines() {
+        let line = line.trim_end();
+        if line.starts_with("HKEY_") {
+            enrolled |= current
+                .take()
+                .is_some_and(|e| e.provider && e.discovery && e.enrolled);
+            // Only the enrollments themselves, not their subkeys nor the keys beside them.
+            let below = line
+                .get(..KEY.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(KEY))
+                .map(|_| &line[KEY.len()..]);
+            current = below
+                .filter(|name| !name.is_empty() && !name.contains('\\'))
+                .map(|_| Enrollment::default());
+            continue;
+        }
+        let Some(enrollment) = current.as_mut() else {
+            continue;
+        };
+        // A value: its name, type and data, four spaces apart.
+        let mut parts = line.trim_start().splitn(3, "    ");
+        let (Some(name), Some(kind)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !kind.starts_with("REG_") {
+            continue;
+        }
+        let data = parts.next().unwrap_or_default().trim();
+        match name {
+            "ProviderID" => enrollment.provider = !data.is_empty(),
+            "DiscoveryServiceFullURL" => enrollment.discovery = !data.is_empty(),
+            "EnrollmentState" => enrollment.enrolled = data == "0x1",
+            _ => {}
+        }
+    }
+    enrolled || current.is_some_and(|e| e.provider && e.discovery && e.enrolled)
 }
 
 /// Whether `profiles status -type enrollment` says the Mac is enrolled in MDM (`MDM enrollment:
@@ -408,8 +519,8 @@ mod tests {
            WorkplaceJoined : NO
 ";
 
-    /// `dsregcmd /status` on a personal machine with a work account, Entra registered: with
-    /// `mdm`, the account's MDM enrolled it.
+    /// `dsregcmd /status` on a personal machine with a work account, Entra registered, whose
+    /// tenant names `mdm` as its MDM, which may or may not have enrolled the machine.
     fn registered(mdm: &str) -> String {
         format!(
             "\
@@ -464,31 +575,107 @@ mod tests {
 
     const MDM_URL: &str = "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc";
 
+    /// What `reg query HKLM\SOFTWARE\Microsoft\Enrollments /s` lists on a machine Intune
+    /// enrolled (`MS DM Server`, through its discovery service), beside one of the enrollments
+    /// Windows makes for itself, and the keys under them and beside them.
+    const ENROLLED: &str = r"
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments
+    ExternallyManaged    REG_DWORD    0x0
+
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\0A14CA35-B139-45B4-92FD-B020AD405607
+    EnrollmentState    REG_DWORD    0x1
+    EnrollmentType    REG_DWORD    0x6
+    UPN    REG_SZ    alice@contoso.com
+    DiscoveryServiceFullURL    REG_SZ    https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc
+    ProviderID    REG_SZ    MS DM Server
+
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\0A14CA35-B139-45B4-92FD-B020AD405607\DMClient\MS DM Server
+    EntDMID    REG_SZ    00000000-0000-0000-0000-000000000000
+
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\E17005D5-A50E-4E57-BE94-1D4FA69C6F93
+    EnrollmentState    REG_DWORD    0x1
+    EnrollmentType    REG_DWORD    0x1c
+    ProviderID    REG_SZ    Local Authority
+
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\Status\0A14CA35-B139-45B4-92FD-B020AD405607
+";
+
+    /// What it lists on a machine no MDM enrolled: only enrollments Windows makes for itself,
+    /// which name no discovery service, and an MDM's enrollment that never finished.
+    fn not_enrolled() -> String {
+        let windows_own = r"
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\18DCFFD4-37D6-4BC6-87E0-4266FDBB8E49
+    EnrollmentState    REG_DWORD    0x1
+    EnrollmentType    REG_DWORD    0x1
+
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\Context
+";
+        let unfinished = ENROLLED.replace(
+            "EnrollmentState    REG_DWORD    0x1\n    EnrollmentType    REG_DWORD    0x6",
+            "EnrollmentState    REG_DWORD    0x0\n    EnrollmentType    REG_DWORD    0x6",
+        );
+        assert_ne!(unfinished, ENROLLED);
+        format!("{unfinished}{windows_own}")
+    }
+
     /// A Windows machine joined to Entra ID, or to a domain, is managed, whether its tenant sets
     /// an MDM or not.
     #[test]
     fn dsregcmd_joined_is_managed() {
-        assert_eq!(from_dsregcmd(ENTRA_JOINED), Management::Managed);
-        assert_eq!(from_dsregcmd(DOMAIN_JOINED), Management::Managed);
+        for joined in [ENTRA_JOINED, DOMAIN_JOINED] {
+            assert_eq!(from_windows(joined, None).unwrap(), Management::Managed);
+        }
         let windows_lines = ENTRA_JOINED.replace('\n', "\r\n");
-        assert_eq!(judge("windows", &windows_lines), Management::Managed);
+        assert_eq!(
+            judge("windows", &windows_lines, None).unwrap(),
+            Management::Managed
+        );
     }
 
-    /// A Windows machine that is neither joined to Entra ID nor to a domain is managed once it is
-    /// enrolled in mobile device management: dsregcmd names the MDM its work account enrolled it
-    /// with.
+    /// A Windows machine that is neither joined to Entra ID nor to a domain is managed once
+    /// Windows lists its MDM enrollment, as the MDM's server made it: one a work account
+    /// registered with Entra ID, and one enrolled in device management only.
     #[test]
     fn dsregcmd_mdm_enrolled_is_managed() {
-        assert_eq!(from_dsregcmd(&registered(MDM_URL)), Management::Managed);
-        assert_eq!(judge("windows", &registered(MDM_URL)), Management::Managed);
+        assert!(mdm_enrolled(ENROLLED));
+        assert!(mdm_enrolled(&ENROLLED.replace('\n', "\r\n")));
+        for dsregcmd in [registered(MDM_URL), NOT_JOINED.to_owned()] {
+            assert_eq!(
+                judge("windows", &dsregcmd, Some(ENROLLED)).unwrap(),
+                Management::Managed
+            );
+        }
     }
 
-    /// A Windows machine neither joined nor enrolled is personal, also when a work account
-    /// registered it with Entra ID (WorkplaceJoined) without enrolling it in an MDM.
+    /// A Windows machine that is only Entra registered (a work account added to it) isn't known
+    /// to be managed unless Windows lists an MDM enrollment of it, though dsregcmd names its
+    /// tenant's MDM (#2311): a tenant that enrolls automatically names it for a machine whose
+    /// owner didn't let it enroll. So its owner says what it is, and why is told.
+    #[test]
+    fn dsregcmd_registered_alone_is_unknown() {
+        assert!(!mdm_enrolled(&not_enrolled()));
+        for mdm in [MDM_URL, ""] {
+            for enrollments in [None, Some(not_enrolled())] {
+                let refused = from_windows(&registered(mdm), enrollments.as_deref()).unwrap_err();
+                assert_eq!(
+                    detected_words(&Err(refused), Some("dsregcmd /status")),
+                    "dsregcmd /status says this machine is only Entra registered (a work account \
+                     was added to it), and Windows lists no MDM enrollment of it: that doesn't \
+                     tell whether it is company-managed"
+                );
+            }
+        }
+    }
+
+    /// A Windows machine neither joined, registered nor enrolled is personal.
     #[test]
     fn dsregcmd_not_joined_is_personal() {
-        assert_eq!(from_dsregcmd(NOT_JOINED), Management::Personal);
-        assert_eq!(from_dsregcmd(&registered("")), Management::Personal);
+        for enrollments in [None, Some(not_enrolled())] {
+            assert_eq!(
+                from_windows(NOT_JOINED, enrollments.as_deref()).unwrap(),
+                Management::Personal
+            );
+        }
     }
 
     /// A Mac enrolled in mobile device management is managed, its enrollment approved by its
@@ -501,7 +688,11 @@ mod tests {
             "Enrolled via DEP: No\nMDM enrollment: Yes\n",
         ] {
             assert_eq!(from_profiles(output), Management::Managed, "{output}");
-            assert_eq!(judge("macos", output), Management::Managed, "{output}");
+            assert_eq!(
+                judge("macos", output, None).unwrap(),
+                Management::Managed,
+                "{output}"
+            );
         }
     }
 
@@ -510,7 +701,7 @@ mod tests {
     fn profiles_not_enrolled_is_personal() {
         let output = "Enrolled via DEP: No\nMDM enrollment: No\n";
         assert_eq!(from_profiles(output), Management::Personal);
-        assert_eq!(judge("macos", output), Management::Personal);
+        assert_eq!(judge("macos", output, None).unwrap(), Management::Personal);
     }
 
     /// Elsewhere than Windows and macOS nothing tells whether the machine is managed, so no
@@ -520,7 +711,11 @@ mod tests {
     fn device_unknown_elsewhere() {
         for os in ["linux", "freebsd", "android"] {
             assert_eq!(probe(os), None, "{os}");
-            assert_eq!(judge(os, ENTRA_JOINED), Management::Unknown, "{os}");
+            assert_eq!(
+                judge(os, ENTRA_JOINED, Some(ENROLLED)).unwrap(),
+                Management::Unknown,
+                "{os}"
+            );
         }
         assert_eq!(probe("windows"), Some(("dsregcmd", &["/status"][..])));
         assert_eq!(
@@ -528,14 +723,20 @@ mod tests {
             Some(("profiles", &["status", "-type", "enrollment"][..]))
         );
         for unreadable in ["", "Access is denied.", "AzureAdPrt : YES\n"] {
-            assert_eq!(judge("windows", unreadable), Management::Unknown);
+            assert_eq!(
+                judge("windows", unreadable, None).unwrap(),
+                Management::Unknown
+            );
         }
         for unreadable in [
             "",
             "profiles: an error occurred\n",
             "MDM enrollment: maybe\n",
         ] {
-            assert_eq!(judge("macos", unreadable), Management::Unknown);
+            assert_eq!(
+                judge("macos", unreadable, None).unwrap(),
+                Management::Unknown
+            );
         }
         assert_eq!(
             Facts::of(&Settings::default(), Management::Unknown),
