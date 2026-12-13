@@ -1,0 +1,378 @@
+// Proofkin web UI: Tasks grouped by status (#2498). Each plan family (a plan and the runs that
+// resume it, ui/plan-family.js) and each task on its own is one item, in the group its newest
+// run says: Needs you (a failed or paused step, a held merge, a sign-off or question waiting for
+// the owner, a plan whose start waits for its owner or for an overlap), Running, Waiting
+// (queued, or waiting for plans, pull requests or a slot), then Ended (done, cancelled or
+// resumed), whose work that ended before today is in "Ended before today". A group shows its
+// count ("2 of 5" while filters or the find hide some) and collapses; what is collapsed is kept
+// per profile in the browser's storage, and "Ended before today" starts collapsed.
+//
+// The section's toolbar (ui/pane-filter.js) filters by status, kind, the peers and squads the
+// work runs on, repository, priority, a pull request and a held merge, and sorts within each
+// group; the pane's find bar (ui/pane-find.js) applies on top. Select failed and Clear finished
+// (ui/task-clear.js) act on the cards shown, through taskGroupsShown. renderTasks
+// (ui/app/25-first-steps.js) draws the list through taskGroupsDraw. The pure helpers are tested
+// in node (tests/task_groups.test.cjs); the rest uses app.js's helpers ($, el, renderTasks).
+"use strict";
+
+/** The groups, in the list's order. */
+const TASK_GROUPS = [
+  { id: "needs", label: "Needs you" },
+  { id: "running", label: "Running" },
+  { id: "waiting", label: "Waiting" },
+  { id: "ended", label: "Ended" },
+];
+
+/** The group inside Ended of the work that ended before today. */
+const TASK_GROUP_EARLIER = { id: "ended-earlier", label: "Ended before today" };
+
+/** The kinds the Kind filter offers. */
+const TASK_GROUP_KINDS = [
+  { value: "plan", label: "Plans" },
+  { value: "task", label: "Single tasks" },
+  { value: "chat", label: "Chat questions" },
+  { value: "lead", label: "Started by a lead" },
+  { value: "inbox", label: "Started by the Inbox" },
+  { value: "schedule", label: "Started by a schedule" },
+];
+
+/** A task's `via` for each kind that says who started it. */
+const TASK_GROUP_VIA = { Develop: "lead", Inbox: "inbox", Schedule: "schedule" };
+
+const TASK_GROUP_PRIORITIES = ["urgent", "high", "normal", "low"];
+
+const taskGroupGoing = (s) => s.status === "running" || s.status === "waiting";
+
+/** Whether step or task `s`, still going, waits for its owner: paused (by its owner, or by its
+ * peer), its merge held, a sign-off or question for the owner, or its plan's start held by a
+ * wait that failed or an overlap. */
+function taskGroupWaitsForYou(s) {
+  if (!taskGroupGoing(s)) return false;
+  if (s.paused?.step || s.paused?.plan || s.paused?.merge) return true;
+  if (s.status === "waiting" && s.progress?.phase === "peer_paused") return true;
+  if (s.approval_wait?.kind === "answer" && s.approval_wait.owner) return true;
+  return (s.paused?.waits ?? []).some((w) => w.blocked || w.files?.length);
+}
+
+/** The group of the work whose newest run is `steps` (a task: [it]): needs, running, waiting or
+ * ended. */
+function taskGroupOf(steps) {
+  if (steps.some((s) => s.status === "failed" || taskGroupWaitsForYou(s))) return "needs";
+  const shown = (s) => (typeof shownStatus === "function" ? shownStatus(s) : s.status);
+  if (steps.some((s) => shown(s) === "running")) return "running";
+  if (steps.some(taskGroupGoing)) return "waiting";
+  return "ended";
+}
+
+/** The repository a step or task works in, as its card says: its folder's linked repository,
+ * else its pull request's or issue's. */
+function taskGroupRepoOf(t) {
+  const of = typeof paneFindRepoOf === "function" ? paneFindRepoOf : () => null;
+  return t.shape?.repo ?? of(t.pull?.url) ?? of(t.issue?.url) ?? of(t.plan_issue?.url) ?? null;
+}
+
+/** Midnight today, by `now`'s clock. */
+function taskGroupToday(now) {
+  const day = new Date(now);
+  day.setHours(0, 0, 0, 0);
+  return day.getTime();
+}
+
+/** What Tasks lists of `tasks` (GET /api/state's, oldest first), newest first as the list has
+ * always been: a task on its own, or a plan family once, where its newest step is. Each
+ * { key, kind, id, task, steps, newest, order, group, ended_ms, earlier, active_ms, kinds,
+ * on, repos, priority, has, done, total }: `key` as ui/task-clear.js keys it, `steps` all the
+ * family's steps, `newest` its newest run's (a task: [it]), `order` the place of its newest
+ * step, `earlier` whether it ended before today (by `now`). */
+function taskGroupItems(tasks, links = [], now = Date.now()) {
+  const plans = planFamilies(tasks, links);
+  const today = taskGroupToday(now);
+  const items = [];
+  const seen = new Set();
+  for (let i = tasks.length - 1; i >= 0; i -= 1) {
+    const t = tasks[i];
+    let item;
+    if (t.plan == null) {
+      item = { key: `task:${t.id}`, kind: "task", id: t.id, task: t, steps: [t], newest: [t] };
+    } else {
+      const root = plans.get(t.plan).root;
+      if (seen.has(root)) continue;
+      seen.add(root);
+      const members = planFamilyMembers(plans, root);
+      item = {
+        key: `plan:${root}`, kind: "plan", id: root, task: null,
+        steps: members.flatMap((id) => plans.get(id).steps), newest: planFamilyNewest(plans, root).steps,
+      };
+    }
+    item.order = i;
+    item.group = taskGroupOf(item.newest);
+    const times = (s, keys) => keys.map((k) => (k === "since_ms" ? s.progress?.since_ms : s[k])).filter((v) => typeof v === "number");
+    const finished = item.newest.flatMap((s) => times(s, ["finished_ms"]));
+    item.ended_ms = Math.max(0, ...(finished.length ? finished : item.newest.flatMap((s) => times(s, ["started_ms"]))));
+    item.earlier = item.group === "ended" && item.ended_ms < today;
+    item.active_ms = Math.max(0, ...item.newest.flatMap((s) => times(s, ["started_ms", "finished_ms", "waiting_since_ms", "since_ms"])));
+    const via = item.steps.map((s) => TASK_GROUP_VIA[s.via]).filter(Boolean);
+    item.kinds = [item.kind === "plan" ? "plan" : t.chat ? "chat" : "task", ...new Set(via)];
+    item.on = [...new Set(item.steps.flatMap((s) => [s.target, s.squad ? `squad:${s.squad}` : null]).filter(Boolean))];
+    item.repos = [...new Set(item.steps.map(taskGroupRepoOf).filter(Boolean))];
+    item.priority = item.kind === "plan" ? item.newest[0]?.plan_run?.priority ?? "normal" : null;
+    item.has = [
+      item.steps.some((s) => s.pull?.url || s.pull?.number != null) ? "pull" : null,
+      item.newest.some((s) => taskGroupGoing(s) && s.paused?.merge) ? "held" : null,
+    ].filter(Boolean);
+    item.total = item.newest.length;
+    item.done = item.newest.filter((s) => s.status === "done").length;
+    items.push(item);
+  }
+  return items;
+}
+
+/** How items compare by priority: urgent first; a task counts as normal. */
+function taskGroupRank(item) {
+  const i = TASK_GROUP_PRIORITIES.indexOf(item.priority ?? "normal");
+  return i < 0 ? 2 : i;
+}
+
+/** The sorts, each within its group; ties are newest first. */
+const TASK_GROUP_SORTS = [
+  { value: "newest", label: "Newest started", compare: (a, b) => b.order - a.order },
+  { value: "oldest", label: "Oldest started", compare: (a, b) => a.order - b.order },
+  { value: "active", label: "Recently active", compare: (a, b) => b.active_ms - a.active_ms || b.order - a.order },
+  { value: "priority", label: "Priority", compare: (a, b) => taskGroupRank(a) - taskGroupRank(b) || b.order - a.order },
+  {
+    value: "progress", label: "Most progress",
+    compare: (a, b) => b.done / Math.max(1, b.total) - a.done / Math.max(1, a.total) || b.order - a.order,
+  },
+  {
+    value: "plan", label: "Plan number",
+    compare: (a, b) => (a.kind === "plan" ? 0 : 1) - (b.kind === "plan" ? 0 : 1)
+      || (a.kind === "plan" ? a.id - b.id : 0) || b.order - a.order,
+  },
+];
+
+/** What a "runs on" value says: this agent's own work ("local") as such, a peer by the name the
+ * page shows it by, a squad as such. */
+function taskGroupOnLabel(value) {
+  if (value === "local") return "This agent";
+  if (value.startsWith("squad:")) return `Squad ${value.slice(6)}`;
+  return typeof peerShown === "function" ? peerShown(value) : value;
+}
+
+/** The values of an open filter that `items` have, by their label: { value, label } each. */
+function taskGroupValues(items, field, label = (v) => v) {
+  const values = [...new Set(items.flatMap((i) => i[field]))].map((value) => ({ value, label: label(value) }));
+  return values.sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** The Tasks section's toolbar (ui/pane-filter.js). */
+function taskGroupsSpec() {
+  const chips = [
+    ...TASK_GROUPS.map((g) => ({ param: "is", value: g.id, label: g.label, test: (i) => i.group === g.id })),
+    ...TASK_GROUP_KINDS.map((k) => ({ param: "kind", value: k.value, label: k.label, test: (i) => i.kinds.includes(k.value) })),
+    ...TASK_GROUP_PRIORITIES.map((p) => ({
+      param: "priority", value: p, label: p[0].toUpperCase() + p.slice(1), test: (i) => i.priority === p,
+    })),
+    { param: "has", value: "pull", label: "Has a pull request", test: (i) => i.has.includes("pull") },
+    { param: "has", value: "held", label: "Merge held", test: (i) => i.has.includes("held") },
+  ];
+  return {
+    id: "tasks", pane: "tasks", prefix: "", label: "Tasks", chips,
+    groups: [
+      { param: "is", label: "Status" },
+      { param: "kind", label: "Kind", more: true },
+      {
+        param: "on", label: "Runs on", more: true,
+        values: (items) => taskGroupValues(items, "on", taskGroupOnLabel), test: (i, v) => i.on.includes(v),
+      },
+      { param: "repo", label: "Repository", more: true, values: (items) => taskGroupValues(items, "repos"), test: (i, v) => i.repos.includes(v) },
+      { param: "priority", label: "Priority", more: true },
+      { param: "has", label: "Pull request", more: true },
+    ],
+    sorts: TASK_GROUP_SORTS,
+  };
+}
+
+/** `items` (in the order to show them) by group: { needs, running, waiting, ended, earlier },
+ * each in that order; `earlier` the ended ones that ended before today. */
+function taskGroupSplit(items) {
+  const split = { needs: [], running: [], waiting: [], ended: [], earlier: [] };
+  for (const item of items) split[item.earlier ? "earlier" : item.group].push(item);
+  return split;
+}
+
+/** What a group's toggle says of its count: "5", or "2 of 5" while some are hidden. */
+function taskGroupCount(shown, total) {
+  return shown === total ? String(total) : `${shown} of ${total}`;
+}
+
+// ---------- what is collapsed, kept in the browser ----------
+/** Where the browser keeps which groups are collapsed, for `profile`. */
+function taskGroupsKey(profile) {
+  return `proofkin-task-groups:${profile}`;
+}
+
+/** Whether group `id` is collapsed, as `saved` keeps it: only Ended before today by default. */
+function taskGroupCollapsed(saved, id) {
+  return typeof saved?.[id] === "boolean" ? saved[id] : id === TASK_GROUP_EARLIER.id;
+}
+
+/** What `storage` keeps under `key`: { group: collapsed }, {} when nothing is, the browser
+ * refuses, or it isn't that (left by an older page). */
+function taskGroupsLoad(storage, key) {
+  try {
+    const kept = JSON.parse(storage?.getItem(key) ?? "{}");
+    if (!kept || typeof kept !== "object" || Array.isArray(kept)) return {};
+    const ids = [...TASK_GROUPS.map((g) => g.id), TASK_GROUP_EARLIER.id];
+    return Object.fromEntries(Object.entries(kept).filter(([id, v]) => ids.includes(id) && typeof v === "boolean"));
+  } catch {
+    return {};
+  }
+}
+
+/** Keeps `saved` in `storage` under `key`, only what differs from the defaults. False when the
+ * browser refuses: the groups still collapse, until the page is opened again. */
+function taskGroupsSave(storage, key, saved) {
+  const kept = Object.fromEntries(Object.entries(saved).filter(([id, v]) => v !== taskGroupCollapsed({}, id)));
+  try {
+    if (Object.keys(kept).length) storage.setItem(key, JSON.stringify(kept));
+    else storage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------- the list ----------
+/** What the section was set up with: { win, storage, profile, now } (tests give their own). */
+let taskGroupsOptions = {};
+/** The toolbar, once made; which groups are collapsed; the keys shown while some are hidden. */
+let taskGroupsToolbar = null;
+let taskGroupsSaved = null;
+let taskGroupsShownKeys = null;
+
+/** Sets the section up with `options` (win, storage, profile, now), its toolbar made again. */
+function taskGroupsInit(options = {}) {
+  taskGroupsOptions = options;
+  taskGroupsToolbar = null;
+  taskGroupsSaved = null;
+  taskGroupsShownKeys = null;
+}
+
+function taskGroupsStorage() {
+  if (taskGroupsOptions.storage !== undefined) return taskGroupsOptions.storage;
+  try {
+    return (taskGroupsOptions.win ?? window).localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function taskGroupsStoreKey() {
+  return taskGroupsKey(taskGroupsOptions.profile ?? paneFilterProfile());
+}
+
+/** The keys (task:ID, plan:ID) of the cards Tasks shows while its filters or the find hide
+ * some, else null: it shows them all. */
+function taskGroupsShown() {
+  return taskGroupsShownKeys;
+}
+
+/** The toolbar, made once into #task-filter-host. */
+function taskGroupsBar() {
+  if (taskGroupsToolbar) return taskGroupsToolbar;
+  const host = document.getElementById("task-filter-host");
+  if (!host || typeof paneFilterBar !== "function") return null;
+  taskGroupsToolbar = paneFilterBar(taskGroupsSpec(), {
+    win: taskGroupsOptions.win, storage: taskGroupsOptions.storage, profile: taskGroupsOptions.profile,
+    onChange: () => renderTasks(),
+  });
+  host.replaceChildren(taskGroupsToolbar.node);
+  return taskGroupsToolbar;
+}
+
+/** The group whose toggle in `list` has focus, if one has: it gets it back once drawn again. */
+function taskGroupsFocused(list) {
+  const active = document.activeElement;
+  return active && list.contains(active) ? active.getAttribute?.("data-group-toggle") ?? null : null;
+}
+
+/** Collapses or expands group `id`, kept in the browser; its toggle keeps the focus. */
+function taskGroupsToggle(id, button, inner) {
+  const collapsed = button.getAttribute("aria-expanded") === "true";
+  button.setAttribute("aria-expanded", String(!collapsed));
+  inner.hidden = collapsed;
+  taskGroupsSaved[id] = collapsed;
+  taskGroupsSave(taskGroupsStorage(), taskGroupsStoreKey(), taskGroupsSaved);
+}
+
+/** Group `g`'s item in the list: a heading with its toggle and count, then its cards, and a
+ * placeholder when none of them is shown (`anyShown`: the find hides the others). */
+function taskGroupNode(g, count, cards, level, extra = null, anyShown = cards.length > 0) {
+  const collapsed = taskGroupCollapsed(taskGroupsSaved, g.id);
+  const listId = `task-group-${g.id}`;
+  const inner = el("ol", { class: "task-list task-group-list", id: listId }, cards,
+    anyShown || extra ? null : el("li", { class: "empty" }, "None shown: the filters or the find hide them."), extra);
+  inner.hidden = collapsed;
+  const toggle = el("button", {
+    type: "button", class: "task-group-toggle", "aria-expanded": String(!collapsed), "aria-controls": listId,
+    "data-group-toggle": g.id, onclick: () => taskGroupsToggle(g.id, toggle, inner),
+  }, el("span", { class: "task-group-label", text: g.label }), " ", el("span", { class: "count", text: count }));
+  return el("li", { class: `task-group task-group-${g.id}`, "data-group": g.id, "data-find-group": g.id },
+    el(level, { class: "task-group-head" }, toggle), inner);
+}
+
+/** Draws `tasks` (with `links`, run_links) into `list` by group, each card made by
+ * `cardOf(item)`, through the toolbar's filters and sort and the find on top; gives the focus
+ * back to group `focused`'s toggle. { cards, shown }: the cards drawn, and the keys shown
+ * while some are hidden (else null). */
+function taskGroupsDraw(list, tasks, links, cardOf, focused = null) {
+  const now = taskGroupsOptions.now?.() ?? Date.now();
+  if (!taskGroupsSaved) taskGroupsSaved = taskGroupsLoad(taskGroupsStorage(), taskGroupsStoreKey());
+  const bar = taskGroupsBar();
+  const host = document.getElementById("task-filter-host");
+  if (host) host.hidden = !tasks.length;
+  if (!tasks.length) {
+    taskGroupsShownKeys = null;
+    return { cards: [], shown: null };
+  }
+  const items = taskGroupItems(tasks, links, now);
+  const filtered = bar ? bar.apply(items) : items;
+  const query = typeof paneFindQuery === "function" ? paneFindQuery() : "";
+  const parsed = typeof paneFindParse === "function" ? paneFindParse(query, now) : null;
+  const finding = Boolean(parsed && paneFindActive(parsed));
+  const cards = [];
+  const shown = new Set();
+  const nodes = new Map();
+  for (const item of filtered) {
+    const node = cardOf(item);
+    // As the find bar marks it, so the counts below agree with what it shows.
+    const miss = finding && !paneFindMatch(parsed, node.textContent, node.paneFind ?? null);
+    node.classList.toggle("pane-find-miss", miss);
+    if (!miss) shown.add(item.key);
+    cards.push(node);
+    nodes.set(item.key, node);
+  }
+  const all = taskGroupSplit(items);
+  const drawn = taskGroupSplit(filtered);
+  const count = (ids) => taskGroupCount(
+    ids.reduce((n, id) => n + drawn[id].filter((i) => shown.has(i.key)).length, 0),
+    ids.reduce((n, id) => n + all[id].length, 0));
+  const groups = [];
+  for (const g of TASK_GROUPS) {
+    const ids = g.id === "ended" ? ["ended", "earlier"] : [g.id];
+    if (!ids.some((id) => all[id].length)) continue;
+    const own = drawn[g.id].map((i) => nodes.get(i.key));
+    const anyShown = (id) => drawn[id].some((i) => shown.has(i.key));
+    // Ended holds what ended today, then the group of what ended before.
+    const earlier = g.id === "ended" && all.earlier.length
+      ? taskGroupNode(TASK_GROUP_EARLIER, count(["earlier"]), drawn.earlier.map((i) => nodes.get(i.key)), "h4", null,
+        anyShown("earlier"))
+      : null;
+    groups.push(taskGroupNode(g, count(ids), own, "h3", earlier, anyShown(g.id)));
+  }
+  list.append(...groups);
+  if (focused) list.querySelector(`[data-group-toggle="${focused}"]`)?.focus();
+  const hiding = shown.size < items.length;
+  taskGroupsShownKeys = hiding ? shown : null;
+  return { cards, shown: taskGroupsShownKeys };
+}

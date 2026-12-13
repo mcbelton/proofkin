@@ -214,7 +214,9 @@ function renderInbox() {
     drafts ? `${drafts} ${drafts === 1 ? "draft" : "drafts"} to grade` : null,
   ].filter(Boolean).join(" · ") : "";
   const list = $("#inbox-list");
-  list.replaceChildren(...open.map(inboxRow));
+  // Each row carries what the pane's find bar (ui/pane-find.js) reads of it.
+  const found = (r) => (typeof paneFindTag === "function" ? paneFindTag(inboxRow(r), paneFindInboxRecord(r)) : inboxRow(r));
+  list.replaceChildren(...open.map(found));
   $("#inbox-empty").hidden = !info || requests.length > 0;
   const fold = $("#inbox-ignored");
   fold.hidden = !ignored.length;

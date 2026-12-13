@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PANE-FIND-BAR",
+      "area": "web UI",
+      "claim": "The Tasks pane has one find bar for all its sections (ui/pane-find.js). It matches words and whole numbers, and the qualifiers is:, peer:, repo:, plan:, pr:, issue:, model:, priority: and since: (a day, a day and time, 30m/3h/2d/1w, today or yesterday) against what each section's cards carry: several values of one qualifier match any of them, different qualifiers, words and numbers must all match, and a plan card matches by all its runs' steps with its newest run's state. A value a qualifier can't read is an inline error (role=alert) with aria-invalid, said once the typing settles, keeping what was typed. It hides the cards that don't match, never a section's placeholder, and leaves cards a section hides itself hidden; under the labelled field each shown section says how many of its cards match (\"Tasks 2 of 3\"), linked when one does, and the link moves focus to the section's heading; a debounced polite status says the total (\"3 matches in 2 sections\"). The query is kept per profile in the browser's storage and in the address (#tasks?q=…), keeping the toolbar's parameters; a link wins over storage, another page's address is left alone, blocked storage leaves the address keeping it, opening the page leaves the address alone, live redraws keep the find and Escape clears it.",
+      "tests": [
+        "ui::the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_address"
+      ]
+    }
+  ]
+}

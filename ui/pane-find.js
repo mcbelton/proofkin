@@ -1,0 +1,507 @@
+// Proofkin web UI: the Tasks pane's find bar (#2497), one for the whole pane. It shows only the
+// cards whose words match what is typed, and qualifiers narrow them by what the page knows of
+// each card: is:, peer:, repo:, plan:, pr:, issue:, model:, priority: and since:. Under the
+// field, each section says how many of its cards match, with a link to the section; a polite
+// status line says it in a sentence once the typing settles. What is typed is kept per profile
+// in the browser's storage and in the address (#tasks?q=…), beside the toolbar's parameters
+// (ui/pane-filter.js), so a reload or a shared link keeps it.
+//
+// The find works on what the sections draw: it hides the cards of each section's list that
+// don't match (the class pane-find-miss), and finds them again each time a section draws its
+// list, live updates too, so no section needs to know of it. A card's words are its text; what
+// a qualifier reads is the record its section gave it with paneFindTag(node, record) as it
+// drew it, { text, numbers, is, peer, repo, plan, pr, issue, model, priority, at } (all lists,
+// `at` in ms): a card without one matches no qualifier. As the Settings page's "Find a setting"
+// (ui/settings.js) does, the query, the matching, the address and the storage are pure
+// functions, tested in node (tests/pane_find.test.cjs).
+"use strict";
+
+/** How long the typing must settle before the status line and an error say what it found. */
+const PANE_FIND_SAY_MS = 400;
+
+/** The qualifiers, each with what its value is: words, numbers, a priority or a time. */
+const PANE_FIND_QUALIFIERS = {
+  is: "word", peer: "word", repo: "word", model: "word",
+  plan: "number", pr: "number", issue: "number",
+  priority: "priority", since: "time",
+};
+
+const PANE_FIND_PRIORITIES = ["urgent", "high", "normal", "low"];
+
+/** The pane's sections the find looks in, in the pane's order: each its heading, the lists
+ * whose cards it finds, and what its link says. */
+const PANE_FIND_SECTIONS = [
+  { id: "approvals", heading: "approvals-h", lists: ["approvals-list"], label: "Waiting for your approval" },
+  { id: "develop-after", heading: "develop-after-h", lists: ["develop-after-list"], label: "Waiting to start" },
+  { id: "inbox", heading: "inbox-h", lists: ["inbox-list"], label: "Inbox" },
+  { id: "ideas", heading: "ideas-h", lists: ["ideas-list"], label: "From an idea" },
+  { id: "tasks", heading: "tasks-h", lists: ["task-list"], label: "Tasks" },
+  { id: "knowledge", heading: "kb-h", lists: ["kb-received-list", "kb-list"], label: "Knowledge" },
+  { id: "schedules", heading: "schedules-h", lists: ["schedule-list"], label: "Schedules" },
+  { id: "runs", heading: "runs-h", lists: ["runs-list"], label: "Evidence runs" },
+  { id: "audit", heading: "audit-h", lists: ["audit-list"], label: "Audit log" },
+];
+
+/** `value` as a since: time, in ms by `now`'s clock: a day (2025-01-31, from its local
+ * midnight), a day and time (2025-01-31T09:30), a time ago (30m, 3h, 2d, 1w), today or
+ * yesterday (from their local midnight). Null when it is none of them. */
+function paneFindSince(value, now) {
+  const v = value.toLowerCase();
+  const ago = /^(\d+)([mhdw])$/.exec(v);
+  if (ago) return now - Number(ago[1]) * { m: 60e3, h: 3600e3, d: 86400e3, w: 7 * 86400e3 }[ago[2]];
+  if (v === "today" || v === "yesterday") {
+    const day = new Date(now);
+    day.setHours(0, 0, 0, 0);
+    if (v === "yesterday") day.setDate(day.getDate() - 1);
+    return day.getTime();
+  }
+  const at = /^(\d{4})-(\d{2})-(\d{2})(?:t(\d{2}):(\d{2}))?$/.exec(v);
+  if (!at) return null;
+  const [y, mo, d, h, mi] = at.slice(1).map((n) => Number(n ?? 0));
+  const date = new Date(y, mo - 1, d, h, mi);
+  // 2025-02-31 isn't a day: the Date would roll it over to March.
+  if (date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d || h > 23 || mi > 59) return null;
+  return date.getTime();
+}
+
+/** What a find query asks, by `now`'s clock: { words, numbers, quals, since, errors, empty }.
+ * `words` must all be in a card; `numbers` (42 or #42) must each be one of its numbers; `quals`
+ * by kind (several values of one kind match any of them, kinds must all match); `since` the
+ * earliest time a since: gives (null for none); `errors` what is wrong, in words. A value in
+ * quotes keeps its spaces (peer:"build box", "two words"); an unknown qualifier is a word; an
+ * empty one (peer:) is ignored while it is typed. */
+function paneFindParse(query, now = Date.now()) {
+  const parsed = { words: [], numbers: [], quals: {}, since: null, errors: [], empty: true };
+  for (const m of String(query ?? "").matchAll(/([a-z]+:)?"([^"]*)"?|(\S+)/gi)) {
+    let kind = null;
+    let value;
+    if (m[3] !== undefined) {
+      const colon = m[3].indexOf(":");
+      const head = colon > 0 ? m[3].slice(0, colon).toLowerCase() : null;
+      if (head && PANE_FIND_QUALIFIERS[head]) {
+        kind = head;
+        value = m[3].slice(colon + 1);
+      } else {
+        value = m[3];
+      }
+    } else {
+      const head = m[1]?.slice(0, -1).toLowerCase() ?? null;
+      if (head && PANE_FIND_QUALIFIERS[head]) kind = head;
+      value = kind || !m[1] ? m[2] : `${m[1]}${m[2]}`;
+    }
+    value = value.trim();
+    if (!value) continue;
+    parsed.empty = false;
+    if (!kind) {
+      if (/^#?\d+$/.test(value)) parsed.numbers.push(Number(value.replace("#", "")));
+      else parsed.words.push(value.toLowerCase());
+      continue;
+    }
+    const type = PANE_FIND_QUALIFIERS[kind];
+    if (type === "number") {
+      if (!/^#?\d+$/.test(value)) {
+        parsed.errors.push(`${kind}: needs a number, such as ${kind}:42, not “${value}”.`);
+        continue;
+      }
+      (parsed.quals[kind] ??= []).push(Number(value.replace("#", "")));
+    } else if (type === "priority") {
+      const p = value.toLowerCase();
+      if (!PANE_FIND_PRIORITIES.includes(p)) {
+        parsed.errors.push(`priority: is urgent, high, normal or low, not “${value}”.`);
+        continue;
+      }
+      (parsed.quals.priority ??= []).push(p);
+    } else if (type === "time") {
+      const since = paneFindSince(value, now);
+      if (since === null) {
+        parsed.errors.push(`since: needs a day (2025-01-31), a time ago (30m, 3h, 2d, 1w), today or yesterday, not “${value}”.`);
+        continue;
+      }
+      parsed.since = parsed.since === null ? since : Math.min(parsed.since, since);
+    } else {
+      (parsed.quals[kind] ??= []).push(value.toLowerCase());
+    }
+  }
+  return parsed;
+}
+
+/** Whether `parsed` asks for anything a card can miss. */
+function paneFindActive(parsed) {
+  return Boolean(parsed.words.length || parsed.numbers.length || Object.keys(parsed.quals).length
+    || parsed.since !== null);
+}
+
+/** Whether a card with the words `text` and the record `record` (null for none) matches
+ * `parsed`. */
+function paneFindMatch(parsed, text, record) {
+  const r = record ?? {};
+  const list = (k) => (Array.isArray(r[k]) ? r[k] : []).filter((v) => v !== null && v !== undefined && v !== "");
+  const hay = [String(text ?? ""), ...list("text")].join("\n").toLowerCase();
+  if (!parsed.words.every((w) => hay.includes(w))) return false;
+  const nums = new Set(["numbers", "plan", "pr", "issue"].flatMap((k) => list(k).map(Number)));
+  const whole = (n) => new RegExp(`(^|[^\\d])${n}(?!\\d)`).test(hay);
+  if (!parsed.numbers.every((n) => nums.has(n) || whole(n))) return false;
+  for (const [kind, values] of Object.entries(parsed.quals)) {
+    const have = list(kind).map((v) => (typeof v === "number" ? v : String(v).toLowerCase()));
+    const type = PANE_FIND_QUALIFIERS[kind];
+    const hit = type === "number" ? values.some((v) => have.map(Number).includes(v))
+      : kind === "is" || kind === "priority" ? values.some((v) => have.includes(v))
+        : values.some((v) => have.some((h) => String(h).includes(v)));
+    if (!hit) return false;
+  }
+  if (parsed.since !== null && !list("at").some((at) => Number(at) >= parsed.since)) return false;
+  return true;
+}
+
+/** The repository a GitHub link `url` is in ("owner/name"), or an Azure Repos one
+ * ("project/name"), else null. */
+function paneFindRepoOf(url) {
+  const m = /^https?:\/\/[^/]+\/[^/]+\/([^/]+)\/_git\/([^/?#]+)/.exec(url ?? "")
+    ?? /^https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/(?:pull|issues)\//.exec(url ?? "");
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
+/** Task `t`'s record (GET /api/state's tasks), as its card shows it. */
+function paneFindTaskRecord(t) {
+  const shown = typeof shownStatus === "function" ? shownStatus(t) : t.status;
+  const peer = typeof peerShown === "function" ? peerShown(t.target) : t.target;
+  const paused = t.paused?.plan || t.paused?.step;
+  return {
+    text: [t.prompt, t.step, t.plan_run?.title],
+    numbers: [t.id],
+    is: [t.status, shown, paused ? "paused" : null, t.approval ? "approval" : null],
+    peer: [t.target, peer, t.squad, t.for_peer],
+    repo: [t.shape?.repo, t.shape?.project, paneFindRepoOf(t.pull?.url), paneFindRepoOf(t.issue?.url),
+      paneFindRepoOf(t.plan_issue?.url)],
+    plan: [t.plan],
+    pr: [t.pull?.number],
+    issue: [t.issue?.number, t.plan_issue?.number, t.plan_run?.p0_issue?.number],
+    model: [t.model, t.shape?.model],
+    priority: t.plan != null ? [t.plan_run?.priority ?? "normal"] : [],
+    at: [t.started_ms, t.finished_ms],
+  };
+}
+
+/** Several records as one: each field's values, together. */
+function paneFindMerge(records) {
+  const merged = {};
+  for (const r of records) {
+    for (const [k, values] of Object.entries(r)) merged[k] = [...(merged[k] ?? []), ...values];
+  }
+  return merged;
+}
+
+/** The record of the plan card of the family `root` starts (planFamilies' `plans`): all its
+ * runs' steps, and the family's state as its newest run has it: running, waiting, failed,
+ * cancelled, else done (skipped when it skipped every step). */
+function paneFindPlanRecord(plans, root) {
+  const members = planFamilyMembers(plans, root);
+  const steps = members.flatMap((id) => plans.get(id).steps);
+  const record = paneFindMerge(steps.map(paneFindTaskRecord));
+  const newest = plans.get(members.at(-1)).steps;
+  const states = newest.map((s) => (typeof shownStatus === "function" ? shownStatus(s) : s.status));
+  const overall = ["running", "waiting", "failed", "cancelled"].find((s) => states.includes(s))
+    ?? (states.length && states.every((s) => s === "skipped") ? "skipped" : "done");
+  record.is = [overall, ...record.is.filter((s) => s === "paused" || s === "approval")];
+  return record;
+}
+
+/** Evidence run `r`'s record (GET /api/runs), with `status` its card's (done, failed, skipped). */
+function paneFindRunRecord(r, status) {
+  return {
+    text: [r.id, r.title],
+    is: [status, r.passed ? "passed" : r.claims ? "failed" : null],
+    plan: [r.plan],
+    at: [r.started_unix != null ? r.started_unix * 1000 : null],
+  };
+}
+
+/** Schedule `s`'s record (GET /api/schedules). */
+function paneFindScheduleRecord(s) {
+  return {
+    text: [s.name, s.plan],
+    is: [s.running ? "running" : s.enabled ? "active" : "paused", s.last_status],
+    at: [s.last_run_unix != null ? s.last_run_unix * 1000 : null],
+  };
+}
+
+/** Inbox request `r`'s record (GET /api/inbox). */
+function paneFindInboxRecord(r) {
+  return {
+    is: [r.state],
+    peer: [r.from],
+    repo: [r.triage?.repo],
+    model: [r.triage?.model],
+    at: [r.asked_ms, ...(r.places ?? []).map((p) => p.at_ms)],
+  };
+}
+
+/** Gives card `node` the record the find's qualifiers read: `node`, for the section to draw. */
+function paneFindTag(node, record) {
+  node.paneFind = record;
+  return node;
+}
+
+/** The find's query as `hash` gives it: null unless `hash` is the Tasks pane's address with q
+ * (#tasks?q=…); "" for an empty q. */
+function paneFindFromHash(hash) {
+  const route = paneFilterRoute(hash);
+  return route && route.pane === "tasks" && route.params.has("q") ? route.params.get("q") : null;
+}
+
+/** The address that shows `query`, from `hash`: q set (none for an empty query), every other
+ * parameter kept as it was. Null leaves the address as it is: it is another page's
+ * (#settings/…), or it would not change. "" is the main page again. */
+function paneFindHash(hash, query) {
+  const here = hash === "#" ? "" : hash ?? "";
+  const route = here === "" ? { pane: "tasks", params: new URLSearchParams() } : paneFilterRoute(here);
+  if (!route || route.pane !== "tasks") return null;
+  if (query.trim()) route.params.set("q", query);
+  else route.params.delete("q");
+  const params = route.params.toString();
+  const next = params ? `#tasks?${params}` : here === "" ? "" : "#tasks";
+  return next === here ? null : next;
+}
+
+/** Where the browser keeps the find's query for `profile`. */
+function paneFindKey(profile) {
+  return `proofkin-pane-find:${profile}`;
+}
+
+/** The query kept in `storage` under `key`: "" when none is, or the browser refuses. */
+function paneFindLoad(storage, key) {
+  try {
+    const text = storage?.getItem(key) ?? null;
+    return typeof text === "string" ? text : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Keeps `query` in `storage` under `key`, or forgets it once empty. False when the browser
+ * refuses: the address keeps it still. */
+function paneFindSave(storage, key, query) {
+  try {
+    if (query.trim()) storage.setItem(key, query);
+    else storage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** What a section's link says of its count: "3 of 41". */
+function paneFindCount(shown, total) {
+  return `${shown} of ${total}`;
+}
+
+/** What the status line says of a find: "4 matches in 2 sections", or that nothing matches
+ * `query`. */
+function paneFindStatus(query, matches, sections) {
+  if (!matches) return `Nothing in this pane matches “${query.trim()}”. Escape clears the find.`;
+  const m = `${matches} ${matches === 1 ? "match" : "matches"}`;
+  return `${m} in ${sections} ${sections === 1 ? "section" : "sections"}`;
+}
+
+/** The find bar on the page's #pane-find, or null without one: { query, set(query), refresh() }.
+ * `options`: win (the window, or a stand-in in tests), storage (else win.localStorage), profile
+ * (else the page's), now() (else Date.now), onChange(query), called after a person changes the
+ * query (or the address does). refresh() finds again in every section, as a
+ * section drawing its list makes it do by itself where the browser watches it
+ * (MutationObserver). */
+function paneFind(options = {}) {
+  const win = options.win ?? window;
+  const doc = options.document ?? document;
+  const input = doc.getElementById("pane-find-input");
+  if (!input) return null;
+  const now = options.now ?? (() => Date.now());
+  let storage = options.storage;
+  if (storage === undefined) {
+    try {
+      storage = win.localStorage;
+    } catch {
+      // The browser refuses storage to this page: the address alone keeps the query.
+      storage = null;
+    }
+  }
+  const key = paneFindKey(options.profile ?? paneFilterProfile(doc));
+  const error = doc.getElementById("pane-find-error");
+  const status = doc.getElementById("pane-find-status");
+  const nav = doc.getElementById("pane-find-sections");
+  const linked = paneFindFromHash(win.location.hash);
+  let query = linked ?? paneFindLoad(storage, key);
+  if (linked !== null) paneFindSave(storage, key, query);
+  input.value = query;
+
+  // One entry per section, made once and changed in place, so a focused link keeps its focus.
+  const entries = PANE_FIND_SECTIONS.map((s) => {
+    const count = doc.createElement("span");
+    count.className = "count";
+    const link = doc.createElement("a");
+    link.setAttribute("href", `#${s.heading}`);
+    link.append(`${s.label} `, count);
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      const heading = doc.getElementById(s.heading);
+      if (!heading) return;
+      if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+      heading.scrollIntoView?.({ block: "start" });
+      heading.focus();
+    });
+    const plain = doc.createElement("span");
+    plain.className = "muted";
+    const item = doc.createElement("li");
+    item.setAttribute("data-section", s.id);
+    item.hidden = true;
+    return { s, item, link, count, plain };
+  });
+  nav?.querySelector("ul")?.replaceChildren(...entries.map((e) => e.item));
+
+  /** What the last find found: { matches, sections }. */
+  let last = null;
+  let said = "";
+  let force = false;
+  let timer = null;
+
+  /** The cards of list `node`: its items, and those of the lists inside an item that groups
+   * them (data-find-group, as Tasks' status groups are), not the group itself. */
+  function cardsIn(node) {
+    return [...node.children].filter((c) => c.localName === "li").flatMap((c) => (c.hasAttribute("data-find-group")
+      ? [...c.children].filter((n) => n.localName === "ol" || n.localName === "ul").flatMap(cardsIn)
+      : [c]));
+  }
+
+  function cards(id) {
+    const list = doc.getElementById(id);
+    return list ? cardsIn(list) : [];
+  }
+
+  function sectionShown(heading) {
+    for (let n = heading?.parentNode; n && n.localName; n = n.parentNode) {
+      if (n.hidden) return false;
+      if (n.localName === "section") return true;
+    }
+    return Boolean(heading);
+  }
+
+  function find() {
+    const parsed = paneFindParse(query, now());
+    const active = paneFindActive(parsed);
+    let matches = 0;
+    let sections = 0;
+    for (const e of entries) {
+      let shown = 0;
+      let total = 0;
+      for (const id of e.s.lists) {
+        for (const card of cards(id)) {
+          // A placeholder ("No tasks yet") is no card; one its section hides stays hidden.
+          const empty = (card.getAttribute("class") ?? "").split(/\s+/).includes("empty");
+          const miss = active && !empty && !paneFindMatch(parsed, card.textContent, card.paneFind ?? null);
+          card.classList.toggle("pane-find-miss", miss);
+          if (empty || card.hidden) continue;
+          total += 1;
+          if (!miss) shown += 1;
+        }
+      }
+      const visible = active && total > 0 && sectionShown(doc.getElementById(e.s.heading));
+      e.item.hidden = !visible;
+      if (!visible) continue;
+      matches += shown;
+      if (shown) sections += 1;
+      const text = paneFindCount(shown, total);
+      if (e.count.textContent !== text) e.count.textContent = text;
+      // A section without a match is named, not linked: there is nothing there to go to.
+      const want = shown ? e.link : e.plain;
+      if (!shown && e.plain.textContent !== `${e.s.label} ${text}`) e.plain.textContent = `${e.s.label} ${text}`;
+      if (e.item.firstElementChild !== want) e.item.replaceChildren(want);
+    }
+    if (nav) nav.hidden = !active;
+    last = { active, matches, sections, errors: parsed.errors };
+    schedule();
+  }
+
+  function speak() {
+    timer = null;
+    if (!last) return;
+    const words = last.errors.join(" ");
+    if (error.textContent !== words) error.textContent = words;
+    if (last.errors.length) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+    const text = last.active ? paneFindStatus(query, last.matches, last.sections) : "";
+    // A live update is said only once what it finds changed; a person's change always is.
+    if (!force && text === said) return;
+    force = false;
+    said = text;
+    status.textContent = text;
+  }
+
+  function schedule() {
+    if (timer !== null) win.clearTimeout(timer);
+    timer = win.setTimeout(speak, PANE_FIND_SAY_MS);
+  }
+
+  function show(next) {
+    query = next;
+    if (input.value !== query) input.value = query;
+    force = true;
+    find();
+    options.onChange?.(query);
+  }
+
+  function change(next) {
+    paneFindSave(storage, key, next);
+    const hash = paneFindHash(win.location.hash, next);
+    if (hash !== null) {
+      win.history.replaceState(null, "", hash === "" ? `${win.location.pathname}${win.location.search}` : hash);
+    }
+    show(next);
+  }
+
+  input.addEventListener("input", () => change(input.value));
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !input.value) return;
+    e.preventDefault();
+    change("");
+  });
+  // A link opened in this tab, or the address edited, sets the query.
+  win.addEventListener("hashchange", () => {
+    const given = paneFindFromHash(win.location.hash);
+    if (given === null || given === query) return;
+    paneFindSave(storage, key, given);
+    show(given);
+  });
+  // A section drawing its list again finds again, so its new cards follow the query.
+  if (typeof win.MutationObserver === "function") {
+    const watch = new win.MutationObserver(() => find());
+    for (const s of PANE_FIND_SECTIONS) {
+      for (const id of s.lists) {
+        const list = doc.getElementById(id);
+        if (list) watch.observe(list, { childList: true });
+      }
+    }
+  }
+  find();
+  return {
+    get query() {
+      return query;
+    },
+    set: (next) => change(next),
+    refresh: find,
+  };
+}
+
+/** The page's find bar, once the page has loaded. */
+let paneFindOnPage = null;
+
+/** What the page's find bar finds now: "" before it loads, or on a page without one. */
+function paneFindQuery() {
+  return paneFindOnPage?.query ?? "";
+}
+
+if (typeof document === "object" && typeof window === "object" && document.addEventListener) {
+  document.addEventListener("DOMContentLoaded", () => {
+    // Tasks groups its cards by what the find matches too: they are drawn again as it changes.
+    // (Tasks is first drawn once the agent's state comes, after this.)
+    paneFindOnPage = paneFind({ onChange: () => (typeof renderTasks === "function" ? renderTasks() : undefined) });
+  }, { once: true });
+}

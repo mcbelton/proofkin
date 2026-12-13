@@ -180,7 +180,16 @@ impl StoredTask {
             evidence: known(self.evidence.as_deref(), &["verified", "unverified"]),
             preview: None,
             preview_label: None,
-            via: known(self.via.as_deref(), &["MCP", "A2A", develop::VIA]),
+            via: known(
+                self.via.as_deref(),
+                &[
+                    "MCP",
+                    "A2A",
+                    develop::VIA,
+                    inbox::VIA,
+                    plan_runs::SCHEDULE_VIA,
+                ],
+            ),
             run: self.run,
             progress: None,
             waiting_since_ms: None,
@@ -568,5 +577,27 @@ mod tests {
             (kept.who.as_str(), kept.peer.as_deref(), kept.started_ms),
             ("#qa:app", Some("w1"), Some(2_000))
         );
+    }
+
+    /// Tasks' kind filter tells plans the Inbox or a schedule started from the rest (#2498):
+    /// their steps keep who started them after a restart, as a lead's do; a `via` this agent
+    /// never sets is dropped.
+    #[test]
+    fn a_plan_step_keeps_whether_the_inbox_or_a_schedule_started_it_after_a_restart() {
+        let plan = Plan::parse("build #qa:app Build it").unwrap();
+        let restored = |via: &str| {
+            let mut task = step_view(1, 1, &plan.steps[0], None);
+            task.status = "done";
+            let mut saved = serde_json::to_value(StoredTask::from(&task)).unwrap();
+            saved["via"] = json!(via);
+            serde_json::from_value::<StoredTask>(saved)
+                .unwrap()
+                .into_view()
+                .via
+        };
+        assert_eq!(restored("Inbox"), Some(inbox::VIA));
+        assert_eq!(restored("Schedule"), Some(plan_runs::SCHEDULE_VIA));
+        assert_eq!(restored("Develop"), Some(develop::VIA));
+        assert_eq!(restored("Somewhere"), None);
     }
 }

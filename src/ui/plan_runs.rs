@@ -1750,6 +1750,9 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
     Ok(open)
 }
 
+/// How the plans a schedule starts say who started them: Tasks can show and filter them.
+pub(super) const SCHEDULE_VIA: &str = "Schedule";
+
 /// Runs the profile's scheduled plans like plans started here, so their steps show
 /// up as tasks. Checks every 30 seconds (`PROOFKIN_SCHEDULE_TICK_SECS` overrides it).
 pub(super) fn start_scheduler(shared: &AppState) {
@@ -1757,8 +1760,8 @@ pub(super) fn start_scheduler(shared: &AppState) {
     let weak = Arc::downgrade(shared);
     let launch: Launch = Arc::new(move |schedule: Schedule| {
         let s = weak.upgrade().context("the agent stopped")?;
-        let started =
-            start_plan_now(&s, schedule.plan.clone(), None, None).map_err(|e| anyhow!(e))?;
+        let started = start_plan_now(&s, schedule.plan.clone(), Some(SCHEDULE_VIA), None)
+            .map_err(|e| anyhow!(e))?;
         s.system(
             "task",
             format!(

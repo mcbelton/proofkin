@@ -1,0 +1,405 @@
+// Proofkin web UI: the filter-and-sort toolbar every section of a pane shares (#2497): toggle
+// chips (aria-pressed) that show only the items they match, a sort select, the "N of M" count,
+// Clear, and a polite status line ("3 of 41 shown") said once the list settles. A section's
+// filters and sort are kept per profile in the browser's storage and in the address
+// (#tasks?is=failed&sort=oldest), so a reload or a shared link keeps them; Clear resets both.
+// As the Settings page's "Find a setting" (ui/settings.js) does, the address, the storage and
+// the matching are pure functions, tested in node (tests/pane_filter.test.cjs); the toolbar
+// itself uses app.js's el.
+//
+// A section describes its toolbar once:
+//   { id: "tasks", pane: "tasks", prefix: "", label: "Tasks",
+//     chips: [{ param: "is", value: "failed", label: "Failed", test: (item) => … }, …],
+//     sorts: [{ value: "newest", label: "Newest first", compare: (a, b) => … }, …] }
+// `pane` is the address's route (#tasks); `prefix` keeps the section's parameters apart from
+// the other sections' in the same address ("runs-" makes them runs-is and runs-sort). A chip's
+// `param` (default "is", never "sort") groups it: chips of one parameter show the items any of
+// them matches, chips of different parameters must all match. The first sort is the default.
+// A section with many parameters lays its chips out in labelled groups (#2498):
+//   groups: [{ param: "is", label: "Status" },
+//            { param: "on", label: "Runs on", more: true, values: (items) => [{ value, label }],
+//              test: (item, value) => … }, …]
+// each its own group of chips under its label, those marked `more` inside a "More filters"
+// disclosure that says how many are on. A group with `values` is open: its chips are the
+// values its items have (a peer, a repository), found again each time the list is drawn, and
+// one that is on stays while no item has it, so it can be turned off; any value of it is kept
+// in the address and storage, and `test` says whether an item has it.
+// paneFilterBar(spec, { onChange }) makes the toolbar: put its node in the section once, and
+// draw the section's list from bar.apply(items) each time, live updates too, so they keep the
+// filters and the focus stays on the toolbar's control while the list is drawn again.
+"use strict";
+
+/** How long the list must settle before the status line says how much it shows. */
+const PANE_FILTER_SAY_MS = 400;
+
+/** The most values of an open parameter kept, and the longest. */
+const PANE_FILTER_OPEN_MAX = 50;
+const PANE_FILTER_OPEN_LEN = 200;
+
+/** The parameter `name` of `spec`'s section in the address. */
+function paneFilterParam(spec, name) {
+  return `${spec.prefix ?? ""}${name}`;
+}
+
+/** The parameters of `spec`'s chips and groups, in their order, each once. */
+function paneFilterParams(spec) {
+  return [...new Set([...(spec.chips ?? []).map((c) => c.param ?? "is"), ...(spec.groups ?? []).map((g) => g.param)])];
+}
+
+/** `spec`'s group of parameter `param`, or null. */
+function paneFilterGroup(spec, param) {
+  return (spec.groups ?? []).find((g) => g.param === param) ?? null;
+}
+
+/** Whether `param` is open: its group finds its values among the items. */
+function paneFilterOpen(spec, param) {
+  return typeof paneFilterGroup(spec, param)?.values === "function";
+}
+
+/** No chip on, and the first sort. */
+function paneFilterDefaults(spec) {
+  return { on: {}, sort: spec.sorts?.[0]?.value ?? "" };
+}
+
+/** `raw` as a state of `spec`'s toolbar: { on: { param: [values] }, sort }, with only the chips
+ * the spec has (in its order, each once, a parameter without any left out), any value of an
+ * open parameter (each once, as given, up to PANE_FILTER_OPEN_MAX), and a sort it has (else the
+ * default). */
+function paneFilterClean(spec, raw) {
+  const on = {};
+  for (const param of paneFilterParams(spec)) {
+    const given = raw?.on?.[param];
+    const list = Array.isArray(given) ? given.map(String) : [];
+    const wanted = new Set(list);
+    const values = paneFilterOpen(spec, param)
+      ? [...new Set(list.filter((v) => v !== "" && v.length <= PANE_FILTER_OPEN_LEN))].slice(0, PANE_FILTER_OPEN_MAX)
+      : (spec.chips ?? []).filter((c) => (c.param ?? "is") === param && wanted.has(c.value)).map((c) => c.value);
+    if (values.length) on[param] = values;
+  }
+  const sort = (spec.sorts ?? []).some((s) => s.value === raw?.sort) ? raw.sort : paneFilterDefaults(spec).sort;
+  return { on, sort };
+}
+
+/** Whether a chip is on, so the section shows only some of its items. */
+function paneFilterActive(state) {
+  return Object.keys(state.on).length > 0;
+}
+
+/** Whether `state` is `spec`'s defaults: nothing for Clear to reset. */
+function paneFilterIsDefault(spec, state) {
+  return !paneFilterActive(state) && state.sort === paneFilterDefaults(spec).sort;
+}
+
+/** Where `hash` goes: { pane, params } for an address `#pane` or `#pane?a=1&b=2`, else null
+ * (the main page's "", #settings/<section>, a sign-in link's #t=…). */
+function paneFilterRoute(hash) {
+  const m = /^#([a-z][\w-]*)(?:\?(.*))?$/.exec(hash ?? "");
+  return m ? { pane: m[1], params: new URLSearchParams(m[2] ?? "") } : null;
+}
+
+/** `spec`'s state as `hash` gives it, { state, given }: null unless `hash` is the address of the
+ * spec's pane; `given` is whether it names any of the section's parameters (those it doesn't
+ * name are the defaults). */
+function paneFilterFromHash(spec, hash) {
+  const route = paneFilterRoute(hash);
+  if (!route || route.pane !== spec.pane) return null;
+  const on = {};
+  let given = false;
+  for (const param of paneFilterParams(spec)) {
+    const values = route.params.getAll(paneFilterParam(spec, param));
+    if (values.length) given = true;
+    on[param] = values;
+  }
+  const sortParam = paneFilterParam(spec, "sort");
+  if (route.params.has(sortParam)) given = true;
+  return { state: paneFilterClean(spec, { on, sort: route.params.get(sortParam) }), given };
+}
+
+/** The address that shows `state` for `spec`'s section, from `hash`: the section's parameters
+ * set (none for a default), every other one kept as it was. Null leaves the address as it is:
+ * it is another page's (#settings/…), or it would not change. "" is the main page again. */
+function paneFilterHash(spec, hash, state) {
+  const here = hash === "#" ? "" : hash ?? "";
+  const route = here === "" ? { pane: spec.pane, params: new URLSearchParams() } : paneFilterRoute(here);
+  if (!route || route.pane !== spec.pane) return null;
+  const params = route.params;
+  for (const param of paneFilterParams(spec)) params.delete(paneFilterParam(spec, param));
+  params.delete(paneFilterParam(spec, "sort"));
+  for (const [param, values] of Object.entries(state.on)) {
+    for (const value of values) params.append(paneFilterParam(spec, param), value);
+  }
+  if (state.sort !== paneFilterDefaults(spec).sort) params.set(paneFilterParam(spec, "sort"), state.sort);
+  const query = params.toString();
+  const next = query ? `#${spec.pane}?${query}` : here === "" ? "" : `#${spec.pane}`;
+  return next === here ? null : next;
+}
+
+/** The profile the page belongs to, from its <meta name="proofkin-profile">. */
+function paneFilterProfile(doc = document) {
+  return doc.querySelector('meta[name="proofkin-profile"]')?.getAttribute("content") ?? "";
+}
+
+/** Where the browser keeps `spec`'s state for `profile`. */
+function paneFilterKey(profile, spec) {
+  return `proofkin-pane-filter:${profile}:${spec.id}`;
+}
+
+/** `spec`'s state kept in `storage` under `key`. The defaults when none is kept, when the
+ * browser refuses its storage, or when what is kept isn't a state (left by an older page). */
+function paneFilterLoad(storage, key, spec) {
+  let text = null;
+  try {
+    text = storage?.getItem(key) ?? null;
+  } catch {
+    return paneFilterDefaults(spec);
+  }
+  if (text === null) return paneFilterDefaults(spec);
+  try {
+    return paneFilterClean(spec, JSON.parse(text));
+  } catch {
+    return paneFilterDefaults(spec);
+  }
+}
+
+/** Keeps `state` in `storage` under `key`, or forgets it once it is the defaults. False when
+ * the browser refuses (its storage blocked or full): the address keeps the state still. */
+function paneFilterSave(storage, key, spec, state) {
+  try {
+    if (paneFilterIsDefault(spec, state)) storage.removeItem(key);
+    else storage.setItem(key, JSON.stringify(state));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The `items` `state` shows, in its sort's order: those that, for each parameter with a chip
+ * on, match one of its chips that are on (have one of an open parameter's values). `items`
+ * stays as it was. */
+function paneFilterApply(spec, state, items) {
+  const tests = Object.entries(state.on).map(([param, values]) => {
+    if (paneFilterOpen(spec, param)) {
+      const group = paneFilterGroup(spec, param);
+      return (item) => values.some((v) => group.test(item, v));
+    }
+    const chips = (spec.chips ?? []).filter((c) => (c.param ?? "is") === param && values.includes(c.value));
+    return (item) => chips.some((c) => c.test(item));
+  });
+  const shown = items.filter((item) => tests.every((test) => test(item)));
+  const sort = (spec.sorts ?? []).find((s) => s.value === state.sort);
+  return sort?.compare ? shown.sort(sort.compare) : shown;
+}
+
+/** The count by the toolbar: "3 of 41" while a chip filters, else "41". */
+function paneFilterCount(shown, total, active) {
+  return active ? `${shown} of ${total}` : String(total);
+}
+
+/** What the status line says of the list: "3 of 41 shown", "All 41 shown", "Nothing to show",
+ * with the order when it isn't the default ("3 of 41 shown, oldest first"). */
+function paneFilterStatus(shown, total, active, sortLabel = null) {
+  const words = !total ? "Nothing to show"
+    : !active ? `All ${total} shown`
+      : !shown ? `None of ${total} shown. Clear shows them all.`
+        : `${shown} of ${total} shown`;
+  return sortLabel && total ? `${words}, ${sortLabel.toLowerCase()}` : words;
+}
+
+/** The toolbar for `spec`'s section: { node, state, apply(items), clear() }. `options`: win
+ * (the window, or a stand-in in tests), storage (else win.localStorage), profile (else the
+ * page's), and onChange(state), called after a person changes a chip, the sort, Clear or the
+ * address, to draw the section's list again through apply. */
+function paneFilterBar(spec, options = {}) {
+  const win = options.win ?? window;
+  let storage = options.storage;
+  if (storage === undefined) {
+    try {
+      storage = win.localStorage;
+    } catch {
+      // The browser refuses storage to this page: the address alone keeps the state.
+      storage = null;
+    }
+  }
+  const key = paneFilterKey(options.profile ?? paneFilterProfile(), spec);
+  const linked = paneFilterFromHash(spec, win.location.hash);
+  let state = linked?.given ? linked.state : paneFilterLoad(storage, key, spec);
+  if (linked?.given) paneFilterSave(storage, key, spec, state);
+
+  const id = `${spec.id}-filter`;
+  const chipButton = (param, value, label, title = undefined) => el("button", {
+    type: "button", class: "chip pane-filter-chip", "aria-pressed": "false", title,
+    "data-param": param, "data-chip": value, text: label,
+    onclick: () => toggle(param, value),
+  });
+  const chips = (spec.chips ?? []).map((chip) => chipButton(chip.param ?? "is", chip.value, chip.label, chip.title));
+  /** The open groups' chips, by parameter: { group, holder, buttons: Map(value → button) }. */
+  const open = new Map();
+  const sort = spec.sorts?.length
+    ? el("select", { id: `${id}-sort`, onchange: () => change({ on: state.on, sort: sort.value }) },
+      spec.sorts.map((s) => el("option", { value: s.value, text: s.label })))
+    : null;
+  const count = el("span", { class: "count", id: `${id}-count` });
+  const clear = el("button", {
+    type: "button", class: "btn small", id: `${id}-clear`,
+    title: `Show every item of ${spec.label}, in the first order`, onclick: () => bar.clear(),
+  }, "Clear");
+  const status = el("p", { class: "visually-hidden", id: `${id}-status`, role: "status" });
+  let chipNodes = [];
+  let more = null;
+  let moreSummary = null;
+  if (spec.groups?.length) {
+    const shown = [];
+    const hidden = [];
+    for (const g of spec.groups) {
+      const labelId = `${id}-${g.param}-label`;
+      const holder = el("span", { class: "pane-filter-chip-list" },
+        chips.filter((b) => b.getAttribute("data-param") === g.param));
+      if (paneFilterOpen(spec, g.param)) open.set(g.param, { group: g, holder, buttons: new Map() });
+      (g.more ? hidden : shown).push(el("span", {
+        class: "pane-filter-chips", role: "group", "aria-labelledby": labelId, "data-group": g.param,
+      }, el("span", { class: "muted small", id: labelId, text: g.label }), holder));
+    }
+    chipNodes = shown;
+    if (hidden.length) {
+      moreSummary = el("summary", { id: `${id}-more-summary`, text: "More filters" });
+      more = el("details", { class: "pane-filter-more", id: `${id}-more` }, moreSummary,
+        el("div", { class: "pane-filter-more-body" }, hidden));
+      chipNodes.push(more);
+    }
+  } else if (chips.length) {
+    chipNodes = [el("span", { class: "pane-filter-chips", role: "group", "aria-labelledby": `${id}-show` },
+      el("span", { class: "muted small", id: `${id}-show`, text: "Show only" }), chips)];
+  }
+  const node = el("div", { class: "pane-filter", id, role: "group", "aria-label": `Filter and sort ${spec.label}` },
+    chipNodes,
+    sort ? el("span", { class: "pane-filter-sort" },
+      el("label", { class: "small", for: `${id}-sort`, text: "Sort" }), sort) : null,
+    count, clear, status);
+
+  /** What apply last saw: { shown, total }. */
+  let last = null;
+  /** What the status line last said, and whether a person's change must be said even so. */
+  let said = "";
+  let force = false;
+  let timer = null;
+
+  /** An open group's chips: the values `items` have, then those on that none has, each once;
+   * the buttons kept are the same nodes, so one with focus keeps it. */
+  function openChips(items) {
+    for (const [param, o] of open) {
+      const found = o.group.values(items) ?? [];
+      const values = new Map(found.map((v) => [String(v.value), v.label ?? String(v.value)]));
+      for (const v of state.on[param] ?? []) if (!values.has(v)) values.set(v, v);
+      const next = [...values].map(([value, label]) => {
+        let b = o.buttons.get(value);
+        if (!b) {
+          b = chipButton(param, value, label);
+          o.buttons.set(value, b);
+        } else if (b.textContent !== label) b.textContent = label;
+        return b;
+      });
+      for (const value of [...o.buttons.keys()]) if (!values.has(value)) o.buttons.delete(value);
+      const now = [...o.holder.children];
+      if (now.length !== next.length || now.some((b, i) => b !== next[i])) o.holder.replaceChildren(...next);
+    }
+  }
+
+  // Changes the controls' attributes and text only, never the nodes, so focus stays put.
+  function draw() {
+    for (const b of [...chips, ...[...open.values()].flatMap((o) => [...o.buttons.values()])]) {
+      const on = Boolean(state.on[b.getAttribute("data-param")]?.includes(b.getAttribute("data-chip")));
+      if (b.getAttribute("aria-pressed") !== String(on)) b.setAttribute("aria-pressed", String(on));
+    }
+    if (moreSummary) {
+      const n = (spec.groups ?? []).filter((g) => g.more).reduce((sum, g) => sum + (state.on[g.param]?.length ?? 0), 0);
+      const text = n ? `More filters (${n} on)` : "More filters";
+      if (moreSummary.textContent !== text) moreSummary.textContent = text;
+    }
+    if (sort && sort.value !== state.sort) sort.value = state.sort;
+    // aria-disabled, not disabled: Clear keeps the focus it had once it has nothing to reset.
+    clear.setAttribute("aria-disabled", String(paneFilterIsDefault(spec, state)));
+    if (last) {
+      const text = paneFilterCount(last.shown, last.total, paneFilterActive(state));
+      if (count.textContent !== text) count.textContent = text;
+    }
+  }
+
+  function speak() {
+    timer = null;
+    if (!last) return;
+    const active = paneFilterActive(state);
+    const order = state.sort === paneFilterDefaults(spec).sort ? null
+      : spec.sorts.find((s) => s.value === state.sort)?.label;
+    const text = paneFilterStatus(last.shown, last.total, active, order);
+    // A live update is said only while it filters, and only once what it shows changed.
+    if (!force && (!active || text === said)) return;
+    force = false;
+    said = text;
+    status.textContent = text;
+  }
+
+  function schedule() {
+    if (timer !== null) win.clearTimeout(timer);
+    timer = win.setTimeout(speak, PANE_FILTER_SAY_MS);
+  }
+
+  function show(next) {
+    state = next;
+    draw();
+    force = true;
+    options.onChange?.(state);
+    schedule();
+  }
+
+  function change(next) {
+    const clean = paneFilterClean(spec, next);
+    paneFilterSave(storage, key, spec, clean);
+    const hash = paneFilterHash(spec, win.location.hash, clean);
+    if (hash !== null) {
+      win.history.replaceState(null, "", hash === "" ? `${win.location.pathname}${win.location.search}` : hash);
+    }
+    show(clean);
+  }
+
+  function toggle(param, value) {
+    const values = state.on[param] ?? [];
+    const next = values.includes(value) ? values.filter((v) => v !== value) : [...values, value];
+    change({ on: { ...state.on, [param]: next }, sort: state.sort });
+  }
+
+  // A link opened in this tab, or the address edited, sets the section's filters when it names
+  // them, as opening the page does: one that names none (#tasks?q=…) leaves them as they are.
+  win.addEventListener("hashchange", () => {
+    const given = paneFilterFromHash(spec, win.location.hash);
+    if (!given?.given || JSON.stringify(given.state) === JSON.stringify(state)) return;
+    paneFilterSave(storage, key, spec, given.state);
+    show(given.state);
+  });
+
+  const bar = {
+    node,
+    get state() {
+      return state;
+    },
+    /** The items the section shows of `items`, in order; updates the count and, once the
+     * list settles, the status line. */
+    apply(items) {
+      const shown = paneFilterApply(spec, state, items);
+      last = { shown: shown.length, total: items.length };
+      openChips(items);
+      draw();
+      schedule();
+      return shown;
+    },
+    /** Clear: every chip off and the first sort, in storage and the address too. */
+    clear() {
+      if (paneFilterIsDefault(spec, state)) return;
+      change(paneFilterDefaults(spec));
+    },
+  };
+  openChips([]);
+  draw();
+  // Filters under More filters that the address or storage turned on stay in sight.
+  if (more && (spec.groups ?? []).some((g) => g.more && state.on[g.param])) more.open = true;
+  return bar;
+}
