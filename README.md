@@ -6238,10 +6238,11 @@ review @alice:app verify=test Check the change:
   limit. The time the model waits for checks doesn't count toward a Copilot run's hour.
   A call the client cancels stops its check and still counts toward the limit;
   a cancelled call that hasn't started never runs or counts. Closing the server's input also
-  stops a running check. In a step checked with `deps`, the tool runs `deps` first after
-  a `Cargo.toml` changed, and a failing `deps` is the answer (see **Updating Rust
-  dependencies**). These runs help the model find mistakes before it finishes; they
-  aren't evidence. The runtime runs the checks again after the model, and only those runs count.
+  stops a running check, and the server ends within seconds. In a step checked with `deps`,
+  the tool runs `deps` first after a `Cargo.toml` changed, and a failing `deps` is the answer
+  (see **Updating Rust dependencies**). These runs help the model find mistakes before it
+  finishes; they aren't evidence. The runtime runs the checks again after the model, and only
+  those runs count.
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
   this machine (3 checks running)**. A step's own `timeout=` doesn't count that wait, nor
   the time the runtime's checks run: it counts them apart, and each check keeps its own
@@ -6396,7 +6397,8 @@ request them. Their environment has no inherited credential variables (`GH_TOKEN
 `ANTHROPIC_API_KEY`, ...). Check commands and the processes they start run at below-normal
 priority (Below Normal on Windows, niceness 10 or lower priority on Unix), so builds and
 tests leave CPU time for the agent's connections. Each check may run for up to 30 minutes,
-and on a timeout or cancellation everything it started is killed.
+and on a timeout or cancellation everything it started is killed: on Windows the job object
+that holds all of its processes ends them, even one whose parent has already exited.
 
 #### The run performance ledger
 

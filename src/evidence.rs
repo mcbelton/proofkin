@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
+use crate::check_cost::Meter;
 use crate::check_slots::{CheckSlots, SlotWait};
 use crate::factory::routing::Fallback;
 use crate::llm::Provider;
@@ -1058,18 +1059,18 @@ async fn run_check_command(
     }
     let live = options.live.as_ref();
     let mut cost = None;
-    let (exit_code, output) = match cmd.spawn() {
+    let (exit_code, output) = match Running::start(&mut cmd) {
         Err(e) => (None, format!("could not start the check: {e}")),
-        Ok(mut child) => {
-            if let (Some(pid), Some(id)) = (&options.pid, child.id()) {
+        Ok(mut running) => {
+            if let (Some(pid), Some(id)) = (&options.pid, running.child.id()) {
                 pid.store(id, std::sync::atomic::Ordering::SeqCst);
             }
-            // Kills the tree unless the check finishes (timeout or cancellation).
-            let mut guard = TreeGuard {
-                pid: child.id(),
-                meter: crate::check_cost::Meter::start(&child),
-            };
-            let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+            let Running {
+                child,
+                stdout,
+                stderr,
+                ..
+            } = &mut running;
             let work = async {
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let read_out = async {
@@ -1085,18 +1086,21 @@ async fn run_check_command(
                 let (_, _, status) = tokio::join!(read_out, read_err, child.wait());
                 (out, err, status)
             };
+            // If its run is cancelled while it waits here, dropping `running` stops the check.
             match tokio::time::timeout(timeout, work).await {
                 Ok((out, err, Ok(status))) => {
-                    guard.pid = None;
-                    cost = guard.cost();
+                    cost = running.finish();
                     let mut text = String::from_utf8_lossy(&out).into_owned();
                     text += &String::from_utf8_lossy(&err);
                     (status.code(), text)
                 }
-                Ok((_, _, Err(e))) => (None, format!("the check failed to run: {e}")),
+                Ok((_, _, Err(e))) => {
+                    running.stop().await;
+                    (None, format!("the check failed to run: {e}"))
+                }
                 Err(_) => {
-                    guard.end();
-                    cost = guard.cost();
+                    running.stop().await;
+                    cost = running.finish();
                     (None, format!("timed out after {}s", timeout.as_secs()))
                 }
             }
@@ -1192,38 +1196,304 @@ fn first_error_line(output: &str) -> String {
     crate::runs::one_line(line).chars().take(500).collect()
 }
 
-/// Kills a check's process and everything it started, when ended or dropped while armed.
-struct TreeGuard {
-    /// The check's process, until it finishes.
+/// How long a stopped check's processes get to exit and close its output, the rest of which is
+/// read meanwhile, before the check lets go of its pipes (#2348).
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// A pipe of a check's output.
+type Pipe = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+
+/// A check that started: its shell, the pipes of its output, and the [`Meter`] of its
+/// processes, which on Windows is the job object that holds them all. Until the check finished
+/// ([`Running::finish`]), dropping it, as when its run is cancelled, stops it as
+/// [`Running::stop`] does, but waits in a task of its own, so nothing that drops it waits.
+struct Running {
+    child: Child,
+    /// The shell's process ID, until the check finished or its processes were ended.
     pid: Option<u32>,
-    /// What measures the check's processes: on Windows, the job object holding them all.
-    meter: Option<crate::check_cost::Meter>,
+    meter: Option<Meter>,
+    stdout: Option<Pipe>,
+    stderr: Option<Pipe>,
 }
 
-impl TreeGuard {
-    /// Kills the check's process tree unless the check finished. On Windows it then ends the
-    /// processes left in the check's job: `taskkill /T` walks the tree as it is when it looks,
-    /// so it misses one whose parent already ended, or that the check's shell started just
-    /// after, which would run on and keep the check's output pipes open.
-    fn end(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            end_processes(&[pid], true);
-            #[cfg(windows)]
-            if let Some(meter) = &self.meter {
-                meter.end_processes();
+impl Running {
+    /// Starts `cmd`. On Windows it starts suspended and runs once its job object holds it, so
+    /// the job holds every process it starts, even one whose parent exits before the check
+    /// stops (#2348); and a thread of its own reads each pipe ([`read_on_thread`]).
+    fn start(cmd: &mut Command) -> std::io::Result<Self> {
+        // This replaces the flags `below_normal` set.
+        #[cfg(windows)]
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        // From here, an error drops it, which ends what started (on Windows, before it ran).
+        let mut running = Self {
+            pid: child.id(),
+            meter: Meter::start(&child),
+            child,
+            stdout: None,
+            stderr: None,
+        };
+        #[cfg(windows)]
+        {
+            if let Some(pipe) = stdout {
+                running.stdout = Some(read_on_thread(pipe.into_owned_handle()?)?);
             }
+            if let Some(pipe) = stderr {
+                running.stderr = Some(read_on_thread(pipe.into_owned_handle()?)?);
+            }
+            resume(&running.child)?;
+        }
+        #[cfg(not(windows))]
+        {
+            running.stdout = stdout.map(|pipe| Box::new(pipe) as Pipe);
+            running.stderr = stderr.map(|pipe| Box::new(pipe) as Pipe);
+        }
+        Ok(running)
+    }
+
+    /// Ends the check's processes, all at once and without waiting for them: on Windows those
+    /// in its job object (or, without one, its shell and what it started, by their parent
+    /// links, on a thread of its own), elsewhere its process group.
+    fn end(&mut self) {
+        let Some(pid) = self.pid.take() else {
+            return;
+        };
+        #[cfg(windows)]
+        if !self.meter.as_ref().is_some_and(Meter::end) {
+            // Listing every process takes a while: not on the runtime's thread.
+            if std::thread::Builder::new()
+                .name("check stop".to_owned())
+                .spawn(move || end_tree_now(pid))
+                .is_err()
+            {
+                end_tree_now(pid);
+            }
+        }
+        #[cfg(not(windows))]
+        end_processes(&[pid], true);
+    }
+
+    /// Ends the check's processes ([`Running::end`]), then lets go of its output once they
+    /// closed it, or after [`STOP_WAIT`] ([`let_go`]).
+    async fn stop(&mut self) {
+        if let Some(pid) = self.pid {
+            self.end();
+            let_go(pid, self.stdout.take(), self.stderr.take()).await;
         }
     }
 
-    /// What the check's processes used, where the platform can measure it.
-    fn cost(&mut self) -> Option<CheckCost> {
-        self.meter.take().and_then(crate::check_cost::Meter::finish)
+    /// The check finished: nothing is left to end. What its processes cost, where measured.
+    fn finish(&mut self) -> Option<CheckCost> {
+        self.pid = None;
+        self.meter.take().and_then(Meter::finish)
     }
 }
 
-impl Drop for TreeGuard {
+impl Drop for Running {
     fn drop(&mut self) {
-        self.end();
+        if let Some(pid) = self.pid {
+            self.end();
+            // Without a runtime to wait in, the pipes go at once.
+            let (stdout, stderr) = (self.stdout.take(), self.stderr.take());
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(let_go(pid, stdout, stderr));
+            }
+        }
+    }
+}
+
+/// Gives a stopped check's processes [`STOP_WAIT`] at most to close its output's pipes, reading
+/// what is left of it meanwhile, then lets go of the pipes, whose shell was process `pid`. On
+/// Windows a thread of its own reads each ([`read_on_thread`]), so one that a process keeps
+/// open holds nothing up once let go.
+async fn let_go(pid: u32, stdout: Option<Pipe>, stderr: Option<Pipe>) {
+    let read = |pipe: Option<Pipe>| async move {
+        if let Some(mut pipe) = pipe {
+            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+        }
+    };
+    let closed = tokio::time::timeout(STOP_WAIT, async {
+        tokio::join!(read(stdout), read(stderr));
+    })
+    .await;
+    if closed.is_err() {
+        eprintln!(
+            "a stopped check's output was still open {} s later; no longer reading it (its \
+             shell was process {pid})",
+            STOP_WAIT.as_secs()
+        );
+    }
+}
+
+/// Windows' process creation flag for below-normal priority.
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+/// Windows' process creation flag for a process that runs only once resumed ([`resume`]).
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Runs `child`, which started suspended: resumes its one thread.
+#[cfg(windows)]
+fn resume(child: &Child) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+
+    /// THREADENTRY32.
+    #[repr(C)]
+    struct ThreadEntry {
+        size: u32,
+        usage: u32,
+        thread: u32,
+        owner: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> RawHandle;
+        fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn Thread32Next(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn OpenThread(access: u32, inherit: i32, thread: u32) -> RawHandle;
+        fn ResumeThread(thread: RawHandle) -> u32;
+    }
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+
+    let pid = child
+        .id()
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "it exited before it ran"))?;
+    // SAFETY: Plain arguments; the result is checked before use.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot as isize == -1 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: A new, valid handle that nothing else owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = ThreadEntry {
+        size: std::mem::size_of::<ThreadEntry>() as u32,
+        usage: 0,
+        thread: 0,
+        owner: 0,
+        base_priority: 0,
+        delta_priority: 0,
+        flags: 0,
+    };
+    // SAFETY: `entry` is a THREADENTRY32 with its size set, writable for the call.
+    let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+        // The child's handle keeps its ID from being reused, so this is its thread.
+        if entry.owner == pid {
+            // SAFETY: Plain arguments; the result is checked before use.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.thread) };
+            if thread.is_null() {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: A new, valid handle that nothing else owns.
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+            // SAFETY: The thread handle is valid for the call.
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                return Err(Error::last_os_error());
+            }
+            return Ok(());
+        }
+        // SAFETY: As for Thread32First.
+        found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+    }
+    Err(Error::new(ErrorKind::NotFound, "its thread wasn't found"))
+}
+
+/// On Windows Tokio reads a child's pipe with blocking reads in its runtime's blocking pool,
+/// which nothing can cancel and which a runtime waits for when it ends. A process that outlived
+/// a stopped check and kept its pipe open held up that end until it exited (#2348): a test's,
+/// or that of `proofkin task-checks` once its input closed. A thread of its own reads the pipe
+/// instead, which nothing waits for. It ends at the pipe's end, or once the check stopped
+/// reading.
+#[cfg(windows)]
+fn read_on_thread(pipe: std::os::windows::io::OwnedHandle) -> std::io::Result<Pipe> {
+    use std::io::Read;
+
+    let (send, chunks) = tokio::sync::mpsc::channel(4);
+    let mut pipe = std::fs::File::from(pipe);
+    std::thread::Builder::new()
+        .name("check output".to_owned())
+        .spawn(move || {
+            let mut buf = vec![0; 64 << 10];
+            while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                if send.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(Box::new(ThreadRead {
+        chunks,
+        chunk: Vec::new(),
+        read: 0,
+    }))
+}
+
+/// What a thread of [`read_on_thread`] reads from a pipe, as it comes.
+#[cfg(windows)]
+struct ThreadRead {
+    chunks: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    /// The chunk being read, and how much of it was.
+    chunk: Vec<u8>,
+    read: usize,
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncRead for ThreadRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.read == this.chunk.len() {
+            match std::task::ready!(this.chunks.poll_recv(cx)) {
+                Some(chunk) => (this.chunk, this.read) = (chunk, 0),
+                // The pipe's end.
+                None => return std::task::Poll::Ready(Ok(())),
+            }
+        }
+        let n = buf.remaining().min(this.chunk.len() - this.read);
+        buf.put_slice(&this.chunk[this.read..this.read + n]);
+        this.read += n;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Ends process `root` and every live process it started, by their parent links, without
+/// waiting for them: a check on Windows whose job object couldn't be made or ended.
+#[cfg(windows)]
+fn end_tree_now(root: u32) {
+    let Ok(mut system) = System::new() else {
+        return;
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for process in system.processes().values() {
+        if process_is_live(process)
+            && let Some(parent) = live_parent(&system, process)
+        {
+            children
+                .entry(parent.pid())
+                .or_default()
+                .push(process.pid());
+        }
+    }
+    let mut pending = vec![Pid::from_u32(root)];
+    while let Some(pid) = pending.pop() {
+        pending.extend(children.remove(&pid).into_iter().flatten());
+        if let Some(process) = system.process(pid) {
+            process.kill();
+        }
     }
 }
 
@@ -1232,6 +1502,33 @@ pub(crate) fn process_is_live(process: &Process) -> bool {
         process.status(),
         ProcessStatus::Zombie | ProcessStatus::Dead
     )
+}
+
+/// The live processes working in `dir`, by name and ID: a check's, which start there, even
+/// one whose parent exited.
+#[cfg(test)]
+pub(crate) fn processes_in(dir: &Path) -> Vec<String> {
+    let Ok(mut system) = System::new() else {
+        return vec!["(the processes couldn't be listed)".to_owned()];
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_cwd(sysinfo::UpdateKind::Always),
+    );
+    // A working folder may be written another way (`\\?\`, a trailing separator), but its
+    // name, a temporary folder's, is unique.
+    let name = dir.file_name();
+    let mut found: Vec<String> = system
+        .processes()
+        .values()
+        .filter(|p| process_is_live(p) && p.cwd().is_some_and(|cwd| cwd.file_name() == name))
+        .map(|p| format!("{} (process {})", p.name().to_string_lossy(), p.pid()))
+        .collect();
+    found.sort();
+    found
 }
 
 /// A saved parent PID (particularly on Windows) can refer to an exited parent
@@ -1367,10 +1664,7 @@ fn program(argv: &[String]) -> Command {
 /// `cmd` at below-normal priority and, on Unix, in a process group of its own.
 fn below_normal(mut cmd: Command) -> Command {
     #[cfg(windows)]
-    {
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
-    }
+    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -1970,8 +2264,9 @@ mod tests {
         older.verify(&key.public(), "out").unwrap();
     }
 
-    /// A timed-out check's whole process group dies (checked on Linux), and nothing
-    /// else does (everywhere).
+    /// A timed-out check's processes all die, one it left behind too: on Linux its whole process
+    /// group, and on Windows every process in its job, even one whose parent already exited,
+    /// which `taskkill /T` missed (#2348). Nothing else does (everywhere).
     #[tokio::test]
     async fn timed_out_checks_kill_only_their_own_processes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1984,12 +2279,21 @@ mod tests {
             std::process::Command::new("sleep").arg("30").spawn()
         }
         .unwrap();
-        let slow = if cfg!(windows) {
-            "ping -n 30 127.0.0.1 >NUL"
+        // On Windows the check leaves ping behind, started by a shell that exits at once,
+        // before it writes `started.txt`. Shells start slower there: it gets longer to time out.
+        let (slow, limit) = if cfg!(windows) {
+            (
+                "cmd /d /c start /b ping -n 30 127.0.0.1 >NUL & echo started>started.txt \
+                 & ping -n 30 127.0.0.1 >NUL",
+                Duration::from_secs(5),
+            )
         } else {
-            "sleep 30 & echo $! > bg.pid; wait"
+            (
+                "sleep 30 & echo $! > bg.pid; wait",
+                Duration::from_millis(500),
+            )
         };
-        let r = run_check("slow", slow, dir.path(), Duration::from_millis(500)).await;
+        let r = run_check("slow", slow, dir.path(), limit).await;
         assert!(!r.passed);
         tokio::time::sleep(Duration::from_millis(300)).await;
         #[cfg(target_os = "linux")]
@@ -1998,6 +2302,15 @@ mod tests {
             let alive = std::fs::read_to_string(format!("/proc/{}/stat", bg.trim()))
                 .is_ok_and(|stat| stat.split_whitespace().nth(2) != Some("Z"));
             assert!(!alive, "the check's background process was killed");
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                dir.path().join("started.txt").exists(),
+                "the check left ping behind before it timed out: {r:?}"
+            );
+            let left = processes_in(dir.path());
+            assert!(left.is_empty(), "the check's processes all died: {left:?}");
         }
         assert!(
             bystander.try_wait().unwrap().is_none(),

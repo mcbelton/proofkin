@@ -1,6 +1,6 @@
 //! What a check's processes use, where the platform can measure it (issue #1112): on
-//! Windows a job object holds them and keeps their peak memory and processor time (and ends
-//! them all when the check is cancelled or times out); on Linux the check's process group is
+//! Windows a job object holds them, keeps their peak memory and processor time and ends them
+//! all when the check is cancelled or times out (#2348); on Linux the check's process group is
 //! read from `/proc` every half second. Elsewhere nothing is measured and the check's evidence
 //! leaves its cost out.
 
@@ -94,10 +94,12 @@ mod windows {
     }
 
     /// A job object holding the check's processes, and those they start. It sets no
-    /// limits: closing it leaves them running, and [`Meter::end_processes`] ends them.
+    /// limits: closing it leaves them running, and [`Meter::end`] ends them.
     pub(crate) struct Meter(OwnedHandle);
 
     impl Meter {
+        /// The job of `child`, which holds what it starts from then on: a check starts
+        /// suspended until its job holds it (`evidence::Running::start`), so it holds all.
         pub(crate) fn start(child: &Child) -> Option<Self> {
             let process = child.raw_handle()?;
             // SAFETY: Both arguments may be null; the result is checked before use.
@@ -112,15 +114,13 @@ mod windows {
             (assigned != 0).then_some(Self(job))
         }
 
-        /// Ends every process in the job: the check's and all they started, even one whose
-        /// parent already ended or that was started after a walk of the check's process tree
-        /// (`taskkill /T`) looked, which would run on and keep the check's output pipes open.
-        /// The job still says what they used.
-        pub(crate) fn end_processes(&self) {
-            // SAFETY: The job handle is valid while `self` lives.
-            unsafe {
-                TerminateJobObject(self.0.as_raw_handle(), 1);
-            }
+        /// Ends every process in the job at once, without waiting for them: the check's and all
+        /// they started, even one whose parent already exited or that was started after a walk
+        /// of the check's process tree (`taskkill /T`) looked, which would run on and keep the
+        /// check's output pipes open. The job still says what they used. Whether it could.
+        pub(crate) fn end(&self) -> bool {
+            // SAFETY: The job handle is valid for the call.
+            unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) != 0 }
         }
 
         pub(crate) fn finish(self) -> Option<CheckCost> {
