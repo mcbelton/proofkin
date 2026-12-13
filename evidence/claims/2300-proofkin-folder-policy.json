@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-FOLDER-READ-2300",
+      "area": "security",
+      "claim": "A task may read its repository's .proofkin/, the plan conventions and skills there (.proofkin/plan-conventions.md, .proofkin/skills/x.md), by Unix and Windows paths, with its file tools and in its shell commands, on Copilot and on Claude: .proofkin is no longer a credential folder. A credential file there (.env, *.pem, SSH keys such as id_ed25519, anything under .ssh) stays refused, as anywhere (issue #2300).",
+      "tests": [
+        "lib::llm::policy::a_repositorys_proofkin_docs_are_readable_but_not_its_credential_files",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "PROOFKIN-PROFILE-DENIED-2300",
+      "area": "security",
+      "claim": "Proofkin's profile folders, ~/.proofkin, PROOFKIN_HOME and the profiles folder, stay refused to every task's reads and writes by their own paths, however a path reaches them: in a workspace that holds them (a share of the home folder), through .., from ~ (the home folder, as the models' file tools read it, from any workspace), through a .proofkin that links to one (a symlink, on Windows a junction, as a worktree's could), or in another letter case on Windows, even when its step names the file. A worktree in a PROOFKIN_HOME of its own still works on its own files (issue #2300).",
+      "tests": [
+        "lib::llm::policy::the_profile_stays_refused_however_a_path_reaches_it",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "PROOFKIN-NAMED-CHANGES-2300",
+      "area": "security",
+      "claim": "A task may change a file in its repository's .proofkin/ only when its plan step names that file as one it changes, counted as for the plan's overlap warnings (not a path after Read first:, Follow or see), by Unix and Windows paths: the boss sends those files with the step's task, and its model's file tools and apply_patch are refused any other change there, with a reason that says its step must name the file; a credential file there stays refused even when named. A step that names none, or a requester from before this rule, changes nothing there (issue #2300).",
+      "tests": [
+        "lib::llm::policy::a_step_may_change_the_proofkin_files_it_names_and_no_other",
+        "agents::a_steps_task_carries_the_files_it_names_and_its_model_changes_only_those_in_proofkin",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "PROOFKIN-NAMED-PATCHES-2300",
+      "area": "security",
+      "claim": "Earlier work applied to a task's worktree (its step's own work done again, kept work, apply= or base=) may change the files in .proofkin/ that the task's step names as files it changes, as its model may, and no other there: a patch with any other change there is refused before it applies, saying the step must name the file (issue #2300).",
+      "tests": [
+        "lib::worktree::a_patch_changes_the_proofkin_files_its_tasks_step_names_and_no_other"
+      ]
+    },
+    {
+      "id": "PROOFKIN-CHANGE-RULE-2300",
+      "area": "plans",
+      "claim": "The plan check has one rule for a file a step asks to change: a task may change it wherever the step runs (a file in .proofkin/ too, as the step names it), or the rule's reason why not, the one the task would be given: a credential file, tool configuration that could run code, or a path outside its repository (issue #2300).",
+      "tests": [
+        "lib::llm::policy::the_plan_check_learns_whether_a_task_may_change_a_file_its_step_names"
+      ]
+    }
+  ]
+}

@@ -2320,6 +2320,11 @@ pub(crate) async fn run_plan_reporting(
                     let mut task = LlmTask::new(step.provider, prompt.clone())
                         .with_checks(step.checks.clone(), step.attempts);
                     if step.runs_model() {
+                        // The files its step names as files it changes: of a repository's
+                        // `.proofkin/`, its model may change those and no other (#2300).
+                        task.changes = super::waits::files_changed(step.own_text())
+                            .into_iter()
+                            .collect();
                         let before = ancestors(plan, &step.id);
                         // A moved step's pull request steps follow it to its peer (#1050).
                         let moved = targets.contains_key(&step.id);

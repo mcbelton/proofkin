@@ -3,7 +3,7 @@
     {
       "id": "PR-MERGE-QUEUE-ORDER-1093",
       "area": "pull-requests",
-      "claim": "With automatic merges and the strict merge queue (the default), a ready pull request joins its repository's merge queue in the order the pull requests became ready, and the boss merges only the first one: the others wait, without the boss checking or merging them, until those before them merge. The queue is per repository, shared by the profile's plans in merge-queue.json, and drops entries whose plan stopped marking them seen. The plan card shows the place, such as \"2nd in the merge queue for acme/app, after #5\".",
+      "claim": "With automatic merges and the strict merge queue (the default), a ready pull request joins its repository's merge queue in the order the pull requests became ready, once the boss read the files it changes (issue #2300), and the boss merges only the first one: the others wait, without the boss checking or merging them, until those before them merge. The queue is per repository, shared by the profile's plans in merge-queue.json, and drops entries whose plan stopped marking them seen. The plan card shows the place, such as \"2nd in the merge queue for acme/app, after #5\".",
       "tests": [
         "pull_reviews::ready_pull_requests_merge_one_at_a_time_in_the_order_they_became_ready",
         "lib::plan::merge_queue::pull_requests_queue_per_repository_in_the_order_they_joined",

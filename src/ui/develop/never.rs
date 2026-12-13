@@ -5,10 +5,10 @@
 //! The code that runs the lead tools refuses such a change before it asks the owner or makes it
 //! (see [`refusal`]), and the session's prompt says so too. No lead tool approves or merges a
 //! pull request, for any session: a review is a comment or a request for changes (see
-//! [`super::changes`]). A plan may change `.proofkin/` without naming it, so the runs the
-//! session starts or resumes carry that origin, and the boss leaves to the owner the merge of
-//! a pull request of theirs that changes `.proofkin/` (see
-//! [`crate::plan::RunContext::by_watch`]).
+//! [`super::changes`]). A plan may change `.proofkin/` without naming it: the boss leaves to the
+//! owner the merge of every pull request that changes `.proofkin/`, of a run this session
+//! started or of any other (#2300). The runs the session starts or resumes carry that origin in
+//! their records (see [`crate::runs::RunRecord::by_watch`]).
 
 use super::*;
 use crate::plan::{Recipients, Step, Target};

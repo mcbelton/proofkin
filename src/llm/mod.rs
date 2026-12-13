@@ -144,6 +144,13 @@ pub struct LlmTask {
     /// The plan sends the work to a later pull request step in this folder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_pull_request: bool,
+    /// The files its plan step names as files it changes, as the requester counted them in the
+    /// step's own words ([`crate::plan::waits::files_changed`]). Of a repository's `.proofkin/`,
+    /// whose plan conventions and skills every later step follows, its model may change these
+    /// files and no other (see [`policy::Workspace::with_changes`]). Older requesters don't
+    /// send them, and older workers change nothing there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
     /// Of the folder's checks its pull requests' CI also runs, those the requester leaves to
     /// that CI instead of [`LlmTask::checks`]: the worker doesn't run them, and its signed
     /// evidence says so (see [`crate::evidence::Evidence::left_to_ci`]). Only peers whose
@@ -322,6 +329,7 @@ impl LlmTask {
             attempts: None,
             work_required_by: None,
             for_pull_request: false,
+            changes: Vec::new(),
             left_to_ci: Vec::new(),
             patch: None,
             kept_work: false,

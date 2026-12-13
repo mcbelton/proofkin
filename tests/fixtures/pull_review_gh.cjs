@@ -325,7 +325,8 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
 }
 // The files pull request #7 changes, as GitHub lists them to the boss a page at a time (#1814):
 // those its branch changes since main, then those `state.pullFiles` gives (with a renamed one's
-// `previous_filename`).
+// `previous_filename`). GitHub fails the first `state.pullFilesFailures` reads with a server
+// error, which passes (#2300).
 const filesEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/pulls/7/files?"));
 if (filesEndpoint) {
   assert.ok(boss, "only the boss reads the files a pull request changes");
@@ -334,6 +335,12 @@ if (filesEndpoint) {
   const query = new URLSearchParams(filesEndpoint.split("?")[1]);
   assert.equal(query.get("per_page"), "100");
   const page = Number(query.get("page"));
+  const failed = prior.filter((call) => call.op === "BossPullRequestFilesFailed").length;
+  if (failed < (state.pullFilesFailures ?? 0)) {
+    record({ op: "BossPullRequestFilesFailed", variables: { head: head(), page } });
+    fs.writeSync(2, "gh: HTTP 502: Bad Gateway" + String.fromCharCode(10));
+    process.exit(1);
+  }
   const changed = execFileSync("git", ["--git-dir", state.origin, "diff", "--name-only",
     `main...${head()}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
   const files = [...changed.map((filename) => ({ filename })), ...(state.pullFiles ?? [])];

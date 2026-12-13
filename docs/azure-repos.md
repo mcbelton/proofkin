@@ -114,7 +114,10 @@ once one rejected it, or when they didn't pass in time. In the merge queue, the 
 behind when its base branch moved on from the commit its builds merged it with (without CI: the
 one the folder's checks ran on). It then completes the pull request at that head with a merge
 commit, which Azure DevOps refuses if the head moved; it never bypasses a policy. Its merge
-record, and its comment on the pull request, name the Azure DevOps account.
+record, and its comment on the pull request, name the Azure DevOps account. It never completes
+on its own a pull request that changes `.proofkin/`: it reads the files the ready head changes
+first, and leaves such a pull request to its owner
+([The boss's merge](azure-devops.md#the-bosss-merge)).
 
 With the same account, the boss also
 ([The boss's merge queue and fallbacks](azure-devops.md#the-bosss-merge-queue-and-fallbacks)):

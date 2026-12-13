@@ -760,6 +760,11 @@ if "%~2"=="--method" if "%~3"=="GET" if not "%ENDPOINT:/check-suites=%"=="%ENDPO
   )
   exit /b 0
 )
+if "%~2"=="--method" if "%~3"=="GET" if not "%ENDPOINT:/pulls/7/files=%"=="%ENDPOINT%" (
+  if not "%GH_TOKEN%"=="boss-token" exit /b 1
+  echo [{"filename":"README.md"}]
+  exit /b 0
+)
 if "%~2"=="--method" (
   if not "%~3"=="POST" exit /b 1
   if not "%~5"=="--hostname" exit /b 1
@@ -826,6 +831,10 @@ if [ "$2" = --method ] && [ "$3" = GET ]; then
       else
         echo '{"total_count":0,"check_suites":[]}'
       fi
+      exit 0 ;;
+    repos/acme/app/pulls/7/files*)
+      [ "$GH_TOKEN" = boss-token ] || exit 1
+      echo '[{"filename":"README.md"}]'
       exit 0 ;;
   esac
 fi
