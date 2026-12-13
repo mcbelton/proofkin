@@ -468,7 +468,8 @@ impl CopilotBackend {
                 home_secret_paths(),
                 &RustToolchain::from_env(),
             )
-            .with_context(|| format!("opening workspace {}", workspace.display()))?,
+            .with_context(|| format!("opening workspace {}", workspace.display()))?
+            .with_changes(&task.changes),
             mcp: mcp.clone(),
             // The shell's temp folder is the model's own, in its workspace.
             temp: shell_temp(access, task.question_only, workspace),

@@ -3932,7 +3932,10 @@ fn ready_pull_requests_merge_one_at_a_time_in_the_order_they_became_ready() {
             assert_eq!(queued(&profile), [5, 7, 9]);
             f.wait_polls(3).await;
             assert!(f.calls("MergeAttempt").is_empty(), "#5 merges first");
-            assert!(f.calls("BossPullRequestState").is_empty());
+            // Before #7 joined, the boss read the files it changes, at its head on GitHub
+            // before and after (#2300); it doesn't check #7 again until its turn.
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 1);
+            assert_eq!(f.calls("BossPullRequestState").len(), 2);
             // #5 merged: #7's turn, while #9 waits.
             unqueue_others(&profile, &["first"]);
             run.queue_says("1st in the merge queue for acme/app").await;
@@ -4712,24 +4715,25 @@ fn a_held_ready_pull_request_is_not_merged_and_once_released_merges_through_the_
 }
 
 /// Why the boss leaves the merge of a pull request that changes `.proofkin/plan-conventions.md`
-/// to its owner, in a run the session keeping watch started or resumed (#1814).
-const WATCH_LEFT: &str = "the boss left the merge to you: it changes .proofkin/, which a \
-                          session keeping watch never changes (.proofkin/plan-conventions.md)";
+/// to its owner (#1814, #2300).
+const PROOFKIN_LEFT: &str = "the boss left the merge to you: it changes .proofkin/, a change \
+                             the boss never merges on its own (.proofkin/plan-conventions.md)";
 
 impl Fixture {
-    /// Runs [`Fixture::queue_plan`]'s plan, with its run's pauses `pauses`, as the session
-    /// keeping watch started it when `by_watch` (#1814), else as the Plan tab does: its pull
-    /// request changes `.proofkin/plan-conventions.md` besides the signed work, though the plan
-    /// doesn't name it.
-    fn proofkin_plan(&mut self, by_watch: bool, pauses: RunPauses) -> (Profile, MergePlan) {
-        self.state["pullFiles"] = json!([{ "filename": ".proofkin/plan-conventions.md" }]);
+    /// Runs [`Fixture::queue_plan`]'s plan as the Plan tab does, with automatic merges on and
+    /// its run's pauses `pauses`: its pull request step doesn't say `merge=owner`. With
+    /// `proofkin`, its pull request changes `.proofkin/plan-conventions.md` besides the signed
+    /// work, though the plan doesn't name it.
+    fn proofkin_plan(&mut self, proofkin: bool, pauses: RunPauses) -> (Profile, MergePlan) {
+        if proofkin {
+            self.state["pullFiles"] = json!([{ "filename": ".proofkin/plan-conventions.md" }]);
+        }
         let profile = self.queue_profile(PlanMergeQueue::Strict);
         let ctx = RunContext {
             owner_profile: Some(profile.clone()),
             run_id: Some("boss-merge-test".into()),
             merge_checks: self.merge_checks,
             pauses,
-            by_watch,
             ..RunContext::default()
         };
         let ship = "ship after impl pr @worker:app comments=off update=off ci=off";
@@ -4755,20 +4759,22 @@ async fn left_for(run: &MergePlan, note: &str) -> Progress {
     left
 }
 
-/// Issue #1814: the boss never merges the pull request of a run the session keeping watch
-/// started when it changes `.proofkin/`, though the plan doesn't name it: it reads the files
-/// the ready head changes on GitHub before the pull request joins its merge queue, and leaves
-/// the merge to its owner, the step's card saying why and waiting for a person. Its owner may
-/// still have the boss merge it (Try the merge again).
+/// Issue #2300: with automatic merges on, the boss never merges on its own a plan's pull request
+/// that changes `.proofkin/`, though its step doesn't say `merge=owner`, the plan doesn't name
+/// the file and the Plan tab started it (#1814 did so only for the runs of the session keeping
+/// watch): a person merges it, as they merge the boss's lessons pull requests. The boss reads the
+/// files the ready head changes on GitHub before the pull request joins its merge queue, and
+/// leaves the merge to its owner, the step's card saying why and waiting for a person. Its owner
+/// may still have the boss merge it (Try the merge again).
 #[test]
-fn a_watch_started_plans_pull_request_that_changes_proofkin_is_held_not_merged() {
+fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automatic_merges_on() {
     with_fake_gh(
-        "a_watch_started_plans_pull_request_that_changes_proofkin_is_held_not_merged",
+        "a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automatic_merges_on",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
             let pauses = RunPauses::default();
             let (profile, run) = f.proofkin_plan(true, pauses.clone());
-            left_for(&run, WATCH_LEFT).await;
+            left_for(&run, PROOFKIN_LEFT).await;
             f.wait_polls(3).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
@@ -4796,13 +4802,12 @@ fn a_watch_started_plans_pull_request_that_changes_proofkin_is_held_not_merged()
     );
 }
 
-/// Issue #1814: the same plan started from the Plan tab, not by the session keeping watch, has
-/// its pull request that changes `.proofkin/` merged by the boss as before, without reading
-/// the files it changes.
+/// Issue #2300: the same plan, whose pull request leaves `.proofkin/` alone, has it merged by the
+/// boss on its own once it read, once, the files its ready head changes.
 #[test]
-fn the_same_plan_started_from_the_plan_tab_merges_its_pull_request_that_changes_proofkin() {
+fn a_plans_pull_request_that_leaves_proofkin_alone_merges_once_its_files_are_read() {
     with_fake_gh(
-        "the_same_plan_started_from_the_plan_tab_merges_its_pull_request_that_changes_proofkin",
+        "a_plans_pull_request_that_leaves_proofkin_alone_merges_once_its_files_are_read",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
             let (profile, run) = f.proofkin_plan(false, RunPauses::default());
@@ -4810,21 +4815,51 @@ fn the_same_plan_started_from_the_plan_tab_merges_its_pull_request_that_changes_
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
-            assert!(f.calls("BossPullRequestFiles").is_empty());
+            assert_eq!(
+                f.calls("BossPullRequestFiles"),
+                [json!({"head": f.signed, "page": 1})]
+            );
             merged_once(&f, &profile);
             f.shutdown().await;
         },
     );
 }
 
-/// Issue #1814: a run the session keeping watch resumed, whose pull request's peer is gone,
-/// doesn't have it merged by the boss watching it either when it moves a file out of
-/// `.proofkin/`: the boss reads the files its head changes, a renamed one's old path too, and
-/// leaves the merge to its owner, who may still have the boss merge it.
+/// Issue #2300: when GitHub fails for a moment as the boss reads the files a ready pull request
+/// changes (a server error, say), the boss reads them again, and merges the pull request once
+/// it read them, rather than leave its merge to its owner.
 #[test]
-fn a_watch_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner() {
+fn a_read_of_the_files_a_pull_request_changes_that_github_fails_for_a_moment_is_made_again() {
     with_fake_gh(
-        "a_watch_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner",
+        "a_read_of_the_files_a_pull_request_changes_that_github_fails_for_a_moment_is_made_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["pullFilesFailures"] = json!(2);
+            let (profile, run) = f.proofkin_plan(false, RunPauses::default());
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            let read = json!({"head": f.signed, "page": 1});
+            assert_eq!(
+                f.calls("BossPullRequestFilesFailed"),
+                [read.clone(), read.clone()]
+            );
+            assert_eq!(f.calls("BossPullRequestFiles"), [read]);
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issues #1814 and #2300: a resumed run whose pull request's peer is gone doesn't have it
+/// merged by the boss watching it either when it moves a file out of `.proofkin/`: the boss
+/// reads the files its head changes, a renamed one's old path too, and leaves the merge to its
+/// owner, who may still have the boss merge it.
+#[test]
+fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner() {
+    with_fake_gh(
+        "a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
             f.state["pullFiles"] = json!([{
@@ -4834,12 +4869,11 @@ fn a_watch_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_t
             let pauses = RunPauses::default();
             let ctx = RunContext {
                 pauses: pauses.clone(),
-                by_watch: true,
                 ..RunContext::default()
             };
             let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
             let run = f.unattended_plan_in(&[ship], ctx);
-            left_for(&run, WATCH_LEFT).await;
+            left_for(&run, PROOFKIN_LEFT).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
                 "the boss didn't merge it"

@@ -1736,7 +1736,6 @@ impl ReadyResume {
                 Some(&resumed.earlier.id),
             ),
             owner_profile: Some(self.profile.clone()),
-            by_watch: resumed.earlier.by_watch,
             ..RunContext::default()
         };
         if let Some(t) = &tracking {

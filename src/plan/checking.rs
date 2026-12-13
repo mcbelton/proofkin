@@ -186,6 +186,29 @@ fn unproven_fixes(plan: &Plan, claim: &ClaimDef) -> Vec<Fix> {
     fixes
 }
 
+/// What the check says of each path `step` asks to change that no task may change wherever it
+/// runs (#2300), with the policy's reason ([`crate::llm::policy::change_refusal`]): a credential
+/// file, tool configuration that could run code, or a path outside its folder. The paths are
+/// counted as the overlap warnings count a step's files ([`super::waits::files_changed`]), so
+/// one it names after "Read first:", "Follow" or "see" is only read, and a file in a
+/// repository's `.proofkin/` it names is one its task may change. Only a step whose task
+/// changes files, one that runs a model, is checked.
+fn change_refusals(step: &Step) -> Vec<String> {
+    if !step.runs_model() {
+        return Vec::new();
+    }
+    super::waits::files_changed(step.own_text())
+        .into_iter()
+        .filter_map(|path| crate::llm::policy::change_refusal(&path))
+        .map(|why| {
+            format!(
+                "it asks to change a path no task may change: {why}. If it only reads or \
+                 mentions the path, name it after \"Read first:\", \"Follow\" or \"see\""
+            )
+        })
+        .collect()
+}
+
 /// Why `peer` can't open a pull request in its folder `folder` for you, if it can't: it
 /// doesn't share it, the folder doesn't take pull request steps, or you lack edit access.
 pub fn pull_request_refusal(peer: &PeerInfo, folder: &str) -> Option<String> {
@@ -767,6 +790,10 @@ pub fn preflight(
                     "{word} is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example"
                 ),
             );
+        }
+        // What it asks to change that no task may change, wherever it runs (#2300).
+        for why in change_refusals(step) {
+            report(Some(step), true, why);
         }
         // The skills only its folder's repository keeps: the boss sends no text for them.
         let repository_only: Vec<&String> =
@@ -3289,5 +3316,61 @@ ship after build pr #any:app",
         }
         let text = format!("{:?}", warned("a #others context=notes do"));
         assert!(!text.contains("Own notes."), "{text}");
+    }
+
+    /// #2300: the plan check refuses a step that asks to change paths no task may change
+    /// wherever it runs, naming each with the policy's reason: a credential file (in
+    /// `.proofkin/` too), tool configuration that could run code, or a path outside its folder.
+    /// It counts what a step changes as the overlap warnings do, so a step passes that names
+    /// such a path only to read it (after "Read first:", "Follow" or "see"), that names the
+    /// `.proofkin/` files it changes, or that changes no file, as a sign-off.
+    #[test]
+    fn the_plan_check_refuses_a_step_that_asks_to_change_paths_no_task_may_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let peers = [any_peer("w", vec![Provider::Copilot], &["app"])];
+        let check = |text: &str| -> Vec<Problem> {
+            let plan = Plan::parse(text).unwrap();
+            let squads = SquadStore::default();
+            preflight(&plan, &peers, &squads, &kb, &skills, &Recipients::default())
+        };
+        let found = check(
+            "work @w:app Update .vscode/tasks.json and config/.env.local, add .proofkin/x.pem \
+             and ../api/src/main.rs, and fix src/main.rs",
+        );
+        let refused = [
+            ("../api/src/main.rs", "is outside the workspace"),
+            (".proofkin/x.pem", "may contain credentials"),
+            (
+                ".vscode/tasks.json",
+                "is tool configuration that could run code",
+            ),
+            ("config/.env.local", "may contain credentials"),
+        ];
+        assert_eq!(found.len(), refused.len(), "{found:?}");
+        for (problem, (path, rule)) in found.iter().zip(refused) {
+            let why = crate::llm::policy::change_refusal(path).unwrap_or_default();
+            assert!(why.starts_with(&format!("{path} {rule}")), "{why}");
+            let message = &problem.message;
+            assert!(
+                problem.error
+                    && problem.step.as_deref() == Some("work")
+                    && message.starts_with("it asks to change a path no task may change: ")
+                    && message.contains(&why),
+                "{problem:?}"
+            );
+        }
+
+        for text in [
+            "work @w:app Add a rule to .proofkin/plan-conventions.md and create \
+             .proofkin/skills/web.md",
+            "work @w:app Add a test that the policy refuses credential files in .proofkin/ \
+             (see .proofkin/x.pem). Read first: .vscode/tasks.json. Follow ../docs/rules.md.",
+            "work @w:app Fix the parser\nok after work approve @me Check .vscode/tasks.json",
+        ] {
+            let found = check(text);
+            assert!(found.is_empty(), "{text}: {found:?}");
+        }
     }
 }

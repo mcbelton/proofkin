@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-MERGE-OWNER-2300",
+      "area": "pull-requests",
+      "claim": "With automatic merges on, the boss never merges on its own a plan's pull request that changes the repository's .proofkin/ (a file in it, or one moved out of it, in any case), whoever started the run, though its step doesn't say merge=owner and the plan doesn't name the file: a person merges it, as one merges the boss's lessons pull requests (issue #2300; issue #1814 did so only for the runs of the session keeping watch). Before such a pull request joins its merge queue or is merged, alone or by the boss watching it without its peer, the boss reads the files its ready head changes on its repository's host, pinned to that head, once per head; a read GitHub fails for a moment (a server error) is made again. It leaves the merge to its owner when one is in .proofkin/, and also when it can't read them all. The step's card then says \"the boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own\", naming the first file and counting the others, and the step waits for a person. Its owner may merge it, close it, or have the boss merge it anyway with Try the merge again. A pull request that leaves .proofkin/ alone merges as before, once its files were read.",
+      "tests": [
+        "pull_reviews::a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automatic_merges_on",
+        "pull_reviews::a_plans_pull_request_that_leaves_proofkin_alone_merges_once_its_files_are_read",
+        "pull_reviews::a_read_of_the_files_a_pull_request_changes_that_github_fails_for_a_moment_is_made_again",
+        "pull_reviews::a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner",
+        "lib::plan::merges::a_change_to_proofkin_or_an_unread_list_of_files_leaves_the_merge_to_the_owner"
+      ]
+    },
+    {
+      "id": "PROOFKIN-MERGE-AZURE-2300",
+      "area": "azure repos",
+      "claim": "On Azure Repos, the boss reads the files a ready pull request changes before it merges it, as on GitHub (issue #2300): those Azure DevOps' commit diff lists of the ready head since its common commit with the base Azure DevOps last merged it with, a renamed file's old path too, a page of 100 at a time, up to 3,000, while Azure DevOps reports the pull request active at that head. Once its head moved, it reads none.",
+      "tests": [
+        "lib::azure_repos::the_boss_reads_the_files_an_azure_pull_request_changes_a_page_at_a_time"
+      ]
+    }
+  ]
+}

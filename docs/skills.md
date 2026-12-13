@@ -186,9 +186,14 @@ of it:
 - Whatever is left out is named in the signed output, with why; the step still runs.
 - They are instructions, trusted like the code: review changes to them as you review code.
   A peer never approves a pull request that touches `.proofkin/**` on its own (see the
-  never-approve paths in the [README](../README.md)), and a model's file tools can't read or
-  change `.proofkin/`: people change a repository's skills, and commit them (Learn this
-  repository's draft is only proposed, by a pull request its owner opens).
+  never-approve paths in the [README](../README.md)), and a model's file tools may read
+  `.proofkin/` but change a file there only when its plan step names that file as one it
+  changes (see [What tasks may do](../README.md#what-tasks-may-do)): people decide what a
+  repository's skills say, and review and merge every change to them (Learn this
+  repository's draft is only proposed, by a pull request its owner opens). The boss never
+  merges on its own a plan's pull request that changes `.proofkin/`, even with automatic
+  merges on: it leaves the merge to you
+  ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
 - Beside its skills, a repository can keep its plan conventions in
   `.proofkin/plan-conventions.md`. The plan drafter applies them to the plans it drafts for
   the repository's folders (see [plan-conventions.md](plan-conventions.md)).
@@ -313,9 +318,12 @@ seconds; `0` never).
 **Only people approve it.** No peer approves a pull request that touches `.proofkin/**` (it is
 always one of the
 [never-approve paths](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)),
-and nothing merges it on its own. Review it as you review code: once it merges, every model
-task in the repository's folders follows its lessons. Edit a line to keep its lesson in your
-words, or remove the line to reject the lesson.
+and nothing merges it on its own. The boss leaves a plan's pull request that changes
+`.proofkin/` to you the same way
+([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)). Review
+it as you review code: once it merges, every model task in the repository's folders follows
+its lessons. Edit a line to keep its lesson in your words, or remove the line to reject the
+lesson.
 
 **A removed line is remembered.** Once it sees the pull request merged, the boss compares the
 skill as it merged with the skill it started from. A lesson whose line is there, as it was or
