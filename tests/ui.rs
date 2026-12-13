@@ -14973,6 +14973,14 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
             "kusto_table_list", "kusto_table_schema", "kusto_sample", "kusto_query",
         ]})
     );
+    assert_eq!(
+        catalog["devbox"],
+        json!({"version": "0.0.3-alpha.4", "tools": [
+            "devbox_resource", "project_resource", "pool_resource", "schedule_resource",
+            "get_operation_status", "devbox_entra_id_check", "devbox_think", "search_doc",
+            "devbox_action",
+        ]})
+    );
     let page = include_str!("../ui/tools.js");
     assert!(page.contains(r#"["adx", "Azure Data Explorer"]"#));
     assert!(page.contains("azure_data_explorer: true"));

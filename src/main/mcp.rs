@@ -12,7 +12,7 @@ examples:
   proofkin mcp add app workiq --workiq --profile my-worker
   proofkin mcp add app workiq --workiq --changes --profile my-worker
   proofkin mcp add app adx --azure-data-explorer --cluster-uri https://mycluster.westeurope.kusto.windows.net --profile alice
-  proofkin mcp add app devbox --tool devbox_resource --allow-arg devbox_resource:operation=read -- npx @microsoft/devbox-mcp
+  proofkin mcp add app devbox --devbox --profile alice
   proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:query=.drop --deny-arg-prefix kusto_query:query=.set -- node kusto-server.js
   proofkin mcp add app kusto --tool kusto_query --allow-arg kusto_query:cluster-uri=https://mycluster.kusto.windows.net --deny-arg kusto_query:cluster -- node kusto-server.js
   plan step:  check @alice:app mcp=browser Open http://localhost:3000 and report what the home page shows
@@ -33,7 +33,13 @@ steps' tasks and peers' tasks still get only tools that read. An `--azure-data-e
 server runs `npx -y @azure/mcp@<V> server start --namespace kusto --mode all --read-only`
 with your Azure sign-in here (Azure CLI, VS Code, Azure PowerShell or Windows SSO), so
 calls get your access to the clusters; it needs Node.js 18+, and `proofkin doctor` checks
-both.")]
+both. A `--devbox` server runs `node` (Node.js 18+) on @microsoft/devbox-mcp <V>, never npx:
+Proofkin installs it in its own folder with npm and checks it when you add the server, and
+installs it again whenever it finds it missing or broken before it uses the server
+(`proofkin mcp list` shows whether it is installed and checked). It runs with your Azure
+sign-in here, so calls get your access to your dev boxes: tasks may read dev boxes,
+projects, pools and schedules, and start, stop or restart a dev box. Creating, deleting
+and repairing dev boxes are never allowed, and no --allow-arg can allow them.")]
     Add(Box<McpAddArgs>),
     /// Offer the servers of an MCP configuration file (mcp.json, .mcp.json,
     /// .vscode/mcp.json) in a shared folder.
@@ -160,15 +166,30 @@ pub(super) struct McpAddArgs {
     /// The built-in Azure Data Explorer server: Microsoft's Azure MCP server (@azure/mcp)
     /// with only its Kusto tools, read-only, started with npx under your Azure sign-in on
     /// this machine. kusto_query refuses KQL management commands (a query starting with .).
-    #[arg(long, conflicts_with_all = ["url", "command", "env", "plugin", "workiq"])]
+    #[arg(
+        long,
+        group = "preset",
+        conflicts_with_all = ["url", "command", "env", "plugin", "workiq"]
+    )]
     azure_data_explorer: bool,
     /// With --azure-data-explorer: the only cluster tasks may use (every tool that takes
     /// cluster-uri must be given this URI, and no cluster or subscription).
     #[arg(long, value_name = "URI", requires = "azure_data_explorer")]
     cluster_uri: Option<String>,
-    /// With --azure-data-explorer: the @azure/mcp version to run (default: 4.0.0-beta.11,
-    /// the tested one).
-    #[arg(long = "version", value_name = "V", requires = "azure_data_explorer")]
+    /// The built-in Microsoft Dev Box server: @microsoft/devbox-mcp, a pinned version that
+    /// Proofkin installs with npm in its own folder, checks, and runs with node under your
+    /// Azure sign-in on this machine. Tasks may read dev boxes, projects, pools and schedules,
+    /// and start, stop or restart a dev box; creating, deleting and repairing dev boxes are
+    /// never allowed.
+    #[arg(
+        long,
+        group = "preset",
+        conflicts_with_all = ["url", "command", "env", "plugin", "workiq", "cluster_uri"]
+    )]
+    devbox: bool,
+    /// With --azure-data-explorer or --devbox: the version of its package to run (default:
+    /// the tested one, 4.0.0-beta.11 of @azure/mcp or 0.0.3-alpha.4 of @microsoft/devbox-mcp).
+    #[arg(long = "version", value_name = "V", requires = "preset")]
     preset_version: Option<String>,
     /// A tool tasks may call (repeatable; default: all of the server's tools; with
     /// --changes it may name the change tools).
@@ -209,11 +230,12 @@ pub(super) struct McpAddArgs {
     command: Vec<String>,
 }
 
-pub(super) fn run_mcp(command: McpCommand) -> Result<()> {
+pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
     use proofkin::mcp::{
         ArgRule, Fill, McpServer, McpTemplate, parse_config, parse_pairs, server_name,
     };
     use proofkin::mcp_preset::McpPreset;
+    use proofkin::mcp_preset::devbox::{Install, Npm};
     use proofkin::shares::McpOffer;
     let tools_text = |tools: &[String]| {
         if tools.is_empty() {
@@ -238,6 +260,7 @@ pub(super) fn run_mcp(command: McpCommand) -> Result<()> {
                 changes,
                 azure_data_explorer,
                 cluster_uri,
+                devbox,
                 preset_version,
                 tools,
                 allow_args,
@@ -284,6 +307,8 @@ pub(super) fn run_mcp(command: McpCommand) -> Result<()> {
                 replace: true,
                 peers,
             };
+            // What installing a built-in server's package found, to tell with its preset.
+            let mut installed = None;
             let (server, _) = if workiq {
                 profile.update_shares(|shares| {
                     shares.offer_mcp(&offer, |_| {
@@ -298,6 +323,26 @@ pub(super) fn run_mcp(command: McpCommand) -> Result<()> {
                     cluster_uri.as_deref(),
                 )?;
                 let server = preset.server(&offer.tools)?;
+                profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))?
+            } else if devbox {
+                let preset = McpPreset::devbox(preset_version.as_deref())?;
+                let server = preset.server(&offer.tools)?;
+                // The offer must hold before its package is installed, and is saved once it is.
+                profile
+                    .shares()?
+                    .offer_mcp(&offer, |_| Ok(server.clone()))?;
+                let install = Install::of(preset.version())?;
+                println!(
+                    "Checking {} {} in {}, and installing it with npm if it is missing or broken…",
+                    proofkin::mcp_preset::DEVBOX_PACKAGE,
+                    install.version(),
+                    install.dir().display()
+                );
+                let ensured = install
+                    .ensure(&Npm::system())
+                    .await
+                    .with_context(|| format!("MCP server '{name}' wasn't added"))?;
+                installed = Some(ensured.describe(&install));
                 profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))?
             } else if let Some(plugin) = plugin {
                 let store = profile.plugins();
@@ -344,10 +389,15 @@ pub(super) fn run_mcp(command: McpCommand) -> Result<()> {
                 println!("  {sentence}");
             }
             if let Some(preset) = &server.preset {
-                println!("  {:<20} preset: {preset}", format!("{share}/{name}"));
-                println!(
-                    "It runs here with your Azure sign-in (Azure CLI, VS Code, Azure PowerShell or Windows SSO), so tasks' calls get your access to the clusters (Viewer or more on a database to read it), and needs Node.js 18+ for npx: `proofkin doctor` checks both. Claude and Copilot tasks can use it; Codex tasks can't (it has argument rules)."
-                );
+                let label = format!("{share}/{name}");
+                println!("  {label:<20} preset: {preset}");
+                if let Some(installed) = &installed {
+                    println!("  {label:<20} install: {installed}");
+                }
+                if let Some(never) = preset.never() {
+                    println!("  {label:<20} never: {never}");
+                }
+                println!("{}", preset.added_note());
             }
         }
         McpCommand::Import {
@@ -451,6 +501,17 @@ pub(super) fn run_mcp(command: McpCommand) -> Result<()> {
                     }
                     if let Some(preset) = &server.preset {
                         println!("  {:<20} preset: {preset}", "");
+                        // Its install, as its check finds it now.
+                        if let McpPreset::DevBox { version } = preset {
+                            let status = match Install::of(version) {
+                                Ok(install) => install.status(&install.check().await),
+                                Err(e) => format!("{e:#}"),
+                            };
+                            println!("  {:<20} install: {status}", "");
+                        }
+                        if let Some(never) = preset.never() {
+                            println!("  {:<20} never: {never}", "");
+                        }
                     }
                     print_rules("", server);
                     print_peers("", server);

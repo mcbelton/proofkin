@@ -10,7 +10,8 @@
 //! come every [`BATCH`] turns, the last one [`Script::lag`] turns short of the conversation's
 //! end, so the memory may lag behind the last turns, as while an update runs. The owner marks a
 //! correction before the patch that takes its turn in, and pins, forgets or deletes after the
-//! patch that noted it.
+//! patch that noted it; the memory is rebuilt from the turn log after each forget, so the light
+//! model sees the forgotten item's turn again.
 
 use serde::Serialize;
 
@@ -1700,7 +1701,8 @@ fn make(script: &Script) -> Talk {
     }
 }
 
-/// What happens to `script`'s working memory, in order, with `chat`, its turns of chatter.
+/// What happens to `script`'s working memory, in order, with `chat`, its turns of chatter: the
+/// light model's patches, the owner's changes, and a rebuild after each forget.
 fn steps(script: &Script, rng: &mut Seeded, chat: &[(usize, Vec<String>)]) -> Vec<Step> {
     let end = script.turns - script.lag;
     let mut throughs: Vec<usize> = (BATCH..end).step_by(BATCH).collect();
@@ -1783,9 +1785,12 @@ fn steps(script: &Script, rng: &mut Seeded, chat: &[(usize, Vec<String>)]) -> Ve
                 Owner::Pin(key) if noted(key) => steps.push(Step::Pin {
                     item: (*key).to_owned(),
                 }),
-                Owner::Forget(key) if noted(key) => steps.push(Step::Forget {
-                    item: (*key).to_owned(),
-                }),
+                Owner::Forget(key) if noted(key) => {
+                    steps.push(Step::Forget {
+                        item: (*key).to_owned(),
+                    });
+                    steps.push(Step::Rebuild);
+                }
                 Owner::Delete(turn) if within(*turn) => steps.push(Step::Delete { turn: *turn }),
                 _ => {}
             }

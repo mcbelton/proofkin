@@ -7,14 +7,25 @@
 //! (`DefaultAzureCredential`: Azure CLI, VS Code, Azure PowerShell or Windows SSO), so
 //! calls get that identity's access. Its argument rules ([`ArgRule`]) refuse KQL
 //! management commands, and with a cluster URI keep every call on that cluster.
+//!
+//! Microsoft Dev Box (`--devbox`): Microsoft's Dev Box MCP server (`@microsoft/devbox-mcp`,
+//! a pinned version) run with `node` from its install in Proofkin's own folder
+//! ([`devbox_dir`]), never with `npx`, which resolves and installs the package again at each
+//! start. [`devbox`] installs it there with npm and checks it, when the server is added and
+//! again before it is used. It signs in the same way, so calls get the owner's access to their
+//! dev boxes. Its tools put reads and changes behind one argument, so its argument rules allow
+//! only reads and the power actions (start, stop, restart). The owner's rule: creating, deleting
+//! and repairing dev boxes are never allowed, and no rule of the owner's own can allow them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::mcp::{ArgRule, McpServer};
+
+pub mod devbox;
 
 /// The `@azure/mcp` version the preset was tested with, and runs unless told otherwise.
 pub const ADX_VERSION: &str = "4.0.0-beta.11";
@@ -49,6 +60,76 @@ const CLUSTER_ARG: &str = "cluster-uri";
 /// The arguments its cluster tools also take to name a cluster, instead of `cluster-uri`.
 const OTHER_CLUSTER_ARGS: [&str; 2] = ["cluster", "subscription"];
 
+/// The package the Dev Box preset runs.
+pub const DEVBOX_PACKAGE: &str = "@microsoft/devbox-mcp";
+
+/// The [`DEVBOX_PACKAGE`] version the preset was tested with, and runs unless told otherwise.
+/// The package is in alpha and its tool names may change: the check of an install
+/// ([`devbox::Install::check`]) wants the tools this version lists, [`DEVBOX_LISTED`].
+pub const DEVBOX_VERSION: &str = "0.0.3-alpha.4";
+
+/// The tools [`DEVBOX_VERSION`] lists (`tools/list`): those tasks may call, [`DEVBOX_TOOLS`],
+/// and the one the preset leaves out.
+pub const DEVBOX_LISTED: [&str; 10] = [
+    "devbox_resource",
+    "project_resource",
+    "pool_resource",
+    "schedule_resource",
+    "get_operation_status",
+    "devbox_entra_id_check",
+    "devbox_think",
+    "search_doc",
+    "devbox_action",
+    DEVBOX_LEFT_OUT,
+];
+
+/// The tools of [`DEVBOX_PACKAGE`] tasks may call, as its `tools/list` gives them: reads, and
+/// `devbox_action` for the power actions. It also has `task_resource`, left out.
+pub const DEVBOX_TOOLS: [&str; 9] = [
+    "devbox_resource",
+    "project_resource",
+    "pool_resource",
+    "schedule_resource",
+    "get_operation_status",
+    "devbox_entra_id_check",
+    "devbox_think",
+    "search_doc",
+    "devbox_action",
+];
+
+/// The tool of [`DEVBOX_PACKAGE`] the preset leaves out until the owner decides on it.
+const DEVBOX_LEFT_OUT: &str = "task_resource";
+const DEVBOX_LEFT_OUT_WHY: &str = "its runTasks runs commands on a dev box";
+
+/// The Dev Box tools that put reads and changes behind one argument: that argument, which
+/// each call must give, and the only values it may have. Others are left out until the owner
+/// decides on them: a connection link (`devbox_action` `getRemoteConnection`) and changing
+/// the auto-shutdown schedule (`schedule_resource` `delayAll` and `skipAll`).
+const DEVBOX_ALLOWED: [(&str, &str, &[&str]); 5] = [
+    ("devbox_resource", "operation", &["read"]),
+    ("project_resource", "operation", &["read"]),
+    ("pool_resource", "operation", &["read"]),
+    ("schedule_resource", "action", &["listAll"]),
+    ("devbox_action", "action", &["start", "stop", "restart"]),
+];
+
+/// The owner's rule: what tasks never do to a dev box, whatever rules are added.
+const DEVBOX_NEVER: [(&str, &str, &str); 3] = [
+    ("devbox_resource", "operation", "create"),
+    ("devbox_resource", "operation", "delete"),
+    ("devbox_action", "action", "repair"),
+];
+const DEVBOX_NEVER_WHY: &str = "creating, deleting and repairing dev boxes are never allowed";
+
+/// The server's script in an install of [`DEVBOX_PACKAGE`], by the parts of its path.
+const DEVBOX_SCRIPT: [&str; 5] = [
+    "node_modules",
+    "@microsoft",
+    "devbox-mcp",
+    "dist",
+    "devbox-mcp-server.mjs",
+];
+
 /// A built-in server an [`McpServer`] was made from, with the options it was given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "name", rename_all = "kebab-case")]
@@ -61,10 +142,16 @@ pub enum McpPreset {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_uri: Option<String>,
     },
+    /// `--devbox [--version V]`.
+    #[serde(rename = "devbox")]
+    DevBox {
+        /// The [`DEVBOX_PACKAGE`] version it runs, from its install in [`devbox_dir`].
+        version: String,
+    },
 }
 
 impl std::fmt::Display for McpPreset {
-    /// The preset, its version and its cluster, for listings.
+    /// The preset, its version, and its cluster or what it may do, for listings.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             McpPreset::AzureDataExplorer {
@@ -80,6 +167,11 @@ impl std::fmt::Display for McpPreset {
                     None => write!(f, "any cluster"),
                 }
             }
+            McpPreset::DevBox { version } => write!(
+                f,
+                "Microsoft Dev Box (--devbox), {DEVBOX_PACKAGE} {version}, reads and start, stop \
+                 or restart; never create, delete or repair"
+            ),
         }
     }
 }
@@ -97,6 +189,105 @@ fn parse_version(text: &str) -> Result<String> {
         bail!("--version {text:?} isn't a version of @azure/mcp (like {ADX_VERSION})");
     }
     Ok(version.to_owned())
+}
+
+/// Checks a [`DEVBOX_PACKAGE`] version to pin: exactly one, MAJOR.MINOR.PATCH with an
+/// optional -PRERELEASE of dot-separated lowercase letters, digits and '-' (like
+/// [`DEVBOX_VERSION`]), not a tag such as `latest` or a range. It names the folder the version
+/// is installed in, so two versions never share one where case doesn't count.
+fn parse_exact_version(text: &str) -> Result<String> {
+    let version = text.trim();
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let number = |part: &str| {
+        !part.is_empty()
+            && part.chars().all(|c| c.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+    };
+    let identifier = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    let valid = version.len() <= 64
+        && numbers.len() == 3
+        && numbers.iter().all(|part| number(part))
+        && pre.is_none_or(|pre| pre.split('.').all(identifier));
+    if !valid {
+        bail!(
+            "--version {text:?} isn't an exact version of {DEVBOX_PACKAGE} (like \
+             {DEVBOX_VERSION}): a tag such as latest, or a range, can't be pinned"
+        );
+    }
+    Ok(version.to_owned())
+}
+
+/// The folder in Proofkin's own folder that [`DEVBOX_PACKAGE`] `version` is installed in
+/// (`npm install --prefix`, see [`devbox::Install`]), and the Dev Box preset runs it from:
+/// `<Proofkin home>/mcp/devbox/<version>`.
+pub fn devbox_dir(version: &str) -> Result<PathBuf> {
+    let version = parse_exact_version(version)?;
+    let home = std::path::absolute(crate::profile::data_root()?)
+        .context("resolving Proofkin home for the Dev Box MCP server")?;
+    Ok(devbox_root(&home).join(version))
+}
+
+/// The folder in Proofkin home `home` that the versions of [`DEVBOX_PACKAGE`] are installed in.
+fn devbox_root(home: &Path) -> PathBuf {
+    home.join("mcp").join("devbox")
+}
+
+/// The server's script in [`devbox_dir`], which the Dev Box preset runs with `node`.
+pub fn devbox_script(version: &str) -> Result<PathBuf> {
+    let mut script = devbox_dir(version)?;
+    script.extend(DEVBOX_SCRIPT);
+    Ok(script)
+}
+
+/// Why one of `rules` can't be on the Dev Box server, if one can't. A rule of the owner's own
+/// on an argument the preset limits ([`DEVBOX_ALLOWED`]) may only narrow what it allows: it
+/// can't name a value the preset leaves out, least of all one that creates, deletes or repairs
+/// a dev box ([`DEVBOX_NEVER`]).
+fn devbox_widening(rules: &[ArgRule]) -> Option<String> {
+    rules.iter().find_map(|rule| {
+        let ArgRule::Allow { arg, values, .. } = rule else {
+            return None;
+        };
+        let (tool, name, allowed) = DEVBOX_ALLOWED
+            .into_iter()
+            .find(|&(tool, name, _)| rule.applies_to(tool) && arg.eq_ignore_ascii_case(name))?;
+        let never = |value: &str| {
+            DEVBOX_NEVER
+                .iter()
+                .any(|&(t, a, v)| t == tool && a == name && value.eq_ignore_ascii_case(v))
+        };
+        if let Some(value) = values.iter().find(|value| never(value)) {
+            return Some(format!(
+                "the rule {rule} can't allow {name}={value}: {DEVBOX_NEVER_WHY}"
+            ));
+        }
+        let value = values
+            .iter()
+            .find(|value| !allowed.contains(&value.as_str()))?;
+        let only = alternatives(allowed);
+        Some(format!(
+            "the rule {rule} can't allow {name}={value}: tasks may call {tool} only with \
+             {name} {only}"
+        ))
+    })
+}
+
+/// `values` as alternatives in words: `a`, `a or b`, `a, b or c`.
+fn alternatives(values: &[&str]) -> String {
+    match values {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
 }
 
 /// Checks a cluster's address: `https://` and a host (and port), nothing else. Returns it
@@ -135,15 +326,56 @@ impl McpPreset {
         })
     }
 
+    /// The Dev Box preset: `version` (none: [`DEVBOX_VERSION`]), an exact version.
+    pub fn devbox(version: Option<&str>) -> Result<Self> {
+        Ok(McpPreset::DevBox {
+            version: parse_exact_version(version.unwrap_or(DEVBOX_VERSION))?,
+        })
+    }
+
     /// The tools it can offer.
     pub fn tools(&self) -> &'static [&'static str] {
         match self {
             McpPreset::AzureDataExplorer { .. } => &ADX_TOOLS,
+            McpPreset::DevBox { .. } => &DEVBOX_TOOLS,
         }
     }
 
+    /// The version of its package it runs.
+    pub fn version(&self) -> &str {
+        match self {
+            McpPreset::AzureDataExplorer { version, .. } | McpPreset::DevBox { version } => version,
+        }
+    }
+
+    /// Makes sure it can start, before the server is used: a Dev Box server's install is there
+    /// and passes its check, installed again from scratch with npm if it was missing or broken
+    /// ([`devbox::Install::ensure`]). npx installs Azure Data Explorer's package itself.
+    pub async fn ready(&self) -> Result<()> {
+        match self {
+            McpPreset::AzureDataExplorer { .. } => Ok(()),
+            McpPreset::DevBox { version } => {
+                let install = devbox::Install::of(version)?;
+                install.ensure(&devbox::Npm::system()).await.map(drop)
+            }
+        }
+    }
+
+    /// That it offers only [`McpPreset::tools`], not `tool`, and why it leaves `tool` out if
+    /// it does.
+    fn offers_only(&self, tool: &str) -> String {
+        let why = match self {
+            McpPreset::DevBox { .. } if tool == DEVBOX_LEFT_OUT => {
+                format!(" ({tool} is left out: {DEVBOX_LEFT_OUT_WHY})")
+            }
+            _ => String::new(),
+        };
+        let all = self.tools().join(", ");
+        format!("offers only {all}, not '{tool}'{why}")
+    }
+
     /// The command that starts it, and its arguments.
-    pub fn command(&self) -> (&'static str, Vec<String>) {
+    pub fn command(&self) -> Result<(&'static str, Vec<String>)> {
         match self {
             McpPreset::AzureDataExplorer { version, .. } => {
                 let package = format!("@azure/mcp@{version}");
@@ -158,15 +390,24 @@ impl McpPreset {
                     "all",
                     "--read-only",
                 ];
-                ("npx", args.map(str::to_owned).to_vec())
+                Ok(("npx", args.map(str::to_owned).to_vec()))
+            }
+            McpPreset::DevBox { version } => {
+                let script = devbox_script(version)?;
+                match script.to_str() {
+                    Some(script) => Ok(("node", vec![script.to_owned()])),
+                    None => bail!("Proofkin home is not valid UTF-8: {}", script.display()),
+                }
             }
         }
     }
 
-    /// The argument rules it needs when tasks may call `tools`: `kusto_query` refuses
-    /// management commands, and with a cluster URI every tool that takes `cluster-uri`
-    /// must be given that URI (with or without a trailing slash) and can't name a cluster
-    /// another way (`cluster` and `subscription`).
+    /// The argument rules it needs when tasks may call `tools`. Azure Data Explorer:
+    /// `kusto_query` refuses management commands, and with a cluster URI every tool that
+    /// takes `cluster-uri` must be given that URI (with or without a trailing slash) and
+    /// can't name a cluster another way (`cluster` and `subscription`). Dev Box: each tool
+    /// that puts reads and changes behind one argument must be given it, with a value that
+    /// reads, or for `devbox_action` start, stop or restart.
     pub fn rules(&self, tools: &[String]) -> Vec<ArgRule> {
         let offered = |tool: &str| tools.iter().any(|t| t == tool);
         match self {
@@ -199,6 +440,15 @@ impl McpPreset {
                 }
                 rules
             }
+            McpPreset::DevBox { .. } => DEVBOX_ALLOWED
+                .into_iter()
+                .filter(|&(tool, ..)| offered(tool))
+                .map(|(tool, arg, values)| ArgRule::Allow {
+                    tool: tool.to_owned(),
+                    arg: arg.to_owned(),
+                    values: values.iter().map(|value| (*value).to_owned()).collect(),
+                })
+                .collect(),
         }
     }
 
@@ -207,17 +457,14 @@ impl McpPreset {
     pub fn server(&self, tools: &[String]) -> Result<McpServer> {
         let all = self.tools();
         if let Some(bad) = tools.iter().find(|t| !all.contains(&t.as_str())) {
-            bail!(
-                "--azure-data-explorer offers only {}, not '{bad}'",
-                all.join(", ")
-            );
+            bail!("{} {}", self.flag(), self.offers_only(bad));
         }
         let tools: Vec<String> = if tools.is_empty() {
             all.iter().map(|t| (*t).to_owned()).collect()
         } else {
             tools.to_vec()
         };
-        let (command, args) = self.command();
+        let (command, args) = self.command()?;
         let mut server = McpServer::local(command, args);
         server.arg_rules = self.rules(&tools);
         server.tools = tools;
@@ -227,7 +474,8 @@ impl McpPreset {
 
     /// Fails unless `server` (called `name`) is still what the preset makes: its command,
     /// tools tasks may call (listed: a newer version may add tools), and the rules those
-    /// tools need. Rules of the owner's own may come on top.
+    /// tools need. Rules of the owner's own may come on top; on a Dev Box server they may
+    /// only narrow what it allows, and never allow creating, deleting or repairing a dev box.
     pub fn check(&self, server: &McpServer, name: &str) -> Result<()> {
         let what = format!("MCP server '{name}' is the built-in {}", self.title());
         match self {
@@ -246,8 +494,13 @@ impl McpPreset {
                     bail!("{what}: its version or cluster URI was changed by hand");
                 }
             }
+            McpPreset::DevBox { version } => {
+                if parse_exact_version(version).ok().as_ref() != Some(version) {
+                    bail!("{what}: its version was changed by hand");
+                }
+            }
         }
-        let (command, args) = self.command();
+        let (command, args) = self.command()?;
         if server.command.as_deref() != Some(command)
             || server.args != args
             || !server.env.is_empty()
@@ -270,7 +523,7 @@ impl McpPreset {
             );
         }
         if let Some(bad) = server.tools.iter().find(|t| !all.contains(&t.as_str())) {
-            bail!("{what}: it offers only {}, not '{bad}'", all.join(", "));
+            bail!("{what}: it {}", self.offers_only(bad));
         }
         if let Some(rule) = self
             .rules(&server.tools)
@@ -279,27 +532,98 @@ impl McpPreset {
         {
             bail!("{what}: it needs the rule {rule}");
         }
+        if let McpPreset::DevBox { .. } = self
+            && let Some(why) = devbox_widening(&server.arg_rules)
+        {
+            bail!("{what}: {why}");
+        }
         Ok(())
+    }
+
+    /// What its owner should know once it is offered: what it runs with, and what it needs.
+    pub fn added_note(&self) -> String {
+        let providers =
+            "Claude and Copilot tasks can use it; Codex tasks can't (it has argument rules).";
+        match self {
+            McpPreset::AzureDataExplorer { .. } => format!(
+                "It runs here with your Azure sign-in (Azure CLI, VS Code, Azure PowerShell or \
+                 Windows SSO), so tasks' calls get your access to the clusters (Viewer or more \
+                 on a database to read it), and needs Node.js 18+ for npx: `proofkin doctor` \
+                 checks both. {providers}"
+            ),
+            McpPreset::DevBox { version } => {
+                let install = match devbox_dir(version) {
+                    Ok(dir) => dir.display().to_string(),
+                    Err(e) => format!("Proofkin's own folder ({e:#})"),
+                };
+                format!(
+                    "It runs here with your Azure sign-in (Azure CLI, VS Code, Azure PowerShell \
+                     or Windows SSO), so tasks' calls get your access to your dev boxes (as a Dev \
+                     Box User on their projects): they may read dev boxes, projects, pools and \
+                     schedules, and start, stop or restart a dev box; {DEVBOX_NEVER_WHY}. It runs \
+                     node (Node.js 18+) on {DEVBOX_PACKAGE} {version}, installed with npm in \
+                     {install} and checked; Proofkin installs it again from scratch whenever it \
+                     finds it missing or broken before it uses the server. {providers}"
+                )
+            }
+        }
+    }
+
+    /// What tasks may never do with it, whatever rules are added, for listings: on a Dev Box
+    /// server, create, delete or repair a dev box. Azure Data Explorer has no more than its
+    /// rules.
+    pub fn never(&self) -> Option<String> {
+        let McpPreset::DevBox { .. } = self else {
+            return None;
+        };
+        let mut calls: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+        for (tool, arg, value) in DEVBOX_NEVER {
+            match calls.iter_mut().find(|(t, a, _)| (*t, *a) == (tool, arg)) {
+                Some((_, _, values)) => values.push(value),
+                None => calls.push((tool, arg, vec![value])),
+            }
+        }
+        let calls: Vec<String> = calls
+            .iter()
+            .map(|(tool, arg, values)| format!("{tool} {arg}={}", alternatives(values)))
+            .collect();
+        Some(format!(
+            "creating, deleting and repairing dev boxes ({}), whatever rules are added",
+            calls.join(", ")
+        ))
+    }
+
+    /// The `proofkin mcp add` option that makes it.
+    fn flag(&self) -> &'static str {
+        match self {
+            McpPreset::AzureDataExplorer { .. } => "--azure-data-explorer",
+            McpPreset::DevBox { .. } => "--devbox",
+        }
     }
 
     fn title(&self) -> &'static str {
         match self {
             McpPreset::AzureDataExplorer { .. } => "Azure Data Explorer server",
+            McpPreset::DevBox { .. } => "Microsoft Dev Box server",
         }
     }
+}
+
+/// The major version of Node.js in what `node --version` says (`v20.11.1`: 20).
+fn node_major(version: &str) -> Option<u32> {
+    version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Whether `npx` can start the Azure Data Explorer server, for `doctor`: `node` and `npx`
 /// are their `--version` outputs (none: not found). Returns whether it can, and what to do.
 pub fn npx_ready(node: Option<&str>, npx: Option<&str>) -> (bool, String) {
-    let major = node.and_then(|v| {
-        v.trim()
-            .trim_start_matches('v')
-            .split('.')
-            .next()?
-            .parse::<u32>()
-            .ok()
-    });
+    let major = node.and_then(node_major);
     match (node, major, npx) {
         (Some(node), Some(major), _) if major < 18 => (
             false,
@@ -811,5 +1135,348 @@ mod tests {
             let (ok, says) = account.report();
             assert!(!ok && says.contains(fix), "{says}");
         }
+    }
+
+    /// Where the Dev Box preset runs `version` from: its install in Proofkin's own folder.
+    fn devbox_install(version: &str) -> PathBuf {
+        let home = std::path::absolute(crate::profile::data_root().unwrap()).unwrap();
+        home.join("mcp").join("devbox").join(version)
+    }
+
+    #[test]
+    fn devbox_preset_pins_default_version() {
+        let preset = McpPreset::devbox(None).unwrap();
+        assert_eq!(
+            preset,
+            McpPreset::DevBox {
+                version: "0.0.3-alpha.4".into(),
+            }
+        );
+        let server = preset.server(&[]).unwrap();
+        server.validate("devbox").unwrap();
+        server.check_rules_on_allowed_tools("devbox").unwrap();
+
+        // node on the pinned install in Proofkin's own folder: never npx, or a tag like @latest.
+        let install = devbox_install("0.0.3-alpha.4");
+        assert_eq!(devbox_dir("0.0.3-alpha.4").unwrap(), install);
+        let script = install
+            .join("node_modules")
+            .join("@microsoft")
+            .join("devbox-mcp")
+            .join("dist")
+            .join("devbox-mcp-server.mjs");
+        assert_eq!(devbox_script("0.0.3-alpha.4").unwrap(), script);
+        assert_eq!(server.command.as_deref(), Some("node"));
+        assert_eq!(server.args, [script.to_str().unwrap()]);
+        let describe = server.describe();
+        assert!(
+            !describe.contains("npx") && !describe.contains("@latest"),
+            "{describe}"
+        );
+        assert_eq!(
+            server.tools,
+            [
+                "devbox_resource",
+                "project_resource",
+                "pool_resource",
+                "schedule_resource",
+                "get_operation_status",
+                "devbox_entra_id_check",
+                "devbox_think",
+                "search_doc",
+                "devbox_action",
+            ]
+        );
+        assert_eq!(
+            server.access,
+            crate::Access::Full,
+            "like other local servers"
+        );
+        assert_eq!(
+            preset.to_string(),
+            "Microsoft Dev Box (--devbox), @microsoft/devbox-mcp 0.0.3-alpha.4, reads and start, \
+             stop or restart; never create, delete or repair"
+        );
+        let saved = serde_json::to_value(&server).unwrap();
+        assert_eq!(
+            saved["preset"],
+            json!({"name": "devbox", "version": "0.0.3-alpha.4"})
+        );
+        assert_eq!(serde_json::from_value::<McpServer>(saved).unwrap(), server);
+        assert!(
+            server.to_json().get("preset").is_none(),
+            "the providers get the server, its tools and rules"
+        );
+
+        // It must stay that: run another way, or from another version's install, it is
+        // refused, and so is a version changed by hand.
+        let refused = |change: &dyn Fn(&mut McpServer), says: &str| {
+            let mut changed = server.clone();
+            change(&mut changed);
+            let err = changed.validate("devbox").unwrap_err().to_string();
+            assert!(err.contains(says), "{err}");
+        };
+        let only = format!("`node {}` and nothing else", script.display());
+        let npx = ["-y", "@microsoft/devbox-mcp@latest"].map(str::to_owned);
+        refused(
+            &|s| {
+                s.command = Some("npx".into());
+                s.args = npx.to_vec();
+            },
+            &only,
+        );
+        let other = devbox_script("0.0.4").unwrap().display().to_string();
+        refused(&|s| s.args = vec![other.clone()], &only);
+        refused(&|s| s.args.push("--debug".into()), &only);
+        refused(
+            &|s| {
+                s.env.insert("AZURE_CLIENT_ID".into(), "x".into());
+            },
+            &only,
+        );
+        for version in ["latest", " 0.0.3-alpha.4", "../0.0.3-alpha.4"] {
+            let hand = McpPreset::DevBox {
+                version: version.into(),
+            };
+            refused(
+                &|s| s.preset = Some(hand.clone()),
+                "its version was changed by hand",
+            );
+        }
+    }
+
+    #[test]
+    fn devbox_preset_allows_reads_and_power_only() {
+        let preset = McpPreset::devbox(None).unwrap();
+        let server = preset.server(&[]).unwrap();
+        let rules: Vec<String> = server.arg_rules.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rules,
+            [
+                "--allow-arg devbox_resource:operation=read",
+                "--allow-arg project_resource:operation=read",
+                "--allow-arg pool_resource:operation=read",
+                "--allow-arg schedule_resource:action=listAll",
+                "--allow-arg devbox_action:action=start,stop,restart",
+            ]
+        );
+
+        // Reads, and the power actions.
+        let boxes = json!({"scope": "/projects/*/users/me/devboxes/*", "operation": "read"});
+        for (tool, args) in [
+            ("devbox_resource", boxes),
+            ("project_resource", json!({"operation": "read"})),
+            ("pool_resource", json!({"operation": " read\n"})),
+            ("schedule_resource", json!({"action": "listAll"})),
+            ("get_operation_status", json!({"id": "op-1"})),
+            ("devbox_entra_id_check", json!({})),
+            ("devbox_think", json!({"thought": "Which box is off?"})),
+            ("search_doc", json!({"query": "hibernate"})),
+            ("devbox_action", json!({"action": "start"})),
+            ("devbox_action", json!({"action": "stop", "box": "b1"})),
+            ("devbox_action", json!({"action": "restart"})),
+        ] {
+            assert!(server.allows_tool(tool), "{tool}");
+            assert_eq!(server.arg_refusal(tool, &args), None, "{tool} {args}");
+        }
+
+        // Left out until the owner decides: a connection link, changing the auto-shutdown
+        // schedule, operations that don't read, and running tasks on a dev box.
+        for (tool, args, says) in [
+            (
+                "devbox_action",
+                json!({"action": "getRemoteConnection"}),
+                "refused by the rule --allow-arg devbox_action:action=start,stop,restart: action \
+                 is \"getRemoteConnection\"",
+            ),
+            (
+                "schedule_resource",
+                json!({"action": "delayAll"}),
+                "refused by the rule --allow-arg schedule_resource:action=listAll: action is \
+                 \"delayAll\"",
+            ),
+            (
+                "schedule_resource",
+                json!({"action": "skipAll"}),
+                "action is \"skipAll\"",
+            ),
+            (
+                "pool_resource",
+                json!({"operation": "update"}),
+                "operation is \"update\"",
+            ),
+            (
+                "project_resource",
+                json!({"operation": "Read"}),
+                "operation is \"Read\"",
+            ),
+            (
+                "devbox_resource",
+                json!({"scope": "/projects/p"}),
+                "the call has no argument \"operation\"",
+            ),
+        ] {
+            let why = server.arg_refusal(tool, &args).unwrap_or_default();
+            assert!(why.contains(says), "{tool} {args}: {why:?}");
+        }
+        assert!(!server.allows_tool("task_resource"));
+        let err = preset
+            .server(&strings(&["devbox_resource", "task_resource"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--devbox offers only"), "{err}");
+        let left_out = "not 'task_resource' (task_resource is left out: its runTasks runs \
+                        commands on a dev box)";
+        assert!(err.contains(left_out), "{err}");
+
+        // Rules of the owner's own may narrow what it allows, never widen it.
+        let mut narrow = server.clone();
+        narrow.add_rules(&[ArgRule::parse_allow("devbox_action:action=start").unwrap()]);
+        narrow.validate("devbox").unwrap();
+        let (start, stop) = (json!({"action": "start"}), json!({"action": "stop"}));
+        assert_eq!(narrow.arg_refusal("devbox_action", &start), None);
+        assert!(narrow.arg_refusal("devbox_action", &stop).is_some());
+        for (rule, says) in [
+            (
+                "devbox_action:action=start,getRemoteConnection",
+                "can't allow action=getRemoteConnection: tasks may call devbox_action only with \
+                 action start, stop or restart",
+            ),
+            (
+                "schedule_resource:Action=listAll,delayAll",
+                "can't allow action=delayAll: tasks may call schedule_resource only with action \
+                 listAll",
+            ),
+            (
+                "pool_resource:operation=read,update",
+                "can't allow operation=update",
+            ),
+        ] {
+            let mut wider = server.clone();
+            wider.add_rules(&[ArgRule::parse_allow(rule).unwrap()]);
+            let err = wider.validate("devbox").unwrap_err().to_string();
+            assert!(err.contains(says), "{rule}: {err}");
+        }
+
+        // Fewer tools: only their rules, which the server must keep, and no tool it leaves out.
+        let power = preset
+            .server(&strings(&["devbox_resource", "devbox_action"]))
+            .unwrap();
+        power.validate("devbox").unwrap();
+        power.check_rules_on_allowed_tools("devbox").unwrap();
+        assert_eq!(power.arg_rules, preset.rules(&power.tools));
+        assert_eq!(power.arg_rules.len(), 2);
+        let mut unruled = power.clone();
+        unruled.arg_rules.retain(|r| r.tool() != "devbox_action");
+        let err = unruled.validate("devbox").unwrap_err().to_string();
+        assert!(
+            err.contains("needs the rule --allow-arg devbox_action:action=start,stop,restart"),
+            "{err}"
+        );
+        let mut more = power.clone();
+        more.tools.push("task_resource".into());
+        let err = more.validate("devbox").unwrap_err().to_string();
+        assert!(err.contains(left_out), "{err}");
+    }
+
+    #[test]
+    fn devbox_preset_refuses_create_delete_repair() {
+        let server = McpPreset::devbox(None).unwrap().server(&[]).unwrap();
+        let boxes = "/projects/*/users/me/devboxes/*";
+
+        // A call that asks for one is refused before it reaches the server, however it asks.
+        for (tool, args, says) in [
+            (
+                "devbox_resource",
+                json!({"scope": boxes, "operation": "create"}),
+                "refused by the rule --allow-arg devbox_resource:operation=read: operation is \
+                 \"create\"",
+            ),
+            (
+                "devbox_resource",
+                json!({"scope": boxes, "operation": "delete"}),
+                "refused by the rule --allow-arg devbox_resource:operation=read: operation is \
+                 \"delete\"",
+            ),
+            (
+                "devbox_action",
+                json!({"action": "repair", "box": "b1"}),
+                "refused by the rule --allow-arg devbox_action:action=start,stop,restart: action \
+                 is \"repair\"",
+            ),
+            (
+                "devbox_resource",
+                json!({"operation": " Create\n"}),
+                "operation is \"Create\"",
+            ),
+            (
+                "devbox_resource",
+                json!({"operation": "DELETE"}),
+                "operation is \"DELETE\"",
+            ),
+            (
+                "devbox_resource",
+                json!({"operation": "read", "Operation": "delete"}),
+                "operation is \"delete\"",
+            ),
+            (
+                "devbox_resource",
+                json!({"operation": ["create"]}),
+                "operation isn't a string",
+            ),
+            (
+                "devbox.resource",
+                json!({"operation": "create"}),
+                "operation is \"create\"",
+            ),
+            (
+                "devbox_action",
+                json!({"action": "start", "ACTION": "repair"}),
+                "action is \"repair\"",
+            ),
+            ("devbox_action", json!("repair"), "aren't an object"),
+        ] {
+            let why = server.arg_refusal(tool, &args).unwrap_or_default();
+            assert!(why.contains(says), "{tool} {args}: {why:?}");
+        }
+
+        // Its rules edited by hand to allow them: its folder gets the preset's rules back when
+        // it is loaded, so such calls are still refused, and the server can't be saved so.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shares.json");
+        let mut shares = crate::shares::ShareStore::with_data(dir.path().join("data"));
+        shares
+            .add("app", dir.path(), crate::Access::ReadOnly)
+            .unwrap();
+        shares.add_mcp("app", "devbox", server.clone()).unwrap();
+        let saved = shares
+            .shares
+            .iter_mut()
+            .find(|s| s.name == "app")
+            .unwrap()
+            .mcp
+            .get_mut("devbox")
+            .unwrap();
+        for rule in &mut saved.arg_rules {
+            if let ArgRule::Allow { values, .. } = rule {
+                values.extend(["create", "delete", "repair"].map(str::to_owned));
+            }
+        }
+        shares.save(&file).unwrap();
+        let loaded = crate::shares::ShareStore::load(&file, dir.path().join("data")).unwrap();
+        let got = &loaded.get("app").unwrap().mcp["devbox"];
+        assert!(server.arg_rules.iter().all(|r| got.arg_rules.contains(r)));
+        for (tool, args) in [
+            ("devbox_resource", json!({"operation": "create"})),
+            ("devbox_resource", json!({"operation": "delete"})),
+            ("devbox_action", json!({"action": "repair"})),
+        ] {
+            assert!(got.arg_refusal(tool, &args).is_some(), "{tool} {args}");
+        }
+        let err = got.validate("devbox").unwrap_err().to_string();
+        let edited = "the rule --allow-arg devbox_resource:operation=read,create,delete,repair \
+                      can't allow operation=create: creating, deleting and repairing dev boxes \
+                      are never allowed";
+        assert!(err.contains(edited), "{err}");
     }
 }

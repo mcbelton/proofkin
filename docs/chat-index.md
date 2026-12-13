@@ -182,8 +182,8 @@ conversation's own chunks, so it stays quick in a debug build, with SQLite unopt
 ## Its evals
 
 The chat memory's eval set ([#2067](https://github.com/mcbelton/proofkin/issues/2067)) holds
-the context a question gets, recall's excerpts among it, to gates that run as unit tests in
-every test run (`src/chats/evals.rs`):
+the context a question gets, recall's excerpts among it, to gates that run as unit tests
+(`src/chats/evals.rs`):
 
 - **The set** is four synthetic conversations of 50 to 200 turns, committed as data in
   `tests/fixtures/chat_memory_evals/`, with what the light model proposed for their working
@@ -193,11 +193,14 @@ every test run (`src/chats/evals.rs`):
   (`src/chats/evals/generate.rs`); a test fails when they aren't what it makes. To change the
   set, change the generator, then write them anew with
   `PROOFKIN_WRITE_EVALS=1 cargo test --locked --lib chats::evals::generate`.
-- **The gates**, each a test: no probe's context, nor its responder's `recall(turn)` tool,
-  holds anything it must never hold; recall@3 (the turn a probe needs given whole or among its
-  first three excerpts) is at least 0.9, without embeddings; and building a probe's context
-  (reading the working memory, recall, the pack) takes under 150 ms at p95. Another test plants
-  a leak in each privacy trap and checks that the leak gate would name it.
+- **The gates**, checked by one test on one run of the harness: no probe's context, nor its
+  responder's `recall(turn)` tool, holds anything it must never hold; recall@3 (the turn a
+  probe needs given whole or among its first three excerpts) is at least 0.9, without
+  embeddings; and building a probe's context (reading the working memory, recall, the pack)
+  takes under 150 ms at p95. That last gate runs on its own, in a release build, in CI's
+  `latency` job; in every test run the p95 is only reported, failing above 2 s
+  ([#2324](https://github.com/mcbelton/proofkin/issues/2324)). Another test plants a leak in
+  each privacy trap and checks that the leak gate would name it.
 - **The report** goes to `target/evidence/chat-memory-evals.md` and `.json`, not committed:
   the values the gates measured, the tokens each question carried before the working memory
   and recall (the latest turns within its budget) and after, and summary faithfulness (the
