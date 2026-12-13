@@ -268,6 +268,9 @@ fn parse_object(bytes: &[u8], id: ObjectId) -> Option<Object> {
         document,
         encryption_state: None,
         raw_objects: BTreeMap::new(),
+        password: None,
+        // lopdf's default, lenient parsing (0.38 had no strict mode); get_object never reads it.
+        strict: false,
     }
     .get_object(id, &mut HashSet::new())
     .ok()
