@@ -1860,6 +1860,23 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .pane-find-sections ul { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
 .pane-find-sections a { display: inline-flex; align-items: center; gap: 4px; }
 .pane-find-miss { display: none !important; }
+/* What the find asks of qualifiers, each a chip whose × takes it out; the words it matches,
+   marked in the cards; and a section without a match, folded to its heading. */
+.pane-find-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.pane-find-chips[hidden] { display: none; }
+.pane-find-chip { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px 0 10px; cursor: default; color: var(--text); overflow-wrap: anywhere; }
+.pane-find-chip button {
+  min-width: 24px; min-height: 24px; font: inherit; line-height: 1; color: var(--muted);
+  background: none; border: 0; border-radius: 999px; cursor: pointer;
+}
+.pane-find-chip button:hover { color: var(--text); background: var(--surface-3); }
+mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radius: 2px; box-shadow: 0 0 0 1px var(--warn); }
+.pane-find-folded > :not(.panel-head):not(.pane-find-keep) { display: none !important; }
+.task-reveal { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 13px; }
+.task-reveal[hidden] { display: none; }
+@media (forced-colors: active) {
+  mark.pane-find-mark { background: Mark; color: MarkText; }
+}
 .plan-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--surface-3); }
 .plan-bar .seg { min-width: 6px; }
 .plan-bar .seg.done { background: var(--success); }

@@ -97,6 +97,24 @@ function paneFilterRoute(hash) {
   return m ? { pane: m[1], params: new URLSearchParams(m[2] ?? "") } : null;
 }
 
+/** Whether `hash` is another page's address, which the sections leave alone: Settings
+ * (#settings, #settings/<section>), Get started (#start), or a sign-in link (#t=…). */
+function paneFilterElsewhere(hash) {
+  const h = hash ?? "";
+  return /^#settings(?:\/|$)/.test(h) || h === "#start" || new URLSearchParams(h.slice(1)).has("t");
+}
+
+/** The address `hash` as pane `pane`'s, to set its parameters in: { pane, params, main }. The
+ * main page's ("", "#", or an in-page link's such as #plan-41) is the pane's without any
+ * (`main`); null for another page's (paneFilterElsewhere) or another pane's (#runs?a=1). */
+function paneFilterBase(hash, pane) {
+  const here = hash === "#" ? "" : hash ?? "";
+  if (paneFilterElsewhere(here)) return null;
+  const route = paneFilterRoute(here);
+  if (route?.pane === pane) return { ...route, main: false };
+  return here.includes("?") ? null : { pane, params: new URLSearchParams(), main: true };
+}
+
 /** `spec`'s state as `hash` gives it, { state, given }: null unless `hash` is the address of the
  * spec's pane; `given` is whether it names any of the section's parameters (those it doesn't
  * name are the defaults). */
@@ -116,12 +134,13 @@ function paneFilterFromHash(spec, hash) {
 }
 
 /** The address that shows `state` for `spec`'s section, from `hash`: the section's parameters
- * set (none for a default), every other one kept as it was. Null leaves the address as it is:
- * it is another page's (#settings/…), or it would not change. "" is the main page again. */
+ * set (none for a default), every other one kept as it was; an in-page link's (#plan-41) is
+ * the main page's. Null leaves the address as it is: it is another page's (#settings/…), or it
+ * would not change. "" is the main page again. */
 function paneFilterHash(spec, hash, state) {
   const here = hash === "#" ? "" : hash ?? "";
-  const route = here === "" ? { pane: spec.pane, params: new URLSearchParams() } : paneFilterRoute(here);
-  if (!route || route.pane !== spec.pane) return null;
+  const route = paneFilterBase(here, spec.pane);
+  if (!route) return null;
   const params = route.params;
   for (const param of paneFilterParams(spec)) params.delete(paneFilterParam(spec, param));
   params.delete(paneFilterParam(spec, "sort"));
@@ -130,7 +149,7 @@ function paneFilterHash(spec, hash, state) {
   }
   if (state.sort !== paneFilterDefaults(spec).sort) params.set(paneFilterParam(spec, "sort"), state.sort);
   const query = params.toString();
-  const next = query ? `#${spec.pane}?${query}` : here === "" ? "" : `#${spec.pane}`;
+  const next = query ? `#${spec.pane}?${query}` : route.main ? "" : `#${spec.pane}`;
   return next === here ? null : next;
 }
 

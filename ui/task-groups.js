@@ -11,8 +11,11 @@
 // work runs on, repository, priority, a pull request and a held merge, and sorts within each
 // group; the pane's find bar (ui/pane-find.js) applies on top. Select failed and Clear finished
 // (ui/task-clear.js) act on the cards shown, through taskGroupsShown. renderTasks
-// (ui/app/25-first-steps.js) draws the list through taskGroupsDraw. The pure helpers are tested
-// in node (tests/task_groups.test.cjs); the rest uses app.js's helpers ($, el, renderTasks).
+// (ui/app/25-first-steps.js) draws the list through taskGroupsDraw. The links that go to a card
+// (showStep, a plan's links) do so through taskGroupsReveal: it expands the groups that hold
+// the card, or says over the list, with Clear, that the filters or the find hide it. The pure
+// helpers are tested in node (tests/task_groups.test.cjs); the rest uses app.js's helpers ($,
+// el, renderTasks).
 "use strict";
 
 /** The groups, in the list's order. */
@@ -205,6 +208,22 @@ function taskGroupCount(shown, total) {
   return shown === total ? String(total) : `${shown} of ${total}`;
 }
 
+/** Where the card `key` names is among `items` (taskGroupItems'), of which the list shows the
+ * keys `shown` (null: all): "task:ID" is a task or a plan's step, "plan:ID" a plan or a run of
+ * its family. Null when no item holds it; else { item, hidden: whether the filters or the find
+ * hide it, groups: the groups that hold it, outermost first }. */
+function taskGroupPlace(items, shown, key) {
+  const [kind, raw] = String(key).split(":");
+  const id = Number(raw);
+  const has = kind === "plan" ? (s) => s.plan === id : (s) => s.id === id;
+  const item = items.find((i) => i.steps.some(has));
+  if (!item) return null;
+  return {
+    item, hidden: Boolean(shown && !shown.has(item.key)),
+    groups: item.earlier ? ["ended", TASK_GROUP_EARLIER.id] : [item.group],
+  };
+}
+
 // ---------- what is collapsed, kept in the browser ----------
 /** Where the browser keeps which groups are collapsed, for `profile`. */
 function taskGroupsKey(profile) {
@@ -249,6 +268,10 @@ let taskGroupsOptions = {};
 let taskGroupsToolbar = null;
 let taskGroupsSaved = null;
 let taskGroupsShownKeys = null;
+/** What the list last drew: { items, shown } (taskGroupsDraw's), or null before it has. */
+let taskGroupsDrawn = null;
+/** The card the note over the list says the filters or the find hide, by key, or null. */
+let taskGroupsHiddenKey = null;
 
 /** Sets the section up with `options` (win, storage, profile, now), its toolbar made again. */
 function taskGroupsInit(options = {}) {
@@ -256,6 +279,8 @@ function taskGroupsInit(options = {}) {
   taskGroupsToolbar = null;
   taskGroupsSaved = null;
   taskGroupsShownKeys = null;
+  taskGroupsDrawn = null;
+  taskGroupsNote(null);
 }
 
 function taskGroupsStorage() {
@@ -333,6 +358,8 @@ function taskGroupsDraw(list, tasks, links, cardOf, focused = null) {
   if (host) host.hidden = !tasks.length;
   if (!tasks.length) {
     taskGroupsShownKeys = null;
+    taskGroupsDrawn = { items: [], shown: new Set() };
+    if (taskGroupsHiddenKey) taskGroupsNote(null);
     return { cards: [], shown: null };
   }
   const items = taskGroupItems(tasks, links, now);
@@ -374,5 +401,78 @@ function taskGroupsDraw(list, tasks, links, cardOf, focused = null) {
   if (focused) list.querySelector(`[data-group-toggle="${focused}"]`)?.focus();
   const hiding = shown.size < items.length;
   taskGroupsShownKeys = hiding ? shown : null;
+  taskGroupsDrawn = { items, shown };
+  // The note of a hidden card goes once the card shows, or is gone.
+  if (taskGroupsHiddenKey && !taskGroupPlace(items, shown, taskGroupsHiddenKey)?.hidden) taskGroupsNote(null);
   return { cards, shown: taskGroupsShownKeys };
+}
+
+/** What a card's key names in words: "Plan 41", "Task #7". */
+function taskGroupName(key) {
+  const [kind, id] = String(key).split(":");
+  return kind === "plan" ? `Plan ${id}` : `Task #${id}`;
+}
+
+/** The note over the list that the filters or the find hide card `key`, with Clear, which
+ * shows it; none for null. */
+function taskGroupsNote(key) {
+  taskGroupsHiddenKey = key;
+  const note = typeof document === "object" ? document.getElementById("task-reveal") : null;
+  if (!note) return;
+  note.hidden = !key;
+  if (!key) {
+    note.replaceChildren();
+    return;
+  }
+  note.replaceChildren(
+    el("span", { id: "task-reveal-text", text: `${taskGroupName(key)} is hidden by the filters or the find.` }), " ",
+    el("button", {
+      type: "button", class: "btn small", id: "task-reveal-clear", "aria-describedby": "task-reveal-text",
+      title: "Clear the filters and the find, and show it", onclick: () => taskGroupsClearFor(key),
+    }, "Clear"));
+}
+
+/** Clear on the note of card `key`: the toolbar's filters and the find cleared, then the card
+ * shown. */
+function taskGroupsClearFor(key) {
+  taskGroupsNote(null);
+  taskGroupsToolbar?.clear();
+  if (typeof paneFindClear === "function") paneFindClear();
+  renderTasks();
+  taskGroupsReveal(key);
+}
+
+/** Shows card `key` in Tasks, for a link that goes to it: "task:ID" (a task, or a plan's step)
+ * or "plan:ID" (a plan, or a run in its family). The groups that hold it expand, and stay so,
+ * then it is scrolled into view with the focus. When the filters or the find hide it, a note
+ * over the list says so, with the focus on its Clear; when Tasks hasn't it, `onGone()` runs,
+ * else a toast says so. The card, or null. */
+function taskGroupsReveal(key, onGone = null) {
+  const [kind, id] = String(key).split(":");
+  const drawn = taskGroupsDrawn;
+  const place = drawn ? taskGroupPlace(drawn.items, drawn.shown, key) : null;
+  if (place?.hidden) {
+    taskGroupsNote(key);
+    const clear = document.getElementById("task-reveal-clear");
+    clear?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    clear?.focus();
+    return null;
+  }
+  if (taskGroupsHiddenKey) taskGroupsNote(null);
+  for (const group of place?.groups ?? []) {
+    const button = document.querySelector(`#task-list [data-group-toggle="${group}"]`);
+    const inner = document.getElementById(`task-group-${group}`);
+    if (button && inner && button.getAttribute("aria-expanded") === "false") taskGroupsToggle(group, button, inner);
+  }
+  const card = kind === "plan" ? document.getElementById(`plan-${id}`) : document.querySelector(`[data-task="${id}"]`);
+  if (!card) {
+    if (onGone) onGone();
+    else toast(`${taskGroupName(key)} isn't in Tasks any more`, "error");
+    return null;
+  }
+  // A step shows inside its plan's steps, a run inside its family's card.
+  for (let d = card.closest("details"); d; d = d.parentElement?.closest("details") ?? null) d.open = true;
+  card.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  card.focus({ preventScroll: true });
+  return card;
 }

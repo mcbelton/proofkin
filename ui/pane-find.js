@@ -1,19 +1,23 @@
 // Proofkin web UI: the Tasks pane's find bar (#2497), one for the whole pane. It shows only the
 // cards whose words match what is typed, and qualifiers narrow them by what the page knows of
-// each card: is:, peer:, repo:, plan:, pr:, issue:, model:, priority: and since:. Under the
-// field, each section says how many of its cards match, with a link to the section; a polite
-// status line says it in a sentence once the typing settles. What is typed is kept per profile
-// in the browser's storage and in the address (#tasks?q=…), beside the toolbar's parameters
-// (ui/pane-filter.js), so a reload or a shared link keeps it.
+// each card: is: (needs-me and held too), peer:, repo:, plan:, pr:, issue:, model:, priority:
+// and since:. Each qualifier typed shows as a chip under the field, whose × takes it out; /
+// comes to the field from anywhere on the page but a text field or a dialog. Under the field,
+// each section says how many of its cards match, with a link to the section, and a section
+// without a match folds to its heading; a polite status line says it in a sentence once the
+// typing settles. The words found are marked (<mark>) in the cards. What is typed is kept per
+// profile in the browser's storage and in the address (#tasks?q=…), beside the toolbar's
+// parameters (ui/pane-filter.js), so a reload or a shared link keeps it.
 //
 // The find works on what the sections draw: it hides the cards of each section's list that
 // don't match (the class pane-find-miss), and finds them again each time a section draws its
-// list, live updates too, so no section needs to know of it. A card's words are its text; what
-// a qualifier reads is the record its section gave it with paneFindTag(node, record) as it
-// drew it, { text, numbers, is, peer, repo, plan, pr, issue, model, priority, at } (all lists,
-// `at` in ms): a card without one matches no qualifier. As the Settings page's "Find a setting"
-// (ui/settings.js) does, the query, the matching, the address and the storage are pure
-// functions, tested in node (tests/pane_find.test.cjs).
+// list, live updates too, so no section needs to know of it. A card's words are its text, and
+// the peers, repositories and models of its record; what a qualifier reads is the record its
+// section gave it with paneFindTag(node, record) as it drew it, { text, numbers, is, peer,
+// repo, plan, pr, issue, model, priority, at } (all lists, `at` in ms): a card without one
+// matches no qualifier. As the Settings page's "Find a setting" (ui/settings.js) does, the
+// query, the matching, the address and the storage are pure functions, tested in node
+// (tests/pane_find.test.cjs).
 "use strict";
 
 /** How long the typing must settle before the status line and an error say what it found. */
@@ -64,14 +68,12 @@ function paneFindSince(value, now) {
   return date.getTime();
 }
 
-/** What a find query asks, by `now`'s clock: { words, numbers, quals, since, errors, empty }.
- * `words` must all be in a card; `numbers` (42 or #42) must each be one of its numbers; `quals`
- * by kind (several values of one kind match any of them, kinds must all match); `since` the
- * earliest time a since: gives (null for none); `errors` what is wrong, in words. A value in
- * quotes keeps its spaces (peer:"build box", "two words"); an unknown qualifier is a word; an
- * empty one (peer:) is ignored while it is typed. */
-function paneFindParse(query, now = Date.now()) {
-  const parsed = { words: [], numbers: [], quals: {}, since: null, errors: [], empty: true };
+/** The parts of a find query, in order: { kind, value, start, end } each, `kind` the qualifier
+ * (null for a word or number), `value` what it asks, trimmed (it may be empty while typed),
+ * and [start, end) where the part is in `query`. A value in quotes keeps its spaces; an unknown
+ * qualifier is a word. */
+function paneFindTokens(query) {
+  const tokens = [];
   for (const m of String(query ?? "").matchAll(/([a-z]+:)?"([^"]*)"?|(\S+)/gi)) {
     let kind = null;
     let value;
@@ -89,7 +91,26 @@ function paneFindParse(query, now = Date.now()) {
       if (head && PANE_FIND_QUALIFIERS[head]) kind = head;
       value = kind || !m[1] ? m[2] : `${m[1]}${m[2]}`;
     }
-    value = value.trim();
+    tokens.push({ kind, value: value.trim(), start: m.index, end: m.index + m[0].length });
+  }
+  return tokens;
+}
+
+/** `query` without its part `token` (paneFindTokens'), the spaces around it closed up. */
+function paneFindWithout(query, token) {
+  const q = String(query ?? "");
+  return `${q.slice(0, token.start).trimEnd()} ${q.slice(token.end).trimStart()}`.trim();
+}
+
+/** What a find query asks, by `now`'s clock: { words, numbers, quals, since, errors, empty }.
+ * `words` must all be in a card; `numbers` (42 or #42) must each be one of its numbers; `quals`
+ * by kind (several values of one kind match any of them, kinds must all match); `since` the
+ * earliest time a since: gives (null for none); `errors` what is wrong, in words. A value in
+ * quotes keeps its spaces (peer:"build box", "two words"); an unknown qualifier is a word; an
+ * empty one (peer:) is ignored while it is typed. */
+function paneFindParse(query, now = Date.now()) {
+  const parsed = { words: [], numbers: [], quals: {}, since: null, errors: [], empty: true };
+  for (const { kind, value } of paneFindTokens(query)) {
     if (!value) continue;
     parsed.empty = false;
     if (!kind) {
@@ -132,12 +153,13 @@ function paneFindActive(parsed) {
 }
 
 /** Whether a card with the words `text` and the record `record` (null for none) matches
- * `parsed`. */
+ * `parsed`. Its words are its text, the record's text, and its peers, repositories and models. */
 function paneFindMatch(parsed, text, record) {
   const r = record ?? {};
   const list = (k) => (Array.isArray(r[k]) ? r[k] : []).filter((v) => v !== null && v !== undefined && v !== "");
   const hay = [String(text ?? ""), ...list("text")].join("\n").toLowerCase();
-  if (!parsed.words.every((w) => hay.includes(w))) return false;
+  const words = [hay, ...["peer", "repo", "model"].flatMap(list).map(String)].join("\n").toLowerCase();
+  if (!parsed.words.every((w) => words.includes(w))) return false;
   const nums = new Set(["numbers", "plan", "pr", "issue"].flatMap((k) => list(k).map(Number)));
   const whole = (n) => new RegExp(`(^|[^\\d])${n}(?!\\d)`).test(hay);
   if (!parsed.numbers.every((n) => nums.has(n) || whole(n))) return false;
@@ -153,12 +175,39 @@ function paneFindMatch(parsed, text, record) {
   return true;
 }
 
+/** Where `words` (lower case) are in `text`, to mark: [start, end) each, in order, those that
+ * overlap or touch as one. */
+function paneFindMarks(text, words) {
+  const hay = String(text ?? "").toLowerCase();
+  const found = [];
+  for (const w of words) {
+    if (!w) continue;
+    for (let i = hay.indexOf(w); i >= 0; i = hay.indexOf(w, i + w.length)) found.push([i, i + w.length]);
+  }
+  found.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const marks = [];
+  for (const [s, e] of found) {
+    const last = marks.at(-1);
+    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
+    else marks.push([s, e]);
+  }
+  return marks;
+}
+
 /** The repository a GitHub link `url` is in ("owner/name"), or an Azure Repos one
  * ("project/name"), else null. */
 function paneFindRepoOf(url) {
   const m = /^https?:\/\/[^/]+\/[^/]+\/([^/]+)\/_git\/([^/?#]+)/.exec(url ?? "")
     ?? /^https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/(?:pull|issues)\//.exec(url ?? "");
   return m ? `${m[1]}/${m[2]}` : null;
+}
+
+/** Whether the work whose newest run is `steps` is in Tasks' Needs you (ui/task-groups.js), and
+ * whether one of them still going has its merge held: its is: needs-me and held. */
+function paneFindNeeds(steps) {
+  const needs = typeof taskGroupOf === "function" && taskGroupOf(steps) === "needs";
+  const held = steps.some((s) => (s.status === "running" || s.status === "waiting") && s.paused?.merge);
+  return [needs ? "needs-me" : null, held ? "held" : null];
 }
 
 /** Task `t`'s record (GET /api/state's tasks), as its card shows it. */
@@ -169,7 +218,7 @@ function paneFindTaskRecord(t) {
   return {
     text: [t.prompt, t.step, t.plan_run?.title],
     numbers: [t.id],
-    is: [t.status, shown, paused ? "paused" : null, t.approval ? "approval" : null],
+    is: [t.status, shown, paused ? "paused" : null, t.approval ? "approval" : null, ...paneFindNeeds([t])],
     peer: [t.target, peer, t.squad, t.for_peer],
     repo: [t.shape?.repo, t.shape?.project, paneFindRepoOf(t.pull?.url), paneFindRepoOf(t.issue?.url),
       paneFindRepoOf(t.plan_issue?.url)],
@@ -193,7 +242,7 @@ function paneFindMerge(records) {
 
 /** The record of the plan card of the family `root` starts (planFamilies' `plans`): all its
  * runs' steps, and the family's state as its newest run has it: running, waiting, failed,
- * cancelled, else done (skipped when it skipped every step). */
+ * cancelled, else done (skipped when it skipped every step), and needs-me and held by it. */
 function paneFindPlanRecord(plans, root) {
   const members = planFamilyMembers(plans, root);
   const steps = members.flatMap((id) => plans.get(id).steps);
@@ -202,7 +251,7 @@ function paneFindPlanRecord(plans, root) {
   const states = newest.map((s) => (typeof shownStatus === "function" ? shownStatus(s) : s.status));
   const overall = ["running", "waiting", "failed", "cancelled"].find((s) => states.includes(s))
     ?? (states.length && states.every((s) => s === "skipped") ? "skipped" : "done");
-  record.is = [overall, ...record.is.filter((s) => s === "paused" || s === "approval")];
+  record.is = [overall, ...record.is.filter((s) => s === "paused" || s === "approval"), ...paneFindNeeds(newest).filter(Boolean)];
   return record;
 }
 
@@ -250,16 +299,17 @@ function paneFindFromHash(hash) {
 }
 
 /** The address that shows `query`, from `hash`: q set (none for an empty query), every other
- * parameter kept as it was. Null leaves the address as it is: it is another page's
- * (#settings/…), or it would not change. "" is the main page again. */
+ * parameter kept as it was; an in-page link's (#plan-41) is the main page's. Null leaves the
+ * address as it is: it is another page's (#settings/…), or it would not change. "" is the main
+ * page again. */
 function paneFindHash(hash, query) {
   const here = hash === "#" ? "" : hash ?? "";
-  const route = here === "" ? { pane: "tasks", params: new URLSearchParams() } : paneFilterRoute(here);
-  if (!route || route.pane !== "tasks") return null;
+  const route = paneFilterBase(here, "tasks");
+  if (!route) return null;
   if (query.trim()) route.params.set("q", query);
   else route.params.delete("q");
   const params = route.params.toString();
-  const next = params ? `#tasks?${params}` : here === "" ? "" : "#tasks";
+  const next = params ? `#tasks?${params}` : route.main ? "" : "#tasks";
   return next === here ? null : next;
 }
 
@@ -328,6 +378,7 @@ function paneFind(options = {}) {
   const error = doc.getElementById("pane-find-error");
   const status = doc.getElementById("pane-find-status");
   const nav = doc.getElementById("pane-find-sections");
+  const chips = doc.getElementById("pane-find-chips");
   const linked = paneFindFromHash(win.location.hash);
   let query = linked ?? paneFindLoad(storage, key);
   if (linked !== null) paneFindSave(storage, key, query);
@@ -384,6 +435,65 @@ function paneFind(options = {}) {
     return Boolean(heading);
   }
 
+  /** The marks of the words found in `root`, taken out again. */
+  function unmark(root) {
+    for (const m of root.querySelectorAll("mark.pane-find-mark")) {
+      const parent = m.parentNode;
+      m.replaceWith(m.textContent);
+      parent?.normalize?.();
+    }
+  }
+
+  /** Marks `words` where `node`'s text shows them, in <mark>; not in controls, nor drawings. */
+  function mark(node, words) {
+    for (const c of [...node.childNodes]) {
+      if (c.nodeType === 1) {
+        if (!["svg", "script", "style", "textarea", "input", "select", "mark"].includes(c.localName)) mark(c, words);
+        continue;
+      }
+      if (c.nodeType !== 3) continue;
+      const ranges = paneFindMarks(c.data, words);
+      if (!ranges.length) continue;
+      const parts = [];
+      let at = 0;
+      for (const [s, e] of ranges) {
+        if (s > at) parts.push(c.data.slice(at, s));
+        const m = doc.createElement("mark");
+        m.className = "pane-find-mark";
+        m.append(c.data.slice(s, e));
+        parts.push(m);
+        at = e;
+      }
+      if (at < c.data.length) parts.push(c.data.slice(at));
+      c.replaceWith(...parts);
+    }
+  }
+
+  /** The qualifiers the query asks, each a chip with × that takes it out of the query. */
+  function drawChips() {
+    if (!chips) return;
+    const tokens = paneFindTokens(query).filter((t) => t.kind && t.value);
+    chips.hidden = !tokens.length;
+    chips.replaceChildren(...tokens.map((t) => {
+      const words = query.slice(t.start, t.end).trim();
+      const remove = doc.createElement("button");
+      remove.setAttribute("type", "button");
+      remove.setAttribute("aria-label", `Remove ${words}`);
+      remove.setAttribute("title", `Remove ${words} from the find`);
+      remove.append("×");
+      remove.addEventListener("click", () => {
+        change(paneFindWithout(query, t));
+        input.focus();
+      });
+      const text = doc.createElement("span");
+      text.append(words);
+      const chip = doc.createElement("li");
+      chip.className = "chip pane-find-chip";
+      chip.append(text, remove);
+      return chip;
+    }));
+  }
+
   function find() {
     const parsed = paneFindParse(query, now());
     const active = paneFindActive(parsed);
@@ -393,6 +503,8 @@ function paneFind(options = {}) {
       let shown = 0;
       let total = 0;
       for (const id of e.s.lists) {
+        const list = doc.getElementById(id);
+        if (list) unmark(list);
         for (const card of cards(id)) {
           // A placeholder ("No tasks yet") is no card; one its section hides stays hidden.
           const empty = (card.getAttribute("class") ?? "").split(/\s+/).includes("empty");
@@ -400,10 +512,15 @@ function paneFind(options = {}) {
           card.classList.toggle("pane-find-miss", miss);
           if (empty || card.hidden) continue;
           total += 1;
-          if (!miss) shown += 1;
+          if (miss) continue;
+          shown += 1;
+          if (active && parsed.words.length) mark(card, parsed.words);
         }
       }
-      const visible = active && total > 0 && sectionShown(doc.getElementById(e.s.heading));
+      // A section without a match folds to its heading while the find is on.
+      const heading = doc.getElementById(e.s.heading);
+      heading?.closest("section")?.classList.toggle("pane-find-folded", active && !shown);
+      const visible = active && total > 0 && sectionShown(heading);
       e.item.hidden = !visible;
       if (!visible) continue;
       matches += shown;
@@ -444,6 +561,7 @@ function paneFind(options = {}) {
     query = next;
     if (input.value !== query) input.value = query;
     force = true;
+    drawChips();
     find();
     options.onChange?.(query);
   }
@@ -463,6 +581,19 @@ function paneFind(options = {}) {
     e.preventDefault();
     change("");
   });
+  // / comes to the field from anywhere on the page, but in a text field (the composer, a form)
+  // or a dialog open over the page, where it is typed as it always is.
+  doc.documentElement?.addEventListener("keydown", (e) => {
+    if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+    const t = e.target;
+    if (t?.isContentEditable || ["input", "textarea", "select"].includes(t?.localName)) return;
+    if (doc.querySelector("dialog[open]")) return;
+    const field = doc.getElementById("pane-find-input");
+    if (!field) return;
+    e.preventDefault();
+    field.focus();
+    field.select?.();
+  });
   // A link opened in this tab, or the address edited, sets the query.
   win.addEventListener("hashchange", () => {
     const given = paneFindFromHash(win.location.hash);
@@ -481,6 +612,7 @@ function paneFind(options = {}) {
     }
   }
   find();
+  drawChips();
   return {
     get query() {
       return query;
@@ -496,6 +628,11 @@ let paneFindOnPage = null;
 /** What the page's find bar finds now: "" before it loads, or on a page without one. */
 function paneFindQuery() {
   return paneFindOnPage?.query ?? "";
+}
+
+/** Clears the page's find bar, as Escape does. */
+function paneFindClear() {
+  if (paneFindOnPage?.query) paneFindOnPage.set("");
 }
 
 if (typeof document === "object" && typeof window === "object" && document.addEventListener) {

@@ -631,8 +631,9 @@
       </div>
       <div class="pane-find" id="pane-find" role="search" aria-label="Find in the tasks pane">
         <label for="pane-find-input">Find in this pane</label>
-        <input type="search" id="pane-find-input" autocomplete="off" spellcheck="false" aria-describedby="pane-find-hint pane-find-error">
-        <p class="muted small" id="pane-find-hint">Words and numbers, and <span class="mono">is:</span>, <span class="mono">peer:</span>, <span class="mono">repo:</span>, <span class="mono">plan:</span>, <span class="mono">pr:</span>, <span class="mono">issue:</span>, <span class="mono">model:</span>, <span class="mono">priority:</span> or <span class="mono">since:</span> (a day, or 3h, 2d, 1w), such as <span class="mono">is:failed peer:builder since:2d</span>. Escape clears it.</p>
+        <input type="search" id="pane-find-input" autocomplete="off" spellcheck="false" aria-keyshortcuts="/" aria-describedby="pane-find-hint pane-find-error">
+        <ul class="pane-find-chips" id="pane-find-chips" aria-label="Qualifiers in the find" hidden></ul>
+        <p class="muted small" id="pane-find-hint">Words and numbers, and <span class="mono">is:</span>, <span class="mono">peer:</span>, <span class="mono">repo:</span>, <span class="mono">plan:</span>, <span class="mono">pr:</span>, <span class="mono">issue:</span>, <span class="mono">model:</span>, <span class="mono">priority:</span> or <span class="mono">since:</span> (a day, or 3h, 2d, 1w), such as <span class="mono">is:failed peer:builder since:2d</span>. Escape clears it; <kbd>/</kbd> comes back to it.</p>
         <p class="form-error" id="pane-find-error" role="alert"></p>
         <p class="visually-hidden" id="pane-find-status" role="status"></p>
         <nav class="pane-find-sections" id="pane-find-sections" aria-label="Matches by section" hidden>
@@ -707,6 +708,7 @@
         </div>
         <p class="visually-hidden" id="task-clear-status" role="status"></p>
         <div class="task-filter-host" id="task-filter-host" hidden></div>
+        <p class="task-reveal pane-find-keep" id="task-reveal" hidden></p>
         <ol class="task-list" id="task-list"></ol>
       </section>
       <section class="runs-panel" aria-labelledby="health-h">

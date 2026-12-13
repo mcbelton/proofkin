@@ -91,6 +91,12 @@ function addressCases() {
   assert.equal(F.paneFilterHash(SPEC, "#tasks?is=failed", failed), null, "nothing to change");
   assert.equal(F.paneFilterHash(SPEC, "#settings/agent", failed), null, "another page's address stays");
   assert.equal(F.paneFilterHash(SPEC, "#t=abc", failed), null, "a sign-in link stays");
+  assert.equal(F.paneFilterHash(SPEC, "#start", failed), null, "Get started stays");
+  assert.equal(F.paneFilterHash(SPEC, "#settings", failed), null);
+  assert.equal(F.paneFilterHash(SPEC, "#runs?a=1", failed), null, "another pane's address stays");
+  // An in-page link (Resumed in plan 41, #plan-41) set the address: it is the main page's still.
+  assert.equal(F.paneFilterHash(SPEC, "#plan-41", failed), "#tasks?is=failed");
+  assert.equal(F.paneFilterHash(SPEC, "#plan-41", none), "", "the defaults: the main page's own address");
   // What one writes, the other reads back.
   const state = { on: { is: ["failed"], peer: ["carol"] }, sort: "oldest" };
   assert.deepEqual(plain(F.paneFilterFromHash(SPEC, F.paneFilterHash(SPEC, "", state)).state), state);

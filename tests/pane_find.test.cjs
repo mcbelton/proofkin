@@ -13,12 +13,13 @@ const { loadApp } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const sandbox = loadApp({ document, Node, HTMLElement: Element, URLSearchParams, console });
-for (const file of ["plan-family.js", "pane-filter.js", "pane-find.js"]) {
+for (const file of ["plan-family.js", "pane-filter.js", "pane-find.js", "task-groups.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 const F = vm.runInContext(`({ paneFindParse, paneFindActive, paneFindMatch, paneFindRepoOf, paneFindTaskRecord,
   paneFindPlanRecord, paneFindRunRecord, paneFindInboxRecord, paneFindTag, paneFindFromHash, paneFindHash, paneFindKey,
-  paneFindLoad, paneFindSave, paneFindStatus, paneFind, planFamilies, PANE_FIND_SAY_MS })`, sandbox);
+  paneFindLoad, paneFindSave, paneFindStatus, paneFind, planFamilies, PANE_FIND_SAY_MS, paneFindTokens, paneFindWithout,
+  paneFindMarks })`, sandbox);
 // Objects made in the page's context compare by their JSON here.
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -111,6 +112,28 @@ function matchCases() {
   assert.equal(match("since:3h", "card", null), false, "a card without a record matches no qualifier");
   assert.equal(match("readme", "Fix the README", null), true, "but its words still match");
   assert.equal(match("since:bogus readme"), true, "a wrong value asks nothing");
+  // A word matches the peers, repositories and models a card's record names, not only its text.
+  assert.equal(match("acme/app"), true, "a repository only in the record");
+  assert.equal(match("gpt-5 carol's"), true, "a model and a peer only in the record");
+  assert.equal(match("acme/web"), false);
+  assert.equal(match("5", "card"), true, "its pull request");
+  assert.equal(match("5", "card", { model: ["gpt-5"] }), false, "a number isn't read inside a model's name");
+
+  // Where the words are, to mark: each found, in any case, those that overlap as one.
+  assert.deepEqual(plain(F.paneFindMarks("Fix the README, read me", ["read", "me"])), [[8, 14], [16, 20], [21, 23]],
+    "README's read and me touch: one mark");
+  assert.deepEqual(plain(F.paneFindMarks("aaa", ["aa"])), [[0, 2]], "no match inside the one before");
+  assert.deepEqual(plain(F.paneFindMarks("abcd", ["abc", "bcd"])), [[0, 4]], "overlapping words: one mark");
+  assert.deepEqual(plain(F.paneFindMarks("text", [])), []);
+
+  // A query's parts, and the query without one of them (a chip's ×).
+  const q = 'fix peer:"build box" is:failed  plan:';
+  const tokens = plain(F.paneFindTokens(q));
+  assert.deepEqual(tokens.map((t) => [t.kind, t.value]), [[null, "fix"], ["peer", "build box"], ["is", "failed"], ["plan", ""]]);
+  assert.equal(q.slice(tokens[1].start, tokens[1].end), 'peer:"build box"');
+  assert.equal(F.paneFindWithout(q, tokens[1]), "fix is:failed  plan:");
+  assert.equal(F.paneFindWithout(q, tokens[2]), 'fix peer:"build box" plan:');
+  assert.equal(F.paneFindWithout("is:failed", F.paneFindTokens("is:failed")[0]), "");
 
   assert.equal(F.paneFindRepoOf("https://github.com/acme/app/pull/5"), "acme/app");
   assert.equal(F.paneFindRepoOf("https://github.com/acme/app/issues/9"), "acme/app");
@@ -131,7 +154,7 @@ function recordCases() {
     id: 7, prompt: "tidy", target: "review-bot-3", status: "running", progress: { waiting: "github" },
     started_ms: NOW - HOUR, model: "claude", pull: { number: 88, url: "https://github.com/acme/web/pull/88" },
   });
-  assert.deepEqual(plain(task.is), ["running", "waiting", null, null]);
+  assert.deepEqual(plain(task.is), ["running", "waiting", null, null, null, null]);
   assert.deepEqual(plain(task.repo).filter(Boolean), ["acme/web"]);
   assert.deepEqual(plain(task.pr), [88]);
   assert.deepEqual(plain(task.priority), [], "a task outside a plan has no priority");
@@ -147,7 +170,8 @@ function recordCases() {
   const plans = F.planFamilies(tasks, []);
   assert.equal(plans.get(41).root, 40);
   const card = F.paneFindPlanRecord(plans, 40);
-  assert.deepEqual(plain(card.is), ["running", "paused"], "the newest run's state, not a resumed step's");
+  assert.deepEqual(plain(card.is), ["running", "paused", "needs-me"],
+    "the newest run's state, not a resumed step's; paused by its owner, it needs them");
   assert.deepEqual(plain(card.plan), [40, 40, 41]);
   const asks = (query) => F.paneFindMatch(F.paneFindParse(query, NOW), "", card);
   assert.equal(asks("is:running peer:builder-two plan:41 issue:101 priority:urgent repo:acme/app since:2h"), true);
@@ -155,6 +179,20 @@ function recordCases() {
   assert.equal(asks("priority:normal"), true, "an earlier run's priority (none set: normal) is the family's too");
   const done = F.paneFindPlanRecord(F.planFamilies([STEP({ status: "skipped" }), STEP({ id: 2, status: "done" })], []), 40);
   assert.deepEqual(plain(done.is), ["done"]);
+
+  // is:needs-me is what Tasks' Needs you holds; is:held a merge held while it is still going.
+  const needs = (query, t) => F.paneFindMatch(F.paneFindParse(query, NOW), "", F.paneFindTaskRecord({ id: 9, status: "running", ...t }));
+  assert.equal(needs("is:needs-me", { status: "failed" }), true, "a failed task needs its owner");
+  assert.equal(needs("is:needs-me", {}), false, "a running one doesn't");
+  assert.equal(needs("is:needs-me", { approval_wait: { kind: "answer", owner: true } }), true, "a question for the owner");
+  assert.equal(needs("is:held", { paused: { merge: { by: "me" } } }), true);
+  assert.equal(needs("is:needs-me", { paused: { merge: { by: "me" } } }), true, "a held merge waits for its owner");
+  assert.equal(needs("is:held", { status: "done", paused: { merge: { by: "me" } } }), false, "ended: held no more");
+  assert.equal(needs("is:held", {}), false);
+  const heldPlan = F.paneFindPlanRecord(F.planFamilies([STEP({ status: "running", paused: { merge: { by: "me" } } })], []), 40);
+  assert.deepEqual(plain(heldPlan.is), ["running", "needs-me", "held"]);
+  const failedEarlier = F.paneFindPlanRecord(plans, 40);
+  assert.equal(F.paneFindMatch(F.paneFindParse("is:held", NOW), "", failedEarlier), false);
 
   // An evidence run and an inbox request.
   const run = F.paneFindRunRecord({ id: "run-40", title: "Ship it", plan: 40, passed: false, claims: 2, started_unix: (NOW - HOUR) / 1000 }, "failed");
@@ -198,6 +236,10 @@ function addressCases() {
   assert.equal(F.paneFindHash("#tasks?q=x", "x"), null, "no change");
   assert.equal(F.paneFindHash("", ""), null);
   assert.equal(F.paneFindHash("#settings/agent", "x"), null, "another page's address stays");
+  // An in-page link (Resumed in plan 41) set the address: it is the main page's still.
+  assert.equal(F.paneFindHash("#plan-41", "x"), "#tasks?q=x");
+  assert.equal(F.paneFindHash("#plan-41", ""), "", "the main page's own address again");
+  assert.equal(F.paneFindHash("#start", "x"), null);
   // The toolbar reads its own parameters beside q.
   assert.deepEqual(plain(vm.runInContext("paneFilterRoute", sandbox)("#tasks?is=failed&q=x").params.getAll("is")), ["failed"]);
 
@@ -429,11 +471,86 @@ async function barCases() {
   assert.ok(index.indexOf('src="/pane-filter.js') < index.indexOf('src="/pane-find.js'));
 }
 
+/** `/` comes to the field, each qualifier is a chip whose × takes it out, the words found are
+ * marked in the cards, and a section without a match folds to its heading. */
+async function shortcutChipsMarksFoldCases() {
+  const win = fakeWindow();
+  const find = pane(win, fakeStorage());
+
+  // / from the page focuses the field; typed in a text field, with a modifier, or under an
+  // open dialog it is left alone.
+  assert.equal(input().getAttribute("aria-keyshortcuts"), "/");
+  assert.match($("#pane-find-hint").textContent, /\/ comes back to it/);
+  const heading = $("#tasks-h");
+  heading.focus();
+  const slash = await fire(heading, "keydown", { key: "/" });
+  assert.equal(slash.defaultPrevented, true, "the / isn't typed anywhere");
+  assert.equal(document.activeElement, input());
+  const composer = el("textarea", { id: "composer-under-test" });
+  body.append(composer);
+  composer.focus();
+  const typed = await fire(composer, "keydown", { key: "/" });
+  assert.equal(typed.defaultPrevented, false, "typed in a text field as it always is");
+  assert.equal(document.activeElement, composer);
+  heading.focus();
+  assert.equal((await fire(heading, "keydown", { key: "/", ctrlKey: true })).defaultPrevented, false);
+  const dialog = el("dialog", { open: "" });
+  body.append(dialog);
+  assert.equal((await fire(heading, "keydown", { key: "/" })).defaultPrevented, false, "a dialog over the page keeps it");
+  dialog.remove();
+  composer.remove();
+
+  // Each qualifier typed is a chip, the words aren't; its × takes it out of the query, the
+  // address and the cards, and the focus goes back to the field.
+  const chips = $("#pane-find-chips");
+  const chipTexts = () => chips.children.map((li) => li.querySelector("span").textContent);
+  assert.equal(chips.hidden, true);
+  assert.equal(chips.getAttribute("aria-label"), "Qualifiers in the find");
+  await type('fix peer:"carol" is:failed');
+  assert.equal(chips.hidden, false);
+  assert.deepEqual(chipTexts(), ['peer:"carol"', "is:failed"]);
+  const remove = chips.children[0].querySelector("button");
+  assert.equal(remove.getAttribute("aria-label"), 'Remove peer:"carol"');
+  assert.equal(remove.getAttribute("type"), "button");
+  await fire(remove, "click");
+  assert.equal(input().value, "fix is:failed");
+  assert.equal(find.query, "fix is:failed");
+  assert.equal(win.location.hash, "#tasks?q=fix+is%3Afailed");
+  assert.equal(document.activeElement, input());
+  assert.deepEqual(chipTexts(), ["is:failed"]);
+  assert.deepEqual(missing(), ["t2", "t3", "s1", "r1", "r2"]);
+
+  // The words found are marked in the cards that match, and only there; the card's text stays
+  // the same, a redraw marks once, and the marks go with the find.
+  const marks = () => document.querySelectorAll("mark.pane-find-mark").filter((m) => !m.closest(".pane-find-miss"))
+    .map((m) => m.textContent);
+  await type("readme fix");
+  assert.equal(chips.hidden, true, "words alone: no chip");
+  assert.deepEqual(marks(), ["Fix", "README"]);
+  const t1 = $('[data-card="t1"]');
+  assert.equal(t1.textContent, "Fix the README · builder-one");
+  find.refresh();
+  assert.deepEqual(marks(), ["Fix", "README"]);
+  await type("is:failed");
+  assert.deepEqual(document.querySelectorAll("mark.pane-find-mark"), [], "a qualifier marks no words");
+  assert.equal(t1.childNodes.length, 1, "the card's text is whole again");
+
+  // A section without a match folds to its heading while the find is on.
+  const folded = () => document.querySelectorAll("section.pane-find-folded").map((s) => s.getAttribute("aria-labelledby"));
+  await type("nightly");
+  assert.ok(folded().includes("tasks-h") && folded().includes("runs-h") && folded().includes("kb-h"), folded().join());
+  assert.equal(folded().includes("schedules-h"), false, "the section with a match stays open");
+  assert.ok($("#task-reveal").getAttribute("class").split(" ").includes("pane-find-keep"),
+    "Tasks' note of a card the find hides stays in sight");
+  await type("");
+  assert.deepEqual(folded(), []);
+}
+
 parseCases();
 matchCases();
 recordCases();
 addressCases();
-barCases().then(() => console.log("ok: pane find bar"), (err) => {
+barCases().then(shortcutChipsMarksFoldCases).then(() => console.log("ok: pane find bar"), (err) => {
   console.error(err);
   process.exitCode = 1;
 });

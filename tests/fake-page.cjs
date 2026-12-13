@@ -13,12 +13,24 @@ class Node {
     parent.childNodes.splice(parent.childNodes.indexOf(this), 1);
     this.parentNode = null;
   }
+  replaceWith(...items) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const nodes = items.map((i) => (typeof i === "string" ? new Text(i) : i));
+    for (const n of nodes) if (n !== this) n.remove();
+    parent.childNodes.splice(parent.childNodes.indexOf(this), 1, ...nodes);
+    this.parentNode = null;
+    for (const n of nodes) n.parentNode = parent;
+  }
 }
 
 class Text extends Node {
   constructor(data) {
     super();
     this.data = String(data);
+  }
+  get nodeType() {
+    return 3;
   }
   get textContent() {
     return this.data;
@@ -179,14 +191,30 @@ class Element extends Node {
     this.childNodes.unshift(...nodes);
     for (const n of nodes) n.parentNode = this;
   }
-  replaceWith(...items) {
-    const parent = this.parentNode;
-    if (!parent) return;
-    const nodes = items.map((i) => (typeof i === "string" ? new Text(i) : i));
-    for (const n of nodes) if (n !== this) n.remove();
-    parent.childNodes.splice(parent.childNodes.indexOf(this), 1, ...nodes);
-    this.parentNode = null;
-    for (const n of nodes) n.parentNode = parent;
+  get nodeType() {
+    return 1;
+  }
+  // Joins the text beside other text into one, and drops empty text, as the browser's does.
+  normalize() {
+    const kept = [];
+    for (const c of this.childNodes) {
+      if (c instanceof Text) {
+        if (!c.data) {
+          c.parentNode = null;
+          continue;
+        }
+        const prev = kept.at(-1);
+        if (prev instanceof Text) {
+          prev.data += c.data;
+          c.parentNode = null;
+          continue;
+        }
+      } else {
+        c.normalize();
+      }
+      kept.push(c);
+    }
+    this.childNodes = kept;
   }
   contains(node) {
     for (let n = node; n; n = n.parentNode) if (n === this) return true;

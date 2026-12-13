@@ -354,9 +354,9 @@ function stepRetryNode(t, choice) {
     const link = el("a", {
       href: plan == null ? `#run-${choice.run}` : `#plan-${plan}`,
       onclick: (event) => {
-        if (plan != null && document.getElementById(`plan-${plan}`)) return;
         event.preventDefault();
-        openRun(choice.run);
+        if (plan == null) openRun(choice.run);
+        else taskGroupsReveal(`plan:${plan}`, () => openRun(choice.run));
       },
     }, plan == null ? `run ${choice.run}` : `plan ${plan}`);
     return el("p", { class: "task-meta", role: "status" }, "Resumed in ", link,
@@ -927,14 +927,11 @@ function openResultView(t, heading, title, opener) {
   $("#result-body").focus();
 }
 
-/** The step of a plan, shown: its plan's steps open, and it in view and focused. */
+/** The step of a plan, or a task, shown in Tasks (ui/task-groups.js): its group expanded, its
+ * plan's steps open, and it in view and focused; a note says so when the filters or the find
+ * hide it. */
 function showStep(id) {
-  const card = document.querySelector(`[data-task="${id}"]`);
-  if (!card) return;
-  const details = card.closest("details");
-  if (details) details.open = true;
-  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  card.focus({ preventScroll: true });
+  taskGroupsReveal(`task:${id}`);
 }
 
 /** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,

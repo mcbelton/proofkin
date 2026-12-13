@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PANE-FIND-SHORTCUT-CHIPS-MARKS-FOLD",
+      "area": "web UI",
+      "claim": "The Tasks pane's find bar (ui/pane-find.js, #2497): / focuses the field (aria-keyshortcuts=\"/\") from anywhere on the page, but not when it is typed in a text field such as the composer, with a modifier, or under an open dialog. Each qualifier typed shows as a chip under the field whose × (a button labelled \"Remove <qualifier>\") takes it out of the query, the address and the cards and gives the focus back to the field. The words found are marked with <mark> in the cards that match, only there, without changing a card's text, once per redraw, and the marks go with the find. A section without a match folds to its heading while the find is on, and opens again once it is cleared. is:needs-me matches what Tasks' Needs you holds and is:held a merge held while its work goes on. Plain words match a card's peers, repositories and models as well as its text, while a number isn't read inside a model's name.",
+      "tests": [
+        "ui::the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_address"
+      ]
+    },
+    {
+      "id": "PANE-ADDRESS-AFTER-IN-PAGE-LINK",
+      "area": "web UI",
+      "claim": "After an in-page link set the address (#plan-41), the section toolbars' filters and sort (ui/pane-filter.js) and the find's query (ui/pane-find.js) still reach the address as the main page's (#tasks?is=failed, #tasks?q=x); only Settings (#settings…), Get started (#start), a sign-in link (#t=…) and another pane's address are left alone. The Resumed in links prevent their default, so they no longer set the address.",
+      "tests": [
+        "ui::sections_share_a_filter_and_sort_toolbar_kept_in_storage_and_the_address",
+        "ui::the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_address",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    },
+    {
+      "id": "TASK-GROUPS-REVEAL",
+      "area": "web UI",
+      "claim": "A link to a card in Tasks (showStep, Resumed in plan N, a lead session's and a tracker item's plan links, through taskGroupsReveal in ui/task-groups.js, #2498) expands the groups that hold the card, Ended before today too, keeps them expanded in the browser's storage, and gives the card the focus, a run inside its family's card too. When the filters or the find hide the card, a note over the list says so (\"Task #3 is hidden by the filters or the find.\") with the focus on its Clear, and no toast says the card is gone; Clear clears the filters and the find, removes them from the address and focuses the card; the note goes once the card shows by itself. Only a card Tasks doesn't have is said to be gone (\"Plan 99 isn't in Tasks any more\"), or the link's own fallback runs.",
+      "tests": [
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    }
+  ]
+}

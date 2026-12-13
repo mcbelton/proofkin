@@ -50,7 +50,7 @@ for (const file of ["plan-family.js", "task-clear.js", "pane-filter.js", "pane-f
 }
 const G = vm.runInContext(`({ taskGroupOf, taskGroupItems, taskGroupSplit, taskGroupCount, taskGroupsKey,
   taskGroupCollapsed, taskGroupsLoad, taskGroupsSave, taskGroupsInit, taskGroupsShown, paneFind, initTaskClear,
-  setFind: (f) => { paneFindOnPage = f; } })`, sandbox);
+  taskGroupsReveal, taskGroupPlace, setFind: (f) => { paneFindOnPage = f; } })`, sandbox);
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
@@ -438,11 +438,86 @@ async function findCases() {
     "No other failed plans or tasks shown to select. 1 more failed is hidden, not selected.");
 }
 
+async function revealCases() {
+  // Where a card is: its group (Ended before today inside Ended), and whether it is hidden.
+  const items = G.taskGroupItems(TASKS(), [], NOW);
+  const place = (key, shown = null) => {
+    const p = G.taskGroupPlace(items, shown, key);
+    return p && { key: p.item.key, hidden: p.hidden, groups: plain(p.groups) };
+  };
+  assert.deepEqual(place("task:1"), { key: "task:1", hidden: false, groups: ["ended", "ended-earlier"] });
+  assert.deepEqual(place("task:11"), { key: "plan:10", hidden: false, groups: ["running"] }, "a step: its plan's card");
+  assert.deepEqual(place("plan:20"), { key: "plan:10", hidden: false, groups: ["running"] }, "a run: its family's card");
+  assert.deepEqual(place("task:3", new Set(["task:9"])), { key: "task:3", hidden: true, groups: ["running"] });
+  assert.equal(place("plan:99"), null);
+
+  // A link to a card in a collapsed group (Show its task in the Plans view, Ask again): the
+  // groups holding it expand, and stay so, and it has the focus.
+  const { storage } = open();
+  assert.ok($("#task-group-ended-earlier").hidden);
+  sandbox.showStep(1);
+  assert.ok(!$("#task-group-ended-earlier").hidden);
+  assert.equal(toggle("ended-earlier").getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, $('[data-task="1"]'));
+  assert.deepEqual(JSON.parse(storage.map.get("proofkin-task-groups:work")), { "ended-earlier": false });
+  sandbox.renderTasks();
+  assert.ok(!$("#task-group-ended-earlier").hidden, "kept open");
+  // A run in its family's card, its group collapsed: Resumed in plan 20 goes to it, and the
+  // address stays the pane's.
+  await fire(toggle("running"), "click");
+  assert.ok($("#task-group-running").hidden);
+  const resumed = await fire(sandbox.planResumedLink({ plan: 20, run: "r20", text: "plan 20" }), "click");
+  assert.equal(resumed.defaultPrevented, true);
+  assert.ok(!$("#task-group-running").hidden);
+  assert.equal(document.activeElement, $("#plan-20"));
+
+  // Hidden by a filter (Ask again with Needs you on): a note says so, its Clear has the focus,
+  // and nothing claims the card is gone; Clear clears the filters and shows the card.
+  const toasted = toasts.length;
+  const filtered = open("#tasks?is=needs");
+  sandbox.showStep(3);
+  assert.equal($("#task-reveal").hidden, false);
+  assert.equal($("#task-reveal-text").textContent, "Task #3 is hidden by the filters or the find.");
+  assert.equal($("#task-reveal-clear").textContent, "Clear");
+  assert.equal($("#task-reveal-clear").getAttribute("aria-describedby"), "task-reveal-text");
+  assert.equal(document.activeElement, $("#task-reveal-clear"));
+  assert.equal(toasts.length, toasted);
+  await fire($("#task-reveal-clear"), "click");
+  assert.equal($("#task-reveal").hidden, true);
+  assert.equal(filtered.win.location.hash, "#tasks", "the filters gone from the address");
+  assert.equal(shown().length, 14);
+  assert.equal(document.activeElement, $('[data-task="3"]'));
+  // The note goes once the card shows by itself.
+  open("#tasks?is=needs");
+  sandbox.showStep(3);
+  sandbox.state.tasks = TASKS().map((t) => (t.id === 3 ? { ...t, status: "failed", finished_ms: NOW } : t));
+  sandbox.renderTasks();
+  assert.equal($("#task-reveal").hidden, true);
+
+  // Hidden by the find: Clear clears it too.
+  const { find } = open("#tasks?q=carol");
+  G.taskGroupsReveal("plan:20");
+  assert.equal($("#task-reveal-text").textContent, "Plan 20 is hidden by the filters or the find.");
+  await fire($("#task-reveal-clear"), "click");
+  assert.equal(find.query, "");
+  assert.equal(document.activeElement, $("#plan-20"));
+  assert.equal($("#task-reveal").hidden, true);
+
+  // Not in Tasks at all: said so, or the link's own way (Resumed in: the run).
+  open();
+  G.taskGroupsReveal("plan:99");
+  assert.equal(toasts.at(-1), "error: Plan 99 isn't in Tasks any more");
+  let gone = 0;
+  G.taskGroupsReveal("plan:99", () => { gone += 1; });
+  assert.equal(gone, 1);
+}
+
 (async () => {
   helperCases();
   await groupCases();
   await filterCases();
   await findCases();
+  await revealCases();
 })().then(() => console.log("ok: task groups"), (err) => {
   console.error(err);
   process.exitCode = 1;
