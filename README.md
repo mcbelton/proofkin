@@ -3013,30 +3013,51 @@ fix @alice:app verify=test Build the settings form on the new page
   **Start without waiting** on its card starts it anyway (`DELETE
   /api/plans/{id}/waits`), as **Start now** does in the [Plans view](#the-plans-view) once
   you confirm; otherwise cancel it.
+- A wait for an overlap, which the check at the plan's start or **Run after it** adds (see
+  below), keeps what made it: for each file that makes the plan wait, the step of this plan, or
+  of the plan it waits for, whose sentence says it changes that file, with the sentence, where
+  no commit or pull request's diff says so. Its card shows them under the wait, for example
+  *Step fix says “Change `src/mcp.rs`: give the lead's tools a time limit.”* and *Plan 175's
+  step tools says “Add a tool to src/mcp.rs”*. A wait that isn't a real overlap, because such
+  a sentence only cites the file, can be cleared alone with **Not a real overlap** on that
+  wait (`POST /api/plans/{id}/waits/not-overlap` with `{"wait": "plan 175"}`; 409 for a wait
+  the plan doesn't have, has cleared already, or that names no files, such as one of its own
+  `wait:` lines, 404 for a plan not running here). The plan's
+  other waits still hold it; once none does, it reaches its start, and the check there doesn't
+  make it wait for the same again, unless they share another file by then. **Start without
+  waiting** still drops every wait.
 - The plan check (and starting the plan) refuses a `wait: plan N` for a plan that isn't
   running and didn't run here, and an issue outside the plans' tracker repository. A plan
   that has just ended still counts until its record is saved (the boss first waits, up to
   three minutes, for the run's issues on GitHub to catch up): a plan started then waits
   for it as for a running plan, until that record says how plan N finished.
-- Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`), so a
-  plan still waits after the agent restarts. A run that resumes a stopped one doesn't
-  wait again.
+- Waits are kept with the run (`paused.waits` in `runs-in-progress\<plan>.json`, and those
+  cleared as not a real overlap in `paused.not_overlaps`), so a plan still waits after the
+  agent restarts. A run that resumes a stopped one doesn't wait again.
 
 **Plans that change the same files are shown before they conflict.** When a plan is
 checked or started, the boss lists the files its steps change (paths such as
 `ui/app.js` or `src/plan.rs` in the step text) and compares them with those of the
 plans running here and the open pull requests of the same repository (when the profile
-is signed in to its GitHub host). A path a step names only to read doesn't count: after
-*Read first*, *Follow*, *see* or *following*, between *as* and *does* (*as ui/plan.js
-does*), and the list under a `Read first:` line. Once a step has a commit, the files it
-changed replace the guess from its text, on both sides; a step with an open pull request,
-and an open pull request of the repository, count that pull request's diff. A plan that
-waits for one of a running plan's open pull requests (`wait: #1082`) doesn't count the
-files that pull request changes as shared with that plan, even where that plan's commits
-changed them, unless the text of that plan's steps names them, as those steps may still
-change them. The plan drafter writes what a step changes apart from what it reads, so its
-plans count right. The same count decides which files of a repository's `.proofkin/` a step's
-model may change, and which paths the plan check refuses a step for
+is signed in to its GitHub host). A path counts only in a sentence that says the step
+changes it: after a word such as *Change*, *Add … to*, *Edit*, *Remove … from*, *Create*,
+*Fix* or *Update* given as an instruction (not *the change in X*, nor *don't change X*),
+before a colon that starts such a sentence (*`src/x.rs`: add …*) or the comma after the
+place it starts with (*In src/x.rs, add …*), and in the list under a line that ends such a
+sentence with a colon (*Change these files:*). A path the sentence only cites as context or
+cause, or names as what reads or runs something, doesn't count, for example *the claims file
+that scripts/evidence.py reads*, *the server in src/mcp.rs is built …* or *the lead's tools
+MCP server is built with `timeout_secs: None` (`src/mcp.rs`)*. Nor does a path a step names
+only to read: after *Read first*, *Follow*, *see* or *following*, between *as* and *does*
+(*as ui/plan.js does*), and the list under a `Read first:` line. Once a step has a commit,
+the files it changed replace the guess from its text, on both sides; a step with an open
+pull request, and an open pull request of the repository, count that pull request's diff.
+A plan that waits for one of a running plan's open pull requests (`wait: #1082`) doesn't
+count the files that pull request changes as shared with that plan, even where that plan's
+commits changed them, unless the text of that plan's steps names them, as those steps may
+still change them. The plan drafter writes what a step changes apart from what it reads, so
+its plans count right. The same count decides which files of a repository's `.proofkin/` a
+step's model may change, and which paths the plan check refuses a step for
 ([What tasks may do](#what-tasks-may-do)).
 The plan check lists each overlap, for example *This plan changes ui/app.js, like plan
 175 (open pull request #1082)*, with **Run after it**, or, when the files come only from
@@ -3063,12 +3084,14 @@ after it**:
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text`, which
 names the files that make the plan wait while it waits, *...: both change ui/app.js*,
-without the shared docs, and `blocked` when it waits for its owner) and `overlaps` (each
-with its `files`, the `plan`
+without the shared docs, `blocked` when it waits for its owner, and `guesses`: for a wait for
+an overlap, each `step` whose `sentence` says it changes some of its `files`, with the `plan`
+it is of when it is the plan waited for; a wait cleared as not a real overlap is gone from
+them) and `overlaps` (each with its `files`, the `plan`
 or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, the
 `pulls` the plan could wait for instead when the files come only from the running plan's
-open pull requests, and `sure`: for each file both sides or one side change for sure,
-2 or 1).
+open pull requests, `sure`: for each file both sides or one side change for sure,
+2 or 1, and `guesses`, as for a wait).
 
 <a id="plan-priority"></a>
 
@@ -13263,9 +13286,10 @@ Always enforced, at every level and for local tasks too:
 - **A repository's `.proofkin/` is read, and changed only when the step says so**: a task may
   read the plan conventions and skills there, which tell every later step what to do, and may
   change a file there only when its plan step names that file as one it changes, counted as
-  for the [overlap warnings](#squads-and-plans) (not a path after *Read first*, *Follow* or
-  *see*). Earlier work a step applies (`apply=`, `base=`) follows the same rule, so a review
-  step that applies such a change names the file too. Credential files there stay refused,
+  for the [overlap warnings](#squads-and-plans) (in a sentence that says the step changes it:
+  not a path after *Read first*, *Follow* or *see*, nor one a sentence only cites). Earlier
+  work a step applies (`apply=`, `base=`) follows the same rule, so a review step that
+  applies such a change names the file too. Credential files there stay refused,
   named or not. Other tasks (**Run task**, a pull request step's review and CI-fix rounds)
   and steps sent by a boss from before this rule change nothing there. A worker from before
   this rule, and a Claude bridge from before it (`proofkin setup` installs the current one),

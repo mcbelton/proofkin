@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-WAIT-SENTENCES-2346",
+      "area": "plans",
+      "claim": "Each wait the overlap check makes (the check at a plan's start where its plan conventions say wait: overlapping, and Run after it, from the overlap it settles) keeps what made it: for each file that makes the plan wait, the step of the plan, or of the running plan it waits for, whose sentence says it changes that file, with that sentence and the files it names, but nothing of a side whose commit or pull request's diff changes the file. Each step's task returns them with the wait in paused.waits[].guesses (step, sentence, files, and plan for a step of the plan waited for), as it does for each overlap in paused.overlaps[].guesses. The plan card shows them in a list under the wait's line, named for the wait (\"What made plan 9 wait for plan 1824\"), each sentence with its step: this plan's (\"Step fix says “Change `src/mcp.rs`: …”\") or the plan's it waits for (\"Plan 1824's step tools says “…”\"), a path in it never broken at its slash. A wait: line of the plan's own shows none, nor does an overlap of files that both sides' commits change.",
+      "tests": [
+        "lib::plan::conventions::each_wait_the_check_at_a_plans_start_makes_shows_the_sentences_that_made_it",
+        "ui::not_a_real_overlap_clears_only_that_wait_and_the_others_still_hold_the_plan",
+        "ui::the_plan_card_shows_under_a_wait_the_sentences_that_made_it"
+      ]
+    },
+    {
+      "id": "PLAN-NOT-A-REAL-OVERLAP-2346",
+      "area": "plans",
+      "claim": "On a waiting plan's card, each wait for an overlap (one that names the files that make the plan wait, unlike a wait: line of the plan's own) offers Not a real overlap, the last one beside Start without waiting. It sends POST /api/plans/{id}/waits/not-overlap with {\"wait\": \"plan N\"}, that wait alone, saying \"Clearing…\" while it does and leaving the plan's other buttons as they were, then shows the agent's answer, or its refusal in its words. That request clears that one wait of a running plan as not a real overlap (409 for a wait the plan doesn't have, has cleared already, or that names no files, such as one of its own wait: lines, 400 for a wait that doesn't parse, 404 for a plan not running here), and says so: \"Plan A no longer waits for plan B: not a real overlap. It still waits for plan C.\" The plan's card drops that wait at once, still showing its other waits with their sentences, Not a real overlap and Start without waiting, and its plan view says \"No longer waits for plan B: not a real overlap\", while the plan's other waits still hold it: no step of it starts. The wait holds the plan until the plan's watch over its waits drops it; once nothing else holds the plan, the check at its start runs first, so the waits it finds hold the plan before the cleared one lets it go, and it doesn't make the plan wait for the same plan or pull request again for the files the cleared wait named, only once they share another file too, which makes it wait again, also in place of a cleared wait not dropped yet. What was cleared is kept with the run across a restart. Start without waiting still drops every wait.",
+      "tests": [
+        "ui::not_a_real_overlap_clears_only_that_wait_and_the_others_still_hold_the_plan",
+        "lib::plan::controls::a_wait_cleared_as_not_a_real_overlap_drops_alone_and_waits_again_only_for_another_file",
+        "ui::not_a_real_overlap_on_the_plan_card_clears_only_that_wait_and_start_without_waiting_stays"
+      ]
+    }
+  ]
+}

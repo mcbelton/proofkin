@@ -55,14 +55,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::parsing::{check_labels, continuation_after};
-use super::waits::{self, OpenPull, Overlap, Running, Wait};
+use super::parsing::{check_labels, continuation_after, with_agent};
+use super::waits::{self, OpenPull, Overlap, Running, Wait, WaitOn};
 use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target};
 use crate::agent::PeerInfo;
 use crate::github::RepoStore;
 use crate::models::policy::Work;
 use crate::profile::{PlanChecks, Profile, validate_name};
 use crate::pulls::approvals::path_matches;
+use crate::skills::Skills;
 
 /// Where a repository keeps its plan conventions, from its top.
 pub const FILE: &str = ".proofkin/plan-conventions.md";
@@ -672,8 +673,8 @@ impl Linked {
                 changed_by.insert(&repo.repo);
             }
         }
-        for (wait, repo, _) in self.waits_of(&plan, None, &used, tracker) {
-            headers.push(format!("wait: {wait}"));
+        for (on, repo) in self.waits_of(&plan, None, &used, tracker) {
+            headers.push(format!("wait: {}", on.wait));
             changed_by.insert(&repo.repo);
         }
         if edits.is_empty() && headers.is_empty() {
@@ -736,13 +737,15 @@ impl Linked {
     ) -> Vec<Wait> {
         self.overlap_waits_naming(plan, this, peers, squads, tracker)
             .into_iter()
-            .map(|(wait, _)| wait)
+            .map(|on| on.wait)
             .collect()
     }
 
     /// [`Self::overlap_waits`], each with the files that make the plan wait for it (#2034):
     /// those it and what it waits for both change, but the shared docs; for a wait for one of
-    /// a running plan's open pull requests, those that pull request changes.
+    /// a running plan's open pull requests, those that pull request changes. Each keeps what
+    /// made the guesses that the plan, or the plan it waits for, changes them: the steps whose
+    /// text says so, with their sentences (#2346).
     pub fn overlap_waits_naming(
         &self,
         plan: &Plan,
@@ -750,23 +753,23 @@ impl Linked {
         peers: &[PeerInfo],
         squads: &SquadStore,
         tracker: Option<&str>,
-    ) -> Vec<(Wait, Vec<String>)> {
+    ) -> Vec<WaitOn> {
         let used = self.used(plan, peers, squads);
         self.waits_of(plan, this, &used, tracker)
             .into_iter()
-            .map(|(wait, _, files)| (wait, files))
+            .map(|(on, _)| on)
             .collect()
     }
 
-    /// [`Self::overlap_waits`], with `used` the conventions of `plan`'s steps' folders, each
-    /// wait with the conventions that give it and the files that make the plan wait for it.
+    /// [`Self::overlap_waits_naming`], with `used` the conventions of `plan`'s steps' folders,
+    /// each wait with the conventions that give it.
     fn waits_of<'a>(
         &self,
         plan: &Plan,
         this: Option<u64>,
         used: &[&'a RepoConventions],
         tracker: Option<&str>,
-    ) -> Vec<(Wait, &'a RepoConventions, Vec<String>)> {
+    ) -> Vec<(WaitOn, &'a RepoConventions)> {
         let files = waits::plan_files(plan, &Default::default());
         // Its own pull requests, once it runs, are what it changes.
         let own: BTreeSet<u64> = self
@@ -775,7 +778,7 @@ impl Linked {
             .filter(|r| Some(r.plan) == this)
             .flat_map(|r| r.pulls.iter().copied())
             .collect();
-        let mut added: Vec<(Wait, &RepoConventions, Vec<String>)> = Vec::new();
+        let mut added: Vec<(WaitOn, &RepoConventions)> = Vec::new();
         for &repo in used.iter().filter(|r| r.conventions.wait_on_overlap) {
             let shared = |file: &str| repo.conventions.shares(file);
             let started = |running: &&Running| {
@@ -799,7 +802,7 @@ impl Linked {
             let waited: Vec<Wait> = plan
                 .waits
                 .iter()
-                .chain(added.iter().map(|(wait, _, _)| wait))
+                .chain(added.iter().map(|(on, _)| &on.wait))
                 .cloned()
                 .collect();
             // Without the shared docs, so that they settle no wait either.
@@ -811,7 +814,7 @@ impl Linked {
                 }
                 let kept: Vec<&String> = overlap.files.iter().filter(|f| !shared(f)).collect();
                 for wait in overlap.narrowest_waits() {
-                    if added.iter().any(|(w, _, _)| *w == wait) {
+                    if added.iter().any(|(on, _)| on.wait == wait) {
                         continue;
                     }
                     // A wait for one of the plan's pull requests waits for the files it changes.
@@ -821,14 +824,19 @@ impl Linked {
                         }
                         _ => None,
                     };
-                    let named = kept
+                    let named: Vec<String> = kept
                         .iter()
                         .filter(|file| {
                             from.is_none_or(|p| p.files.iter().any(|t| waits::same_file(file, t)))
                         })
                         .map(|file| (*file).clone())
                         .collect();
-                    added.push((wait, repo, named));
+                    let on = WaitOn {
+                        guesses: overlap.guesses_for(&named),
+                        files: named,
+                        ..WaitOn::new(wait)
+                    };
+                    added.push((on, repo));
                 }
             }
         }
@@ -862,7 +870,8 @@ impl Linked {
     /// another peer or squad than the conventions' squad (one the profile has), unless it is
     /// a sign-off, a team or availability step or falls back to that squad; a model step
     /// without their `verify=` checks; a model step that names no model or effort, as its own
-    /// (`model=`, `effort=`) or its plan's (`model:`, `effort:`), where they give kinds of
+    /// (`model=`, `effort=`), its plan's (`model:`, `effort:`) or the model its agent sets
+    /// (`agent=`, one of the agents of `skills`, see [`names_model`]), where they give kinds of
     /// work their own (`models:`), with a fix for each kind; the plan's checks running
     /// elsewhere than their `checks:` says (with no `checks:` line, where the profile's
     /// `default_checks` runs them); and a change (see [`changes`]) of more or fewer steps than
@@ -872,6 +881,7 @@ impl Linked {
         plan: &Plan,
         peers: &[PeerInfo],
         squads: &SquadStore,
+        skills: &Skills,
         default_checks: PlanChecks,
     ) -> Vec<Problem> {
         let warn = |step: Option<&str>, message: String, fixes: Vec<Fix>| Problem {
@@ -936,12 +946,9 @@ impl Linked {
                     }],
                 ));
             }
-            // A plan's or a step's own model and effort hold over `models:` (#2269).
-            let names_one = step.model.is_some()
-                || step.effort.is_some()
-                || plan.model.is_some()
-                || plan.effort.is_some();
-            if step.runs_model() && !c.models.is_empty() && !names_one {
+            // A plan's or a step's own model and effort hold over `models:` (#2269), and so does
+            // the model its agent sets (#2340), which a fix's `model=` would override.
+            if step.runs_model() && !c.models.is_empty() && !names_model(step, plan, skills) {
                 let fixes = c
                     .models
                     .iter()
@@ -1239,6 +1246,18 @@ fn where_checks(mode: PlanChecks) -> &'static str {
     }
 }
 
+/// Whether model step `step` of `plan` names its model or reasoning effort: its own (`model=`,
+/// `effort=`), its plan's (`model:`, `effort:`) or the model its agent sets (`agent=`, one of
+/// the agents of `skills`), as the plan check and the estimate resolve it ([`with_agent`]). An
+/// agent that doesn't exist is the plan check's error: then only the step's and its plan's count.
+fn names_model(step: &Step, plan: &Plan, skills: &Skills) -> bool {
+    step.model.is_some()
+        || step.effort.is_some()
+        || plan.model.is_some()
+        || plan.effort.is_some()
+        || with_agent(step, plan, skills).is_ok_and(|agented| agented.model.is_some())
+}
+
 /// The changes `plan` makes, each with its steps in plan order: a pull request step with
 /// the steps it comes after, directly or through others; a plan without one is one change
 /// of all its steps. Availability steps are in none.
@@ -1484,9 +1503,11 @@ mod tests {
 
     /// Issue #2269: where folder app's plan conventions give kinds of work their own model and
     /// effort (`models:`), a plan's `model:` or `effort:` and a step's own `model=` or
-    /// `effort=` hold over them, so the plan check leaves those steps be. A model step that
-    /// names neither, in a plan that names neither, is warned that it doesn't take them, with a
-    /// fix for each kind of work; steps in another folder, and steps no model runs, aren't.
+    /// `effort=` hold over them, so the plan check leaves those steps be, as it does a step
+    /// whose agent sets a model (#2340): a fix would override the agent's model. A model step
+    /// that names neither, in a plan that names neither, is warned that it doesn't take them,
+    /// with a fix for each kind of work, whether it has an agent that sets no model or none;
+    /// steps in another folder, and steps no model runs, aren't.
     #[test]
     fn a_plans_or_steps_own_model_or_effort_holds_over_models_and_one_naming_neither_is_warned() {
         let linked = linked_app(
@@ -1494,8 +1515,20 @@ mod tests {
             Vec::new(),
         );
         let squads = SquadStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        skills
+            .add_agent(
+                "arch",
+                "---\ndescription: Architect\nmodel: claude-opus-5.5\n---\nDesign it.",
+            )
+            .unwrap();
+        skills
+            .add_agent("scribe", "---\ndescription: Scribe\n---\nWrite it down.")
+            .unwrap();
         let departures = |text: &str| {
-            linked.departures(&Plan::parse(text).unwrap(), &[], &squads, PlanChecks::Local)
+            let plan = Plan::parse(text).unwrap();
+            linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local)
         };
         let own = "a @w1:app model=gpt-5.5 Write the docs\n\
                    b @w1:app effort=low Fix the parser\n\
@@ -1507,6 +1540,7 @@ mod tests {
             let text = format!("{header}\nd @w1:app Fix the parser");
             assert_eq!(departures(&text), Vec::new(), "{header}");
         }
+        assert_eq!(departures("d @w1:app agent=arch Design it"), Vec::new());
         let warned = departures("d @w1:app Fix the parser");
         assert_eq!(warned.len(), 1, "{warned:#?}");
         assert_eq!(
@@ -1536,6 +1570,7 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(departures("d @w1:app agent=scribe Fix the parser"), warned);
     }
 
     /// Issue #1646: folder app's repository, acme/app, gives its pull requests the label
@@ -1616,8 +1651,11 @@ mod tests {
                 members: vec!["w1".into()],
             }],
         };
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
         let departures = |text: &str| {
-            linked.departures(&Plan::parse(text).unwrap(), &[], &squads, PlanChecks::Local)
+            let plan = Plan::parse(text).unwrap();
+            linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local)
         };
 
         let followed = "checks: ci\n\
@@ -1694,6 +1732,7 @@ mod tests {
             pull: None,
             pulls: Vec::new(),
             message: "This plan changes src/parser.rs, like plan 7 (Speed up the parser)".into(),
+            guesses: Vec::new(),
             wait: Some(Wait::Plan(7)),
         };
         let overlaps = std::slice::from_ref(&overlap);
@@ -1738,7 +1777,9 @@ mod tests {
         assert!(plan.steps[0].pin.strict, "{applied}");
         assert_eq!(plan.steps[0].checks, ["test"], "it still gets verify=");
         assert_eq!(plan.steps[1].target, Target::Squad("devs".into()));
-        let departures = linked.departures(&plan, &[], &squads, PlanChecks::Local);
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let departures = linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local);
         assert!(
             departures
                 .iter()
@@ -2073,6 +2114,7 @@ mod tests {
             plan: Some(plan),
             pull: None,
             pulls: Vec::new(),
+            guesses: Vec::new(),
             wait: Some(Wait::Plan(plan)),
         }
     }
@@ -2182,7 +2224,11 @@ mod tests {
         let plan = Plan::parse(&format!("fix @w1:app {both}")).unwrap();
         let live = vec!["ui/app/70-live.js".to_owned()];
         let found = linked.overlap_waits_naming(&plan, Some(1416), &[], &squads, Some("acme/app"));
-        assert_eq!(found, [(Wait::Plan(1381), live.clone())]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(
+            (&found[0].wait, &found[0].files),
+            (&Wait::Plan(1381), &live)
+        );
 
         let waiting = "Waiting for plan 1381 (Track runs in Azure Boards) to finish and merge \
                        its pull requests";
@@ -2193,8 +2239,7 @@ mod tests {
             pauses.waits()[0].text.clone()
         };
         let pauses = RunPauses::default();
-        let (wait, files) = found[0].clone();
-        assert!(pauses.wait_for(wait, files));
+        assert!(pauses.wait_for(found[0].clone()));
         assert_eq!(
             said(&pauses),
             format!("{waiting}: both change ui/app/70-live.js")
@@ -2208,7 +2253,7 @@ mod tests {
             "Track runs in Azure Boards",
             &["README.md", "ui/app/70-live.js"],
         )]);
-        assert!(pauses.wait_for(Wait::Plan(1381), Vec::new()));
+        assert!(pauses.wait_for(WaitOn::new(Wait::Plan(1381))));
         let kept = &pauses.waits()[0].files;
         assert_eq!(linked.waiting_named(&plan, &[], &squads, kept), live);
         assert!(pauses.now().overlaps.is_empty());
@@ -2226,6 +2271,73 @@ mod tests {
         assert_eq!(blocked.clone().naming(&live), blocked);
     }
 
+    /// Issue #2346: plans 1824 and 1830 have started: plan 1824's step says it changes
+    /// src/mcp.rs, and plan 1830's step committed src/lead.rs. This plan's steps say they change
+    /// both, so the check at its start makes it wait for each, and each wait keeps what made it,
+    /// which the plan's card shows with it: the step of each plan whose text says it changes the
+    /// file, with that sentence and the file, but nothing of plan 1830's, whose commit says so.
+    /// A wait added with Run after it keeps those of the overlap it settles.
+    #[test]
+    fn each_wait_the_check_at_a_plans_start_makes_shows_the_sentences_that_made_it() {
+        use crate::plan::RunPauses;
+        use crate::plan::waits::Guess;
+
+        let committed = "lead @w1:app Change src/lead.rs";
+        let mut lead = running_in_app(1830, "Lead", committed);
+        let commit = BTreeSet::from(["src/lead.rs".to_owned()]);
+        lead.files = waits::plan_files(
+            &Plan::parse(committed).unwrap(),
+            &BTreeMap::from([("lead".to_owned(), commit)]),
+        );
+        let theirs = "Add a tool to src/mcp.rs";
+        let tools = running_in_app(1824, "Lead tools", &format!("tools @w1:app {theirs}"));
+        let linked = linked_app("---\nwait: overlapping\n---\n", vec![tools, lead]);
+        let change = "Change `src/mcp.rs`: give the lead's tools a time limit.";
+        let log = "Then fix the log in src/lead.rs";
+        let text = format!("fix @w1:app {change}\nlog after fix @w1:app {log}");
+        let plan = Plan::parse(&text).unwrap();
+        let squads = SquadStore::default();
+        let found = linked.overlap_waits_naming(&plan, Some(1861), &[], &squads, Some("acme/app"));
+        let guess = |plan: Option<u64>, step: &str, sentence: &str, file: &str| Guess {
+            plan,
+            step: step.into(),
+            sentence: sentence.into(),
+            files: vec![file.into()],
+        };
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].wait, Wait::Plan(1830));
+        assert_eq!(found[0].guesses, [guess(None, "log", log, "src/lead.rs")]);
+        assert_eq!(found[1].wait, Wait::Plan(1824));
+        assert_eq!(
+            found[1].guesses,
+            [
+                guess(None, "fix", change, "src/mcp.rs"),
+                guess(Some(1824), "tools", theirs, "src/mcp.rs"),
+            ]
+        );
+
+        // The plan's card shows them with each wait.
+        let pauses = RunPauses::default();
+        for on in found.clone() {
+            assert!(pauses.wait_for(on));
+        }
+        let card = serde_json::to_value(pauses.waits()).unwrap();
+        assert_eq!(
+            card[1]["guesses"],
+            serde_json::json!([
+                { "step": "fix", "sentence": change, "files": ["src/mcp.rs"] },
+                { "plan": 1824, "step": "tools", "sentence": theirs, "files": ["src/mcp.rs"] },
+            ])
+        );
+
+        // Run after it on the card: those of the overlap it settles.
+        let files = waits::plan_files(&plan, &Default::default());
+        let pauses = RunPauses::default();
+        pauses.set_overlaps(waits::overlaps(&files, &[], &linked.running, &[], true));
+        assert!(pauses.wait_for(WaitOn::new(Wait::Plan(1824))));
+        assert_eq!(pauses.waits()[0].guesses, found[1].guesses);
+    }
+
     /// Issue #2034: a step's text names ui/app/70-live.js, another's names 70-live.js, the
     /// last part of that path: the plan's files count it once, as the path, and so does its
     /// overlap with plan 1381, whose steps name both too. README.md that a commit changes,
@@ -2236,7 +2348,15 @@ mod tests {
                     more after fix @w1:app Then fix the timer in 70-live.js";
         let plan = Plan::parse(text).unwrap();
         let files = waits::plan_files(&plan, &Default::default());
-        assert_eq!(files, waits::PlanFiles::guessed(["ui/app/70-live.js"]));
+        let mut guessed = waits::PlanFiles::guessed(["ui/app/70-live.js"]);
+        guessed.sentences.insert(
+            "ui/app/70-live.js".into(),
+            waits::Sentence {
+                step: "fix".into(),
+                text: "Change ui/app/70-live.js".into(),
+            },
+        );
+        assert_eq!(files, guessed);
 
         let running = [running_in_app(1381, "Live", text)];
         let found = waits::overlaps(&files, &[], &running, &[], true);

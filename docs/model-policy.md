@@ -106,7 +106,8 @@ over the picks there. A step takes its kind's options and keeps the pick's other
 `context=`, and its model where `models:` gives only an effort). What the owner names holds
 over them in turn: a model or effort in the goal, a plan's `model:` and `effort:`, and a
 step's own `model=` and `effort=`. The plan check warns of a model step in the folder that
-names neither, in a plan that names neither, with a fix for each kind of work.
+names neither, in a plan that names neither, with a fix for each kind of work, unless its
+agent (`agent=`) sets a model, which the step then runs on.
 
 ## Pull request rounds
 

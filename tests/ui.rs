@@ -7138,6 +7138,189 @@ async fn a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_b
     boss.agent.shutdown().await;
 }
 
+/// Issue #2346: with `wait: overlapping` in the plan conventions of folder data (acme/data),
+/// plan A, whose step says it changes src/x.rs and src/y.rs, waits at its start for plans B1
+/// and B2, whose steps say they change one each. Its card shows each wait with what made it:
+/// the step of each plan whose text says so, with that sentence. **Not a real overlap** on its
+/// wait for plan B2 clears that wait alone: the wait for plan B1 still holds plan A, whose step
+/// doesn't start, and its plan view says why it no longer waits for plan B2. Plan E's own
+/// `wait: plan B1` line names no files: it isn't an overlap, and clearing it is refused. Plan D,
+/// held only by a wait for plan B2, reaches its start once that wait is cleared: its step is
+/// sent. Once plan B1 is done, the check at plan A's start doesn't make it wait for plan B2
+/// again: it starts beside it.
+#[tokio::test]
+async fn not_a_real_overlap_clears_only_that_wait_and_the_others_still_hold_the_plan() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let rig = PauseRig::new(&["edit src/x.rs", "write src/y.rs"]).await;
+    let clone = rig.home.path().join("clone");
+    std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.join(".proofkin").join("plan-conventions.md"),
+        "---\nwait: overlapping\n---\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "data".into(),
+            slug: "acme/data".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let boss = rig.boss().await;
+    let b1 = boss.plan("edit @worker:data edit src/x.rs").await;
+    rig.until_started("edit src/x.rs", 1).await;
+    let b2 = boss.plan("write @worker:data write src/y.rs").await;
+    rig.until_started("write src/y.rs", 1).await;
+
+    // Each wait shows the steps and the sentences that made it.
+    let fix = "fix src/x.rs and src/y.rs";
+    let a = boss.plan(&format!("fix @worker:data {fix}")).await;
+    let steps = boss
+        .until("plan A, at its start, waits for plans B1 and B2", |steps| {
+            paused_of(steps, "fix")
+                .is_some_and(|p| p["waits"].as_array().is_some_and(|w| w.len() == 2))
+        })
+        .await;
+    let waits = &paused_of(&steps, "fix").unwrap()["waits"];
+    assert_eq!(waits[0]["wait"], format!("plan {b1}"), "{waits:#}");
+    assert_eq!(
+        waits[0]["guesses"],
+        json!([
+            { "step": "fix", "sentence": fix, "files": ["src/x.rs"] },
+            { "plan": b1, "step": "edit", "sentence": "edit src/x.rs", "files": ["src/x.rs"] },
+        ])
+    );
+    assert_eq!(waits[1]["wait"], format!("plan {b2}"), "{waits:#}");
+    assert_eq!(
+        waits[1]["guesses"],
+        json!([
+            { "step": "fix", "sentence": fix, "files": ["src/y.rs"] },
+            { "plan": b2, "step": "write", "sentence": "write src/y.rs", "files": ["src/y.rs"] },
+        ])
+    );
+
+    // Not a real overlap clears the wait for plan B2 alone.
+    let clear = format!("/api/plans/{a}/waits/not-overlap");
+    let cleared = boss
+        .send("POST", &clear, json!({ "wait": format!("plan {b2}") }))
+        .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(
+        cleared.json()["message"],
+        format!(
+            "Plan {a} no longer waits for plan {b2}: not a real overlap. It still waits for plan \
+             {b1}."
+        )
+    );
+    boss.until("only the wait for plan B1 holds plan A", |steps| {
+        let dropped = step_of(steps, "fix")["plan_run"]["waits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|line| {
+                line["wait"] == format!("plan {b2}")
+                    && line["state"] == "dropped"
+                    && line["text"] == format!("No longer waits for plan {b2}: not a real overlap")
+            });
+        dropped
+            && paused_of(steps, "fix").is_some_and(|p| {
+                p["waits"].as_array().is_some_and(|w| w.len() == 1)
+                    && p["waits"][0]["wait"] == format!("plan {b1}")
+            })
+    })
+    .await;
+    // Plan E's own `wait:` line names no files: it isn't an overlap, so it can't be cleared.
+    let e = boss
+        .plan(&format!("wait: plan {b1}\nlater @worker later"))
+        .await;
+    boss.until("plan E waits for plan B1", |steps| {
+        paused_of(steps, "later").is_some_and(|p| p["waits"][0]["wait"] == format!("plan {b1}"))
+    })
+    .await;
+    for (path, wait, status, error) in [
+        (&clear, format!("plan {b2}"), 409, "doesn't wait for"),
+        (&clear, "soon".to_owned(), 400, "wait:"),
+        (
+            &format!("/api/plans/{e}/waits/not-overlap"),
+            format!("plan {b1}"),
+            409,
+            "isn't an overlap: it names no files",
+        ),
+        (
+            &"/api/plans/999999/waits/not-overlap".to_owned(),
+            format!("plan {b1}"),
+            404,
+            "isn't running here",
+        ),
+    ] {
+        let refused = boss.send("POST", path, json!({ "wait": wait })).await;
+        assert_eq!(refused.status, status, "{wait}: {}", refused.body);
+        assert!(
+            refused.json()["error"].as_str().unwrap().contains(error),
+            "{}",
+            refused.body
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(rig.started(fix), 0, "plan A started beside plan B1");
+    assert_eq!(rig.started("later"), 0, "plan E started beside plan B1");
+
+    // A plan whose only wait is cleared reaches its start: its step is sent, and waits there
+    // for one of the worker's slots, which plans B1 and B2 take.
+    let d = boss.plan("tidy @worker:data tidy src/y.rs").await;
+    boss.until("plan D, at its start, waits for plan B2", |steps| {
+        paused_of(steps, "tidy").is_some_and(|p| p["waits"][0]["wait"] == format!("plan {b2}"))
+    })
+    .await;
+    let cleared = boss
+        .send(
+            "POST",
+            &format!("/api/plans/{d}/waits/not-overlap"),
+            json!({ "wait": format!("plan {b2}") }),
+        )
+        .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(
+        cleared.json()["message"],
+        format!(
+            "Plan {d} no longer waits for plan {b2}: not a real overlap. It waits for nothing \
+             else."
+        )
+    );
+    boss.until("plan D reached its start", |steps| {
+        status_of(steps, "tidy") != "waiting"
+            && paused_of(steps, "tidy").is_some_and(|p| p["waits"].is_null())
+    })
+    .await;
+
+    // Once plan B1 is done, plan A doesn't wait for plan B2 again.
+    rig.open("edit src/x.rs", 1);
+    boss.until("plan A started beside plan B2", |steps| {
+        status_of(steps, "fix") == "done"
+    })
+    .await;
+    assert_eq!(rig.started(fix), 1);
+    let ended = rig.worked.ended.lock().unwrap().clone();
+    assert!(
+        !ended
+            .iter()
+            .any(|p| p.lines().last() == Some("write src/y.rs")),
+        "plan B2's step ended: {ended:?}"
+    );
+    rig.open("write src/y.rs", 1);
+    boss.until("plan B2 is done, and plan E after plan B1", |steps| {
+        status_of(steps, "write") == "done" && status_of(steps, "later") == "done"
+    })
+    .await;
+    boss.agent.shutdown().await;
+}
+
 /// Runs git `args` in repository `dir`.
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -7683,6 +7866,45 @@ fn the_plan_card_shows_its_waits_and_overlaps_with_run_after_it() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one case of tests/not_a_real_overlap.test.cjs (#2346) in node.
+fn not_a_real_overlap_case(case: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/not_a_real_overlap.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(case)
+        .output()
+        .expect("node must be installed to run the Not a real overlap card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2346: on a waiting plan's card, a wait for an overlap shows under its line the
+/// sentence of each step that made it, with its step, this plan's ("Step fix says “…”") or the
+/// plan's it waits for ("Plan 1824's step tools says “…”"); a `wait:` line of the plan's own
+/// shows none, nor does an overlap of files that both sides' commits change
+/// (tests/not_a_real_overlap.test.cjs `sentences`, run in node).
+#[test]
+fn the_plan_card_shows_under_a_wait_the_sentences_that_made_it() {
+    not_a_real_overlap_case("sentences");
+}
+
+/// Issue #2346: on a waiting plan's card, each wait for an overlap offers Not a real overlap,
+/// the last one beside Start without waiting. It asks the agent to stop that wait alone (POST
+/// /api/plans/{id}/waits/not-overlap with that wait), "Clearing…" while it does, and the
+/// plan's other buttons stay as they were; once the agent has dropped it, the card still shows
+/// the plan's other wait with its sentence, Not a real overlap and Start without waiting, which
+/// still stops every wait. A refusal shows in the agent's words
+/// (tests/not_a_real_overlap.test.cjs `clear`, run in node).
+#[test]
+fn not_a_real_overlap_on_the_plan_card_clears_only_that_wait_and_start_without_waiting_stays() {
+    not_a_real_overlap_case("clear");
 }
 
 /// Issue #2034: the plan check's overlaps only in shared docs, folded into one info note at the

@@ -122,8 +122,8 @@ It is a warning: the plan still runs, with the conventions of the clone as it is
    - With `wait: overlapping`, a plan that already waits for an open pull request of a
      running plan, such as `wait: #1082` for plan 175's, gets no `wait: plan 175` for the
      files #1082 changes, even where plan 175's commits changed them. It still gets
-     `wait: plan 175` when files named in the text of plan 175's steps overlap with its
-     own, as those steps may still change them.
+     `wait: plan 175` when files that the text of plan 175's steps says they change overlap
+     with its own, as those steps may still change them.
    - A comment says which conventions changed the plan:
      `// Plan conventions of proofkin (mcbelton/proofkin, .proofkin/plan-conventions.md) applied`.
 
@@ -179,7 +179,9 @@ two of either, a word that is neither a model's name nor an effort, or a kind gi
   It warns of a model step in the folder that names neither a model nor an
   effort, in a plan that names neither, as it then runs on its member's defaults. It offers a
   fix for each kind of work, which adds that kind's options, e.g. **Add
-  model=claude-sonnet-5.5 effort=high (docs work)**.
+  model=claude-sonnet-5.5 effort=high (docs work)**. A step whose agent sets a model
+  (`agent=`, the `model:` of its agent's file) runs on that model, so it isn't warned and gets
+  no fix that would override it ([#2340](https://github.com/mcbelton/proofkin/issues/2340)).
 - **A pull request step's CI-fix and review rounds** take them too, for the kind of work each
   round is (a fix of the claims alone is `mechanical`, a review on documentation `docs`), as
   the round's checkout of the pull request has them, where the peer running the round offers
@@ -285,6 +287,14 @@ contain a space.
 A file a step names by its name alone, such as `70-live.js`, counts as the path the plan
 names that ends with it, such as `ui/app/70-live.js`: an overlap names it once.
 
+Before a step has a commit, the files it changes are a guess from its text: a path counts
+only in a *Change*, *Add … to*, *Edit*, *Remove … from* or *Create* sentence, or a list under
+one, such as *Change src/mcp.rs: …*. A path a sentence only cites, such as *the claims file
+that scripts/evidence.py reads*, makes no overlap at all, so no wait. Once a step has a
+commit, the files that commit's diff changed replace the guess, and a step with an open pull
+request counts that pull request's diff
+([which paths count](../README.md#plans-that-wait-and-plans-that-touch-the-same-files)).
+
 **With a plan that hasn't started.** A plan running here none of whose steps has started,
 because its `wait:` lines still hold it, makes no plan wait: a plan that waited for it would
 also wait for everything it waits for. Instead, when a plan that hasn't started is about to
@@ -296,14 +306,21 @@ Plans view, then the one run first; the check makes the plan wait as well for ea
 overlapping plan ahead of it. Those waits hold it as its `wait:` lines do: its card says what
 it waits for and the files that make it wait (*Waiting for plan 1381 (Track runs in Azure
 Boards) to finish and merge its pull requests: both change ui/app/70-live.js*), as does the
-tooltip of its `wait:` line in the plan view, and **Start without waiting** starts it anyway.
-A `wait: plan N` line and a wait added with **Run after it** name their files the same way,
-without the shared docs. So whichever of two overlapping
-plans starts first goes first, and the other waits for it: they never run at once. The plan
-check's note says so, for example: *This plan changes ui/app.js, like plan 668 (Attach
-images): plan 668 hasn't started, so it makes no plan wait: whichever of the two starts first
-goes first, and the other waits for it when it starts, as the plan conventions of proofkin
-(mcbelton/proofkin) say (wait: overlapping)*.
+tooltip of its `wait:` line in the plan view, and **Start without waiting** starts it anyway,
+next to **Not a real overlap** on each wait made from an overlap. A `wait: plan N` line and a
+wait added with **Run after it** name their files the same way, without the shared docs. Each
+wait the check adds keeps, for each of its files, the step of each plan whose sentence says it
+changes the file, with that sentence, which its card shows under the wait, so that you can
+tell a real overlap from a path a step only cites; **Not a real overlap** on one that isn't
+real clears it alone, and the check doesn't make the plan wait for the same again unless they
+share another file by then
+([#2346](https://github.com/mcbelton/proofkin/issues/2346),
+[clearing a wait](../README.md#plans-that-wait-and-plans-that-touch-the-same-files)). So
+whichever of two overlapping plans starts first goes first, and the other waits for it: they
+never run at once. The plan check's note says so, for example: *This plan changes ui/app.js,
+like plan 668 (Attach images): plan 668 hasn't started, so it makes no plan wait: whichever
+of the two starts first goes first, and the other waits for it when it starts, as the plan
+conventions of proofkin (mcbelton/proofkin) say (wait: overlapping)*.
 
 Any other overlap, with a plan that has started or with an open pull request, adds its wait.
 
@@ -351,7 +368,7 @@ editor), and in the console's `/plan`.
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
-| A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |
+| A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), nor does its agent set a model (`agent=`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |
 | With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning, which names the files that make the plan wait and the shared docs apart | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N** |
 
 An overlap that makes no plan wait, only in the shared docs or with a plan that hasn't
@@ -494,8 +511,9 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
 - **A step names each file it changes.** A task may read the conventions and the skills
   there. Its model may change a file there only when its step's own words name the file as
   one it changes (`Add a rule to .proofkin/plan-conventions.md`), counted as for the plan's
-  [overlap warnings](../README.md#squads-and-plans): a path after *Read first*, *Follow* or
-  *see* is only read. Its file tools, and the earlier work it applies (`apply=`, `base=`),
+  [overlap warnings](../README.md#squads-and-plans): in a sentence that says the step changes
+  it, so a path after *Read first*, *Follow* or *see* is only read, and one a sentence only
+  cites doesn't count. Its file tools, and the earlier work it applies (`apply=`, `base=`),
   are refused any other file there, saying why, so a review step that applies such a
   change names the file too. Other tasks, such as a pull request step's review and CI-fix
   rounds, change nothing there, and a credential file there stays refused even when named
