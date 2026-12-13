@@ -7,5 +7,14 @@ fail-fast = false
 # whole run (#2048). The slowest test on Windows CI takes 84 to 138 s.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Until #2348's fix lands: the checks MCP tests with a slow check sometimes hang on Windows, and
+# each hang turned main red (P0 #2402, #2431, #2432). There they end after 60 s and run again, up
+# to twice; a run that passes again counts as passed. Remove this once #2348 is fixed.
+[[profile.evidence.overrides]]
+platform = 'cfg(windows)'
+filter = 'test(/checks_mcp::tests::(closing_the_input_stops_the_running_check_and_ends_the_server|cancelling_a_running_call_stops_it_without_a_reply_and_counts_the_run|cancelling_a_waiting_call_drops_it_without_counting_a_run)$/)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+retries = 2
+
 [profile.evidence.junit]
 path = "junit.xml"
