@@ -188,6 +188,17 @@ impl Seen {
         }
         changed
     }
+
+    /// The names of the facts that changed from `before`, as [`Seen::changes_from`] counts
+    /// them.
+    pub fn changed_from(&self, before: &Seen) -> Vec<&str> {
+        let same = |name: &String, now: &String| before.facts.get(name) == Some(now);
+        self.facts
+            .iter()
+            .filter(|(name, now)| !same(name, now))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
 }
 
 /// What a follow-through of the assigned-work handler follows besides its issue or work item

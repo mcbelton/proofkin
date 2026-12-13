@@ -174,6 +174,16 @@ policies** is usually the **Project Administrators**'. A token needs scopes that
 those calls and read the account's permissions: when Azure DevOps doesn't answer, the stage says
 it couldn't read what the account may do, and offers nothing.
 
+### For the Inbox's pull request reviews
+
+The [Inbox](inbox.md)'s [pull request reviews](inbox.md#pull-request-reviews)
+([#2189](https://github.com/mcbelton/proofkin/issues/2189)) read a pull request someone asks
+you to review with the repository's account: the pull request, then the files and lines it
+changes (Read, token scope Code (Read)). In between, they ask Azure DevOps (its security API)
+whether the account has **Contribute to pull requests** on the repository, and leave a pull
+request it may not review to you, saying why. When Azure DevOps doesn't answer, the handler
+says it couldn't read whether you may review it.
+
 ### For Azure Boards
 
 Tracking runs in the project's [Azure Boards](#azure-boards) also needs **View work items in

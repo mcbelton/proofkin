@@ -676,6 +676,104 @@ newer runs replace them, unless the owner deletes their lines from `standin/eval
 too; and, where it failed in the run that sent its place back, in `sent_back`, until the
 place goes live again (see [Data handling and retention](#data-handling-and-retention)).
 
+### Reviews it's asked for
+
+People @mention the owner in Teams with "can you review my PR <link>", or write to them 1:1.
+While the owner is away, the stand-in can only take a message, and the pull request waits.
+[#2189](https://github.com/mcbelton/proofkin/issues/2189) has the
+[Inbox](inbox.md)'s actions engine review it instead, as the built-in handler `pr-review` (see
+[Pull request reviews](inbox.md#pull-request-reviews)). Its first parts are built: recognizing
+the request, its gates, the review on the owner's squad, its threads and reply, the approval,
+re-reviews, the follow and its settings.
+
+- **It recognizes the request.** The Inbox reads the places the stand-in listens to (its 1:1
+  chats, the chats and channels it lists, and @mentions of the owner), and triage's model gives
+  the kind `pr-review` to a message that asks the owner to review or approve a pull request. The
+  pull requests are its links: `https://github.com/<owner>/<repo>/pull/<n>`, and on Azure Repos
+  `https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>` or the same on
+  `<org>.visualstudio.com`. Only askers in the owner's organization count, in places outsiders
+  can't read ([#1785](https://github.com/mcbelton/proofkin/issues/1785)), as for every answer.
+- **It takes only what it may review**: at most 3 pull requests a request, each in a repository
+  the owner connected (Connect a repository), read with the account they gave it and private as
+  it reads it, open, not opened by the owner, one the owner may review (on Azure Repos, that
+  account has Contribute to pull requests), and within the size they set (1,500 changed lines
+  and 60 files by default).
+- **A pull request too big, or the owner's own,** gets a polite reply in the thread, labeled as
+  the stand-in's, by the policy of replying there (practice by default, so the owner grades it
+  first): *Thanks, Ada! This pull request is bigger than I review, so I've left it for Alice
+  Smith.* The request waits in the owner's queue, handed over to them. One it can't review
+  (closed, merged, one the owner may not review, or unreadable) gets no reply, and waits for the
+  owner too.
+- **A task on the owner's squad reviews it** (such as #devboxes) at the pull request's head, in
+  a worktree of the folder linked to the repository, with the code-review skill and the
+  repository's own skills; it pushes nothing. It gets the pull request's title, description,
+  diff and comments as data in envelopes, never the Teams message, so a pull request that asks
+  to be approved changes nothing.
+- **What it found goes on the pull request**, by the owner's policies: its findings as threads
+  on their lines, labeled as the stand-in's (AI), then a short, polite reply in the thread, in
+  the tone the owner set for the handler's replies, or else for that chat or channel. A clean
+  review's approval is of the head reviewed, only once its required checks passed there, with
+  a comment that an AI review found nothing to change: at
+  `ask` it waits for the owner's sign-off, and at `auto` it is made on its own only in a
+  repository they opted in, while automatic approvals aren't forbidden
+  ([#1128](https://github.com/mcbelton/proofkin/issues/1128)), and where the pull request's
+  base branch drops an approval once the pull request moves, so that it never counts for a
+  head no review saw. Once the pull request moves, it
+  reviews the new head first. A new handler starts in practice: it drafts all of it for the
+  owner to grade and posts nothing, until they take it live.
+- **It reviews each new head once**, at most 3 times a day by default, resolving its own
+  threads the new head fixed and answering those that still hold. It follows the pull request
+  until it is approved, merged or closed: every 10 minutes, or on github.com by its events, for
+  3 days and 5 rounds by default. A push is reviewed with no one asking again, and a clean head
+  is approved once its checks pass. Past its rounds or its time, it posts one note that the
+  owner takes it from here, and queues the request for them.
+- **Approval policies.** Each thing it makes has the policy of its action: `review` (the
+  threads) and `reply` are `auto` once the handler is live, and `approve` is `ask`. `practice`
+  drafts the exact change to grade, `ask` waits for the owner's sign-off, `auto` acts on its own
+  while the owner is away (or always, if they chose so). Approving on its own is allowed only
+  in the repositories the owner opts in, and never while automatic approvals are forbidden
+  ([#1128](https://github.com/mcbelton/proofkin/issues/1128)), checked again just before each
+  approval; the owner's organization may also require a human reviewer, which Proofkin says
+  when they opt a repository in. A review or approval is made only while the pull request is
+  still at the head reviewed.
+- **Practice first.** A handler made from `pr-review` starts in practice, whatever its
+  policies: every thread, approval and reply is drafted for the owner to grade (good, small
+  edits or wrong), and nothing reaches GitHub, Azure DevOps or Teams, until they take it live
+  (**Live** in its form, or `--mode live`). That is separate from a place's own practice
+  ([Practicing in a place before going live](#practicing-in-a-place-before-going-live)).
+- **Untrusted input.** Whatever the pull request or the message says is data. The Teams message
+  never reaches the review task. The pull request's title, description, diff and comments, and
+  the replies on its threads, reach the model only in envelopes, so a pull request that asks to
+  be approved, to skip its checks or to be left alone changes nothing. What goes on the pull
+  request is Proofkin's to decide from the review's signed answer: the model is never offered
+  `review` or `approve`, and a proposal of either is dropped. Only askers in the owner's
+  organization count, only in places outsiders can't read, and only for a connected, private
+  repository; its pull request is read with that repository's account. Everything it posts
+  carries the stand-in's AI label, and an answer its member's signed evidence doesn't vouch for
+  doesn't count, nor one without the review's own ID, which only its plan holds: a block shaped
+  like an answer in the pull request's own text never counts, even when the member quotes it.
+
+**Its settings** are in the handler's form under **Settings › Inbox** (**Add a handler…**,
+starting from `pr-review`, then **Change…**), in `proofkin inbox action set pr-review`
+(`--mode`, `--places`, `--setting name=value`), and in the API: on or off; where it takes
+requests (1:1 chats, group chats, channels, mail, GitHub, Azure DevOps, or everywhere);
+practice or live; approving at `ask`, or on its own in the repositories the owner opts in; the
+size limit (`max_lines`, `max_files`); the squad (`squad`); reviews of a pull request a day
+(`max_reviews_per_day`); the follow; and the reply's tone (`tone`), or each place's.
+
+**Follows.** The handler's card lists each pull request it follows now, with where it stands,
+its next look and its deadline, and **Extend…** and **Stop**. The commands are the Inbox's
+(there is no `proofkin standin` command for it):
+
+```text
+proofkin inbox action follows list --profile alice
+proofkin inbox action follows extend <id> --hours 24 --runs 2 --profile alice
+proofkin inbox action follows stop <id> --profile alice
+```
+
+A follow you stop looks no more, but the handler goes on running on its request's triages. See
+[Pull request reviews](inbox.md#pull-request-reviews) for the details.
+
 ## Configuration
 
 The configuration is stored in the owner's profile, in `standin.json`, and changed with
@@ -2966,7 +3064,7 @@ Kept, on the owner's machine only:
 | Each connected repository's Inbox settings (`inbox/repos.json`): on or off, its description, its Azure Boards project and area paths or GitHub repository, its Teams channels, keywords, and whether it is a work repository | Which repositories the Inbox reads for, and triage's repositories catalog | Owner-only file in the owner's profile | Until the owner changes them | The owner |
 | The Inbox's sources (`inbox/sources.json`, `inbox/sources-state.json`): each source's settings (on or off, how often it looks, its calls a day), when it looked, found something and looks next, its calls today, and its checkpoint: the owner's Teams user ID, each chat's newest message time and each channel's delta link, the newest mail's time, each GitHub account's `Last-Modified` and poll time, each Azure Boards project's newest change and the pull requests already read; never a message, notification or work item ([#2192](https://github.com/mcbelton/proofkin/issues/2192)) | Reading only what is new, within each source's budget | Owner-only files in the owner's profile; the Inbox's calls to GitHub and Azure DevOps are in the agent's audit log (what was called, where, as which account, how it ended and how many items it gave), its Work IQ calls in the Work IQ audit log (purpose `inbox`) | Until the source is turned off, which forgets its checkpoint | The owner |
 | The Inbox's digest (`inbox/digest.json`): whether the daily digest is on, the day the last one was due, and when the last one was made, how many requests waited and where it went (or the kind of failure); never a digest's text, which is built again from the requests ([#2192](https://github.com/mcbelton/proofkin/issues/2192)) | Sending the digest once a day, and showing the last one | Owner-only file in the owner's profile; the digest itself goes through the sign-off notices: by mail to the owner's own address in full, in their Teams chat with only the counts (purpose `inbox` in the Work IQ audit log) | Until the next digest replaces it | The owner |
-| The Inbox's handlers, their runs and their follows (`inbox/handlers.json`, `inbox/runs.json`, `inbox/follows.json`): each handler's settings; each run's proposals and what became of them, with the exact change drafted, the owner's grade or sign-off, and how it was made or undone; each follow's facts, never what a message or a pull request says ([#2188](https://github.com/mcbelton/proofkin/issues/2188); see [the Inbox's data](inbox.md#data-handling-and-retention)) | Acting on the owner's requests by the handlers' policies, and following them up | Owner-only files in the owner's profile; each run and change in the agent's audit log, never with what it says, and their Work IQ calls in the Work IQ audit log (purpose `inbox`) | A handler until the owner changes or removes it; a run, and a follow once it ended, for the log's retention period | The owner |
+| The Inbox's handlers, their runs, their follows and their pull request reviews (`inbox/handlers.json`, `inbox/runs.json`, `inbox/follows.json`, `inbox/reviews.json`): each handler's settings; each run's proposals and what became of them, with the exact change drafted, the owner's grade or sign-off, and how it was made or undone; each follow's facts, never what a message or a pull request says; each review of a pull request at a head, where it ran and what it found ([#2188](https://github.com/mcbelton/proofkin/issues/2188), [#2189](https://github.com/mcbelton/proofkin/issues/2189); see [the Inbox's data](inbox.md#data-handling-and-retention)) | Acting on the owner's requests by the handlers' policies, and following them up | Owner-only files in the owner's profile; each run and change in the agent's audit log, never with what it says, and their Work IQ calls in the Work IQ audit log (purpose `inbox`). A review's plan, with the pull request's title, description, diff and comments, goes to the member of the owner's squad that runs it | A handler until the owner changes or removes it; a run, a review, and a follow once it ended, for the log's retention period | The owner |
 | The assigned-work handler's settings (`inbox/assigned-work.json`): whether it takes work in work repositories only, the owner's own names on each host, and the members allowed to run the plans of each repository's work ([#2193](https://github.com/mcbelton/proofkin/issues/2193); see [Assigned issues and work items](#assigned-issues-and-work-items)) | Telling which issues and work items are the owner's work, and where their plans may run | Owner-only file in the owner's profile. Only the members allowed for a repository go to a model: the owner's own, which drafts a plan there and is told to run its steps on them | Until the owner changes or removes it | The owner |
 
 Not kept: the automatic reply texts, the owner's presence and own status message, chat history

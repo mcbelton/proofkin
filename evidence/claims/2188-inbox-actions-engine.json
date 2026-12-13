@@ -45,7 +45,7 @@
     {
       "id": "INBOX-ACTIONS-BUILTIN",
       "area": "inbox",
-      "claim": "A built-in handler, as #2189's pull request reviews and #2193's work items to pull requests will be, plugs into the Inbox's actions engine (src/inbox/actions/builtin.rs): the handler made from it has its kind and its actions, approving at ask, and needs no description of its own, as triage's catalog lists its built-in's; one whose built-in Proofkin doesn't have, or of another kind, is refused. Its run reads what it needs about the request with what Proofkin's rules allowed (the pull request and the repository), and its model gets the built-in's instructions before the owner's and what it read in an envelope of its own, as data, which can't close it. When it can't read, the handler stops, keeps no run and tries again at the next look.",
+      "claim": "A built-in handler, as #2189's pull request reviews are and #2193's work items to pull requests will be, plugs into the Inbox's actions engine (src/inbox/actions/builtin.rs): the handler made from it has its kind and its actions, approving at ask, and needs no description of its own, as triage's catalog lists its built-in's; one whose built-in Proofkin doesn't have, or of another kind, is refused. Its run reads what it needs about the request with what Proofkin's rules allowed (the pull request and the repository), and its model gets the built-in's instructions before the owner's and what it read in an envelope of its own, as data, which can't close it. When it can't read, the handler stops, keeps no run and tries again at the next look.",
       "tests": [
         "lib::inbox::actions::a_built_in_handler_brings_its_kind_actions_instructions_and_what_it_reads"
       ]

@@ -11,16 +11,19 @@
 //
 // Only the owner's handlers act on a request (#2188). Settings › Inbox › Inbox actions lists
 // them (GET /api/inbox/actions) and adds, changes, turns off and removes them (POST, PUT and
-// DELETE /api/inbox/actions): each with its kind and what it covers for triage, its instructions,
-// skills and read-only MCP tools (picked as a stand-in topic's are, from GET /api/standin's
-// offer), the actions it may take, each with its policy for the rest and for the repositories
-// the owner names (approving at ask by default, on its own only in the repositories opted in
-// while automatic approvals aren't forbidden, saying an organization may require a human
-// reviewer), when auto acts, its follow and its daily budget. After them, the built-in
-// assigned-work handler's settings (#2193, GET /api/inbox/assigned-work): whether it takes work in
-// work repositories only, the owner's names on each host and the members that may run each
-// repository's plans, which Change… saves whole (PUT /api/inbox/assigned-work); and each plan it
-// follows through until its pull request merges, with Extend… and Stop. Under each request, the panel shows
+// DELETE /api/inbox/actions): each with its kind and what it covers for triage, where it takes
+// requests, whether it practices or is live, its instructions, skills and read-only MCP tools
+// (picked as a stand-in topic's are, from GET /api/standin's offer), the actions it may take,
+// each with its policy for the rest and for the repositories the owner names (approving at ask
+// by default, on its own only in the repositories opted in while automatic approvals aren't
+// forbidden, saying an organization may require a human reviewer), when auto acts, a built-in
+// handler's own settings (#2189's pull request reviews: their size limit, reviews a day, squad
+// and the reply's tone), its follow and its daily budget. Each handler's card lists what it
+// follows now, with Stop and Extend… (#2189). After them, the built-in assigned-work handler's
+// settings (#2193, GET /api/inbox/assigned-work): whether it takes work in work repositories
+// only, the owner's names on each host and the members that may run each repository's plans,
+// which Change… saves whole (PUT /api/inbox/assigned-work); and each plan it follows through
+// until its pull request merges, with Extend… and Stop. Under each request, the panel shows
 // what its handlers did: its follows (GET /api/inbox/follows) with where they stand, their next
 // look and their deadline, Stop and Extend…; and its handlers' runs (GET /api/inbox/runs), each
 // proposal with what became of it by its policy: a practice draft to grade as the stand-in's
@@ -61,7 +64,8 @@ const inboxState = {
   follows: [],
   handledError: "",
   /** What a proposal's or a follow's button waits on, by its key (a proposal's `run-n`, a
-   * follow's `f-id`): "grade", "edit", "sign-off", "decline", "undo", "extend" or "stop". */
+   * follow's `f-id`, or `hf-id` on its handler's card): "grade", "edit", "sign-off",
+   * "decline", "undo", "extend" or "stop". */
   answering: new Map(),
   /** A proposal's or a follow's error, in the agent's words, by its key. */
   answerErrors: new Map(),
@@ -145,7 +149,10 @@ async function loadInbox() {
     inboxState.error = "";
     inboxState.info = inbox.value;
     if (runs.status === "fulfilled") inboxState.runs = runs.value.runs ?? [];
+    const followed = JSON.stringify(inboxState.follows);
     if (follows.status === "fulfilled") inboxState.follows = follows.value.follows ?? [];
+    // The handlers' cards in Settings › Inbox list what each follows now.
+    if (JSON.stringify(inboxState.follows) !== followed) renderInboxHandlers();
     const refused = [runs, follows].find((answer) => answer.status === "rejected");
     inboxState.handledError = refused ? `What your handlers did can't be read: ${refused.reason.message}` : "";
     const was = inboxState.shown;
@@ -467,7 +474,7 @@ const INBOX_ACTIONS = {
 const INBOX_OUTCOMES = {
   proposed: "it proposed what it would do",
   nothing: "it proposed nothing it may do",
-  refused: "Proofkin's rules left nothing to act for, so no model was asked",
+  refused: "Proofkin's rules declined it, so no model was asked",
   failed: "its model's answer wasn't what Proofkin asked for",
 };
 
@@ -507,6 +514,14 @@ const INBOX_DRAFT_GRADES = {
 /** The most hours a follow lasts from when it started: 14 days. */
 const INBOX_FOLLOW_MAX_HOURS = 14 * 24;
 
+/** Where a follow's card is drawn: under its request in the Inbox panel, or on its handler's
+ * card in Settings › Inbox › Inbox actions; each with the prefix of its keys and ids, the
+ * element its controls are found in, and what draws it again. */
+const INBOX_FOLLOW_VIEWS = {
+  panel: { prefix: "f", root: "#inbox-panel", render: () => renderInbox() },
+  settings: { prefix: "hf", root: "#inbox-handlers", render: () => renderInboxHandlers() },
+};
+
 /** The route of the answer `answer` to proposal `n` (from 1) of the run `run`. */
 function inboxProposalPath(run, n, answer) {
   return `/api/inbox/runs/${encodeURIComponent(run)}/proposals/${n}/${answer}`;
@@ -527,9 +542,10 @@ function inboxWhole(text) {
   return /^\d+$/.test(typed) ? Number(typed) : null;
 }
 
-/** Moves focus to the panel's control `key` (its data-inbox-focus), if it is there. */
-function inboxFocus(key) {
-  document.querySelector(`#inbox-panel [data-inbox-focus="${key}"]`)?.focus();
+/** Moves focus to the control `key` (its data-inbox-focus) of the panel, or of the view `view`
+ * (see INBOX_FOLLOW_VIEWS), if it is there. */
+function inboxFocus(key, view = "panel") {
+  document.querySelector(`${INBOX_FOLLOW_VIEWS[view].root} [data-inbox-focus="${key}"]`)?.focus();
 }
 
 /** Keeps `run` as the agent answered with it, in place of the one the page had. */
@@ -571,7 +587,7 @@ function inboxHandled(r) {
   if (!follows.length && !runs.length) return null;
   return el("div", { class: "inbox-handled" },
     el("p", { class: "inbox-handled-h", text: "What your handlers did" }),
-    follows.length ? el("ul", { class: "inbox-follows" }, ...follows.map(inboxFollowNode)) : null,
+    follows.length ? el("ul", { class: "inbox-follows" }, ...follows.map((f) => inboxFollowNode(f))) : null,
     runs.length ? el("ol", { class: "inbox-runs" }, ...runs.map(inboxRunNode)) : null);
 }
 
@@ -587,11 +603,12 @@ function inboxFollowWhen(f) {
   return parts;
 }
 
-/** Follow `f`'s card: what its handler follows and until when, where it stands, its runs and
- * looks, its next look and its deadline (or when it ended), why it ended or waits and what
- * showed it was done; then Extend… and Stop while it follows. */
-function inboxFollowNode(f) {
-  const key = `f-${f.id}`;
+/** Follow `f`'s card, in the panel or on its handler's card (`view`, see INBOX_FOLLOW_VIEWS):
+ * what its handler follows and until when, where it stands, its runs and looks, its next look
+ * and its deadline (or when it ended), why it ended or waits and what showed it was done; then
+ * Extend… and Stop while it follows. */
+function inboxFollowNode(f, view = "panel") {
+  const key = `${INBOX_FOLLOW_VIEWS[view].prefix}-${f.id}`;
   const id = `inbox-${key}`;
   const busy = inboxState.answering.get(key);
   const following = f.status === "following";
@@ -607,6 +624,8 @@ function inboxFollowNode(f) {
   ].join(" · ");
   const failed = f.failures ? `${f.failures === 1 ? "Its last look" : `Its last ${f.failures} looks`} failed: ${f.missed ?? ""}` : "";
   const listens = following && f.listening && !f.listening.on && f.listening.why ? `It looks instead of listening: ${f.listening.why}` : "";
+  // On its handler's card, the handler goes without saying.
+  const what = view === "panel" ? `${f.handler} follows ${f.what} until ${f.until_shown}` : `${inboxCapital(f.what)}, until ${f.until_shown}`;
   const button = (name, text, attrs) => el("button", {
     type: "button", class: "btn small", "data-inbox-focus": `${key}-${name}`, "data-inbox-fallback": `${key}-what`,
     "aria-describedby": `${id}-what`, disabled: Boolean(busy), ...attrs,
@@ -614,57 +633,58 @@ function inboxFollowNode(f) {
   return el("li", { class: "inbox-follow", "data-follow": f.id, "data-state": f.status },
     el("div", { class: "inbox-follow-top" },
       el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-inbox-focus": `${key}-what` },
-        ...wholeWords(`${f.handler} follows ${f.what} until ${f.until_shown}`)),
+        ...wholeWords(what)),
       el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
     f.why ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(f.why))) : null,
     f.evidence ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(`What showed it: ${f.evidence}`))) : null,
     failed && following ? el("p", { class: "small warn-text" }, ...wholeWords(inboxSentence(failed))) : null,
     listens ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(listens))) : null,
-    form ? inboxExtendForm(f, form) : null,
+    form ? inboxExtendForm(f, form, view) : null,
     el("p", { class: "form-error", id: `${id}-error`, role: "alert", text: inboxState.answerErrors.get(key) ?? "" }),
     following ? el("div", { class: "inbox-answer-buttons" },
       button("extend", "Extend…", {
         "aria-expanded": form ? "true" : "false", "aria-controls": `${id}-extend`, title: "Give it more time or more runs",
-        onclick: () => inboxToggleExtend(f),
+        onclick: () => inboxToggleExtend(f, view),
       }),
-      button("stop", busy === "stop" ? "Stopping…" : "Stop", { "data-icon": "stop", onclick: () => inboxStopFollow(f) })) : null);
+      button("stop", busy === "stop" ? "Stopping…" : "Stop", { "data-icon": "stop", onclick: () => inboxStopFollow(f, view) })) : null);
 }
 
-/** Opens follow `f`'s Extend… form, or closes it. */
-function inboxToggleExtend(f) {
-  const key = `f-${f.id}`;
+/** Opens follow `f`'s Extend… form in `view`, or closes it. */
+function inboxToggleExtend(f, view = "panel") {
+  const key = `${INBOX_FOLLOW_VIEWS[view].prefix}-${f.id}`;
   if (inboxState.answerForms.get(key)?.kind === "extend") {
-    inboxCloseForm(key, `${key}-extend`);
+    inboxCloseForm(key, `${key}-extend`, view);
     return;
   }
   inboxState.answerForms.set(key, { kind: "extend", hours: "", runs: "", busy: false, error: "" });
   inboxState.answerErrors.delete(key);
-  renderInbox();
-  inboxFocus(`${key}-hours`);
+  INBOX_FOLLOW_VIEWS[view].render();
+  inboxFocus(`${key}-hours`, view);
 }
 
 /** Closes the form open under the proposal or follow `key`, unless it saves, and moves focus to
- * the panel's control `back`. */
-function inboxCloseForm(key, back) {
+ * the control `back` of the panel, or of the view `view`. */
+function inboxCloseForm(key, back, view = "panel") {
   if (inboxState.answerForms.get(key)?.busy) return;
   inboxState.answerForms.delete(key);
-  renderInbox();
-  inboxFocus(back);
+  INBOX_FOLLOW_VIEWS[view].render();
+  inboxFocus(back, view);
 }
 
-/** Escape in the form open under the proposal or follow `key` closes it, focus going to `back`. */
-function inboxFormKeys(e, key, back) {
+/** Escape in the form open under the proposal or follow `key` closes it, focus going to `back`
+ * of the panel, or of the view `view`. */
+function inboxFormKeys(e, key, back, view = "panel") {
   if (e.key !== "Escape" || inboxState.answerForms.get(key)?.busy) return;
   e.preventDefault();
   e.stopPropagation();
-  inboxCloseForm(key, back);
+  inboxCloseForm(key, back, view);
 }
 
-/** Follow `f`'s Extend… form: more hours and more runs, each with its bound, then Cancel and
- * Extend. */
-function inboxExtendForm(f, form) {
-  const key = `f-${f.id}`;
+/** Follow `f`'s Extend… form in `view`: more hours and more runs, each with its bound, then
+ * Cancel and Extend. */
+function inboxExtendForm(f, form, view = "panel") {
+  const key = `${INBOX_FOLLOW_VIEWS[view].prefix}-${f.id}`;
   const id = `inbox-${key}`;
   const latest = f.started_ms + INBOX_FOLLOW_MAX_HOURS * 3600 * 1000;
   const number = (name, label, hint) => {
@@ -687,21 +707,29 @@ function inboxExtendForm(f, form) {
       number("runs", "More runs", `It has ${f.max_runs}; never more than 100.`)),
     el("p", { class: "form-error", id: `${id}-extend-error`, role: "alert", text: form.error }),
     el("div", { class: "form-actions" },
-      el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-extend-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-extend`) }, "Cancel"),
+      el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-extend-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-extend`, view) }, "Cancel"),
       el("button", { type: "submit", class: "btn small primary", "data-inbox-focus": `${key}-extend-save`, ...back }, form.busy ? "Extending…" : "Extend")));
   node.addEventListener("submit", (e) => {
     e.preventDefault();
-    return inboxExtend(f);
+    return inboxExtend(f, view);
   });
-  node.addEventListener("keydown", (e) => inboxFormKeys(e, key, `${key}-extend`));
+  node.addEventListener("keydown", (e) => inboxFormKeys(e, key, `${key}-extend`, view));
   return node;
 }
 
-/** Extends follow `f` by the hours and runs its form asks for: whole numbers, not both none.
- * Extend says "Extending…" meanwhile; a refusal shows in the form in the agent's words, keeping
- * what was typed. */
-async function inboxExtend(f) {
-  const key = `f-${f.id}`;
+/** Draws the follows again where they show: under their requests in the panel, and on their
+ * handlers' cards. */
+function renderInboxFollows() {
+  renderInbox();
+  renderInboxHandlers();
+}
+
+/** Extends follow `f`, from `view`, by the hours and runs its form asks for: whole numbers, not
+ * both none. Extend says "Extending…" meanwhile; a refusal shows in the form in the agent's
+ * words, keeping what was typed. */
+async function inboxExtend(f, view = "panel") {
+  const key = `${INBOX_FOLLOW_VIEWS[view].prefix}-${f.id}`;
+  const render = INBOX_FOLLOW_VIEWS[view].render;
   const form = inboxState.answerForms.get(key);
   if (!form || form.busy) return;
   const hours = inboxWhole(form.hours);
@@ -709,8 +737,8 @@ async function inboxExtend(f) {
   const wrong = hours === null ? "hours" : runs === null ? "runs" : !hours && !runs ? "hours" : null;
   if (wrong) {
     form.error = hours === null || runs === null ? "Give whole numbers of hours and runs." : "Give the hours or the runs to add.";
-    renderInbox();
-    inboxFocus(`${key}-${wrong}`);
+    render();
+    inboxFocus(`${key}-${wrong}`, view);
     return;
   }
   const body = {};
@@ -718,47 +746,60 @@ async function inboxExtend(f) {
   if (runs) body.runs = runs;
   form.busy = true;
   form.error = "";
-  renderInbox();
+  render();
   try {
     const answer = await api(`/api/inbox/follows/${encodeURIComponent(f.id)}/extend`, { method: "POST", body: JSON.stringify(body) });
     inboxKeepFollow(answer.follow);
     inboxState.answerForms.delete(key);
-    renderInbox();
-    inboxFocus(`${key}-extend`);
+    renderInboxFollows();
+    inboxFocus(`${key}-extend`, view);
     toast(`Extended the follow of ${f.what}`);
   } catch (err) {
     form.busy = false;
     form.error = err.message;
-    renderInbox();
-    inboxFocus(`${key}-${err.body?.field === "runs" ? "runs" : "hours"}`);
+    render();
+    inboxFocus(`${key}-${err.body?.field === "runs" ? "runs" : "hours"}`, view);
   }
 }
 
-/** Stops follow `f` once the owner confirms: it looks no more. Stop says "Stopping…" meanwhile;
- * a refusal shows on its card, in the agent's words. */
-async function inboxStopFollow(f) {
-  const key = `f-${f.id}`;
+/** Stops follow `f`, from `view`, once the owner confirms: it looks no more. Stop says
+ * "Stopping…" meanwhile; a refusal shows on its card, in the agent's words. Stopped, it shows
+ * so under its request; its handler's card, which lists what it follows now, drops it, and
+ * focus goes to what it still follows, or else to the handler. */
+async function inboxStopFollow(f, view = "panel") {
+  const key = `${INBOX_FOLLOW_VIEWS[view].prefix}-${f.id}`;
+  const root = INBOX_FOLLOW_VIEWS[view].root;
   if (inboxState.answering.has(key)) return;
   const ok = await confirmDialog({
     title: `Stop following ${f.what}?`,
     body: "It looks no more, and the request stays as it is. Its handler still runs on the request's next triage, which may follow it again.",
     confirm: "Stop following",
     danger: true,
-    focusFallback: () => document.querySelector(`#inbox-panel [data-inbox-focus="${key}-stop"]`) ?? $("#inbox-h"),
+    focusFallback: () => document.querySelector(`${root} [data-inbox-focus="${key}-stop"]`) ?? $(view === "panel" ? "#inbox-h" : "#inbox-actions-h"),
   });
   if (!ok) return;
   inboxState.answering.set(key, "stop");
   inboxState.answerErrors.delete(key);
-  renderInbox();
+  INBOX_FOLLOW_VIEWS[view].render();
+  let stopped = false;
   try {
     const answer = await api(`/api/inbox/follows/${encodeURIComponent(f.id)}/stop`, { method: "POST" });
     inboxKeepFollow(answer.follow);
+    stopped = true;
   } catch (err) {
     inboxState.answerErrors.set(key, err.message);
   } finally {
     inboxState.answering.delete(key);
-    renderInbox();
+    renderInboxFollows();
   }
+  if (view !== "settings") return;
+  if (!stopped) {
+    inboxFocus(`${key}-stop`, view);
+    return;
+  }
+  toast(`Stopped following ${f.what}`);
+  const card = document.querySelector(`#inbox-handlers [data-handler="${f.handler}"]`);
+  (card?.querySelector(".inbox-handler-follows-h") ?? card?.querySelector(".inbox-handler-head h4"))?.focus();
 }
 
 /** Run `run`'s entry: its handler, when it ran (for its follow or on a triage) and how it
@@ -1475,7 +1516,17 @@ const INBOX_UNTIL_WORDS = {
 const INBOX_HANDLER_DEFAULTS = { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300, every_mins: 15, for_hours: 72, max_runs: 10 };
 
 /** The handler dialog's fields a refusal can name, by the API's names. */
-const INBOX_HANDLER_FIELDS = ["kind", "builtin", "about", "instructions", "skills", "mcp", "actions", "auto", "follow", "budget"];
+const INBOX_HANDLER_FIELDS = ["kind", "builtin", "about", "mode", "places", "instructions", "skills", "mcp", "actions", "auto", "follow", "budget", "settings"];
+
+/** The built-in handler whose own settings the dialog's Pull request reviews section holds
+ * (#2189). */
+const INBOX_PR_REVIEW = "pr-review";
+
+/** Whether a handler practices or is live, in words. */
+const INBOX_MODE_WORDS = {
+  practice: "Practice: it drafts every change for you to grade",
+  live: "Live: each change goes by its policy",
+};
 
 /** `text` with its first letter a capital. */
 function inboxCapital(text) {
@@ -1502,7 +1553,9 @@ async function loadInboxHandlers() {
 }
 
 /** Draws Settings › Inbox › Inbox actions: each handler as a card, the notice of the last
- * change and its error; on a digital worker's agent, that it has no Inbox. */
+ * change and its error; on a digital worker's agent, that it has no Inbox. Focus that was on a
+ * card's control goes back to the same control drawn again, or else to the one it names as its
+ * fallback, with the caret where it was in a field. */
 function renderInboxHandlers() {
   const list = $("#inbox-handlers");
   if (!list) return;
@@ -1518,11 +1571,23 @@ function renderInboxHandlers() {
     if (inboxState.handlersError) list.replaceChildren();
     return;
   }
+  const active = document.activeElement;
+  const card = list.contains(active) ? active.closest("[data-handler]") : null;
+  const kept = card && active.dataset.inboxFocus ? {
+    kind: card.dataset.handler, key: active.dataset.inboxFocus, fallback: active.dataset.inboxFallback,
+    caret: typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null,
+  } : null;
   const handlers = answer.handlers ?? [];
   list.replaceChildren(...(handlers.length ? handlers.map(inboxHandlerItem) : [el("li", {
     class: "empty muted small",
     text: "No handlers yet. Add one, and triage names its kind for the requests it handles; until then, every request that needs action waits for you.",
   })]));
+  if (!kept) return;
+  const again = list.querySelector(`[data-handler="${kept.kind}"]`);
+  const find = (key) => (key && again ? again.querySelector(`[data-inbox-focus="${key}"]`) : null);
+  const target = find(kept.key) || find(kept.fallback);
+  target?.focus();
+  if (target && kept.caret && target.dataset.inboxFocus === kept.key) target.setSelectionRange?.(...kept.caret);
 }
 
 /** Until when a follow follows, in words: a built-in condition, or the owner's own, which its
@@ -1549,7 +1614,17 @@ function inboxActionPolicyWords(actions) {
   }).join("; ");
 }
 
-/** What handler `h` does, as its card lists it. */
+/** Where a handler takes requests, in words, by the places the agent lists: "Everywhere the
+ * Inbox reads", or "Your 1:1 chats in Teams and your mail". */
+function inboxPlacesWords(places) {
+  if (!places?.length) return "Everywhere the Inbox reads";
+  const about = new Map((inboxState.handlers?.places ?? []).map((p) => [p.place, p.about]));
+  const said = places.map((place) => about.get(place) ?? place);
+  return inboxCapital(said.length > 1 ? `${said.slice(0, -1).join(", ")} and ${said[said.length - 1]}` : said[0]);
+}
+
+/** What handler `h` does, as its card lists it, with a built-in handler's own settings, in the
+ * agent's words, last. */
 function inboxHandlerFacts(h) {
   const tools = Object.entries(h.mcp ?? {}).map(([server, names]) => `${server} (${names.join(", ")})`);
   const instructions = (h.instructions ?? "").trim();
@@ -1557,6 +1632,8 @@ function inboxHandlerFacts(h) {
   const cut = line.length > 160 || line !== instructions ? `${line.slice(0, 160).trimEnd()}…` : line;
   const budget = h.budget ?? INBOX_HANDLER_DEFAULTS;
   const facts = [
+    ["Mode", INBOX_MODE_WORDS[h.mode] ?? INBOX_MODE_WORDS.live],
+    ["Places", inboxPlacesWords(h.places)],
     ["Actions", inboxActionPolicyWords(h.actions)],
     ["Auto acts", h.auto === "always" ? "Always" : "Only while you are away"],
     ["Follows", h.follow ? inboxFollowSettingWords(h.follow) : "No"],
@@ -1564,31 +1641,47 @@ function inboxHandlerFacts(h) {
     ["Skills", (h.skills ?? []).join(", ")],
     ["Tools", tools.join("; ")],
     ["Budget", `${budget.model_calls_per_day} model calls, ${budget.workiq_calls_per_day} Work IQ calls and ${budget.looks_per_day} looks a day`],
+    ...(h.settings_shown ?? []).map((setting) => [inboxCapital(setting.name), inboxCapital(setting.value)]),
   ];
   return el("dl", { class: "facts inbox-handler-facts" },
     ...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", {}, ...wholeWords(value || "None"))]));
 }
 
+/** What handler `h` follows now, on its card: each of its follows that follows still, with
+ * where it stands, its next look and its deadline, Extend… and Stop; nothing when there are
+ * none. */
+function inboxHandlerFollows(h) {
+  const kind = h.kind.toLowerCase();
+  const follows = inboxState.follows.filter((f) => f.status === "following" && String(f.handler).toLowerCase() === kind);
+  if (!follows.length) return null;
+  const id = `inbox-handler-item-${h.kind}-follows-h`;
+  return el("div", { class: "inbox-handler-follows" },
+    el("h5", { class: "inbox-handler-follows-h", id, tabindex: "-1" }, ...wholeWords(`What it follows now (${follows.length})`)),
+    el("ul", { class: "inbox-follows", role: "list", "aria-labelledby": id }, ...follows.map((f) => inboxFollowNode(f, "settings"))));
+}
+
 /** Handler `h`'s card: its kind, whether it is on and the built-in it is, what it covers, what
- * it does, then Change…, Turn off (or on) and Remove. */
+ * it does, then Change…, Turn off (or on) and Remove, and what it follows now. */
 function inboxHandlerItem(h) {
   const id = `inbox-handler-item-${h.kind}`;
   const button = (attrs, text) => el("button", { type: "button", class: "btn small", "aria-describedby": `${id}-h`, ...attrs }, text);
   return el("li", { class: "form-section inbox-handler", "data-handler": h.kind },
     el("div", { class: "inbox-handler-head" },
-      el("h4", { id: `${id}-h` }, ...wholeWords(h.kind)),
+      el("h4", { id: `${id}-h`, tabindex: "-1" }, ...wholeWords(h.kind)),
       el("span", { class: h.on ? "badge ok" : "badge neutral", text: h.on ? "On" : "Off" }),
+      h.mode === "practice" ? el("span", { class: "badge neutral", text: "Practice" }) : null,
       h.builtin ? el("span", { class: "badge neutral" }, ...wholeWords(`Built in: ${h.builtin}`)) : null),
     h.about_shown ? el("p", { class: "inbox-handler-about" }, ...wholeWords(h.about_shown)) : null,
     inboxHandlerFacts(h),
     el("div", { class: "inbox-handler-buttons" },
-      button({ "data-icon": "edit", "data-handler-change": "", onclick: (e) => openInboxHandler(h.kind, e.currentTarget) }, "Change…"),
+      button({ "data-icon": "edit", "data-handler-change": "", "data-inbox-focus": "change", onclick: (e) => openInboxHandler(h.kind, e.currentTarget) }, "Change…"),
       button({
-        "data-icon": "power", "data-handler-switch": "",
+        "data-icon": "power", "data-handler-switch": "", "data-inbox-focus": "switch",
         title: h.on ? "Off, it doesn't run and its follows stop" : "On, it runs on the requests of its kind",
         onclick: (e) => inboxHandlerSwitch(h, e.currentTarget),
       }, h.on ? "Turn off" : "Turn on"),
-      button({ class: "btn small danger", "data-icon": "trash", "data-handler-remove": "", onclick: () => removeInboxHandler(h) }, "Remove")));
+      button({ class: "btn small danger", "data-icon": "trash", "data-handler-remove": "", "data-inbox-focus": "remove", onclick: () => removeInboxHandler(h) }, "Remove")),
+    inboxHandlerFollows(h));
 }
 
 /** Turns handler `h` off, or on: its button says so meanwhile, and a refusal shows on the card
@@ -1675,8 +1768,8 @@ function inboxPick(cls, value, checked, ...text) {
     el("span", {}, ...text.flatMap((part) => (typeof part === "string" ? wholeWords(part) : [part]))));
 }
 
-/** Fills the dialog with `handler` (null: a new handler, on, with no action, auto only while
- * the owner is away, no follow and the default budget). */
+/** Fills the dialog with `handler` (null: a new handler, on, live, taking requests everywhere,
+ * with no action, auto only while the owner is away, no follow and the default budget). */
 function inboxHandlerFill(handler) {
   const answer = inboxState.handlers;
   inboxHandlerClearErrors();
@@ -1693,20 +1786,64 @@ function inboxHandlerFill(handler) {
   else kind.removeAttribute("readonly");
   $("#inbox-handler-about").value = handler?.about ?? "";
   $("#inbox-handler-on").checked = handler ? handler.on : true;
+  inboxHandlerFillMode(handler?.mode ?? "live");
+  inboxHandlerFillPlaces(handler?.places ?? []);
   $("#inbox-handler-instructions").value = handler?.instructions ?? "";
   inboxHandlerFillSkills(handler?.skills ?? []);
   inboxHandlerFillMcp(handler?.mcp ?? {});
   inboxHandlerFillActions(handler?.actions ?? {});
   const auto = handler?.auto ?? "away";
   for (const radio of document.querySelectorAll('#inbox-handler-form input[name="inbox-handler-auto"]')) radio.checked = radio.value === auto;
-  const follow = handler?.follow ?? null;
+  inboxHandlerFillSettings(handler?.builtin ?? null, handler?.settings ?? {});
+  inboxHandlerFillFollow(handler?.follow ?? null);
+  const budget = { ...INBOX_HANDLER_DEFAULTS, ...(handler?.budget ?? {}) };
+  for (const [id, name] of [["model-calls", "model_calls_per_day"], ["workiq-calls", "workiq_calls_per_day"], ["looks", "looks_per_day"]]) {
+    $(`#inbox-handler-${id}`).value = String(budget[name]);
+  }
+}
+
+/** Picks whether the dialog's handler practices or is live. */
+function inboxHandlerFillMode(mode) {
+  for (const radio of document.querySelectorAll('#inbox-handler-form input[name="inbox-handler-mode"]')) radio.checked = radio.value === mode;
+}
+
+/** The dialog's places: a box for each place the agent lists, ticked where the handler takes
+ * requests, all of them when it takes them everywhere (`places` empty). */
+function inboxHandlerFillPlaces(places) {
+  const offered = inboxState.handlers?.places ?? [];
+  $("#inbox-handler-places-list").replaceChildren(...offered.map((p) =>
+    inboxPick("inbox-handler-place", p.place, !places.length || places.includes(p.place), inboxCapital(p.about))));
+}
+
+/** The built-in handler called `name`, as the agent lists it, if it is one. */
+function inboxBuiltin(name) {
+  return (inboxState.handlers?.builtins ?? []).find((b) => b.name === name) ?? null;
+}
+
+/** Shows the Pull request reviews section for a handler made from them (`builtin`), filled
+ * with its `settings` over their defaults; hides it for any other. */
+function inboxHandlerFillSettings(builtin, settings) {
+  const shown = builtin === INBOX_PR_REVIEW;
+  $("#inbox-handler-pr-review").hidden = !shown;
+  if (!shown) return;
+  const given = { ...(inboxBuiltin(builtin)?.settings ?? {}), ...settings };
+  const number = (value) => (value === undefined || value === null ? "" : String(value));
+  $("#inbox-handler-max-lines").value = number(given.max_lines);
+  $("#inbox-handler-max-files").value = number(given.max_files);
+  $("#inbox-handler-reviews").value = number(given.max_reviews_per_day);
+  $("#inbox-handler-tone").value = given.tone ?? "";
+  $("#inbox-handler-squad").value = given.squad ?? "";
+}
+
+/** Fills the dialog's follow with `follow` (null: none, its fields at their defaults once it is
+ * ticked). */
+function inboxHandlerFillFollow(follow) {
   const custom = follow && typeof follow.until === "object";
   $("#inbox-handler-follow").checked = Boolean(follow);
   $("#inbox-handler-until").value = custom ? "custom" : follow?.until ?? "pull-request-approved";
   $("#inbox-handler-condition").value = custom ? follow.until.custom : "";
-  const numbers = { ...INBOX_HANDLER_DEFAULTS, ...(follow ?? {}), ...(handler?.budget ?? {}) };
-  for (const [id, name] of [["every", "every_mins"], ["for", "for_hours"], ["runs", "max_runs"], ["model-calls", "model_calls_per_day"],
-    ["workiq-calls", "workiq_calls_per_day"], ["looks", "looks_per_day"]]) {
+  const numbers = { ...INBOX_HANDLER_DEFAULTS, ...(follow ?? {}) };
+  for (const [id, name] of [["every", "every_mins"], ["for", "for_hours"], ["runs", "max_runs"]]) {
     $(`#inbox-handler-${id}`).value = String(numbers[name]);
   }
   inboxHandlerSyncFollow();
@@ -1880,28 +2017,23 @@ function inboxHandlerSyncFollow() {
   $("#inbox-handler-condition-field").hidden = $("#inbox-handler-until").value !== "custom";
 }
 
-/** A built-in handler picked brings its kind, and its follow when it has one, such as the
- * assigned-work handler's follow-through (#2193), for the owner to keep or change; a kind of the
- * owner's own is typed. */
+/** A built-in handler picked brings its kind, and what a handler made from it starts with: its
+ * mode, actions and follow, when it has one, such as the assigned-work handler's follow-through
+ * (#2193), and its own settings at their defaults, which the owner can change before adding it.
+ * A kind of the owner's own is typed. */
 function inboxHandlerPickBuiltin() {
-  const builtin = (inboxState.handlers?.builtins ?? []).find((b) => b.name === $("#inbox-handler-builtin").value);
+  const builtin = inboxBuiltin($("#inbox-handler-builtin").value);
   const kind = $("#inbox-handler-kind");
   if (builtin) {
     kind.value = builtin.kind;
     kind.setAttribute("readonly", "");
+    inboxHandlerFillMode(builtin.mode ?? "live");
+    inboxHandlerFillActions(builtin.actions ?? {});
+    inboxHandlerFillFollow(builtin.follow ?? null);
   } else {
     kind.removeAttribute("readonly");
   }
-  const follow = builtin?.follow;
-  if (!follow) return;
-  const custom = typeof follow.until === "object";
-  $("#inbox-handler-follow").checked = true;
-  $("#inbox-handler-until").value = custom ? "custom" : follow.until;
-  $("#inbox-handler-condition").value = custom ? follow.until.custom : "";
-  for (const [id, name] of [["every", "every_mins"], ["for", "for_hours"], ["runs", "max_runs"]]) {
-    $(`#inbox-handler-${id}`).value = String(follow[name]);
-  }
-  inboxHandlerSyncFollow();
+  inboxHandlerFillSettings(builtin?.name ?? null, {});
 }
 
 /** Clears what the dialog said was wrong. */
@@ -1917,6 +2049,8 @@ function inboxHandlerFieldControl(field) {
     kind: () => $("#inbox-handler-kind"),
     builtin: () => $("#inbox-handler-builtin"),
     about: () => $("#inbox-handler-about"),
+    mode: () => first('#inbox-handler-form input[name="inbox-handler-mode"]:checked'),
+    places: () => first("#inbox-handler-places-list input"),
     instructions: () => $("#inbox-handler-instructions"),
     skills: () => first("#inbox-handler-skills-list label:not([hidden]) input") ?? $("#inbox-handler-skill-search"),
     mcp: () => first("#inbox-handler-mcp-list input"),
@@ -1924,6 +2058,7 @@ function inboxHandlerFieldControl(field) {
     auto: () => first('#inbox-handler-form input[name="inbox-handler-auto"]'),
     follow: () => $("#inbox-handler-follow"),
     budget: () => $("#inbox-handler-model-calls"),
+    settings: () => $("#inbox-handler-max-lines"),
   }[field]?.() ?? null;
 }
 
@@ -1955,6 +2090,26 @@ function inboxHandlerCount(input, field, message) {
   return n;
 }
 
+/** The pull request reviews' own settings the dialog gives, as the API takes them: each number
+ * at its built-in's default sent as null, so that it stays the default, as do an empty tone
+ * and squad; null when a number is missing, said in the dialog. */
+function inboxHandlerSettings() {
+  const defaults = inboxBuiltin(INBOX_PR_REVIEW)?.settings ?? {};
+  const settings = {};
+  for (const [id, name, message] of [
+    ["max-lines", "max_lines", "Give the most lines it reviews as a whole number."],
+    ["max-files", "max_files", "Give the most files it reviews as a whole number."],
+    ["reviews", "max_reviews_per_day", "Give how many times a day it reviews a pull request as a whole number."],
+  ]) {
+    const n = inboxHandlerCount($(`#inbox-handler-${id}`), "settings", message);
+    if (n === null) return null;
+    settings[name] = n === defaults[name] ? null : n;
+  }
+  settings.tone = $("#inbox-handler-tone").value || null;
+  settings.squad = $("#inbox-handler-squad").value.trim() || null;
+  return settings;
+}
+
 /** The handler the dialog describes, as POST /api/inbox/actions takes it (PUT
  * /api/inbox/actions/{kind} without its kind); null when something it needs is missing, said
  * in the dialog. A built-in handler picked keeps its own actions until one is ticked. */
@@ -1963,6 +2118,9 @@ function inboxHandlerBody() {
   const kindInput = $("#inbox-handler-kind");
   const kind = kindInput.value.trim();
   if (!editing && !kind) return inboxHandlerInvalid("kind", "Name the kind of request it handles, like release-question.", kindInput);
+  const boxes = [...document.querySelectorAll("#inbox-handler-form input.inbox-handler-place")];
+  const ticked = boxes.filter((box) => box.checked).map((box) => box.value);
+  if (boxes.length && !ticked.length) return inboxHandlerInvalid("places", "Tick at least one place it takes requests in.", boxes[0]);
   const actions = {};
   for (const row of $("#inbox-handler-actions").children) {
     if (!row.inputs.take.checked) continue;
@@ -1978,6 +2136,9 @@ function inboxHandlerBody() {
     const policy = row.inputs.policy.value;
     actions[row.dataset.action] = Object.keys(repos).length ? { policy, repos } : policy;
   }
+  const reviewing = !$("#inbox-handler-pr-review").hidden;
+  const settings = reviewing ? inboxHandlerSettings() : null;
+  if (reviewing && !settings) return null;
   let follow = null;
   if ($("#inbox-handler-follow").checked) {
     const until = $("#inbox-handler-until").value;
@@ -2011,6 +2172,8 @@ function inboxHandlerBody() {
   Object.assign(body, {
     about: $("#inbox-handler-about").value.trim(),
     on: $("#inbox-handler-on").checked,
+    mode: document.querySelector('#inbox-handler-form input[name="inbox-handler-mode"]:checked')?.value ?? "live",
+    places: ticked.length === boxes.length ? null : ticked,
     instructions: $("#inbox-handler-instructions").value,
     skills: values("#inbox-handler-form input.inbox-handler-skill"),
     mcp,
@@ -2019,6 +2182,7 @@ function inboxHandlerBody() {
     follow,
     budget,
   });
+  if (settings) body.settings = settings;
   if (builtin && !Object.keys(actions).length) delete body.actions;
   return body;
 }
@@ -2409,7 +2573,8 @@ function initInboxHandlers() {
   $("#inbox-handler-follow").addEventListener("change", inboxHandlerSyncFollow);
   $("#inbox-handler-until").addEventListener("change", inboxHandlerSyncFollow);
   $("#inbox-handler-builtin").addEventListener("change", inboxHandlerPickBuiltin);
-  for (const id of ["kind", "about", "instructions", "condition", "every", "for", "runs", "model-calls", "workiq-calls", "looks"]) {
+  for (const id of ["kind", "about", "instructions", "condition", "every", "for", "runs", "model-calls", "workiq-calls", "looks",
+    "max-lines", "max-files", "reviews", "squad"]) {
     $(`#inbox-handler-${id}`).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   }
   // Back to the button that opened it, or to the Change… of the handler it saved (or changed,

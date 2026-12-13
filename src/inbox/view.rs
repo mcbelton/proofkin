@@ -1,5 +1,7 @@
 //! How the Inbox's requests show (#2192): as JSON for the web UI's API, and as text for
-//! `proofkin inbox list` and `proofkin inbox show`. Both are for the owner only.
+//! `proofkin inbox list` and `proofkin inbox show`. Both are for the owner only. So do the
+//! handlers' follows (#2188), for the API and `proofkin inbox action follows` (see
+//! [`follow_json`] and [`describe_follow`]).
 //!
 //! What a request holds came from other people: its subjects, texts, senders and places, and
 //! the model's triage of them. In JSON the page shows them as text; on a terminal each is
@@ -9,6 +11,7 @@
 use chrono::{DateTime, TimeZone};
 use serde_json::{Value, json};
 
+use super::actions::{FollowStatus, Followed};
 use super::{
     ChannelRef, Grade, InboxRepos, Item, RepoSettings, Request, Source, State, Triage, Verdict,
     WorkItems,
@@ -318,6 +321,92 @@ where
     time.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string()
 }
 
+/// `follow` as the web UI's API and `proofkin inbox action follows list --json` answer it: as
+/// kept, with what it follows, until when and where it stands in words, and its times in
+/// milliseconds since the Unix epoch.
+pub fn follow_json(follow: &Followed) -> Value {
+    let mut value = serde_json::to_value(follow).unwrap_or(Value::Null);
+    let ms = |secs: u64| json!(secs.saturating_mul(1000));
+    value["what"] = json!(follow.thing.describe());
+    value["until_shown"] = json!(follow.until.describe());
+    value["shown"] = json!(follow.describe());
+    value["started_ms"] = ms(follow.started);
+    value["deadline_ms"] = ms(follow.deadline);
+    value["next_ms"] = follow.next.map_or(Value::Null, ms);
+    value["looked_ms"] = follow.looked.map_or(Value::Null, ms);
+    value["ended_ms"] = follow.ended.map_or(Value::Null, ms);
+    value
+}
+
+/// `follow` as `proofkin inbox action follows list` shows it at `now`, in seconds since the
+/// Unix epoch, its times local in `tz`: its ID, its handler, what it follows and until when;
+/// where it stands, with its runs and looks, why it ended or waits, and what showed it was
+/// done; then while it follows, when it looks next and its deadline, and its failed looks; or
+/// when it ended, and its note to the people it was acting with.
+pub fn describe_follow<Tz: TimeZone>(follow: &Followed, now: u64, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let counted = |n: u32, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let mut text = format!(
+        "{}  {} follows {} until {}\n",
+        plain(&follow.id, 20),
+        plain(&follow.handler, 60),
+        plain(&follow.thing.describe(), LINE_CHARS),
+        plain(&follow.until.describe(), LINE_CHARS)
+    );
+    let mut state = format!(
+        "{}: {} of {}, {}",
+        follow.status.name(),
+        follow.runs,
+        counted(follow.max_runs, "run"),
+        counted(follow.looks, "look")
+    );
+    if !follow.why.is_empty() {
+        state.push_str(&format!("; {}", plain(&follow.why, LINE_CHARS)));
+    }
+    if let Some(evidence) = &follow.evidence {
+        state.push_str(&format!(" ({})", plain(evidence, LINE_CHARS)));
+    }
+    let mut rows = vec![("state", state)];
+    if follow.status == FollowStatus::Following {
+        let listening = follow.listening.as_ref().is_some_and(|l| l.on);
+        let next = match (follow.paused, follow.next) {
+            (Some(paused), _) if now < paused => when(paused, tz),
+            _ if follow.seen.is_none() || follow.woken.is_some() => {
+                "at the agent's next look".to_owned()
+            }
+            _ if listening => "when its pull request's events come: it listens to them".to_owned(),
+            (_, Some(next)) => when(next, tz),
+            (_, None) => "at the agent's next look".to_owned(),
+        };
+        rows.push(("next look", next));
+        rows.push(("deadline", when(follow.deadline, tz)));
+        if follow.failures > 0 {
+            let missed = follow.missed.as_deref().unwrap_or_default();
+            rows.push((
+                "failed",
+                format!(
+                    "its last {} in a row: {}",
+                    counted(follow.failures, "look"),
+                    plain(missed, LINE_CHARS)
+                ),
+            ));
+        }
+    } else {
+        if let Some(ended) = follow.ended {
+            rows.push(("ended", when(ended, tz)));
+        }
+        if let Some(note) = &follow.note {
+            rows.push(("note", plain(note, LINE_CHARS)));
+        }
+    }
+    for (name, value) in rows {
+        text.push_str(&format!("  {name:<10} {value}\n"));
+    }
+    text
+}
+
 /// What triage said, in a few words: `act review in github.com/x/y`, `fyi`, `not triaged`.
 fn verdict_words(request: &Request) -> String {
     let Some(triage) = &request.triage else {
@@ -379,8 +468,8 @@ where
     );
     if let Some(held) = &request.held {
         text.push_str(&format!(
-            "handed over to you {} by the follow of the handler {}: {}; triage it again to give \
-             it back to the handlers\n",
+            "handed over to you {} by the handler {}: {}; triage it again to give it back to the \
+             handlers\n",
             when(held.at, tz),
             plain(&held.handler, 60),
             plain(&held.why, LINE_CHARS)

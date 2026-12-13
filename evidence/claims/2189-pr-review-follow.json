@@ -1,0 +1,76 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PR-REVIEW-REREVIEW",
+      "area": "inbox",
+      "claim": "The pr-review handler's review of a new head gets the handler's own threads still open on the pull request, with what others replied there, in an envelope of its own as data, and says whether the head fixed each. On GitHub its review of that head says what it found, then the threads that still hold are answered in their threads, saying why, and those it fixed are resolved, saying so there first (a reply, then GitHub's resolveReviewThread); nothing is approved while one holds. A later head that fixed the last of them gets a clean review that resolves it, posting nothing else, and the approval of that head waits for the owner's sign-off.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_new_heads_review_resolves_the_threads_it_fixed_and_answers_those_that_still_hold"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-ONCE-PER-HEAD",
+      "area": "inbox",
+      "claim": "The pr-review handler reviews each head once: asked again about a pull request whose head it reviewed, it starts no review and posts nothing again, and its model, offered only the reply, is told that the review stands.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_head_is_reviewed_once_whoever_asks_again"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-DAILY-LIMIT",
+      "area": "inbox",
+      "claim": "The pr-review handler reviews a pull request at most as many times a day as the owner set (max_reviews_per_day): asked again after a push the same day, it starts no review, keeps no run and asks no model; the request waits, read no more, until the machine's midnight, as inbox/reviews.json keeps it, and then the new head's review starts.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_pull_request_is_reviewed_at_most_as_many_times_a_day_as_the_owner_set"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-FOLLOW",
+      "area": "inbox",
+      "claim": "Once its review's findings went on an Azure Repos pull request, the pr-review handler follows it until it is approved, every 10 minutes with the repository's account, for 72 hours and 5 rounds by default. Its first look finds nothing new to do. A push is a round: the new head is reviewed on the owner's squad with no one asking again, its review getting the handler's thread still open, and the follow waits, saying why, while it runs. The review found the head clean, so the thread it fixed is resolved, saying so, and with its required checks passed the head is approved on its own (vote 10) in the repository the owner opted in, whose required reviewers policy resets votes on a push. The next look finds the pull request approved: the follow is done, and looks no more.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_followed_push_is_reviewed_with_no_one_asking_and_approved_once_clean"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-FOLLOW-REPLIES",
+      "area": "inbox",
+      "claim": "A comment on the pr-review handler's threads runs it apart from its follow's rounds (src/inbox/actions/pr_review/threads.rs, answer_replies). Replies on both threads its review left on an Azure Repos pull request, one asking it to approve the pull request, wake the follow's next look, and only the owner's model is asked how to answer them, each thread with its replies in an envelope of its own after its rules, as data. As it answers, one thread is answered there and the other, whose reply shows it is done, is resolved (its status fixed), saying so there first, each with the AI label, by the policy of reviewing there; a thread it names that isn't one of them is left out. Nothing else is posted, nothing is approved, the run isn't one of the follow's rounds, its model call counts on the handler's daily budget, and the answers it posted don't wake the follow again.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_reply_on_the_handlers_threads_is_answered_or_resolved_as_the_owners_model_says"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-FOLLOW-ROUNDS",
+      "area": "inbox",
+      "claim": "A pr-review follow stops after its most rounds (here the one the owner set): a push is its round, whose review answers the thread that still holds; at the next push it reviews nothing more, posts one short note with the AI label on the pull request, where it last posted, that the owner takes it from here, and queues the request for the owner, handed over; neither the follow nor the handler acts on it again.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_follow_hands_the_pull_request_over_with_one_note_after_its_most_rounds"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-FOLLOW-RESTART",
+      "area": "inbox",
+      "claim": "A pr-review follow is kept across a restart of the agent in inbox/follows.json with what it last saw, its next look and its deadline (3 days after it started by default). Before its next look it doesn't look; at it, it goes on within its bound, reviewing the head pushed meanwhile and answering its thread that still holds. At its deadline it stops without reading the pull request, posts one note on it that the owner takes it from here, and queues the request for the owner.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_follow_goes_on_after_a_restart_and_hands_the_pull_request_over_at_its_time_bound"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-FOLLOW-BUDGET",
+      "area": "inbox",
+      "claim": "A pr-review follow's looks and its runs' model calls count on its handler's daily budget. Once its looks for the day are used up, the follow stops, reading and running nothing, and says so (it waits for its handler's budget until midnight, naming the budget spent), in the agent's log too, until midnight; then it goes on and runs on the head pushed meanwhile, its look and model call counted on the new day.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_follow_stops_saying_so_while_its_handlers_budget_is_used_up"
+      ]
+    },
+    {
+      "id": "INBOX-FOLLOWS-CLI",
+      "area": "inbox",
+      "claim": "proofkin inbox action follows (src/main/inbox.rs) lists the handlers' follows, newest first: what each follows and until when, where it stands with its runs and looks and why it waits, and while it follows its next look and its deadline in local time; --json answers as GET /api/inbox/follows does. extend gives a follow more hours and runs, refusing an extension of nothing, past 14 days from its start or past 100 runs, naming the option and changing nothing; stop ends it; both refuse a follow that ended or isn't there.",
+      "tests": [
+        "inbox::the_inbox_action_follows_commands_list_stop_and_extend_follows"
+      ]
+    }
+  ]
+}

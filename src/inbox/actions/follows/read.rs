@@ -5,14 +5,14 @@
 //! call on the handler's daily Work IQ budget and the stand-in's (see [`Meter`]).
 //!
 //! A look reads facts (see [`Seen`]): a pull request's state, head and base, whether it is a
-//! draft, approved or has changes requested, the reviews others submitted, whether it conflicts
-//! and how its head's checks went; an issue's state and why it closed; a work item's state and
-//! its category; whether the owner answered a mail thread and how many replies others wrote; in
-//! a Teams thread, how many replies people of the organization wrote, and whether the owner
-//! did. A fact its host can't tell now (GitHub computes whether a pull request conflicts on its
-//! own time) is left out, so the last one read stands. The messages that came new in a thread
-//! from people of the organization reach the model only as data, in envelopes, and are never
-//! kept (see [`News`]).
+//! draft, approved or has changes requested, the reviews others submitted, how many comments
+//! its threads have, whether it conflicts and how its head's checks went; an issue's state and
+//! why it closed; a work item's state and its category; whether the owner answered a mail
+//! thread and how many replies others wrote; in a Teams thread, how many replies people of the
+//! organization wrote, and whether the owner did. A fact its host can't tell now (GitHub
+//! computes whether a pull request conflicts on its own time) is left out, so the last one read
+//! stands. The messages that came new in a thread from people of the organization reach the
+//! model only as data, in envelopes, and are never kept (see [`News`]).
 //!
 //! A follow-through of the assigned-work handler (#2193) reads its issue's or work item's state
 //! and, once it found it, its plan's pull request (see [`through`]).
@@ -237,6 +237,8 @@ async fn github_pull(
         _ => None,
     };
     put(&mut facts, "conflict", conflict);
+    let comments = pull["review_comments"].as_u64().map(|n| n.to_string());
+    put(&mut facts, "comments", comments.as_deref());
     let endpoint = format!("repos/{slug}/pulls/{number}/reviews?per_page=100");
     let reviews = repository.github("GET", &endpoint, None).await?;
     let me = repository.login();
@@ -361,6 +363,31 @@ async fn azure_pull(
     put(&mut facts, "approved", yes(approved));
     put(&mut facts, "changes requested", yes(requested));
     put(&mut facts, "reviews", Some(others.to_string().as_str()));
+    let route = [("pullRequestId", number.to_string())];
+    let threads = repository
+        .invoke(&azure, "git", "pullRequestThreads", &route, "GET", None)
+        .await?;
+    // Others' comments only: the handlers' own would wake their follows again.
+    let theirs = |comment: &&Value| {
+        let by = comment["author"]["uniqueName"].as_str().unwrap_or_default();
+        let content = comment["content"].as_str().unwrap_or_default();
+        stand_in_label(content).is_none() && !me.is_some_and(|me| me.eq_ignore_ascii_case(by))
+    };
+    let comments = threads["value"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|thread| thread["isDeleted"].as_bool() != Some(true))
+        .flat_map(|thread| thread["comments"].as_array().into_iter().flatten())
+        .filter(|comment| {
+            comment["isDeleted"].as_bool() != Some(true)
+                && comment["commentType"]
+                    .as_str()
+                    .is_none_or(|kind| kind == "text")
+        })
+        .filter(theirs)
+        .count();
+    put(&mut facts, "comments", Some(comments.to_string().as_str()));
     Ok(facts)
 }
 

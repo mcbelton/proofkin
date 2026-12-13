@@ -6,7 +6,8 @@
 //! it at the end of its retention (see [`Request::needs_triage`]). Triage that says it needs
 //! action makes it wait for the owner ([`State::Waiting`]): nothing acts on it. The owner can
 //! ignore it, which a later item doesn't undo, or have it triaged again. A handler's follow that
-//! stops at its bounds hands its request over to the owner (see [`Held`]).
+//! stops at its bounds hands its request over to the owner, and so does a built-in handler that
+//! declines one, such as a pull request too big to review (see [`Held`]).
 //!
 //! An item is kept no longer than the retention period, counted from when the Inbox kept it;
 //! a request goes with its last item, and a grade at the end of its own retention (see
@@ -110,12 +111,13 @@ pub struct Place<'a> {
     pub at: u64,
 }
 
-/// A request a handler's follow handed over to the owner (see
-/// [`crate::inbox::actions::follows`]): it waits for them, and no handler runs on it again until
-/// they have it triaged again.
+/// A request a handler handed over to the owner (see [`crate::inbox::actions::follows`]), as its
+/// follow does at its bounds, or as a built-in handler does with one it declines to take, such
+/// as a pull request too big to review (see [`crate::inbox::actions::Declined`]): it waits for
+/// them, and no handler runs on it again until they have it triaged again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
-    /// The handler whose follow handed it over, by the kind it handles.
+    /// The handler that handed it over, by the kind it handles.
     pub handler: String,
     /// When, in seconds since the Unix epoch.
     pub at: u64,
@@ -140,7 +142,7 @@ pub struct Request {
     /// The owner's grades of its triage, oldest first, one for each revision graded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grades: Vec<Grade>,
-    /// Whether a handler's follow handed it over to the owner, who has it now (see [`Held`]).
+    /// Whether a handler handed it over to the owner, who has it now (see [`Held`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
 }
@@ -399,7 +401,7 @@ impl Requests {
         Ok(())
     }
 
-    /// The owner has request `id` triaged again, ignored or not: one a follow handed over to
+    /// The owner has request `id` triaged again, ignored or not: one a handler handed over to
     /// them goes back to the handlers (see [`Held`]).
     pub fn retriage(&mut self, id: &str) -> Result<()> {
         let request = self.get_mut(id)?;
@@ -409,9 +411,10 @@ impl Requests {
         Ok(())
     }
 
-    /// A follow of the handler of the kind `handler` hands request `id` over to the owner at
-    /// `at`, for `why`: it waits for them (unless they ignored it), and no handler runs on it
-    /// again until they have it triaged again.
+    /// The handler of the kind `handler` hands request `id` over to the owner at `at`, for
+    /// `why`, as its follow does at its bounds or its built-in does with a request it declines:
+    /// it waits for them (unless they ignored it), and no handler runs on it again until they
+    /// have it triaged again.
     pub fn hold(&mut self, id: &str, handler: &str, at: u64, why: &str) -> Result<()> {
         let request = self.get_mut(id)?;
         if request.state != State::Ignored {

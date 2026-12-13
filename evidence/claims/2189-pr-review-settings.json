@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-HANDLER-PRACTICE-OR-LIVE",
+      "area": "inbox",
+      "claim": "A handler practices or is live (#2189, src/inbox/actions/handlers.rs). In practice, every change it proposes is drafted for the owner to grade, whatever its policy: its reply at auto goes by the policy practice as a practice draft with its exact change, and nothing is posted; its description and the API's answer say it practices. Taken live, the same reply goes by its own policy, auto, and is posted at once.",
+      "tests": [
+        "lib::inbox::actions::acting::a_handler_in_practice_drafts_every_change_whatever_its_policy_until_it_is_live"
+      ]
+    },
+    {
+      "id": "INBOX-HANDLER-PLACES",
+      "area": "inbox",
+      "claim": "A handler takes requests only in the places the owner gives it (#2189, src/inbox/actions/rules.rs): the places given in any order are kept once each, in the Inbox's order, and said in words. Its run on a request asked in a Teams channel, a place it doesn't take, is refused before anything is read of the channel, with no Work IQ call and no model asked, saying where it takes requests and leaving the item out with why; asked in the owner's 1:1 chat, a place it takes, it runs and replies there. Every place given one by one is kept as everywhere the Inbox reads.",
+      "tests": [
+        "lib::inbox::actions::acting::a_handler_takes_requests_only_in_the_places_the_owner_gives_it"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-PRACTICE-AND-TONE",
+      "area": "inbox",
+      "claim": "A handler made from #2189's pull request reviews starts in practice, replying and reviewing on its own and approving at ask once it is live. In practice, a clean review's approval and the reply are each drafted for the owner to grade, by the policy practice, and nothing goes to GitHub or Teams; its reply's model is told so, and writes in the tone the owner set for the chat, the handler setting none. Taken live with the reply's tone set to brief, the next pull request's findings go on it on their own and the reply is posted in Teams, written in the handler's tone, not the chat's.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_new_pr_review_handler_practices_until_taken_live_and_replies_in_its_own_tone"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-SETTINGS-CLI",
+      "area": "inbox",
+      "claim": "proofkin inbox action add pr-review --builtin pr-review (src/main/inbox.rs) makes the handler in practice, replying and reviewing on its own and approving at ask once it is live, following its pull request every 10 minutes for 72 hours and 5 runs; --places names where it takes requests and --setting the built-in's own settings, which are kept in inbox/handlers.json and shown in words (size limit, reviews a day, tone). set --mode live takes it live, --setting changes only the settings it names and NAME= puts one back at its default, and --places everywhere takes requests everywhere again. A setting out of bounds or of the wrong shape, a place Proofkin doesn't know and a mode that isn't one are refused, naming the option, and change nothing.",
+      "tests": [
+        "inbox::the_inbox_action_commands_set_a_handlers_mode_places_and_built_in_settings"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-SETTINGS-API",
+      "area": "inbox",
+      "claim": "#2189's settings through the web UI's API (src/ui/inbox.rs): GET /api/inbox/actions gives what a pr-review handler starts with (in practice; reply and review at auto and approve at ask; its follow) with its own settings' defaults, and the places a handler may take requests in. POST adds the handler from its built-in with where it takes requests and some of its settings; PUT changes only the settings it gives, null putting one back at its default; taken live, approving on its own in a connected repository, with its follow changed, it answers the notice that the owner's organization may require a human reviewer. A wrong mode, place list or setting is refused with 400 naming its field and leaves inbox/handlers.json as it was. All of it is kept across a restart of the agent and enforced as kept (approving at auto in the repository opted in). Its follow of a pull request lists with where it stands, its next look and its deadline; POST /api/inbox/follows/{id}/extend moves its deadline and runs, so it isn't due at its old deadline but is at its new one, and POST .../stop stops it, saying stopped by you, after which it looks no more.",
+      "tests": [
+        "inbox::the_pr_review_handlers_settings_and_follows_are_changed_through_the_api"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-SETTINGS-UI",
+      "area": "inbox",
+      "claim": "The handler form under Settings › Inbox › Inbox actions (#2189, ui/inbox.js and ui/index.html) sets where a handler takes requests (a box for each place the agent lists, all ticked for everywhere, sent as null; none ticked is said inline, sending nothing) and whether it practices or is live, and each card says both, with a Practice badge. Start from pr-review fills the form with what a handler made from it starts with (practice, reply and review at auto, approve at ask, its follow) and shows its Pull request reviews section with its own settings at their defaults: the most lines and files, reviews a day, the reply's tone and the squad. It sends each number at its default and an empty tone or squad as null, says a missing number inline sending nothing, and shows the agent's refusal under the section keeping what was typed; Change… shows them over their defaults, and the card lists them in the agent's words. Each handler's card lists what it follows now (not what ended, nor another handler's follows) with where it stands, its runs and looks, its next look and its deadline: Extend… sends more hours, says Extending… and shows the new deadline; Stop asks first, shows a refusal in the agent's words, says Stopping…, then drops it from the card and moves focus to the handler.",
+      "tests": [
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows"
+      ]
+    }
+  ]
+}
