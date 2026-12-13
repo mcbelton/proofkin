@@ -7,12 +7,16 @@
 //! - the review is posted with no threads and asks for no changes ([`reviewed`]);
 //! - after a review with threads, the step's next review round ends: it has addressed them
 //!   ([`step_changed`]);
-//! - the owner rejects the review ([`rejected`]), or deletes the session ([`session_deleted`]).
+//! - the owner rejects the review ([`rejected`]), or deletes the session ([`session_deleted`]);
+//! - before its review is posted, a turn of the session's ends with the review neither posted
+//!   nor asked for ([`turn_ended`]), or the session is archived ([`archived`]): no review comes
+//!   for it then, so a hold never outlasts the review it was taken for.
 //!
 //! A request for changes with no thread gets no review round (rounds act on threads): its hold
 //! stays until a person releases it, or a later review finds nothing. Only the hold the lead
 //! took is released: one that someone took after it was released stays. A hold whose step
-//! ended is forgotten.
+//! ended is forgotten. The audit says who held and released each, and from where: the lead
+//! tools, the owner's web UI, or what released it on its own (see [`Cause`]).
 //!
 //! `review_pull_request` reads its pull request's state when it runs (see [`closed`]): when the
 //! pull request merged or closed meanwhile, nothing is posted, and the owner is offered to file
@@ -76,6 +80,9 @@ struct Held {
     /// hold is released.
     by: String,
     at: u64,
+    /// Its review was posted: what that left to address holds it now, not a turn's end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reviewed: bool,
     /// Its review was posted with threads: the step's next review round releases it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     for_round: bool,
@@ -85,6 +92,67 @@ impl Held {
     /// Whether it is session `session`'s hold of pull request `number` of `repo`.
     fn of(&self, session: &str, repo: &str, number: u64) -> bool {
         self.session == session && self.number == number && self.repo.eq_ignore_ascii_case(repo)
+    }
+
+    /// Whether request `approval` of its session's is for a review of its pull request (whose
+    /// repository is the session's folder's when it names none).
+    fn reviewed_by(&self, approval: &Approval) -> bool {
+        let args = &approval.arguments;
+        let (Ok(number), Ok(repo)) = (number_arg(args), repo_arg(args)) else {
+            return false;
+        };
+        approval.tool == "review_pull_request"
+            && self.number == number
+            && repo.is_none_or(|repo| self.repo.eq_ignore_ascii_case(repo))
+    }
+}
+
+/// What released a lead's merge hold, as its audit record and the activity say who released
+/// it and from where (#2339).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// Its review, posted with nothing left to address.
+    Reviewed,
+    /// Its review found the pull request merged or closed.
+    Closed,
+    /// The end of the step's review round, which addressed the review's threads.
+    Round,
+    /// A turn of the session's ended with the review neither posted nor asked for.
+    TurnEnded,
+    /// The session was archived before the review was posted.
+    Archived,
+    /// The owner rejected the review.
+    Rejected,
+    /// The owner deleted the session.
+    Deleted,
+}
+
+impl Cause {
+    /// Who released `held`, and from where: the lead tools for what the lead did, the web UI
+    /// for what the owner did there, and no place for what released it on its own.
+    fn said(self, held: &Held) -> (String, Option<MergeHoldFrom>) {
+        let lead = &held.by;
+        match self {
+            Self::Reviewed => (lead.clone(), Some(MergeHoldFrom::Lead)),
+            Self::Closed => (
+                format!("{lead} (its pull request closed before the review)"),
+                Some(MergeHoldFrom::Lead),
+            ),
+            Self::Round => (
+                format!("{lead} (step {}'s review round ended)", held.step),
+                None,
+            ),
+            Self::TurnEnded => (format!("{lead} (its turn ended without the review)"), None),
+            Self::Archived => (
+                format!("{lead} (its session was archived without the review)"),
+                None,
+            ),
+            Self::Rejected => (
+                format!("you (rejecting {lead}'s review)"),
+                Some(MergeHoldFrom::WebUi),
+            ),
+            Self::Deleted => (format!("you (deleting {lead})"), Some(MergeHoldFrom::WebUi)),
+        }
     }
 }
 
@@ -251,8 +319,8 @@ pub(super) async fn carry_out(
         Err(e) => return (None, Err(e)),
     };
     let by = origin.by();
-    let held =
-        crate::ui::plan_controls::hold_merge(s, plan, &step, false, &by, MergeHoldFrom::WebUi);
+    let lead = MergeHoldFrom::Lead;
+    let held = crate::ui::plan_controls::hold_merge(s, plan, &step, false, &by, lead);
     let message = match held {
         Ok(message) => message,
         Err(refused) => return (Some(plan), Err(upkeep::refusal(refused))),
@@ -267,6 +335,7 @@ pub(super) async fn carry_out(
         step: step.clone(),
         by: by.clone(),
         at,
+        reviewed: false,
         for_round: false,
     };
     let noted = change(&s.info.profile, |holds| {
@@ -276,8 +345,7 @@ pub(super) async fn carry_out(
     });
     if let Err(e) = noted {
         // Nothing would release a hold that isn't kept.
-        let undone =
-            crate::ui::plan_controls::hold_merge(s, plan, &step, true, &by, MergeHoldFrom::WebUi);
+        let undone = crate::ui::plan_controls::hold_merge(s, plan, &step, true, &by, lead);
         let then = match undone {
             Ok(_) => "so it was released",
             Err(_) => "and releasing it failed too: release it on its step's card",
@@ -314,14 +382,14 @@ fn ours(s: &Shared, held: &Held) -> Option<u64> {
     (pause.by == held.by && pause.at == held.at).then_some(*plan)
 }
 
-/// Releases `held` as Release hold does, in the name of the session that took it, if its plan
-/// still holds it so: whether it did. One whose step ended has nothing to release.
-fn release(s: &Shared, held: &Held) -> bool {
+/// Releases `held` as Release hold does, as `cause` released it (see [`Cause::said`]), if its
+/// plan still holds it so: whether it did. One whose step ended has nothing to release.
+fn release(s: &Shared, held: &Held, cause: Cause) -> bool {
     let Some(plan) = ours(s, held) else {
         return false;
     };
-    let from = MergeHoldFrom::WebUi;
-    crate::ui::plan_controls::hold_merge(s, plan, &held.step, true, &held.by, from).is_ok()
+    let (by, from) = cause.said(held);
+    crate::ui::plan_controls::hold_merge_from(s, plan, &held.step, true, &by, from).is_ok()
 }
 
 /// What a posted review leaves to address before its merge may go on.
@@ -375,7 +443,10 @@ pub(super) fn reviewed(
     }
     if findings == Findings::Nothing {
         let taken = take(s, mine);
-        let released = taken.iter().filter(|held| release(s, held)).count();
+        let released = taken
+            .iter()
+            .filter(|held| release(s, held, Cause::Reviewed))
+            .count();
         return (released > 0).then_some(Reviewed::Released);
     }
     let left = change(&s.info.profile, |holds| {
@@ -383,6 +454,7 @@ pub(super) fn reviewed(
         holds.retain(|h| !mine(h) || ours(s, h).is_some());
         let mut step = None;
         for held in holds.iter_mut().filter(|h| mine(h)) {
+            held.reviewed = true;
             held.for_round = findings == Findings::Threads;
             step = Some(held.step.clone());
         }
@@ -403,23 +475,52 @@ pub(super) fn rejected(s: &Shared, origin: &Origin, approval: &Approval) -> Opti
     if approval.tool != "review_pull_request" {
         return None;
     }
-    let number = number_arg(&approval.arguments).ok()?;
-    let repo = repo_arg(&approval.arguments).ok()?.map(str::to_owned);
     let taken = take(s, |h| {
-        h.session == origin.session
-            && h.number == number
-            && repo
-                .as_deref()
-                .is_none_or(|repo| h.repo.eq_ignore_ascii_case(repo))
+        h.session == origin.session && h.reviewed_by(approval)
     });
-    let released = taken.iter().filter(|held| release(s, held)).count();
+    let released = taken
+        .iter()
+        .filter(|held| release(s, held, Cause::Rejected))
+        .count();
     (released > 0).then_some(" The merge hold you took for it is released.")
 }
 
 /// Session `id` was deleted: the merge holds it took are released.
 pub(super) fn session_deleted(s: &Shared, id: &str) {
     for held in take(s, |h| h.session == id) {
-        release(s, &held);
+        release(s, &held, Cause::Deleted);
+    }
+}
+
+/// A turn of session `session` ended, however it ended (answered, failed, ran out of time or
+/// was cancelled), or the turn the owner's answer was to start didn't: the holds it took for a
+/// review that it neither posted nor asks the owner to approve now are released, since no
+/// review comes for them (a hold the owner approves starts the turn that reviews). A hold its
+/// review was posted for stays for what that left to address (see [`reviewed`]).
+pub(super) fn turn_ended(s: &Shared, session: &Session) {
+    // Another turn of the session's runs now: its own end sees to the holds.
+    if s.develop
+        .turns()
+        .get(&session.id)
+        .is_some_and(|turn| !turn.finishing)
+    {
+        return;
+    }
+    let asked = session.waiting();
+    let stale = |h: &Held| {
+        h.session == session.id && !h.reviewed && !asked.is_some_and(|a| h.reviewed_by(a))
+    };
+    for held in take(s, stale) {
+        release(s, &held, Cause::TurnEnded);
+    }
+}
+
+/// Session `id` was archived: the holds it took for a review that wasn't posted are released,
+/// as no turn of its reviews while it is archived. A hold its review was posted for stays for
+/// what that left to address (see [`reviewed`]).
+pub(super) fn archived(s: &Shared, id: &str) {
+    for held in take(s, |h| h.session == id && !h.reviewed) {
+        release(s, &held, Cause::Archived);
     }
 }
 
@@ -441,7 +542,7 @@ pub(super) fn step_changed(s: &Shared, run: &str, step: &str, state: &StepState)
     });
     if round_ended {
         for held in &taken {
-            release(s, held);
+            release(s, held, Cause::Round);
         }
     }
 }
@@ -510,7 +611,7 @@ pub(super) async fn closed(
         return Ok(None);
     }
     for held in take(s, |h| h.of(&origin.session, &pull.repo, pull.number)) {
-        release(s, &held);
+        release(s, &held, Cause::Closed);
     }
     Ok(Some(Closed {
         pull,
@@ -616,10 +717,14 @@ pub(super) fn tool() -> Value {
                         addressed them. Put each finding in a line comment: no round addresses \
                         a request for changes with none, so its hold stays until the owner \
                         releases it, or your next review finds nothing. The owner rejecting \
-                        the review, or deleting this session, releases it too. A pull request \
-                        no running step merges, or one held already, is refused: review it as \
-                        it is. It is a change: unless this session lets you act on your own, it \
-                        asks the owner first and ends your turn.",
+                        the review, or deleting this session, releases it too. Post the review, \
+                        or ask the owner to approve it, before your turn ends (while the session \
+                        asks first, the turn the owner's approval of the hold starts): a turn \
+                        that ends with neither releases the hold, as does archiving this \
+                        session, so hold it again to review it later. A pull request no running \
+                        step merges, or one held already, is refused: review it as it is. It is \
+                        a change: unless this session lets you act on your own, it asks the \
+                        owner first and ends your turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -641,8 +746,10 @@ pub(super) fn tool() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::kept::ArchiveBody;
     use super::super::tests::{
-        Fixture, approve_asked, fixture, plan_running_here, save_asked, tools_of, use_tool,
+        Fixture, approve_asked, fixture, plan_running_here, request_of, save_asked, tools_of,
+        use_tool,
     };
     use super::*;
     use crate::audit::AuditRecord;
@@ -730,6 +837,22 @@ mod tests {
         }
     }
 
+    /// Saves the request for approval `tools`' turn made (to hold a merge), and approves it as
+    /// the owner does: the turn that starts asks the owner to approve `review`, which keeps the
+    /// merge held while they read it. What came of the approval, and the review's request.
+    async fn approve_then_review(
+        f: &Fixture,
+        tools: &ToolSession,
+        review: Value,
+    ) -> (Value, String) {
+        let (request, messages) = save_asked(f, tools);
+        f.script(vec![vec![("review_pull_request", review)]]);
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert!(reply.get("next_turn").is_none(), "{reply}");
+        let session = f.messages(&tools.session, messages + 2).await;
+        (reply, request_of(&session))
+    }
+
     /// HOLD-1 (#2339): in a session that asks first, the lead's hold of a pull request a plan's
     /// step will merge asks the owner first, and nothing is held until they approve; then the
     /// step's merge is held in the session's name, as Hold merge holds it, in the activity and
@@ -778,14 +901,19 @@ mod tests {
             "nothing is held before the owner approves"
         );
         assert!(kept(&f).is_empty());
-        let reply = approve_asked(&f, &asking).await;
+        let review = json!({ "number": 12, "body": "Checked it: no finding." });
+        let (reply, _) = approve_then_review(&f, &asking, review).await;
         assert_eq!(
             reply["outcome"],
             "I approved your request to hold the merge of pull request #12 for the review: held \
              the merge of pull request acme/app#12 (step ship of plan 5) for the review."
         );
         assert_eq!(reply["result"]["url"], twelve().url);
-        assert_eq!(pauses.merge_hold("ship").unwrap().by, lead);
+        assert_eq!(
+            pauses.merge_hold("ship").unwrap().by,
+            lead,
+            "held while the owner reads the review it was taken for"
+        );
         let held = kept(&f);
         assert_eq!(held.len(), 1, "{held:?}");
         assert_eq!(
@@ -796,7 +924,7 @@ mod tests {
             ),
             (id.as_str(), "run-5", "ship")
         );
-        assert!(!held[0].for_round);
+        assert!(!held[0].reviewed && !held[0].for_round);
         assert_eq!(
             f.feed(),
             [format!(
@@ -807,7 +935,7 @@ mod tests {
         assert_eq!(
             audited_holds(&f),
             [format!(
-                "Merge held by {lead} from the web UI: step ship of run run-5 ({})",
+                "Merge held by {lead} from the lead tools: step ship of run run-5 ({})",
                 twelve().url
             )]
         );
@@ -864,7 +992,7 @@ mod tests {
     /// HOLD-1 (#2339): asked to review an open pull request a plan's step will merge, the lead
     /// holds its merge first (the owner approving each change), and the review posted with no
     /// threads releases the hold: the boss may merge it. The audit says who held and released
-    /// it.
+    /// it, and from where: the lead tools.
     #[tokio::test]
     async fn the_hold_is_released_once_a_review_with_no_threads_is_posted() {
         let f = fixture(false).await;
@@ -874,28 +1002,24 @@ mod tests {
         let holding = tools_of(&f, &id, Mode::AskFirst);
         let (failed, said) = use_tool(&f, &holding, TOOL, json!({ "number": 12 })).await;
         assert!(!failed, "{said}");
-        approve_asked(&f, &holding).await;
-        assert!(pauses.merge_hold("ship").is_some());
-
-        let reviewing = tools_of(&f, &id, Mode::AskFirst);
         let review = json!({
             "number": 12,
             "body": "Checked correctness, security, tests and docs: no finding.",
         });
-        let (failed, said) = use_tool(&f, &reviewing, "review_pull_request", review).await;
-        assert!(!failed, "{said}");
-        assert!(
-            said.starts_with(
-                "The owner is asked to approve this: post a review comment on pull request #12 \
-                 with 0 line comments."
-            ),
-            "{said}"
+        let (_, request) = approve_then_review(&f, &holding, review).await;
+        let Json(session) = get(State(f.shared()), Path(id.clone())).await.unwrap();
+        assert_eq!(
+            session["waiting"]["summary"],
+            "post a review comment on pull request #12 with 0 line comments"
         );
         assert!(
             pauses.merge_hold("ship").is_some(),
             "held while the owner reads the review"
         );
-        let reply = approve_asked(&f, &reviewing).await;
+        let messages = session["messages"].as_array().unwrap().len();
+        f.script(vec![vec![]]);
+        let reply = f.answer(&request, true, None).await.unwrap();
+        f.messages(&id, messages + 2).await;
         assert_eq!(
             reply["outcome"],
             "I approved your request to post a review comment on pull request #12 with 0 line \
@@ -910,9 +1034,11 @@ mod tests {
         assert_eq!(
             audited_holds(&f),
             [
-                format!("Merge held by {lead} from the web UI: step ship of run run-5 ({pull})"),
                 format!(
-                    "Merge hold released by {lead} from the web UI: step ship of run run-5 \
+                    "Merge held by {lead} from the lead tools: step ship of run run-5 ({pull})"
+                ),
+                format!(
+                    "Merge hold released by {lead} from the lead tools: step ship of run run-5 \
                      ({pull})"
                 ),
             ]
@@ -922,15 +1048,16 @@ mod tests {
 
     /// HOLD-1 (#2339): a review posted with threads keeps the merge held for the step's review
     /// round, which addresses them: the end of a CI round leaves it held, the end of the review
-    /// round releases it. A request for changes without threads, which no review round
-    /// addresses, keeps it past the review round, until a later review finds nothing; once the
-    /// step has ended its hold is forgotten.
+    /// round releases it, as the audit says. A request for changes without threads, which no
+    /// review round addresses, keeps it past the review round, until a later review finds
+    /// nothing; once the step has ended its hold is forgotten.
     #[tokio::test]
     async fn the_hold_is_kept_after_a_review_with_threads_until_the_steps_review_round() {
         let f = fixture(false).await;
         let s = f.shared();
         let pauses = merging_twelve(&f);
         let id = f.session_in(Mode::OnItsOwn).await;
+        let lead = lead_of(&f, &id);
         let tools = tools_of(&f, &id, Mode::OnItsOwn);
         let hold = json!({ "number": 12 });
         let (failed, said) = use_tool(&f, &tools, TOOL, hold.clone()).await;
@@ -958,7 +1085,7 @@ mod tests {
             pauses.merge_hold("ship").is_some(),
             "kept for the review round"
         );
-        assert!(kept(&f)[0].for_round);
+        assert!(kept(&f)[0].reviewed && kept(&f)[0].for_round);
 
         let ci = PullRound::ci(vec!["test".to_owned()], true);
         follow::step_changed(&s, "run-5", 5, "ship", &round_ended(ci));
@@ -978,6 +1105,14 @@ mod tests {
             "the review round released it"
         );
         assert!(kept(&f).is_empty());
+        assert_eq!(
+            audited_holds(&f).last().unwrap(),
+            &format!(
+                "Merge hold released by {lead} (step ship's review round ended): step ship of \
+                 run run-5 ({})",
+                twelve().url
+            )
+        );
 
         let (failed, said) = use_tool(&f, &tools, TOOL, hold.clone()).await;
         assert!(!failed, "{said}");
@@ -996,7 +1131,7 @@ mod tests {
             ),
             "{said}"
         );
-        assert!(!kept(&f)[0].for_round);
+        assert!(kept(&f)[0].reviewed && !kept(&f)[0].for_round);
         follow::step_changed(
             &s,
             "run-5",
@@ -1029,13 +1164,15 @@ mod tests {
     }
 
     /// HOLD-1 (#2339): the hold is released when the owner rejects the review it was taken
-    /// for, and when the session is deleted. Only the lead's own hold is: one the owner took
-    /// after releasing it stays, whatever the review.
+    /// for, and when the session is deleted, as the audit says: by the owner, from the web UI.
+    /// Only the lead's own hold is: one the owner took after releasing it stays, whatever the
+    /// review.
     #[tokio::test]
     async fn the_hold_is_released_when_the_review_is_rejected_or_the_session_deleted() {
         let f = fixture(false).await;
         let pauses = merging_twelve(&f);
         let id = f.session().await;
+        let lead = lead_of(&f, &id);
         let holding = tools_of(&f, &id, Mode::OnItsOwn);
         let hold = json!({ "number": 12 });
         let (failed, said) = use_tool(&f, &holding, TOOL, hold.clone()).await;
@@ -1093,6 +1230,173 @@ mod tests {
             "deleting the session released it"
         );
         assert!(kept(&f).is_empty());
+        let held = format!(
+            "Merge held by {lead} from the lead tools: step ship of run run-5 ({})",
+            twelve().url
+        );
+        assert_eq!(
+            audited_holds(&f),
+            [
+                held.clone(),
+                format!(
+                    "Merge hold released by you (rejecting {lead}'s review) from the web UI: \
+                     step ship of run run-5 ({})",
+                    twelve().url
+                ),
+                held.clone(),
+                held,
+                format!(
+                    "Merge hold released by you (deleting {lead}) from the web UI: step ship of \
+                     run run-5 ({})",
+                    twelve().url
+                ),
+            ]
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// HOLD-3 (#2339): a hold never outlasts the review it was taken for. A turn of the lead's
+    /// that ends with the review neither posted nor asked for releases it, as the audit says:
+    /// one that holds the merge on its own and answers without reviewing, in a session that
+    /// asks first the turn the owner's approval of the hold starts, and a turn the owner
+    /// cancels. So does archiving the session before the review. A hold whose review was posted
+    /// stays past its turn's end and the session's archiving, for what the review left to
+    /// address.
+    #[tokio::test]
+    async fn a_hold_is_released_when_its_turn_ends_or_its_session_is_archived_without_the_review() {
+        let f = fixture(false).await;
+        let s = f.shared();
+        let pauses = merging_twelve(&f);
+        let url = twelve().url;
+        let held = |by: &str| {
+            format!("Merge held by {by} from the lead tools: step ship of run run-5 ({url})")
+        };
+        let released = |by: &str, why: &str| {
+            format!("Merge hold released by {by} ({why}): step ship of run run-5 ({url})")
+        };
+        let archive = |id: &str| {
+            set_archived(
+                State(f.shared()),
+                Path(id.to_owned()),
+                Json(ArchiveBody { archived: true }),
+            )
+        };
+
+        // On its own, a turn holds the merge, then answers without reviewing.
+        let own = f.session_in(Mode::OnItsOwn).await;
+        f.script(vec![vec![(TOOL, json!({ "number": 12 }))]]);
+        let _ = f.ask(&own, "Review pull request #12").await.unwrap();
+        let session = f.messages(&own, 2).await;
+        assert_eq!(
+            session["messages"][1]["tools"][0]["error"], false,
+            "{session}"
+        );
+        let lead = lead_of(&f, &own);
+        assert!(
+            pauses.merge_hold("ship").is_none(),
+            "its turn ended without the review"
+        );
+        assert!(kept(&f).is_empty());
+        let turn_ended = "its turn ended without the review";
+        assert_eq!(
+            audited_holds(&f),
+            [held(&lead), released(&lead, turn_ended)]
+        );
+
+        // Asking first, the turn the owner's approval of the hold starts answers without asking
+        // for the review.
+        let asking = f.session().await;
+        let other = lead_of(&f, &asking);
+        let tools = tools_of(&f, &asking, Mode::AskFirst);
+        let (failed, said) = use_tool(&f, &tools, TOOL, json!({ "number": 12 })).await;
+        assert!(!failed, "{said}");
+        approve_asked(&f, &tools).await;
+        assert!(
+            pauses.merge_hold("ship").is_none(),
+            "the turn the approval started didn't review it"
+        );
+        assert!(kept(&f).is_empty());
+        assert_eq!(
+            audited_holds(&f)[2..],
+            [held(&other), released(&other, turn_ended)]
+        );
+
+        // A turn that posts its review with threads leaves the hold for the step's review round,
+        // past the turn's end and the session's archiving.
+        let review = json!({
+            "number": 12,
+            "body": "One finding.",
+            "comments": [{ "path": "src/lib.rs", "line": 40, "body": "Return the error." }],
+        });
+        f.script(vec![vec![
+            (TOOL, json!({ "number": 12 })),
+            ("review_pull_request", review),
+        ]]);
+        let _ = f.ask(&own, "Review it again").await.unwrap();
+        f.messages(&own, 4).await;
+        assert_eq!(f.github.reviews.lock().unwrap().len(), 1);
+        assert!(
+            pauses.merge_hold("ship").is_some(),
+            "kept for the review round"
+        );
+        let Json(archived) = archive(&own).await.unwrap();
+        assert!(archived["archived_ms"].is_u64(), "{archived}");
+        assert!(
+            pauses.merge_hold("ship").is_some(),
+            "kept for the review round, though the session is archived"
+        );
+        follow::step_changed(
+            &s,
+            "run-5",
+            5,
+            "ship",
+            &round_ended(PullRound::review(true)),
+        );
+        assert!(pauses.merge_hold("ship").is_none());
+
+        // A session archived before its review: its hold is released.
+        let third = lead_of(&f, &asking);
+        let holding = tools_of(&f, &asking, Mode::OnItsOwn);
+        let (failed, said) = use_tool(&f, &holding, TOOL, json!({ "number": 12 })).await;
+        assert!(!failed, "{said}");
+        assert!(pauses.merge_hold("ship").is_some());
+        let Json(archived) = archive(&asking).await.unwrap();
+        assert!(archived["archived_ms"].is_u64(), "{archived}");
+        assert!(
+            pauses.merge_hold("ship").is_none(),
+            "archived before its review"
+        );
+        assert!(kept(&f).is_empty());
+        assert_eq!(
+            audited_holds(&f)[4..],
+            [
+                held(&lead),
+                released(&lead, "step ship's review round ended"),
+                held(&third),
+                released(&third, "its session was archived without the review"),
+            ]
+        );
+
+        // A turn the owner cancels before the review.
+        let stopped = f.session_in(Mode::OnItsOwn).await;
+        let fourth = lead_of(&f, &stopped);
+        let holding = tools_of(&f, &stopped, Mode::OnItsOwn);
+        let (failed, said) = use_tool(&f, &holding, TOOL, json!({ "number": 12 })).await;
+        assert!(!failed, "{said}");
+        f.lead.hang.store(true, Ordering::SeqCst);
+        let _ = f.ask(&stopped, "Take your time").await.unwrap();
+        let Json(ended) = cancel(State(f.shared()), Path(stopped.clone()))
+            .await
+            .unwrap();
+        assert_eq!(ended["messages"][1]["ended"], "cancelled", "{ended}");
+        assert!(
+            pauses.merge_hold("ship").is_none(),
+            "the cancelled turn didn't review it"
+        );
+        assert_eq!(
+            audited_holds(&f)[8..],
+            [held(&fourth), released(&fourth, turn_ended)]
+        );
         f.agent.shutdown().await;
     }
 
@@ -1195,6 +1499,7 @@ mod tests {
         let f = fixture(false).await;
         let pauses = merging_twelve(&f);
         let id = f.session().await;
+        let lead = lead_of(&f, &id);
         let holding = tools_of(&f, &id, Mode::OnItsOwn);
         let (failed, said) = use_tool(&f, &holding, TOOL, json!({ "number": 12 })).await;
         assert!(!failed, "{said}");
@@ -1226,6 +1531,14 @@ mod tests {
             "nothing is left to merge"
         );
         assert!(kept(&f).is_empty());
+        assert_eq!(
+            audited_holds(&f).last().unwrap(),
+            &format!(
+                "Merge hold released by {lead} (its pull request closed before the review) from \
+                 the lead tools: step ship of run run-5 ({})",
+                twelve().url
+            )
+        );
 
         let session = f.messages(&id, messages + 2).await;
         assert_eq!(

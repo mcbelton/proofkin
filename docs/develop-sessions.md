@@ -106,9 +106,10 @@ isn't known).
 
 Under each of the lead's answers, the lead tool calls its turn made are listed, folded, in the
 order its model made them, each with its arguments and what it returned (cut to 4,000
-characters). Every call is listed, up to 40 a turn (issue
-[#2326](https://github.com/mcbelton/proofkin/issues/2326)), including those that didn't
-answer, which are marked **failed**, with why:
+characters). Every call that ran is listed (a turn runs at most 40), and up to 10 a turn that
+were refused before they ran (issue
+[#2326](https://github.com/mcbelton/proofkin/issues/2326)), so refused calls never push one
+that ran off the list. Those that didn't answer are marked **failed**, with why:
 
 - **Its tool failed**, or refused what it was asked: its error, as the lead was told.
 - **It was refused before it ran**: a tool the lead tools don't have, or a call past the
@@ -159,8 +160,11 @@ So the draft runs in the background, and the lead doesn't wait for it:
   - **Plan drafted**: how many tries it took (the model writes the plan again while its
     check finds errors, at most 3 tries), what the check found (each error, warning and
     note, with its step) and the plan whole, with its lines. A plan whose last try still has
-    errors comes back with them. The text is kept up to 30,000 characters, where other
-    events are cut at 1,000.
+    errors comes back with them. The plan comes whole up to 64,000 characters, with as many
+    of the check's problems as fit beside it (the rest are left out, saying how many:
+    `check_plan` lists them all), where other events are cut at 1,000. A longer plan isn't
+    given at all, so the lead never gets one cut short, which could still run as a shorter
+    plan: it is told how long the plan is, and drafts it again with fewer or shorter steps.
   - **Plan not drafted**: why, with secrets redacted ("the model didn't answer: …").
 
   The lead then asks you to run the plan (`run_plan`: an approval card with the plan and its
@@ -177,9 +181,10 @@ So the draft runs in the background, and the lead doesn't wait for it:
 - **Restarts and deletion.** A session isn't archived while its lead drafts a plan, and the
   draft holds the agent busy, as the Plan box's does, so a restart you ask for waits for
   it. If the agent stops anyway, the session keeps the draft, and once the agent is back the
-  lead wakes with **Plan not drafted**: "the agent stopped while it was being drafted". A
-  draft that ends while its session is deleted is told when you undo the deletion: "it
-  ended while this session was deleted, so how it went wasn't kept".
+  lead wakes with **Plan not drafted**: "the agent stopped while it was being drafted".
+  Deleting the session stops its drafts, so they keep neither the model nor the agent busy;
+  if you undo the deletion, the lead wakes with **Plan not drafted**: "this session was
+  deleted while it was being drafted, which stopped the draft".
 - **On a peer.** When the lead's turn runs on a peer, the draft still runs on this agent, as
   the Plan box's does, but the drafter reads none of your decisions: the plan goes back to
   the peer's model.
@@ -202,8 +207,14 @@ it reviews, and a review that comes too late isn't posted:
     it is held at once.
   - The hold is in the lead session's name: the step's card says **Merge held**, held by
     `lead session "…"`, with **Release hold…**, the **Merging** card in Settings lists it,
-    and the activity and the audit say who held it and released it (`Merge held by lead
-    session "…" from the web UI: step ship of run …`).
+    and the activity and the audit say who held it and released it, and from where (`Merge
+    held by lead session "…" from the lead tools: step ship of run …`). A release names what
+    released it: the lead's review (`… by lead session "…" from the lead tools`, or `… by
+    lead session "…" (its pull request closed before the review) from the lead tools`), you
+    (`… by you (rejecting lead session "…"'s review) from the web UI`, `… by you (deleting
+    lead session "…") from the web UI`), or what released it on its own, from no place (`…
+    by lead session "…" (step ship's review round ended)`, `(its turn ended without the
+    review)` or `(its session was archived without the review)`).
   - A pull request that no running plan merges, one that merged or closed, and one held
     already are refused at once, without asking you: the lead reviews it as it is, and a hold
     someone else took stays theirs.
@@ -225,6 +236,13 @@ it reviews, and a review that comes too late isn't posted:
   closing before the review is posted (see below). A hold whose step ends is forgotten. Only
   the lead's own hold is released: if you release it and hold the merge yourself, yours
   stays. The holds are kept in the profile's `develop/holds.json`, so a restart keeps them.
+- **The hold never outlasts its review.** A hold waits for its review only while one may
+  come. When a turn of the lead's ends (it answered, failed, ran out of time, or you
+  cancelled it) with the review neither posted nor asked for, the hold is released: the
+  lead holds and reviews in the same turn, or, while the session asks first, reviews in the
+  turn your approval of the hold starts (if that turn can't start, the hold is released at
+  once). So is the hold of a session archived before its review. A hold whose review was
+  posted stays for what the review left to address, as above.
 - **The review reads the pull request's state when it runs.** `review_pull_request` asks
   GitHub how the pull request is when the lead calls it, even in a session that acts on its
   own, and again when you approve it. If it merged, or closed without merging, meanwhile:

@@ -67,8 +67,15 @@ pub const MAX_MESSAGE_CHARS: usize = 20_000;
 pub const MAX_ANSWER_CHARS: usize = 40_000;
 /// How much of a tool's result a session keeps with the answer, in characters.
 pub const MAX_TOOL_RESULT: usize = 4_000;
-/// The most tool calls a session keeps with one answer.
+/// The most tool calls a turn may be set to make (see [`Settings::tool_calls`]).
 pub const MAX_TOOL_CALLS: usize = 40;
+/// The most calls a turn lists that were refused before they ran (a tool the lead tools don't
+/// have, or a call past the calls a turn may make), besides every call it ran: a model that
+/// keeps calling fills no more of the list.
+pub const MAX_REFUSED_CALLS: usize = 10;
+/// The most tool calls a session keeps with one answer: every call a turn may run, and up to
+/// [`MAX_REFUSED_CALLS`] refused ones.
+pub const MAX_LISTED_CALLS: usize = MAX_TOOL_CALLS + MAX_REFUSED_CALLS;
 /// How much of the conversation so far a turn's model reads, in characters: the oldest
 /// messages are left out first.
 pub const CONVERSATION_CHARS: usize = 60_000;
@@ -84,9 +91,14 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const MAX_PENDING: usize = 50;
 /// How much of one event a session keeps, in characters.
 const MAX_EVENT_CHARS: usize = 1_000;
+/// The longest plan the end of a draft gives the lead, in characters, as long as a plan the
+/// Inbox or Chat runs may be: it is given whole, and a longer one not at all, since a plan cut
+/// short could still run as a shorter one (#2326).
+pub const MAX_DRAFTED_PLAN_CHARS: usize = 64_000;
 /// How much of the end of a plan the lead asked to draft a session keeps, in characters: the
-/// plan and its check's problems, or why it wasn't drafted (#2326).
-pub const MAX_DRAFTED_CHARS: usize = 30_000;
+/// plan whole, with as many of its check's problems as fit beside it, or why it wasn't drafted
+/// (#2326).
+pub const MAX_DRAFTED_CHARS: usize = MAX_DRAFTED_PLAN_CHARS + 6_000;
 /// The most plans a session's lead drafts at once (#2326).
 pub const MAX_DRAFTS: usize = 3;
 /// The most runs and issues a session follows; the oldest are let go first.
@@ -884,7 +896,7 @@ pub struct ToolCall {
 }
 
 fn keep_calls(mut tools: Vec<ToolCall>) -> Vec<ToolCall> {
-    tools.truncate(MAX_TOOL_CALLS);
+    tools.truncate(MAX_LISTED_CALLS);
     for call in &mut tools {
         call.result = cut(&call.result, MAX_TOOL_RESULT);
     }
@@ -2157,7 +2169,7 @@ mod tests {
         assert!(check_message("  ").is_err());
         assert_eq!(check_message(" Why? ").unwrap(), "Why?");
 
-        let calls: Vec<_> = (0..MAX_TOOL_CALLS + 5)
+        let calls: Vec<_> = (0..MAX_LISTED_CALLS + 5)
             .map(|_| ToolCall {
                 name: "read_issue".to_owned(),
                 arguments: serde_json::json!({ "number": 1 }),
@@ -2166,7 +2178,7 @@ mod tests {
             })
             .collect();
         let answer = Message::answer(&"z".repeat(MAX_ANSWER_CHARS + 10), None, calls, 0);
-        assert_eq!(answer.tools.len(), MAX_TOOL_CALLS);
+        assert_eq!(answer.tools.len(), MAX_LISTED_CALLS);
         assert!(
             answer.tools[0]
                 .result

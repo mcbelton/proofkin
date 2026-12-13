@@ -3720,7 +3720,9 @@ while, for example during a release (#1125):
   feed, with who did it and where from (#1198): the web UI, the command line or the API, for
   example **Merge hold released by you from the web UI: step ship**. The audit record's
   `from` is `web_ui`, `command_line` or `api`; another client of the API may send
-  `"from": "api"` or leave it out. The pull request gets one comment per change of its own hold
+  `"from": "api"` or leave it out. A lead session's hold and its review's release say `lead`
+  (**from the lead tools**), and a lead's hold released on its own (its review round ended,
+  say) no place (#2339). The pull request gets one comment per change of its own hold
   (**Merge held by the owner** / **Hold released**), once even across restarts; a freeze
   doesn't comment.
 
@@ -11440,14 +11442,14 @@ The pane above the text box has:
   the budgets.
 
 The conversation takes the feed's place: your messages and the lead's answers in Markdown,
-each answer with every lead tool call its turn made (up to 40), folded, in the order they
-were made. A call that didn't answer is marked **failed**, with why: its tool's error, a
-refusal (a tool the lead doesn't have, or a call past the turn's budget), "read_issue timed
-out after 120 s: the model stopped waiting for its answer" when the model gave up on it, or
-"read_issue hadn't answered when the turn ended, 1200 s after it was called" (see
-[What each turn called](docs/develop-sessions.md#what-each-turn-called)). Above each answer,
-its cost line says what the turn used (tokens in and out, and premium requests or cost where
-the provider reports them), then:
+each answer with every lead tool call its turn ran (up to 40) and up to 10 it refused, folded,
+in the order they were made. A call that didn't answer is marked **failed**, with why: its
+tool's error, a refusal (a tool the lead doesn't have, or a call past the turn's budget),
+"read_issue timed out after 120 s: the model stopped waiting for its answer" when the model
+gave up on it, or "read_issue hadn't answered when the turn ended, 1200 s after it was called"
+(see [What each turn called](docs/develop-sessions.md#what-each-turn-called)). Above each
+answer, its cost line says what the turn used (tokens in and out, and premium requests or cost
+where the provider reports them), then:
 
 - on Copilot, how many premium requests a request to the turn's model counts as, from the
   model's multiplier: "each request to claude-opus-5.5 counts as 3 premium requests". Where
@@ -11668,7 +11670,7 @@ kept plans change.
   too.
 - **Budgets**, per profile, in `/api/develop/settings`:
   - At most 30 tool calls a turn (up to 40); later calls are refused (the turn lists them as
-    failed), and the lead is told to answer with what it has.
+    failed, up to 10 refused calls a turn), and the lead is told to answer with what it has.
   - At most 200 turns a day (UTC) for all sessions (up to 10,000); a message past that is
     refused. The session keeping watch takes its own share of them (see
     [Keeping watch](#keeping-watch)).
@@ -11888,7 +11890,8 @@ any other ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)
   review doesn't land on a pull request that merged meanwhile. Holding is a change like the
   others: a card you approve while the session asks first, made at once when it acts on its
   own. The hold is in the lead session's name: the step's card says it is held by
-  `lead session "…"`, and the activity and the audit say who held and released it. A pull
+  `lead session "…"`, and the activity and the audit say who held and released it, and from
+  where (the lead tools, or you from the web UI), or what released it on its own. A pull
   request that no running plan merges, one that merged or closed, and one held already are
   refused at once, without asking you: the lead reviews it as it is. The hold ends with the
   review:
@@ -11900,7 +11903,9 @@ any other ([changes to `.proofkin/` wait for you](#what-the-boss-does-by-itself)
     threads), so it stays held until you release it on the step's card, or a later review
     finds nothing;
   - rejecting the review, deleting the session, or the pull request merging or closing
-    before the review is posted, releases it too.
+    before the review is posted, releases it too;
+  - so does the lead's turn ending with the review neither posted nor asked for, or the
+    session archived before the review: a hold never outlasts the review it was taken for.
 
   The lead releases only the hold it took: one you took yourself stays. See
   [Pull requests a lead reviews](docs/develop-sessions.md#pull-requests-a-lead-reviews).

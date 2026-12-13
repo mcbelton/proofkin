@@ -766,6 +766,7 @@ async function newToolCases() {
   assert.match(card().textContent, /the boss doesn't merge it while the lead reviews it/);
   assert.match(card().textContent, /a request for changes with no thread stays held until you release it or a later review finds nothing\./);
   assert.match(card().textContent, /Rejecting the review, or deleting this session, releases it too\./);
+  assert.match(card().textContent, /So does the lead's turn ending with the review neither posted nor asked for, or archiving this session before it: the hold never outlasts its review\./);
   assert.ok(button(card(), "Approve") && button(card(), "Reject…"));
   const merged = Date.now() - 6 * 60_000;
   const pullUrl = "https://github.com/acme/api/pull/12";

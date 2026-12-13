@@ -6,9 +6,9 @@
 //! The session keeps it meanwhile (see [`develop::Drafting`]; the page says "Drafting a plan
 //! for #N (started HH:MM)"), and its end wakes the lead at once (see [`follow::drafted`]) with
 //! the plan and its check's problems, to ask the owner to run it or to draft it again as they
-//! asked, or with why it wasn't drafted. A draft that ended unseen (the agent stopped while it
-//! was drafted, or the session was deleted meanwhile) wakes the lead as not drafted (see
-//! [`settle`]).
+//! asked, or with why it wasn't drafted. Deleting the session stops its drafts (see
+//! [`session_deleted`]). A draft that ended unseen (the agent stopped while it was drafted, or
+//! the session was deleted meanwhile) wakes the lead as not drafted (see [`settle`]).
 
 use super::*;
 use crate::develop::{Drafting, EventKind};
@@ -17,7 +17,8 @@ use crate::plan_draft::{Ask, Drafted, Subject};
 /// Why the plans a session was drafting when the agent started weren't drafted.
 pub(super) const STOPPED: &str = "the agent stopped while it was being drafted";
 /// Why a plan a session was drafting when it came back at hand didn't come back to it.
-pub(super) const AWAY: &str = "it ended while this session was deleted, so how it went wasn't kept";
+pub(super) const AWAY: &str =
+    "this session was deleted while it was being drafted, which stopped the draft";
 
 /// How a lead's plans are drafted (tests set a fake).
 #[async_trait]
@@ -63,7 +64,16 @@ pub(super) struct Drafts {
     /// How they are drafted (tests set a fake).
     pub(super) drafter: OnceLock<Arc<dyn Drafter>>,
     /// Those being drafted now, by id.
-    running: Mutex<HashSet<String>>,
+    running: Mutex<HashMap<String, Draft>>,
+}
+
+/// A draft being drafted: the session it is for, and how to stop it.
+struct Draft {
+    session: String,
+    /// Its task, once it started.
+    task: Option<AbortHandle>,
+    /// Its session was deleted before its task started: the task stops as soon as it starts.
+    stop: bool,
 }
 
 impl Drafts {
@@ -73,7 +83,7 @@ impl Drafts {
             .clone()
     }
 
-    fn running(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<String, Draft>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -94,7 +104,8 @@ impl Drop for Running {
 /// session's provider and model (for a turn on a peer, reading none of the owner's decisions:
 /// see [`crate::plan_draft::Request::for_peer`]), and answers with its id at once. Until it
 /// ends, the draft holds this agent busy, as the Plan box's does (#1800), and the session keeps
-/// it (see [`follow::drafting`], which refuses one it can't keep).
+/// it (see [`follow::drafting`], which refuses one it can't keep); deleting the session stops
+/// it (see [`session_deleted`]).
 pub(super) fn start(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Result<Value> {
     let mut ask = args.clone();
     ask["provider"] = json!(tools.origin.provider);
@@ -135,7 +146,14 @@ pub(super) fn start(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Resul
     };
     // Running before the session keeps it, so that it is never taken for one that ended
     // unseen (see [`settle`]); a draft the session refuses is forgotten with its guard.
-    s.develop.drafts.running().insert(draft.id.clone());
+    s.develop.drafts.running().insert(
+        draft.id.clone(),
+        Draft {
+            session: tools.session.clone(),
+            task: None,
+            stop: false,
+        },
+    );
     let running = Running {
         s: s.clone(),
         id: draft.id.clone(),
@@ -143,11 +161,23 @@ pub(super) fn start(s: &Arc<Shared>, tools: &ToolSession, args: &Value) -> Resul
     follow::drafting(s, &tools.session, draft.clone())?;
     let drafter = s.develop.drafts.drafter();
     let (origin, for_peer, drafting) = (tools.origin.clone(), !tools.here, draft.clone());
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _work = work;
         let drafted = drafter.draft(&running.s, ask, &origin.by(), for_peer).await;
         ended(&running.s, &origin, &drafting, drafted);
     });
+    // Deleting the session stops it (see [`session_deleted`]), even before it started.
+    let stop = match s.develop.drafts.running().get_mut(&draft.id) {
+        Some(kept) if kept.stop => true,
+        Some(kept) => {
+            kept.task = Some(task.abort_handle());
+            false
+        }
+        None => false,
+    };
+    if stop {
+        task.abort();
+    }
     s.send(json!({ "type": "develop", "session": tools.session }));
     Ok(json!({
         "draft": draft.id,
@@ -185,6 +215,26 @@ fn ended(s: &AppState, origin: &Origin, draft: &Drafting, drafted: Result<Drafte
     tell(s, &origin.session, &origin.title, draft, kind, &text);
 }
 
+/// Session `session` was deleted: the plans it was drafting stop, so that they keep neither
+/// the model nor this agent busy, and a restart the owner asked for doesn't wait for them.
+/// Undoing the deletion wakes the lead with each as not drafted (see [`settle`]).
+pub(super) fn session_deleted(s: &Shared, session: &str) {
+    let tasks: Vec<AbortHandle> = s
+        .develop
+        .drafts
+        .running()
+        .values_mut()
+        .filter(|draft| draft.session == session)
+        .filter_map(|draft| {
+            draft.stop = true;
+            draft.task.clone()
+        })
+        .collect();
+    for task in tasks {
+        task.abort();
+    }
+}
+
 /// Session `session`'s plans that aren't being drafted now ended unseen (`why`: the agent
 /// stopped while they were drafted, or the session was deleted meanwhile): each wakes its
 /// lead as not drafted. Whether there was one.
@@ -195,7 +245,7 @@ pub(super) fn settle(s: &AppState, session: &Session, why: &str) -> bool {
             .follow
             .drafts
             .iter()
-            .filter(|draft| !running.contains(&draft.id))
+            .filter(|draft| !running.contains_key(&draft.id))
             .collect()
     };
     for draft in &unseen {
@@ -247,8 +297,14 @@ fn started(draft: &Drafting) -> String {
 }
 
 /// What the lead is told of the plan drafted for `draft`: what its check (Run plan's) found,
-/// then the plan.
+/// then the plan whole. Problems that don't fit beside the plan in
+/// [`develop::MAX_DRAFTED_CHARS`] are left out, saying how many; a plan longer than
+/// [`develop::MAX_DRAFTED_PLAN_CHARS`] isn't given at all, since a plan cut short could still
+/// run as a shorter one.
 fn drafted_text(draft: &Drafting, drafted: &Drafted) -> String {
+    // Room for the line saying how many problems were left out.
+    const LEFT_OUT_CHARS: usize = 200;
+    let redacted = |text: &str| crate::redact::redact(text).0;
     let errors = drafted.errors();
     let notes = drafted
         .problems
@@ -267,15 +323,34 @@ fn drafted_text(draft: &Drafting, drafted: &Drafted) -> String {
         [rest @ .., last] => format!("{} and {last}:", rest.join(", ")),
     };
     let tries = if drafted.tries == 1 { "try" } else { "tries" };
-    let mut text = format!(
+    let mut text = redacted(&format!(
         "The plan{} you asked to draft at {} is drafted (draft {}, in {} {tries}). Its check \
          found {found}",
         for_issue(draft),
         started(draft),
         draft.id,
         drafted.tries,
-    );
-    for problem in &drafted.problems {
+    ));
+    let mut tail = String::new();
+    if drafted.untracked {
+        tail.push_str(&format!("\n{}", crate::plan_draft::UNTRACKED_NOTICE));
+    }
+    let plan = redacted(drafted.plan.trim());
+    let plan_chars = plan.chars().count();
+    if plan_chars > develop::MAX_DRAFTED_PLAN_CHARS {
+        tail.push_str(&format!(
+            "\n\nThe plan is {plan_chars} characters, more than the {} a plan you're given may \
+             have, so it isn't given here: a plan cut short could still run as a shorter one. \
+             Draft it again, asking for fewer or shorter steps.",
+            develop::MAX_DRAFTED_PLAN_CHARS
+        ));
+    } else {
+        tail.push_str(&format!("\n\nThe plan:\n{plan}"));
+    }
+    let room = develop::MAX_DRAFTED_CHARS
+        .saturating_sub(text.chars().count() + tail.chars().count() + LEFT_OUT_CHARS);
+    let mut used = 0;
+    for (at, problem) in drafted.problems.iter().enumerate() {
         let kind = match (problem.error, problem.info) {
             (true, _) => "error",
             (false, true) => "note",
@@ -286,13 +361,20 @@ fn drafted_text(draft: &Drafting, drafted: &Drafted) -> String {
             .as_ref()
             .map(|step| format!("step {step}: "))
             .unwrap_or_default();
-        text.push_str(&format!("\n- {kind}: {step}{}", problem.message));
+        let line = redacted(&format!("\n- {kind}: {step}{}", problem.message));
+        used += line.chars().count();
+        if used > room {
+            let left = drafted.problems.len() - at;
+            text.push_str(&format!(
+                "\n- and {left} more, left out to give you the plan whole: check_plan lists \
+                 them all"
+            ));
+            break;
+        }
+        text.push_str(&line);
     }
-    if drafted.untracked {
-        text.push_str(&format!("\n{}", crate::plan_draft::UNTRACKED_NOTICE));
-    }
-    text.push_str(&format!("\n\nThe plan:\n{}", drafted.plan.trim()));
-    crate::redact::redact(&text).0
+    text.push_str(&tail);
+    text
 }
 
 /// What the lead is told of the plan for `draft` that wasn't drafted, and `why`.
@@ -642,6 +724,176 @@ mod tests {
         );
         assert!(
             text.ends_with(" UTC wasn't drafted: the agent stopped while it was being drafted"),
+            "{text}"
+        );
+        assert!(
+            session["drafting"].as_array().unwrap().is_empty(),
+            "{session}"
+        );
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        f.agent.shutdown().await;
+    }
+
+    /// The steps of a plan `n` steps long, named `name` and their number, each on its own line.
+    fn steps(name: &str, n: usize) -> String {
+        (0..n)
+            .map(|i| format!("{name}{i:05} approve @me Approve part {i} of the release\n"))
+            .collect()
+    }
+
+    /// DRAFT-4 (#2326): the end of a draft gives the lead its plan whole, however long, up to
+    /// 64,000 characters: when its check's problems don't all fit beside it, the last are left
+    /// out, saying how many. A longer plan isn't given at all, so none cut short is, and the
+    /// lead is told to draft it again with fewer or shorter steps.
+    #[tokio::test]
+    async fn a_long_plan_wakes_the_lead_whole_and_one_too_long_isnt_given_cut_short() {
+        let f = fixture(false).await;
+        let (_drafter, end) = fake_drafter(&f);
+        f.sign_in(copilot);
+        let id = f.session().await;
+        f.script(vec![
+            vec![("draft_plan", json!({ "issue": 2324 }))],
+            vec![],
+            vec![("draft_plan", json!({ "issue": 2325 }))],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Plan #2324").await.unwrap();
+        f.messages(&id, 2).await;
+        let plan = steps("part", 800);
+        assert!(
+            plan.chars().count() > 40_000,
+            "past 30,000, where it was cut"
+        );
+        let problems: Vec<Problem> = (0..1_000)
+            .map(|i| Problem {
+                step: Some(format!("part{i:05}")),
+                claim: None,
+                code: None,
+                error: false,
+                info: false,
+                message: format!("nothing checks part {i} of the release once it is approved"),
+                fixes: Vec::new(),
+            })
+            .collect();
+        end.send(Ok(drafted(&plan, problems))).unwrap();
+        let session = f.messages(&id, 4).await;
+        let text = session["messages"][2]["events"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.contains(
+                "Its check found 1000 warnings:\n- warning: step part00000: nothing checks part \
+                 0 of the release once it is approved\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                " more, left out to give you the plan whole: check_plan lists them all\n\nThe \
+                 plan:\n{}",
+                plan.trim()
+            )),
+            "the plan comes whole, after the problems that fit"
+        );
+        let listed = text.matches("\n- warning: ").count();
+        let left: usize = text
+            .rsplit_once("\n- and ")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .and_then(|(left, _)| left.parse().ok())
+            .expect("how many problems were left out");
+        assert!(listed > 0 && left > 0, "{listed} listed, {left} left out");
+        assert_eq!(listed + left, 1_000);
+        assert!(text.chars().count() <= develop::MAX_DRAFTED_CHARS);
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(
+            prompt.contains(plan.trim()),
+            "the lead reads the plan whole"
+        );
+
+        let _ = f.ask(&id, "Plan #2325").await.unwrap();
+        f.messages(&id, 6).await;
+        let too_long = steps("more", 1_400);
+        let chars = too_long.trim().chars().count();
+        assert!(chars > develop::MAX_DRAFTED_PLAN_CHARS);
+        end.send(Ok(drafted(&too_long, Vec::new()))).unwrap();
+        let session = f.messages(&id, 8).await;
+        let text = session["messages"][6]["events"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.ends_with(&format!(
+                "Its check found no problems.\n\nThe plan is {chars} characters, more than the \
+                 64000 a plan you're given may have, so it isn't given here: a plan cut short \
+                 could still run as a shorter one. Draft it again, asking for fewer or shorter \
+                 steps."
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("more00000"), "{text}");
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(!prompt.contains("more00000"), "no part of it is given");
+        f.agent.shutdown().await;
+    }
+
+    /// DRAFT-5 (#2326): deleting a session stops the plans its lead is drafting, so they keep
+    /// neither the model nor this agent busy; undoing the deletion wakes the lead with each as
+    /// not drafted, because the session was deleted while it was being drafted.
+    #[tokio::test]
+    async fn deleting_a_session_stops_its_drafts_and_undoing_it_wakes_the_lead_as_not_drafted() {
+        let f = fixture(false).await;
+        // Its draft never ends on its own.
+        let (drafter, _end) = fake_drafter(&f);
+        f.sign_in(copilot);
+        let id = f.session().await;
+        f.script(vec![vec![("draft_plan", json!({ "issue": 2324 }))]]);
+        let _ = f.ask(&id, "Plan #2324").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let draft = session["drafting"][0]["id"].as_str().unwrap().to_owned();
+        let running = || {
+            f.server
+                .shared
+                .develop
+                .drafts
+                .running()
+                .contains_key(&draft)
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while drafter.asked.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the drafter is asked");
+        assert!(running());
+
+        let Json(deleted) = delete(State(f.shared()), Path(id.clone())).await.unwrap();
+        assert_eq!(deleted["deleted"], id.as_str());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while running() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleting the session stops its draft");
+
+        f.script(vec![vec![]]);
+        let Json(back) = undelete(State(f.shared()), Path(id.clone())).await.unwrap();
+        assert_eq!(back["id"], id.as_str());
+        let session = f.messages(&id, 4).await;
+        let woke = &session["messages"][2];
+        assert_eq!(woke["events"][0]["kind"], "plan_not_drafted", "{woke}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("- The plan for #2324 you asked to draft at "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                " UTC wasn't drafted: this session was deleted while it was being drafted, \
+                 which stopped the draft"
+            ),
             "{text}"
         );
         assert!(

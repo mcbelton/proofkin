@@ -600,11 +600,14 @@ fn finish(
         session.answer(message);
         Ok(())
     });
-    if let Err(e) = saved {
-        s.system(
+    match &saved {
+        // Before the turn is forgotten, so no other turn of the session's starts meanwhile.
+        Ok(Some((kept, ()))) => holds::turn_ended(s, kept),
+        Ok(None) => {}
+        Err(e) => s.system(
             "warn",
             format!("A lead session's answer wasn't saved: {e:#}"),
-        );
+        ),
     }
     s.develop.forget(session, turn);
     s.send(json!({ "type": "develop", "session": session }));

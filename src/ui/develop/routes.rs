@@ -323,6 +323,7 @@ pub(in crate::ui) async fn create(
         .map_err(|e| bad_request(format!("{e:#}")))?;
     if let Some(archived) = &archived {
         follow::forget(&s, archived);
+        holds::archived(&s, archived);
     }
     s.send(json!({ "type": "develop", "session": session.id }));
     let mut view = view(&s, &session);
@@ -339,10 +340,10 @@ pub(in crate::ui) async fn get(
     Ok(Json(view(&s, &session)))
 }
 
-/// `DELETE /api/develop/sessions/{id}`: stops its turn, if one runs, and deletes it (at
-/// hand or archived), releasing the merges its lead held for its reviews (see [`holds`]);
-/// `POST /api/develop/sessions/{id}/undelete` brings it back within `undo_ms`, after which it
-/// is removed from the disk (see [`kept::watch`]).
+/// `DELETE /api/develop/sessions/{id}`: stops its turn, if one runs, and the plans its lead is
+/// drafting, and deletes it (at hand or archived), releasing the merges its lead held for its
+/// reviews (see [`holds`]); `POST /api/develop/sessions/{id}/undelete` brings it back within
+/// `undo_ms`, after which it is removed from the disk (see [`kept::watch`]).
 pub(in crate::ui) async fn delete(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -358,6 +359,7 @@ pub(in crate::ui) async fn delete(
     {
         return Err(not_found());
     }
+    drafts::session_deleted(&s, &id);
     follow::forget(&s, &id);
     holds::session_deleted(&s, &id);
     kept::deleted(&s);
@@ -403,6 +405,7 @@ pub(in crate::ui) async fn cancel(
         })
         .map_err(internal)?
         .map_or(session, |(session, ())| session);
+    holds::turn_ended(&s, &session);
     s.send(json!({ "type": "develop", "session": id }));
     follow::after_turn(&s, &id);
     Ok(Json(view(&s, &session)))
@@ -658,6 +661,8 @@ pub(in crate::ui) async fn decide(
             if error["restarting"] == true {
                 reply["restarting"] = json!(true);
             }
+            // No turn reviews what the lead held for a review now.
+            holds::turn_ended(s, &session);
             follow::after_turn(s, &session.id);
         }
     }

@@ -1662,7 +1662,7 @@ function developApprovalNode(approval, session) {
   } else if (approval.tool === "hold_merge") {
     what.push(el("dl", { class: "develop-facts" },
       el("dt", { text: "Pull request" }), el("dd", { text: `${args.repo ? args.repo : ""}#${args.number ?? ""}` })));
-    what.push(el("p", { class: "small", text: "As Hold merge on its step's card does: the step keeps the pull request ready, and the boss doesn't merge it while the lead reviews it. Its review posted with no threads and no request for changes releases it; with threads, the step's review round releases it once it has addressed them, and a request for changes with no thread stays held until you release it or a later review finds nothing. Rejecting the review, or deleting this session, releases it too." }));
+    what.push(el("p", { class: "small", text: "As Hold merge on its step's card does: the step keeps the pull request ready, and the boss doesn't merge it while the lead reviews it. Its review posted with no threads and no request for changes releases it; with threads, the step's review round releases it once it has addressed them, and a request for changes with no thread stays held until you release it or a later review finds nothing. Rejecting the review, or deleting this session, releases it too. So does the lead's turn ending with the review neither posted nor asked for, or archiving this session before it: the hold never outlasts its review." }));
   } else if (approval.tool === "review_pull_request") {
     const where = `${args.repo ? args.repo : ""}#${args.number ?? ""}`;
     const comments = Array.isArray(args.comments) ? args.comments : [];

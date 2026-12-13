@@ -644,11 +644,15 @@ fn tool_result(text: String, error: bool) -> Value {
 const MAX_REASON_CHARS: usize = 300;
 
 /// A turn's lead tool calls, in the order its model made them, each kept from when it was made
-/// (#2326): the turn lists every one, with its error when it failed, was refused, timed out or
-/// hadn't answered when the turn ended.
+/// (#2326): the turn lists every call it ran, and up to [`develop::MAX_REFUSED_CALLS`] refused
+/// before they ran, each with its error when it failed, was refused, timed out or hadn't
+/// answered when the turn ended. A call that runs always has its place: refused ones never
+/// take more than theirs.
 #[derive(Default)]
 pub(super) struct Calls {
     made: Vec<Called>,
+    /// How many of them were refused before they ran.
+    refused: usize,
     /// The turn ended and took them: what ends later is kept no more.
     closed: bool,
 }
@@ -676,7 +680,7 @@ impl Calls {
     /// Keeps call `name` with `arguments` (`request`: its JSON-RPC id), made now, while the
     /// list has room: its place in the list.
     fn begin(&mut self, name: &str, arguments: Value, request: Option<&Value>) -> Option<usize> {
-        if self.closed || self.made.len() >= develop::MAX_TOOL_CALLS {
+        if self.closed || self.made.len() >= develop::MAX_LISTED_CALLS {
             return None;
         }
         self.made.push(Called {
@@ -693,9 +697,14 @@ impl Calls {
         Some(self.made.len() - 1)
     }
 
-    /// Keeps call `name` with `arguments`, refused before it ran, with why (`why`).
+    /// Keeps call `name` with `arguments`, refused before it ran, with why (`why`), unless the
+    /// turn lists [`develop::MAX_REFUSED_CALLS`] refused already.
     fn refused(&mut self, name: &str, arguments: Value, why: &str) {
+        if self.refused >= develop::MAX_REFUSED_CALLS {
+            return;
+        }
         if let Some(at) = self.begin(name, arguments, None) {
+            self.refused += 1;
             self.answered(at, why, true);
         }
     }
@@ -1379,6 +1388,55 @@ mod tests {
             .and_then(|rest| rest.strip_suffix(" s after it was called"))
             .and_then(|secs| secs.parse::<u64>().ok());
         assert!(after.is_some(), "{cut_off}");
+        f.agent.shutdown().await;
+    }
+
+    /// CALLS-2 (#2326): set to the most tool calls a turn may make, a turn lists every call it
+    /// ran, however many calls of tools the lead tools don't have came first, and the calls
+    /// refused past its budget after them, each with why, up to 10 refused calls a turn.
+    #[tokio::test]
+    async fn at_the_most_tool_calls_a_turn_lists_every_call_it_ran_and_those_refused_after() {
+        let f = fixture(false).await;
+        let limits = Settings {
+            turns_per_day: 200,
+            turn_minutes: 20,
+            tool_calls: develop::MAX_TOOL_CALLS as u32,
+        };
+        let _ = set_settings(State(f.shared()), Json(limits)).await.unwrap();
+        let id = f.session().await;
+        let mut script = vec![("no_such_tool", json!({})); 4];
+        script.extend(vec![("state", json!({})); develop::MAX_TOOL_CALLS]);
+        script.extend(vec![("lessons", json!({})); 8]);
+        f.script(vec![script]);
+        let _ = f.ask(&id, "What is going on?").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let calls = session["messages"][1]["tools"].as_array().unwrap();
+        let listed: Vec<_> = calls
+            .iter()
+            .map(|call| (call["name"].as_str().unwrap(), call["error"] == true))
+            .collect();
+        let mut expected = vec![("no_such_tool", true); 4];
+        expected.extend(vec![("state", false); develop::MAX_TOOL_CALLS]);
+        // The refused calls fill their 10 places: the last 2 aren't listed.
+        expected.extend(vec![("lessons", true); 6]);
+        assert_eq!(listed, expected, "{session}");
+        assert_eq!(calls.len(), develop::MAX_LISTED_CALLS);
+        let past = calls.last().unwrap()["result"].as_str().unwrap();
+        assert!(
+            past.contains("this turn has made the 40 tool calls a turn may"),
+            "{past}"
+        );
+        let told = f.lead.seen.lock().unwrap().scripted.clone();
+        assert_eq!(told.len(), 4 + develop::MAX_TOOL_CALLS + 8);
+        let last = told.last().unwrap();
+        assert_eq!(last["isError"], true, "{last}");
+        assert!(
+            last["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("this turn has made the 40 tool calls a turn may"),
+            "{last}"
+        );
         f.agent.shutdown().await;
     }
 }

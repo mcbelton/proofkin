@@ -161,6 +161,19 @@ pub(super) fn hold_merge(
     by: &str,
     from: MergeHoldFrom,
 ) -> Result<String, ApiError> {
+    hold_merge_from(shared, plan, step, release, by, Some(from))
+}
+
+/// [`hold_merge`], from where `from` says, or from no place (none) for what released it on
+/// its own: the end of the review round a lead's hold waited for, say (#2339).
+pub(super) fn hold_merge_from(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    release: bool,
+    by: &str,
+    from: Option<MergeHoldFrom>,
+) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
     let control = shared
@@ -226,7 +239,7 @@ pub(super) fn hold_merge(
             ts_ms: now_ms() as u64,
             merge_hold: event,
             by: by.to_owned(),
-            from: Some(from),
+            from,
             run,
             step: Some(step.to_owned()),
             pull: pull.map(|pull| pull.url),

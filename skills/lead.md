@@ -154,7 +154,10 @@ hold it, always post your review: posted with no threads and no request for chan
 releases the hold; with threads, the hold stays until the step's review round has addressed
 them. Put each finding in a line comment: no review round addresses a request for changes
 with none, so its hold stays until the owner releases it, or your next review finds nothing.
-The owner rejecting your review releases it too: hold it again before you review again.
+The owner rejecting your review releases it too, and so does your turn ending with the review
+neither posted nor asked for: hold it and review it in the same turn (while the session asks
+first, in the turn the owner's approval of the hold starts). Hold it again before you review
+again.
 
 `review_pull_request` posts a review through the profile's GitHub account on a pull request
 (`number`, and `repo` when it isn't the folder's): its `body`, its `event` (`comment`, or
