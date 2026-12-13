@@ -821,6 +821,7 @@ mod tests {
             limit: 10,
             made: AtomicUsize::new(0),
             calls: Mutex::default(),
+            files: github::FileLists::default(),
             pending: Mutex::default(),
             asked: Notify::new(),
         };

@@ -664,6 +664,7 @@ fn register_tools<'a>(
         limit: usize::try_from(settings.tool_calls).unwrap_or(usize::MAX),
         made: AtomicUsize::new(0),
         calls: Mutex::default(),
+        files: github::FileLists::default(),
         pending: Mutex::default(),
         asked: Notify::new(),
     });
