@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -879,6 +879,16 @@ impl Executor for SdkExecutor {
         {
             crate::models::check_exact_effort(task.provider, task.model.as_deref(), None, effort)?;
         }
+        // A built-in server's install must be there and whole before the task starts it: a Dev
+        // Box server's is installed again if it is missing or broken (#886).
+        for (name, server) in &ctx.mcp {
+            if let Some(preset) = &server.preset {
+                preset
+                    .ready()
+                    .await
+                    .with_context(|| format!("MCP server '{name}' can't start"))?;
+            }
+        }
         if !ctx.mcp.is_empty() {
             // MCP results reach the model as external content: the rule always leads.
             let names: Vec<String> = ctx.mcp.keys().cloned().collect();
@@ -1093,5 +1103,27 @@ mod tests {
         assert_eq!(guided.share.as_deref(), Some("repo"));
         assert_eq!(with_role(None, &task), task);
         assert_eq!(with_role(Some("  "), &task), task);
+    }
+
+    #[tokio::test]
+    async fn a_task_whose_devbox_server_cant_be_made_ready_never_reaches_the_model() {
+        use crate::mcp_preset::McpPreset;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = copilot::fake_cli::FakeCli::start(dir.path().to_path_buf(), false, Vec::new());
+        let (executor, sent) = fake.executor();
+        let mut ctx = TaskContext::new(Access::ReadOnly, dir.path());
+        let mut devbox = McpPreset::devbox(None).unwrap().server(&[]).unwrap();
+        // Its version changed by hand to one that can't be installed: no install is touched.
+        devbox.preset = Some(McpPreset::DevBox {
+            version: "latest".into(),
+        });
+        ctx.mcp.insert("devbox".into(), devbox);
+        let task = LlmTask::new(Provider::Copilot, "Start my dev box");
+        let err = format!("{:#}", executor.execute(&task, &ctx).await.unwrap_err());
+        assert!(
+            err.contains("MCP server 'devbox' can't start: --version \"latest\" isn't an exact"),
+            "{err}"
+        );
+        assert!(sent.lock().unwrap().is_empty(), "the model got no message");
     }
 }

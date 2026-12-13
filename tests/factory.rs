@@ -30,6 +30,9 @@ with open(path, "w", encoding="utf-8") as f:
 
 struct Home(tempfile::TempDir);
 
+/// The fake npm's launcher in its folder (see [`Home::fake_npm`]).
+const NPM_LAUNCHER: &str = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
 /// What a command did: whether it succeeded, and what it printed (stdout, then stderr).
 struct Ran {
     ok: bool,
@@ -60,10 +63,43 @@ impl Home {
         command
             .env("PROOFKIN_HOME", self.path())
             .env("PROOFKIN_SECRET_STORE", "file")
+            .env("PROOFKIN_NPM", self.npm_dir().join(NPM_LAUNCHER))
             .env_remove("VISUAL")
             .env_remove("EDITOR")
             .stdin(Stdio::null());
         command
+    }
+
+    fn npm_dir(&self) -> std::path::PathBuf {
+        self.path().join("fake-npm")
+    }
+
+    /// Makes the fake npm (tests/fixtures/fake_npm.cjs) this home's `proofkin` installs the
+    /// Dev Box MCP server with, beside the fake server it installs: its folder, where it keeps
+    /// its runs (calls.jsonl) and that server's starts (starts.jsonl).
+    fn fake_npm(&self) -> std::path::PathBuf {
+        let dir = self.npm_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures");
+        for file in ["fake_npm.cjs", "devbox_mcp.mjs", "fake_mcp.mjs"] {
+            std::fs::copy(fixtures.join(file), dir.join(file)).unwrap();
+        }
+        let script = dir.join("fake_npm.cjs");
+        let launcher = if cfg!(windows) {
+            format!("@echo off\r\nnode \"{}\" %*\r\n", script.display())
+        } else {
+            format!("#!/bin/sh\nexec node '{}' \"$@\"\n", script.display())
+        };
+        std::fs::write(dir.join(NPM_LAUNCHER), launcher).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(dir.join(NPM_LAUNCHER), mode).unwrap();
+        }
+        dir
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -901,6 +937,606 @@ fn mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it() {
         home.proofkin_ok(&["mcp", "list", "--profile", "alice"]),
         list
     );
+}
+
+#[test]
+fn devbox_preset_takes_version() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    home.fake_npm();
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    let saved = |name: &str| -> Value {
+        let shares: Value =
+            serde_json::from_slice(&std::fs::read(profile.shares_path()).unwrap()).unwrap();
+        shares["shares"][0]["mcp"][name].clone()
+    };
+    // It runs node on the install of its version in Proofkin's own folder.
+    let script = |version: &str| {
+        let script = home
+            .path()
+            .join("mcp")
+            .join("devbox")
+            .join(version)
+            .join("node_modules")
+            .join("@microsoft")
+            .join("devbox-mcp")
+            .join("dist")
+            .join("devbox-mcp-server.mjs");
+        json!([script.to_str().unwrap()])
+    };
+
+    // Without --version, the tested one.
+    let out = home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "devbox",
+        "--devbox",
+        "--profile",
+        "alice",
+    ]);
+    assert!(out.contains("devbox-mcp 0.0.3-alpha.4"), "{out}");
+    let devbox = saved("devbox");
+    assert_eq!(devbox["command"], "node");
+    assert_eq!(devbox["args"], script("0.0.3-alpha.4"));
+    assert_eq!(
+        devbox["preset"],
+        json!({"name": "devbox", "version": "0.0.3-alpha.4"})
+    );
+
+    // --version V runs V's install instead, with the same tools and rules.
+    let out = home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "next",
+        "--devbox",
+        "--version",
+        " 0.0.4-beta.1 ",
+        "--profile",
+        "alice",
+    ]);
+    assert!(out.contains("devbox-mcp 0.0.4-beta.1"), "{out}");
+    let next = saved("next");
+    assert_eq!(next["command"], "node");
+    assert_eq!(next["args"], script("0.0.4-beta.1"));
+    assert_eq!(
+        next["preset"],
+        json!({"name": "devbox", "version": "0.0.4-beta.1"})
+    );
+    assert_eq!(next["tools"], devbox["tools"]);
+    assert_eq!(next["arg_rules"], devbox["arg_rules"]);
+    let list = home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+    for version in ["0.0.3-alpha.4", "0.0.4-beta.1"] {
+        let line = format!("Microsoft Dev Box (--devbox), @microsoft/devbox-mcp {version}");
+        assert!(list.contains(&line), "{line}: {list}");
+    }
+
+    // Only an exact version, and only for a built-in server; nothing else is saved.
+    for (args, error) in [
+        (
+            vec!["--devbox", "--version", "latest"],
+            "isn't an exact version of @microsoft/devbox-mcp",
+        ),
+        (
+            vec!["--devbox", "--version", "^0.0.3"],
+            "a tag such as latest, or a range, can't be pinned",
+        ),
+        (
+            vec!["--devbox", "--version", "0.0.3 --debug"],
+            "isn't an exact version",
+        ),
+        (
+            vec!["--devbox", "--version", "../0.0.3"],
+            "isn't an exact version",
+        ),
+        (
+            vec!["--devbox", "--version", "0.0.3-Alpha.4"],
+            "isn't an exact version",
+        ),
+        (vec!["--version", "0.0.3-alpha.4"], "--devbox"),
+        (
+            vec!["--devbox", "--azure-data-explorer"],
+            "cannot be used with",
+        ),
+        (
+            vec![
+                "--devbox",
+                "--cluster-uri",
+                "https://help.kusto.windows.net",
+            ],
+            "cannot be used with",
+        ),
+    ] {
+        let mut all = vec!["mcp", "add", "app", "other"];
+        all.extend(args.iter().copied());
+        all.extend(["--profile", "alice"]);
+        let ran = home.proofkin(&all);
+        assert!(!ran.ok && ran.out.contains(error), "{args:?}: {}", ran.out);
+    }
+    assert!(saved("other").is_null());
+    assert_eq!(
+        home.proofkin_ok(&["mcp", "list", "--profile", "alice"]),
+        list
+    );
+}
+
+#[test]
+fn devbox_preset_refuses_create_delete_repair_added_with_tool_and_allow_arg() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    home.fake_npm();
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    let saved = || -> Value {
+        let shares: Value =
+            serde_json::from_slice(&std::fs::read(profile.shares_path()).unwrap()).unwrap();
+        shares["shares"][0]["mcp"]["devbox"].clone()
+    };
+    let add = |extra: &[&str]| {
+        let mut args = vec!["mcp", "add", "app", "devbox", "--devbox"];
+        args.extend(extra);
+        args.extend(["--profile", "alice"]);
+        home.proofkin(&args)
+    };
+    let never = "creating, deleting and repairing dev boxes are never allowed";
+
+    // --allow-arg can't add them, with --tool naming their tool or not, in any case.
+    for (rule, value) in [
+        ("devbox_resource:operation=read,create", "operation=create"),
+        ("devbox_resource:operation=delete", "operation=delete"),
+        ("devbox_resource: Operation = Delete", "operation=Delete"),
+        ("devbox_action:action=start,repair", "action=repair"),
+        ("devbox_action:ACTION=REPAIR", "action=REPAIR"),
+    ] {
+        let tool = rule.split(':').next().unwrap();
+        let says = format!("can't allow {value}: {never}");
+        for args in [
+            vec!["--allow-arg", rule],
+            vec!["--tool", tool, "--allow-arg", rule],
+        ] {
+            let ran = add(&args);
+            assert!(!ran.ok && ran.out.contains(&says), "{args:?}: {}", ran.out);
+        }
+    }
+
+    // --tool can't add a tool that could: the one it leaves out, or one it doesn't have.
+    let left_out = "not 'task_resource' (task_resource is left out: its runTasks runs \
+                    commands on a dev box)";
+    for (args, error) in [
+        (vec!["--tool", "task_resource"], left_out),
+        (
+            vec![
+                "--tool",
+                "task_resource",
+                "--allow-arg",
+                "task_resource:operation=runTasks",
+            ],
+            left_out,
+        ),
+        (vec!["--tool", "devbox_create"], "not 'devbox_create'"),
+    ] {
+        let ran = add(&args);
+        assert!(!ran.ok && ran.out.contains(error), "{args:?}: {}", ran.out);
+    }
+    assert!(saved().is_null(), "nothing was saved");
+
+    // A rule that narrows what it allows is kept, on top of its own.
+    let out = home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "devbox",
+        "--devbox",
+        "--tool",
+        "devbox_action",
+        "--allow-arg",
+        "devbox_action:action=start",
+        "--profile",
+        "alice",
+    ]);
+    for rule in [
+        "rule: --allow-arg devbox_action:action=start,stop,restart",
+        "rule: --allow-arg devbox_action:action=start",
+    ] {
+        assert!(out.lines().any(|l| l.ends_with(rule)), "{rule}: {out}");
+    }
+    assert_eq!(
+        saved()["arg_rules"],
+        json!([
+            {"rule": "allow", "tool": "devbox_action", "arg": "action",
+             "values": ["start", "stop", "restart"]},
+            {"rule": "allow", "tool": "devbox_action", "arg": "action", "values": ["start"]},
+        ])
+    );
+}
+
+/// The JSON lines of `file` in the fake npm's folder `npm`.
+fn npm_lines(npm: &Path, file: &str) -> Vec<Value> {
+    std::fs::read_to_string(npm.join(file))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The fake npm's runs: each one's arguments.
+fn npm_runs(npm: &Path) -> Vec<Vec<String>> {
+    npm_lines(npm, "calls.jsonl")
+        .into_iter()
+        .map(|run| serde_json::from_value(run["args"].clone()).unwrap())
+        .collect()
+}
+
+/// The fake Dev Box server's starts: node's arguments for each, after node.
+fn server_starts(npm: &Path) -> Vec<Value> {
+    npm_lines(npm, "starts.jsonl")
+        .into_iter()
+        .filter_map(|line| line.get("start").map(|start| start["argv"].clone()))
+        .collect()
+}
+
+/// The names in the folder Proofkin installs the Dev Box server's versions in, but for locks.
+fn devbox_installs(home: &Home) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(home.path().join("mcp").join("devbox"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".lock-"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn devbox_install_pins_version_with_npm_prefix() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    let npm = home.fake_npm();
+    let root = home.path().join("mcp").join("devbox");
+    let add = |name: &str, extra: &[&str]| {
+        let mut args = vec!["mcp", "add", "app", name, "--devbox"];
+        args.extend(extra);
+        args.extend(["--profile", "alice"]);
+        home.proofkin(&args)
+    };
+
+    // An offer that doesn't hold is refused before anything is installed.
+    let ran = add("devbox", &["--allow-arg", "devbox_action:action=repair"]);
+    assert!(!ran.ok && ran.out.contains("never allowed"), "{}", ran.out);
+    assert!(npm_runs(&npm).is_empty());
+
+    // Added, it is installed once, with npm install --prefix into a new folder in Proofkin's own
+    // folder, exactly the tested version, and that folder takes its place once checked.
+    let ran = add("devbox", &[]);
+    assert!(ran.ok, "{}", ran.out);
+    let runs = npm_runs(&npm);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let prefix = Path::new(&runs[0][2]);
+    assert_eq!(runs[0][..2], ["install", "--prefix"]);
+    assert_eq!(prefix.parent(), Some(root.as_path()));
+    let folder = prefix.file_name().unwrap().to_string_lossy();
+    assert!(folder.starts_with(".partial-0.0.3-alpha.4-"), "{folder}");
+    assert_eq!(
+        runs[0][3..],
+        [
+            "--save-exact",
+            "--no-audit",
+            "--no-fund",
+            "--loglevel=error",
+            "@microsoft/devbox-mcp@0.0.3-alpha.4",
+        ]
+    );
+    let install = root.join("0.0.3-alpha.4");
+    let package = install
+        .join("node_modules")
+        .join("@microsoft")
+        .join("devbox-mcp");
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(package.join("package.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["version"], "0.0.3-alpha.4");
+    assert_eq!(devbox_installs(&home), ["0.0.3-alpha.4"]);
+    let checked = format!("install: installed and checked in {}", install.display());
+    assert!(ran.out.contains(&checked), "{}", ran.out);
+    assert!(ran.out.contains(", just installed with npm"), "{}", ran.out);
+
+    // Once: another server of that version uses the same install, checked again.
+    let ran = add("again", &["--version", "0.0.3-alpha.4"]);
+    assert!(ran.ok && ran.out.contains(&checked), "{}", ran.out);
+    assert!(!ran.out.contains("just installed"), "{}", ran.out);
+    assert_eq!(npm_runs(&npm).len(), 1);
+
+    // Another version is installed in a folder of its own, beside it.
+    let ran = add("next", &["--version", "0.0.4-beta.1"]);
+    assert!(ran.ok, "{}", ran.out);
+    let runs = npm_runs(&npm);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[1].last().map(String::as_str),
+        Some("@microsoft/devbox-mcp@0.0.4-beta.1")
+    );
+    assert_eq!(devbox_installs(&home), ["0.0.3-alpha.4", "0.0.4-beta.1"]);
+
+    // A version npm can't install isn't added, and leaves nothing behind.
+    let registry = json!({"0.0.5": {"missing": true}});
+    std::fs::write(npm.join("registry.json"), registry.to_string()).unwrap();
+    let ran = add("five", &["--version", "0.0.5"]);
+    for says in [
+        "MCP server 'five' wasn't added",
+        "couldn't install @microsoft/devbox-mcp 0.0.5",
+        "No matching version found for @microsoft/devbox-mcp@0.0.5",
+    ] {
+        assert!(!ran.ok && ran.out.contains(says), "{says}: {}", ran.out);
+    }
+    assert_eq!(devbox_installs(&home), ["0.0.3-alpha.4", "0.0.4-beta.1"]);
+    let list = home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+    assert!(
+        list.contains("app/devbox") && list.contains("app/next") && !list.contains("app/five"),
+        "{list}"
+    );
+}
+
+#[test]
+fn devbox_server_runs_with_node_not_npx() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    let npm = home.fake_npm();
+    home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "devbox",
+        "--devbox",
+        "--profile",
+        "alice",
+    ]);
+    let script = home
+        .path()
+        .join("mcp")
+        .join("devbox")
+        .join("0.0.3-alpha.4")
+        .join("node_modules")
+        .join("@microsoft")
+        .join("devbox-mcp")
+        .join("dist")
+        .join("devbox-mcp-server.mjs");
+    let script = script.to_str().unwrap();
+
+    // Tasks start it with node on its install's script, never with npx, which would install
+    // the package again at each start.
+    let profile = proofkin::Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    let shares: Value =
+        serde_json::from_slice(&std::fs::read(profile.shares_path()).unwrap()).unwrap();
+    let saved = &shares["shares"][0]["mcp"]["devbox"];
+    assert_eq!(saved["command"], "node");
+    assert_eq!(saved["args"], json!([script]));
+
+    // Proofkin's check starts it so too: mcp list checks the install in use.
+    let before = server_starts(&npm).len();
+    let list = home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+    assert!(list.contains(&format!("node {script}")), "{list}");
+    let starts = server_starts(&npm);
+    assert_eq!(starts.len(), before + 1);
+    assert_eq!(starts[before], json!([script]));
+
+    // npm only installed it, once.
+    let runs = npm_runs(&npm);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0][0], "install");
+}
+
+#[test]
+fn mcp_list_shows_devbox_rules() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    let npm = home.fake_npm();
+    home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "devbox",
+        "--devbox",
+        "--allow-arg",
+        "devbox_action:action=start",
+        "--profile",
+        "alice",
+    ]);
+    home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "adx",
+        "--azure-data-explorer",
+        "--profile",
+        "alice",
+    ]);
+    let list = || home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+    let install = home.path().join("mcp").join("devbox").join("0.0.3-alpha.4");
+
+    // Its version, its install, checked, and its rules: what it allows, and what it never does.
+    let shown = list();
+    let checked = format!(
+        "install: installed and checked in {} (node v",
+        install.display()
+    );
+    for line in [
+        "preset: Microsoft Dev Box (--devbox), @microsoft/devbox-mcp 0.0.3-alpha.4, reads and \
+         start, stop or restart; never create, delete or repair",
+        &checked,
+        "; it lists the tools of 0.0.3-alpha.4)",
+        "never: creating, deleting and repairing dev boxes (devbox_resource operation=create or \
+         delete, devbox_action action=repair), whatever rules are added",
+        "rule: --allow-arg devbox_resource:operation=read",
+        "rule: --allow-arg project_resource:operation=read",
+        "rule: --allow-arg pool_resource:operation=read",
+        "rule: --allow-arg schedule_resource:action=listAll",
+        "rule: --allow-arg devbox_action:action=start,stop,restart",
+        "rule: --allow-arg devbox_action:action=start",
+    ] {
+        assert!(shown.contains(line), "{line}: {shown}");
+    }
+    // Azure Data Explorer's server has no install of Proofkin's, nor more than its rules.
+    assert_eq!(shown.matches(" install: ").count(), 1, "{shown}");
+    assert_eq!(shown.matches(" never: ").count(), 1, "{shown}");
+
+    // It shows the install as its check finds it now, and changes nothing.
+    let runs = npm_runs(&npm).len();
+    let script = install
+        .join("node_modules")
+        .join("@microsoft")
+        .join("devbox-mcp")
+        .join("dist")
+        .join("devbox-mcp-server.mjs");
+    std::fs::remove_file(script).unwrap();
+    let broken = format!(
+        "install: installed in {}, but broken (dist/devbox-mcp-server.mjs is missing): Proofkin \
+         installs it again from scratch before it uses the server",
+        install.display()
+    );
+    let shown = list();
+    assert!(shown.contains(&broken), "{shown}");
+    std::fs::remove_dir_all(&install).unwrap();
+    let missing = format!(
+        "install: not installed in {}: Proofkin installs it with npm before it uses the server",
+        install.display()
+    );
+    let shown = list();
+    assert!(shown.contains(&missing), "{shown}");
+    assert_eq!(npm_runs(&npm).len(), runs, "listing installs nothing");
+    assert!(!install.exists());
+}
+
+/// Set in the process [`make_devbox_ready`] starts: the Proofkin home whose Dev Box server it
+/// makes ready.
+const READY_HOME: &str = "PROOFKIN_TEST_DEVBOX_READY_HOME";
+
+/// What a task or Chat does before it starts alice's Dev Box server `app/devbox` in `home`
+/// ([`proofkin::mcp_preset::McpPreset::ready`]), in a process of its own whose Proofkin home and
+/// npm are `home`'s, as an agent's are: whether it could, and what it printed.
+fn make_devbox_ready(home: &Home) -> Ran {
+    let test = "devbox_server_reinstalls_a_missing_or_broken_install_before_it_starts";
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(READY_HOME, home.path())
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_NPM", home.npm_dir().join(NPM_LAUNCHER))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    ran(out)
+}
+
+#[test]
+fn devbox_server_reinstalls_a_missing_or_broken_install_before_it_starts() {
+    // In the process make_devbox_ready starts: only what a task or Chat does first.
+    if let Some(home) = std::env::var_os(READY_HOME) {
+        let profile =
+            proofkin::Profile::open_in(&Path::new(&home).join("profiles"), "alice").unwrap();
+        let shares = profile.shares().unwrap();
+        let server = &shares.get("app").unwrap().mcp["devbox"];
+        let preset = server.preset.clone().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Err(e) = runtime.block_on(preset.ready()) {
+            panic!("the server can't start: {e:#}");
+        }
+        return;
+    }
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.proofkin_ok(&["share", "add", "app", path, "--profile", "alice"]);
+    let npm = home.fake_npm();
+    home.proofkin_ok(&[
+        "mcp",
+        "add",
+        "app",
+        "devbox",
+        "--devbox",
+        "--profile",
+        "alice",
+    ]);
+    assert_eq!(npm_runs(&npm).len(), 1);
+    let install = home.path().join("mcp").join("devbox").join("0.0.3-alpha.4");
+    let script = install
+        .join("node_modules")
+        .join("@microsoft")
+        .join("devbox-mcp")
+        .join("dist")
+        .join("devbox-mcp-server.mjs");
+    let dependency = install
+        .join("node_modules")
+        .join("@azure")
+        .join("msal-node-runtime");
+    let list = || home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+    let checked = format!(
+        "install: installed and checked in {} (node v",
+        install.display()
+    );
+
+    // Whole, it is used as it is.
+    let ran = make_devbox_ready(&home);
+    assert!(ran.ok, "{}", ran.out);
+    assert_eq!(npm_runs(&npm).len(), 1, "nothing was installed");
+
+    // Broken as a start killed during npx's install once left it, a dependency without its
+    // dist/, it is installed again from scratch with npm before the server starts.
+    std::fs::remove_dir_all(dependency.join("dist")).unwrap();
+    std::fs::write(install.join("left.txt"), "only in the broken install").unwrap();
+    let shown = list();
+    for says in [
+        "but broken (the server didn't answer initialize: it stopped",
+        "ERR_MODULE_NOT_FOUND",
+    ] {
+        assert!(shown.contains(says), "{says}: {shown}");
+    }
+    let ran = make_devbox_ready(&home);
+    assert!(ran.ok, "{}", ran.out);
+    let runs = npm_runs(&npm);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[1][..2], ["install", "--prefix"]);
+    assert_eq!(
+        runs[1].last().map(String::as_str),
+        Some("@microsoft/devbox-mcp@0.0.3-alpha.4")
+    );
+    assert!(!install.join("left.txt").exists(), "not from scratch");
+    assert_eq!(devbox_installs(&home), ["0.0.3-alpha.4"]);
+    let shown = list();
+    assert!(shown.contains(&checked), "{shown}");
+
+    // Missing, it is installed before the server starts.
+    std::fs::remove_dir_all(&install).unwrap();
+    let ran = make_devbox_ready(&home);
+    assert!(ran.ok, "{}", ran.out);
+    assert_eq!(npm_runs(&npm).len(), 3);
+    assert!(script.is_file());
+    let shown = list();
+    assert!(shown.contains(&checked), "{shown}");
+
+    // When npm can't install it again, the server isn't started: the task or Chat fails, saying
+    // why, and the install in use stays as it was.
+    std::fs::remove_file(&script).unwrap();
+    let registry = json!({"0.0.3-alpha.4": {"killed": true}});
+    std::fs::write(npm.join("registry.json"), registry.to_string()).unwrap();
+    let ran = make_devbox_ready(&home);
+    for says in [
+        "the server can't start",
+        "couldn't install @microsoft/devbox-mcp 0.0.3-alpha.4",
+        "npm install @microsoft/devbox-mcp@0.0.3-alpha.4 failed",
+    ] {
+        assert!(!ran.ok && ran.out.contains(says), "{says}: {}", ran.out);
+    }
+    assert_eq!(npm_runs(&npm).len(), 4);
+    assert!(
+        install.is_dir() && !script.exists(),
+        "the install in use changed"
+    );
+    assert_eq!(devbox_installs(&home), ["0.0.3-alpha.4"]);
 }
 
 #[test]

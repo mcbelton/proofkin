@@ -396,8 +396,8 @@ pub(super) async fn remove_plugin(
     Ok(Json(json!({ "changes": changes.lines })))
 }
 
-/// The folders that can offer MCP servers, what each offers, and the server
-/// templates of enabled plugins.
+/// The folders that can offer MCP servers, what each offers, the built-in servers' tested
+/// versions and tools, and the server templates of enabled plugins.
 pub(super) async fn mcp_state(State(s): State<AppState>) -> Json<Value> {
     use crate::workiq::{
         changes::{ACTION_TOOL, TOOLS},
@@ -415,6 +415,10 @@ pub(super) async fn mcp_state(State(s): State<AppState>) -> Json<Value> {
         "azure_data_explorer": {
             "version": crate::mcp_preset::ADX_VERSION,
             "tools": crate::mcp_preset::ADX_TOOLS,
+        },
+        "devbox": {
+            "version": crate::mcp_preset::DEVBOX_VERSION,
+            "tools": crate::mcp_preset::DEVBOX_TOOLS,
         },
         "shares": shares.shares.iter().filter(|sh| sh.name != DATA_SHARE).map(|sh| json!({
             "name": sh.name,

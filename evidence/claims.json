@@ -1728,6 +1728,36 @@
       ]
     },
     {
+      "id": "MCP-9",
+      "area": "security",
+      "claim": "mcp add --devbox offers Microsoft Dev Box to a folder's tasks in one command, under its owner's rule (#886): it runs node on @microsoft/devbox-mcp V installed in Proofkin's own folder (mcp/devbox/V in Proofkin's home), never npx -y …@latest, where V defaults to the tested 0.0.3-alpha.4 and --version takes only an exact version, not a tag such as latest or a range. It allows devbox_resource, project_resource, pool_resource, schedule_resource, get_operation_status, devbox_entra_id_check, devbox_think, search_doc and devbox_action, with argument rules that let through only reads (operation=read, and schedule_resource action=listAll) and the power actions (devbox_action action=start, stop or restart); devbox_action getRemoteConnection, schedule_resource delayAll and skipAll, and task_resource are left out. Creating, deleting and repairing dev boxes (devbox_resource operation=create or delete, devbox_action action=repair) are never allowed: a call that asks for one is refused before it reaches the server, however it words it; --tool and --allow-arg can't add them, and the error says why; rules of the owner's own may only narrow what the preset allows; and a server whose rules were edited by hand gets the preset's rules back when its folder is loaded. mcp list names the preset and its version, and the boss's list of presets for the web UI's MCP server form has its version and tools.",
+      "tests": [
+        "lib::mcp_preset::devbox_preset_pins_default_version",
+        "lib::mcp_preset::devbox_preset_allows_reads_and_power_only",
+        "lib::mcp_preset::devbox_preset_refuses_create_delete_repair",
+        "factory::devbox_preset_takes_version",
+        "factory::devbox_preset_refuses_create_delete_repair_added_with_tool_and_allow_arg",
+        "ui::ui_offers_the_azure_data_explorer_preset_with_its_rules"
+      ]
+    },
+    {
+      "id": "MCP-10",
+      "area": "security",
+      "claim": "Proofkin installs the Dev Box preset's @microsoft/devbox-mcp V once in its own folder and checks it before using it (#886). mcp add --devbox checks the offer first, then installs exactly V with npm install --prefix (--save-exact) into a new .partial folder in mcp/devbox, which takes the place of mcp/devbox/V only once it passes the check, and saves the server only then; another server of V uses the same install, and a version npm can't install adds nothing. The check (one function, for doctor too) needs Node.js 18 or later (it says so when node is missing or older), the package's package.json saying V, dist/devbox-mcp-server.mjs, the server started as tasks start it, node on that script (never npx), answering initialize, and its tools/list being the ten tools of 0.0.3-alpha.4, in any order: it reports the tools that are missing and those that are new, and such a version isn't installed, nor installed again when the install in use lists them. Before a task or Chat starts the server, a missing or broken install (a dependency without its dist/ that fails with ERR_MODULE_NOT_FOUND, a missing script, another version, a server that stops without answering) is installed again from scratch with the npm and in the Proofkin home of the agent that runs it, and a server that can't be made ready isn't started: the task fails before its model runs; a server that is only slow to answer fails its check but isn't installed again over the one in use; an install killed midway, or one that fails its check, never takes the place of the one in use, which stays as it was, and what such installs leave behind goes with the next one. mcp list shows the Dev Box server's version, whether its install is there and checked (or broken, or missing, without installing it), its argument rules, and that creating, deleting and repairing dev boxes are never allowed, whatever rules are added.",
+      "tests": [
+        "lib::mcp_preset::devbox::devbox_install_check_reinstalls_broken_install",
+        "lib::mcp_preset::devbox::devbox_tools_list_matches_pinned_version",
+        "lib::mcp_preset::devbox::devbox_tools_list_reports_missing_and_new_tools",
+        "lib::mcp_preset::devbox::devbox_server_needs_node_18_or_later",
+        "lib::llm::a_task_whose_devbox_server_cant_be_made_ready_never_reaches_the_model",
+        "lib::mcp_client::chat_doesnt_start_a_devbox_server_that_cant_be_made_ready",
+        "factory::devbox_install_pins_version_with_npm_prefix",
+        "factory::devbox_server_runs_with_node_not_npx",
+        "factory::devbox_server_reinstalls_a_missing_or_broken_install_before_it_starts",
+        "factory::mcp_list_shows_devbox_rules"
+      ]
+    },
+    {
       "id": "SCH-1",
       "area": "squads",
       "claim": "Plans and playbooks run on their own at set times (every N minutes, hours or days, daily, on weekdays or given days, in local time) while the agent runs: due schedules start without overlapping themselves, a run missed while the agent was off runs once when it starts (when its peers are back), and each run is a saved evidence run whose verdict is recorded; schedules are managed from the CLI and the web UI (add, pause, resume, run now, delete).",

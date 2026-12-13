@@ -89,8 +89,8 @@ pub struct McpServer {
     /// Rules on the arguments of its tools, checked before each call reaches the server.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arg_rules: Vec<ArgRule>,
-    /// The built-in server it was made from, if any (`--azure-data-explorer`): it must
-    /// stay what the preset makes (see [`McpPreset::check`]).
+    /// The built-in server it was made from, if any (`--azure-data-explorer`, `--devbox`):
+    /// it must stay what the preset makes (see [`McpPreset::check`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<McpPreset>,
     /// Other people's peers that may use it too, by allowlist name or `#squad`: the
@@ -217,6 +217,11 @@ impl ArgRule {
             | ArgRule::DenyPrefix { tool, .. }
             | ArgRule::Deny { tool, .. } => tool,
         }
+    }
+
+    /// Whether it applies to calls of `tool`: the providers can't tell `a.b` and `a_b` apart.
+    pub fn applies_to(&self, tool: &str) -> bool {
+        tool_key(self.tool()) == tool_key(tool)
     }
 
     fn arg(&self) -> &str {
@@ -611,11 +616,10 @@ impl McpServer {
     /// object; null: none), if they do. A rule applies to the tools the providers can't
     /// tell apart from its own (`a.b` and `a_b`).
     pub fn arg_refusal(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
-        let key = tool_key(tool);
         let rules: Vec<&ArgRule> = self
             .arg_rules
             .iter()
-            .filter(|r| tool_key(r.tool()) == key)
+            .filter(|r| r.applies_to(tool))
             .collect();
         if rules.is_empty() {
             return None;

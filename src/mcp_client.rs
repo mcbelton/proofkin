@@ -19,7 +19,7 @@ use crate::mcp::McpServer;
 use crate::workiq::client::Tool;
 
 /// The MCP version Proofkin speaks.
-const PROTOCOL_VERSION: &str = "2025-06-18";
+pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
 /// How long a server may take to start and answer, or to list its tools.
 pub const LIST_WAIT: Duration = Duration::from_secs(30);
 /// How long a tool call may take.
@@ -88,6 +88,10 @@ impl McpClient {
         }
         if server.sse {
             bail!("the server speaks MCP's older HTTP and SSE transport, which Chat doesn't use");
+        }
+        // A built-in server's install must be there and whole before it starts.
+        if let Some(preset) = &server.preset {
+            preset.ready().await?;
         }
         let session = match (&server.command, &server.url) {
             (Some(command), _) => Session::Local(Box::new(Local::start(command, server, dir)?)),
@@ -489,5 +493,25 @@ impl Remote {
             }
         }
         bail!("the server's event stream has no answer to request {id}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_preset::McpPreset;
+
+    #[tokio::test]
+    async fn chat_doesnt_start_a_devbox_server_that_cant_be_made_ready() {
+        let mut server = McpServer::local("no-such-program-for-proofkin", Vec::new());
+        // Its version changed by hand to one that can't be installed: no install is touched.
+        server.preset = Some(McpPreset::DevBox {
+            version: "latest".into(),
+        });
+        let Err(err) = McpClient::connect(&server, None, LIST_WAIT).await else {
+            panic!("it started");
+        };
+        let err = err.to_string();
+        assert!(err.contains("--version \"latest\" isn't an exact"), "{err}");
     }
 }
