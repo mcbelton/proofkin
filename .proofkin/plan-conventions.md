@@ -27,6 +27,8 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
 - Each step is sized to finish within about an hour of the model's time: one Copilot run stops
   after an hour and goes on in another attempt, which costs again. Split a large change into
   steps by area or by part, and give a step that may still run longer `attempts=3`.
+- A review step gets `attempts=2`: a whole-change review often passes the model's hour, and with
+  one attempt that fails the plan (#2490).
 - Combine related work: before planning an issue, check the open issues that no running plan
   works on, and put those that change the same area or files, or that build on each other,
   in the same plan and pull request (for example #2187 with #1847). Each step names the issue
