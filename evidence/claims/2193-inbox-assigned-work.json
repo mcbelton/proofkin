@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ASSIGNED-WORK-BUILT-IN",
+      "area": "inbox",
+      "claim": "Proofkin has the assigned-work handler built in (#2193, src/inbox/actions/assigned_work.rs), registered with the Inbox's actions engine: the handler made from it, named in any case, handles the kind work-item, needs no description of its own, proposes a plan and a comment at practice, and follows the plans it starts through until their pull requests merge, looking every 30 minutes, for 7 days and 10 runs at most; a follow until a mail is answered is refused for it, naming the follow. Triage's catalog lists its kind with what it covers, which triage then names, in any case, and the web UI's API lists the built-in with its kind, what it covers and its follow.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::the_assigned_work_handler_is_built_in_and_triage_names_its_kind"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-GITHUB",
+      "area": "inbox",
+      "claim": "The assigned-work handler (#2193), against a fake model, a fake Work IQ and a fake gh serving github.com and a GHE.com host, takes the issues assigned to the owner in the repositories on for her Inbox, as GitHub says when it runs, read with each repository's account: on github.com, its gh auth account's login; on the GHE.com host, the login GitHub gives the repository's token. Its model gets each issue it takes (what Proofkin checked, its state and labels, its title, its description without Proofkin's own markers, and its discussion) in an envelope of its own, after the built-in's instructions, and only that issue to act on, never the repository triage named; its plan and its question go by their policies, practice, the issue read again with the repository's account, still hers, for its plan. It leaves out, each with why, an issue assigned to someone else, one in a repository that isn't on for the Inbox, and a pull request, reading no discussion of them; with nothing left, the run is refused and no model is asked.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::issues_assigned_to_alice_on_github_com_and_ghe_com_are_taken_and_the_rest_left_out"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-SETTINGS",
+      "area": "inbox",
+      "claim": "The assigned-work handler's settings (inbox/assigned-work.json, #2193) default to work in every repository on for the Inbox, assigned to the accounts they are connected with. They can take work in work repositories only, leaving another repository's issue out with why, and give the owner's own names on a host, so that an issue assigned to her own login there is taken. A repository where the handler's comment and plan are both off is left out, and with nothing left, the run is refused and no model is asked. Settings naming a host that isn't one, a name its host can't give, or too many names are refused, saying why, and a run with them stops, saying why, and tries again later.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::its_settings_take_work_repositories_only_and_alices_own_names"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-AZURE-BOARDS",
+      "area": "inbox",
+      "claim": "The assigned-work handler (#2193), against a fake model and the fake az, takes the Azure Boards work items assigned to the owner in the project of an Azure Repos repository on for her Inbox, under the area paths of its work items, as Azure Boards says when it runs, read with the repository's account: assigned to the user az signed in, or for a repository connected with an Azure DevOps token, to the token's user, as an @Me WIQL query made with that token says. Its model gets each work item it takes as plan drafting reads it (title, description, acceptance criteria and discussion), with its state and tags, in an envelope of its own, and only it to act on. A work item assigned to someone else, or outside the area paths, is left out with why, its discussion unread, and no model is asked.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::work_items_assigned_to_alice_in_azure_boards_are_taken_and_the_rest_left_out"
+      ]
+    }
+  ]
+}

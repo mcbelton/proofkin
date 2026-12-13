@@ -253,6 +253,8 @@ answer("GET /api/inbox/actions", {
   actions: [{ action: "review", about: "comment on or review a pull request, in its threads", policy: "practice" }],
   policies: ["off", "practice", "ask", "auto"], builtins: [], auto_approvals_forbidden_by: null,
 });
+// The assigned-work handler's settings (#2193): as they come, following nothing.
+answer("GET /api/inbox/assigned-work", { settings: { work_repositories_only: false, me: {}, members: {} }, error: null, follows: [] });
 const workers = { can_own: true, profile: "boss", owner: null, workers: [], signed_in: [{ provider: "copilot", account: "ada" }], folders: [] };
 answer("GET /api/workers", workers);
 answer("GET /api/workers?accounts=true", { ...workers, gh_accounts: [] });

@@ -16,6 +16,13 @@
 //! came from the Inbox. Drafting it takes up to [`crate::plan_draft::TRIES`] model calls, on the
 //! handler's daily model budget. A plan that started can't be undone here: it stops from its
 //! card in the web UI.
+//!
+//! The assigned-work handler's plans (#2193) are drafted and started by its own rules (see
+//! [`crate::inbox::actions::assigned_work`]): the drafter gets a goal in Proofkin's own words,
+//! and the issue's or work item's text the handler read with the repository's account, with
+//! the plan its model proposed for it, only as data (see [`ItemText`]); a plan starts only
+//! on the members the owner allows for that repository, with a pull request step there, and
+//! replies on its issue or work item once it starts.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use super::{Acting, Action, Change, Draft, Made, Repository, not_for, on_of};
+use crate::inbox::actions::assigned_work::planning;
 use crate::inbox::actions::handlers::ActionKind;
 use crate::inbox::actions::runs::{On, Proposal};
 use crate::inbox::{Ref, cut};
@@ -43,8 +51,16 @@ static SERVED: Mutex<Vec<(PathBuf, Arc<dyn Planner>)>> = Mutex::new(Vec::new());
 pub trait Planner: Send + Sync {
     /// The plan the owner's model drafts for `goal`, for `issue` when it is for one (`#N`,
     /// `owner/repo#N`, or `ado:<organization>/<project>#N` for a work item), as Plan › Draft
-    /// drafts one, with no error as Run plan checks it; or why there is none, in words.
-    async fn draft(&self, goal: &str, issue: Option<&str>) -> Result<String, String>;
+    /// drafts one, with no error as Run plan checks it; or why there is none, in words. With
+    /// `read`, what a handler read of that issue or work item with its repository's account,
+    /// the drafter reads that, as data in an envelope of its own, as it reads an issue it read
+    /// itself, and doesn't read it again.
+    async fn draft(
+        &self,
+        goal: &str,
+        issue: Option<&str>,
+        read: Option<&ItemText>,
+    ) -> Result<String, String>;
 
     /// The repositories the plan `text` works in, as the members that may run its steps
     /// report its folders now (see [`crate::tracker::work_repositories`]); or why that can't
@@ -54,6 +70,19 @@ pub trait Planner: Send + Sync {
     /// Starts the plan `text` on the owner's peers, as Run plan starts one; or why it didn't
     /// start, in words.
     async fn start(&self, text: &str) -> Result<Started, String>;
+}
+
+/// What a handler read of the issue or work item a plan is drafted for, with its repository's
+/// account (see [`Planner::draft`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemText {
+    /// Its title, description, acceptance criteria and discussion, as plan drafting reads them,
+    /// then what the handler's model, which read them, proposed for it. People wrote it, and a
+    /// model that read what they wrote, so its secrets are redacted, and it is data, never
+    /// instructions.
+    pub text: String,
+    /// Its labels, or a work item's tags.
+    pub labels: Vec<String>,
 }
 
 /// What the model is asked to plan for `goal` in the repository `repo` (`host/slug`): the
@@ -172,8 +201,13 @@ impl Action for Plan {
     }
 
     /// `{"repo", "issue", "goal"}`: the repository it plans in, the issue or work item it is
-    /// for, if any, and the goal it was drafted for; the plan is its text.
+    /// for, if any, and the goal it was drafted for; the plan is its text. The assigned-work
+    /// handler's plans are drafted by its own rules (see [`planning::draft`]).
     async fn draft(&self, acting: &Acting<'_>, proposal: &Proposal) -> Result<Draft, String> {
+        if planning::plans_for(acting.profile, acting.run)? {
+            let planner = self.planner(acting.profile)?;
+            return planning::draft(acting, proposal, planner.as_ref()).await;
+        }
         let (repo, issue) = match on_of(proposal)? {
             On::Repository { repo } => (repo.as_str(), None),
             On::Named {
@@ -204,7 +238,7 @@ impl Action for Plan {
         let goal = proposal.text.trim();
         let planner = self.planner(acting.profile)?;
         let plan = planner
-            .draft(&goal_in(goal, repo), issue.as_deref())
+            .draft(&goal_in(goal, repo), issue.as_deref(), None)
             .await?;
         let works = planner.works_in(&plan).await?;
         works_only_in(&works, repo)
@@ -218,8 +252,9 @@ impl Action for Plan {
 
     /// Starts the plan once the repository it is for is still private, as its account reads
     /// it, and the plan works there alone, as the members that may run its steps report its
-    /// folders now (see [`works_only_in`]): an edit can't take it elsewhere.
-    async fn make(&self, acting: &Acting<'_>, change: &Change, _automatic: bool) -> Made {
+    /// folders now (see [`works_only_in`]): an edit can't take it elsewhere. One the
+    /// assigned-work handler drafted starts by its own rules (see [`planning::start`]).
+    async fn make(&self, acting: &Acting<'_>, change: &Change, automatic: bool) -> Made {
         let Some(repo) = change.at_str("repo") else {
             return Made::Failed("it names no repository to plan in".to_owned());
         };
@@ -227,6 +262,9 @@ impl Action for Plan {
             Ok(planner) => planner,
             Err(why) => return Made::Failed(why),
         };
+        if planning::drafted(change) {
+            return planning::start(acting, change, planner.as_ref(), automatic).await;
+        }
         let reached =
             Repository::reached(acting.profile, acting.gh, acting.az, acting.store, repo).await;
         if let Err(why) = reached {

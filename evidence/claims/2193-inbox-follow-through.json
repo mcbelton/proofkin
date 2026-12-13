@@ -1,0 +1,76 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ASSIGNED-WORK-FOLLOW-THROUGH-MERGED",
+      "area": "inbox",
+      "claim": "A plan the assigned-work handler started for an issue assigned to the owner on github.com (#2193, src/inbox/actions/assigned_work/through.rs) is followed through until its pull request merges, against a fake model, a fake planner and a fake gh: its follow starts with the plan, on the issue and the plan's run, by the built-in's follow (every 30 minutes, for 7 days and 10 runs at most), and doesn't look before its next look. Each look reads the issue and lists the repository's pull requests with the repository's account, counting on the handler's daily budget of looks, until it finds the plan's own, the one whose description names the plan's run, not another plan's. It reports on the issue, in Proofkin's own words with the AI label and by the handler's comment policy there, that the pull request opened and was approved, each as a run of its own with no model counting as one of its runs; once it merged, it says so, is done with what showed it, and looks no more.",
+      "tests": [
+        "lib::inbox::actions::following_through::a_plan_for_an_issue_is_followed_through_until_its_pull_request_merges"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-FOLLOW-THROUGH-TIME-BOUND",
+      "area": "inbox",
+      "claim": "A plan the assigned-work handler started for an Azure Boards work item (#2193) is followed through with the fake az and the repository's account: the work item's state and category, then the Azure Repos pull request whose description names the plan's run, found with az repos pr list and reported on the work item once open. A follow-through needs no Work IQ. When its pull request doesn't merge within its time bound, its first look past the bound reads nothing and gives up, posting a note on the work item in Proofkin's own words with the AI label, that the owner takes it from here, by the handler's comment policy there, and hands the request over to the owner, who then holds it.",
+      "tests": [
+        "lib::inbox::actions::following_through::a_plan_for_a_work_item_gives_up_at_its_time_bound_with_a_note_on_it"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-FOLLOW-THROUGH-CLOSED",
+      "area": "inbox",
+      "claim": "A plan the assigned-work handler started for an issue (#2193) whose pull request is closed without being merged ends its follow-through, against a fake model, a fake planner and a fake gh: the look that finds it so gives up, with its note on the issue, where its plan replied, in Proofkin's own words with the AI label, by the handler's comment policy there; it hands the request over to the owner, who then holds it, and looks no more.",
+      "tests": [
+        "lib::inbox::actions::following_through::a_follow_through_gives_up_with_a_note_once_its_pull_request_closes_unmerged"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-FOLLOW-THROUGH-RESTART",
+      "area": "inbox",
+      "claim": "The assigned-work handler's follow-throughs (#2193) are kept across a restart of the agent, each with its plan's run, what it last saw, its next look and its deadline. After a restart within its time bound, one doesn't look before its next look, then finds that its plan's pull request merged meanwhile, says so on its issue and is done; one whose time bound passed while the agent was stopped gives up at its first look, with its note on its issue, where its plan replied.",
+      "tests": [
+        "lib::inbox::actions::following_through::follow_throughs_go_on_after_a_restart_within_their_time_bound"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-ONE-PLAN",
+      "area": "inbox",
+      "claim": "An issue gets one plan of the assigned-work handler at a time (#2193): while Proofkin follows a plan started for it through, against a fake model, a fake planner and a fake gh, its request triaged again (a new notification joining it) runs the handler, which leaves the issue out, naming the follow, so that its run is refused, no model is asked, no other plan starts and nothing more is posted. A new triage as for the owner's information doesn't end the follow-through, which follows its plan, not its request's triage, so the triage after it gets no other plan either. Of two plans for an issue that waited for the owner's sign-off, the one signed off second doesn't start, saying why, nor reply. Once the owner stops the follow-through, a new triage plans for the issue again, followed through anew.",
+      "tests": [
+        "lib::inbox::actions::following_through::an_issue_gets_no_other_plan_while_its_plan_is_followed_through"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-SETTINGS-SAVED",
+      "area": "inbox",
+      "claim": "The assigned-work handler's settings (#2193, inbox/assigned-work.json) are saved under their lock as the command line and the web UI's API save them: a repository named by its URL is kept as the Inbox names it, members once and without their @, a host in lower case and each name once. A repository that isn't connected, a member or a login that isn't one, and taking away what they don't have are refused, naming what is wrong, and change nothing. They are enforced: only a work repository's issue assigned to one of the owner's own names is planned, for the members saved, and once the repository's members are taken away no plan is drafted for its work; the web UI's change replaces them whole.",
+      "tests": [
+        "lib::inbox::actions::following_through::the_handlers_settings_are_saved_checked_and_enforced"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-COMMANDS",
+      "area": "inbox",
+      "claim": "proofkin inbox assigned-work show shows the assigned-work handler's settings (#2193), saying what none of them means and how to make a handler from it, then each plan it follows through with its pull request and deadline (--json as the web UI's API answers it); set changes only what it is given and refuses, naming the option and changing nothing, a repository that isn't connected, a member or a login that isn't one, a value without its key, taking away what isn't there, and nothing to change. proofkin inbox follow list lists every follow, extend gives one more hours and runs, and stop stops it, after which it can't be extended. A digital worker's profile is refused each.",
+      "tests": [
+        "inbox::the_assigned_work_commands_show_and_change_its_settings_and_its_follows"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-API",
+      "area": "inbox",
+      "claim": "GET and PUT /api/inbox/assigned-work (#2193) answer only the owner's own session: without a token or with an MCP or A2A agent's token they are refused (401), and on a digital worker's agent forbidden (403). GET answers the settings, as they come until changed, and the plans the handler follows through, not other handlers' follows; PUT replaces the settings whole and answers them as GET does, as each run then reads them. What is wrong (a repository that isn't connected, a member or a login that isn't one, a value of the wrong shape, a field it doesn't take) is refused with 400 naming the field and changes nothing, and settings that aren't valid are answered with why, and can be replaced.",
+      "tests": [
+        "inbox::the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alone"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-UI",
+      "area": "inbox",
+      "claim": "Settings › Inbox › Inbox actions shows the assigned-work handler's settings after the handlers (#2193), or why they aren't valid or can't be read, and hides on a digital worker's agent. Change… opens a dialog with them, a host or a repository a line, says a line that isn't one under its field without sending anything, sends them whole, says Saving…, shows the agent's refusal under the field it names keeping what was typed, and once saved shows them with focus back on Change…; Cancel sends nothing. Each plan it follows through shows where it stands, with Extend… (inline, Extending…, a refusal keeping what was typed) and Stop (asking first, Stopping…, a refusal on its card), kept in the Inbox panel too. Add a handler… started from the built-in brings its kind and its follow-through, which the handler is added with, keeping the built-in's actions.",
+      "tests": [
+        "ui::inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs"
+      ]
+    }
+  ]
+}

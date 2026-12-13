@@ -28,6 +28,15 @@
 // its webhook extension does; else it prints each of its `events` on a line of its own, once the
 // file <log>.<after> exists when it names one, then waits to be killed if it should `stay`, or
 // else ends, as a dropped connection does.
+//
+// The assigned-work handler (#2193) reads an issue's `title`, `body`, `assignees` (logins),
+// `labels` (names) and its discussion: its own `comments` (each `{ user: { login }, body,
+// created_at }`), then those the actions posted, by octo; an issue that is a pull request says
+// `pull: true`, and one with `fail` (an HTTP status) fails each read of it so, as GitHub's server
+// errors do. `gh api user` answers the login of the token in gh's environment: the account
+// gh signed in with it, or the login `logins` gives that token. Its follow-throughs list a
+// repository's pull requests (`gh api repos/<owner>/<repo>/pulls?state=all…`), newest first, each
+// with its description (a pull request's `body`).
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -80,6 +89,13 @@ if (args[0] === "auth" && args[1] === "token") {
   }
   const answer = ["HTTP/2.0 200 OK", "Content-Type: application/json; charset=utf-8", ...head, ""];
   process.stdout.write([...answer, JSON.stringify(feed.threads || [])].join("\r\n"));
+} else if (args[0] === "api" && args[args.length - 1] === "user") {
+  const host = flag("--hostname") || "github.com";
+  const token = process.env.GH_TOKEN;
+  const signedInAs = Object.entries(signedIn[host] || {}).find(([, given]) => given === token);
+  const login = signedInAs ? signedInAs[0] : (inbox.logins || {})[token];
+  if (!login) fail(401, "Bad credentials");
+  console.log(JSON.stringify({ login }));
 } else if (args[0] === "api") {
   const endpoint = args[args.length - 1];
   const [, owner, name, rest] = endpoint.match(/^repos\/([^/]+)\/([^/?]+)(\/[^?]*)?/) || [];
@@ -177,7 +193,22 @@ function actions(slug, rest, write) {
     return found;
   };
   let m;
-  if ((m = rest.match(/^\/pulls\/(\d+)$/)) && method === "GET") {
+  if (rest === "/pulls" && method === "GET") {
+    const listed = Object.entries(inbox.pulls || {})
+      .filter(([key]) => key.startsWith(`${slug}#`))
+      .map(([key, found]) => {
+        const number = Number(key.slice(slug.length + 1));
+        return {
+          number,
+          state: found.state || "open",
+          merged_at: found.merged === true ? "2026-12-01T09:00:00Z" : null,
+          body: found.body === undefined ? null : found.body,
+          html_url: `${web}/pull/${number}`,
+        };
+      })
+      .sort((a, b) => b.number - a.number);
+    console.log(JSON.stringify(listed));
+  } else if ((m = rest.match(/^\/pulls\/(\d+)$/)) && method === "GET") {
     const found = pull(m[1]);
     console.log(JSON.stringify({
       number: Number(m[1]),
@@ -201,7 +232,27 @@ function actions(slug, rest, write) {
   } else if ((m = rest.match(/^\/issues\/(\d+)$/)) && method === "GET") {
     const issue = (inbox.issues || {})[m[1]];
     if (!issue || (issue.repo && issue.repo !== slug)) fail(404, "Not Found");
-    console.log(JSON.stringify({ number: Number(m[1]), state: issue.state, state_reason: issue.state_reason || null }));
+    if (issue.fail) fail(issue.fail, "Server Error");
+    const posted = Object.values(inbox.comments || {}).filter((comment) => comment.issue === `${slug}#${m[1]}`);
+    console.log(JSON.stringify({
+      number: Number(m[1]),
+      state: issue.state,
+      state_reason: issue.state_reason || null,
+      title: issue.title || "",
+      body: issue.body === undefined ? null : issue.body,
+      assignees: (issue.assignees || []).map((login) => ({ login })),
+      labels: (issue.labels || []).map((name) => ({ name })),
+      comments: (issue.comments || []).length + posted.length,
+      html_url: `${web}/${issue.pull ? "pull" : "issues"}/${m[1]}`,
+      ...(issue.pull ? { pull_request: { html_url: `${web}/pull/${m[1]}` } } : {}),
+    }));
+  } else if ((m = rest.match(/^\/issues\/(\d+)\/comments$/)) && method === "GET") {
+    const issue = (inbox.issues || {})[m[1]];
+    if (!issue || (issue.repo && issue.repo !== slug)) fail(404, "Not Found");
+    const posted = Object.entries(inbox.comments || {})
+      .filter(([, comment]) => comment.issue === `${slug}#${m[1]}`)
+      .map(([id, comment]) => ({ id: Number(id), user: { login: "octo" }, body: comment.body, created_at: "2026-12-01T09:00:00Z" }));
+    console.log(JSON.stringify([...(issue.comments || []), ...posted]));
   } else if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/)) && method === "POST") {
     if ((pull(m[1]).state || "open") !== "open") fail(422, "Pull request is closed");
     const id = next("reviews", 100);

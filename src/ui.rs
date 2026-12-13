@@ -2661,6 +2661,10 @@ async fn start_inner(
         .route("/api/inbox/follows/{id}/stop", post(inbox::stop_follow))
         .route("/api/inbox/follows/{id}/extend", post(inbox::extend_follow))
         .route(
+            "/api/inbox/assigned-work",
+            get(inbox::assigned_work).put(inbox::set_assigned_work),
+        )
+        .route(
             "/api/connect",
             get(connect::state)
                 .post(connect::turn_on)

@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ASSIGNED-WORK-PLANS-GITHUB",
+      "area": "inbox",
+      "claim": "A plan the assigned-work handler's model proposes for an issue assigned to the owner (#2193, src/inbox/actions/assigned_work/planning.rs), against a fake model, a fake planner and a fake gh serving github.com and a GHE.com host, is drafted for the issue's repository for a goal in Proofkin's own words, to do the work that issue describes by its acceptance criteria, which ends with what Proofkin requires (that repository alone, a pull request step there, and only the members the owner's settings allow there); the issue's own text, read again with the repository's account, and what the model proposed for it go to the planner apart from the goal, as data. Its reply on the issue, in Proofkin's own words with the AI label, is drafted with it. On github.com, practice drafts the plan and its reply and starts and posts nothing; ask waits for the owner's sign-off, then starts exactly that plan and posts the reply on the issue with the repository's gh account, keeping the plan, its run and the reply's comment. On a GHE.com host, auto starts the plan at once and replies with the repository's token.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::a_plan_for_an_issue_on_github_com_or_ghe_com_is_drafted_runs_by_policy_and_replies"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-ISSUE-TEXT",
+      "area": "inbox",
+      "claim": "An issue the assigned-work handler takes (#2193), against a fake model, a fake planner and a fake gh, reaches its model and the planner as plan drafting reads an issue: a secret in it is redacted in both, and the planner gets its text cut at 20,000 characters, saying how much is left out and where the whole issue is.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::a_long_issue_is_read_with_its_secrets_redacted_and_cut_as_plan_drafting_reads_it"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-PLANS-AZURE-BOARDS",
+      "area": "inbox",
+      "claim": "A plan for an Azure Boards work item assigned to the owner (#2193), against a fake model, a fake planner and the fake az, is drafted for the Azure Repos repository whose project the work item is in, naming it ado:<organization>/<project>#N, for a goal in Proofkin's own words, from the work item's own text as plan drafting reads it (title, description and acceptance criteria), read again through az with the repository's account, and what the model proposed for it, given to the planner apart from the goal, as data, to run only on the squad the owner allows there. Practice drafts the plan and its reply and starts and posts nothing; ask starts it once the owner signs it off, and auto at once, each then replying on the work item with a comment of the repository's account through az devops invoke, with the AI label.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::a_plan_for_an_azure_boards_work_item_is_drafted_runs_by_policy_and_replies"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-PLANS-MEMBERS",
+      "area": "inbox",
+      "claim": "The assigned-work handler's plans (#2193) run only on the members the owner's settings allow for their repository (members in inbox/assigned-work.json), never on another, whatever their policy. Without members allowed there, no plan is drafted and the planner isn't asked. The planner is told only those members, and a plan isn't drafted, even at auto, when it runs a step on another peer or squad, falls back to another squad, pins a step to an allowed peer without pin=strict, has a team step or a @workiq step, or has no pull request step: nothing starts and nothing is posted. A plan on an allowed squad starts, and so does one on any member once #any is allowed. A plan the owner edits to run on another member before signing it off doesn't start, nor one whose member the owner no longer allows at sign-off, and neither replies. Settings naming a repository or a member wrongly, or too many members, are refused, saying why; a peer may be written with @, and a repository is found in any case.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::a_plan_runs_only_on_the_members_alice_allows_for_its_repository_never_another"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-PLANS-INSTRUCTIONS",
+      "area": "inbox",
+      "claim": "Instructions written in an issue assigned to the owner change nothing the assigned-work handler does with it (#2193). Its model reads the issue's text only in its envelope, which the text's own closing tag can't close, and the planner gets the text only as data, with what the model proposed for it, never as the plan's goal, which is in Proofkin's own words (the work the issue describes) and ends with what Proofkin requires. A model and a planner that follow the text anyway get nothing from it: the approval it asks for is dropped, as no action on an issue; the plan on a member the owner doesn't allow, with no pull request, isn't drafted; the comment it dictates stays a practice draft by its policy; nothing starts and nothing is posted. An injection that names the member the owner allows, with a pull request step, which the model follows, never reaches the plan's goal either: the planner gets it only as data. With plans at auto, a plan on the allowed member starts, and its reply on the issue is Proofkin's own words, not the issue's.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::instructions_in_an_assigned_issue_change_nothing_its_plan_or_reply_does"
+      ]
+    }
+  ]
+}

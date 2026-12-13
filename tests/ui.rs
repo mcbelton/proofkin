@@ -33306,6 +33306,35 @@ fn inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2193: after the handlers, Settings › Inbox › Inbox actions shows the assigned-work
+/// handler's settings as GET /api/inbox/assigned-work answers them (whether it takes work in work
+/// repositories only, the owner's names on each host and the members of each repository, saying
+/// what none means), or why they aren't valid or can't be read; on a digital worker's agent it
+/// hides without a word. Change… opens a dialog with them, a host or a repository a line, says a
+/// line that isn't one under its field and sends nothing, sends them whole with PUT (a repository
+/// by its URL too), says "Saving…", shows a refusal under the field the agent names keeping what
+/// was typed, and once saved shows them, focus back on Change…; Cancel sends nothing. Each plan
+/// it follows through shows what it follows until when, where it stands, its runs and looks, and
+/// its next look and deadline or how it ended; Extend… asks for more hours or runs inline (nothing
+/// to add is said and sends nothing), says "Extending…", keeps what was typed on a refusal, and
+/// shows the new deadline, in the Inbox panel too; Stop asks first, says "Stopping…", shows a
+/// refusal on its card, and shows it stopped. Add a handler… started from the built-in brings
+/// its kind and its follow-through, which the handler is added with, keeping the built-in's
+/// actions (tests/inbox_assigned_work.test.cjs, run in node).
+#[test]
+fn inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_assigned_work.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1893: Connect a repository's last stage shows the fit report of
 /// `GET /api/repos/{folder}/fit` for the folder the clone stage found: a row each for Host,
 /// Tracker, CI, Merge rules and Workers, in order, with its status in words (Works fully, Works

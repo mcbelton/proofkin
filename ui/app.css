@@ -1533,6 +1533,13 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .inbox-handler-about { margin: 0; overflow-wrap: anywhere; }
 .inbox-handler-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+/* The assigned-work handler's settings (#2193), after the handlers: Change… at the end of its
+   head, its settings as facts, then each plan it follows through, a card as under a request. */
+.inbox-assigned { gap: 6px; margin-top: 8px; padding: 12px 14px; }
+.inbox-assigned .inbox-handler-head .btn { margin-inline-start: auto; }
+.inbox-assigned-follows-h { font-size: 12.5px; font-weight: 600; }
+.inbox-assigned .btn.small { margin-top: 0; }
+#inbox-assigned-error:empty { display: none; }
 /* The handler dialog: its sections, an action's policies under its box once it is ticked, each
    repository's own policy a row with Remove level with the fields. */
 #inbox-handler-dialog fieldset { min-width: 0; }
