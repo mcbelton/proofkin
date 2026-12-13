@@ -337,7 +337,11 @@ impl<'a> Walk<'a> {
                 remove_tree(to).with_context(|| format!("removing {}", to.display()))?;
                 fs::create_dir(to).with_context(|| format!("making {}", to.display()))?;
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+            // Under a file, Unix says it is no folder (ENOTDIR) where Windows says it isn't
+            // there: either way it isn't, and making it says why it can't be.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
                 fs::create_dir(to).with_context(|| format!("making {}", to.display()))?;
             }
             Err(error) => return Err(error).with_context(|| format!("reading {}", to.display())),
