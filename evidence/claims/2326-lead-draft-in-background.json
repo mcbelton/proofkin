@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-1",
+      "area": "lead sessions",
+      "claim": "A lead's draft_plan doesn't wait for the drafter (issue #2326): it starts the draft in the background, as POST /api/plans/draft drafts with the profile's own model and the session's provider and model, and answers at once with the draft's id (draft, drafting: true, the issue it is for and when it started), while the drafter still drafts. The session keeps the draft until it ends: GET /api/develop/sessions/{id} has it in drafting, with its id, the issue it is for and started_ms. A draft that couldn't start (the profile isn't signed in to the session's provider) is refused at once with why, as is a second draft for an issue being drafted in the session; the drafter isn't asked for either.",
+      "tests": [
+        "lib::ui::develop::drafts::draft_plan_answers_with_the_drafts_id_without_waiting_for_the_drafter"
+      ]
+    },
+    {
+      "id": "DRAFT-2",
+      "area": "lead sessions",
+      "claim": "A draft that takes longer than a lead's turn may run holds no turn open (issue #2326): the turn that asked for it ends with the lead's answer while it is drafted, and with the clock half an hour on, past the turn's 20 minutes, no turn is open or timed out and the session still shows it drafting. The web UI says so under the running turn's line, as \"Drafting a plan for #2324 (started 18:48)\" for each draft, in a status line, while no turn runs. When the draft ends, the session's follow-through wakes the lead at once, not after 2 minutes, with a Plan drafted event: when it was asked for, the draft's id, what its check found (each error, warning and note with its step) and the plan, given to the lead as external content; the session drafts it no longer, and the lead asks the owner to run it with run_plan, which ends its turn with an approval card for that plan.",
+      "tests": [
+        "lib::ui::develop::drafts::a_draft_longer_than_a_turn_wakes_the_lead_with_its_plan_which_it_asks_to_run",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "DRAFT-3",
+      "area": "lead sessions",
+      "claim": "A draft that fails tells the lead why (issue #2326): its end wakes the lead at once with a Plan not drafted event, the drafter's reason with secrets redacted, which the activity says too (\"Lead: the plan wasn't drafted (lead session ...): why\"), and the session drafts it no longer. A draft the agent stopped in the middle of, kept with its session, wakes the lead once the agent is back as not drafted, because the agent stopped while it was being drafted. The web UI shows each as its kind, Plan drafted or Plan not drafted, with its text and its lines.",
+      "tests": [
+        "lib::ui::develop::drafts::a_draft_that_fails_wakes_the_lead_with_why",
+        "lib::ui::develop::drafts::a_draft_the_agent_stopped_in_wakes_the_lead_after_the_restart_as_not_drafted",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

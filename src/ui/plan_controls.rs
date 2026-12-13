@@ -153,13 +153,26 @@ pub(super) async fn resume_step_route(
 /// 404 for a plan that isn't running here or an unknown step, a 400 for a step that isn't a
 /// pull request step, and a 409 for one that already is so or a step that ended. `from` is
 /// where the ask came from (#1198), as the audit record and the activity say.
-fn hold_merge(
+pub(super) fn hold_merge(
     shared: &Shared,
     plan: u64,
     step: &str,
     release: bool,
     by: &str,
     from: MergeHoldFrom,
+) -> Result<String, ApiError> {
+    hold_merge_from(shared, plan, step, release, by, Some(from))
+}
+
+/// [`hold_merge`], from where `from` says, or from no place (none) for what released it on
+/// its own: the end of the review round a lead's hold waited for, say (#2339).
+pub(super) fn hold_merge_from(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    release: bool,
+    by: &str,
+    from: Option<MergeHoldFrom>,
 ) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
@@ -226,7 +239,7 @@ fn hold_merge(
             ts_ms: now_ms() as u64,
             merge_hold: event,
             by: by.to_owned(),
-            from: Some(from),
+            from,
             run,
             step: Some(step.to_owned()),
             pull: pull.map(|pull| pull.url),
@@ -1330,6 +1343,7 @@ pub(super) async fn move_peer_steps_route(
     move_peer_steps(&s, &name, &ask.to, ask.why.as_deref()).map(Json)
 }
 
+/// The wait a request names: `{"wait": "plan 175"}`, a `wait:` line's value.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AddWait {
@@ -1378,6 +1392,63 @@ pub(super) async fn stop_waiting_route(
     ))
 }
 
+/// **Not a real overlap** on one wait of a waiting plan's card (#2346): clears that wait alone.
+/// The plan's watch over its waits drops it, and the check at the plan's start doesn't make it
+/// wait for the same again for the files it names. The plan's other waits still hold it; once
+/// it waits for nothing else, it reaches its start, where that check may give it other waits
+/// first, as when all it waited for is done. A wait that names no files, such as one of the
+/// plan's own `wait:` lines, isn't one for an overlap: it is refused, as the card doesn't offer
+/// it.
+pub(super) async fn not_overlap_route(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+    body: Result<Json<AddWait>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    let wait = crate::plan::Wait::parse(&ask.wait).map_err(|e| bad_request(format!("{e:#}")))?;
+    let control = running_plan_control(&s, id)?;
+    // Under the lock of the checks at plans' starts: one of this plan running now has made it
+    // wait already, or sees it cleared.
+    let cleared = {
+        let _starting = s.starting.lock().unwrap();
+        control.pauses.not_overlapping(&wait)
+    };
+    if !cleared {
+        // A wait it still has names no files: one of its own `wait:` lines, not an overlap.
+        let paused = control.pauses.now();
+        let error = if paused.waits.iter().any(|on| on.wait == wait) && !paused.cleared(&wait) {
+            format!("plan {id}'s wait for {wait} isn't an overlap: it names no files both change")
+        } else {
+            format!("plan {id} doesn't wait for {wait}")
+        };
+        return Err((StatusCode::CONFLICT, Json(json!({ "error": error }))));
+    }
+    if let crate::plan::Wait::Plan(n) = wait
+        && let Some(control) = s.plans.lock().unwrap().get_mut(&id)
+    {
+        control.waits_for.retain(|waited| *waited != n);
+    }
+    s.system(
+        "info",
+        format!("Plan {id} no longer waits for {wait}: not a real overlap"),
+    );
+    let paused = control.pauses.now();
+    let left: Vec<String> = paused
+        .waits
+        .iter()
+        .filter(|on| !paused.cleared(&on.wait))
+        .map(|on| on.wait.to_string())
+        .collect();
+    let rest = if left.is_empty() {
+        "It waits for nothing else.".to_owned()
+    } else {
+        format!("It still waits for {}.", left.join(" and "))
+    };
+    Ok(Json(json!({
+        "message": format!("Plan {id} no longer waits for {wait}: not a real overlap. {rest}")
+    })))
+}
+
 /// The plan running here as `id`, or 404.
 fn running_plan_control(shared: &Shared, id: u64) -> Result<PlanControl, ApiError> {
     shared
@@ -1397,7 +1468,7 @@ fn running_plan_control(shared: &Shared, id: u64) -> Result<PlanControl, ApiErro
 /// Holds running plan `plan` until `text` (a `wait:` line's value) is done, as the plan
 /// check would check that line; a wait that would never end is refused.
 fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> {
-    use crate::plan::{Wait, waits};
+    use crate::plan::{Wait, WaitOn, waits};
     let wait = Wait::parse(text).map_err(|e| bad_request(format!("{e:#}")))?;
     let control = running_plan_control(shared, plan)?;
     if let Wait::Plan(n) = wait {
@@ -1427,7 +1498,7 @@ fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> 
     if let Some(error) = errors.into_iter().next() {
         return Err(bad_request(error));
     }
-    if !control.pauses.wait_for(wait.clone(), Vec::new()) {
+    if !control.pauses.wait_for(WaitOn::new(wait.clone())) {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("plan {plan} already waits for {wait}") })),

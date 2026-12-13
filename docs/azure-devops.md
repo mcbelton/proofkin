@@ -736,8 +736,9 @@ keeps what you typed (*Couldn't read work item 42 of acme/shop: no repository of
 project acme/shop is connected …*). `POST /api/plans/draft` then answers HTTP 400 with
 `"field": "issue"`.
 
-A lead's `draft_plan` drafts with its session's provider and model, and answers the plan and
-its problems, not the work item's text.
+A lead's `draft_plan` drafts with its session's provider and model, in the background (see
+[Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)): its end wakes the lead with
+the plan and its problems, not the work item's text.
 
 ### How a Task's state follows its step
 

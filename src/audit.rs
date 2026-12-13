@@ -430,22 +430,25 @@ pub enum MergeHoldEvent {
 }
 
 /// Where a merge hold or release came from (#1198): a step card or the Merging card of the
-/// web UI, `proofkin pr`/`proofkin plans merge`, or another client of the web UI's API.
+/// web UI, `proofkin pr`/`proofkin plans merge`, another client of the web UI's API, or a lead
+/// session's tools (#2339).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeHoldFrom {
     WebUi,
     CommandLine,
     Api,
+    Lead,
 }
 
 impl MergeHoldFrom {
-    /// In words: "the web UI", "the command line" or "the API".
+    /// In words: "the web UI", "the command line", "the API" or "the lead tools".
     pub fn words(self) -> &'static str {
         match self {
             Self::WebUi => "the web UI",
             Self::CommandLine => "the command line",
             Self::Api => "the API",
+            Self::Lead => "the lead tools",
         }
     }
 }

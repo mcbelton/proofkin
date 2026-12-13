@@ -825,7 +825,7 @@ mod tests {
             asked: Notify::new(),
         };
         let params = json!({ "name": "remember", "arguments": { "decision": words } });
-        let refused = call(&f.shared(), &on_a_peer, &params).await;
+        let refused = call(&f.shared(), &on_a_peer, &params, None).await;
         assert_eq!(refused["isError"], true, "{refused}");
         let why = refused["content"][0]["text"].as_str().unwrap();
         assert!(

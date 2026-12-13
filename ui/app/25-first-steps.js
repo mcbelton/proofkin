@@ -1143,22 +1143,42 @@ function planPullGroups(steps) {
 /** Plans whose overlap Details are open: the cards are drawn again on each change. */
 const openOverlaps = new Set();
 
-/** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting,
- * and the running plans and open pull requests that change the same files on one line
- * (#1171), whose Details list each with Run after it when the plan can wait for it. */
+/** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting;
+ * a wait for an overlap with Not a real overlap, which stops that wait alone, and under it the
+ * sentences that made it (#2346); and the running plans and open pull requests that change the
+ * same files on one line (#1171), whose Details list each with Run after it when the plan can
+ * wait for it. */
 function planWaitParts(planId, steps) {
   const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
   const waits = paused.waits ?? [];
   const overlaps = paused.overlaps ?? [];
-  const parts = waits.map((w, i) => el("p", { class: "task-meta plan-waits" },
+  const parts = waits.flatMap((w, i) => [el("p", { class: "task-meta plan-waits" },
     el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
     `${w.text}.`,
+    // A wait for an overlap names the files that make the plan wait; one of its own `wait:`
+    // lines names none.
+    w.files?.length ? waitButton(planId, w.wait, {
+      label: "Not a real overlap", busy: "Clearing…", notOverlap: true,
+      title: `Stop waiting for ${w.wait} alone: the two don't really change the same files`,
+    }) : null,
     i === waits.length - 1 ? waitButton(planId, null, {
       label: "Start without waiting", busy: "Starting…", icon: "run",
       title: "Start the plan's steps now, without waiting for what it waits for",
-    }) : null));
+    }) : null), waitGuesses(planId, w)].filter(Boolean));
   if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
   return parts;
+}
+
+/** What made plan `planId` wait for `w`, a wait for an overlap (#2346), as a list under it:
+ * each step whose sentence says it changes the files that make the plan wait, this plan's or
+ * that of the plan it waits for (`plan`), with that sentence. Null for a wait without one: a
+ * `wait:` line, or files that both sides' commits or pull requests change. */
+function waitGuesses(planId, w) {
+  const guesses = w.guesses ?? [];
+  if (!guesses.length) return null;
+  return el("ul", { class: "plan-wait-guesses", "aria-label": `What made plan ${planId} wait for ${w.wait}` },
+    ...guesses.map((g) => el("li", {},
+      ...wholeWords(`${g.plan == null ? "Step" : `Plan ${g.plan}'s step`} ${g.step} says “${g.sentence}”`))));
 }
 
 /** Who else changes a file: `plan 284, #1167`, `plan 241` or `#1090`. */
@@ -1212,28 +1232,37 @@ function planOverlaps(planId, overlaps) {
     details);
 }
 
-/** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting): their
- * button stays disabled and says so while the cards are drawn again. */
+/** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting,
+ * `7:not-overlap:plan 5` to stop waiting for plan 5 alone; see waitKey): their button stays
+ * disabled and says so while the cards are drawn again. */
 const waitRequests = new Map();
 
+/** The key in waitRequests of plan `planId`'s request to wait for `wait`, or, without one, to
+ * stop waiting; with `notOverlap`, to stop waiting for `wait` alone. */
+function waitKey(planId, wait, notOverlap) {
+  return `${planId}:${notOverlap ? "not-overlap:" : ""}${wait ?? ""}`;
+}
+
 /** The button that has plan `planId` wait for `wait` (a `wait:` line's value), or, without
- * one, start without waiting. */
-function waitButton(planId, wait, { label, busy, title, icon: iconName = null }) {
-  const key = `${planId}:${wait ?? ""}`;
+ * one, start without waiting; with `notOverlap`, it stops the plan's wait for `wait` alone, as
+ * not a real overlap (#2346). */
+function waitButton(planId, wait, { label, busy, title, icon: iconName = null, notOverlap = false }) {
+  const key = waitKey(planId, wait, notOverlap);
   const going = waitRequests.get(key);
   return el("button", {
     type: "button", class: "btn small", "data-wait-for": key, title, "data-icon": iconName,
     "aria-label": wait ? `${going ?? label}: wait for ${wait}` : `${going ?? label}: plan ${planId}`,
     disabled: going ? true : undefined,
-    onclick: () => setWait(planId, wait, busy),
+    onclick: () => setWait(planId, wait, busy, { notOverlap }),
   }, going ?? label);
 }
 
-/** Has a running plan wait for `wait` as well (Run after it), or stop waiting. With
- * `keepFocus`, the focus stays where the caller's view keeps it as it is drawn again (the Plans
- * view's, #1499), rather than going to this button in Tasks. */
-async function setWait(planId, wait, busy, { keepFocus = false } = {}) {
-  const key = `${planId}:${wait ?? ""}`;
+/** Has a running plan wait for `wait` as well (Run after it), or stop waiting; with
+ * `notOverlap`, stop waiting for `wait` alone, as not a real overlap, while its other waits
+ * still hold it (#2346). With `keepFocus`, the focus stays where the caller's view keeps it as
+ * it is drawn again (the Plans view's, #1499), rather than going to this button in Tasks. */
+async function setWait(planId, wait, busy, { keepFocus = false, notOverlap = false } = {}) {
+  const key = waitKey(planId, wait, notOverlap);
   if (waitRequests.has(key)) return;
   const refocus = () => {
     if (!keepFocus) document.querySelector(`[data-wait-for="${CSS.escape(key)}"]`)?.focus();
@@ -1242,7 +1271,7 @@ async function setWait(planId, wait, busy, { keepFocus = false } = {}) {
   renderTasks();
   refocus();
   try {
-    const result = await api(`/api/plans/${planId}/waits`, wait
+    const result = await api(`/api/plans/${planId}/waits${notOverlap ? "/not-overlap" : ""}`, wait
       ? { method: "POST", body: JSON.stringify({ wait }) }
       : { method: "DELETE" });
     if (result.message) toast(result.message);

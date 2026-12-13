@@ -16085,6 +16085,70 @@ async fn squad_steps_move_to_another_member_when_theirs_refuses_them() {
     );
 }
 
+/// PIN-1 (#2400): a squad step w1 refused, which went on to w2, and which its owner then moves
+/// to `@w1` (w1 taking the boss's tasks again by then) is sent to w1 and done there. The
+/// members the step was tried on don't keep it off the peer it is moved to: it failed at once
+/// with "w1 is not connected", though w1 was connected.
+#[tokio::test]
+async fn a_squad_step_its_owner_moves_to_a_member_that_refused_it_runs_there() {
+    let mut boss = Node::new("boss");
+    let mut w1 = Node::new("w1");
+    w1.executor = Some(Arc::new(Echo));
+    let mut w2 = Node::new("w2").serving(vec![Provider::Copilot]);
+    mutual(&mut w1, &mut boss);
+    mutual(&mut w2, &mut boss);
+    let usage = tempfile::tempdir().unwrap();
+    let book = refusing_every_task(usage.path(), &boss);
+    let caps = book.path().to_owned();
+    let boss_id = boss.id();
+    let (w1, _e1) = w1.start_with(|config| config.peer_usage = Some(book)).await;
+    let (w2, _e2) = w2.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(w1.addr()).await.unwrap();
+    boss.connect(w2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let mut squads = SquadStore::default();
+    squads.set("devs", vec!["w1".into(), "w2".into()]).unwrap();
+    let plan = Plan::parse("review #devs hang").unwrap();
+    let ctx = RunContext::default();
+    let moves = ctx.moves.clone();
+    let mut moved = false;
+    let mut log = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &squads, &plan, &ctx, |_, state| {
+            // It hangs on w2: w1 takes the boss's tasks again, and its owner moves it there.
+            if !moved && matches!(state, StepState::Running { peer, .. } if peer == "w2") {
+                moved = true;
+                proofkin::peer_usage::set_caps(&caps, &boss_id, "boss", Caps::default()).unwrap();
+                moves.move_step("review", proofkin::plan::Target::Peer("w1".into()));
+            }
+            log.push(state.clone());
+        }),
+    )
+    .await
+    .expect("the moved step ends");
+    assert!(
+        matches!(&states["review"], StepState::Done { peer, .. } if peer == "w1"),
+        "{:?}",
+        states["review"]
+    );
+    assert!(
+        !log.iter().any(|s| matches!(s, StepState::Failed { .. })),
+        "{log:?}"
+    );
+    // w1 first (the tie goes by name), which refused it, then w2, then w1 once moved there.
+    let mut sent: Vec<&str> = log
+        .iter()
+        .filter_map(|s| match s {
+            StepState::Running { peer, .. } => Some(peer.as_str()),
+            _ => None,
+        })
+        .collect();
+    sent.dedup();
+    assert_eq!(sent, ["w1", "w2", "w1"]);
+}
+
 #[tokio::test]
 async fn a_squad_step_continues_from_a_stopped_members_work() {
     const WHY: &str = "the model's run stopped: Copilot task failed: timed out after 1200s";

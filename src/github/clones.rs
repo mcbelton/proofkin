@@ -79,7 +79,7 @@ impl Kept {
 
 /// How long ago `secs` seconds was, in words: "less than a minute ago", "12 minutes ago",
 /// "41 hours ago", "3 days ago".
-fn ago(secs: u64) -> String {
+pub(crate) fn ago(secs: u64) -> String {
     let (n, unit) = match secs / 60 {
         0 => return "less than a minute ago".to_owned(),
         minutes @ 1..120 => (minutes, "minute"),

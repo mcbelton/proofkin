@@ -17,8 +17,8 @@ use super::placement::{
 use super::pull_requests::pr_branch_sources;
 use super::step_clock::{StepClock, TimedOut};
 use super::{
-    Plan, Recipients, RunContext, SentStep, SentWork, SquadStore, Step, StepRoute, StepState,
-    Target,
+    KeptWork, Plan, Recipients, RunContext, SentStep, SentWork, SquadStore, Step, StepRoute,
+    StepState, Target,
 };
 use crate::agent::{Agent, ApprovalSteps, Delivered, PeerGone, PeerInfo, PeerPaused};
 use crate::check_history::CheckHistory;
@@ -622,9 +622,13 @@ pub(crate) fn check_resume_members(
     Ok(())
 }
 
-/// Picks from connected peers, except those that handed this work down or already tried it. A
-/// squad step isn't started on a member about to be away, if another can take it (#1943). A
-/// pull request step follows `branch`, where a member counts its rounds once (#2205).
+/// Picks from connected peers, except those that handed this work down or already tried it,
+/// though a step pinned to a peer goes there however often it was tried there, whoever pinned
+/// it: its owner, a lead session or its plan (#2400). A pinned step whose connected peer
+/// placement leaves out for another reason (see [`left_out`]) fails saying why, not that the
+/// peer isn't connected. A squad step isn't started on a member about to be away, if another
+/// can take it (#1943). A pull request step follows `branch`, where a member counts its rounds
+/// once (#2205).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_peer(
     agent: &Agent,
@@ -664,32 +668,21 @@ pub(super) fn pick_peer(
     let recipients = kept
         .filter(|work| !work.labels.is_empty())
         .map(|_| fresh_recipients(agent, ctx));
+    let leaves_out = |p: &PeerInfo| left_out(step, p, ctx, kept, recipients.as_ref());
+    if let Target::Peer(name) = &step.target
+        && let Some(peer) = all.iter().find(|p| &p.name == name)
+        && let Some(why) = leaves_out(peer)
+    {
+        bail!("{why}");
+    }
     let peers: Vec<PeerInfo> = all
         .into_iter()
         .filter(|p| !ctx.chain.contains(&p.id))
-        .filter(|p| !route.is_some_and(|route| route.tried.contains(&p.name)))
         .filter(|p| {
-            ctx.resume
-                .avoid
-                .get(&step.id)
-                .is_none_or(|avoid| &p.name != avoid && admits_step(p, step))
+            matches!(&step.target, Target::Peer(name) if *name == p.name)
+                || !route.is_some_and(|route| route.tried.contains(&p.name))
         })
-        .filter(|p| {
-            kept.is_none_or(|work| {
-                let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
-                admits_step(p, step)
-                    && (work.patch.is_none()
-                        || p.shares.iter().any(|share| {
-                            share.name == folder
-                                && share.worktrees
-                                && share.access >= crate::llm::Access::WorkspaceWrite
-                        }))
-                    && recipients.as_ref().is_none_or(|r| {
-                        r.refusal_for_labels(step, &work.labels, &p.name, &p.id)
-                            .is_none()
-                    })
-            })
-        })
+        .filter(|p| leaves_out(p).is_none())
         .collect();
     // A pull request step's rounds count once toward a member's hourly quota (#2205): a round
     // of one counted there already, on its branch, isn't held back by it.
@@ -738,6 +731,70 @@ pub(super) fn pick_peer(
             &route_refusal,
         )
     })
+}
+
+/// Why placement leaves `peer`, though connected, out of where `step` may go, besides the work
+/// it handed down and the members the step tried (#2400): a step an automatic resume runs again
+/// doesn't go back to the member it stopped on, nor to one that would turn its model down, and
+/// one that goes on from the work its last member kept (`kept`) goes only where its model runs,
+/// the work's patch applies and, as `recipients` say, the work's Microsoft 365 labels may go.
+fn left_out(
+    step: &Step,
+    peer: &PeerInfo,
+    ctx: &RunContext,
+    kept: Option<&KeptWork>,
+    recipients: Option<&Recipients>,
+) -> Option<String> {
+    let avoid = ctx.resume.avoid.get(&step.id);
+    if avoid == Some(&peer.name) {
+        return Some(format!(
+            "this automatic resume doesn't send it back to {}, where it stopped",
+            peer.name
+        ));
+    }
+    if (avoid.is_some() || kept.is_some())
+        && let Some(why) = turned_down(peer, step)
+    {
+        return Some(why);
+    }
+    let work = kept?;
+    let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+    let edits = peer.shares.iter().any(|share| {
+        share.name == folder
+            && share.worktrees
+            && share.access >= crate::llm::Access::WorkspaceWrite
+    });
+    if work.patch.is_some() && !edits {
+        return Some(format!(
+            "its kept work needs edit access in a folder shared with --worktrees; '{folder}' on \
+             {} isn't",
+            peer.name
+        ));
+    }
+    recipients?.refusal_for_labels(step, &work.labels, &peer.name, &peer.id)
+}
+
+/// Why `peer` would turn `step` down for its model or reasoning effort, as [`admits_step`] says
+/// it would, in the plan check's words: "model=gpt-5 would be refused for copilot: w1 allows
+/// only claude-opus-4.5".
+fn turned_down(peer: &PeerInfo, step: &Step) -> Option<String> {
+    if admits_step(peer, step) {
+        return None;
+    }
+    let choice = crate::models::choice(&peer.models, step.provider);
+    let (asked, allowed) = match step.model.as_deref().filter(|model| !choice.allows(model)) {
+        Some(model) => (format!("model={model}"), &choice.allowed),
+        None => (
+            format!("effort={}", step.effort.as_deref().unwrap_or_default()),
+            &choice.efforts,
+        ),
+    };
+    Some(format!(
+        "{asked} would be refused for {}: {} allows only {}",
+        step.provider,
+        peer.name,
+        allowed.join(", ")
+    ))
 }
 
 /// How busy each of `peers`' folder for `step` is (#1286), by peer: the boss's own tasks
@@ -954,5 +1011,79 @@ mod tests {
         states.insert("build".to_owned(), done("w3"));
         assert_eq!(routed(&plan, ship, &to_squad, &states).target, w("w3"));
         assert_eq!(routed(&plan, ship, &none, &states).target, w("w1"));
+    }
+
+    /// PIN-2 (#2400): a step pinned to w1, connected, that placement leaves out for something
+    /// other than its connection says why: w1's folder can't take the work the step's last
+    /// member kept (it isn't shared with worktrees), w1 would refuse the model of a step that
+    /// goes on from kept work, or an automatic resume doesn't send the step back to w1, where it
+    /// stopped. It never says that w1 isn't connected, which the run takes for a machine stop.
+    #[tokio::test]
+    async fn a_step_pinned_to_a_connected_peer_placement_leaves_out_says_why() {
+        let agent = crate::plan::testing::boss_with(
+            r#"{ "name": "w1", "trust": { "own": true },
+                 "hello": { "capabilities": ["copilot"],
+                            "shares": [{ "name": "app", "access": "workspace-write" }],
+                            "models": { "copilot": { "allowed": ["claude-opus-4.5"] } } },
+                 "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }] }"#,
+        )
+        .await;
+        let plan =
+            Plan::parse("review @w1:app Review it\ncheck @w1:app model=gpt-5 Check it").unwrap();
+        let (review, check) = (&plan.steps[0], &plan.steps[1]);
+        let pick = |step: &Step, ctx: &RunContext, route: Option<&StepRoute>| {
+            pick_peer(
+                &agent,
+                step,
+                &SquadStore::default(),
+                ctx,
+                route,
+                None,
+                &CheckHistory::default(),
+                &[],
+                None,
+                None,
+                false,
+                |_| None,
+            )
+        };
+        let plain = RunContext::default();
+        assert_eq!(pick(review, &plain, None).unwrap().peer.name, "w1");
+        let kept = |patch: Option<&str>| StepRoute {
+            kept: Some(KeptWork {
+                patch: patch.map(Into::into),
+                labels: Vec::new(),
+            }),
+            ..StepRoute::default()
+        };
+        let (patched, unpatched) = (kept(Some("diff --git a/notes.md b/notes.md")), kept(None));
+        let mut resumed = RunContext::default();
+        resumed.resume.avoid.insert("review".into(), "w1".into());
+        for (step, ctx, route, why) in [
+            (
+                review,
+                &plain,
+                Some(&patched),
+                "its kept work needs edit access in a folder shared with --worktrees; 'app' on \
+                 w1 isn't",
+            ),
+            (
+                check,
+                &plain,
+                Some(&unpatched),
+                "model=gpt-5 would be refused for copilot: w1 allows only claude-opus-4.5",
+            ),
+            (
+                review,
+                &resumed,
+                None,
+                "this automatic resume doesn't send it back to w1, where it stopped",
+            ),
+        ] {
+            let error = pick(step, ctx, route).unwrap_err();
+            assert_eq!(format!("{error:#}"), why);
+            assert!(!error.is::<PeerGone>(), "{error:#}");
+        }
+        agent.shutdown().await;
     }
 }

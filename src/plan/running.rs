@@ -4062,7 +4062,7 @@ fn pr_task_issues(
 mod tests {
     use super::*;
     use crate::plan::Choice;
-    use crate::plan::testing::checked_peers;
+    use crate::plan::testing::{boss_with, checked_peers};
 
     /// A pinned step with a fallback waits on its peer (queued for a free slot, or for the
     /// peer to resume) for its `move-after=` minutes, then moves to its squad, saying why.
@@ -4539,35 +4539,6 @@ mod tests {
             "run_plan_with's future takes {size} bytes, over its limit of \
              {PLAN_RUN_FUTURE_LIMIT}: keep what the run holds across an await on the heap"
         );
-    }
-
-    /// A boss that allowlists stand-in peer `peer` (see [`crate::test_peers`]), which shares
-    /// folder "app" and serves Copilot, connected to it: `peer`'s own lines go in its entry.
-    async fn boss_with(peer: &str) -> Agent {
-        use crate::agent::{AgentConfig, Network};
-        use crate::test_peers::TestPeers;
-        let peers = TestPeers::parse(&format!(r#"{{ "peers": [{peer}] }}"#)).unwrap();
-        let mut config = AgentConfig::new("boss", iroh::SecretKey::generate());
-        config.network = Network::Local;
-        config.bind = Some("127.0.0.1:0".parse().unwrap());
-        for trusted in peers.trusted().unwrap() {
-            config.trust.allow(trusted);
-        }
-        let (agent, _events) = Agent::bind(config).await.unwrap();
-        peers.connect(&agent).await.unwrap();
-        let name = &peers.peers[0].name;
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while !agent
-                .peers()
-                .iter()
-                .any(|p| &p.name == name && p.load.is_some())
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the stand-in connects and says how busy it is");
-        agent
     }
 
     /// Runs plan `text` on `agent` in the background: what each step's card says, as it

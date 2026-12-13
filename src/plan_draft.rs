@@ -850,14 +850,17 @@ fn with_label_priority(plan: String, request: &Request) -> String {
 }
 
 /// What the prompt asks of a step's text about files (#1171): what the step changes, apart
-/// from what it reads, as the overlap warnings count only the files a step changes.
+/// from what it reads, as the overlap warnings count only the files a step's sentences say it
+/// changes (#2346).
 const STEP_FILES: &str = "## The files a step changes and reads\n\n\
     In a step's text, name the files the step changes apart from those it only reads: say \
     what it changes first (\"Change ui/app.css: ...\"), then what to read in a sentence of \
     its own that starts with \"Read first:\" or \"Follow\" (\"Read first: \
     docs/ux-guidelines.md.\"). Proofkin warns when running plans change the same files, and \
-    counts only the files a step changes: not those after \"Read first\", \"Follow\" or \
-    \"see\", nor `as ui/x.js does`.";
+    counts a path only in a sentence that says the step changes it (\"Change X\", \"Add ... to \
+    X\", \"Edit X\", \"Remove ... from X\", \"Create X\", or a list under such a sentence): not \
+    one it cites as context or cause (\"the file that src/x.rs reads\", \"built with ... \
+    (src/x.rs)\"), nor those after \"Read first\", \"Follow\" or \"see\", nor `as ui/x.js does`.";
 
 /// What the prompt's part on the files a step changes and reads says of the paths no task may
 /// touch, as the policy's own rules list them ([`crate::llm::policy::off_limits`]), and of a

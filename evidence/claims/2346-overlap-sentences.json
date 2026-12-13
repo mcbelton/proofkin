@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-SENTENCES-2346",
+      "area": "plans",
+      "claim": "Before a step has a commit, a path in its text counts as a file it changes only in a sentence that says the step changes it: after a change word given as an instruction (Change X, Add ... to X, Edit X, Remove ... from X, Create X, then fix X; not the change in X nor don't change X), before a colon that starts such a sentence (`src/x.rs`: add ...) or the comma after the place it starts with (In src/x.rs, add ...), or in the list under a line that ends such a sentence with a colon. A path the sentence cites as context or cause, or names as what reads or runs something, doesn't count: in a clause such as \"that X reads\" or \"is built with ... (X)\", before a verb such as reads or is, also after a preposition (the server in src/mcp.rs is built ...) unless the verb says what should be (the line in ui/app.js should ...), after by, as well as after Read first, Follow or see. So \"add each test ... to its claim in the claims file that scripts/evidence.py reads\" and \"the lead's tools MCP server is built with `timeout_secs: None` (`src/mcp.rs`)\" make no overlap, while \"Change `src/mcp.rs`: ...\" still overlaps with a plan that changes src/mcp.rs. Each guessed path keeps the step and the sentence that made it count, found also by a path a bare file name stands for. Once a step has a commit, the files it changed replace the guess from its text: a step whose text only cites a file overlaps once its commit changes it, and one whose text says it changes a file doesn't once its commit didn't.",
+      "tests": [
+        "lib::plan::waits::paths_a_step_cites_as_context_or_cause_make_no_overlap",
+        "lib::plan::waits::a_change_sentence_naming_the_file_still_overlaps_and_keeps_its_sentence",
+        "lib::plan::waits::the_list_under_a_change_sentence_counts_and_other_lists_dont",
+        "lib::plan::waits::a_path_counts_only_where_its_sentence_says_the_step_changes_it",
+        "lib::plan::waits::a_step_with_a_commit_overlaps_by_its_diff_not_its_text"
+      ]
+    }
+  ]
+}

@@ -694,7 +694,8 @@ pub(super) enum WaitState {
     Blocked,
     /// It was met.
     Met,
-    /// Its owner started the plan without waiting for it.
+    /// Its owner started the plan without waiting for it, or cleared it as not a real overlap
+    /// (#2346).
     Dropped,
 }
 
@@ -710,9 +711,9 @@ pub(super) struct PlanSeen {
 }
 
 /// A plan's wait lines: the waits it was started with (`asked`), then those `paused` adds,
-/// each waiting or waiting for its owner as `paused` says, met, or else dropped. `open` says
-/// whether an issue is open as GitHub last said, and `by` the plan that works on what a wait
-/// the plan still waits for waits for.
+/// each waiting or waiting for its owner as `paused` says, met, cleared as not a real overlap
+/// (#2346), or else dropped. `open` says whether an issue is open as GitHub last said, and `by`
+/// the plan that works on what a wait the plan still waits for waits for.
 pub(super) fn wait_lines(
     asked: &[Wait],
     paused: &Paused,
@@ -720,7 +721,12 @@ pub(super) fn wait_lines(
     by: impl Fn(&Wait) -> Option<PlanSeen>,
 ) -> Vec<WaitLine> {
     let mut all: Vec<&Wait> = Vec::new();
-    let added = paused.waits.iter().map(|on| &on.wait).chain(&paused.met);
+    let added = paused
+        .waits
+        .iter()
+        .map(|on| &on.wait)
+        .chain(&paused.met)
+        .chain(paused.not_overlaps.iter().map(|on| &on.wait));
     for wait in asked.iter().chain(added) {
         if !all.contains(&wait) {
             all.push(wait);
@@ -733,6 +739,10 @@ pub(super) fn wait_lines(
                 Some(on) if on.blocked => (WaitState::Blocked, on.text.clone()),
                 Some(on) => (WaitState::Waiting, on.text.clone()),
                 None if paused.met.contains(wait) => (WaitState::Met, format!("{wait} is done")),
+                None if paused.cleared(wait) => (
+                    WaitState::Dropped,
+                    format!("No longer waits for {wait}: not a real overlap"),
+                ),
                 None => (
                     WaitState::Dropped,
                     format!("Started without waiting for {wait}"),
@@ -1430,7 +1440,7 @@ mod tests {
                 { "wait": "#1400", "state": "met", "text": "#1400 is done", "open": false },
             ])
         );
-        assert!(pauses.wait_for(Wait::Plan(700), Vec::new()));
+        assert!(pauses.wait_for(WaitOn::new(Wait::Plan(700))));
         pauses.saw(vec![(Wait::Plan(700), crate::plan::waits::Status::Met)]);
         assert!(pauses.stop_waiting());
         let now = pauses.now();
