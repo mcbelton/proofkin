@@ -850,9 +850,9 @@ fn offered(targets: &[Target], own: &[ActionKind]) -> Vec<Target> {
 
 /// The proposals a built-in's own rules made (see [`Ruled`]), each on the thing of `targets`
 /// it names, with the policy of its action there, at most [`MAX_PROPOSALS`]; those whose
-/// action is off there are dropped, saying why.
+/// action is off there are dropped, saying why, after what its own rules left undone.
 fn rulings(ruled: &Ruled, targets: &[Target]) -> (Vec<Proposal>, Vec<String>) {
-    let (mut proposals, mut dropped) = (Vec::new(), Vec::new());
+    let (mut proposals, mut dropped) = (Vec::new(), ruled.dropped.clone());
     for ruling in &ruled.proposals {
         let on = On::Named {
             named: ruling.on.clone(),

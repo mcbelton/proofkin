@@ -49,8 +49,13 @@
 //!   [`task::checks_at`]). Each goes by its policy (see [`super::policies`]): `practice` drafts
 //!   it for the owner to grade and posts nothing, `ask` waits for their sign-off, and `auto`
 //!   makes it at once, approving only in a repository they opted in, while automatic approvals
-//!   aren't forbidden (#1128). A review or an approval whose pull request moved since its review
-//!   isn't made: the handler reviews the new head.
+//!   aren't forbidden (#1128), and where the pull request's base branch drops an approval once
+//!   the pull request moves, so that it never counts for a head no review saw (see
+//!   [`Repository::drops_approvals`]). With approving off, a clean one doesn't wait for its
+//!   checks. A review or an approval whose pull request moved since its review isn't made: the
+//!   handler reviews the new head. A review is clean only when it approves with no finding at
+//!   all, even one Proofkin can't place on a line, and says that the head fixed each of the
+//!   handler's earlier threads it got (see [`Reviewed::clean`]).
 //! - **The reply.** The model, offered only the reply, writes one short, polite reply to
 //!   whoever asked, in the tone the owner set for the handler's replies, or else for the place
 //!   (see [`reply_tone`]), from what the review found, as data.
@@ -62,7 +67,8 @@
 //!   [`threads::Posted`]): a head whose review it ruled on is never reviewed again, nor are its
 //!   threads posted again, whoever asks; a request about it gets a reply that its review stands.
 //!   A pull request is reviewed at most as many times a day as the owner set (see
-//!   [`Settings::max_reviews_per_day`]): past that, its new head waits for the next day.
+//!   [`Settings::max_reviews_per_day`]), those that failed counted too: past that, its new head
+//!   waits for the next day.
 //! - **Re-reviews.** The review of a new head gets the handler's own threads still open on the
 //!   pull request, as data, and says whether the head fixed each (see [`task::Earlier`]): those
 //!   it fixed are resolved, saying so there, and those that still hold are answered, saying why,
@@ -74,7 +80,8 @@
 //!   for 3 days and 5 rounds at most. A new head is a round (see [`PrReview::round`]): it is
 //!   reviewed, with no one asking again. A comment, a review or its checks run the handler apart
 //!   from its rounds: the owner's model says how to answer the replies on its threads, or which
-//!   they show are done (see [`threads::answer_replies`]), and a clean head is approved once its
+//!   they show are done (see [`threads::answer_replies`]), its call counted once it is made
+//!   and an answer it can't take noted in the run, and a clean head is approved once its
 //!   checks passed. Past its rounds or its time, the follow tells the people it was acting with
 //!   that the owner takes over, and hands the request over to them.
 
@@ -479,8 +486,8 @@ impl PrReview {
     /// done, what goes on the pull request from it, once (see [`Rule`]), which the request waits
     /// on while its required checks run. A review that can't start or failed declines the
     /// request, without a reply: a later triage reviews again. On a follow's run with nothing
-    /// new to do, nothing is gathered (see [`Gathered::Nothing`]), and one that didn't review a
-    /// new head asks no model but for the replies on the handler's threads.
+    /// new to do and no model asked, nothing is gathered (see [`Gathered::Nothing`]), and one
+    /// that didn't review a new head asks no model but for the replies on the handler's threads.
     async fn review(
         &self,
         about: &About<'_>,
@@ -567,7 +574,8 @@ impl PrReview {
             }
         }
         if about.follow.is_some() {
-            if ruled.proposals.is_empty() {
+            // A run that asked the owner's model keeps its call, even with nothing to propose.
+            if ruled.proposals.is_empty() && ruled.model_calls == 0 {
                 return Ok(Gathered::Nothing);
             }
             // A follow's run tells whoever asked only of a new head's review.
@@ -744,9 +752,16 @@ impl Rule<'_> {
         )];
         let (answers, resolves) = earlier_rulings(review, reviewed, &gate.head);
         let summary;
-        if reviewed.clean() {
-            let (checks, next) = self.checks().await?;
-            if let (Ok(Checks::Pending(why)), Some(_)) = (&checks, next) {
+        if reviewed.clean(&review.earlier) {
+            // Its required checks matter only to its approval: none waits for them where
+            // approving is off.
+            let approving = self.policy(ActionKind::Approve) != Policy::Off;
+            let checks = if approving {
+                Some(self.checks().await?)
+            } else {
+                None
+            };
+            if let Some((Ok(Checks::Pending(why)), Some(_))) = &checks {
                 return Ok(Decided::Waits(format!(
                     "{} found nothing to change, and its required checks haven't passed yet: \
                      {why}",
@@ -778,7 +793,14 @@ impl Rule<'_> {
                 ""
             };
             match checks {
-                Ok(Checks::Passed(passed)) => {
+                None => {
+                    said.push(format!(
+                        "It found nothing to change, and {owner}'s policy for approving there is \
+                         off: Proofkin doesn't approve it{posts_nothing}."
+                    ));
+                    summary = format!("{}: nothing to change", gate.pull);
+                }
+                Some((Ok(Checks::Passed(passed)), _)) => {
                     ruled.proposals.push(Ruling {
                         action: ActionKind::Approve,
                         on: self.on(),
@@ -793,14 +815,14 @@ impl Rule<'_> {
                     ));
                     summary = format!("{}: nothing to change", gate.pull);
                 }
-                Ok(Checks::Failed(why)) => {
+                Some((Ok(Checks::Failed(why)), _)) => {
                     said.push(format!(
                         "It found nothing to change, but its required checks failed on that \
                          head: {why}. So Proofkin doesn't approve it{posts_nothing}."
                     ));
                     summary = format!("{}: its required checks failed", gate.pull);
                 }
-                Ok(Checks::Pending(why)) => {
+                Some((Ok(Checks::Pending(why)), _)) => {
                     said.push(format!(
                         "It found nothing to change, but its required checks haven't passed \
                          within {} of its review: {why}. So Proofkin doesn't approve it\
@@ -809,7 +831,7 @@ impl Rule<'_> {
                     ));
                     summary = format!("{}: its required checks haven't passed", gate.pull);
                 }
-                Err(why) => {
+                Some((Err(why), _)) => {
                     said.push(format!(
                         "It found nothing to change, but Proofkin couldn't read its required \
                          checks ({why}). So it doesn't approve it{posts_nothing}."
@@ -822,10 +844,8 @@ impl Rule<'_> {
             let count = reviewed.findings.len();
             if count == 0 {
                 said.push(format!(
-                    "It found nothing new to change, but {} its earlier review left open still \
-                     {}. Proofkin doesn't approve it.",
-                    plural(answers.len() as u64, "thread"),
-                    if answers.len() == 1 { "holds" } else { "hold" }
+                    "It found nothing new to change, but {}. Proofkin doesn't approve it.",
+                    unclean(review, reviewed, answers.len()).join(", and ")
                 ));
             } else {
                 said.push(format!(
@@ -878,10 +898,13 @@ impl Rule<'_> {
     /// proposed is approved once its required checks passed on the head, which it waits for
     /// while they run. On a follow's run, the replies others wrote on the handler's own threads
     /// are answered, or the threads they show are done resolved, as the owner's model says (see
-    /// [`threads::answer_replies`]), each by the policy of reviewing there.
+    /// [`threads::answer_replies`]), each by the policy of reviewing there: its call counts once
+    /// it is made, and an answer that can't be taken leaves them as they are, saying so in the
+    /// run's notes, while the rest of what it decided goes on.
     async fn again(&self, posted: &Posted, ruled: &mut Ruled) -> Result<Decided, String> {
         let (gate, review, reviewed, owner) = (self.gate, self.review, self.reviewed, self.owner);
-        let found = if reviewed.clean() {
+        let clean = reviewed.clean(&review.earlier);
+        let found = if clean {
             "it found nothing to change".to_owned()
         } else {
             let count =
@@ -896,7 +919,7 @@ impl Rule<'_> {
         )];
         let mut summary = format!("{}: its review stands", gate.pull);
         let approving = self.policy(ActionKind::Approve) != Policy::Off;
-        if reviewed.clean() && !posted.approved(&gate.head) && approving {
+        if clean && !posted.approved(&gate.head) && approving {
             match self.checks().await? {
                 (Ok(Checks::Passed(passed)), _) => {
                     ruled.proposals.push(Ruling {
@@ -947,23 +970,34 @@ impl Rule<'_> {
                 .collect();
             if !replied.is_empty() && self.about.model_calls_left > 0 {
                 let asking = self.about.asking;
-                let answered = threads::answer_replies(asking, owner, &gate.pull, &replied).await?;
+                // The call counts once it is made, whatever it answers.
                 ruled.model_calls += 1;
                 ruled.model = Some(asking.describe());
-                let (answers, resolves) = (answered.answer, answered.resolve);
-                if !answers.is_empty() || !resolves.is_empty() {
-                    let text = replies_text(answers.len(), resolves.len());
-                    said.push(format!(
-                        "{text} It goes by {owner}'s policy for reviewing there: {}.",
-                        policy_words(self.policy(ActionKind::Review), owner)
-                    ));
-                    ruled.proposals.push(Ruling {
-                        action: ActionKind::Review,
-                        on: self.on(),
-                        text,
-                        at: review_at(&gate.head, &[], &answers, &resolves, true),
-                    });
-                    summary = format!("{}: replies on its threads answered", gate.pull);
+                match threads::answer_replies(asking, owner, &gate.pull, &replied).await {
+                    Ok(answered) => {
+                        let (answers, resolves) = (answered.answer, answered.resolve);
+                        if !answers.is_empty() || !resolves.is_empty() {
+                            let text = replies_text(answers.len(), resolves.len());
+                            said.push(format!(
+                                "{text} It goes by {owner}'s policy for reviewing there: {}.",
+                                policy_words(self.policy(ActionKind::Review), owner)
+                            ));
+                            ruled.proposals.push(Ruling {
+                                action: ActionKind::Review,
+                                on: self.on(),
+                                text,
+                                at: review_at(&gate.head, &[], &answers, &resolves, true),
+                            });
+                            summary = format!("{}: replies on its threads answered", gate.pull);
+                        }
+                    }
+                    // Nothing to answer this time: the rest of what it decided still goes.
+                    Err(why) => ruled.dropped.push(format!(
+                        "the replies on {} of its threads on {}: {why}, so they are left as \
+                         they are",
+                        replied.len(),
+                        gate.pull
+                    )),
                 }
             }
         }
@@ -978,14 +1012,14 @@ impl Rule<'_> {
 
 /// What a review of a new head, `reviewed`, rules of the handler's earlier threads its review
 /// `review` got (see [`task::Earlier`]): those that still hold, each answered saying why; and
-/// those it fixed, each resolved, saying so: all of them, for a clean one. An earlier thread
-/// it said nothing of stays as it is, unless the review is clean.
+/// those it fixed, each resolved, saying so: all of them, for a clean one, which says each is
+/// fixed (see [`Reviewed::clean`]). An earlier thread it said nothing of stays as it is.
 fn earlier_rulings(review: &Review, reviewed: &Reviewed, head: &str) -> (Vec<Answer>, Vec<Answer>) {
     let (mut answers, mut resolves) = (Vec::new(), Vec::new());
     for earlier in &review.earlier {
         let said = reviewed.said(&earlier.id);
         let fixed = said.is_some_and(|said| said.fixed);
-        if reviewed.clean() || fixed {
+        if fixed {
             resolves.push(Answer {
                 text: format!("Fixed at its head {}: resolving this thread.", short(head)),
                 ..earlier.thread.clone()
@@ -1002,6 +1036,50 @@ fn earlier_rulings(review: &Review, reviewed: &Reviewed, head: &str) -> (Vec<Ans
         }
     }
     (answers, resolves)
+}
+
+/// Why a review of a new head, `reviewed`, that found nothing new on a line isn't clean, by
+/// what its review `review` got (see [`Reviewed::clean`]), `holds` of the handler's earlier
+/// threads still holding: each reason, in words.
+fn unclean(review: &Review, reviewed: &Reviewed, holds: usize) -> Vec<String> {
+    let mut why = Vec::new();
+    if holds > 0 {
+        why.push(format!(
+            "{} its earlier review left open still {}",
+            plural(holds as u64, "thread"),
+            if holds == 1 { "holds" } else { "hold" }
+        ));
+    }
+    let unsaid = reviewed.unsaid(&review.earlier);
+    if unsaid > 0 {
+        why.push(format!(
+            "it didn't say whether this head fixed {} its earlier review left open, which {} \
+             as {}",
+            plural(unsaid as u64, "thread"),
+            if unsaid == 1 { "stays" } else { "stay" },
+            if unsaid == 1 { "it is" } else { "they are" }
+        ));
+    }
+    if reviewed.unplaced > 0 {
+        why.push(format!(
+            "{} named no file and line Proofkin could place, so {} left out",
+            plural(reviewed.unplaced as u64, "finding"),
+            if reviewed.unplaced == 1 {
+                "it is"
+            } else {
+                "they are"
+            }
+        ));
+    }
+    if why.is_empty() {
+        why.push(match reviewed.verdict {
+            task::Verdict::Changes => "its verdict asks for changes".to_owned(),
+            task::Verdict::Approve => {
+                "it said that a thread it wasn't given still holds".to_owned()
+            }
+        });
+    }
+    why
 }
 
 /// Where a review of the head `head` acts (see [`super::act::Review`]): its new `threads`, the
@@ -1119,9 +1197,10 @@ fn approval(head: &str, reviewed: &Reviewed) -> String {
 }
 
 /// The text of the review of the head `head` with what `reviewed` found: how many things to
-/// change, what this head did to the handler's earlier threads, `earlier` (how many it fixed,
-/// and how many still hold), its summary, then the findings `elsewhere`, on lines it doesn't
-/// change.
+/// change (those it placed on no line counted only when it placed none), or that it didn't
+/// find the head ready to approve, what this head did to the handler's earlier threads,
+/// `earlier` (how many it fixed, and how many still hold), its summary, then the findings
+/// `elsewhere`, on lines it doesn't change.
 fn findings_text(
     head: &str,
     reviewed: &Reviewed,
@@ -1129,11 +1208,12 @@ fn findings_text(
     earlier: (usize, usize),
 ) -> String {
     let (fixed, holds) = earlier;
-    let mut text = format!(
-        "An AI review of its head {} found {}.",
-        short(head),
-        things(reviewed.findings.len() + holds)
-    );
+    let found = match (reviewed.findings.len() + holds, reviewed.unplaced) {
+        (0, 0) => "didn't find it ready to approve".to_owned(),
+        (0, unplaced) => format!("found {}, on no line it named", things(unplaced)),
+        (n, _) => format!("found {}", things(n)),
+    };
+    let mut text = format!("An AI review of its head {} {found}.", short(head));
     if fixed + holds > 0 {
         text.push_str(&format!(
             " Of the threads its earlier review left open, this head fixed {fixed}, and {holds} \

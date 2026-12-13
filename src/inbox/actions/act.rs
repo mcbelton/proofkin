@@ -62,7 +62,7 @@ pub(super) use plans::{NO_PLANNER, served};
 pub use plans::{Plan, Planner, Started, goal_in, serve, works_only_in};
 pub(super) use replies::mail_id_ok;
 pub use replies::{Reply, ReplyMail};
-pub use repos::{Answer, Approve, Comment, File, Review, ThreadAt};
+pub use repos::{Answer, Approve, Comment, File, KEEPS_APPROVALS, Review, ThreadAt};
 pub(super) use repos::{
     Checks, GIT_VERSION, MAX_THREAD_CHARS, MAX_THREADS, Repository, Rest, Thread, thread_path_ok,
 };
@@ -93,6 +93,14 @@ pub trait Action: Send + Sync {
 
     /// What it would do for `proposal`, exactly (see [`Draft`]); or why it can't, in words.
     async fn draft(&self, acting: &Acting<'_>, proposal: &Proposal) -> Result<Draft, String>;
+
+    /// Why `change`, which its policy would make on its own, asks the owner instead, as its
+    /// host says just before it is made, if it does: the approval of a head a built-in's review
+    /// found clean asks where its pull request's base branch keeps an approval once the pull
+    /// request moves (see [`Approve`]). Most changes never ask instead.
+    async fn asks_instead(&self, _acting: &Acting<'_>, _change: &Change) -> Option<String> {
+        None
+    }
 
     /// Makes `change`, exactly as it is, once, and says how that ended. `automatic` when no
     /// person signed it off: an approval then says it is automated (#1209).
@@ -201,6 +209,13 @@ pub enum Made {
     Done { link: Option<String>, made: Value },
     /// Not made, or not undone, as it says.
     Failed(String),
+    /// Made only in part, as `why` says: what it made (see [`Made::Done`]) is kept, so that
+    /// what it posted is known as its own and can be undone.
+    Partly {
+        link: Option<String>,
+        made: Value,
+        why: String,
+    },
     /// Not made, as it says, because what it acts on moved since the run that proposed it, such
     /// as a pull request whose head moved since its review (#2189): its handler runs on the
     /// request again (see [`super::runs::Run::again`]).

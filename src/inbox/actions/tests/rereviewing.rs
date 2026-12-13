@@ -12,8 +12,8 @@ use tokio::sync::Notify;
 
 use super::acting::{LABEL, did};
 use super::reviewing::{
-    KEY, Squad, app_build, app_review_pull, check_run, head_of, hub, keyed, moved, replies,
-    reviewed, widgets_pull,
+    KEY, Squad, app_build, app_review_pull, app_reviewers, check_run, head_of, hub, keyed, moved,
+    replies, reviewed, widgets_pull,
 };
 use super::*;
 use crate::inbox::State;
@@ -440,8 +440,9 @@ async fn a_pull_request_is_reviewed_at_most_as_many_times_a_day_as_the_owner_set
 /// is reviewed on Alice's squad with no one asking again, the review getting the handler's
 /// thread still open, and the follow waits while it runs. The review finds the head clean: the
 /// thread it fixed is resolved, saying so, and with its required checks passed the head is
-/// approved on its own, in the repository Alice opted the handler in. The next look finds the
-/// pull request approved: the follow is done, and looks no more.
+/// approved on its own, in the repository Alice opted the handler in, whose required reviewers
+/// policy resets votes on a push. The next look finds the pull request approved: the follow is
+/// done, and looks no more.
 #[tokio::test]
 async fn a_followed_push_is_reviewed_with_no_one_asking_and_approved_once_clean() {
     let squad = Squad::new(policies(true));
@@ -451,6 +452,7 @@ async fn a_followed_push_is_reviewed_with_no_one_asking_and_approved_once_clean(
         replies("Thanks, Ada! I looked at the new head."),
     ]);
     let id = squad.app_reviewed(&model, starves()).await;
+    squad.azure(|state| state["policies"] = json!([app_build("approved"), app_reviewers(true)]));
     let started = the_follow(alice);
     let pull = Thing::PullRequest {
         repo: APP.into(),
@@ -873,4 +875,239 @@ async fn a_follow_stops_saying_so_while_its_handlers_budget_is_used_up() {
     let going = the_follow(alice);
     assert_eq!((going.runs, going.why.as_str()), (1, ""));
     assert_eq!(model.prompts().len(), 2);
+}
+
+/// A review is clean only when it approves with no finding at all and says that the head fixed
+/// each of the handler's earlier threads it got: else nothing is approved. Its first review
+/// approves, but its one finding names a range of lines, which Proofkin can't place: nothing is
+/// approved, and its review says it found 1 thing to change, on no line it named. After a push,
+/// its review finds a thing to change on a line, as a thread. After the next push, its review
+/// approves without saying whether the head fixed that thread: nothing is approved, its review
+/// says it didn't find the head ready to approve, and the thread stays as it is, neither
+/// answered nor resolved.
+#[tokio::test]
+async fn an_approving_review_isnt_clean_with_a_finding_it_couldnt_place_or_a_thread_unsaid() {
+    let squad = Squad::new(policies(false));
+    let alice = squad.alice();
+    let third = "c".repeat(40);
+    let passed = json!([check_run("build", Some("success"))]);
+    let heads = [head_of(12), moved(12), third.clone()];
+    let runs = heads.iter().map(|head| (head.clone(), passed.clone()));
+    squad.github(hub(widgets_at(&head_of(12)), keyed(runs.collect())));
+    let id = squad.asks("t1", &format!("Could you review {}?", widgets_pr(12)));
+    let model = Model::new(vec![
+        replies("Thanks, Ada! One thing to change."),
+        replies("Thanks, Ada! I left a comment."),
+        replies("Thanks, Ada! Alice Smith will look at it."),
+    ]);
+    squad.look(&model).await;
+    let ranged = json!([{
+        "path": "src/cache.rs", "line": "2-3", "text": "cache() keeps every entry: cap it at 100.",
+    }]);
+    let approves = answered("approve", "Adds a widget cache.", ranged, json!([]));
+    squad.ends(1, &approves);
+    assert_eq!(squad.look(&model).await.runs, 1);
+    let run = squad.run_on(&id);
+    let actions: Vec<ActionKind> = run.proposals.iter().map(|p| p.action).collect();
+    assert_eq!(actions, [ActionKind::Review, ActionKind::Reply]);
+    let said = "It found nothing new to change, but 1 finding named no file and line Proofkin \
+                could place, so it is left out. Proofkin doesn't approve it.";
+    assert!(model.prompts()[0].contains(said), "{}", model.prompts()[0]);
+    let posted = |head: &str, text: &str| {
+        json!({
+            "method": "POST", "endpoint": "repos/contoso-labs/widgets/pulls/12/reviews",
+            "body": { "event": "COMMENT", "commit_id": head, "body": format!("{LABEL}: {text}") },
+        })
+    };
+    let text = "An AI review of its head 000000000012 found 1 thing to change, on no line it \
+                named. Adds a widget cache.";
+    assert_eq!(squad.gh_writes(), [posted(&head_of(12), text)]);
+
+    // Ben pushes, and Ada asks again: the new head's review finds a thing to change on a line.
+    squad.github(|kept| kept["pulls"] = widgets_at(&moved(12)));
+    alice.at(NOW + 5 * MINUTE);
+    squad.asks(
+        "t2",
+        &format!("Ben pushed to {}: once more?", widgets_pr(12)),
+    );
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    let found = json!([{
+        "path": "src/cache.rs", "line": 2, "text": "cache() keeps every entry: cap it at 100.",
+    }]);
+    squad.ends(2, &reviewed("Adds a widget cache.", found));
+    assert_eq!(squad.look(&model).await.runs, 1);
+    assert_eq!(squad.gh_writes().len(), 2);
+
+    // Ben pushes again: its review approves, but says nothing of the thread left open.
+    squad.github(|kept| kept["pulls"] = widgets_at(&third));
+    alice.at(NOW + 10 * MINUTE);
+    squad.asks("t3", &format!("And now, {}?", widgets_pr(12)));
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    let open = "E1, on src/cache.rs line 2: cache() keeps every entry: cap it at 100.";
+    assert!(
+        squad.web.plans()[2].contains(open),
+        "{}",
+        squad.web.plans()[2]
+    );
+    let approves = answered("approve", "Caps the cache.", json!([]), json!([]));
+    squad.ends(3, &approves);
+    assert_eq!(squad.look(&model).await.runs, 1);
+    let run = squad.run_on(&id);
+    let actions: Vec<ActionKind> = run.proposals.iter().map(|p| p.action).collect();
+    assert_eq!(actions, [ActionKind::Review, ActionKind::Reply]);
+    let said = "It found nothing new to change, but it didn't say whether this head fixed 1 \
+                thread its earlier review left open, which stays as it is. Proofkin doesn't \
+                approve it.";
+    assert!(model.prompts()[2].contains(said), "{}", model.prompts()[2]);
+    let text = format!(
+        "An AI review of its head {} didn't find it ready to approve. Caps the cache.",
+        &third[..12]
+    );
+    assert_eq!(squad.gh_writes()[2..], [posted(&third, &text)]);
+}
+
+/// A review that failed counts on its pull request's reviews that day, as one that ended does.
+/// With Alice's handler reviewing a pull request once a day, its first review fails: its run is
+/// refused, saying why, without a reply. Asked again the same day, the handler starts no other
+/// review, keeps no run and asks no model: the request waits until midnight, and then the
+/// review starts again.
+#[tokio::test]
+async fn a_failed_review_counts_on_its_pull_requests_reviews_that_day() {
+    let squad = Squad::new(policies(false));
+    let alice = squad.alice();
+    let once = json!({ "squad": "#devboxes", "max_reviews_per_day": 1 });
+    squad.change(HandlerChange {
+        settings: once.as_object().cloned(),
+        ..HandlerChange::default()
+    });
+    let passed = json!([check_run("build", Some("success"))]);
+    squad.github(hub(
+        widgets_at(&head_of(12)),
+        keyed(vec![(head_of(12), passed)]),
+    ));
+    let id = squad.asks("t1", &format!("Could you review {}?", widgets_pr(12)));
+    let model = Model::new(Vec::new());
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    squad.ends(1, "I ran out of time before I could review it.");
+    assert_eq!(squad.look(&model).await.runs, 1);
+    let run = squad.run_on(&id);
+    assert_eq!(run.outcome, Outcome::Refused);
+    assert!(run.why.contains("failed"), "{}", run.why);
+    assert!(run.proposals.is_empty());
+    let kept = task::Reviews::load(&alice.profile).unwrap();
+    assert_eq!((kept.reviews.len(), kept.failed.len()), (0, 1), "{kept:?}");
+
+    // Ada asks again the same day: no other review starts, and the request waits for midnight.
+    alice.at(NOW + 5 * MINUTE);
+    squad.asks("t2", &format!("Did you get to {}?", widgets_pr(12)));
+    let looked = squad.look(&model).await;
+    assert_eq!((looked.runs, looked.waiting), (0, 1), "{looked:?}");
+    assert_eq!(squad.web.plans().len(), 1);
+    let midnight = midnight_after(alice.now());
+    let limited = task::Reviews::load(&alice.profile).unwrap().limited;
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert_eq!((limited[0].number, limited[0].until), (12, midnight));
+
+    // After midnight, its review starts again.
+    alice.at(midnight + MINUTE);
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    assert_eq!(squad.web.plans().len(), 2);
+}
+
+/// The owner's model's call to answer the replies on the handler's threads counts once it is
+/// made. When its answer isn't the JSON asked for, the replies are left as they are: the run
+/// says so in its notes, with its model call, on the handler's daily budget, nothing is posted,
+/// and the follow's next look doesn't ask again.
+#[tokio::test]
+async fn replies_the_owners_model_cant_say_how_to_answer_are_left_and_its_call_counts() {
+    let squad = Squad::new(policies(false));
+    let alice = squad.alice();
+    let model = Model::new(vec![
+        replies("Thanks, Ada! I left a comment on the limit."),
+        "I would tell Ben that two is too many.".to_owned(),
+    ]);
+    let id = squad.app_reviewed(&model, starves()).await;
+    let mut listener = listener();
+    alice.at(NOW + 2 * MINUTE);
+    assert_eq!(squad.follow(&model, &mut listener).await.ran, 0);
+    squad.azure(|state| {
+        let ben = json!({
+            "id": 2, "content": "Two is fine.", "commentType": "text",
+            "author": { "uniqueName": "ben@contoso.com", "displayName": "Ben Ito" },
+        });
+        let comments = state["threads"]["31"][1]["comments"].as_array_mut();
+        comments.unwrap().push(ben);
+    });
+    alice.at(NOW + 12 * MINUTE);
+    let watched = squad.follow(&model, &mut listener).await;
+    assert_eq!((watched.looks, watched.ran), (1, 1), "{watched:?}");
+    let run = squad.run_on(&id);
+    assert!(run.proposals.is_empty(), "{run:?}");
+    assert_eq!(run.model_calls, 1);
+    let note = format!(
+        "the replies on 1 of its threads on pull request {APP}#31: the model's answer isn't the \
+         JSON asked for"
+    );
+    let noted = run.dropped.iter().any(|dropped| dropped.starts_with(&note));
+    assert!(noted, "{:?}", run.dropped);
+    let today = day_of(alice.now());
+    assert_eq!(alice.runs().used(pr_review::KIND).model_on(&today), 2);
+    let threads = squad.acts.az_state()["threads"]["31"].clone();
+    assert_eq!(threads[1]["comments"].as_array().unwrap().len(), 2);
+
+    // The next look doesn't ask again.
+    alice.at(NOW + 22 * MINUTE);
+    let watched = squad.follow(&model, &mut listener).await;
+    assert_eq!((watched.looks, watched.ran), (1, 0), "{watched:?}");
+    assert_eq!(model.prompts().len(), 2);
+}
+
+/// A review whose host refuses its answer to an earlier thread after the review itself went on
+/// the pull request is kept as made in part, saying why, with what it posted: its new thread is
+/// the handler's own, so the next head's review gets it.
+#[tokio::test]
+async fn a_review_refused_an_answer_after_it_posted_is_kept_as_made_in_part() {
+    let squad = Squad::new(policies(false));
+    let alice = squad.alice();
+    let model = Model::new(vec![
+        replies("Thanks, Ada! I left a comment on the limit."),
+        replies("Thanks, Ada! One more comment."),
+    ]);
+    let id = squad.app_reviewed(&model, starves()).await;
+    squad.pushes(&moved(31));
+    alice.at(NOW + 5 * MINUTE);
+    squad.asks("t2", &format!("Ben pushed to {APP_31}: once more?"));
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    // Its earlier thread is gone by the time the new head's review is posted.
+    task::Reviews::update(&alice.profile, |reviews| {
+        reviews.reviews[1].earlier[0].thread.at.thread = Some(99);
+        Ok(())
+    })
+    .unwrap();
+    let found = json!([{ "path": "src/app.rs", "line": 1, "text": "Make the limit a setting." }]);
+    let holds = json!([{ "id": "E1", "status": "holds", "text": "The limit is still 2." }]);
+    squad.ends(
+        2,
+        &answered("changes", "Keeps the limit at 2.", found, holds),
+    );
+    assert_eq!(squad.look(&model).await.runs, 1);
+    let run = squad.run_on(&id);
+    let review = did(&run, 1);
+    assert_eq!(
+        (run.proposals[0].action, review.status),
+        (ActionKind::Review, Status::Done)
+    );
+    let ended = review.ended.unwrap();
+    assert!(ended.text.starts_with("Made in part: "), "{}", ended.text);
+    let made = ended.made["threads"].as_array().map(Vec::len);
+    assert_eq!(made, Some(2), "{}", ended.made);
+
+    // Its new thread is the handler's own: the next head's review gets it.
+    squad.pushes(&"c".repeat(40));
+    alice.at(NOW + 10 * MINUTE);
+    squad.asks("t3", &format!("And now, {APP_31}?"));
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    let plans = squad.web.plans();
+    let own = "on src/app.rs line 1: Make the limit a setting.";
+    assert!(plans[2].contains(own), "{}", plans[2]);
 }

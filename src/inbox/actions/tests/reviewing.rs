@@ -13,7 +13,7 @@ use super::acting::{Acts, did, propose};
 use super::*;
 use crate::github::{Repo, RepoStore};
 use crate::inbox::State;
-use crate::inbox::actions::act::{Planner, Reply, ReplyMail, Started};
+use crate::inbox::actions::act::{KEEPS_APPROVALS, Planner, Reply, ReplyMail, Started};
 use crate::inbox::actions::policies as by_policy;
 use crate::inbox::actions::pr_review::{self, PrReview};
 use crate::inbox::actions::runs::Status;
@@ -30,6 +30,8 @@ const LABEL: &str = "Alice Smith's stand-in (AI)";
 const GIT_PERMISSIONS: &str = "2e9eb7ed-3c0a-47d4-87c1-0ffdcd83602d";
 /// Azure DevOps' type of build validation policy.
 const BUILD_POLICY: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
+/// Azure DevOps' type of minimum number of reviewers policy.
+const REVIEWERS_POLICY: &str = "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
 
 /// The head commit of pull request `n` on the fake hosts: its first 12 characters, which
 /// Proofkin shows of it, end with `n`.
@@ -997,6 +999,27 @@ pub(super) fn app_build(status: &str) -> Value {
     })
 }
 
+/// Azure DevOps' evaluation of app's blocking minimum number of reviewers policy, which resets
+/// approval votes on a push when it `resets`.
+pub(super) fn app_reviewers(resets: bool) -> Value {
+    json!({
+        "configuration": {
+            "isBlocking": true, "isEnabled": true,
+            "type": { "id": REVIEWERS_POLICY, "displayName": "Minimum number of reviewers" },
+            "settings": { "minimumApproverCount": 1, "resetOnSourcePush": resets },
+        },
+        "status": "running",
+    })
+}
+
+/// The rulesets of widgets' branch main, as GitHub serves them: one that dismisses stale
+/// approvals on a push.
+pub(super) fn dismissing() -> Value {
+    json!({ "main": [{
+        "type": "pull_request", "parameters": { "dismiss_stale_reviews_on_push": true },
+    }] })
+}
+
 /// The model's answer that proposes replying `text` in the Teams thread.
 pub(super) fn replies(text: &str) -> String {
     proposing(json!([propose("reply", "T1", None, text)]))
@@ -1162,7 +1185,9 @@ async fn a_clean_review_on_the_owners_squad_approves_the_head_it_reviewed_once_s
 }
 
 /// A clean review approves the head it reviewed on its own, in the repositories Alice opted the
-/// handler in, once the required checks passed there: on GitHub, an APPROVE review of that
+/// handler in, once the required checks passed there, as each base branch drops an approval
+/// once its pull request moves (a ruleset that dismisses stale approvals on GitHub, a required
+/// reviewers policy that resets votes on Azure Repos): on GitHub, an APPROVE review of that
 /// commit; on Azure Repos, her account's vote of 10, with a comment. Each says that no person
 /// signed it off and that an AI review found nothing to change. While a required check still
 /// runs, its request waits, with nothing read, until Proofkin looks again five minutes later. On
@@ -1188,9 +1213,10 @@ async fn a_clean_review_approves_on_its_own_the_head_it_reviewed_once_its_checks
         json!({ "contoso-labs/widgets#12": pull }),
         keyed(vec![(head_of(12), running)]),
     ));
+    squad.github(|kept| kept["rules"] = dismissing());
     squad.azure(|state| {
         state["prs"] = json!([app_review_pull(31, "Raise the limit")]);
-        state["policies"] = json!([app_build("approved")]);
+        state["policies"] = json!([app_build("approved"), app_reviewers(true)]);
         let on_line = json!({ "filePath": "/src/app.rs", "rightFileStart": { "line": 1 } });
         let comment = json!({
             "id": 1, "content": "Is 2 enough?", "commentType": "text",
@@ -1940,4 +1966,140 @@ async fn a_new_pr_review_handler_practices_until_taken_live_and_replies_in_its_o
     let events: Vec<&Value> = writes.iter().map(|write| &write["body"]["event"]).collect();
     assert_eq!(events, [&json!("COMMENT")], "{writes:?}");
     assert_eq!(squad.acts.posts().len(), 1);
+}
+
+/// A clean review's approval, though Alice opted the handler in to approve on its own in
+/// widgets and app and the required checks passed, asks her instead, saying why, where the
+/// pull request's base branch keeps an approval once the pull request moves: made on its own,
+/// it would still count for a later head no review saw. On GitHub, no ruleset or protection
+/// that Alice's account reads dismisses stale approvals on a push; on Azure Repos, the required
+/// reviewers policy doesn't reset votes on a push. Nothing is approved on its own.
+#[tokio::test]
+async fn a_clean_reviews_approval_asks_instead_where_its_base_branch_keeps_approvals() {
+    let practice = ActionPolicy::of(Policy::Practice);
+    let both = [WIDGETS, APP].map(|repo| (repo.to_owned(), Policy::Auto));
+    let approve = ActionPolicy {
+        policy: Policy::Ask,
+        repos: BTreeMap::from(both),
+    };
+    let squad = Squad::new(Some(BTreeMap::from([
+        (ActionKind::Reply, practice.clone()),
+        (ActionKind::Review, practice),
+        (ActionKind::Approve, approve),
+    ])));
+    let pull = widgets_pull(&head_of(12), "Add the widget cache", "");
+    let passed = json!([check_run("build", Some("success"))]);
+    squad.github(hub(
+        json!({ "contoso-labs/widgets#12": pull }),
+        keyed(vec![(head_of(12), passed)]),
+    ));
+    squad.azure(|state| {
+        state["prs"] = json!([app_review_pull(31, "Raise the limit")]);
+        state["policies"] = json!([app_build("approved"), app_reviewers(false)]);
+    });
+    let widgets = squad.asks("t1", &format!("Can you approve {}?", widgets_pr(12)));
+    let app = squad.asks(
+        "t2",
+        "And https://dev.azure.com/acme/app/_git/app/pullrequest/31?",
+    );
+    let model = Model::new(vec![
+        replies("Thanks, Ada! It waits for Alice Smith's sign-off."),
+        replies("Thanks, Ada! This one too."),
+    ]);
+    assert_eq!(squad.look(&model).await.waiting, 2);
+    squad.ends(1, &reviewed("Adds a widget cache.", json!([])));
+    squad.ends(2, &reviewed("Raises the limit.", json!([])));
+    let looked = squad.look(&model).await;
+    assert_eq!(looked.runs, 2, "{looked:?}");
+    for id in [&widgets, &app] {
+        let run = squad.run_on(id);
+        assert_eq!(run.proposals[0].action, ActionKind::Approve);
+        let asked = did(&run, 1);
+        assert_eq!(
+            (asked.status, asked.policy, asked.why.as_str()),
+            (Status::Asking, Policy::Ask, KEEPS_APPROVALS)
+        );
+    }
+    assert!(squad.gh_writes().is_empty());
+    assert!(squad.acts.az_lines("votes.jsonl").is_empty());
+}
+
+/// What a review's threads say is posted, and kept, with its secrets redacted, as its text is:
+/// a finding that quotes a token goes on its line on GitHub with the token redacted, and
+/// Alice's runs keep neither the proposal nor the change it made with the token.
+#[tokio::test]
+async fn a_reviews_threads_are_posted_and_kept_with_their_secrets_redacted() {
+    let squad = Squad::new(Some(BTreeMap::from([
+        (ActionKind::Reply, ActionPolicy::of(Policy::Practice)),
+        (ActionKind::Review, ActionPolicy::of(Policy::Auto)),
+        (ActionKind::Approve, ActionPolicy::of(Policy::Ask)),
+    ])));
+    let alice = squad.alice();
+    let pull = widgets_pull(&head_of(12), "Add the widget cache", "");
+    let passed = json!([check_run("build", Some("success"))]);
+    squad.github(hub(
+        json!({ "contoso-labs/widgets#12": pull }),
+        keyed(vec![(head_of(12), passed)]),
+    ));
+    let id = squad.asks("t1", &format!("Could you review {}?", widgets_pr(12)));
+    let model = Model::new(vec![replies("Thanks, Ada! I left a comment.")]);
+    squad.look(&model).await;
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let found = json!([{
+        "path": "src/cache.rs", "line": 3,
+        "text": format!("hit() logs the token {token}: drop it from the log."),
+    }]);
+    squad.ends(1, &reviewed("Adds a widget cache.", found));
+    assert_eq!(squad.look(&model).await.runs, 1);
+    let writes = squad.gh_writes();
+    let said =
+        format!("{LABEL}: hit() logs the token [REDACTED:github-token]: drop it from the log.");
+    assert_eq!(
+        writes[0]["body"]["comments"][0]["body"],
+        json!(said),
+        "{writes:?}"
+    );
+    let run = squad.run_on(&id);
+    let kept = "hit() logs the token [REDACTED:github-token]: drop it from the log.";
+    assert_eq!(run.proposals[0].at["threads"][0]["text"], json!(kept));
+    let change = did(&run, 1).change.unwrap();
+    assert_eq!(change.at["threads"][0]["text"], json!(kept));
+    let runs = std::fs::read_to_string(Runs::path(&alice.profile)).unwrap();
+    assert!(!runs.contains(&token), "{runs}");
+}
+
+/// With approving off there, a clean review's run doesn't wait for its required checks, which
+/// matter only to an approval: while its check still runs, its reply goes at once, the model
+/// told that the policy for approving is off, and nothing is read of the checks.
+#[tokio::test]
+async fn with_approving_off_a_clean_review_doesnt_wait_for_its_checks() {
+    let squad = Squad::new(Some(BTreeMap::from([
+        (ActionKind::Reply, ActionPolicy::of(Policy::Practice)),
+        (ActionKind::Review, ActionPolicy::of(Policy::Practice)),
+        (ActionKind::Approve, ActionPolicy::of(Policy::Off)),
+    ])));
+    let alice = squad.alice();
+    let pull = widgets_pull(&head_of(12), "Add the widget cache", "");
+    let running = json!([check_run("build", None)]);
+    squad.github(hub(
+        json!({ "contoso-labs/widgets#12": pull }),
+        keyed(vec![(head_of(12), running)]),
+    ));
+    let id = squad.asks("t1", &format!("Could you review {}?", widgets_pr(12)));
+    let model = Model::new(vec![replies("Thanks, Ada! Nothing to change.")]);
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    squad.ends(1, &reviewed("Adds a widget cache.", json!([])));
+    let looked = squad.look(&model).await;
+    assert_eq!((looked.runs, looked.waiting), (1, 0), "{looked:?}");
+    let run = squad.run_on(&id);
+    let actions: Vec<ActionKind> = run.proposals.iter().map(|p| p.action).collect();
+    assert_eq!(actions, [ActionKind::Reply]);
+    let said = "It found nothing to change, and Alice Smith's policy for approving there is off: \
+                Proofkin doesn't approve it, and posts nothing on it.";
+    let prompt = &model.prompts()[0];
+    assert!(prompt.contains(said), "{prompt}");
+    let checked = alice.gh_calls();
+    let read = |call: &&Vec<String>| call.last().is_some_and(|at| at.contains("/check-runs"));
+    assert_eq!(checked.iter().filter(read).count(), 0);
+    assert!(squad.gh_writes().is_empty());
 }

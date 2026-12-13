@@ -18,7 +18,10 @@
 //! Azure Repos), each with the AI label, and an approval is made only once the required checks
 //! passed on that head (see [`Repository::required_checks`]). Once the head moved, or while
 //! the checks run, nothing is posted, and the handler runs on the request again (see
-//! [`Made::Again`]), reviewing the new head first.
+//! [`Made::Again`]), reviewing the new head first. Such an approval, which its policy would
+//! make on its own, asks the owner instead unless the pull request's base branch drops an
+//! approval once the pull request moves (see [`Repository::drops_approvals`]): else it would
+//! still count for a later head that no review saw.
 //!
 //! Undoing deletes a comment (a work item's, an issue's, a pull request thread's), withdraws
 //! an approval (its vote reset on Azure Repos, its review dismissed on GitHub), deletes a filed
@@ -55,6 +58,12 @@ const REQUIREMENTS: &str = "Microsoft.RequirementCategory";
 /// GitHub's GraphQL mutation that resolves a pull request's review thread.
 const RESOLVE_THREAD: &str = "mutation ResolveReviewThread($id: ID!) { resolveReviewThread(input: \
                               {threadId: $id}) { thread { isResolved } } }";
+/// Why the approval of a head a review found clean asks instead where its base branch keeps an
+/// approval once the pull request moves (see [`Repository::drops_approvals`]).
+pub const KEEPS_APPROVALS: &str = "its base branch keeps an approval once the pull request moves \
+    (GitHub doesn't dismiss stale approvals there on a push, or Azure Repos has no required \
+    reviewers policy that resets votes on a push), so an approval made on its own would still \
+    count for a later head no review saw: it asks you";
 
 /// A call of Azure DevOps' REST API through `az devops invoke` (see [`Repository::rest`]).
 pub(in crate::inbox::actions) struct Rest<'a> {
@@ -238,6 +247,8 @@ impl Action for Review {
     /// on Azure Repos its text as a note, then a thread to resolve for each. Then it answers its
     /// earlier threads it says still hold, in their threads, and resolves those it says were
     /// fixed, saying so there first. One that only answers and resolves them posts nothing else.
+    /// When its host refuses an answer or a resolution after it posted something, it is made in
+    /// part (see [`Made::Partly`]): what it posted is kept, so that it is known as its own.
     async fn make(&self, acting: &Acting<'_>, change: &Change, _automatic: bool) -> Made {
         let Some(number) = change.at_u64("pull") else {
             return Made::Failed("it names no pull request".to_owned());
@@ -266,7 +277,7 @@ impl Action for Review {
         let resolves = answers_of(&change.at, "resolve");
         let quiet = change.at.get("answers_only") == Some(&Value::Bool(true))
             && (!answers.is_empty() || !resolves.is_empty());
-        let (link, made) = if quiet {
+        let (link, mut made) = if quiet {
             (None, json!({}))
         } else {
             match post_review(&repository, number, change, &label).await {
@@ -274,9 +285,13 @@ impl Action for Review {
                 other => return other,
             }
         };
-        let answered = answer_threads(&repository, number, &label, &answers, &resolves, made);
-        match answered.await {
-            Ok(made) => Made::Done { link, made },
+        let answered =
+            answer_threads(&repository, number, &label, &answers, &resolves, &mut made).await;
+        // What it posted before a failure stays: it is kept, so that it is known as its own.
+        let posted = !quiet || made.as_object().is_some_and(|made| !made.is_empty());
+        match answered {
+            Ok(()) => Made::Done { link, made },
+            Err(why) if posted => Made::Partly { link, made, why },
             Err(why) => Made::Failed(why),
         }
     }
@@ -384,20 +399,20 @@ async fn post_review(repository: &Repository, number: u64, change: &Change, labe
 /// `resolves`, saying why in its thread first, labeled `label`: on GitHub, a reply to its first
 /// comment, then for one to resolve, GitHub's resolveReviewThread; on Azure Repos, a comment in
 /// its thread, then for one to resolve, its status `fixed`. Adds what it made to `made`, what
-/// its review made: on GitHub, each reply's ID (`replies`) and each thread resolved
+/// its review made, as it goes: on GitHub, each reply's ID (`replies`) and each thread resolved
 /// (`resolved`); on Azure Repos, each comment with its thread (`threads`, which undoing
 /// deletes) and each thread resolved. Fails at the first answer or resolution its host
-/// refuses, saying what was made before.
+/// refuses, saying what was made before, which `made` keeps.
 async fn answer_threads(
     repository: &Repository,
     number: u64,
     label: &str,
     answers: &[Answer],
     resolves: &[Answer],
-    mut made: Value,
-) -> Result<Value, String> {
+    made: &mut Value,
+) -> Result<(), String> {
     if answers.is_empty() && resolves.is_empty() {
-        return Ok(made);
+        return Ok(());
     }
     let failed = |why: String, done: usize| {
         let before = match done {
@@ -420,7 +435,7 @@ async fn answer_threads(
             let body = json!({ "body": text });
             let replied = repository.github("POST", &endpoint, Some(&body)).await;
             let replied = replied.map_err(|why| failed(why, done))?;
-            push(&mut made, "replies", replied["id"].clone());
+            push(made, "replies", replied["id"].clone());
             if resolve {
                 repository
                     .resolve_github(node)
@@ -453,7 +468,7 @@ async fn answer_threads(
                 .map_err(|why| failed(why, done))?;
             let comment = posted["id"].clone();
             push(
-                &mut made,
+                made,
                 "threads",
                 json!({ "thread": thread, "comment": comment }),
             );
@@ -476,10 +491,10 @@ async fn answer_threads(
             }
         };
         if let Some(resolved) = resolved {
-            push(&mut made, "resolved", resolved);
+            push(made, "resolved", resolved);
         }
     }
-    Ok(made)
+    Ok(())
 }
 
 /// Adds `value` to the list at `key` of `made`, an object.
@@ -526,6 +541,29 @@ impl Action for Approve {
             title: None,
             text: proposal.text.trim().to_owned(),
         })
+    }
+
+    /// The approval of a head a built-in's review found clean (`"reviewed": true`, #2189) asks
+    /// instead unless its pull request's base branch drops an approval once the pull request
+    /// moves, as its host says now (see [`Repository::drops_approvals`]): else, made on its own,
+    /// it would still count for a later head that no review saw.
+    async fn asks_instead(&self, acting: &Acting<'_>, change: &Change) -> Option<String> {
+        if change.at.get("reviewed").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let number = change.at_u64("pull")?;
+        let drops = match Repository::of(acting, change).await {
+            Ok(repository) => repository.drops_approvals(number).await,
+            Err(why) => Err(why),
+        };
+        match drops {
+            Ok(true) => None,
+            Ok(false) => Some(KEEPS_APPROVALS.to_owned()),
+            Err(why) => Some(format!(
+                "Proofkin couldn't read whether its base branch drops an approval once the pull \
+                 request moves ({why}): it asks you"
+            )),
+        }
     }
 
     /// Approves the pull request once its head is still the one drafted: on GitHub, an APPROVE
@@ -1157,27 +1195,9 @@ impl Repository {
         if self.on_github() {
             return self.github_checks(number, head).await;
         }
-        let azure = self.azure()?;
-        let (id, organization) = (
-            format!("--id={number}"),
-            format!("--organization={}", azure.organization_url()),
-        );
-        let args = [
-            "repos",
-            "pr",
-            "policy",
-            "list",
-            &id,
-            &organization,
-            "--output",
-            "json",
-        ];
-        let evaluations = self.az(&args).await?;
-        let evaluations = evaluations
-            .as_array()
-            .ok_or("Azure DevOps didn't list the pull request's policy evaluations")?;
+        let evaluations = self.policy_evaluations(number).await?;
         let mut states = Vec::new();
-        for evaluation in evaluations {
+        for evaluation in &evaluations {
             let config = &evaluation["configuration"];
             if !crate::azure_repos::blocking(config) || !is_check_policy(config) {
                 continue;
@@ -1196,6 +1216,70 @@ impl Repository {
             states.push((name.to_owned(), state));
         }
         Ok(Checks::of(&states, None))
+    }
+
+    /// The evaluations of the branch policies of pull request `number` on Azure Repos, as
+    /// `az repos pr policy list` lists them, each with its policy's configuration.
+    async fn policy_evaluations(&self, number: u64) -> Result<Vec<Value>, String> {
+        let azure = self.azure()?;
+        let (id, organization) = (
+            format!("--id={number}"),
+            format!("--organization={}", azure.organization_url()),
+        );
+        let args = [
+            "repos",
+            "pr",
+            "policy",
+            "list",
+            &id,
+            &organization,
+            "--output",
+            "json",
+        ];
+        match self.az(&args).await? {
+            Value::Array(evaluations) => Ok(evaluations),
+            _ => Err("Azure DevOps didn't list the pull request's policy evaluations".to_owned()),
+        }
+    }
+
+    /// Whether the base branch of pull request `number` drops an approval once the pull request
+    /// moves, as its host says now. On GitHub, when its rulesets or its branch protection
+    /// dismiss stale approvals on a push: a protection its account can't read, as only the
+    /// repository's administrators may, drops nothing. On Azure Repos, when a blocking minimum
+    /// number of reviewers policy applies to it that resets approval votes on a push, as its
+    /// policy evaluations say.
+    pub(in crate::inbox::actions) async fn drops_approvals(
+        &self,
+        number: u64,
+    ) -> Result<bool, String> {
+        if !self.on_github() {
+            let evaluations = self.policy_evaluations(number).await?;
+            return Ok(evaluations.iter().any(|evaluation| {
+                let config = &evaluation["configuration"];
+                crate::azure_repos::blocking(config)
+                    && is_reviewers_policy(config)
+                    && config["settings"]["resetOnSourcePush"] == true
+            }));
+        }
+        let slug = &self.repo.slug;
+        let pull = self
+            .github("GET", &format!("repos/{slug}/pulls/{number}"), None)
+            .await?;
+        let base = pull["base"]["ref"]
+            .as_str()
+            .filter(|base| crate::worktree::branch_name_ok(base))
+            .ok_or("GitHub didn't say its base branch")?;
+        let branch = crate::pulls::approvals::branch_path(base);
+        let mut policy = crate::pulls::approvals::Policy::default();
+        let endpoint = format!("repos/{slug}/rules/branches/{branch}");
+        if let Ok(rules) = self.github("GET", &endpoint, None).await {
+            crate::pulls::approvals::add_rules(&mut policy, &rules);
+        }
+        let endpoint = format!("repos/{slug}/branches/{branch}/protection");
+        if let Ok(protection) = self.github("GET", &endpoint, None).await {
+            crate::pulls::approvals::add_protection(&mut policy, &protection);
+        }
+        Ok(policy.dismiss_stale)
     }
 
     /// [`Self::required_checks`] on GitHub.
@@ -1433,6 +1517,8 @@ pub(in crate::inbox::actions) const MAX_THREADS: usize = 20;
 pub(in crate::inbox::actions) const MAX_THREAD_CHARS: usize = 2000;
 /// Azure DevOps' type of branch policy that requires a status check.
 const STATUS_POLICY: &str = "cbdc66da-9728-4af8-aada-9a5a32e4a226";
+/// Azure DevOps' type of branch policy that requires a minimum number of reviewers.
+const REVIEWERS_POLICY: &str = "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
 
 /// A review's thread on a line a pull request changes: its file, relative to the repository's
 /// root, and its line in the new version.
@@ -1569,6 +1655,15 @@ fn is_check_policy(config: &Value) -> bool {
             .as_str()
             .is_some_and(|id| id.eq_ignore_ascii_case(STATUS_POLICY))
         || config["type"]["displayName"].as_str() == Some("Status")
+}
+
+/// Whether a branch policy's configuration on Azure Repos requires a minimum number of
+/// reviewers.
+fn is_reviewers_policy(config: &Value) -> bool {
+    config["type"]["id"]
+        .as_str()
+        .is_some_and(|id| id.eq_ignore_ascii_case(REVIEWERS_POLICY))
+        || config["type"]["displayName"].as_str() == Some("Minimum number of reviewers")
 }
 
 /// How a check stands on a commit.

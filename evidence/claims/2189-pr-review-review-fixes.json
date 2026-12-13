@@ -1,0 +1,68 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PR-REVIEW-STALE-APPROVALS",
+      "area": "inbox",
+      "claim": "An approval the pr-review handler would make on its own never counts for a head no review saw: though the owner opted the handler in to approve on its own in the repository and the required checks passed, a clean review's approval asks the owner instead, saying why (src/inbox/actions/act/repos.rs, KEEPS_APPROVALS), where the pull request's base branch keeps an approval once the pull request moves: on GitHub, no ruleset or branch protection its account reads dismisses stale approvals on a push; on Azure Repos, the required minimum number of reviewers policy doesn't reset votes on a push. Nothing is approved on its own.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_clean_reviews_approval_asks_instead_where_its_base_branch_keeps_approvals"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-THREADS-REDACTED",
+      "area": "inbox",
+      "claim": "What the pr-review handler's threads say is posted, and kept, with its secrets redacted, as a proposal's text is (src/inbox/actions/runs.rs, redacted_at): a finding that quotes a GitHub token goes on its line on GitHub with the token redacted, and inbox/runs.json keeps neither the proposal nor the change made with the token.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_reviews_threads_are_posted_and_kept_with_their_secrets_redacted"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-CLEAN",
+      "area": "inbox",
+      "claim": "A pr-review review is clean only when it approves with no finding at all and says the head fixed each of the handler's earlier threads it got (src/inbox/actions/pr_review/task.rs, Reviewed::clean): a review that approves with a finding on a range of lines, which Proofkin can't place, approves nothing, and its review on the pull request says it found 1 thing to change, on no line it named; a later review that approves without saying whether the head fixed the thread an earlier review left open approves nothing, its review says it didn't find the head ready to approve, and the thread is neither answered nor resolved. The model is told why each isn't approved.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::an_approving_review_isnt_clean_with_a_finding_it_couldnt_place_or_a_thread_unsaid"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-FAILED-COUNTS",
+      "area": "inbox",
+      "claim": "A pr-review review that failed counts on its pull request's reviews that day (src/inbox/actions/pr_review/task.rs, forget and limited): with the handler reviewing a pull request once a day, a review whose member answered without the JSON asked for fails, its run refused without a reply, and inbox/reviews.json keeps when it started; asked again the same day, the handler starts no other review, keeps no run and asks no model, and the request waits until midnight, when the review starts again.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_failed_review_counts_on_its_pull_requests_reviews_that_day"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-REPLIES-UNANSWERED",
+      "area": "inbox",
+      "claim": "The owner's model's call to answer the replies on the pr-review handler's threads counts on the handler's daily budget once it is made: when its answer isn't the JSON asked for, the follow's run is kept with that call, its notes say the replies are left as they are and why, nothing is posted, and the follow's next look doesn't ask again.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::replies_the_owners_model_cant_say_how_to_answer_are_left_and_its_call_counts"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-MADE-IN-PART",
+      "area": "inbox",
+      "claim": "A pr-review review whose host refuses its answer to an earlier thread after the review went on an Azure Repos pull request is kept as done, its run saying it was made in part and why, with the IDs of the note and the thread it posted (src/inbox/actions/act.rs, Made::Partly): its new thread is the handler's own, so the next head's review gets it.",
+      "tests": [
+        "lib::inbox::actions::rereviewing::a_review_refused_an_answer_after_it_posted_is_kept_as_made_in_part"
+      ]
+    },
+    {
+      "id": "INBOX-BUILTIN-REPLY-HELD",
+      "area": "inbox",
+      "claim": "Once a proposal a handler's built-in decided itself isn't made, the replies after it in its run aren't sent (src/inbox/actions/policies.rs, act): when the pull request moved under a review the built-in decided, the review isn't made and the handler runs on the request again, and the reply after it, though replying is at auto, is kept as not sent, saying why, its action drafting nothing.",
+      "tests": [
+        "lib::inbox::actions::policies::a_reply_after_a_built_ins_proposal_that_wasnt_made_isnt_sent"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-APPROVE-OFF-NO-WAIT",
+      "area": "inbox",
+      "claim": "With approving off where a pull request is, the pr-review handler's run on a clean review doesn't wait for its required checks, which matter only to an approval: while its check still runs, the run is kept at once with only the reply, the model told that the policy for approving there is off, and no check of the head is read.",
+      "tests": [
+        "lib::inbox::actions::reviewing::with_approving_off_a_clean_review_doesnt_wait_for_its_checks"
+      ]
+    }
+  ]
+}

@@ -1,11 +1,11 @@
 //! The handlers' runs (#2188): `inbox/runs.json` in the owner's profile, owner-only. Each run
 //! of a handler on a request is kept: the request and the triage it ran on, how it ended, what
 //! the model proposed (each action with what it acts on, its repository and the policy that
-//! applied there, its title and its text, secrets redacted and cut), what the engine dropped
-//! of the model's answer and what Proofkin's rules left out of the request, each with why, the
-//! model and the calls it used. A handler runs once on each triage of a request (see
-//! [`Runs::ran`]). The file also keeps each handler's calls today, against its daily budget
-//! (see [`Used`]).
+//! applied there, its title and its text, secrets redacted and cut, and the texts it would post
+//! on a pull request's lines, secrets redacted), what the engine dropped of the model's answer
+//! and what Proofkin's rules left out of the request, each with why, the model and the calls it
+//! used. A handler runs once on each triage of a request (see [`Runs::ran`]). The file also
+//! keeps each handler's calls today, against its daily budget (see [`Used`]).
 //!
 //! Each proposal also keeps what Proofkin did with it by its policy (see [`Acted`] and
 //! [`super::policies`]): nothing, for one whose action was off; the exact change its action
@@ -472,7 +472,8 @@ impl Runs {
         self.set_used(handler, used);
     }
 
-    /// Keeps `run`, with a new ID, its texts' secrets redacted, and each cut; returns its ID.
+    /// Keeps `run`, with a new ID, its texts' secrets redacted, those it would post on a pull
+    /// request's lines too (see [`redacted_at`]), and each cut; returns its ID.
     pub fn record(&mut self, run: Run) -> String {
         let id = self.new_id();
         let notes = |notes: Vec<String>| -> Vec<String> {
@@ -492,6 +493,7 @@ impl Runs {
                     .map(|title| cut(&redacted(&title), MAX_TITLE_CHARS)),
                 text: cut(&redacted(&proposal.text), MAX_TEXT_CHARS),
                 target: cut(&redacted(&proposal.target), MAX_NOTE_CHARS),
+                at: redacted_at(proposal.at),
                 ..proposal
             })
             .collect();
@@ -535,4 +537,23 @@ pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> Result<usize> 
         return Ok(0);
     }
     Runs::update(profile, |runs| Ok(runs.prune(now, retention_secs)))
+}
+
+/// `at`, where a proposal or its change acts (see [`Proposal::at`]), with the secrets of the
+/// texts it posts on a pull request redacted: those of a review's threads, and of its answers
+/// to its earlier threads and its resolutions of them (#2189).
+pub(super) fn redacted_at(mut at: Value) -> Value {
+    if !at.is_object() {
+        return at;
+    }
+    for key in ["threads", "answer", "resolve"] {
+        let listed = at.get_mut(key).and_then(Value::as_array_mut);
+        for thread in listed.into_iter().flatten() {
+            let text = thread.get("text").and_then(Value::as_str).map(redacted);
+            if let Some(text) = text {
+                thread["text"] = Value::String(text);
+            }
+        }
+    }
+    at
 }

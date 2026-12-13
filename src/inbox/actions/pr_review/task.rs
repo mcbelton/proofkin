@@ -21,7 +21,10 @@
 //!   `changes`), a summary, and its findings, each on a file and a line (see [`answer`]). Only
 //!   its member's answer that its signed evidence vouches for counts (see [`ended`]), and only
 //!   with the ID its plan alone holds (see [`Review::key`]): a block in the answer's shape that
-//!   the pull request's own text holds, which its member may quote, never counts.
+//!   the pull request's own text holds, which its member may quote, never counts. It is clean
+//!   only when it approves with no finding at all, even one Proofkin can't place on a file and
+//!   a line, and says that the head fixed each of the handler's earlier threads it got (see
+//!   [`Reviewed::clean`]).
 //! - **What is kept** (`inbox/reviews.json`, owner-only, see [`Reviews`]): each review of a pull
 //!   request at a head, the requests that wait on it, the plan it runs in, the lines its head
 //!   changes, and how it ended. A request waits while its review runs, and while the required
@@ -29,7 +32,8 @@
 //!   further apart the longer they run (see [`waiting`] and [`checks_at`]); a review that ran
 //!   longer than [`MAX_REVIEW_SECS`] counts as failed, and a request waits for its checks
 //!   [`MAX_CHECKS_WAIT_SECS`] at most. A failed one is forgotten once its request's run says
-//!   why, so a later triage reviews again.
+//!   why, so a later triage reviews again, but it still counts on its pull request's reviews
+//!   that day (see [`limited`]).
 
 use std::fmt;
 
@@ -349,18 +353,38 @@ pub struct Reviewed {
     pub findings: Vec<Finding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<Said>,
+    /// How many of its findings Proofkin couldn't place, each naming no file in the repository,
+    /// no line, or nothing to change: they are left out, and the review isn't clean.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unplaced: usize,
     pub by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 impl Reviewed {
-    /// Whether it found nothing to change: its verdict approves, with no findings, and none of
-    /// the handler's earlier threads still holds.
-    pub fn clean(&self) -> bool {
+    /// Whether it found nothing to change: its verdict approves, with no findings, not even one
+    /// Proofkin couldn't place, none of the handler's earlier threads still holds, and it said
+    /// that the head fixed each of those its review got, `earlier`.
+    pub fn clean(&self, earlier: &[Earlier]) -> bool {
         self.verdict == Verdict::Approve
             && self.findings.is_empty()
+            && self.unplaced == 0
             && self.earlier.iter().all(|said| said.fixed)
+            && self.unsaid(earlier) == 0
+    }
+
+    /// How many of the handler's earlier threads its review got, `earlier`, it said nothing
+    /// of.
+    pub fn unsaid(&self, earlier: &[Earlier]) -> usize {
+        let unsaid = earlier
+            .iter()
+            .filter(|thread| self.said(&thread.id).is_none());
+        unsaid.count()
     }
 
     /// What it said of the earlier thread `id`, if it said anything.
@@ -433,10 +457,11 @@ struct SaidJson {
 /// holds the fixed shape with the review's own ID, `key` (see [`Review::key`]), its verdict
 /// `approve` or `changes`, its summary on one line, cut to [`MAX_SUMMARY_CHARS`], its findings
 /// that each name a file in the repository, a line and what to change, at most
-/// [`MAX_THREADS`], each cut to [`MAX_THREAD_CHARS`], and what it said of each earlier thread
-/// it names (`E1`…), fixed or still holding, the first it said of each; or why there is none. A
-/// block without that ID, such as one the pull request's own text holds that the member
-/// quoted, never counts. It is by no one yet: [`ended`] says by whom.
+/// [`MAX_THREADS`], each cut to [`MAX_THREAD_CHARS`], with how many it gave that don't, which
+/// are left out (see [`Reviewed::unplaced`]), and what it said of each earlier thread it names
+/// (`E1`…), fixed or still holding, the first it said of each; or why there is none. A block
+/// without that ID, such as one the pull request's own text holds that the member quoted, never
+/// counts. It is by no one yet: [`ended`] says by whom.
 pub fn answer(output: &str, key: &str) -> Result<Reviewed, String> {
     let mut blocks = fenced(output);
     blocks.push(output.trim().to_owned());
@@ -456,28 +481,15 @@ pub fn answer(output: &str, key: &str) -> Result<Reviewed, String> {
             ));
         }
     };
-    let findings = parsed
-        .findings
-        .into_iter()
-        .filter_map(|finding| {
-            let path = finding.path.trim();
-            let path = path.strip_prefix("./").unwrap_or(path);
-            let path = path.strip_prefix('/').unwrap_or(path);
-            let line = match &finding.line {
-                Value::Number(line) => line.as_u64(),
-                Value::String(line) => line.trim().parse().ok(),
-                _ => None,
-            };
-            let text = finding.text.trim();
-            let ok = thread_path_ok(path) && !text.is_empty();
-            Some(Finding {
-                path: path.to_owned(),
-                line: line.filter(|line| *line > 0 && ok)?,
-                text: cut(text, MAX_THREAD_CHARS),
-            })
-        })
-        .take(MAX_THREADS)
-        .collect();
+    let mut findings = Vec::new();
+    let mut unplaced = 0;
+    for finding in &parsed.findings {
+        match placed(finding) {
+            Some(finding) if findings.len() < MAX_THREADS => findings.push(finding),
+            Some(_) => {}
+            None => unplaced += 1,
+        }
+    }
     let mut earlier: Vec<Said> = Vec::new();
     for said in parsed.earlier {
         let id = said.id.trim();
@@ -502,8 +514,30 @@ pub fn answer(output: &str, key: &str) -> Result<Reviewed, String> {
         summary: cut(&one_line(&parsed.summary), MAX_SUMMARY_CHARS),
         findings,
         earlier,
+        unplaced,
         by: String::new(),
         model: None,
+    })
+}
+
+/// `finding` where Proofkin places it: on a file in the repository and a line, saying what to
+/// change, cut to [`MAX_THREAD_CHARS`]; none when it names no such file or line, or says
+/// nothing.
+fn placed(finding: &FindingJson) -> Option<Finding> {
+    let path = finding.path.trim();
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let line = match &finding.line {
+        Value::Number(line) => line.as_u64(),
+        Value::String(line) => line.trim().parse().ok(),
+        _ => None,
+    };
+    let text = finding.text.trim();
+    let ok = thread_path_ok(path) && !text.is_empty();
+    Some(Finding {
+        path: path.to_owned(),
+        line: line.filter(|line| *line > 0 && ok)?,
+        text: cut(text, MAX_THREAD_CHARS),
     })
 }
 
@@ -642,13 +676,15 @@ impl Review {
 }
 
 /// The reviews, as their file keeps them, oldest first, with the pull requests whose next
-/// review waits for the next day.
+/// review waits for the next day, and the reviews that failed and were forgotten.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reviews {
     #[serde(default)]
     pub reviews: Vec<Review>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limited: Vec<Limited>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<Failed>,
 }
 
 /// A pull request reviewed as many times today as its handler reviews one a day (see
@@ -660,6 +696,16 @@ pub struct Limited {
     pub number: u64,
     pub requests: Vec<String>,
     pub until: u64,
+}
+
+/// A review that failed, forgotten once its request's run said why (see [`forget`]): of pull
+/// request `number` of `repo`, started at `started`, in seconds since the Unix epoch. It still
+/// counts on that pull request's reviews of its day (see [`limited`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub repo: String,
+    pub number: u64,
+    pub started: u64,
 }
 
 impl Reviews {
@@ -674,7 +720,7 @@ impl Reviews {
     }
 
     /// Changes `profile`'s reviews with `change` under their lock, and writes them, owner-only,
-    /// when they changed, keeping the newest [`MAX_KEPT`].
+    /// when they changed, keeping the newest [`MAX_KEPT`] reviews, and of those that failed.
     pub fn update<T>(
         profile: &Profile,
         change: impl FnOnce(&mut Self) -> anyhow::Result<T>,
@@ -686,6 +732,8 @@ impl Reviews {
         let result = change(&mut reviews)?;
         let extra = reviews.reviews.len().saturating_sub(MAX_KEPT);
         reviews.reviews.drain(..extra);
+        let extra = reviews.failed.len().saturating_sub(MAX_KEPT);
+        reviews.failed.drain(..extra);
         if reviews != before {
             crate::inbox::write(&path, &reviews)?;
         }
@@ -786,11 +834,20 @@ pub fn keep(profile: &Profile, review: Review) -> anyhow::Result<()> {
     })
 }
 
-/// Forgets `profile`'s review of pull request `number` of `repo` at `head`, so that a later
-/// run starts another.
+/// Forgets `profile`'s review of pull request `number` of `repo` at `head`, which failed, so
+/// that a later run starts another; when it started is kept, so that it still counts on the
+/// pull request's reviews of its day (see [`limited`]).
 pub fn forget(profile: &Profile, repo: &str, number: u64, head: &str) -> anyhow::Result<()> {
     Reviews::update(profile, |reviews| {
-        reviews.reviews.retain(|kept| !kept.of(repo, number, head));
+        let (gone, kept): (Vec<Review>, Vec<Review>) = std::mem::take(&mut reviews.reviews)
+            .into_iter()
+            .partition(|kept| kept.of(repo, number, head));
+        reviews.reviews = kept;
+        reviews.failed.extend(gone.into_iter().map(|review| Failed {
+            repo: review.repo,
+            number: review.number,
+            started: review.started,
+        }));
         Ok(())
     })
 }
@@ -827,8 +884,9 @@ pub fn checks_at(
 
 /// Whether pull request `number` of `repo` was reviewed `per_day` times already on the day of
 /// `now`, in seconds since the Unix epoch, by the machine's time zone: its reviews `profile`
-/// started that day count, those that failed too. When it was, the request `request` waits for
-/// its next review until the next midnight, which this returns (see [`waiting`]).
+/// started that day count, those that failed too (see [`forget`]). When it was, the request
+/// `request` waits for its next review until the next midnight, which this returns (see
+/// [`waiting`]).
 pub fn limited(
     profile: &Profile,
     repo: &str,
@@ -840,12 +898,18 @@ pub fn limited(
     let today = day_of(now);
     Reviews::update(profile, |reviews| {
         reviews.limited.retain(|limited| now < limited.until);
-        let reviewed = reviews
-            .reviews
-            .iter()
-            .filter(|review| review.repo.eq_ignore_ascii_case(repo) && review.number == number)
-            .filter(|review| today.is_some() && day_of(review.started) == today)
-            .count();
+        // Whether a review of `of`'s pull request `n` that started at `started` counts today.
+        let counts = |of: &str, n: u64, started: u64| {
+            of.eq_ignore_ascii_case(repo)
+                && n == number
+                && today.is_some()
+                && day_of(started) == today
+        };
+        let kept = reviews.reviews.iter();
+        let kept = kept.filter(|review| counts(&review.repo, review.number, review.started));
+        let failed = reviews.failed.iter();
+        let failed = failed.filter(|failed| counts(&failed.repo, failed.number, failed.started));
+        let reviewed = kept.count() + failed.count();
         if reviewed < usize::try_from(per_day).unwrap_or(usize::MAX) {
             return Ok(None);
         }
@@ -930,8 +994,8 @@ pub fn waiting(profile: &Profile, request: &Request, now: u64) -> Option<String>
 }
 
 /// Removes from `profile`'s reviews at `now` those started longer ago than the retention
-/// period of `retention_secs`, and the days' limits that passed; with none kept, it makes no
-/// file.
+/// period of `retention_secs`, those that failed too, and the days' limits that passed; with
+/// none kept, it makes no file.
 pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> anyhow::Result<()> {
     if !Reviews::path(profile).exists() {
         return Ok(());
@@ -940,6 +1004,9 @@ pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> anyhow::Result
         reviews
             .reviews
             .retain(|review| now.saturating_sub(review.started) <= retention_secs);
+        reviews
+            .failed
+            .retain(|failed| now.saturating_sub(failed.started) <= retention_secs);
         reviews.limited.retain(|limited| now < limited.until);
         Ok(())
     })

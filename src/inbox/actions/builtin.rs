@@ -183,6 +183,9 @@ pub struct Ruled {
     /// daily budget, and the model they asked.
     pub model_calls: u32,
     pub model: Option<String>,
+    /// What its own rules left undone, each with why, for the run's notes: such as replies
+    /// on #2189's threads the owner's model couldn't say how to answer.
+    pub dropped: Vec<String>,
 }
 
 /// A proposal a built-in handler's own rules made (see [`Ruled`]).

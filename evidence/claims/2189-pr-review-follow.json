@@ -27,7 +27,7 @@
     {
       "id": "INBOX-PR-REVIEW-FOLLOW",
       "area": "inbox",
-      "claim": "Once its review's findings went on an Azure Repos pull request, the pr-review handler follows it until it is approved, every 10 minutes with the repository's account, for 72 hours and 5 rounds by default. Its first look finds nothing new to do. A push is a round: the new head is reviewed on the owner's squad with no one asking again, its review getting the handler's thread still open, and the follow waits, saying why, while it runs. The review found the head clean, so the thread it fixed is resolved, saying so, and with its required checks passed the head is approved on its own (vote 10) in the repository the owner opted in. The next look finds the pull request approved: the follow is done, and looks no more.",
+      "claim": "Once its review's findings went on an Azure Repos pull request, the pr-review handler follows it until it is approved, every 10 minutes with the repository's account, for 72 hours and 5 rounds by default. Its first look finds nothing new to do. A push is a round: the new head is reviewed on the owner's squad with no one asking again, its review getting the handler's thread still open, and the follow waits, saying why, while it runs. The review found the head clean, so the thread it fixed is resolved, saying so, and with its required checks passed the head is approved on its own (vote 10) in the repository the owner opted in, whose required reviewers policy resets votes on a push. The next look finds the pull request approved: the follow is done, and looks no more.",
       "tests": [
         "lib::inbox::actions::rereviewing::a_followed_push_is_reviewed_with_no_one_asking_and_approved_once_clean"
       ]

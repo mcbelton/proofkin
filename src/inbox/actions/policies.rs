@@ -17,7 +17,9 @@
 //!     its own only in a repository the owner opted in, and only while automatic approvals
 //!     aren't forbidden (`proofkin share approve-auto`, `PROOFKIN_APPROVE_AUTO` and the managed
 //!     settings files, #1128's policy), read again just before each approval (see
-//!     [`approving_asks`]);
+//!     [`approving_asks`]); the approval of a head a built-in's review found clean (#2189) is
+//!     made on its own only where its pull request's base branch drops an approval once the
+//!     pull request moves, as its host says just before it (see [`Action::asks_instead`]);
 //!   - the away rule: unless the owner chose `always` for the handler, it acts on its own only
 //!     while they are away, as the stand-in reads their Outlook automatic replies (or their
 //!     `proofkin standin away` setting, see [`away`]). When they are back, changes already being
@@ -28,7 +30,8 @@
 //! Whatever the policy, the model calls drafting a change takes (a plan's) count on the
 //! handler's daily model budget before it is drafted, and the Work IQ calls making it takes on
 //! its daily Work IQ budget before it is made, signed off or on its own: with none left, a
-//! draft fails and a sign-off is refused, until midnight.
+//! draft fails and a sign-off is refused, until midnight. A reply that comes after a proposal
+//! the handler's built-in decided itself that wasn't made isn't sent (see [`act`]).
 //!
 //! A change is kept as being made before it is made, so that it is made once: when the agent
 //! stops meanwhile, it is kept as of unknown outcome when the agent starts again (see
@@ -45,6 +48,7 @@ use super::engine::Tools;
 use super::handlers::{ActionKind, AutoWhen, Budget, Handler, Handlers, Policy};
 use super::runs::{
     Acted, Ended, Graded, MAX_PLAN_CHARS, MAX_TITLE_CHARS, Proposal, Run, Runs, SignedOff, Status,
+    redacted_at,
 };
 use crate::audit::{AuditLog, InboxActRecord};
 use crate::inbox::sources::{Meter, Stop};
@@ -146,7 +150,9 @@ impl Tally {
 /// Acts on each proposal of `profile`'s run `id` that Proofkin hasn't acted on yet, by the
 /// policy that applies to it now, its handler read again for each (see the module's
 /// documentation), with Work IQ through `client` and the tools of `tools`; returns what it
-/// did.
+/// did. Once a proposal its handler's built-in decided itself (see [`Proposal::at`]) wasn't
+/// made, the replies after it in the run aren't sent: the model wrote them from what the
+/// built-in decided, so what they say might not hold.
 pub async fn act(
     profile: &Profile,
     client: Option<&Client>,
@@ -167,14 +173,39 @@ pub async fn act(
         az: tools.az,
         store: tools.store,
     };
+    let mut unmade: Option<String> = None;
     for (at, proposal) in run.proposals.iter().enumerate() {
-        if proposal.acted.is_some() {
-            continue;
-        }
-        let handlers = Handlers::load(profile)?;
-        let handler = handlers.get(&run.handler).filter(|handler| handler.on);
-        if let Some(status) = act_on(&acting, tools, handler, at, proposal).await? {
-            tally.count(status);
+        let status = match &proposal.acted {
+            Some(acted) => Some(acted.status),
+            None => {
+                let handlers = Handlers::load(profile)?;
+                let handler = handlers.get(&run.handler).filter(|handler| handler.on);
+                let replying = matches!(proposal.action, ActionKind::Reply | ActionKind::ReplyMail);
+                let policy = handler.map(|h| h.policy(proposal.action, proposal.repo.as_deref()));
+                let status = match (policy, unmade.as_deref()) {
+                    (Some(policy), Some(unmade)) if replying && policy != Policy::Off => {
+                        let why = format!("not sent: {unmade}, so what it says might not hold");
+                        let held = Acted::new(Status::Failed, policy, &why, seconds(tools.clock));
+                        keep(profile, &run, at, held)?;
+                        Some(Status::Failed)
+                    }
+                    _ => act_on(&acting, tools, handler, at, proposal).await?,
+                };
+                if let Some(status) = status {
+                    tally.count(status);
+                }
+                status
+            }
+        };
+        let not_made = matches!(
+            status,
+            Some(Status::Off | Status::Failed | Status::Uncertain | Status::Declined)
+        );
+        if not_made && !proposal.at.is_null() && unmade.is_none() {
+            unmade = Some(format!(
+                "the {} on {} before it in this run wasn't made",
+                proposal.action, proposal.target
+            ));
         }
     }
     Ok(tally)
@@ -261,6 +292,9 @@ async fn act_on(
         return waits(status, policy, "");
     }
     if let Some(why) = asks_instead(profile, tools, handler, proposal) {
+        return waits(Status::Asking, Policy::Ask, &why);
+    }
+    if let Some(why) = action.asks_instead(acting, &change).await {
         return waits(Status::Asking, Policy::Ask, &why);
     }
     if let Some(why) = reserve(acting, tools, handler, at, action, &change)? {
@@ -460,6 +494,18 @@ fn finish(
             )
         }
         Made::Failed(why) => (Status::Failed, Ended::new(now, &format!("Not made: {why}"))),
+        // Made, as far as it got: what it made is kept, so that it can be undone.
+        Made::Partly { link, made, why } => {
+            let link = link.filter(|link| link.starts_with("https://"));
+            (
+                Status::Done,
+                Ended {
+                    link,
+                    made,
+                    ..Ended::new(now, &format!("Made in part: {why}"))
+                },
+            )
+        }
         Made::Again(why) => {
             again = true;
             let text = format!("Not made: {why}; its handler runs on the request again");
@@ -534,14 +580,16 @@ fn proposal_at<'a>(runs: &'a mut Runs, id: &str, at: usize) -> Option<&'a mut Pr
     run.proposals.get_mut(at)
 }
 
-/// `change` as it is kept: its text and title with secrets redacted, and cut, its text to what
-/// its action keeps (see [`ActionKind::max_text_chars`]).
+/// `change` as it is kept, and made: its text and title with secrets redacted, and cut, its
+/// text to what its action keeps (see [`ActionKind::max_text_chars`]), and the texts it posts
+/// on a pull request's lines with secrets redacted (see [`redacted_at`]).
 fn kept(mut change: Change) -> Change {
     change.text = cut(&redacted(&change.text), change.action.max_text_chars());
     change.title = change
         .title
         .map(|title| cut(&redacted(&title), MAX_TITLE_CHARS))
         .filter(|title| !title.is_empty());
+    change.at = redacted_at(change.at);
     change
 }
 

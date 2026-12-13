@@ -716,7 +716,9 @@ re-reviews, the follow and its settings.
   a comment that an AI review found nothing to change: at
   `ask` it waits for the owner's sign-off, and at `auto` it is made on its own only in a
   repository they opted in, while automatic approvals aren't forbidden
-  ([#1128](https://github.com/mcbelton/proofkin/issues/1128)). Once the pull request moves, it
+  ([#1128](https://github.com/mcbelton/proofkin/issues/1128)), and where the pull request's
+  base branch drops an approval once the pull request moves, so that it never counts for a
+  head no review saw. Once the pull request moves, it
   reviews the new head first. A new handler starts in practice: it drafts all of it for the
   owner to grade and posts nothing, until they take it live.
 - **It reviews each new head once**, at most 3 times a day by default, resolving its own

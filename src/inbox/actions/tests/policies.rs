@@ -15,13 +15,15 @@ type Meanwhile = Box<dyn FnOnce() + Send>;
 /// An action for the tests, of the kind it is given: it drafts where it acts from what the
 /// proposal names, makes nothing anywhere, and notes each change it is asked to make, with
 /// whether no person signed it off. While it makes one, it first does what the test gave it to
-/// (see [`Fake::meanwhile`]), then says it is done, with a link.
+/// (see [`Fake::meanwhile`]), then says it is done, with a link, unless the test gave it how
+/// its next change ends (see [`Fake::ends`]).
 struct Fake {
     kind: ActionKind,
     workiq: u32,
     drafted: Mutex<Vec<String>>,
     made: Mutex<Vec<(Change, bool)>>,
     meanwhile: Mutex<Option<Meanwhile>>,
+    ends: Mutex<Option<Made>>,
 }
 
 impl Fake {
@@ -37,12 +39,18 @@ impl Fake {
             drafted: Mutex::default(),
             made: Mutex::default(),
             meanwhile: Mutex::default(),
+            ends: Mutex::default(),
         })
     }
 
     /// Does `then` while it makes its next change.
     fn meanwhile(&self, then: impl FnOnce() + Send + 'static) {
         *self.meanwhile.lock().unwrap() = Some(Box::new(then));
+    }
+
+    /// Says its next change ended as `made`.
+    fn ends(&self, made: Made) {
+        *self.ends.lock().unwrap() = Some(made);
     }
 
     /// The texts of the proposals it drafted.
@@ -89,7 +97,10 @@ impl Action for Fake {
         if let Some(meanwhile) = meanwhile {
             meanwhile();
         }
-        Made::done(Some(format!("https://example.test/{}/{made}", self.kind)))
+        let ends = self.ends.lock().unwrap().take();
+        ends.unwrap_or_else(|| {
+            Made::done(Some(format!("https://example.test/{}/{made}", self.kind)))
+        })
     }
 }
 
@@ -969,4 +980,84 @@ async fn auto_acts_only_while_the_owner_is_away_unless_always_and_a_change_under
         (Status::Asking, Policy::Ask, why)
     );
     assert_eq!(automatic(&reply).len(), 3);
+}
+
+/// Once a proposal its handler's built-in decided itself isn't made, the replies after it in
+/// its run aren't sent: the model wrote them from what the built-in decided. Here the pull
+/// request moved under the review a built-in decided, so the review isn't made and the handler
+/// runs on the request again; the reply after it, though replying is at auto, is kept as not
+/// sent, saying why, and its action drafts nothing.
+#[tokio::test]
+async fn a_reply_after_a_built_ins_proposal_that_wasnt_made_isnt_sent() {
+    let alice = Alice::new(600);
+    let handler = reviewing(Policy::Auto, Policy::Auto, auto_in(&[]), AutoWhen::Always);
+    handlers::add(&alice.profile, handler, &[]).unwrap();
+    let review = Fake::new(ActionKind::Review);
+    review.ends(Made::Again(
+        "the pull request moved since its review".into(),
+    ));
+    let reply = Fake::new(ActionKind::Reply);
+    let actions = actions_of(&[&review, &reply]);
+    let env = Vars::default().reader();
+    let tools = alice.tools(&[], &actions, &env);
+    let pr12 = format!("pull request {WIDGETS}#12");
+    let proposed = |action, target: &str, at: Value| Proposal {
+        action,
+        target: target.into(),
+        on: None,
+        repo: Some(WIDGETS.into()),
+        policy: Policy::Auto,
+        title: None,
+        text: "Proposed".into(),
+        at,
+        acted: None,
+    };
+    let run = Run {
+        id: String::new(),
+        handler: "review".into(),
+        request: "3f9a1c07".into(),
+        revision: 0,
+        triaged: NOW,
+        at: NOW,
+        outcome: Outcome::Proposed,
+        proposals: vec![
+            proposed(ActionKind::Review, &pr12, json!({ "head": "1".repeat(40) })),
+            proposed(ActionKind::Reply, "the Teams thread of item 1", Value::Null),
+        ],
+        dropped: Vec::new(),
+        left_out: Vec::new(),
+        summary: String::new(),
+        why: "Ada asks for a review".into(),
+        model: Some("copilot".into()),
+        model_calls: 1,
+        workiq_calls: 0,
+        follow: None,
+        again: None,
+    };
+    let id = Runs::update(&alice.profile, |runs| Ok(runs.record(run))).unwrap();
+    let client = Some(&alice.client);
+    let tally = by_policy::act(&alice.profile, client, &tools, &id)
+        .await
+        .unwrap();
+    let failed = Tally {
+        failed: 2,
+        ..Tally::default()
+    };
+    assert_eq!(tally, failed);
+    let kept = alice.runs().get(&id).cloned().unwrap();
+    assert_eq!(acted(&kept, 1).status, Status::Failed);
+    assert!(
+        kept.again.is_some(),
+        "the handler runs on the request again"
+    );
+    let held = acted(&kept, 2);
+    let why = format!(
+        "not sent: the review on {pr12} before it in this run wasn't made, so what it says might \
+         not hold"
+    );
+    assert_eq!(
+        (held.status, held.policy, held.why),
+        (Status::Failed, Policy::Auto, why)
+    );
+    assert!(reply.drafted().is_empty() && reply.made().is_empty());
 }
