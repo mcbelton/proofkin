@@ -13,7 +13,7 @@ use super::acting::{Acts, did, propose};
 use super::*;
 use crate::github::{Repo, RepoStore};
 use crate::inbox::State;
-use crate::inbox::actions::act::{KEEPS_APPROVALS, Planner, Reply, ReplyMail, Started};
+use crate::inbox::actions::act::{ItemText, KEEPS_APPROVALS, Planner, Reply, ReplyMail, Started};
 use crate::inbox::actions::policies as by_policy;
 use crate::inbox::actions::pr_review::{self, PrReview};
 use crate::inbox::actions::runs::Status;
@@ -63,6 +63,7 @@ impl Planner for WebUi {
         &self,
         _goal: &str,
         _issue: Option<&str>,
+        _read: Option<&ItemText>,
     ) -> std::result::Result<String, String> {
         Err("reviews draft no plan".to_owned())
     }

@@ -594,7 +594,7 @@ impl BuiltIn for AssignedWork {
                 .left_out
                 .push(format!("repository {repo}: {WHOLE_REPOSITORY}"));
         }
-        Ok(Gathered {
+        Ok(Gathered::Read {
             material,
             scope: Some(scope),
         })

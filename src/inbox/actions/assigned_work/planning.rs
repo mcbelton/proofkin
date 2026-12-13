@@ -172,7 +172,7 @@ pub(in crate::inbox::actions) async fn start(
             }
             Made::Done { link, made }
         }
-        Made::Failed(why) => Made::Partly {
+        Made::Failed(why) | Made::Again(why) => Made::Partly {
             link: None,
             made,
             why: format!("its reply on {on} wasn't posted: {why}"),
