@@ -1068,7 +1068,7 @@ impl Worktree {
             base,
         ]);
         let result = git(&self.path, &self.hooks, &args).await;
-        let conflicts = self.unmerged().await?;
+        let conflicts = self.unmerged(None).await?;
         if conflicts.is_empty() {
             result?;
         }
@@ -1560,6 +1560,88 @@ impl Worktree {
     /// the files it was made on: files that don't merge cleanly keep conflict markers, and
     /// are listed.
     pub async fn apply_for_step(&self, patch: &str, changes: &[String]) -> Result<Applied> {
+        self.apply_with(patch, changes, false).await
+    }
+
+    /// Merges `patch`, another step's work, onto the worktree's files after the work already
+    /// in them, which isn't committed: a fan-in's, which starts from the first step it applies
+    /// and merges the others' onto it, in order (#2309). As [`Worktree::apply_for_step`] does,
+    /// with the same refusals and `changes`, but git's three-way merge takes the work there as
+    /// ours. `shared` is the earlier work `patch` builds on that is there already (an earlier
+    /// step's both build on), both made from the worktree's commit: only what `patch` adds to
+    /// it is merged, from the files as `shared` leaves them, so that work isn't merged twice.
+    /// When either doesn't apply to that commit as it is, all of `patch` is merged.
+    pub async fn merge_work(
+        &self,
+        patch: &str,
+        shared: Option<&str>,
+        changes: &[String],
+    ) -> Result<Applied> {
+        let own = match shared {
+            Some(shared) => self.added_to(shared, patch).await?,
+            None => patch.to_owned(),
+        };
+        if own.trim().is_empty() {
+            return Ok(Applied::default());
+        }
+        self.apply_with(&own, changes, true).await
+    }
+
+    /// What `patch` adds to `shared`, both made from the worktree's commit, as a patch from
+    /// the files `shared` leaves, whose versions the repository then has for a three-way
+    /// merge; all of `patch` when either doesn't apply to that commit as it is.
+    async fn added_to(&self, shared: &str, patch: &str) -> Result<String> {
+        let from = self.tree_with(shared, "shared").await?;
+        let to = self.tree_with(patch, "joined").await?;
+        let (Some(from), Some(to)) = (from, to) else {
+            return Ok(patch.to_owned());
+        };
+        let args = [
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            &from,
+            &to,
+            "--",
+        ];
+        git(&self.path, &self.hooks, &args).await
+    }
+
+    /// The tree of the worktree's commit with `patch` applied, made in an index of its own
+    /// (`name` names its files), if it applies as it is. Neither the worktree's files nor its
+    /// own index change.
+    async fn tree_with(&self, patch: &str, name: &str) -> Result<Option<String>> {
+        let file = self.path.with_extension(format!("{name}.patch"));
+        std::fs::write(&file, patch)?;
+        let file_arg = file.to_string_lossy().into_owned();
+        let result = async {
+            let index = IndexCopy {
+                worktree: self,
+                path: std::path::absolute(self.path.with_extension(format!("{name}.index")))?,
+            };
+            index.git(&["read-tree", &self.base]).await?;
+            let args = ["apply", "--cached", "--whitespace=nowarn", &file_arg];
+            if index.git(&args).await.is_err() {
+                return Ok(None);
+            }
+            Ok(Some(index.git(&["write-tree"]).await?.trim().to_owned()))
+        }
+        .await;
+        let _ = std::fs::remove_file(&file);
+        result
+    }
+
+    /// [`Worktree::apply_for_step`]; with `over_work`, onto work in the worktree's files that
+    /// isn't committed (see [`Worktree::merge_work`]).
+    async fn apply_with(
+        &self,
+        patch: &str,
+        changes: &[String],
+        over_work: bool,
+    ) -> Result<Applied> {
         if patch.lines().any(|l| {
             let l = l.trim_end();
             (l.starts_with("new file mode ") || l.starts_with("new mode ")) && l.ends_with("120000")
@@ -1593,7 +1675,7 @@ impl Worktree {
             {
                 return Ok(Applied::default());
             }
-            self.merge(patch, &file_arg)
+            self.merge(patch, &file_arg, over_work)
                 .await
                 .context("applying the patch from the earlier step")
         }
@@ -1604,17 +1686,29 @@ impl Worktree {
 
     /// Merges `patch` (in file `file_arg`), which doesn't apply as it is, onto the worktree's
     /// files (`git apply --3way`), leaving what it changed unstaged as a plain `git apply`
-    /// does. Nothing changes if it can't be merged either.
-    async fn merge(&self, patch: &str, file_arg: &str) -> Result<Applied> {
+    /// does. Nothing changes if it can't be merged either. With `over_work`, the files have
+    /// work that isn't committed (see [`Worktree::merge_work`]): a copy of the worktree's
+    /// index holds it, so that git takes it as ours, and its own index stays as it is.
+    async fn merge(&self, patch: &str, file_arg: &str, over_work: bool) -> Result<Applied> {
         let args = ["apply", "--3way", "--whitespace=nowarn", file_arg];
-        let mut cmd = Command::from(git_command(&self.path, &self.hooks, &args));
+        let index = if over_work {
+            let index = self.copy_index().await?;
+            index.git(&["add", "-A"]).await?;
+            Some(index)
+        } else {
+            None
+        };
+        let mut cmd = match &index {
+            Some(index) => index.command(&args),
+            None => Command::from(git_command(&self.path, &self.hooks, &args)),
+        };
         cmd.kill_on_drop(true);
         let out = cmd
             .output()
             .await
             .context("running git (is it installed and on PATH?)")?;
         // It fails when files have conflicts too, having merged them: they are unmerged.
-        let conflicts = self.unmerged().await?;
+        let conflicts = self.unmerged(index.as_ref()).await?;
         if !out.status.success() && conflicts.is_empty() {
             if self.lacks_bases(patch).await? {
                 bail!(
@@ -1627,24 +1721,27 @@ impl Worktree {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        git(&self.path, &self.hooks, &["reset", "-q"]).await?;
+        if index.is_none() {
+            git(&self.path, &self.hooks, &["reset", "-q"]).await?;
+        }
         Ok(Applied {
             merged: true,
             conflicts,
         })
     }
 
-    async fn unmerged(&self) -> Result<Vec<String>> {
-        Ok(git(
-            &self.path,
-            &self.hooks,
-            &["diff", "--name-only", "--diff-filter=U", "-z"],
-        )
-        .await?
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect())
+    /// The files with conflicts in the worktree's index, or in `index`, a copy of it.
+    async fn unmerged(&self, index: Option<&IndexCopy<'_>>) -> Result<Vec<String>> {
+        let args = ["diff", "--name-only", "--diff-filter=U", "-z"];
+        let listed = match index {
+            Some(index) => index.git(&args).await?,
+            None => git(&self.path, &self.hooks, &args).await?,
+        };
+        Ok(listed
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 
     /// Whether this repository lacks a version of a file `patch` was made on (a blob its
@@ -2898,6 +2995,102 @@ pub(crate) mod tests {
         assert!(next.conflict_markers().await.unwrap().is_empty());
     }
 
+    /// A repository with `a.txt` as `base`, and the patches of tasks that each changed it from
+    /// there to one of `works`, each in a worktree of its own: the repository, the worktrees'
+    /// folder and the patches.
+    async fn works_on(
+        base: &str,
+        works: &[&str],
+    ) -> (tempfile::TempDir, tempfile::TempDir, Vec<String>) {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = repo.path().join("hooks");
+        std::fs::write(repo.path().join("a.txt"), base).unwrap();
+        commit_all(repo.path(), &hooks, "base").await;
+        let mut patches = Vec::new();
+        for (i, work) in works.iter().enumerate() {
+            let branch = format!("p2p/boss/{i}-1");
+            let wt = Worktree::create(repo.path(), root.path(), &branch)
+                .await
+                .unwrap();
+            std::fs::write(wt.path.join("a.txt"), work).unwrap();
+            let (_, patch) = wt.commit(&format!("task {i}")).await.unwrap();
+            patches.push(patch.unwrap());
+        }
+        (repo, root, patches)
+    }
+
+    /// The files staged in `wt`'s own index.
+    async fn staged(wt: &Worktree) -> String {
+        git(&wt.path, &wt.hooks, &["diff", "--cached", "--name-only"])
+            .await
+            .unwrap()
+    }
+
+    /// Issue #2309: a fan-in's worktree starts from the first step's work and merges another
+    /// step's onto it, committing neither. The work both build on (an earlier step's) is
+    /// merged once: only what the other adds to it is, so a change next to the shared one
+    /// merges cleanly, where merging all of the other's work again would conflict.
+    #[tokio::test]
+    async fn another_steps_work_merges_onto_the_first_and_work_they_share_merges_once() {
+        let base = "1\n2\n3\n4\n5\n";
+        let shared = "1\n2\nTHREE\n4\n5\n";
+        let first = "1\nTWO\nTHREE\n4\n5\n";
+        let other = "1\n2\nTHREE\nFOUR\n5\n";
+        let (repo, root, patches) = works_on(base, &[shared, first, other]).await;
+        let [shared, first, other] = &patches[..] else {
+            panic!("{patches:?}");
+        };
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/fan-1")
+            .await
+            .unwrap();
+        assert_eq!(wt.apply(first).await.unwrap(), Applied::default());
+        let merged = wt
+            .merge_work(other, Some(shared.as_str()), &[])
+            .await
+            .unwrap();
+        assert!(merged.conflicts.is_empty(), "{merged:?}");
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("a.txt")).unwrap(),
+            "1\nTWO\nTHREE\nFOUR\n5\n"
+        );
+        assert_eq!(staged(&wt).await, "");
+        // Nothing is left to merge of work that is all shared.
+        assert_eq!(
+            wt.merge_work(shared, Some(shared.as_str()), &[])
+                .await
+                .unwrap(),
+            Applied::default()
+        );
+        // All of the other's work, the shared part merged again, conflicts.
+        let again = Worktree::create(repo.path(), root.path(), "p2p/boss/fan-2")
+            .await
+            .unwrap();
+        again.apply(first).await.unwrap();
+        let merged = again.merge_work(other, None, &[]).await.unwrap();
+        assert_eq!(merged.conflicts, ["a.txt"]);
+    }
+
+    /// Issue #2309: when the other step's work changed the lines the first's did, merging it
+    /// leaves conflict markers in the file, for the fan-in's model to resolve, and lists it;
+    /// the worktree's own index stays as it is.
+    #[tokio::test]
+    async fn a_conflicting_merge_of_another_steps_work_is_left_with_markers_and_listed() {
+        let (repo, root, patches) = works_on("base\n", &["first\n", "other\n"]).await;
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/fan-1")
+            .await
+            .unwrap();
+        wt.apply(&patches[0]).await.unwrap();
+        let merged = wt.merge_work(&patches[1], None, &[]).await.unwrap();
+        assert!(merged.merged);
+        assert_eq!(merged.conflicts, ["a.txt"]);
+        let text = std::fs::read_to_string(wt.path.join("a.txt")).unwrap();
+        assert!(text.contains("\nfirst\n=======\nother\n"), "{text}");
+        assert_eq!(staged(&wt).await, "");
+        let found = wt.conflict_markers().await.unwrap();
+        assert_eq!(found[0].path, "a.txt");
+    }
+
     #[tokio::test]
     async fn a_patch_whose_base_isnt_in_the_repository_fails_saying_so() {
         // Work made in another repository, on a version of a.txt this one never had.
@@ -3286,6 +3479,39 @@ pub(crate) mod tests {
                 assert_eq!((commit, subject), (base, "init".to_owned()));
             }
         }
+    }
+
+    /// #2300 with #2309: another step's work merged into a fan-in's worktree may change the
+    /// files in `.proofkin/` that the fan-in's step names as files it changes, as the first
+    /// step's work applied there may, and no other.
+    #[tokio::test]
+    async fn a_fan_ins_merged_work_changes_the_proofkin_files_its_step_names_and_no_other() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), "p2p/boss/1-1")
+            .await
+            .unwrap();
+        let conventions = ".proofkin/plan-conventions.md";
+        fs::create_dir_all(wt.path.join(".proofkin")).unwrap();
+        fs::write(wt.path.join(conventions), "- Steps of about an hour.\n").unwrap();
+        let (_, work) = wt.commit("task 1").await.unwrap();
+        let work = work.unwrap();
+        drop(wt);
+
+        let fan_in = Worktree::create(repo.path(), root.path(), "p2p/boss/2-1")
+            .await
+            .unwrap();
+        let err = fan_in.merge_work(&work, None, &[]).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains(conventions), "{err}");
+        assert!(err.contains("its step names the file"), "{err}");
+        assert!(!fan_in.path.join(".proofkin").exists());
+        let named = [conventions.to_owned()];
+        fan_in.merge_work(&work, None, &named).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(fan_in.path.join(conventions)).unwrap(),
+            "- Steps of about an hour.\n"
+        );
     }
 
     #[tokio::test]

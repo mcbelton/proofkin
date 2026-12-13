@@ -1825,6 +1825,55 @@ pub fn merge_prompt(task: &str, named: &str) -> String {
     ))
 }
 
+/// How the work of a fan-in (#2309) came together: it starts from the work of step `first`,
+/// with the work of `merged` merged onto it, in that order (step names as Markdown code).
+fn joined_work(first: &str, merged: &[&str]) -> String {
+    let code = |name: &str| crate::worktree::conflicts_named(&[name.to_owned()]);
+    let others: Vec<String> = merged.iter().copied().map(code).collect();
+    let onto = match others.as_slice() {
+        [one] => format!("the work of step {one} merged onto it"),
+        _ => format!(
+            "the work of steps {} merged onto it, in that order",
+            others.join(" and ")
+        ),
+    };
+    format!("the work of step {}, with {onto}", code(first))
+}
+
+/// The prompt for a task that applies the work of several steps (a fan-in, #2309) whose
+/// merging left conflicts in files `named` (Markdown): it starts from the work of step
+/// `first`, with that of the steps `merged` merged onto it in order; it resolves them first,
+/// then does the task.
+pub fn fan_in_prompt(task: &str, named: &str, first: &str, merged: &[&str]) -> String {
+    let task = task
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(task);
+    crate::boundary::guard(&format!(
+        "## Merge conflicts in the work this step joins\n\nThis step starts from {}. These \
+         files have conflicts, marked `<<<<<<<`, `=======` and `>>>>>>>`: {named}. Resolve each \
+         first, keeping both sides' intent, then do the task.\n\n---\n{task}",
+        joined_work(first, merged)
+    ))
+}
+
+/// What a fan-in's result (#2309) says of the work it started from: the work of step `first`,
+/// with that of the steps `merged` merged onto it, in order, and the files that had conflicts
+/// for its model to resolve (`conflicts`).
+pub fn fan_in_note(first: &str, merged: &[&str], conflicts: &[String]) -> String {
+    let had = match conflicts.len() {
+        0 => "no file had conflicts".to_owned(),
+        1 => format!(
+            "1 file had conflicts for its model to resolve: {}",
+            crate::worktree::conflicts_named(conflicts)
+        ),
+        n => format!(
+            "{n} files had conflicts for its model to resolve: {}",
+            crate::worktree::conflicts_named(conflicts)
+        ),
+    };
+    format!("It started from {} ({had}).", joined_work(first, merged))
+}
+
 /// What a task whose kept work (see [`crate::llm::LlmTask::kept_work`]) applied as it was
 /// says: no model ran.
 pub const KEPT_WORK_COMMITTED: &str =
@@ -2287,6 +2336,14 @@ mod tests {
     #[tokio::test]
     async fn timed_out_checks_kill_only_their_own_processes() {
         let dir = tempfile::tempdir().unwrap();
+        // A check queue of its own: waiting for one of the machine's slots, which its agents'
+        // checks share, could outlast the bystander.
+        let slots = CheckSlots {
+            home: dir.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
         let mut bystander = if cfg!(windows) {
             std::process::Command::new("ping")
                 .args(["-n", "30", "127.0.0.1"])
@@ -2310,7 +2367,7 @@ mod tests {
                 Duration::from_millis(500),
             )
         };
-        let r = run_check("slow", slow, dir.path(), limit).await;
+        let (r, _) = run_check_in(Ok(&slots), "slow", slow, dir.path(), limit, |_| {}).await;
         assert!(!r.passed);
         tokio::time::sleep(Duration::from_millis(300)).await;
         #[cfg(target_os = "linux")]

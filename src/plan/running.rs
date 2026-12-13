@@ -17,6 +17,7 @@ use super::controls::{
     move_after_attempts, moved_takeover, stops_to_move, unless_stopped,
 };
 use super::conventions::Linked;
+use super::fan_in;
 use super::finished_runs::base_patch;
 use super::forecast::running_heavy;
 use super::holder_waits::{HolderWaits, Look, Presence, about_to_take, holder_of, presence};
@@ -2425,8 +2426,7 @@ pub(crate) async fn run_plan_reporting(
                                     .any(|source| source.id == step.id)
                         });
                         task.work_required_by = plan.steps.iter().find_map(|later| {
-                            let applies =
-                                later.runs_model() && later.apply.as_ref() == Some(&step.id);
+                            let applies = later.runs_model() && later.apply.contains(&step.id);
                             let opens = || {
                                 later.pr
                                     && (moved || pr_routes.includes(later, &peer))
@@ -2549,19 +2549,26 @@ pub(crate) async fn run_plan_reporting(
                     }
                     // Made again from its kept work (#2176): that work, all of it, is its patch.
                     let kept_work = holder_waits.remakes.work(&step.id);
-                    task.patch = step.apply.as_ref().and_then(|a| match &states[a] {
-                        StepState::Done { patch, .. } => patch.clone(),
-                        _ => None,
-                    });
-                    if kept_work.is_none() && step.apply.is_some() && task.patch.is_none() {
-                        let state = fail(format!(
-                            "step {} left no patch to apply (it changed nothing, or its folder isn't shared with --worktrees)",
-                            step.apply.as_deref().unwrap_or_default()
-                        ));
-                        on_update(&step.id, &state, None);
-                        states.insert(step.id.clone(), state);
-                        changed = true;
-                        continue;
+                    // The work of the step it applies; a fan-in's worker merges the others'
+                    // onto the first's, in order (#2309).
+                    let runs_dir = ctx.recipients.runs_dir.as_deref();
+                    let earlier_run =
+                        |base: &str| runs_dir.and_then(|dir| base_patch(dir, base).ok());
+                    match fan_in::applied_work(plan, step, &states, earlier_run) {
+                        Ok((patch, fan_in)) => {
+                            task.patch = patch;
+                            task.fan_in = fan_in;
+                        }
+                        Err(missing) if kept_work.is_none() => {
+                            let state = fail(format!(
+                                "step {missing} left no patch to apply (it changed nothing, or its folder isn't shared with --worktrees)"
+                            ));
+                            on_update(&step.id, &state, None);
+                            states.insert(step.id.clone(), state);
+                            changed = true;
+                            continue;
+                        }
+                        Err(_) => {}
                     }
                     // It starts from an earlier run's work, merged or not.
                     if let Some(base) = step.base.as_ref().filter(|_| kept_work.is_none()) {
@@ -2581,8 +2588,12 @@ pub(crate) async fn run_plan_reporting(
                         }
                     }
                     // Done again for the changes a sign-off's approver asked for, or for what a
-                    // failed step found in its work: from its earlier work, with their note.
+                    // failed step found in its work: from its earlier work, with their note. A
+                    // fan-in's earlier work has the work it joined already.
                     if let Some(rework) = rework {
+                        if rework.patch.is_some() {
+                            task.fan_in = None;
+                        }
                         task.patch = rework.patch.clone().or(task.patch.take());
                         task.prompt = format!("{}\n\n{}", task.prompt, rework_text(rework));
                         if legacy_review_progress || !rework.found.is_empty() {
@@ -2593,6 +2604,7 @@ pub(crate) async fn run_plan_reporting(
                     // longer applies cleanly.
                     if let Some((patch, card)) = kept_work {
                         task.patch = Some(patch);
+                        task.fan_in = None;
                         task.kept_work = true;
                         again = Some(card);
                     }
@@ -2607,6 +2619,9 @@ pub(crate) async fn run_plan_reporting(
                             handoff.prompt(kept.patch.is_some())
                         );
                         // Its diff includes any earlier work applied to the stopped task.
+                        if kept.patch.is_some() {
+                            task.fan_in = None;
+                        }
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
                     if rework.is_some() || handoff.is_some() || !attached.is_empty() {

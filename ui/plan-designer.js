@@ -107,6 +107,11 @@ const planDesigner = (() => {
 
   const find = (steps, id) => steps.find((s) => s.id === id);
   const applyOf = (s) => planText.valuesOf(s, "apply")[0] ?? null;
+  /// Step `s` no longer applies the work of step `id`: a fan-in keeps the others it applies.
+  const unapply = (s, id) => {
+    const applied = planText.valuesOf(s, "apply");
+    if (applied.includes(id)) planText.setValues(s, "apply", applied.filter((d) => d !== id));
+  };
   const missing = (id) => ({ error: `There is no step ${id}.` });
 
   /// Edits step `id` with `change(step, steps)`.
@@ -158,7 +163,7 @@ const planDesigner = (() => {
       steps.splice(at, 1);
       for (const s of steps) {
         s.after = s.after.filter((d) => d !== id);
-        if (applyOf(s) === id) planText.setValues(s, "apply", null);
+        unapply(s, id);
       }
       return { select: null, said: `Deleted step ${id}` };
     });
@@ -180,9 +185,10 @@ const planDesigner = (() => {
   /// Removes the arrow from `from` to `to`: `to` no longer runs after it, nor applies its work.
   function disconnect(text, from, to) {
     return onStep(text, to, (s) => {
-      if (!s.after.includes(from) && applyOf(s) !== from) return { error: `${to} doesn't run after ${from}.` };
+      const applied = planText.valuesOf(s, "apply").includes(from);
+      if (!s.after.includes(from) && !applied) return { error: `${to} doesn't run after ${from}.` };
       s.after = s.after.filter((d) => d !== from);
-      if (applyOf(s) === from) planText.setValues(s, "apply", null);
+      unapply(s, from);
       return { said: `${to} no longer runs after ${from}` };
     });
   }

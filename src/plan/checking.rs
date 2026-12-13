@@ -71,7 +71,7 @@ pub enum Edit {
 }
 
 /// A step name like `base` that `plan` doesn't use yet (base, base-2, ...).
-fn free_id(plan: &Plan, base: &str) -> String {
+pub(super) fn free_id(plan: &Plan, base: &str) -> String {
     let taken = |id: &str| plan.steps.iter().any(|s| s.id == id);
     if !taken(base) {
         return base.to_owned();
@@ -351,6 +351,23 @@ pub(super) fn pull_request_routing_note(step: &Step, peers: &[&PeerInfo]) -> Opt
     }
 }
 
+/// Why `peer` can't run `step`, a fan-in (`apply=a,b`, #2309), if it can't: it runs a release
+/// from before [`crate::llm::FAN_IN_SINCE`], which would start from the first step's work
+/// alone, without merging the others' onto it.
+fn fan_in_refusal(step: &Step, peer: &PeerInfo) -> Option<String> {
+    let since = crate::llm::FAN_IN_SINCE;
+    if !step.fans_in() || !peer.older_than(since) {
+        return None;
+    }
+    Some(format!(
+        "{} runs v{}: it would start from the work of {} alone (v{since} merges the work of each \
+         step it applies)",
+        peer.name,
+        peer.version.as_deref().unwrap_or_default(),
+        step.apply[0]
+    ))
+}
+
 /// Why `peer` can't run `step`, if it can't: provider, folder, checks, access.
 pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
     use crate::llm::Access;
@@ -444,18 +461,21 @@ pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
             share.access, peer.name
         ));
     }
-    if (step.apply.is_some() || step.base.is_some())
+    if (!step.apply.is_empty() || step.base.is_some())
         && !(share.worktrees && share.access >= Access::WorkspaceWrite)
     {
         return Some(format!(
             "{}= needs edit access in a folder shared with --worktrees; '{folder}' on {} isn't",
-            if step.apply.is_some() {
-                "apply"
-            } else {
+            if step.apply.is_empty() {
                 "base"
+            } else {
+                "apply"
             },
             peer.name
         ));
+    }
+    if let Some(why) = fan_in_refusal(step, peer) {
+        return Some(why);
     }
     let missing: Vec<&str> = step
         .mcp
@@ -1357,8 +1377,11 @@ pub(super) fn same_peer_note(peer: &str) -> String {
 }
 
 /// A step whose work `step` applies and checks, rather than building on it for a new issue.
+/// A fan-in builds on the work of the several steps it applies (#2309): it checks none.
 pub(super) fn checked_step<'a>(plan: &'a Plan, step: &Step) -> Option<&'a Step> {
-    let source = step.apply.as_ref()?;
+    let [source] = step.apply.as_slice() else {
+        return None;
+    };
     let made = plan.steps.iter().find(|s| &s.id == source)?;
     if let Some(issue) = &step.issue {
         let prior = made.issue.as_ref()?;
@@ -2774,6 +2797,45 @@ ship after build pr #any:app",
             ))
         );
         assert_eq!(work_item_version_note(&peers[1]), None);
+    }
+
+    /// Issue #2309: a fan-in goes only to a peer whose release merges the work of each step it
+    /// applies onto the first one's: the plan check refuses an older one, which would start
+    /// from the first one's work alone, and a squad leaves it out. A step that applies one
+    /// step's work goes to it as before. v0.56.16 shipped without fan-ins, so its workers are
+    /// older ones.
+    #[test]
+    fn a_fan_in_goes_only_to_peers_that_merge_the_work_of_each_step_it_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let since = crate::llm::FAN_IN_SINCE;
+        let mut peers = worktree_peers(&["old", "new"]);
+        peers[0].version = Some("0.56.16".into());
+        peers[1].version = Some(since.into());
+        let mut squads = SquadStore::default();
+        squads
+            .set("pair", vec!["old".into(), "new".into()])
+            .unwrap();
+        let errors = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, &peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.error)
+                .map(|p| format!("{}: {}", p.step.unwrap_or_default(), p.message))
+                .collect::<Vec<_>>()
+        };
+        let steps = "a @new:app do\nb @new:app do\n";
+        assert_eq!(
+            errors(&format!("{steps}join after a,b @old:app apply=a,b Join")),
+            [format!(
+                "join: old runs v0.56.16: it would start from the work of a alone (v{since} \
+                 merges the work of each step it applies)"
+            )]
+        );
+        assert!(errors(&format!("{steps}join after a,b @new:app apply=a,b Join")).is_empty());
+        assert!(errors(&format!("{steps}join after a,b #pair:app apply=a,b Join")).is_empty());
+        assert!(errors(&format!("{steps}check after a @old:app apply=a Check")).is_empty());
     }
 
     /// The plan check warns when more steps can run at once on one machine's agents (named,

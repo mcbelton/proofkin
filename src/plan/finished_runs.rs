@@ -123,7 +123,7 @@ pub fn run_work(run: &crate::runs::RunRecord) -> Vec<RunWork> {
         .map(|(step, peer, folder, git)| {
             let first = std::iter::successors(Some(step), |s| {
                 s.apply
-                    .as_ref()
+                    .first()
                     .and_then(|a| plan.steps.iter().find(|x| &x.id == a))
             })
             .take(plan.steps.len())
@@ -163,17 +163,16 @@ pub fn run_pull_request(
             )
         })?;
     let plan = plan_of(run);
-    // Its work: the step and those whose work it starts from.
+    // Its work: the step and those whose work it starts from (each a fan-in applies, #2309).
     let mut chain: HashSet<&str> = HashSet::new();
-    let mut at = plan.steps.iter().find(|s| s.id == step);
-    while let Some(s) = at {
-        if !chain.insert(s.id.as_str()) {
-            break;
+    let mut todo: Vec<&str> = vec![step];
+    while let Some(id) = todo.pop() {
+        let Some(s) = plan.steps.iter().find(|s| s.id == id) else {
+            continue;
+        };
+        if chain.insert(s.id.as_str()) {
+            todo.extend(s.apply.iter().map(String::as_str));
         }
-        at = s
-            .apply
-            .as_ref()
-            .and_then(|a| plan.steps.iter().find(|x| &x.id == a));
     }
     let signoffs: Vec<crate::pulls::SignOff> = run
         .steps

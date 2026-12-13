@@ -158,11 +158,16 @@ So the draft runs in the background, and the lead doesn't wait for it:
   the 2 minutes other events gather (the 12 wakes an hour still count), with what gathered
   before it. The **What happened** row says one of two things, as external content:
   - **Plan drafted**: how many tries it took (the model writes the plan again while its
-    check finds errors, at most 3 tries), what the check found (each error, warning and
-    note, with its step) and the plan whole, with its lines. A plan whose last try still has
-    errors comes back with them. The plan comes whole up to 64,000 characters, with as many
-    of the check's problems as fit beside it (the rest are left out, saying how many:
-    `check_plan` lists them all), where other events are cut at 1,000. A longer plan isn't
+    check finds errors, at most 3 tries, and once more for missing claims or a placeholder,
+    as the Plan box's drafts do), what the check found (each error, warning and
+    note, with its step), the questions the draft leaves open for you (issue
+    [#2277](https://github.com/mcbelton/proofkin/issues/2277): what none of the goal, the
+    issue and your decisions settles, which the lead asks you, then drafts the plan again
+    with your answers in its note) and the plan whole, with its lines. A plan whose last try
+    still has errors comes back with them. The plan comes whole up to 64,000 characters,
+    with as many of the check's problems as fit beside it and its questions (the rest are
+    left out, saying how many: `check_plan` lists them all), where other events are cut at
+    1,000. A longer plan isn't
     given at all, so the lead never gets one cut short, which could still run as a shorter
     plan: it is told how long the plan is, and drafts it again with fewer or shorter steps.
   - **Plan not drafted**: why, with secrets redacted ("the model didn't answer: …").

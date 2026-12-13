@@ -844,9 +844,12 @@ pub(super) fn checked_work_maker<'a>(
 }
 
 /// The peer that made the work `step` applies, as that step's finished state
-/// in `states` says.
+/// in `states` says: none for a fan-in, whose work several steps made (#2309).
 pub fn made_by<'a>(step: &Step, states: &'a BTreeMap<String, StepState>) -> Option<&'a str> {
-    match states.get(step.apply.as_ref()?)? {
+    let [applied] = step.apply.as_slice() else {
+        return None;
+    };
+    match states.get(applied)? {
         StepState::Done { peer, .. } => Some(peer),
         _ => None,
     }

@@ -21,9 +21,11 @@ draws what it gives, and nothing else. The node tests in
   make a last part. A plan of one part has no part headers.
 - **Arrows.** An arrow is drawn only for a dependency no other path already implies. These are
   the transitive reduction of the `after` and `apply=` links. An arrow is solid when the step
-  builds on the other's work (`apply=`) and dotted when it only runs after it. Implied links are
-  counted ("15 implied arrows hidden") and listed, each with the path of arrows that implies it.
-  A hovered or focused step lists its own; **Show every dependency** lists them all.
+  builds on the other's work (`apply=`) and dotted when it only runs after it. A fan-in, a
+  step that joins the work of several (`apply=a,b`), has a solid arrow from each of them.
+  Implied links are counted ("15 implied arrows hidden") and listed, each with the path of
+  arrows that implies it. A hovered or focused step lists its own; **Show every dependency**
+  lists them all.
 - **Layers and rows.** Inside a part, steps go in layers from left to right by the longest
   path to each step. Steps that can run at the same time are stacked in their layer. The layers
   wrap onto new rows like text, as many to a row as fit the width at 100%, and the cards share
@@ -70,7 +72,8 @@ draws what it gives, and nothing else. The node tests in
   - `who`: who runs it (`@alice:app`, `#qa:app`), shown after its kind on the same line
     ("Model step · @alice:app"). Optional.
   - `after`: the names of the steps it runs after.
-  - `apply`: the step whose work it builds on. Optional.
+  - `apply`: the step whose work it builds on, or a list of them for a fan-in (`apply=a,b`),
+    which has a solid arrow from each. Optional.
   - `pr`: true for a pull request step. Kind `pr` counts too.
   - `status`: where a running step is (`waiting`, `running`, `paused`, `done`, `failed`,
     `skipped`, `cancelled` or `resumed`). Optional. Its line starts `SIZE.statusIcon` (18 px)

@@ -474,11 +474,16 @@ impl StepPauses {
 }
 
 /// What a plan step's node in the page's graph (ui/plan-graph.js) shows beyond its card:
-/// the step whose work it applies, the checks it asks for and the model it asks for.
+/// the steps whose work it applies (one step's name, or a list for a fan-in that applies
+/// several, #2309), the checks it asks for and the model it asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StepShape {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    apply: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::plan::applied"
+    )]
+    apply: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

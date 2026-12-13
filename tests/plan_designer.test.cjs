@@ -92,6 +92,23 @@ function editCases() {
   assert.equal(ok(D.setApply(three, "last", "impl")), three.replace("last @bob:app Wrap up", "last after impl @bob:app apply=impl Wrap up"));
   assert.match(D.setApply(plan, "design", "impl").error, /neither could start/);
 
+  // A fan-in (apply=a,b, #2309): removing its arrow from one step it applies, or that step,
+  // takes it out of the fan-in's apply= too and keeps the others; renaming one renames it there.
+  const fan = lines(
+    "core @w1:app Change the code",
+    "docs @w2:app Change the docs",
+    "join after core,docs @w1:app apply=core,docs Join them",
+  );
+  assert.equal(ok(D.disconnect(fan, "docs", "join")), fan.replace("after core,docs @w1:app apply=core,docs", "after core @w1:app apply=core"));
+  assert.equal(ok(D.removeStep(fan, "core")), lines("docs @w2:app Change the docs", "join after docs @w1:app apply=docs Join them"));
+  assert.equal(ok(D.renameStep(fan, "docs", "guide")),
+    fan.replace("docs @w2:app", "guide @w2:app").replace("after core,docs @w1:app apply=core,docs", "after core,guide @w1:app apply=core,guide"));
+  // The plan builder's own (planText's) do the same.
+  const parsed = T.parsePlan(fan);
+  T.renameStep(parsed, "core", "code");
+  T.removeStep(parsed, "docs");
+  assert.deepEqual(plain(parsed.steps.map((s) => [s.id, s.after, T.valuesOf(s, "apply")])), [["code", [], []], ["join", ["code"], ["code"]]]);
+
   // Its options, from the side panel.
   assert.equal(ok(D.setTarget(plan, "impl", "#qa:app")), swap("impl after design @bob:app", "impl after design #qa:app"));
   assert.equal(ok(D.setTarget(plan, "review", "@carol:app")), swap("approve @me Check", "approve @carol Check"));

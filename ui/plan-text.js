@@ -675,21 +675,25 @@ const planText = (() => {
     return { text: lines.join("\n"), items };
   }
 
-  /// Renames step `from`, and where other steps wait for it or apply its work.
+  /// Renames step `from`, and where other steps wait for it or apply its work (a fan-in's
+  /// apply= among the others it names).
   function renameStep(plan, from, to) {
     for (const s of plan.steps) {
       if (s.id === from) s.id = to;
       s.after = s.after.map((d) => (d === from ? to : d));
-      if (valuesOf(s, "apply")[0] === from) setValues(s, "apply", to);
+      const applied = valuesOf(s, "apply");
+      if (applied.includes(from)) setValues(s, "apply", applied.map((d) => (d === from ? to : d)));
     }
   }
 
-  /// Removes step `id`, and where other steps wait for it or apply its work.
+  /// Removes step `id`, and where other steps wait for it or apply its work (a fan-in keeps
+  /// the others it applies).
   function removeStep(plan, id) {
     plan.steps = plan.steps.filter((s) => s.id !== id);
     for (const s of plan.steps) {
       s.after = s.after.filter((d) => d !== id);
-      if (valuesOf(s, "apply")[0] === id) setValues(s, "apply", null);
+      const applied = valuesOf(s, "apply");
+      if (applied.includes(id)) setValues(s, "apply", applied.filter((d) => d !== id));
     }
   }
 

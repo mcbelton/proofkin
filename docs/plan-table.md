@@ -15,7 +15,7 @@ width in the **View graph** dialog of a 1024 × 768 window.
 | Step | The step's name. |
 | Kind | Model step, squad step, approval, pull request step, team step, availability step or Microsoft 365 step. |
 | Runs on | Who runs it. |
-| Depends on | The steps it runs after, and the step whose work it builds on (`apply=`) marked "(applies)": "account (applies)". A step that applies the work of one it doesn't run after names that step last: "layout-review, layout (applies)". |
+| Depends on | The steps it runs after, and each step whose work it builds on (`apply=`) marked "(applies)": "account (applies)". A fan-in, which applies the work of several steps (`apply=a,b`), marks each: "core (applies), docs (applies)". A step that applies the work of one it doesn't run after names that step last: "layout-review, layout (applies)". |
 | Model | Its model and reasoning effort as they resolve: its own, else the plan's, its agent's or its peer's, a default saying so. "claude-opus-5.5 · high (default)" is its own model with its peer's default effort. A step whose card doesn't say shows the model its peer said did the work. A squad step whose member isn't known yet shows only its effort ("effort low (default)"). A step that runs no model shows "—". The column shows only when a step has a model or an effort to show: where none has, it would say "—" on every row. Where each comes from is in [plan-view-data.md](plan-view-data.md). |
 | Checks | The checks it asks for. |
 | Suggested | In the plan editor, while a model suggests changes: Added, Removed or Changed. |

@@ -1681,6 +1681,11 @@
         <form class="plan-describe" id="plan-describe" novalidate aria-labelledby="plan-describe-h">
           <h3 id="plan-describe-h">Draft the plan with a model</h3>
           <p class="muted small">Your profile's own model writes the plan from what you say here, knowing the peers, folders, checks, squads and skills you may use. It reads no files and runs nothing: the plan goes into the editor, checked, for you to review and run.</p>
+          <fieldset class="field draft-questions" id="plan-draft-questions" hidden>
+            <legend>The model's questions</legend>
+            <div class="draft-questions-list" id="plan-draft-questions-list"></div>
+            <span class="muted small" id="plan-draft-questions-hint">The draft leaves these open. Answer what you can and press Draft plan: the model gets the plan in the editor and your answers, as your decisions, and writes the whole plan again. A question you leave empty stays open.</span>
+          </fieldset>
           <div class="field" id="plan-draft-note-field" hidden>
             <label for="plan-draft-note">What should change?</label>
             <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…" aria-describedby="plan-draft-note-hint"></textarea>

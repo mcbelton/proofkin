@@ -197,7 +197,8 @@ impl Executor for FakeExecutor {
 }
 
 impl FakeExecutor {
-    /// Told the earlier work its task starts from was merged with conflicts, or that its last
+    /// Told the earlier work its task starts from was merged with conflicts (with the
+    /// repository, or between the work of the steps a fan-in joins), or that its last
     /// attempt left conflict markers, it says what it was told and resolves them keeping both
     /// sides' lines (not if its task says "leave-conflicts", nor, if it says
     /// "resolve-on-retry", before it is told markers were left), then does its task. Told the
@@ -210,9 +211,12 @@ impl FakeExecutor {
             return Ok(format!("told: {told}\nresolved them"));
         }
         let retried = task.prompt.contains("left conflict markers");
-        let merged = task
-            .prompt
-            .contains("## Merge conflicts with the repository\n");
+        let merged = [
+            "## Merge conflicts with the repository\n",
+            "## Merge conflicts in the work this step joins\n",
+        ]
+        .iter()
+        .any(|heading| task.prompt.contains(heading));
         if !retried && !merged {
             return self.task_answer(task, ctx).await;
         }
@@ -357,6 +361,14 @@ impl FakeExecutor {
                 }
             }
             return Ok(said.join("; "));
+        }
+        // "put <text> in <file>": the file says that text, on a line of its own.
+        if let Some((text, file)) = own
+            .strip_prefix("put ")
+            .and_then(|rest| rest.rsplit_once(" in "))
+        {
+            std::fs::write(ctx.workspace.join(file), format!("{text}\n"))?;
+            return Ok(format!("put {text} in {file}"));
         }
         if let Some(file) = task
             .prompt
@@ -6714,6 +6726,219 @@ async fn an_attempt_that_leaves_conflict_markers_fails_and_the_next_is_told_why(
         left.contains("\nmoved on\n=======\nmade by the model\n"),
         "{left}"
     );
+}
+
+/// A worker on a release that merges a fan-in's work (`apply=a,b`, #2309), serving git folder
+/// "app" (its README.md says "demo") with worktrees to a boss, its pull requests opened by
+/// `pulls`, connected: the folder, the worker and the boss.
+async fn fan_in_worker(pulls: Arc<FakePulls>) -> (tempfile::TempDir, Started, Started) {
+    let repo = git_repo();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls);
+    let version = proofkin::llm::FAN_IN_SINCE;
+    let worker = worker
+        .start_with(|config| config.version = version.into())
+        .await;
+    let boss = boss.start().await;
+    boss.0.connect(worker.0.addr()).await.unwrap();
+    wait_for_peers(&boss.0, 1).await;
+    (repo, worker, boss)
+}
+
+/// Done step `id`'s output in `states` and the branch its work was committed on.
+fn done_work<'a>(
+    states: &'a std::collections::BTreeMap<String, StepState>,
+    id: &str,
+) -> (&'a str, &'a str) {
+    match &states[id] {
+        StepState::Done {
+            output,
+            evidence: Some(e),
+            verified: true,
+            ..
+        } => (output.as_str(), e.git.as_ref().unwrap().branch.as_str()),
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// Issue #2309: a step that applies the work of several (`apply=core,docs,tests`) starts only
+/// once each of them is done. It starts from the first one's work and merges the others' onto
+/// it in the order `apply=` names them; work they share from an earlier step (ground's, which
+/// core and docs build on) is merged once. Its commit has all of it, and its result says how
+/// that work came together.
+#[tokio::test]
+async fn a_fan_in_step_waits_for_each_step_it_applies_and_merges_their_work_in_order() {
+    let (repo, (_worker, mut we), (boss, _be)) = fan_in_worker(Arc::default()).await;
+    let plan = Plan::parse(
+        "ground @worker:app create ground.txt\n\
+         core after ground @worker:app apply=ground create core.txt\n\
+         docs after ground @worker:app apply=ground create docs.txt\n\
+         tests @worker:app create tests.txt\n\
+         join after core,docs,tests @worker:app apply=core,docs,tests show ground.txt",
+    )
+    .unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |id, state| {
+            let status = match state {
+                StepState::Running { .. } => "running",
+                StepState::Done { .. } => "done",
+                _ => return,
+            };
+            let event = format!("{id} {status}");
+            if !seen.contains(&event) {
+                seen.push(event);
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let at = |event: &str| {
+        seen.iter()
+            .position(|e| e == event)
+            .unwrap_or_else(|| panic!("{event}: {seen:?}"))
+    };
+    for step in ["core", "docs", "tests"] {
+        assert!(at(&format!("{step} done")) < at("join running"), "{seen:?}");
+    }
+    let (output, branch) = done_work(&states, "join");
+    assert!(
+        output.starts_with("ground.txt says: made by the model\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains(
+            "It started from the work of step `core`, with the work of steps `docs` and `tests` \
+             merged onto it, in that order (no file had conflicts)."
+        ),
+        "{output}"
+    );
+    for file in ["ground.txt", "core.txt", "docs.txt", "tests.txt"] {
+        assert_eq!(
+            shown(repo.path(), branch, file),
+            "made by the model\n",
+            "{file}"
+        );
+    }
+    assert_eq!(tasked(&mut we), ["core", "docs", "ground", "join", "tests"]);
+}
+
+/// Issue #2309: when the work of the steps a fan-in applies conflicts (both changed the same
+/// line), the conflict is left in its worktree for its model, whose prompt names the file and
+/// how the work came together; resolved, its commit has both sides' lines.
+#[tokio::test]
+async fn a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model() {
+    let (repo, _worker, (boss, _be)) = fan_in_worker(Arc::default()).await;
+    let plan = Plan::parse(
+        "a @worker:app put alpha in README.md\n\
+         b @worker:app put beta in README.md\n\
+         join after a,b @worker:app apply=a,b show README.md",
+    )
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let (output, branch) = done_work(&states, "join");
+    assert!(output.starts_with("told: "), "{output}");
+    assert!(
+        output.contains(
+            "## Merge conflicts in the work this step joins\n\nThis step starts from the work of \
+             step `a`, with the work of step `b` merged onto it. These files have conflicts, \
+             marked `<<<<<<<`, `=======` and `>>>>>>>`: `README.md`. Resolve each first, keeping \
+             both sides' intent, then do the task.\n\n---\n"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("\nREADME.md says: alpha\nbeta\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains(
+            "It started from the work of step `a`, with the work of step `b` merged onto it (1 \
+             file had conflicts for its model to resolve: `README.md`)."
+        ),
+        "{output}"
+    );
+    assert_eq!(shown(repo.path(), branch, "README.md"), "alpha\nbeta\n");
+}
+
+/// Issue #2309: a pull request step after a fan-in opens one pull request with all the work
+/// the fan-in joins: from the fan-in's branch, which has the work of each step it applies, and
+/// closing the issue of each.
+#[tokio::test]
+async fn a_pull_request_step_after_a_fan_in_opens_one_pull_request_with_all_the_work() {
+    let pulls = Arc::new(FakePulls::default());
+    let (repo, _worker, (boss, _be)) = fan_in_worker(pulls.clone()).await;
+    let plan = Plan::parse(
+        "core @worker:app create core.txt\n\
+         docs @worker:app create docs.txt\n\
+         join after core,docs @worker:app apply=core,docs show core.txt\n\
+         ship after join pr @worker:app",
+    )
+    .unwrap();
+    let ctx = RunContext {
+        run_id: Some("run-1".into()),
+        ..Default::default()
+    };
+    ctx.issues.set(std::collections::HashMap::from([
+        ("core".to_owned(), vec!["acme/app#11".to_owned()]),
+        ("docs".to_owned(), vec!["acme/app#12".to_owned()]),
+        ("ship".to_owned(), vec!["acme/app#13".to_owned()]),
+    ]));
+    let states = timeout(
+        wait(),
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |id, state| {
+            if let (
+                "ship",
+                StepState::Running {
+                    progress: Some(progress),
+                    ..
+                },
+            ) = (id, state)
+            {
+                pulls.finish_when_waiting(1, "MERGED", progress);
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(states["ship"], StepState::Done { verified: true, .. }),
+        "{:?}",
+        states["ship"]
+    );
+    let (_, joined) = done_work(&states, "join");
+    let calls = pulls.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "one pull request");
+    let (_, ask, issues, _) = &calls[0];
+    assert_eq!(ask.branch, joined);
+    for file in ["core.txt", "docs.txt"] {
+        assert_eq!(
+            shown(repo.path(), &ask.branch, file),
+            "made by the model\n",
+            "{file}"
+        );
+    }
+    assert_eq!(issues, &["acme/app#13", "acme/app#11", "acme/app#12"]);
 }
 
 /// A call [`FakePulls`] answered: the folder, the ask as it came (with the sign-offs that

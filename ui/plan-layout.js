@@ -240,7 +240,8 @@ const planLayout = (() => {
 
   /// The steps as the layout reads them, in plan order. `statuses` (by step name) or a step's
   /// own `status` says where it is, and `statusText` what its status line says; `pr` (or kind
-  /// "pr") marks a pull request step. A line of its card is a string or { text, role, indent,
+  /// "pr") marks a pull request step; `apply` is the step whose work it builds on, or a list of
+  /// them for a fan-in (#2309). A line of its card is a string or { text, role, indent,
   /// space }: one with `space` (px) holds no text, only room for the drawing's own.
   function readSteps(list, statuses) {
     return Array.from(list ?? [], (s, index) => {
@@ -255,7 +256,7 @@ const planLayout = (() => {
         who: String(s.who ?? "").trim(),
         pr,
         after: [...new Set(Array.from(s.after ?? [], String))],
-        apply: s.apply == null || s.apply === "" ? null : String(s.apply),
+        apply: [...new Set([].concat(s.apply ?? []).filter((name) => name != null && name !== "").map(String))],
         status: choiceOf(statuses, id) || s.status || null,
         statusText: String(s.statusText ?? "").trim(),
         lines: Array.from(s.lines ?? [], (line) => (line !== null && typeof line === "object"
@@ -266,15 +267,16 @@ const planLayout = (() => {
   }
 
   /// Each link between two steps: `to` runs after `from`, by its after or its apply (one link,
-  /// of kind "apply", whether or not after names it too). A name that is no step's, or the
-  /// step's own, links nothing; a name two steps have is the first one's.
+  /// of kind "apply", whether or not after names it too; a fan-in has one from each step it
+  /// applies). A name that is no step's, or the step's own, links nothing; a name two steps
+  /// have is the first one's.
   function readLinks(steps) {
     const first = new Map();
     for (const s of steps) if (!first.has(s.id)) first.set(s.id, s.index);
     const links = [];
     for (const s of steps) {
       const kinds = new Map(s.after.map((name) => [name, "after"]));
-      if (s.apply) kinds.set(s.apply, "apply");
+      for (const name of s.apply) kinds.set(name, "apply");
       for (const [name, kind] of kinds) {
         const from = first.get(name);
         if (from !== undefined && from !== s.index) links.push({ from, to: s.index, kind });
@@ -461,9 +463,10 @@ const planLayout = (() => {
   const pathOf = (points) => points.map((pt, i) => `${i ? "L" : "M"}${pt.x} ${pt.y}`).join(" ");
 
   /// Lays out plan `list` ([{ id, title, kind, who, after, apply, pr, status, statusText,
-  /// lines }], in plan order) for a view `width` CSS pixels wide. `measure(text, font)` is the
-  /// width of `text` in `font` ({ size, weight, mono }) in CSS pixels, as the drawing measures
-  /// it; `status` maps step names to their statuses where the steps don't carry their own;
+  /// lines }], in plan order; `apply` one step's name, or a list for a fan-in) for a view
+  /// `width` CSS pixels wide. `measure(text, font)` is the width of `text` in `font` ({ size,
+  /// weight, mono }) in CSS pixels, as the drawing measures it; `status` maps step names to
+  /// their statuses where the steps don't carry their own;
   /// `open` maps a part's key to true or false where the user opened or folded it; `expandAll`
   /// opens the others; `heading(part)` gives a part header's lines in the drawing's own words;
   /// `titleLines` is the most lines a card's title takes (all it needs by default); with

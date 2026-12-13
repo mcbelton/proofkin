@@ -532,8 +532,16 @@ pub(super) fn own_machine_why(peer: &str, full: &[String], more: &[String]) -> S
 /// member that did that work (#402, #1671): "devbox skipped: it did docs, which this step
 /// checks".
 pub(super) fn maker_skipped_text(step: &Step, by: &str) -> String {
-    let did = step.apply.as_deref().unwrap_or("the work it checks");
+    let did = checked_work(step);
     format!("{by} skipped: it did {did}, which this step checks")
+}
+
+/// What a step that checks another's work names it: the step it applies.
+fn checked_work(step: &Step) -> &str {
+    match step.apply.as_slice() {
+        [one] => one.as_str(),
+        _ => "the work it checks",
+    }
 }
 
 /// [`choose_peer`], knowing more, among it the boss's own machine (`own_machine`): a squad
@@ -681,7 +689,7 @@ pub(super) fn choose_peer_with(
             // waits for one elsewhere rather than go to the member that did the work.
             let mut maker_skipped = None;
             if let Some(by) = checked_work_by {
-                let did = step.apply.as_deref().unwrap_or("the work it checks");
+                let did = checked_work(step);
                 let other = |p: &&PeerInfo| p.name != by;
                 if pool.iter().any(other) {
                     // Should it go to the boss's machine instead, its card says why (below).

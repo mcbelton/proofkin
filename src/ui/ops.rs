@@ -326,7 +326,7 @@ pub(super) async fn draft_plan_route(
     let _work = super::new_work(&s.agent, crate::agent::WorkKind::PlanDraft)?;
     // What the owner attached in the Plan box, read here before the model is asked (#1840).
     let attached = super::tasks::gather(&s, std::mem::take(&mut ask.attachments)).await?;
-    draft_plan_attached(&s, ask, &by, false, attached)
+    draft_plan_attached(&s, ask, &by, false, attached, true)
         .await
         .map(Json)
 }
@@ -343,19 +343,22 @@ pub(super) async fn draft_plan(
     by: &str,
     for_peer: bool,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
-    draft_plan_attached(s, ask, by, for_peer, Vec::new()).await
+    draft_plan_attached(s, ask, by, for_peer, Vec::new(), false).await
 }
 
 /// [`draft_plan`], with `attached`, the text of what the owner attached to the request (see
 /// [`super::tasks::gather`]): the model that writes the plan reads it as external content,
 /// and may give a step one only through the knowledge topic it would be saved as (see
-/// [`crate::plan_draft::Offer`]).
+/// [`crate::plan_draft::Offer`]). With `related`, as for the owner's own draft in the Plan box,
+/// the model is also told the tracker's open issues that no plan running here works on, to take
+/// in those that touch the same work (#2309, see [`crate::plan_draft::open_issues`]).
 async fn draft_plan_attached(
     s: &Shared,
     ask: crate::plan_draft::Ask,
     by: &str,
     for_peer: bool,
     attached: Vec<crate::attachments::AttachedText>,
+    related: bool,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
     use crate::plan_draft;
     let started = SystemTime::now();
@@ -401,8 +404,17 @@ async fn draft_plan_attached(
     let squads = s.squads.lock().unwrap().clone();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
     let linked = linked_clones(s, &profile);
-    let mut available =
-        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients, &linked).await;
+    let open_issues = async {
+        if related && !for_peer {
+            plan_draft::open_issues(&profile).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (mut available, open_issues) = tokio::join!(
+        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients, &linked),
+        open_issues,
+    );
     tell_kept_clones(s, &available.clones);
     // The plans running here that haven't started make the draft wait for none (#1593).
     let unstarted = s.starting.lock().unwrap().clone();
@@ -419,6 +431,7 @@ async fn draft_plan_attached(
             for_peer,
             attached,
             offers,
+            open_issues,
             ..ask.request(issue)
         },
         &available,

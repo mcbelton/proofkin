@@ -439,7 +439,9 @@ const planBuilder = (() => {
       ...s.after.filter((d) => d === s.id || circular.has(d) || !plan.steps.some((o) => o.id === d))];
     const boxes = [...new Set(ids)].map((id) => checkbox(`${k}-after-${id}`, el("span", { class: "mono", text: id }), s.after.includes(id), (on) => {
       s.after = on ? [...s.after, id] : s.after.filter((d) => d !== id);
-      if (!on && planText.valuesOf(s, "apply")[0] === id) planText.setValues(s, "apply", null);
+      // It no longer starts from that step's work: a fan-in keeps the others it applies.
+      const applied = planText.valuesOf(s, "apply");
+      if (!on && applied.includes(id)) planText.setValues(s, "apply", applied.filter((d) => d !== id));
       changed(true);
     }));
     const hint = boxes.length ? `It starts once these are done, and gets their results; without any, it starts right away.${circular.size ? " Steps that wait for it aren't listed." : ""}`
