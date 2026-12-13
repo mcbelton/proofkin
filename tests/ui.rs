@@ -3764,6 +3764,211 @@ async fn another_persons_peer_gets_least_privilege_and_full_access_only_by_expli
     agent.shutdown().await;
 }
 
+/// Issue #2267: `GET /api/runs/stats` answers what `proofkin runs stats --json` prints, with
+/// the same filters and field names, read from the boss's runs folder: each run's time by part,
+/// largest first, its premium requests by step, its totals and its bottleneck flags (with
+/// their evidence and fixes), the tasks per day and per member, the runs without a ledger
+/// counted and a malformed ledger noted. The command prints the flags in words too. It has the
+/// access the Runs view's other data has: none without the page's token. A filter that isn't a
+/// duration or a plan's ID is refused, saying why.
+#[tokio::test]
+async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access() {
+    use std::collections::BTreeMap;
+
+    use proofkin::run_ledger::{
+        Event, EventKind, Execution, Reason, RunLedger, Split, StepLedger, TaskEnd, Usage,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("profiles");
+    let runs = Profile::open_in(&root, "boss").unwrap().runs_dir();
+    let now = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    let (minute, hour): (u64, u64) = (60_000, 3_600_000);
+    // A run of plan 12 and one of plan 13, each with a task on w1: 20 minutes waiting for a
+    // slot, 50 for its model and 10 for its check, for 15 premium requests. Plan 12's owner
+    // paused its step 3 times, which cancelled its tasks.
+    let kept = |id: &str, plan: u64, paused: u64| {
+        let checks = BTreeMap::from([("test".to_owned(), 10 * minute)]);
+        let worked = Split {
+            wall_ms: 60 * minute,
+            model_ms: 50 * minute,
+            checks_ms: 10 * minute,
+            checks: checks.clone(),
+            ..Split::default()
+        };
+        let task = Execution {
+            run: id.into(),
+            task: Some(1),
+            member: "w1".into(),
+            placed_unix_ms: now - hour,
+            end: Some(TaskEnd::Finished),
+            split: worked,
+            usage: Some(Usage {
+                premium_requests: Some(15.0),
+                ..Usage::default()
+            }),
+            ..Execution::default()
+        };
+        let time = Split {
+            wall_ms: 80 * minute,
+            slot_ms: 20 * minute,
+            model_ms: 50 * minute,
+            checks_ms: 10 * minute,
+            checks,
+            ..Split::default()
+        };
+        let build = StepLedger {
+            time: BTreeMap::from([(id.to_owned(), time)]),
+            executions: vec![task],
+            events: (0..paused)
+                .map(|n| Event {
+                    run: id.into(),
+                    at_unix_ms: now - 2 * hour + n * minute,
+                    kind: EventKind::Cancelled,
+                    member: "w1".into(),
+                    reason: Reason::Paused,
+                })
+                .collect(),
+            ..StepLedger::default()
+        };
+        let ledger = RunLedger {
+            version: proofkin::run_ledger::VERSION,
+            run: id.into(),
+            plan: Some(plan),
+            started_unix_ms: now - 2 * hour,
+            updated_unix_ms: now - minute,
+            finished_unix_ms: Some(now - minute),
+            steps: BTreeMap::from([("build".to_owned(), build)]),
+            ..RunLedger::default()
+        };
+        let path = RunLedger::path(&runs, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    };
+    kept("20261210-090000-000aa", 12, 3);
+    kept("20261210-100000-000bb", 13, 0);
+    // A malformed ledger, and a run of plan 12 without one.
+    let write = |id: &str, file: &str, text: &str| {
+        let folder = runs.join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(file), text).unwrap();
+    };
+    write("20261210-110000-000cc", "metrics.json", "{ not a ledger");
+    write("20261210-120000-000dd", "run.json", r#"{ "plan": 12 }"#);
+
+    let (agent, port, token) = ui_of(&root, "boss").await;
+    let host = format!("127.0.0.1:{port}");
+    // The access of the Runs view's other data: none without the page's token.
+    for path in [
+        "/api/runs",
+        "/api/runs/stats",
+        "/api/runs/stats?since=7d&plan=12",
+    ] {
+        let refused = request(port, "GET", path, &host, None, None).await;
+        assert_eq!(refused.status, 401, "{path}: {}", refused.body);
+    }
+    let path = "/api/runs/stats?since=7d&plan=12";
+    let answered = request(port, "GET", path, &host, Some(&token), None).await;
+    assert_eq!(answered.status, 200, "{}", answered.body);
+    let api = answered.json();
+    assert_eq!(api["since"], "7d");
+    assert_eq!(api["plan"], 12);
+    assert_eq!(api["runs"].as_array().map(Vec::len), Some(1));
+    let run = &api["runs"][0];
+    assert_eq!(run["run"], "20261210-090000-000aa");
+    assert_eq!(
+        run["time_by_part"],
+        json!([
+            { "part": "model", "check": null, "ms": 50 * minute },
+            { "part": "slot", "check": null, "ms": 20 * minute },
+            { "part": "checks", "check": "test", "ms": 10 * minute },
+        ])
+    );
+    let premium = json!([{ "step": "build", "premium_requests": 15.0 }]);
+    assert_eq!(run["premium_requests_by_step"], premium);
+    let totals = json!({
+        "wall_ms": 80 * minute, "tasks": 1, "done": 1, "cancelled": 0, "attempts": 0,
+        "rounds": 0, "moves": 0, "refusals": 0, "premium_requests": 15.0,
+        "input_tokens": null, "output_tokens": null, "cost_usd": null,
+    });
+    assert_eq!(run["totals"], totals);
+    let bottlenecks = json!([{
+        "flag": "many_cancellations", "cancellations": 3, "by_timeout": 0, "by_pause": 3,
+        "steps": ["build"], "at_least": 3,
+        "says": "Its steps' tasks were cancelled 3 times, 0 by their timeout and 3 by a pause \
+                 (build 3): at least 3.",
+        "fix": "Hold step build before it starts, with a sign-off (`approve`) or a `wait:` \
+                line, rather than pausing it while it runs: each pause cancels its task.",
+    }]);
+    assert_eq!(run["bottlenecks"], bottlenecks);
+    let members = json!([{
+        "member": "w1", "tasks": 1, "done": 1, "cancelled": 0, "premium_requests": 15.0,
+        "model_ms": 50 * minute, "checks_ms": 10 * minute,
+    }]);
+    assert_eq!(api["members"], members);
+    assert_eq!(api["days"].as_array().map(Vec::len), Some(1));
+    assert_eq!(api["days"][0]["tasks"], 1);
+    assert_eq!(api["without_ledger"], 1);
+    let skipped = json!([{
+        "run": "20261210-110000-000cc",
+        "why": "its ledger isn't valid JSON (line 1, column 3)",
+    }]);
+    assert_eq!(api["skipped"], skipped);
+
+    // The command line prints the same, as JSON, and in words.
+    let cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(["runs", "stats"])
+            .args(args)
+            .args(["--profile", "boss"])
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = cli(&["--since", "7d", "--plan", "12", "--json"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let mut printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // But for the moment each looked back from.
+    let asked = api["since_unix_ms"].as_u64().unwrap();
+    let looked = printed["since_unix_ms"].as_u64().unwrap();
+    assert!(looked.abs_diff(asked) < 600_000, "{asked} {looked}");
+    printed["since_unix_ms"] = api["since_unix_ms"].clone();
+    assert_eq!(printed, api);
+    let out = cli(&["--plan", "12"]);
+    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let head = "Plan 12's runs, from their ledgers: 1 run\n";
+    assert!(text.starts_with(head), "{text}");
+    let flagged = format!(
+        "\n  Bottlenecks: 1\n    - {}\n      Fix: {}\n",
+        bottlenecks[0]["says"].as_str().unwrap(),
+        bottlenecks[0]["fix"].as_str().unwrap()
+    );
+    assert!(text.contains(&flagged), "{text}");
+    let out = cli(&["--since", "7"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("a duration is a number and a unit"),
+        "{said}"
+    );
+
+    // A filter that isn't one is refused, in the API's words.
+    for (query, ends) in [
+        ("plan=abc", r#"a number like 12, not "abc""#),
+        ("plan=..%2F12", r#"a number like 12, not "../12""#),
+        ("since=7", r#"like 7d, not "7""#),
+    ] {
+        let path = format!("/api/runs/stats?{query}");
+        let refused = request(port, "GET", &path, &host, Some(&token), None).await;
+        assert_eq!(refused.status, 400, "{query}: {}", refused.body);
+        let body = refused.json();
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.ends_with(ends), "{query}: {error}");
+    }
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_now() {
     use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};

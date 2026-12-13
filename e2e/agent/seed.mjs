@@ -4,7 +4,8 @@
 // conversations, one of them archived, and the stand-in's topic, mention names and places. The
 // stand-in peers (peers.json) bring the machine readings, the folders with checks, the offline
 // peer and the Microsoft 365 digital workers; the fake GitHub (gh.cjs) brings the board's items;
-// the Inbox's requests and acme/app's Inbox settings are files start.mjs writes (inboxFiles).
+// the Inbox's requests and acme/app's Inbox settings are files start.mjs writes (inboxFiles), and
+// so are earlier plan runs' ledgers, which Run performance reads (runLedgers).
 
 /** A plan whose steps run on the stand-ins: one done, some running or queued, some waiting,
  * and a sign-off. Its names have hyphens, and each step gets an issue on the board: a
@@ -210,6 +211,133 @@ export function inboxFiles(now) {
   };
 }
 
+/** The ledgers of two earlier plan runs (#2267), which start.mjs writes into the profile's runs
+ * folder before the agent starts, for Run performance (e2e/ux/run-stats.mjs), and a third file
+ * that isn't one. `flagged`, plan 612's run five hours ago, held up three ways: its model ran
+ * into the hour's cap on wire-passkey-sign-in, its steps waited 40 minutes for slots (25 on
+ * builder-two), and its release notes, documentation only, ran on its most expensive model.
+ * `older`, plan 609's run three days ago, whose tasks reported no premium requests and one of
+ * which its timeout cancelled. `broken`, a ledger that isn't JSON. Each id is one the boss could
+ * have made when its run started (src/runs.rs, new_run_id). `now` is in ms. Returns { runs:
+ * { flagged, older, broken }, files: [[id, its metrics.json]] }. */
+export function runLedgers(now) {
+  const MIN = 60000;
+  const runId = (ms, tail) => {
+    const iso = new Date(ms).toISOString();
+    return `${iso.slice(0, 10).replaceAll("-", "")}-${iso.slice(11, 19).replaceAll(":", "")}-000${tail}`;
+  };
+  // Where a step's or task's time went: its parts, then its checks by name, in minutes.
+  const split = (parts, checks = {}) => {
+    const out = { wall_ms: 0 };
+    for (const [part, minutes] of Object.entries(parts)) {
+      out[`${part}_ms`] = minutes * MIN;
+      out.wall_ms += minutes * MIN;
+    }
+    const named = Object.entries(checks);
+    if (named.length) {
+      out.checks = Object.fromEntries(named.map(([name, minutes]) => [name, minutes * MIN]));
+      out.checks_ms = named.reduce((sum, [, minutes]) => sum + minutes * MIN, 0);
+      out.wall_ms += out.checks_ms;
+    }
+    return out;
+  };
+  const check = (name, minutes) => ({ name, millis: minutes * MIN, passed: true });
+  const ledger = (run, plan, started, finished, steps, more = {}) => ({
+    version: 1, run, plan, ...more, started_unix_ms: started, updated_unix_ms: finished, finished_unix_ms: finished, steps,
+  });
+
+  const flaggedAt = now - 5 * 60 * MIN;
+  const flagged = runId(flaggedAt, "e1");
+  const at = (minutes) => flaggedAt + minutes * MIN;
+  const task = (n, member, model, from, to, more) => ({
+    run: flagged, task: n, member, model, placed_unix_ms: at(from), ended_unix_ms: at(to), end: "finished", ...more,
+  });
+  const flaggedSteps = {
+    "draft-login-form": {
+      kind: "model", ended: "done", time: { [flagged]: split({ slot: 4, model: 22 }, { test: 6 }) },
+      executions: [task(41, "builder-one", "claude-sonnet-5.5", 0, 32, {
+        split: split({ slot: 4, model: 22 }, { test: 6 }),
+        attempts: [{ n: 1, end: "finished", split: split({ model: 22 }, { test: 6 }), checks: [check("test", 6)] }],
+        usage: { input_tokens: 182000, output_tokens: 9400, premium_requests: 4 },
+      })],
+    },
+    "wire-passkey-sign-in": {
+      kind: "model", ended: "done", time: { [flagged]: split({ model: 106 }, { test: 8, lint: 4 }) },
+      executions: [task(42, "builder-one", "claude-opus-5.5", 32, 150, {
+        split: split({ model: 106 }, { test: 8, lint: 4 }),
+        attempts: [
+          { n: 1, end: "model_timed_out", split: split({ model: 60 }) },
+          { n: 2, end: "finished", split: split({ model: 46 }, { test: 8, lint: 4 }), checks: [check("test", 8), check("lint", 4)] },
+        ],
+        usage: { input_tokens: 640000, output_tokens: 41000, premium_requests: 24 },
+      })],
+    },
+    "add-session-store": {
+      // 11 minutes at the boss for a member with a free slot, then 25 in builder-two's queue.
+      kind: "model", ended: "done", time: { [flagged]: split({ slot: 36, model: 18 }, { build: 5 }) },
+      executions: [task(43, "builder-two", "claude-sonnet-5.5", 11, 59, {
+        split: split({ slot: 25, model: 18 }, { build: 5 }),
+        attempts: [{ n: 1, end: "finished", split: split({ model: 18 }, { build: 5 }), checks: [check("build", 5)] }],
+        usage: { input_tokens: 150000, output_tokens: 12000, premium_requests: 6 },
+      })],
+    },
+    "write-release-notes": {
+      kind: "model", ended: "done", time: { [flagged]: split({ model: 14 }) },
+      executions: [task(44, "review-bot-3", "claude-opus-5.5", 150, 164, {
+        split: split({ model: 14 }), files_changed: 2, docs_only: true, committed: true,
+        attempts: [{ n: 1, end: "finished", split: split({ model: 14 }), files_changed: 2, docs_only: true }],
+        usage: { input_tokens: 90000, output_tokens: 7000, premium_requests: 10 },
+      })],
+    },
+    "owner-sign-off-before-release": { kind: "sign_off", ended: "done", time: { [flagged]: split({ plan_waits: 26 }) } },
+    "ship-passkey-sign-in": {
+      kind: "pull_request", ended: "done", time: { [flagged]: split({ model: 7, ci: 41, other: 2 }, { lint: 2 }) },
+      executions: [task(45, "builder-two", "claude-sonnet-5.5", 190, 242, {
+        split: split({ model: 7, ci: 41, other: 2 }, { lint: 2 }), pull_request: true, committed: true,
+        rounds: [{
+          n: 1, kind: "ci", failing_checks: ["lint"], pushed: true, started_unix_ms: at(200), ended_unix_ms: at(209),
+          split: split({ model: 7 }, { lint: 2 }),
+          attempts: [{ n: 1, end: "finished", split: split({ model: 7 }, { lint: 2 }), checks: [check("lint", 2)] }],
+        }],
+        usage: { input_tokens: 80000, output_tokens: 5000, premium_requests: 3 },
+      })],
+    },
+  };
+
+  const olderAt = now - 74 * 60 * MIN;
+  const older = runId(olderAt, "e2");
+  const was = (minutes) => olderAt + minutes * MIN;
+  const olderSteps = {
+    "fix-readme-provider-table": {
+      kind: "model", ended: "done", time: { [older]: split({ model: 12 }, { test: 3 }) },
+      executions: [{
+        run: older, task: 31, member: "review-bot-3", model: "claude-sonnet-5.5", placed_unix_ms: was(0), ended_unix_ms: was(15),
+        end: "finished", split: split({ model: 12 }, { test: 3 }),
+        attempts: [{ n: 1, end: "finished", split: split({ model: 12 }, { test: 3 }), checks: [check("test", 3)] }],
+      }],
+    },
+    "check-links-in-docs": {
+      kind: "model", ended: "cancelled", time: { [older]: split({ model: 30 }) },
+      executions: [{
+        run: older, task: 32, member: "builder-one", model: "claude-sonnet-5.5", placed_unix_ms: was(0), ended_unix_ms: was(30),
+        end: "timed_out", split: split({ model: 30 }),
+      }],
+      events: [{ run: older, at_unix_ms: was(30), kind: "cancelled", member: "builder-one", reason: "timeout" }],
+    },
+    "review-readme-fix": { kind: "sign_off", ended: "done", time: { [older]: split({ plan_waits: 40 }) } },
+  };
+
+  const broken = runId(now - 50 * 60 * MIN, "e3");
+  return {
+    runs: { flagged, older, broken },
+    files: [
+      [flagged, JSON.stringify(ledger(flagged, 612, at(0), at(245), flaggedSteps, { issue: "acme/app#101" }), null, 2)],
+      [older, JSON.stringify(ledger(older, 609, was(0), was(70), olderSteps), null, 2)],
+      [broken, "{ not a ledger"],
+    ],
+  };
+}
+
 /** Fills the running agent with the content its screens show. What a screen can do without
  * (a step's issue link, the lead's first turn) is waited for a while and said in the agent's
  * log when it doesn't come; `verify` (start.mjs --check) insists on all of it. */
@@ -317,5 +445,11 @@ export async function verify(agent) {
     "review's run: a practice draft, a sign-off and a change it can undo");
   const follows = await call(agent, "GET", "/api/inbox/follows");
   need(follows.follows.length === 1 && follows.follows[0].status === "following", "review's follow of issue #101");
+  const stats = await call(agent, "GET", "/api/runs/stats");
+  const run = (id) => stats.runs.find((r) => r.run === id);
+  need(run(agent.runs.flagged)?.bottlenecks.map((f) => f.flag).join(", ") === "model_time_cap, slot_waits, docs_on_costly_model",
+    "plan 612's earlier run, its ledger's three bottlenecks flagged");
+  need(run(agent.runs.older)?.totals.premium_requests === null, "plan 609's earlier run, its tasks reporting no premium requests");
+  need(stats.skipped.some((s) => s.run === agent.runs.broken), "a ledger that isn't one, skipped");
   return lines;
 }

@@ -581,6 +581,7 @@ function init() {
   $("#plans-btn").addEventListener("click", (e) => openPlansDialog(e.currentTarget));
   $("#plans-close").addEventListener("click", () => $("#plans-dialog").close());
   $("#plans-dialog").addEventListener("close", closedPlansDialog);
+  wireRunStats();
   $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
   $("#pull-form").addEventListener("submit", submitPull);
   $("#squad-cancel").addEventListener("click", () => $("#squad-dialog").close());
@@ -704,7 +705,7 @@ function init() {
     $("#plan-editor").close();
     openScheduleDialog();
   });
-  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#playbook-dialog",
+  for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#run-stats-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",

@@ -1064,9 +1064,11 @@ async fn run_check_command(
             if let (Some(pid), Some(id)) = (&options.pid, child.id()) {
                 pid.store(id, std::sync::atomic::Ordering::SeqCst);
             }
-            let meter = crate::check_cost::Meter::start(&child);
             // Kills the tree unless the check finishes (timeout or cancellation).
-            let mut guard = TreeGuard(child.id());
+            let mut guard = TreeGuard {
+                pid: child.id(),
+                meter: crate::check_cost::Meter::start(&child),
+            };
             let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
             let work = async {
                 let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1085,15 +1087,16 @@ async fn run_check_command(
             };
             match tokio::time::timeout(timeout, work).await {
                 Ok((out, err, Ok(status))) => {
-                    guard.0 = None;
-                    cost = meter.and_then(crate::check_cost::Meter::finish);
+                    guard.pid = None;
+                    cost = guard.cost();
                     let mut text = String::from_utf8_lossy(&out).into_owned();
                     text += &String::from_utf8_lossy(&err);
                     (status.code(), text)
                 }
                 Ok((_, _, Err(e))) => (None, format!("the check failed to run: {e}")),
                 Err(_) => {
-                    cost = meter.and_then(crate::check_cost::Meter::finish);
+                    guard.end();
+                    cost = guard.cost();
                     (None, format!("timed out after {}s", timeout.as_secs()))
                 }
             }
@@ -1189,14 +1192,38 @@ fn first_error_line(output: &str) -> String {
     crate::runs::one_line(line).chars().take(500).collect()
 }
 
-/// Kills a check's process and everything it started, when dropped while armed.
-struct TreeGuard(Option<u32>);
+/// Kills a check's process and everything it started, when ended or dropped while armed.
+struct TreeGuard {
+    /// The check's process, until it finishes.
+    pid: Option<u32>,
+    /// What measures the check's processes: on Windows, the job object holding them all.
+    meter: Option<crate::check_cost::Meter>,
+}
+
+impl TreeGuard {
+    /// Kills the check's process tree unless the check finished. On Windows it then ends the
+    /// processes left in the check's job: `taskkill /T` walks the tree as it is when it looks,
+    /// so it misses one whose parent already ended, or that the check's shell started just
+    /// after, which would run on and keep the check's output pipes open.
+    fn end(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            end_processes(&[pid], true);
+            #[cfg(windows)]
+            if let Some(meter) = &self.meter {
+                meter.end_processes();
+            }
+        }
+    }
+
+    /// What the check's processes used, where the platform can measure it.
+    fn cost(&mut self) -> Option<CheckCost> {
+        self.meter.take().and_then(crate::check_cost::Meter::finish)
+    }
+}
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            end_processes(&[pid], true);
-        }
+        self.end();
     }
 }
 
@@ -1978,5 +2005,42 @@ mod tests {
         );
         let _ = bystander.kill();
         let _ = bystander.wait();
+    }
+
+    /// On Windows a cancelled check's job ends every process it started, even one whose
+    /// parent already ended, which a walk of its process tree (`taskkill /T`) can't reach:
+    /// left running, it would keep the check's output pipes open, and the runtime reading them
+    /// couldn't shut down until it ended.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cancelled_check_ends_even_a_process_whose_parent_already_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, held) = (dir.path().join("started.txt"), dir.path().join("held.txt"));
+        // The inner shell starts a ping in the background, holding held.txt open, and ends.
+        let slow = "cmd /D /C start /b ping -n 60 127.0.0.1 >held.txt \
+            & echo started>started.txt & ping -n 60 127.0.0.1 >NUL";
+        let check = run_check("slow", slow, dir.path(), Duration::from_secs(120));
+        let marker = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // The check is cancelled (dropped) once its background ping has started.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                r = check => panic!("the slow check ended: {r:?}"),
+                () = marker => {}
+            }
+        })
+        .await
+        .expect("the slow check starts its background ping");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = std::fs::remove_file(&held) {
+            assert!(
+                Instant::now() < deadline,
+                "the check's background ping still holds held.txt: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

@@ -1,7 +1,8 @@
 //! What a check's processes use, where the platform can measure it (issue #1112): on
-//! Windows a job object holds them and keeps their peak memory and processor time; on Linux
-//! the check's process group is read from `/proc` every half second. Elsewhere nothing is
-//! measured and the check's evidence leaves its cost out.
+//! Windows a job object holds them and keeps their peak memory and processor time (and ends
+//! them all when the check is cancelled or times out); on Linux the check's process group is
+//! read from `/proc` every half second. Elsewhere nothing is measured and the check's evidence
+//! leaves its cost out.
 
 use tokio::process::Child;
 
@@ -40,6 +41,7 @@ mod windows {
     unsafe extern "system" {
         fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
         fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
         fn QueryInformationJobObject(
             job: RawHandle,
             class: i32,
@@ -92,7 +94,7 @@ mod windows {
     }
 
     /// A job object holding the check's processes, and those they start. It sets no
-    /// limits: closing it leaves them running.
+    /// limits: closing it leaves them running, and [`Meter::end_processes`] ends them.
     pub(crate) struct Meter(OwnedHandle);
 
     impl Meter {
@@ -108,6 +110,17 @@ mod windows {
             // SAFETY: Both handles are valid for the call.
             let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) };
             (assigned != 0).then_some(Self(job))
+        }
+
+        /// Ends every process in the job: the check's and all they started, even one whose
+        /// parent already ended or that was started after a walk of the check's process tree
+        /// (`taskkill /T`) looked, which would run on and keep the check's output pipes open.
+        /// The job still says what they used.
+        pub(crate) fn end_processes(&self) {
+            // SAFETY: The job handle is valid while `self` lives.
+            unsafe {
+                TerminateJobObject(self.0.as_raw_handle(), 1);
+            }
         }
 
         pub(crate) fn finish(self) -> Option<CheckCost> {

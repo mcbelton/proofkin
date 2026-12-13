@@ -38,7 +38,7 @@ use permissions::{
 /// The longest one Copilot model run may take, in awake time, not counting the time its
 /// model waits for its own checks ([`CheckCalls`]). A task with attempts left goes on in
 /// another attempt; a step's `timeout=` stops it sooner.
-const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+pub(crate) const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// The SDK's own limit on a run, which counts the time the machine sleeps: long enough that
 /// [`TASK_TIMEOUT`], which doesn't, is what stops a run.

@@ -1729,9 +1729,18 @@ impl ReadyResume {
             pauses: self.pauses.clone(),
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.ready),
+            // It goes on from the ledger of the run it resumes (#2267).
+            ledger: crate::run_ledger::Ledger::open(
+                &self.profile.runs_dir(),
+                &run_id,
+                Some(&resumed.earlier.id),
+            ),
             owner_profile: Some(self.profile.clone()),
             ..RunContext::default()
         };
+        if let Some(t) = &tracking {
+            ctx.ledger.tracked(&t.tracked);
+        }
         // The reused steps' issues ended with the run they ran in, unless a sign-off has one
         // done again.
         let mut ended_before: BTreeSet<String> = resumed.reused.iter().cloned().collect();
@@ -1771,6 +1780,7 @@ impl ReadyResume {
         if let Err(e) = run.save(&self.profile.runs_dir()) {
             eprintln!("could not save the run: {e:#}");
         }
+        ctx.ledger.finish(&run);
         plan::save_knowledge(
             &self.kb,
             &knowledge_plan(

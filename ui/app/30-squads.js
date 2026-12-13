@@ -871,3 +871,419 @@ async function loadRuns() {
   }
 }
 
+// ---------- run performance ----------
+// The Performance view (#2267): where the plan runs' time and premium requests went, from the
+// ledger the boss keeps of each run as it goes, as GET /api/runs/stats answers it (what
+// `proofkin runs stats --json` prints). Each run: its time by what it went to and its premium
+// requests by step, largest first, its totals, and its bottleneck flags, each with its evidence
+// and the plan change it suggests. Then the tasks per day and per member. Its filters are the
+// command's --since and --plan; the page infers none of it. The filter the shown answer is of
+// (`filter`), the tab open, the answer shown, the request whose answer it shows (a later one,
+// or closing the dialog, leaves an earlier's unshown), and the button that opened the dialog.
+const runStats = { filter: { since: "", plan: "" }, tab: "runs", shown: null, request: 0, opener: null };
+const RUN_STATS_TABS = ["runs", "days", "members"];
+/** What a part of a run's time went to, in the command's words (src/run_stats.rs). */
+const RUN_STATS_PARTS = {
+  plan_waits: "Plan's waits", slot: "Slot and hourly-limit waits", member: "Member waits", model: "Model",
+  checks: "Checks", ci: "CI", other: "Other",
+};
+/** Each bottleneck flag, by its kind (src/run_bottlenecks.rs), in a few words. */
+const RUN_STATS_FLAGS = {
+  placed_often: "Placed over and over", many_cancellations: "Many cancellations", model_time_cap: "Model time cap",
+  suite_in_round: "Test suite in a round", member_wait: "Waited for its member", slot_waits: "Long waits for slots",
+  slow_check: "Slow check", docs_on_costly_model: "Docs on a costly model",
+};
+
+/** Opens Run performance from `opener` (focus goes back to it as it closes), with the filter
+ * its shown answer is of, and asks for that answer again. */
+async function openRunStats(opener) {
+  runStats.opener = opener ?? null;
+  $("#run-stats-since").value = runStats.filter.since;
+  $("#run-stats-plan").value = runStats.filter.plan;
+  selectRunStatsTab(runStats.tab);
+  const dialog = $("#run-stats-dialog");
+  if (!dialog.open) dialog.showModal();
+  $("#run-stats-since").focus();
+  await loadRunStats(runStats.filter);
+}
+
+/** Asks for the stats of `filter` ({ since, plan }, as typed). Meanwhile the answer shown stays,
+ * and Show runs says it is showing; the answer takes its place. A filter the agent refuses is
+ * said under the form in its words, the field it is about marked and focused, what was typed
+ * kept. */
+async function loadRunStats(filter) {
+  const ask = ++runStats.request;
+  const query = new URLSearchParams();
+  if (filter.since) query.set("since", filter.since);
+  if (filter.plan) query.set("plan", filter.plan);
+  const path = `/api/runs/stats${query.toString() ? `?${query}` : ""}`;
+  const error = $("#run-stats-error");
+  error.textContent = "";
+  for (const id of ["#run-stats-since", "#run-stats-plan"]) $(id).removeAttribute("aria-invalid");
+  runStatsBusy(true);
+  if (!runStats.shown) $("#run-stats-said").textContent = "Reading the runs' ledgers…";
+  let stats;
+  try {
+    stats = await api(path);
+  } catch (err) {
+    if (ask !== runStats.request) return;
+    runStatsBusy(false);
+    if (!runStats.shown) $("#run-stats-said").textContent = "";
+    showRequestError(error, err);
+    const wrong = err.status === 400 ? runStatsWrongField(filter) : null;
+    if (wrong) {
+      $(wrong).setAttribute("aria-invalid", "true");
+      $(wrong).focus();
+    }
+    return;
+  }
+  if (ask !== runStats.request) return;
+  runStatsBusy(false);
+  runStats.filter = filter;
+  runStats.shown = stats;
+  renderRunStats(stats);
+}
+
+/** Show runs and the tabs' panels while a request for the stats runs (`busy`), and after. */
+function runStatsBusy(busy) {
+  const button = $("#run-stats-submit");
+  button.disabled = busy;
+  button.textContent = busy ? "Showing…" : "Show runs";
+  for (const tab of RUN_STATS_TABS) {
+    const panel = $(`#run-stats-panel-${tab}`);
+    if (busy) panel.setAttribute("aria-busy", "true");
+    else panel.removeAttribute("aria-busy");
+  }
+}
+
+/** The field of `filter` the agent refused, read as it reads them (src/run_stats.rs,
+ * Filter::of_query): `since` first, a whole number and m, h or d, more than no time and no more
+ * ms than a u64 holds; then `plan`, a plan's ID, a u64. Null when both read well. */
+function runStatsWrongField(filter) {
+  const limit = 2n ** 64n;
+  const since = /^(\d+)([mhd])$/.exec(filter.since);
+  const ms = since ? BigInt(since[1]) * { m: 60_000n, h: 3_600_000n, d: 86_400_000n }[since[2]] : 0n;
+  if (filter.since && !(ms > 0n && ms < limit)) return "#run-stats-since";
+  const plan = /^\+?(\d+)$/.exec(filter.plan);
+  if (filter.plan && !(plan && BigInt(plan[1]) < limit)) return "#run-stats-plan";
+  return null;
+}
+
+/** Shows `stats`: what they are of, in the status line; each run on the Runs tab, and the tasks
+ * per day and per member on theirs; or, while no run has a ledger, what fills the view. */
+function renderRunStats(stats) {
+  const runs = stats.runs ?? [];
+  $("#run-stats-said").textContent = runStatsSaid(stats);
+  const empty = !runs.length;
+  $("#run-stats-tabs").hidden = empty;
+  $("#run-stats-empty").hidden = !empty;
+  const skipped = runStatsSkipped(stats.skipped ?? []);
+  if (empty) {
+    for (const tab of RUN_STATS_TABS) $(`#run-stats-panel-${tab}`).replaceChildren();
+    $("#run-stats-empty").replaceChildren(runStatsEmpty(stats), ...(skipped ? [skipped] : []));
+  } else {
+    $("#run-stats-empty").replaceChildren();
+    $("#run-stats-panel-runs").replaceChildren(
+      el("ol", { class: "run-stats-runs", "aria-label": "Runs, newest first" }, ...runs.map(runStatsRunNode)),
+      ...(skipped ? [skipped] : []));
+    $("#run-stats-panel-days").replaceChildren(runStatsCounts(stats.days ?? [], {
+      caption: "Each day (UTC), newest first: the tasks these runs placed that day",
+      head: "Day", name: (row) => runStatsDay(row.day),
+    }));
+    $("#run-stats-panel-members").replaceChildren(runStatsCounts(stats.members ?? [], {
+      caption: "Each member, the one with the most tasks first: the tasks these runs placed on it",
+      head: "Member", name: (row) => peerNameNode(row.member, { class: "whole-word" }),
+    }));
+  }
+  selectRunStatsTab(runStats.tab);
+}
+
+/** What `stats` are of, as the command says it: whose runs, since when, how many, and the runs
+ * left out. */
+function runStatsSaid(stats) {
+  const which = stats.plan != null ? `Plan ${stats.plan}'s runs` : "Plan runs";
+  const since = stats.since && stats.since_unix_ms != null ? ` in the last ${stats.since} (since ${stamp(stats.since_unix_ms)})` : "";
+  let said = `${which}${since}, from their ledgers: ${nOf((stats.runs ?? []).length, "run")}.`;
+  if (stats.without_ledger) {
+    said += ` Left out: ${nOf(stats.without_ledger, "run")} without a ledger, from before ledgers were kept or not plan runs.`;
+  }
+  if (stats.skipped?.length) said += ` Skipped: ${nOf(stats.skipped.length, "ledger")} that can't be read.`;
+  return said;
+}
+
+/** What the view says while no run of `stats` has a ledger: without filters, what fills it;
+ * with them, a button that shows every run. */
+function runStatsEmpty(stats) {
+  if (stats.since || stats.plan != null) {
+    return el("p", { class: "empty" }, "No run with a ledger matches these filters. ",
+      el("button", { type: "button", class: "btn small", id: "run-stats-every", onclick: showEveryRunStats }, "Show every run"));
+  }
+  return el("p", { class: "empty" }, "No run has a ledger yet. Run a ", el("strong", { text: "Plan" }),
+    ": the boss keeps a ledger of each plan run as it goes, and where its time and premium requests went shows here.");
+}
+
+/** Empties the filters and asks for every run's stats. */
+async function showEveryRunStats() {
+  $("#run-stats-since").value = "";
+  $("#run-stats-plan").value = "";
+  $("#run-stats-since").focus();
+  await loadRunStats({ since: "", plan: "" });
+}
+
+/** The ledgers the stats skipped, each with why (never what it says), or null. */
+function runStatsSkipped(skipped) {
+  if (!skipped.length) return null;
+  return el("div", { class: "run-stats-skipped" },
+    el("h3", { text: `Ledgers skipped: ${skipped.length}` }),
+    el("ul", {}, ...skipped.map((s) => el("li", {}, "Run ", el("span", { class: "mono whole-word", text: s.run }), ...wholeWords(`: ${s.why}`)))));
+}
+
+/** Whether run `id` is a saved evidence run the page lists, which opens in the page. */
+function runStatsSaved(id) {
+  return (state.runs ?? []).some((r) => r.id === id && typeof r.started_unix === "number");
+}
+
+/** Run `run` of the stats, the `i`th: its plan and id, with its evidence run to open when it is
+ * saved; what it was about, its issue, the run it resumes and when it started and finished; its
+ * totals; where its time and premium requests went; and its bottleneck flags. */
+function runStatsRunNode(run, i) {
+  const id = `run-stats-run-${i}`;
+  const saved = runStatsSaved(run.run);
+  const title = saved ? state.runs.find((r) => r.id === run.run)?.title : null;
+  const runId = (text) => el("span", { class: "mono whole-word", text });
+  const meta = [];
+  if (run.issue) meta.push(...wholeWords(run.issue), " · ");
+  if (run.resumes) {
+    meta.push("Resumes run ", runStatsSaved(run.resumes) && typeof resumeRunLink === "function" ? resumeRunLink(run.resumes) : runId(run.resumes), " · ");
+  }
+  meta.push(`Started ${stamp(run.started_unix_ms)} · `, run.finished_unix_ms != null
+    ? `finished ${stamp(run.finished_unix_ms)}`
+    : `not finished, its ledger last written ${stamp(run.updated_unix_ms)}`);
+  return el("li", { class: "run-stats-run", "data-run": run.run },
+    el("div", { class: "run-stats-run-head" },
+      el("h3", { id: `${id}-h` }, ...(run.plan != null ? [`Plan ${run.plan} · run `] : ["Run "]), runId(run.run)),
+      saved ? el("button", {
+        type: "button", class: "btn small", "aria-label": `Open evidence run ${run.run}`, onclick: () => openRun(run.run),
+      }, "Open evidence run") : null),
+    title ? el("p", { class: "small" }, ...wholeWords(title)) : null,
+    el("p", { class: "task-meta" }, ...meta),
+    el("p", { class: "small run-stats-totals" }, runStatsTotals(run.totals ?? {})),
+    el("div", { class: "run-stats-split" }, runStatsTime(run), runStatsPremium(run)),
+    runStatsFlags(run.bottlenecks ?? []));
+}
+
+/** A run's totals in words, as the command says them: its tasks, those done and cancelled, its
+ * attempts, rounds, moves and refusals, and the tokens and cost its tasks reported. */
+function runStatsTotals(t) {
+  const parts = [`${nOf(t.tasks ?? 0, "task")}: ${t.done ?? 0} done, ${t.cancelled ?? 0} cancelled`,
+    nOf(t.attempts ?? 0, "attempt"), nOf(t.rounds ?? 0, "round"), nOf(t.moves ?? 0, "move"), nOf(t.refusals ?? 0, "refusal")];
+  const tokens = (n) => (n == null ? "not reported" : n.toLocaleString());
+  if (t.input_tokens != null || t.output_tokens != null) parts.push(`tokens: ${tokens(t.input_tokens)} in, ${tokens(t.output_tokens)} out`);
+  if (t.cost_usd != null) parts.push(`cost: $${t.cost_usd.toFixed(2)}`);
+  return parts.join(" · ");
+}
+
+/** Where run `run`'s time went, largest first, each part with its share of the whole: its steps'
+ * wall time added up (steps that ran at once each count). */
+function runStatsTime(run) {
+  const wall = run.totals?.wall_ms ?? 0;
+  const parts = run.time_by_part ?? [];
+  if (!parts.length) return el("p", { class: "muted small", text: "Time: none recorded yet." });
+  return el("table", { class: "run-stats-table" },
+    el("caption", { text: `Time: ${spanText(wall)} in all, its steps' times added up` }),
+    el("thead", {}, el("tr", {},
+      el("th", { scope: "col", text: "Went to" }), el("th", { scope: "col", class: "num", text: "Time" }),
+      el("th", { scope: "col", class: "num", text: "Share" }))),
+    el("tbody", {}, ...parts.map((part) => {
+      const share = wall ? Math.min(100, (part.ms * 100) / wall) : null;
+      const bar = share == null ? null : el("span", { class: "run-stats-bar", "aria-hidden": "true" }, el("span"));
+      if (bar) bar.firstElementChild.style.width = `${share}%`;
+      return el("tr", {},
+        el("th", { scope: "row" }, ...runStatsPart(part)),
+        el("td", { class: "num", text: spanText(part.ms) }),
+        el("td", { class: "num" }, bar, share == null ? "" : `${Math.round(share)}%`));
+    })));
+}
+
+/** What `part` of a run's time went to, as words: a check by its name. */
+function runStatsPart(part) {
+  if (part.part === "checks" && part.check) return ["Check ", el("span", { class: "mono whole-word", text: part.check })];
+  return wholeWords(RUN_STATS_PARTS[part.part] ?? runStatsWords(part.part));
+}
+
+/** Where run `run`'s premium requests went, the step whose tasks used the most first; or that
+ * none of its tasks reported any. */
+function runStatsPremium(run) {
+  const all = run.totals?.premium_requests;
+  if (all == null) return el("p", { class: "muted small", text: "Premium requests: none reported." });
+  return el("table", { class: "run-stats-table" },
+    el("caption", { text: `Premium requests: ${runStatsAmount(all)} in all` }),
+    el("thead", {}, el("tr", {},
+      el("th", { scope: "col", text: "Step" }), el("th", { scope: "col", class: "num", text: "Premium requests" }))),
+    el("tbody", {}, ...(run.premium_requests_by_step ?? []).map((s) => el("tr", {},
+      el("th", { scope: "row" }, ...wholeWords(s.step)),
+      el("td", { class: "num", text: runStatsAmount(s.premium_requests) })))));
+}
+
+/** A run's bottleneck flags `flags`, in their order: each what it found, its evidence and the
+ * plan change it suggests. */
+function runStatsFlags(flags) {
+  if (!flags.length) return el("p", { class: "muted small", text: "No bottleneck flagged." });
+  return el("div", { class: "run-stats-flags" },
+    el("h4", { text: `Bottlenecks: ${flags.length}` }),
+    el("ul", { class: "run-stats-flag-list" }, ...flags.map((flag) => el("li", { class: "run-stats-flag", "data-flag": flag.flag },
+      el("span", { class: "badge warn", text: RUN_STATS_FLAGS[flag.flag] ?? runStatsWords(flag.flag) }),
+      el("p", {}, ...wholeWords(flag.says)),
+      el("dl", { class: "run-stats-facts" },
+        ...Object.entries(flag).filter(([key]) => !["flag", "says", "fix"].includes(key)).map(([key, value]) => {
+          const [what, said] = runStatsFact(key, value);
+          return el("div", {}, el("dt", { text: what }), el("dd", {}, ...said));
+        })),
+      el("p", { class: "run-stats-fix" }, el("strong", { text: "Fix:" }), " ", ...runStatsCode(flag.fix))))));
+}
+
+/** Fact `key` of a bottleneck flag's evidence, its `value` as the API gives it, as [what it is,
+ * its value as the parts of a text]: the step, round, member, model, check or wait, its numbers,
+ * and the threshold they passed. */
+function runStatsFact(key, value) {
+  const peers = (names) => names.flatMap((name, i) => [i ? ", " : "", peerNameNode(name, { class: "whole-word" })]).filter((p) => p !== "");
+  const words = (text) => wholeWords(String(text));
+  const yes = (on) => [on ? "yes" : "no"];
+  switch (key) {
+    case "step": return ["Step", words(value)];
+    case "rounds": return ["Its pull request's rounds", yes(value)];
+    case "members": return ["Placed on, in order", peers(value ?? [])];
+    case "member": return ["Member", value == null ? ["none: it waited at the boss"] : [peerNameNode(value, { class: "whole-word" })]];
+    case "model": return ["Model", value == null ? ["not reported"] : words(value)];
+    case "steps": return ["Steps, the most first", words((value ?? []).join(", "))];
+    case "attempts": return ["Attempts used", [String(value)]];
+    case "capped": return ["Stopped by the cap", [`${(value ?? []).length === 1 ? "attempt" : "attempts"} ${(value ?? []).join(", ")}`]];
+    case "finished": case "passed": return [key === "passed" ? "Passed" : "Finished", yes(value)];
+    case "by_timeout": return ["By a timeout", [String(value)]];
+    case "by_pause": return ["By a pause", [String(value)]];
+    case "round": return ["Round", [value == null ? "none" : String(value)]];
+    case "round_kind": return ["Kind of round", [{ ci: "CI fix", conflict: "conflict", review: "review" }[value] ?? value ?? "not said"]];
+    case "check": return ["Check", words(value)];
+    case "runs": return ["Times it ran", [String(value)]];
+    case "ms": return ["Time", [spanText(value)]];
+    case "places": return ["Where", (value ?? []).flatMap((p, i) => [i ? ", " : "",
+      ...(p.member ? ["on ", peerNameNode(p.member, { class: "whole-word" })] : ["at the boss"]), ` (${spanText(p.ms)})`])
+      .filter((part) => part !== "")];
+    case "premium_requests": return ["Premium requests", [value == null ? "not reported" : runStatsAmount(value)]];
+    case "premium_per_attempt": return ["Premium requests per attempt", [runStatsAmount(value)]];
+    case "more_than": return ["Threshold", [`more than ${runStatsAmount(value)}`]];
+    case "window_ms": return ["Window", [spanText(value)]];
+    case "at_least": return ["Threshold", [`at least ${value}`]];
+    case "at_least_ms": return ["Threshold", [`at least ${spanText(value)}`]];
+    case "cap_ms": return ["Cap on one model run", [spanText(value)]];
+    case "grace_ms": return ["Grace", [spanText(value)]];
+    case "times": return ["Threshold", [`more than ${value} times its median`]];
+    case "margin_ms": return ["And over its median by", [`at least ${spanText(value)}`]];
+    case "needs_runs": return ["A median needs", [nOf(value, "earlier run")]];
+    default: break;
+  }
+  const what = runStatsWords(key.replace(/_ms$/, ""));
+  if (typeof value === "boolean") return [what, yes(value)];
+  if (value == null) return [what, ["none"]];
+  if (key.endsWith("_ms") && typeof value === "number") return [what, [spanText(value)]];
+  if (Array.isArray(value)) return [what, words(value.map((v) => (typeof v === "object" ? JSON.stringify(v) : v)).join(", "))];
+  return [what, words(typeof value === "object" ? JSON.stringify(value) : value)];
+}
+
+/** `name` (a flag's or a field's, in snake case) in words: "placed_often" is "Placed often". */
+function runStatsWords(name) {
+  const text = String(name ?? "").replaceAll("_", " ");
+  return text.charAt(0).toLocaleUpperCase() + text.slice(1);
+}
+
+/** `text` (a flag's fix) as parts: what is between backticks as code, each word with a hyphen
+ * whole. */
+function runStatsCode(text) {
+  return String(text ?? "").split("`").flatMap((part, i) => (i % 2 ? [el("code", {}, ...wholeWords(part))] : wholeWords(part)));
+}
+
+/** A number of premium requests: to the hundredth, without trailing zeros. */
+function runStatsAmount(n) {
+  return Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
+/** `ms` in hours, to the hundredth, as the command's tables say it. */
+function runStatsHours(ms) {
+  return (ms / 3_600_000).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/** Day `day` (UTC, as 2026-12-12) in words, in the browser's locale. */
+function runStatsDay(day) {
+  const at = Date.parse(`${day}T00:00:00Z`);
+  const text = Number.isNaN(at) ? day
+    : new Date(at).toLocaleDateString([], { timeZone: "UTC", weekday: "short", year: "numeric", month: "short", day: "numeric" });
+  return el("time", { datetime: day, text });
+}
+
+/** A table of `rows`' tasks, each named by `name(row)` in its first column headed `head`: those
+ * done and cancelled, their premium requests and their model's and checks' hours; or that the
+ * runs placed none in this time. */
+function runStatsCounts(rows, { caption, head, name }) {
+  if (!rows.length) return el("p", { class: "empty", text: "No task of these runs was placed in this time." });
+  const numbers = ["Tasks", "Done", "Cancelled", "Premium requests", "Model hours", "Check hours"];
+  return el("table", { class: "run-stats-table" }, el("caption", { text: caption }),
+    el("thead", {}, el("tr", {}, el("th", { scope: "col", text: head }),
+      ...numbers.map((text) => el("th", { scope: "col", class: "num", text })))),
+    el("tbody", {}, ...rows.map((row) => el("tr", {},
+      el("th", { scope: "row" }, name(row)),
+      ...[row.tasks, row.done, row.cancelled].map((n) => el("td", { class: "num", text: String(n ?? 0) })),
+      row.premium_requests == null
+        ? el("td", { class: "num muted", text: "not reported" })
+        : el("td", { class: "num", text: runStatsAmount(row.premium_requests) }),
+      el("td", { class: "num", text: runStatsHours(row.model_ms ?? 0) }),
+      el("td", { class: "num", text: runStatsHours(row.checks_ms ?? 0) })))));
+}
+
+/** Opens tab `name` of Run performance (Runs, Per day or Per member), and focuses it if `focus`. */
+function selectRunStatsTab(name, focus = false) {
+  runStats.tab = RUN_STATS_TABS.includes(name) ? name : "runs";
+  const shown = !$("#run-stats-tabs").hidden;
+  for (const tab of document.querySelectorAll("#run-stats-tabs [role=tab]")) {
+    const on = tab.dataset.tab === runStats.tab;
+    tab.setAttribute("aria-selected", String(on));
+    tab.tabIndex = on ? 0 : -1;
+    $(`#${tab.getAttribute("aria-controls")}`).hidden = !(on && shown);
+    if (on && focus) tab.focus();
+  }
+}
+
+/** Run performance's controls: Performance under Evidence runs opens it; its form asks for the
+ * runs its filters keep; its tabs open with a click, and the arrow keys, Home and End move
+ * between them; closing it drops an answer still to come, and focus goes back to its opener. */
+function wireRunStats() {
+  $("#runs-stats-btn").addEventListener("click", (e) => openRunStats(e.currentTarget));
+  $("#run-stats-close").addEventListener("click", () => $("#run-stats-dialog").close());
+  $("#run-stats-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    return loadRunStats({ since: $("#run-stats-since").value.trim(), plan: $("#run-stats-plan").value.trim() });
+  });
+  for (const id of ["#run-stats-since", "#run-stats-plan"]) {
+    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  }
+  const tablist = $("#run-stats-tabs");
+  tablist.addEventListener("click", (e) => {
+    const tab = e.target.closest("[role=tab]");
+    if (tab) selectRunStatsTab(tab.dataset.tab);
+  });
+  tablist.addEventListener("keydown", (e) => {
+    const tabs = [...tablist.querySelectorAll("[role=tab]")];
+    const i = tabs.findIndex((t) => t.dataset.tab === runStats.tab);
+    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    selectRunStatsTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
+  });
+  $("#run-stats-dialog").addEventListener("close", () => {
+    runStats.request += 1;
+    runStatsBusy(false);
+    const back = runStats.opener;
+    runStats.opener = null;
+    if (back?.isConnected && !back.hidden) back.focus();
+  });
+}
+

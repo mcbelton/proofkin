@@ -1,0 +1,41 @@
+{
+  "claims": [
+    {
+      "id": "RUN-STATS-1",
+      "area": "evidence",
+      "claim": "proofkin runs stats and GET /api/runs/stats say, from the boss's plan runs' ledgers (#2267), where each run's time went, largest first (the plan's waits, slot and hourly-limit waits, member waits, the model, each check by name, the pull request's CI and anything else), its premium requests by step, largest first, and its totals: its steps' wall time added up, its tasks, those done and cancelled, its attempts, rounds, moves and refusals, premium requests, tokens and cost. Per day (UTC) and per member they give the tasks, those done and cancelled, premium requests, model and check hours, counting each task once, in the run that placed it: a run that resumes another doesn't count that run's tasks again, and a sign-off isn't a task. The command prints them in words, newest run first.",
+      "tests": [
+        "lib::run_stats::each_runs_time_and_premium_requests_go_largest_first_and_tasks_count_once",
+        "ui::runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access"
+      ]
+    },
+    {
+      "id": "RUN-STATS-2",
+      "area": "evidence",
+      "claim": "--since (the API's since) takes a duration such as 7d and keeps the runs whose ledgers were written in that time, each with all its totals, counting per day and per member only their tasks placed in it; --plan N (plan=N) keeps plan N's runs (#2267). The runs without a ledger that the same filters keep are left out and counted. A since that isn't a whole number and a unit (m, h or d), or a plan that isn't a number, is refused, saying why: by the command line, and by the API with 400 and {\"error\": ...}.",
+      "tests": [
+        "lib::run_stats::since_and_plan_keep_their_runs_and_count_those_without_a_ledger",
+        "ui::runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access"
+      ]
+    },
+    {
+      "id": "RUN-STATS-3",
+      "area": "security",
+      "claim": "The run stats read only the ledgers in the boss's runs folder, each in a run's own folder by a run's name: never a folder or ledger a link leads to, nor a path a run id or a plan's ID names (#2267). A ledger that is malformed, larger than 16 MB, of more than 250,000 values, names another run or isn't a file is skipped with a note that says where it went wrong but never what it says, and the stats go on with the others without failing; one larger than 16 MB or of more than 250,000 values is never parsed, and with --since a ledger last written before that time isn't opened, but for the check medians of the bottleneck flags of a run they keep: one written in the 14 days before the earliest of those runs started, which is never noted as skipped.",
+      "tests": [
+        "lib::run_stats::a_malformed_or_very_large_ledger_is_skipped_with_a_note",
+        "lib::run_stats::a_runs_bottlenecks_show_in_its_stats_whatever_time_they_look_back_to",
+        "lib::run_ledger::a_ledger_of_too_many_small_values_is_never_read_so_it_cant_exhaust_the_boss",
+        "ui::runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access"
+      ]
+    },
+    {
+      "id": "RUN-STATS-4",
+      "area": "web UI",
+      "claim": "proofkin runs stats --json prints the same data as GET /api/runs/stats, with the same field names, every field always there (null for a figure no task reported) (#2267). The API has the access the Runs view's other data has: without the page's token it answers 401, as GET /api/runs does.",
+      "tests": [
+        "ui::runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access"
+      ]
+    }
+  ]
+}

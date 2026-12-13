@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CHECK-JOB-ENDS-PROCESSES",
+      "area": "evidence",
+      "claim": "On Windows a cancelled check has its process tree killed (taskkill /T) and then every process left in its job object ended: the job holds all the processes the check started, so this ends one whose parent already ended, or that the check's shell started just after taskkill walked the tree, which the walk misses. Left running, such a process would keep the check's output pipes open, and a cancelled run_check call's server couldn't end until it did.",
+      "tests": [
+        {"test": "lib::evidence::a_cancelled_check_ends_even_a_process_whose_parent_already_ended", "os": "windows"}
+      ]
+    }
+  ]
+}
