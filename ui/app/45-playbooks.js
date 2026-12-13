@@ -847,6 +847,7 @@ function openPlanEditor() {
   // A draft's questions are about the plan the editor held: another plan in the composer drops them.
   if (editor.value !== $("#composer-input").value) showPlanDraftQuestions([]);
   editor.value = $("#composer-input").value;
+  $("#plan-editor-error").textContent = "";
   planBuilder.reset();
   $("#plan-editor").showModal();
   planBuilder.setView(planBuilder.view());
@@ -857,6 +858,31 @@ function openPlanEditor() {
   editorTrack.sync();
   syncEditorModels();
   syncEditorKind();
+}
+
+/// Run plan in the plan editor: runs its plan whatever mode the message box is in (#2459:
+/// after a page reload it is in Chat, whose Send would leave the plan in the box). It puts the
+/// box in Plan, then sends it there. When the plan can't run now, the editor stays open and
+/// says why. A lead's plan opened from its approval card: running it approves the request.
+/// What sending it does, to wait for.
+function runPlanEditor() {
+  if (!planBuilder.ready() || !editorTrack.ready()) return null;
+  if (developState.editing) return developRunEdited();
+  const why = planEditorBlocked();
+  $("#plan-editor-error").textContent = why;
+  if (why) return null;
+  $("#composer-input").value = $("#plan-editor-text").value;
+  if (state.mode !== "plan") setComposerMode("plan");
+  $("#plan-editor").close();
+  return submitComposer();
+}
+
+/// Why the plan editor's plan can't run now, in words; "" when it can.
+function planEditorBlocked() {
+  if (!$("#plan-editor-text").value.trim()) return "Write a plan first: the editor is empty.";
+  if (authLost) return "This page is signed out: sign in again to run the plan.";
+  if (composerBusy) return "The message box is still sending: run the plan once it has sent.";
+  return "";
 }
 
 // ---------- drafting a plan with a model ----------

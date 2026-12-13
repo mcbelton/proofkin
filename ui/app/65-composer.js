@@ -164,12 +164,7 @@ function wireModeSwitch() {
   const modes = $(".segmented");
   const radios = () => modes.querySelectorAll('[role="radio"]');
   radioGroup(modes, (btn, viaKeyboard) => {
-    state.mode = btn.dataset.mode;
-    for (const b of radios()) {
-      b.setAttribute("aria-checked", String(b === btn));
-      b.tabIndex = b === btn ? 0 : -1;
-    }
-    renderTaskOptions();
+    setComposerMode(btn.dataset.mode);
     // Keyboard users stay in the switch (arrow keys); mouse users go straight to typing.
     if (!viaKeyboard) {
       $(state.mode === "chat" ? "#chat-input" : state.mode === "develop" ? "#develop-input" : "#composer-input").focus();
@@ -177,6 +172,17 @@ function wireModeSwitch() {
     if (state.mode === "develop") developShown();
   });
   for (const b of radios()) b.tabIndex = b.dataset.mode === state.mode ? 0 : -1;
+}
+
+/** Puts the message box in `mode` (chat, task, plan or develop), as its switch does: that mode's
+ * radio checked and the switch's one tab stop, and the box drawn for it. */
+function setComposerMode(mode) {
+  state.mode = mode;
+  for (const b of $(".segmented").querySelectorAll('[role="radio"]')) {
+    b.setAttribute("aria-checked", String(b.dataset.mode === mode));
+    b.tabIndex = b.dataset.mode === mode ? 0 : -1;
+  }
+  renderTaskOptions();
 }
 
 function updateComposer() {

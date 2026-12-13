@@ -143,6 +143,43 @@ impl GithubCredentials {
         Ok(())
     }
 
+    /// Whether a review of pull request `number` asks for changes, as GitHub decides it from
+    /// its reviews (#2462).
+    pub(crate) async fn changes_requested(&self, slug: &str, number: u64) -> Result<bool> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let data = reviews::confirmed(
+            GhApi::new(self.clone())
+                .graphql(
+                    "query PullRequestReviewDecision($owner: String!, $name: String!, $number: Int!) {
+                        repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                            reviewDecision
+                        } }
+                    }",
+                    serde_json::json!({ "owner": owner, "name": name, "number": number }),
+                )
+                .await?,
+        )?;
+        Ok(data["repository"]["pullRequest"]["reviewDecision"].as_str()
+            == Some("CHANGES_REQUESTED"))
+    }
+
+    /// Closes the pull request whose node ID is `id` without merging it (#2462).
+    pub(crate) async fn close_pull_request(&self, id: &str) -> Result<()> {
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "mutation ClosePullRequest($id: ID!) { closePullRequest(input: {pullRequestId: $id}) { pullRequest { state } } }",
+                serde_json::json!({ "id": id }),
+            )
+            .await?;
+        let data = reviews::confirmed(reply)?;
+        if data["closePullRequest"]["pullRequest"]["state"].as_str() != Some("CLOSED") {
+            bail!("GitHub didn't confirm that it closed the pull request");
+        }
+        Ok(())
+    }
+
     /// Reads an adopted PR without relying on a connected worker's readiness report. `seen`
     /// is what the caller saw of it last (see [`UnattendedSeen`]): this sets how CI stands
     /// on its head once GitHub reports it open, though it then finds the PR isn't ready.

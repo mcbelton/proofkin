@@ -545,9 +545,10 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   one that names the `.proofkin/` files it changes
   ([Plan check messages](troubleshooting.md#plan-check-messages)). The drafter is told those
   paths too, and that a step changes `.proofkin/` files only by naming each one.
-- **A person merges the pull request.** The boss leaves it to you, as it does the
-  [lessons pull requests](skills.md#development-lessons), with automatic merges on too
-  ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+- **A person merges the pull request.** The boss leaves it to you, with automatic merges on
+  too ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+  Only [lessons pull requests](skills.md#the-boss-merges-lessons) that change nothing but the
+  development skill's lessons does the boss merge itself.
 
 ## This repository's conventions
 

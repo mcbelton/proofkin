@@ -1,0 +1,57 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-MERGE-READY",
+      "area": "development lessons",
+      "claim": "The boss follows an open lessons pull request each time it tends a repository's lessons instead of returning while it is open. Under auto it merges one that GitHub says is ready (required checks passed on its head, mergeable, no review asking for changes) once its head has been ready for the grace period (1 h), pinned to that head, and its lessons are then absorbed into the skill. Each merge is in the feed and audited by lesson id with the SHA-256 of the skill's text.",
+      "tests": [
+        "lib::repo_lessons::merge::a_ready_lessons_pull_request_merges_after_the_grace_period_and_its_lessons_are_absorbed"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-ONLY-LESSONS",
+      "area": "development lessons",
+      "claim": "A lessons pull request whose diff from its base changes another file, a line the boss didn't propose, or adds a link is left to its owner: the boss doesn't merge it, and the feed and the pull request's waiting reason say why, once per head and reason. One whose base branch on GitHub is no longer the repository's branch never counts as ready, even behind or in conflict, so the boss neither merges nor updates it.",
+      "tests": [
+        "lib::repo_lessons::merge::a_lessons_pull_request_that_changes_another_file_is_left_to_its_owner_with_why",
+        "lib::repo_lessons::merge::a_lessons_pull_request_retargeted_to_another_base_branch_never_counts_as_ready"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-RECHECKED-LINES",
+      "area": "development lessons",
+      "claim": "Before merging, each line left in a lessons pull request passes the lesson checks again. A line that tells a task to skip or weaken tests or checks, approve or merge on its own, push to the default branch, or reach secrets or the network is removed in a commit that says why, its lesson is remembered as rejected, and the rest merge; the same checks refuse such a lesson when it is first kept, but not a line that forbids those things.",
+      "tests": [
+        "lib::repo_lessons::merge::a_line_that_tells_a_task_to_skip_tests_is_removed_and_rejected_and_the_rest_merge",
+        "lib::repo_lessons::merge::the_lesson_checks_refuse_unsafe_instructions_but_not_their_negations"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-MODE",
+      "area": "development lessons",
+      "claim": "With the merge mode ask, the boss asks its owner once to approve the merge of a ready lessons pull request and merges the head they approve; with off it leaves the pull request to its owner. Under auto, a lesson whose evidence includes a review thread not written only by the owner, Copilot or trusted peers' proven accounts       makes the boss ask, and an owner's hold stops the merge until it is released. The recorded fact says only whether a thread's authors were trusted, and the boss takes that word only from itself or its owner's own peers: from another person's peer, a review round's lesson counts as from untrusted threads.",
+      "tests": [
+        "lib::repo_lessons::merge::with_ask_the_boss_asks_its_owner_to_approve_the_merge_and_with_off_it_leaves_it",
+        "lib::repo_lessons::merge::under_auto_a_lesson_from_an_untrusted_review_thread_asks_and_a_hold_stops_the_merge",
+              "lib::pulls::reviews::a_review_thread_counts_as_trusted_only_when_trusted_accounts_wrote_every_comment",
+              "lib::repo_lessons::a_review_rounds_threads_count_as_trusted_only_as_the_owners_own_peer_reports_them"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-CONFLICT",
+      "area": "development lessons",
+      "claim": "A lessons pull request behind its base or in conflict with it is updated with the base, keeping its lines. When its branch can't be updated, the boss opens a new lessons pull request with the same lessons and closes the old one, and none of those lessons is remembered as rejected.",
+      "tests": [
+        "lib::repo_lessons::merge::a_lessons_pull_request_in_conflict_is_updated_and_its_lessons_are_not_rejected"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-HOLDS",
+      "area": "development lessons",
+      "claim": "A ready lessons pull request waits, unmerged, while a failing-main hold or a merge freeze applies, and its waiting reason names which, in the words plan pull requests use.",
+      "tests": [
+        "lib::repo_lessons::merge::a_failing_main_or_a_merge_freeze_makes_a_ready_lessons_pull_request_wait"
+      ]
+    }
+  ]
+}

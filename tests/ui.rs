@@ -8139,6 +8139,15 @@ fn plan_draft_with_no_questions_works_as_before() {
     plan_draft_questions_case("none");
 }
 
+/// Issue #2459: the plan editor's Run plan starts the plan with the message box in Chat (new),
+/// as it is after a page reload, or in Run task: it puts the box in Plan, then sends the plan.
+/// A plan it can't run now (none, or the box still sending) keeps the editor open, saying why,
+/// and sends nothing.
+#[test]
+fn run_plan_in_the_plan_editor_starts_the_plan_when_the_composer_is_in_chat_mode() {
+    plan_draft_questions_case("run");
+}
+
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
 /// folder's pull request CI also runs go: local by default, each mode saved to the profile,
 /// a bad one refused.
@@ -19948,6 +19957,16 @@ fn the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_to
 #[test]
 fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
     settings_cases("fix-main");
+}
+
+/// Issue #2462: the Merging card lists each linked repository's open lessons pull request,
+/// linked, with who merges it and why it waits. Approve merge… shows only where the boss asks
+/// for it, asks first, says "Approving…" while it sends, and shows a refusal under the list in
+/// the agent's words; Hold holds one at once and Release… asks first; the empty list says none
+/// is open (tests/settings.test.cjs lessons).
+#[test]
+fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
+    settings_cases("lessons");
 }
 
 /// This agent › Your name (#1889), after Name and identity: empty, it shows the name the
@@ -33569,7 +33588,10 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// sends PUT with the other state, says "Saving…" while disabled, shows a refusal inline in
 /// the server's words keeping its state, and a toast once the dialog is closed. Loading says
 /// so, a failed load shows the server's words, an empty list says what fills it, and Escape
-/// or Close goes back to the button (tests/repo_lessons.test.cjs, run in node).
+/// or Close goes back to the button. Issue #2462: its merge setting, labeled above with its
+/// hint below, sends PUT with the mode picked, says "Saving…" while disabled, and shows a
+/// refusal inline going back to what is saved; the open pull request says why its merge waits
+/// (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
     let cases =
@@ -34571,6 +34593,7 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
             "name": "app",
             "repository": "acme/app",
             "on": on,
+            "merge": "ask",
             "skills": false,
             "pull_request": null,
             "lessons": [],
@@ -34633,6 +34656,129 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
     };
     assert_eq!(audited, [by("off"), by("on")]);
     page.agent.shutdown().await;
+}
+
+/// Issue #2462: a linked repository's lessons merge setting is ask by default, and its owner
+/// sets it through the web API and the command line, each change audited with who made it and
+/// where. A body that says neither on nor merge, or a mode that isn't one, is refused in the
+/// server's words; approving a merge the boss hasn't asked for, or holding a lessons pull
+/// request that isn't open, is refused too; and the Merging card's list of open lessons pull
+/// requests answers empty when none is open.
+#[tokio::test]
+async fn a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_the_command_line() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("profiles");
+    let clone = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(&home, "owner").await;
+    let profile = Profile::open_in(&home, "owner").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+
+    let shown = page.call("GET", "/api/repos/app/lessons", None).await;
+    assert_eq!(shown.json()["merge"], "ask", "{}", shown.body);
+    for body in [json!({}), json!({ "merge": "sometimes" })] {
+        let bad = page.call("PUT", "/api/repos/app/lessons", Some(body)).await;
+        assert_eq!(bad.status, 400, "{}", bad.body);
+        assert!(bad.json()["error"].is_string(), "{}", bad.body);
+    }
+    let off = page
+        .call(
+            "PUT",
+            "/api/repos/app/lessons",
+            Some(json!({ "merge": "off" })),
+        )
+        .await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json()["merge"], "off", "{}", off.body);
+    assert_eq!(off.json()["on"], true, "{}", off.body);
+    let approve = page
+        .call("POST", "/api/repos/app/lessons/approve", None)
+        .await;
+    assert_eq!(approve.status, 409, "{}", approve.body);
+    assert_eq!(
+        approve.json()["error"],
+        "no lessons pull request of acme/app asks for its merge to be approved"
+    );
+    let hold = page
+        .call(
+            "PUT",
+            "/api/repos/app/lessons/hold",
+            Some(json!({ "held": true })),
+        )
+        .await;
+    assert_eq!(hold.status, 409, "{}", hold.body);
+    assert_eq!(
+        hold.json()["error"],
+        "acme/app has no lessons pull request open"
+    );
+    let pulls = page.call("GET", "/api/lessons/pulls", None).await;
+    assert_eq!(pulls.status, 200, "{}", pulls.body);
+    assert_eq!(pulls.json(), json!({ "pulls": [] }));
+    page.agent.shutdown().await;
+
+    let proofkin = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args)
+            .args(["--repo", "app", "--profile", "owner"])
+            .env("PROOFKIN_HOME", root.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said, err)
+    };
+    let (ok, said, err) = proofkin(&["repo", "lessons", "merge", "auto"]);
+    assert!(ok, "{said}{err}");
+    assert_eq!(
+        said.trim(),
+        "profile 'owner': development lessons merge of acme/app is auto: the boss merges a ready \
+         lessons pull request once it has been ready for an hour, unless you hold or close it"
+    );
+    let (ok, said, err) = proofkin(&["repo", "lessons"]);
+    assert!(ok, "{said}{err}");
+    assert!(
+        said.starts_with("development lessons of acme/app: on, merge auto\n"),
+        "{said}"
+    );
+    let (ok, _, err) = proofkin(&["repo", "lessons", "merge"]);
+    assert!(!ok && err.contains("<MODE>"), "{err}");
+    let (ok, _, err) = proofkin(&["repo", "lessons", "on", "ask"]);
+    assert!(
+        !ok && err.contains("only merge takes auto, ask or off"),
+        "{err}"
+    );
+
+    let set: Vec<String> = AuditLog::read(&profile.audit_path(), 10)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| entry.origin)
+        .collect();
+    assert_eq!(
+        set,
+        [
+            "development lessons merge of acme/app set to off by owner from the web UI",
+            "development lessons merge of acme/app set to auto by owner from the command line",
+        ]
+    );
 }
 
 /// Runs one part of tests/repo_settings.test.cjs (#2197) in node: Settings' Repository accounts

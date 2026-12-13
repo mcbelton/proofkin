@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-MERGE-SETTING-SAVED",
+      "area": "development lessons",
+      "claim": "Each linked repository saves who merges its lessons pull requests: auto, ask (the default, left out of the saved file) or off. The boss's tending follows the saved setting, and its owner changing it clears the pull request's ready, asked and approved marks and is audited with who changed it and from where.",
+      "tests": [
+        "lib::repo_lessons::merge::the_saved_merge_setting_is_ask_by_default_and_its_owner_changes_it_with_an_audit"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-SETTING-API-CLI",
+      "area": "development lessons",
+      "claim": "The web UI's API (PUT /api/repos/{name}/lessons with merge) and `proofkin repo lessons merge auto|ask|off --repo R` set a repository's lessons merge setting; GET and `proofkin repo lessons` show it. An unknown mode or an empty body is refused with 400, approving or holding with no lessons pull request open with 409 in the engine's words, and the command line refuses a mode after on or off. The audit names the web UI or the command line.",
+      "tests": [
+        "ui::a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_the_command_line"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-SETTING-UI",
+      "area": "development lessons",
+      "claim": "The repository's Lessons dialog shows and saves who merges its lessons pull requests, inline errors keep the choice. Settings › Merging lists the open lessons pull requests with where each stands, an Approve merge… the boss asks for, confirmed first, and Hold or Release…; while a request runs its button is disabled and says so, and a refusal shows in the server's words.",
+      "tests": [
+        "ui::a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch",
+        "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for"
+      ]
+    },
+    {
+      "id": "PLAN-EDITOR-RUN-IN-CHAT-MODE",
+      "area": "web UI",
+      "claim": "The plan editor's Run plan starts the plan whatever mode the composer is in, such as Chat after a page reload (#2459): it switches the composer to Plan and submits. When it can't start (an empty plan, signed out, or the composer still sending) the editor stays open and says why in its alert.",
+      "tests": [
+        "ui::run_plan_in_the_plan_editor_starts_the_plan_when_the_composer_is_in_chat_mode"
+      ]
+    }
+  ]
+}

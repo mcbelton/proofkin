@@ -549,9 +549,10 @@ function initRepoSkill() {
 // ---------- Development lessons (#1550) ----------
 // What your model learned from a linked repository's merged pull requests, for its development
 // skill (GET /api/repos/{name}/lessons): the lessons waiting for a lessons pull request, those
-// in the open one, linked, and those its owner rejected, each with its evidence, and the switch
-// that turns them on or off (PUT). Nothing here applies a lesson: the boss proposes them by
-// pull request, and a person merges it. Lesson text and evidence show as plain text.
+// in the open one, linked, and those its owner rejected, each with its evidence, the switch
+// that turns them on or off (PUT), and who merges its lessons pull requests (#2462). Nothing
+// here applies a lesson: the boss proposes them by pull request, which merges as that setting
+// says. Lesson text and evidence show as plain text.
 
 const repoLessons = {
   /// The linked repository the dialog shows (from /api/github), and the button that opened it.
@@ -559,9 +560,11 @@ const repoLessons = {
   opener: null,
   /// What the API answered for it last; null until it does.
   shown: null,
-  /// Whether the dialog loads, and the folders whose switch saves now.
+  /// Whether the dialog loads, the folders whose switch saves now, and those whose merge
+  /// setting does (#2462).
   loading: false,
   saving: new Set(),
+  savingMerge: new Set(),
   /// Answers older than the last request for the dialog are dropped.
   seq: 0,
 };
@@ -584,6 +587,7 @@ async function openRepoLessons(r, opener) {
   Object.assign(repoLessons, { repo: r, opener, shown: null, loading: true });
   $("#repo-lessons-h").textContent = `Development lessons of ${r.slug}`;
   $("#repo-lessons-error").textContent = "";
+  $("#repo-lessons-merge-error").textContent = "";
   $("#repo-lessons-on-why").textContent = "";
   $("#repo-lessons-list").replaceChildren(el("p", { class: "muted small", text: "Loading the lessons…" }));
   syncRepoLessonsSwitch();
@@ -614,6 +618,19 @@ function syncRepoLessonsSwitch() {
   button.setAttribute("aria-checked", String(Boolean(shown?.on)));
   const said = saving ? "Saving…" : loading ? "Loading…" : !shown ? "" : shown.on ? "On" : "Off";
   const line = $("#repo-lessons-on-state");
+  if (line.textContent !== said) line.textContent = said;
+  syncRepoLessonsMerge();
+}
+
+/** Shows the merge setting as the dialog's repository has it, or that it saves (#2462). */
+function syncRepoLessonsMerge() {
+  const { repo: r, shown, loading } = repoLessons;
+  const saving = Boolean(r && repoLessons.savingMerge.has(r.name));
+  const select = $("#repo-lessons-merge");
+  select.disabled = saving || loading || !shown;
+  if (shown?.merge && !saving) select.value = shown.merge;
+  const said = saving ? "Saving…" : loading ? "Loading…" : "";
+  const line = $("#repo-lessons-merge-state");
   if (line.textContent !== said) line.textContent = said;
 }
 
@@ -669,7 +686,8 @@ function repoLessonsWait(shown, lessons) {
   return [`The boss proposes them in one pull request once ${REPO_LESSONS_PROPOSE_AT} wait, or once one has waited a week: the oldest was kept ${stamp(oldest * 1000)}.`];
 }
 
-/** What the dialog says of the open lessons pull request of its repository (`shown`), linked. */
+/** What the dialog says of the open lessons pull request of its repository (`shown`), linked,
+ * and why it waits to merge. */
 function repoLessonsPull(shown) {
   const pull = shown.pull_request;
   const name = `Pull request #${pull.number}`;
@@ -677,6 +695,7 @@ function repoLessonsPull(shown) {
     repoLessonsLink(pull.url, name, `${name} of ${shown.repository} on GitHub`) ?? name,
     " adds them to ", el("span", { class: "mono", text: pull.file }), `, opened ${stamp(pull.at_unix * 1000)}. `,
     "Review it on GitHub: edit a line to keep its lesson in your words, or remove it to reject the lesson. Closing it without merging rejects them all.",
+    ...(pull.waiting ? [` Its merge: ${pull.waiting}.`] : []),
   ];
 }
 
@@ -754,8 +773,37 @@ async function switchRepoLessons() {
   }
 }
 
+/** Sets who merges the dialog's repository's lessons pull requests, as its select asks
+ * (#2462). It says "Saving…" meanwhile; a refusal shows under it in the server's words, the
+ * select going back to what is saved. */
+async function setRepoLessonsMerge() {
+  const { repo: r, shown } = repoLessons;
+  const merge = $("#repo-lessons-merge").value;
+  if (!r || !shown || repoLessons.loading || repoLessons.savingMerge.has(r.name) || merge === shown.merge) return;
+  repoLessons.savingMerge.add(r.name);
+  $("#repo-lessons-merge-error").textContent = "";
+  syncRepoLessonsMerge();
+  try {
+    const answer = await api(repoLessonsPath(r.name), { method: "PUT", body: JSON.stringify({ merge }) });
+    if (repoLessonsShows(r)) {
+      repoLessons.seq += 1;
+      repoLessons.loading = false;
+      repoLessons.savingMerge.delete(r.name);
+      renderRepoLessons(answer);
+    }
+  } catch (err) {
+    if (repoLessonsShows(r)) $("#repo-lessons-merge-error").textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    repoLessons.savingMerge.delete(r.name);
+    syncRepoLessonsMerge();
+    if (repoLessonsShows(r) && !$("#repo-lessons-dialog").contains(document.activeElement)) $("#repo-lessons-merge").focus();
+  }
+}
+
 function initRepoLessons() {
   $("#repo-lessons-on").addEventListener("click", switchRepoLessons);
+  $("#repo-lessons-merge").addEventListener("change", setRepoLessonsMerge);
   $("#repo-lessons-close").addEventListener("click", () => $("#repo-lessons-dialog").close());
   // Back to the button that opened it, drawn again by then if the card was: found by its folder.
   $("#repo-lessons-dialog").addEventListener("close", () => {

@@ -2214,7 +2214,8 @@ In terminal 2, once `+ worker` appears:
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
 | `proofkin kb lesson useful\|not-useful\|unmark ID --profile P` | Mark a planning lesson useful (read even when contradicted) or not useful (no longer read), or take that back |
 | `proofkin kb lesson pin\|unpin ID --profile P` | Pin a planning lesson (always read, first), or unpin it |
-| `proofkin repo lessons [on\|off] --repo R --profile P` | Turn [development lessons](docs/skills.md#development-lessons) on (the default) or off for linked repository `R` (its folder name or `owner/name`); without `on` or `off`, show whether they are on and its lessons, with their evidence and state |
+| `proofkin repo lessons [on\|off] --repo R --profile P` | Turn [development lessons](docs/skills.md#development-lessons) on (the default) or off for linked repository `R` (its folder name or `owner/name`); without `on` or `off`, show whether they are on, how they merge and its lessons, with their evidence and state |
+| `proofkin repo lessons merge auto\|ask\|off --repo R --profile P` | Set who [merges](docs/skills.md#the-boss-merges-lessons) linked repository `R`'s lessons pull requests: `auto`, the boss once one has been ready for an hour; `ask` (the default), the boss once you approve it in the web UI; `off`, you |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -3679,6 +3680,12 @@ do under them, and the pull requests held one by one.
 - **Held pull requests**: each pull request held one by one, linked, with its plan and step,
   who held it and when, and **Release…**. With none held it says to use **Hold merge** on a
   step's card in Tasks.
+- **Lessons pull requests** (#2462): each linked repository's open
+  [development lessons](docs/skills.md#the-boss-merges-lessons) pull request, linked, with who
+  merges it (`auto`, `ask` or `off`) and why it waits. **Approve merge…** shows when the boss
+  asks for your approval (the default); **Hold** stops the boss merging it until you
+  **Release…** it. It is separate from the plan switches above: a lessons pull request needs
+  neither **Merge pull requests automatically** nor a plan.
 
 With automatic merges on, the boss
 uses its own GitHub account for the repository (the one it connected the repository to, else
@@ -3694,9 +3701,11 @@ It comments on automatic merges and records them in the feed and audit log.
 **Changes to `.proofkin/` wait for you** (#2300). The boss never merges on its own a pull
 request that changes the repository's `.proofkin/` (its skills and plan conventions: a file in
 it, or one moved out of it), whoever started the run and though its step doesn't say
-`merge=owner`. A person merges it, as one merges the boss's
-[lessons pull requests](docs/skills.md#development-lessons). Before a ready pull request joins
-its merge queue or is merged, the boss reads the files its ready head changes, on GitHub or
+`merge=owner`. A person merges it. The boss's
+[lessons pull requests](docs/skills.md#the-boss-merges-lessons) are the one exception: the boss
+merges one only when it changes nothing but the development skill's lessons. Before a ready
+pull request joins its merge queue or is merged, the boss reads the files its ready head
+changes, on GitHub or
 Azure DevOps, again within a minute when the host fails for a moment. When one is in
 `.proofkin/`, or it can't read them all, it leaves the merge to you: the step's card says *the
 boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own*,
@@ -4088,7 +4097,8 @@ by a pull request a person reviews and merges. The model is told each is one lin
 sentences that fit when they still say it (at least half of it), and otherwise is refused as
 `TOO_LONG`, with that reason in the gathering's [audit](#audit-log), as is one whose first
 sentence alone is over 300. They are on by default and turned on or off per
-repository with `proofkin repo lessons on|off --repo R`; `retro: off` and
+repository with `proofkin repo lessons on|off --repo R`, and who merges their lessons pull
+requests with `proofkin repo lessons merge auto|ask|off --repo R`; `retro: off` and
 `proofkin plans retro off` don't change them. How they are gathered, redacted and proposed,
 and how they differ from planning lessons:
 [Development lessons](docs/skills.md#development-lessons).
@@ -4225,7 +4235,10 @@ makes no wait), like plan 1381 ...*).
     draft. Opening the editor on another plan drops the questions.
   - **Run plan** stays your click, with the editor's check and tracking choice.
     The model leaves tracking to you; if a draft says `track: off`, **Describe** tells
-    you.
+    you. It starts the plan whatever mode the message box is in, as after a page reload
+    brings it back in **Chat** (#2459): the box switches to **Plan** and the plan goes. When
+    the plan is empty, the page is signed out or the box is still sending, the editor stays
+    open and says why beside its buttons.
   - An issue or work item the agent can't read is refused before any model is asked:
     **Describe** says why next to its field (*Couldn't read work item 42 of acme/shop: …*)
     and keeps what you typed.
@@ -7462,6 +7475,7 @@ proofkin repo sync shop --profile alice                # fetch + fast-forward
 proofkin repo branches shop --profile alice            # p2p/... branches agents' tasks committed
 proofkin repo pr shop p2p/boss/12-1794781234 --title "Add CSV export" --profile alice
 proofkin repo lessons off --repo shop --profile alice  # no development lessons for it (on by default)
+proofkin repo lessons merge auto --repo shop --profile alice  # the boss merges its lessons pull requests
 ```
 
 Before a task starts in a linked repository's folder, its agent brings the clone up to date: it

@@ -342,6 +342,144 @@ async function releaseMergeHold(t, { inline = false } = {}) {
   }
 }
 
+// Lessons pull requests (#2462): each linked repository's open lessons pull request, as
+// /api/lessons/pulls says (undefined while it loads), with who merges it and why it waits,
+// Approve merge… when the boss asks its owner, and Hold or Release…. What each row's buttons
+// are doing now, by folder: "approve", "hold" or "release".
+let lessonsPulls;
+let lessonsPullsError = "";
+const lessonsActing = new Map();
+
+/** Who merges a lessons pull request under its repository's merge setting `mode`. */
+function lessonsMergeSaid(mode) {
+  return mode === "auto" ? "the boss, after an hour ready"
+    : mode === "off" ? "you, on GitHub"
+    : "the boss, once you approve";
+}
+
+async function loadLessonsPulls() {
+  try {
+    const { pulls } = await api("/api/lessons/pulls");
+    lessonsPulls = pulls ?? [];
+    lessonsPullsError = "";
+  } catch (err) {
+    lessonsPullsError = err.message;
+  }
+  renderLessonsPulls();
+}
+
+/** Lessons pull request `p` in the Merging card: the pull request (linked) and its repository,
+ * who merges it and why it waits, Approve merge… when the boss asks, and Hold or Release…
+ * unless its owner merges it. */
+function lessonsPullRow(p) {
+  const pull = p.pull_request;
+  const name = `#${pull.number} of ${p.repository}`;
+  const acting = lessonsActing.get(p.name);
+  const why = [`Merged by ${lessonsMergeSaid(p.merge)}`];
+  // What the boss last said it waits for covers a hold; before it looks, the hold shows.
+  if (pull.waiting) why.push(pull.waiting);
+  else if (pull.held) why.push(`held by ${pull.held}`);
+  const approving = acting === "approve";
+  const holding = acting === "hold" || acting === "release";
+  const held = Boolean(pull.held);
+  const holdWord = holding ? (held ? "Releasing" : "Holding") : held ? "Release" : "Hold";
+  return el("li", { class: "merge-hold" },
+    el("p", {}, externalLink(pull.url, `#${pull.number}`, `Lessons pull request ${name}`), ` · ${p.repository}`),
+    el("p", { class: "muted small", text: why.join(" · ") }),
+    el("div", { class: "row-actions" },
+      pull.asking || approving ? el("button", {
+        type: "button", class: "btn small", "data-approve-lessons": p.name,
+        "aria-label": approving ? `Approving the merge of ${name}` : `Approve merge of ${name}`,
+        disabled: acting ? true : undefined,
+        onclick: () => approveLessonsMerge(p),
+      }, approving ? "Approving…" : "Approve merge…") : null,
+      p.merge !== "off" || held ? el("button", {
+        type: "button", class: "btn small", "data-hold-lessons": p.name,
+        "aria-label": `${holdWord} ${name}`,
+        disabled: acting ? true : undefined,
+        onclick: () => holdLessonsPull(p, !held),
+      }, holding ? `${holdWord}…` : held ? "Release…" : "Hold") : null));
+}
+
+function renderLessonsPulls() {
+  const list = $("#lessons-pulls");
+  if (!list) return;
+  // The button that has focus keeps it when the list is drawn again.
+  const focused = document.activeElement?.closest?.("[data-approve-lessons], [data-hold-lessons]");
+  const mark = focused && list.contains(focused)
+    ? (focused.hasAttribute("data-approve-lessons") ? "data-approve-lessons" : "data-hold-lessons") : null;
+  const key = mark ? focused.getAttribute(mark) : null;
+  list.replaceChildren(...(lessonsPulls === undefined ? [el("li", { class: "muted small", text: "Loading…" })]
+    : lessonsPulls.length ? lessonsPulls.map(lessonsPullRow)
+    : [el("li", { class: "muted small", text: "None open." })]));
+  if (key) list.querySelector(`[${mark}="${CSS.escape(key)}"]`)?.focus();
+  $("#lessons-pulls-error").textContent = lessonsPullsError;
+}
+
+/** Does `act` ("approve", "hold" or "release") on lessons pull request `p` by `request` (its
+ * path and options), after `ask` says yes: its button says so meanwhile, `done` goes in a
+ * toast, and a refusal shows under the list in the agent's words. Focus goes back to the
+ * button `mark` names, or to the list's heading once it is gone. */
+async function lessonsPullAct(p, act, { ask, request, done, mark }) {
+  if (lessonsActing.has(p.name)) return;
+  const button = () => document.querySelector(`[${mark}="${CSS.escape(p.name)}"]`);
+  if (ask && !(await ask(() => button() ?? $("#lessons-pulls-h")))) return;
+  if (lessonsActing.has(p.name)) return;
+  lessonsActing.set(p.name, act);
+  lessonsPullsError = "";
+  renderLessonsPulls();
+  let refused = "";
+  try {
+    await api(...request);
+    toast(done);
+  } catch (err) {
+    refused = err.message;
+  } finally {
+    lessonsActing.delete(p.name);
+    await loadLessonsPulls();
+    if (refused) {
+      lessonsPullsError = refused;
+      renderLessonsPulls();
+    }
+    (button() ?? $("#lessons-pulls-h"))?.focus();
+  }
+}
+
+/** Approves the merge the boss asks for of lessons pull request `p`, after asking: the boss
+ * merges it if it is still ready at the commit it asked about. */
+function approveLessonsMerge(p) {
+  const name = `#${p.pull_request.number} of ${p.repository}`;
+  return lessonsPullAct(p, "approve", {
+    mark: "data-approve-lessons",
+    ask: (focusFallback) => confirmDialog({
+      title: `Approve the merge of lessons pull request ${name}?`,
+      body: "The boss merges it if it is still ready at the commit it asked about: its checks passed, nothing holds it and it changes only lessons. A lesson line that fails the lesson checks is removed first.",
+      confirm: "Approve merge",
+      focusFallback,
+    }),
+    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/approve`, { method: "POST" }],
+    done: `Approved: the boss merges lessons pull request ${name} once it is still ready`,
+  });
+}
+
+/** Holds lessons pull request `p` (`held`), so that the boss doesn't merge it, or releases it
+ * after asking. */
+function holdLessonsPull(p, held) {
+  const name = `#${p.pull_request.number} of ${p.repository}`;
+  return lessonsPullAct(p, held ? "hold" : "release", {
+    mark: "data-hold-lessons",
+    ask: held ? null : (focusFallback) => confirmDialog({
+      title: `Release lessons pull request ${name}?`,
+      body: `The boss merges it once it's ready, as its repository's merge setting says: ${lessonsMergeSaid(p.merge)}.`,
+      confirm: "Release",
+      focusFallback,
+    }),
+    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/hold`, { method: "PUT", body: JSON.stringify({ held }) }],
+    done: held ? `Held lessons pull request ${name}: the boss doesn't merge it until you release it`
+      : `Released lessons pull request ${name}`,
+  });
+}
+
 /** Merge anyway (#1879), by `plan:step:issue`: the releases under way, whose buttons stay
  * disabled and say so while the cards are drawn again, and those done, until the boss's next
  * word on the pull request. */

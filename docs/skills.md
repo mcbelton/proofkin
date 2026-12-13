@@ -318,11 +318,11 @@ The boss checks the open one, and opens the next once lessons are due, at the en
 run and, while its web UI runs, every hour (`PROOFKIN_REPO_LESSONS_SECS` sets how often, in
 seconds; `0` never).
 
-**Only people approve it.** No peer approves a pull request that touches `.proofkin/**` (it is
+**No peer approves it.** No peer approves a pull request that touches `.proofkin/**` (it is
 always one of the
-[never-approve paths](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)),
-and nothing merges it on its own. The boss leaves a plan's pull request that changes
-`.proofkin/` to you the same way
+[never-approve paths](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+The boss merges it itself only as [The boss merges lessons](#the-boss-merges-lessons) says, and
+leaves a plan's pull request that changes `.proofkin/` to you
 ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)). Review
 it as you review code: once it merges, every model task in the repository's folders follows
 its lessons. Edit a line to keep its lesson in your words, or remove the line to reject the
@@ -337,6 +337,48 @@ without merging. The boss remembers up to 1,000 rejected lessons for a repositor
 proposes one again: a later gathering refuses a lesson that says the same, and a waiting one is
 dropped.
 
+### The boss merges lessons
+
+The boss follows each open lessons pull request when it checks it (after each plan run, and
+hourly) and merges it itself, as it merges a plan's pull request, once all of these hold
+(#2462):
+
+1. **It's ready.** Its required checks passed on its head, GitHub says it can merge, no review
+   asks for changes, you don't hold it, and no merge freeze or
+   [failing-main hold](fix-main-first.md) applies, as for plans. Its base must still be the
+   repository's branch: one retargeted to another branch waits.
+2. **It changes only lessons.** Its diff from its base changes only the development skill's
+   `## Lessons` section: lines the boss proposed, or your edits or removals of them. Any other
+   change (another file, another section, a link, a line the boss didn't propose) leaves it to
+   you, and the feed says why.
+3. **Each line left passes the lesson checks again.** It cites its evidence, and doesn't tell
+   a task to skip or weaken tests or checks, to approve or merge on its own, to push to the
+   default branch, or to reach secrets or the network. A line that fails is removed from the
+   pull request in a commit that says why, and its lesson is remembered as rejected; the rest
+   merge.
+
+Who merges it is each repository's merge setting:
+
+- `auto`: the boss merges it once it has been ready for an hour, unless you hold or close it
+  meanwhile. A lesson whose evidence includes a review thread written by someone other than
+  you, Copilot code review or one of your trusted peers' proven GitHub accounts makes the boss
+  ask, as under `ask`: on a public repository anyone can comment, and lessons steer every later
+  task. The fact a peer records says only whether a thread's authors were trusted, not who
+  they were. Only the boss and your own peers' word counts: another person's peer judges a
+  thread by whom it trusts, so a lesson from a review round it ran asks you.
+- `ask` (the default): the boss asks you to approve the merge of the ready head.
+- `off`: you merge it, as before.
+
+Set it for each linked repository with `proofkin repo lessons merge auto|ask|off --repo R`, or
+in the web UI (below). A change is audited, and an approval or a ready time kept under the
+setting before counts no more: the boss asks again, or the hour starts again.
+
+When the skill changed on the base meanwhile, the boss updates the pull request's branch,
+keeping its lines. When it can't, it opens a new lessons pull request with the same lessons and
+closes the old one, saying why; that close rejects none of them. Each merge, line removal and
+pull request left to you is in the feed, and audited, naming lessons by id with the SHA-256 of
+their text.
+
 ### How merged lessons reach every peer
 
 Through git, as the rest of the skill does: the boss keeps no copy to send. The peer that runs
@@ -350,18 +392,21 @@ nothing.
 ### Turning them on or off
 
 Development lessons are **on** by default for each linked repository. Turn them off, or on
-again, for one repository; without `on` or `off`, the command says whether they are on and
-lists the repository's lessons, each with its evidence and state:
+again, for one repository, or set who merges its lessons pull requests; with neither, the
+command says whether they are on and how they merge, and lists the repository's lessons, each
+with its evidence and state:
 
 ```powershell
 proofkin repo lessons off --repo acme/shop --profile alice
 proofkin repo lessons on --repo shop --profile alice
+proofkin repo lessons merge auto --repo shop --profile alice
 proofkin repo lessons --repo shop --profile alice
 ```
 
 ```text
-development lessons of acme/shop: on
+development lessons of acme/shop: on, merge auto
 lessons pull request open: https://github.com/acme/shop/pull/31 (.proofkin/skills/shop-dev.md)
+  ready: the boss merges it once it has been ready for an hour, unless you hold or close it
   - Commit Cargo.lock with every dependency change: CI builds with --locked and fails. (evidence: #12 ci-1 4f2a9c1d7e3b)
       in https://github.com/acme/shop/pull/31
   - Run clippy with -D warnings before pushing: CI treats every warning as an error. (evidence: #9 ci-1 8b0e5d2c6a41)
@@ -376,19 +421,27 @@ audited.
 ### In the web UI
 
 Each repository on the **GitHub** card in Settings has a **Lessons** button. Its dialog has the
-switch, and the repository's lessons with their evidence (the pull request, the round and the
-commit) and when each was kept:
+switch, **Who merges its lessons pull requests** (the merge setting: once you approve, after an
+hour ready, or you on GitHub), and the repository's lessons with their evidence (the pull
+request, the round and the commit) and when each was kept:
 
 - **Waiting**, and what for: 5 lessons, a week, or the open lessons pull request;
-- **In the open pull request**, with a link to it on GitHub;
+- **In the open pull request**, with a link to it on GitHub, and why its merge waits;
 - **Rejected**, with the pull request each was rejected in, and why.
+
+**Settings › GitHub and the tracker › Merging** lists each linked repository's open lessons
+pull request under **Lessons pull requests**, with who merges it and why it waits. **Approve
+merge…** shows when the boss asks for your approval; **Hold** stops the boss merging one until
+you **Release…** it.
 
 It says so when the repository keeps no skills yet. Lessons and their evidence show as plain
 text, never as Markdown. The feed (or the terminal, for a plan run there) says what a run's
 gatherings kept or why one couldn't gather, and when a lessons pull request opens, merges or
 closes. The page uses
-`GET /api/repos/{name}/lessons` and `PUT /api/repos/{name}/lessons` with `{"on": true}` or
-`{"on": false}`.
+`GET /api/repos/{name}/lessons` and `PUT /api/repos/{name}/lessons` with `{"on": true}`,
+`{"on": false}` or `{"merge": "auto"}` (`ask`, `off`), `POST /api/repos/{name}/lessons/approve`,
+`PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`, and
+`GET /api/lessons/pulls`.
 
 ## Built-in skills from practice
 
