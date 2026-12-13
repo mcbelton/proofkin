@@ -1094,7 +1094,7 @@ fn offered_checks(share: &Share, checks: &[String]) -> Result<Vec<String>> {
 }
 
 /// `C:\x` instead of Windows' verbatim `\\?\C:\x` from `canonicalize`, for display.
-fn plain_path(path: PathBuf) -> PathBuf {
+pub(crate) fn plain_path(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
         _ => path,

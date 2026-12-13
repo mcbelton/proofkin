@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "RUN-LEDGER-1",
+      "area": "evidence",
+      "claim": "Every plan run keeps a performance ledger beside its record, runs/<id>/metrics.json with a format version, written atomically as the run goes through the run's own hooks (each state its steps go through, each placement, each member's progress and each task's end) and once more when the run's record is saved (#2267). For each step, placement on a member, model attempt and pull request round it keeps the member and the model (the one the task's result names, else the one the step asks for), and the wall time from when the step can start until it ends, split into the plan's waits (wait: lines, pauses, sign-offs), a free slot or the member's hourly limit, the member (away or reconnecting), the model, each check by name, the pull request's CI, and anything else: the parts add up to the wall time at every level. It keeps how each attempt ended, as the retrospective's AttemptEnd, each attempt's checks and its model's tool calls, edits and files changed (counts, and whether they were all documentation), and the usage the task's result reports (input, cached and output tokens, premium requests, and a cost only when the result gives one), with totals per step, per run and per issue (the run's issue and each step's).",
+      "tests": [
+        "lib::run_ledger::a_fake_runs_wall_time_is_split_and_adds_up_for_each_step_placement_and_attempt",
+        "lib::plan::running::a_run_keeps_its_ledger_beside_its_record_without_the_prompt_or_the_output"
+      ]
+    },
+    {
+      "id": "RUN-LEDGER-2",
+      "area": "evidence",
+      "claim": "A task's usage counts once in a run's ledger, from its result: not again for each of its attempts or its pull request's rounds, nor when its result comes again after the boss restarted (#2267). A run that goes on after a restart continues its ledger: the task it takes up again goes on in the same placement, its pull request's rounds go on numbered as they were, and the time across the restart counts as what the step was doing then. A run that resumes a stopped one starts from that run's ledger: what each run recorded stays under its id, nothing the earlier run counted counts again, even for a task the new run gives the same id, the totals per step, per run and per issue say so, and the earlier run's own ledger stays as it was.",
+      "tests": [
+        "lib::run_ledger::usage_counts_once_across_attempts_rounds_and_restarts",
+        "lib::run_ledger::a_resumed_run_goes_on_from_its_runs_ledger_with_totals_per_step_run_and_issue"
+      ]
+    },
+    {
+      "id": "RUN-LEDGER-3",
+      "area": "evidence",
+      "claim": "A run's ledger keeps only times, counts, ids, members, models and check names, and kinds of ending or reason (#2267): never a step's prompt or its result's output, the member's words, the model's notes or the paths of the files it changed, a check's command or output, a pull request round's report, an error's text, or who held the slot a step waited for. Each move, cancellation and refusal is kept with its time, member, kind and reason. The names a member reports (its checks, its pull request's failing checks, its model) are kept without control characters, so it can't carry a terminal's escape codes into proofkin runs stats.",
+      "tests": [
+        "lib::run_ledger::a_prompt_and_an_output_never_reach_the_ledger",
+        "lib::plan::running::a_run_keeps_its_ledger_beside_its_record_without_the_prompt_or_the_output",
+        "lib::run_ledger::a_members_control_characters_never_reach_the_ledger"
+      ]
+    },
+    {
+      "id": "RUN-LEDGER-4",
+      "area": "evidence",
+      "claim": "A missing, older or malformed run ledger fails no run and no reader (#2267): RunLedger::load reads none for a missing or malformed one, and as much as an older one or one from a newer version has, the rest as nothing and a kind it doesn't know as other; a run whose own ledger, or the ledger of the run it resumes, can't be read starts a new one, and a run that keeps none fails nothing. A ledger larger than 16 MB, or of more than 250,000 values (objects, arrays and the items in them, counted outside its strings: a small file of many values, each taking hundreds of times its size to read, would exhaust the boss), or that isn't a file of its own (a link, a folder) or is in a run folder a link leads to, is never read, even when it holds a ledger, so it can't hold up or exhaust the boss: its run starts a new one, which takes its place, and the run stats skip it with a note.",
+      "tests": [
+        "lib::run_ledger::a_missing_older_or_malformed_ledger_fails_no_run_or_reader",
+        "lib::run_ledger::a_very_large_or_linked_ledger_is_never_read_and_its_run_keeps_a_new_one",
+        "lib::run_ledger::a_ledger_of_too_many_small_values_is_never_read_so_it_cant_exhaust_the_boss"
+      ]
+    }
+  ]
+}

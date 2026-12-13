@@ -1,0 +1,10 @@
+{
+  "claims": [
+    {
+      "id": "EDD-STOP-SOAK",
+      "area": "evidence",
+      "claim": "Stopping a running check, by cancelling its call or closing the checks server's input, ends on time every time (#2348): each of the three ways (cancelling the running call, cancelling a waiting call and the running one, closing the input) runs 50 times in a row, and each run ends its exchange within 30 s and its runtime within 10 s more, and leaves none of the check's processes running, on Windows too, even one whose parent exited. The test prints how many runs of each way passed, the slowest of each and the time of all.",
+      "tests": ["lib::checks_mcp::the_slow_check_scenarios_end_on_time_50_times_each"]
+    }
+  ]
+}

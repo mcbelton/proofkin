@@ -596,6 +596,8 @@ impl TeamRunner {
             work_log: crate::plan::WorkLog::default(),
             notices: crate::plan::notices(&self.profile, &plan),
             retro: crate::retro::Trace::new(&plan),
+            // Where its steps' time, tokens and retries go, kept here only (#2267).
+            ledger: crate::run_ledger::Ledger::open(&self.profile.runs_dir(), &run_id, None),
             ..RunContext::default()
         };
         let finals = crate::plan::run_plan_reporting(
@@ -631,6 +633,7 @@ impl TeamRunner {
         if let Err(e) = record.save(&self.profile.runs_dir()) {
             eprintln!("could not save team run {}: {e:#}", record.id);
         }
+        ctx.ledger.finish(&record);
         crate::plan::save_knowledge(
             &kb,
             &crate::plan::with_actual_labels(&plan, &ctx.work_log),

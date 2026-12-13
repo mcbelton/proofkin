@@ -1,0 +1,50 @@
+{
+  "claims": [
+    {
+      "id": "WORK-DRIVE-SETUP-2268",
+      "area": "setup",
+      "claim": "proofkin setup work-drive --profile P puts a profile's work folders (its worktrees, clones and toolchain caches) where its builds run fast, as proofkin doctor checks them, showing each step before it acts; with --dry-run it shows them, asks nothing and changes nothing. On Windows, where fsutil says Dev Drives are allowed and the folders aren't on a Dev Drive Windows trusts, it makes one: a dynamic VHDX (its place and largest size asked, by default %ProgramData%\\Proofkin\\work-drive.vhdx and 100 GB, at least 50) attached with diskpart (a script file it runs with /s, so it stops at the first command that fails), checked to be a partition of that VHDX with no file system yet before it is formatted as a Dev Drive (format /DevDrv) and trusted, with a scheduled task run by SYSTEM at start-up that does nothing but mount it, all in one elevated batch, so Windows asks for elevation once. The worktrees and clones move there by the profile's work folder, and CARGO_HOME, RUSTUP_HOME and the other caches that have a variable by setting it for the account (setx), with PATH's cargo bin moved in the account's own PATH (HKCU\\Environment), read and written through the registry API as Unicode with its type kept, so every other entry keeps its text, one that isn't ASCII too (none there is an empty one); it refuses, before it shows its steps, when it can't read that PATH as text, so the PATH it writes never loses the entries of the one there: no junction. With --to, they move to a folder on a Dev Drive the machine has, which must be one Windows trusts, and no drive is made; a folder on a volume fsutil can't open unelevated, as on most machines, is refused with what fsutil said and how to tell. In WSL, worktrees and clones under /mnt/ move to the distribution's own file system (~/proofkin-work, or --to) by the work folder, and caches under /mnt/ are named with how to move them. On macOS it adds a Spotlight exclusion (a .metadata_never_index file) and a Time Machine exclusion (tmutil addexclusion) for each work folder Spotlight indexes or Time Machine backs up. On Linux it changes nothing and says why. Every OS command goes through a trait the tests fake, with its arguments as they are and no shell (issue #2268).",
+      "tests": [
+        "lib::work_drive::windows_dry_run_shows_the_dev_drive_the_moves_and_the_variables_and_changes_nothing",
+        "lib::work_drive::windows_uses_a_dev_drive_the_machine_has_and_refuses_one_it_doesnt_trust",
+        "lib::work_drive::wsl_dry_run_moves_the_folders_off_mnt_and_changes_nothing",
+        "lib::work_drive::macos_dry_run_adds_spotlight_and_time_machine_exclusions_and_changes_nothing",
+        "lib::work_drive::linux_changes_nothing_and_says_why",
+        "lib::work_drive::the_setup_never_writes_a_path_it_couldnt_read",
+        "bin::setup_installs_the_bridge_or_sets_up_a_work_drive"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-CONSENT-2268",
+      "area": "setup",
+      "claim": "proofkin setup work-drive acts only with the owner's consent: after it shows the steps it asks whether to go ahead, and an owner who says no, or no terminal to ask on, changes nothing. It refuses, asking and changing nothing, unless the profile's agent is stopped (it holds the agent's lock while it works, so none starts meanwhile), no proofkin join of the profile waits to finish, and no task or check works in one of its worktrees; when it moves the toolchain caches every agent on the machine uses, also while another profile's agent runs, or a task or check runs on the machine. A dry run shows the steps and says why the setup can't run now (issue #2268).",
+      "tests": [
+        "lib::work_drive::the_setup_changes_nothing_when_the_owner_says_no",
+        "lib::work_drive::the_setup_refuses_while_the_agent_a_task_or_another_agent_runs"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-GENTLE-COPY-2268",
+      "area": "setup",
+      "claim": "The work drive setup copies gently, since a fast copy starved the boss's web UI on 2026-12-12: on one thread at low priority (Windows' background mode; in WSL the lowest nice value and idle disk priority), pausing 5 seconds at a time, before it writes more, while the machine's processors are 80% busy or more. Each copy is then compared with its original, file by file and byte by byte; what differs is copied again once, and a copy that can't be made whole fails, leaving the original as it was. Files keep their bytes, modification times and read-only marks, and links are copied as links (on Windows a folder's link to a place on the machine as a junction), pointing at the same place in the copy. A copy that stopped goes on where it stopped: whole files (the same size and modification time) are kept, a half-written one is written again, and what the original has no more goes. The originals are removed only once the copies are compared and the work folder or the variables point at them, following no link: a link goes, never what it leads to. Run again after a stop, the setup asks for no second elevation (the machine's record, work-drive.json in the Proofkin home, keeps the Dev Drive, which other profiles' setups use too), keeps what it copied and finishes, so a stop or failure loses nothing. A later setup leaves what is on the Dev Drive the record names where it is, though fsutil can't open it unelevated, as on most machines, and so can't tell it is a Dev Drive: it never copies a cache onto itself, nor removes an original that is, holds or is in its copy. Of two of the profile's folders bound for one place (its work folder's, and one left next to the profiles folder), it copies and moves the first, as proofkin profile set work-dir moves them, and the other stays where it is, so neither's files are lost (issue #2268).",
+      "tests": [
+        "lib::work_drive::copy::a_copy_pauses_while_the_processors_are_busy_and_copies_everything_whole",
+        "lib::work_drive::copy::a_copy_that_stopped_goes_on_where_it_stopped",
+        "lib::work_drive::copy::a_copy_is_compared_byte_by_byte_and_what_differs_is_copied_again",
+        "lib::work_drive::copy::removing_a_folder_follows_no_link",
+        "lib::work_drive::the_setup_moves_everything_once_and_goes_on_after_a_stop",
+        "lib::work_drive::a_later_setup_leaves_the_caches_on_the_work_drive_where_they_are",
+        "lib::work_drive::the_setup_moves_the_first_of_two_folders_bound_for_one_place_and_loses_neither"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-NO-ANTIVIRUS-2268",
+      "area": "setup",
+      "claim": "No step of proofkin setup work-drive, on any OS, touches antivirus exclusions: its commands are only the Dev Drive's (diskpart, the PowerShell that checks its drive, format, fsutil, schtasks), the variables' (setx) and Time Machine's (tmutil). The elevated process it starts runs a batch only when it is exactly the steps the setup builds for a Dev Drive (its folder made, diskpart's script, a check that the drive letter is a partition of that VHDX, format and fsutil devdrv trust of that drive, and a start-up task that only mounts it), with the task's PowerShell in the Windows folder as Windows says, not the environment, and its programs from Windows' system folder: a task that runs anything else, another volume, a check of another drive or none before the format, a step more (such as an fsutil that changes which filters attach to Dev Drives), diskpart commands smuggled in by a file name, or PowerShell from another folder is refused before it runs a thing; and it runs its steps in order until one fails, so no format runs once the check of its drive failed. The setup refuses a Dev Drive file whose path has a control character, a quote that ends diskpart's name or a character Windows refuses, and doubles in the task's PowerShell string each quote that would end it. It never writes over a report that is there. On every OS it tells the owner that antivirus exclusions are each organization's security decision, which Proofkin never changes (issue #2268).",
+      "tests": [
+        "lib::work_drive::no_step_touches_antivirus_exclusions",
+        "lib::work_drive::the_elevated_process_runs_only_the_setups_own_dev_drive_steps"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "WORK-DIR-FOLLOWERS-2268",
+      "area": "profiles",
+      "claim": "Changing a profile's work folder (proofkin profile set work-dir, or proofkin setup work-drive) also points the shared folders and linked repositories of the other profiles in its profiles folder that point into its worktrees or clones, such as its digital workers' (a worker shares its owner's folders at their paths), at their new paths, names those profiles, and repairs git's links between a moved repository and their worktrees, so git still works in a worktree a worker's stopped agent left behind; a move that fails puts their records back with it. It is refused, changing nothing, while one of those profiles' agents runs or a task or check works in one of its worktrees, and it holds those profiles until it is done, so none of their agents starts meanwhile (issue #2268).",
+      "tests": [
+        "lib::work_dir::a_workers_shared_folder_follows_its_owners_clone"
+      ]
+    },
+    {
+      "id": "WSL-HOST-REGISTRATIONS-2268",
+      "area": "machines",
+      "claim": "An agent in WSL whose PROOFKIN_HOME names a Proofkin home other than the account's own, as each test's does, never registers with its Windows host and says why, so tests never push the account's real WSL agents out of the guests a host reports. A running agent registers again every hour, and the host's agents forget, and remove, a registration not renewed for a day. Tasks count by home, so every other agent of a WSL home whose guest its host confirms gets the host's machine too, with its own limits and adding nothing to the count, though the host doesn't name it (an owner's digital worker whose start couldn't read the host, say): one home is never split into two machines, nor counted against two budgets (issue #2268).",
+      "tests": [
+        "lib::machine_link::a_tests_agent_never_registers_and_a_registration_not_renewed_goes",
+        "lib::machine_link::a_wsl_agent_counts_with_its_windows_host_only_when_the_host_confirms_it"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-LEFTOVER-COMPARED-2268",
+      "area": "setup",
+      "claim": "A toolchain cache's original that an earlier proofkin setup work-drive couldn't remove (a file in it was open) goes in a later setup, of any profile, only while its copy has all it holds, compared again file by file: what a program that used the old folder wrote in it since the copy keeps it where it is, and the setup says which file its copy hasn't got; what the copy holds more, written since with the new variables, is no reason to keep it and stays (issue #2268).",
+      "tests": [
+        "lib::work_drive::a_leftover_original_goes_only_while_its_copy_has_all_it_holds"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-FOLDER-PERMISSIONS-2268",
+      "area": "setup",
+      "claim": "On Windows, proofkin setup work-drive makes the folder of the Dev Drive's file, elevated, with a protected DACL that lets only SYSTEM and administrators use it, as SYSTEM mounts the file at start-up, and refuses one there already that another account owns or that is a link (a junction or symbolic link); and it makes the work folder on the Dev Drive, and the folders above it that aren't there, with a protected DACL that lets only the account, SYSTEM and administrators use them, as the account's own folders are, whatever the drive's root lets every account do, and refuses one there already that is a link or another account's (issue #2268).",
+      "tests": [
+        {"test": "lib::work_drive::system::windows::the_setup_makes_its_folders_for_their_owners_alone", "os": "windows"}
+      ]
+    }
+  ]
+}

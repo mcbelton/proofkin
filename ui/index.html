@@ -740,7 +740,10 @@
       <section class="runs-panel" aria-labelledby="runs-h">
         <div class="card-head panel-head">
           <h2 id="runs-h">Evidence runs</h2>
-          <span class="count" id="runs-count"></span>
+          <span class="head-actions">
+            <button type="button" class="btn small" id="runs-stats-btn" title="Where the plan runs' time and premium requests went, and what held each run up">Performance</button>
+            <span class="count" id="runs-count"></span>
+          </span>
         </div>
         <p class="muted small">Every plan run is saved with a verdict per claim, and so is every task that asked for checks or committed work. A claim is proven only by checks the peers' runtimes ran (or a sign-off), signed with their keys.</p>
         <ol class="task-list" id="runs-list"></ol>
@@ -2912,6 +2915,42 @@
         <div id="run-sharing-body"></div>
       </section>
       <div id="run-report" class="result" tabindex="0"></div>
+    </div>
+  </dialog>
+
+  <dialog id="run-stats-dialog" class="wide tall" aria-labelledby="run-stats-h" aria-describedby="run-stats-desc">
+    <div class="dialog-body run-stats-body">
+      <div class="card-head">
+        <h2 id="run-stats-h">Run performance</h2>
+        <span class="head-actions"><button type="button" class="btn small" id="run-stats-close" data-icon="close">Close</button></span>
+      </div>
+      <p class="muted small" id="run-stats-desc">Where your plan runs' time and premium requests went, from the ledger the boss keeps of each run as it goes, and what held each run up, with the plan change that would have helped. <span class="mono">proofkin runs stats</span> says the same.</p>
+      <form id="run-stats-form" class="run-stats-form" novalidate>
+        <div class="field">
+          <label for="run-stats-since">Since <span class="muted">(optional)</span></label>
+          <input id="run-stats-since" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 7d…" aria-describedby="run-stats-since-hint">
+          <span class="muted small" id="run-stats-since-hint">How far back: a number and m, h or d. Empty: every run.</span>
+        </div>
+        <div class="field">
+          <label for="run-stats-plan">Plan <span class="muted">(optional)</span></label>
+          <input id="run-stats-plan" type="text" inputmode="numeric" spellcheck="false" autocomplete="off" placeholder="e.g. 12…" aria-describedby="run-stats-plan-hint">
+          <span class="muted small" id="run-stats-plan-hint">The number on its card. Empty: every plan.</span>
+        </div>
+        <div class="dialog-actions">
+          <button type="submit" class="btn primary" id="run-stats-submit" data-icon="search">Show runs</button>
+        </div>
+      </form>
+      <p class="form-error" id="run-stats-error" role="alert"></p>
+      <p class="small" id="run-stats-said" role="status"></p>
+      <div class="tabs" role="tablist" aria-label="Run performance" id="run-stats-tabs" hidden>
+        <button type="button" role="tab" id="run-stats-tab-runs" data-tab="runs" aria-controls="run-stats-panel-runs" aria-selected="true">Runs</button>
+        <button type="button" role="tab" id="run-stats-tab-days" data-tab="days" aria-controls="run-stats-panel-days" aria-selected="false" tabindex="-1">Per day</button>
+        <button type="button" role="tab" id="run-stats-tab-members" data-tab="members" aria-controls="run-stats-panel-members" aria-selected="false" tabindex="-1">Per member</button>
+      </div>
+      <section role="tabpanel" id="run-stats-panel-runs" aria-labelledby="run-stats-tab-runs" class="tab-panel run-stats-panel" tabindex="0" hidden></section>
+      <section role="tabpanel" id="run-stats-panel-days" aria-labelledby="run-stats-tab-days" class="tab-panel run-stats-panel" tabindex="0" hidden></section>
+      <section role="tabpanel" id="run-stats-panel-members" aria-labelledby="run-stats-tab-members" class="tab-panel run-stats-panel" tabindex="0" hidden></section>
+      <div class="run-stats-empty" id="run-stats-empty" hidden></div>
     </div>
   </dialog>
 

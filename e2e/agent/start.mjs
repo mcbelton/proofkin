@@ -15,7 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inboxFiles, seed, verify } from "./seed.mjs";
+import { inboxFiles, runLedgers, seed, verify } from "./seed.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
@@ -125,7 +125,8 @@ function waitForLine(child, pattern, ms) {
 
 /**
  * Starts the test agent, and seeds its content unless `seeded` is false. Returns { link, origin,
- * token, home, log, stop }: `link` opens the page signed in (its token is in the fragment).
+ * token, home, log, stop, runs }: `link` opens the page signed in (its token is in the fragment),
+ * and `runs` are the ids of the earlier runs whose ledgers it has (seed.mjs, runLedgers).
  */
 export async function startAgent({ quiet = true, seeded = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proofkin-ux-"));
@@ -173,6 +174,13 @@ export async function startAgent({ quiet = true, seeded = true } = {}) {
   writeJson(path.join(profileDir, "inbox", "handlers.json"), inbox.handlers);
   writeJson(path.join(profileDir, "inbox", "runs.json"), inbox.runs);
   writeJson(path.join(profileDir, "inbox", "follows.json"), inbox.follows);
+  // Earlier plan runs' ledgers (#2267), which Run performance reads: no record of their own, so
+  // no other screen lists them.
+  const ledgers = runLedgers(Date.now());
+  for (const [id, text] of ledgers.files) {
+    fs.mkdirSync(path.join(profileDir, "runs", id), { recursive: true });
+    fs.writeFileSync(path.join(profileDir, "runs", id, "metrics.json"), text);
+  }
 
   const out = [];
   const child = spawn(binary(), ["--name", "boss", "--network", "local", "--listen", "127.0.0.1:0", "--ui", "--ui-port", "0", "--no-open"], {
@@ -214,7 +222,7 @@ export async function startAgent({ quiet = true, seeded = true } = {}) {
     }
     const token = new URLSearchParams(new URL(link).hash.slice(1)).get("t");
     if (!token) throw new Error(`the agent's link has no token: ${link}`);
-    const agent = { link, origin, token, home, dir, log, stop };
+    const agent = { link, origin, token, home, dir, log, stop, runs: ledgers.runs };
     if (seeded) await seed(agent);
     return agent;
   } catch (err) {

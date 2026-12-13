@@ -105,6 +105,12 @@ pub fn server(
     if let Ok(floors) = std::env::var(crate::resources::FLOORS_ENV) {
         env.insert(crate::resources::FLOORS_ENV.to_owned(), floors);
     }
+    // Its checks count for the profile whose work folder holds them (#2268), though the
+    // provider doesn't pass the variable on (see INHERITED_CREDENTIAL_VARS).
+    let work_dir = crate::profile::WORK_DIR_VAR;
+    if let Some(dir) = std::env::var(work_dir).ok().filter(|dir| !dir.is_empty()) {
+        env.insert(work_dir.to_owned(), dir);
+    }
     let limits = crate::resources::check_limits();
     if !limits.is_empty() {
         env.insert(
@@ -2198,73 +2204,279 @@ mod tests {
 
     /// How long the slow check waits, in seconds, once it has started.
     const SLOW_CHECK_SECS: u64 = 300;
-    /// How long a slow-check test may take. It stays well below [`SLOW_CHECK_SECS`], so a
-    /// server that waited for the slow check fails it, and leaves a busy machine time to start
-    /// the checks' shells (#389).
-    const SLOW_TEST_LIMIT: Duration = Duration::from_secs(60);
+    /// How long a slow-check run's exchange may take, from the slow call to the end of the
+    /// server's output. It stays well below [`SLOW_CHECK_SECS`], so a server that waited for the
+    /// slow check fails it, and leaves a busy machine time to start the checks' shells (#389).
+    const SLOW_TEST_LIMIT: Duration = Duration::from_secs(30);
+    /// How long the run's runtime may take to end after that, and then the slow check's
+    /// processes to be gone.
+    const SLOW_TEST_END_LIMIT: Duration = Duration::from_secs(10);
 
-    async fn with_slow_check(
-        client: impl AsyncFnOnce(DuplexStream, Lines<BufReader<DuplexStream>>),
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let started = dir.path().join("started.txt");
-        let mut server = checks(dir.path());
+    /// What a slow-check run's client does once the slow check runs, before it closes the
+    /// server's input and expects its output to end.
+    #[derive(Clone, Copy, Debug)]
+    enum Scenario {
+        /// It cancels the slow call, then calls another check.
+        CancelRunning,
+        /// It calls another check twice, then cancels the first of those, still waiting, and
+        /// the slow call.
+        CancelWaiting,
+        /// Nothing: it closes the input while the slow check runs.
+        CloseInput,
+    }
+
+    impl Scenario {
+        async fn play(
+            self,
+            input: &mut DuplexStream,
+            replies: &mut Lines<BufReader<DuplexStream>>,
+        ) {
+            match self {
+                Self::CancelRunning => {
+                    send(input, cancel(1)).await;
+                    send(input, check_request(2, "test")).await;
+                    expect_passed(replies, 2, MAX_RUNS - 2).await;
+                }
+                Self::CancelWaiting => {
+                    send(input, check_request("waiting", "test")).await;
+                    send(input, check_request(3, "test")).await;
+                    send(input, cancel("waiting")).await;
+                    send(input, cancel(1)).await;
+                    expect_passed(replies, 3, MAX_RUNS - 2).await;
+                }
+                Self::CloseInput => {}
+            }
+        }
+    }
+
+    /// How far a slow-check run got, to say what was still running if it runs out of time.
+    #[derive(Default)]
+    struct Progress {
+        client: std::sync::Mutex<&'static str>,
+        server_ended: std::sync::atomic::AtomicBool,
+        output_closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Progress {
+        fn client_is(&self, doing: &'static str) {
+            *self.client.lock().unwrap() = doing;
+        }
+
+        /// What still ran after `limit`: the client, the server task, its output, and the
+        /// slow check's processes in `dir`.
+        fn stuck(&self, scenario: Scenario, limit: Duration, dir: &Path) -> String {
+            use std::sync::atomic::Ordering::SeqCst;
+            let running = crate::evidence::processes_in(dir);
+            format!(
+                "{scenario:?} still ran after {} s: the client was {}; the server task {}; its \
+                 output {}; the slow check's processes running: {}",
+                limit.as_secs(),
+                self.client.lock().unwrap(),
+                if self.server_ended.load(SeqCst) {
+                    "had ended"
+                } else {
+                    "had not ended"
+                },
+                if self.output_closed.load(SeqCst) {
+                    "had closed"
+                } else {
+                    "was still open"
+                },
+                if running.is_empty() {
+                    "none".to_owned()
+                } else {
+                    running.join(", ")
+                },
+            )
+        }
+    }
+
+    /// A slow-check run's exchange: a server whose slow check leaves a process running that
+    /// holds its output open after its parent exited, out of reach of a stop by parent links
+    /// (`taskkill /T`), as ping once was (#2348); and a client that calls the slow check, waits
+    /// for it to run, plays `scenario`, then closes the server's input and expects its output
+    /// to end.
+    async fn exchange(scenario: Scenario, dir: &Path, progress: &Progress) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let started = dir.join("started.txt");
+        let mut server = checks(dir);
+        // Slots of its own: the slow check never waits behind other tests' checks.
+        server.slots = Ok(CheckSlots {
+            home: dir.join("home"),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        });
+        // On Windows PowerShell waits, not ping, which fails at once in a sandbox without a
+        // network.
         let slow = if cfg!(windows) {
-            format!("echo started>started.txt & ping -n {SLOW_CHECK_SECS} 127.0.0.1 >nul")
+            let sleep =
+                format!("powershell -NoProfile -Command Start-Sleep {SLOW_CHECK_SECS} >nul");
+            format!("cmd /d /c start /b {sleep} & echo started>started.txt & {sleep}")
         } else {
-            format!("echo started >started.txt; sleep {SLOW_CHECK_SECS}")
+            let sleep = format!("sleep {SLOW_CHECK_SECS}");
+            format!("({sleep} &); echo started >started.txt; {sleep}")
         };
         server.checks.insert("slow".into(), slow);
         let (mut input, reader) = tokio::io::duplex(4096);
         let (writer, output) = tokio::io::duplex(4096);
-        let client = async move {
+        let serve = async {
+            serve_on(reader, writer, server).await.unwrap();
+            progress.server_ended.store(true, SeqCst);
+        };
+        let client = async {
+            progress.client_is("waiting for the slow check to start");
             send(&mut input, check_request(1, "slow")).await;
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            client(input, BufReader::new(output).lines()).await;
+            progress.client_is("playing its part");
+            let mut replies = BufReader::new(output).lines();
+            scenario.play(&mut input, &mut replies).await;
+            progress.client_is("waiting for the end of the server's output");
+            drop(input);
+            assert!(replies.next_line().await.unwrap().is_none());
+            progress.output_closed.store(true, SeqCst);
         };
-        let (result, ()) = tokio::time::timeout(SLOW_TEST_LIMIT, async {
-            tokio::join!(serve_on(reader, writer, server), client)
-        })
-        .await
-        .expect("the slow check should not hold up the server");
-        result.unwrap();
+        tokio::join!(serve, client);
     }
 
-    #[tokio::test]
-    async fn cancelling_a_running_call_stops_it_without_a_reply_and_counts_the_run() {
-        with_slow_check(async |mut input, mut replies| {
-            send(&mut input, cancel(1)).await;
-            send(&mut input, check_request(2, "test")).await;
-            expect_passed(&mut replies, 2, MAX_RUNS - 2).await;
-            drop(input);
-            assert!(replies.next_line().await.unwrap().is_none());
-        })
-        .await;
+    /// What a slow-check run's thread says: how its exchange ended, then that its runtime did.
+    enum Ended {
+        Exchange(std::thread::Result<Result<(), String>>),
+        Runtime,
     }
 
-    #[tokio::test]
-    async fn cancelling_a_waiting_call_drops_it_without_counting_a_run() {
-        with_slow_check(async |mut input, mut replies| {
-            send(&mut input, check_request("waiting", "test")).await;
-            send(&mut input, check_request(3, "test")).await;
-            send(&mut input, cancel("waiting")).await;
-            send(&mut input, cancel(1)).await;
-            expect_passed(&mut replies, 3, MAX_RUNS - 2).await;
-            drop(input);
-            assert!(replies.next_line().await.unwrap().is_none());
-        })
-        .await;
+    /// Runs `scenario` ([`exchange`]) in a runtime of its own on a thread of its own, as
+    /// `#[tokio::test]` would, and waits for it all to end: the exchange [`SLOW_TEST_LIMIT`] at
+    /// most, then the runtime and the slow check's processes [`SLOW_TEST_END_LIMIT`] each. An
+    /// ending runtime waits for its blocking tasks, as a read of a pipe that a process left
+    /// running holds open (#2348). If any of it runs out of time, it fails saying what was still
+    /// running. How long it all took.
+    fn with_slow_check(scenario: Scenario) -> Duration {
+        use std::sync::mpsc::RecvTimeoutError;
+        let began = std::time::Instant::now();
+        let dir = tempfile::tempdir().unwrap();
+        let progress = std::sync::Arc::new(Progress::default());
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (dir, progress) = (dir.path().to_path_buf(), progress.clone());
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let exchanged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.block_on(async {
+                        let exchange = exchange(scenario, &dir, &progress);
+                        tokio::pin!(exchange);
+                        // What still runs is said before the exchange is dropped.
+                        tokio::time::timeout(SLOW_TEST_LIMIT, &mut exchange)
+                            .await
+                            .map_err(|_| progress.stuck(scenario, SLOW_TEST_LIMIT, &dir))
+                    })
+                }));
+                let _ = ended.send(Ended::Exchange(exchanged));
+                progress.client_is("done, and its runtime was ending");
+                drop(runtime);
+                let _ = ended.send(Ended::Runtime);
+            }
+        });
+        let stuck = |limit, why| format!("{} ({why})", progress.stuck(scenario, limit, dir.path()));
+        // The runtime's own timer gives up first, unless something blocks the thread it runs on.
+        let limit = SLOW_TEST_LIMIT + SLOW_TEST_END_LIMIT;
+        match end.recv_timeout(limit) {
+            Ok(Ended::Exchange(Ok(Ok(())))) => {}
+            Ok(Ended::Exchange(Ok(Err(said)))) => panic!("{said}"),
+            Ok(Ended::Exchange(Err(panic))) => std::panic::resume_unwind(panic),
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("{}", stuck(limit, "something blocked its runtime's thread"))
+            }
+            Ok(Ended::Runtime) | Err(RecvTimeoutError::Disconnected) => {
+                panic!("{scenario:?}: its thread ended before it said how the exchange went")
+            }
+        }
+        if !matches!(end.recv_timeout(SLOW_TEST_END_LIMIT), Ok(Ended::Runtime)) {
+            panic!(
+                "{}",
+                stuck(
+                    SLOW_TEST_END_LIMIT,
+                    "its runtime didn't end: it waits for its blocking tasks"
+                )
+            );
+        }
+        let gone = std::time::Instant::now() + SLOW_TEST_END_LIMIT;
+        loop {
+            let running = crate::evidence::processes_in(dir.path());
+            if running.is_empty() {
+                return began.elapsed();
+            }
+            assert!(
+                std::time::Instant::now() < gone,
+                "{scenario:?}: the slow check's processes still ran {} s after the run ended: {}",
+                SLOW_TEST_END_LIMIT.as_secs(),
+                running.join(", ")
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
-    #[tokio::test]
-    async fn closing_the_input_stops_the_running_check_and_ends_the_server() {
-        with_slow_check(async |input, mut replies| {
-            drop(input);
-            assert!(replies.next_line().await.unwrap().is_none());
-        })
-        .await;
+    #[test]
+    fn cancelling_a_running_call_stops_it_without_a_reply_and_counts_the_run() {
+        with_slow_check(Scenario::CancelRunning);
+    }
+
+    #[test]
+    fn cancelling_a_waiting_call_drops_it_without_counting_a_run() {
+        with_slow_check(Scenario::CancelWaiting);
+    }
+
+    #[test]
+    fn closing_the_input_stops_the_running_check_and_ends_the_server() {
+        with_slow_check(Scenario::CloseInput);
+    }
+
+    /// #2348: each slow-check scenario 50 times in a row, each run in a runtime of its own as
+    /// a test's, ends on time, the slow check's processes too. Each scenario stops at its first
+    /// failure. It prints how many runs of each passed, the slowest of each and the time of all
+    /// 150 (24 s on a Windows worker): run it by name to see them, with `cargo test --lib --
+    /// checks_mcp::tests::the_slow_check_scenarios_end_on_time_50_times_each --exact
+    /// --nocapture`.
+    #[test]
+    fn the_slow_check_scenarios_end_on_time_50_times_each() {
+        const RUNS: usize = 50;
+        let began = std::time::Instant::now();
+        let mut said = Vec::new();
+        let mut failed = Vec::new();
+        for scenario in [
+            Scenario::CancelRunning,
+            Scenario::CancelWaiting,
+            Scenario::CloseInput,
+        ] {
+            let (mut passed, mut slowest) = (0, Duration::ZERO);
+            while passed < RUNS {
+                match std::panic::catch_unwind(|| with_slow_check(scenario)) {
+                    Ok(took) => (passed, slowest) = (passed + 1, slowest.max(took)),
+                    Err(panic) => {
+                        let why = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("it panicked");
+                        failed.push(format!("{scenario:?}, run {}: {why}", passed + 1));
+                        break;
+                    }
+                }
+            }
+            said.push(format!(
+                "{scenario:?}: {passed}/{RUNS} passed, the slowest in {:.2} s",
+                slowest.as_secs_f64()
+            ));
+        }
+        said.push(format!("all in {:.1} s", began.elapsed().as_secs_f64()));
+        let said = said.join("\n");
+        println!("{said}");
+        assert!(failed.is_empty(), "{said}\n{}", failed.join("\n"));
     }
 
     #[tokio::test(start_paused = true)]

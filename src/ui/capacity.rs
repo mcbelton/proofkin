@@ -1,11 +1,13 @@
 //! The boss's capacity reviews (#1114): every minute it looks at its peers' machines, and
 //! once an hour at whether their tasks keep waiting. A machine under pressure, or a peer
 //! whose tasks wait while its machine has room, gets a proposal for its limits with the
-//! evidence (see [`crate::capacity::review`]). The boss applies it itself only with
-//! automatic limits on and within its owner's ranges; otherwise it goes to the peer for its
-//! owner to apply. Each goes to the feed and the machine's card.
+//! evidence (see [`crate::capacity::review`]); and a machine whose work folders moved gets one
+//! look once its checks since measured the move, for a higher task budget if it freed
+//! processors (#2268, see [`crate::capacity::after_moves`]). The boss applies a proposal itself
+//! only with automatic limits on and within its owner's ranges; otherwise it goes to the peer
+//! for its owner to apply. Each goes to the feed and the machine's card.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +38,9 @@ struct State {
     proposed: BTreeMap<String, u64>,
     /// The latest proposal for each peer as its machine's card shows it.
     shown: BTreeMap<String, (u64, Value)>,
+    /// The moves of machines' work folders looked at, by machine and when it moved: each
+    /// gets one look (#2268).
+    moves: BTreeSet<(String, u64)>,
 }
 
 impl Reviews {
@@ -78,6 +83,16 @@ impl Reviews {
             .proposed
             .get(peer)
             .is_none_or(|&at| now.saturating_sub(at) >= HOUR_MS)
+    }
+
+    /// Whether the move of `machine`'s work folders at `at_ms` was looked at already.
+    fn looked_at(&self, machine: &str, at_ms: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.moves.contains(&(machine.to_owned(), at_ms))
+    }
+
+    fn look_at(&self, machine: String, at_ms: u64) {
+        self.state.lock().unwrap().moves.insert((machine, at_ms));
     }
 
     fn show(&self, proposal: &LimitProposal, outcome: &Outcome, now: u64) {
@@ -125,19 +140,32 @@ async fn review(s: &AppState) {
     let history = s.agent.machine_history();
     let long_checks = long_checks(s, now);
     let (looks, hourly) = s.capacity.look(&peers, now);
-    let proposals = crate::capacity::review(
-        &Observed {
-            peers: &peers,
-            history: &history,
-            looks: &looks,
-            long_checks: &long_checks,
-            now_ms: now,
-        },
-        hourly,
-    );
+    let observed = Observed {
+        peers: &peers,
+        history: &history,
+        looks: &looks,
+        long_checks: &long_checks,
+        now_ms: now,
+    };
+    let mut proposals: Vec<(LimitProposal, Option<(String, u64)>)> =
+        crate::capacity::review(&observed, hourly)
+            .into_iter()
+            .map(|proposal| (proposal, None))
+            .collect();
+    // A machine whose work folders moved gets one look once its checks since measured it
+    // (#2268): a proposal, or nothing.
+    for look in crate::capacity::after_moves(&observed) {
+        if s.capacity.looked_at(&look.machine, look.at_ms) {
+            continue;
+        }
+        match look.proposal {
+            Some(proposal) => proposals.push((proposal, Some((look.machine, look.at_ms)))),
+            None => s.capacity.look_at(look.machine, look.at_ms),
+        }
+    }
     let auto = s.profile_now().config.plan_auto_limits;
     let mut changed = false;
-    for proposal in proposals {
+    for (proposal, moved) in proposals {
         if !s.capacity.due(&proposal.peer, now) {
             continue;
         }
@@ -156,6 +184,9 @@ async fn review(s: &AppState) {
             );
         }
         s.capacity.show(&proposal, &outcome, now);
+        if let Some((machine, at_ms)) = moved {
+            s.capacity.look_at(machine, at_ms);
+        }
         changed = true;
     }
     if changed {

@@ -1647,6 +1647,58 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .run-verdict[data-pass="true"] { color: var(--success); }
 .run-verdict[data-pass="false"] { color: var(--danger); }
 #run-delete-error:empty { display: none; }
+/* Run performance (#2267): where the plan runs' time and premium requests went, from their
+   ledgers, each run with its bottleneck flags, and per day and per member, on tabs. Its filters'
+   row is the Documents form's: the fields align at the top, so a hint hangs under its input, and
+   the button starts where the inputs do (under the labels' 20 px line and the field's 4 px gap),
+   the inputs and the button 36 px high. */
+.run-stats-body > p { margin: 0; }
+#run-stats-error:empty { display: none; }
+.run-stats-form { display: flex; flex-direction: row; flex-wrap: wrap; align-items: flex-start; gap: 10px 12px; padding: 0; }
+.run-stats-form .field { flex: 1 1 200px; min-width: 0; }
+.run-stats-form .field > label { line-height: 20px; }
+.run-stats-form .field > label .muted { font-weight: 400; }
+.run-stats-form input { min-width: 0; max-width: 100%; }
+.run-stats-form input, .run-stats-form .btn { height: 36px; }
+.run-stats-form .btn { padding-block: 0; }
+.run-stats-form .dialog-actions { flex: 0 0 auto; margin-left: auto; margin-top: 24px; }
+.tab-panel.run-stats-panel { gap: 12px; }
+.run-stats-runs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.run-stats-run { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.run-stats-run p { margin: 0; }
+.run-stats-run-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; }
+.run-stats-run-head h3 { margin: 0; font-size: 14px; min-width: 0; }
+.run-stats-run-head .btn { flex: none; white-space: nowrap; }
+/* Its time and its premium requests side by side where they fit, one under the other where not. */
+.run-stats-split { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px 20px; align-items: start; }
+.run-stats-table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+.run-stats-table caption { caption-side: top; text-align: left; padding-bottom: 4px; font-weight: 600; }
+.run-stats-table th, .run-stats-table td { padding: 3px 8px; text-align: left; vertical-align: baseline; border-bottom: 1px solid var(--border); }
+.run-stats-table thead th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.run-stats-table tbody th { font-weight: 400; }
+.run-stats-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* A part's share of the run's time: a bar beside its percentage, which says it in words. */
+.run-stats-bar { display: inline-block; width: 64px; height: 8px; margin-right: 6px; overflow: hidden; vertical-align: middle; border-radius: 4px; background: var(--surface-3); }
+.run-stats-bar > span { display: block; height: 100%; background: var(--accent); }
+.run-stats-flags { display: flex; flex-direction: column; gap: 6px; }
+.run-stats-flags h4 { margin: 0; font-size: 13px; }
+.run-stats-flag-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.run-stats-flag { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); background: var(--surface-2); }
+.run-stats-facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin: 0; font-size: 12.5px; }
+.run-stats-facts > div { display: flex; gap: 4px; min-width: 0; }
+.run-stats-facts dt { color: var(--muted); }
+.run-stats-facts dt::after { content: ":"; }
+.run-stats-facts dd { margin: 0; min-width: 0; }
+.run-stats-flag code { font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: var(--text); }
+.run-stats-skipped h3 { margin: 0 0 4px; font-size: 13px; }
+.run-stats-skipped ul { margin: 0; padding-left: 18px; font-size: 12.5px; }
+.run-stats-empty { display: flex; flex-direction: column; gap: 8px; }
+.run-stats-empty .empty { margin: 0; }
+@media (forced-colors: active) {
+  .run-stats-bar { border: 1px solid CanvasText; }
+  .run-stats-bar > span { forced-color-adjust: none; background: Highlight; }
+  .run-stats-flag { border-left-color: CanvasText; }
+}
 /* plan-lessons in the run dialog: Add lesson, then each lesson with its counts and the owner's say. */
 .lesson-add { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .lesson-add .form-error:empty, .lesson-error:empty { display: none; }

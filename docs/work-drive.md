@@ -1,0 +1,317 @@
+# Work drive: a profile's work folders where builds run fast
+
+A worker's checks build and test in the profile's **work folders**: its worktrees, its clones
+of linked repositories, and the toolchains' caches (`CARGO_HOME`, `RUSTUP_HOME`, npm's cache
+and the like). Where they are can cost the checks much of their time, and `proofkin doctor
+--profile <profile>` says so for the OS it runs on ([what it says](doctor-work-folders.md),
+issue #2268). Its fix is one command, run with the profile's agent stopped:
+
+```powershell
+proofkin setup work-drive --profile worker --dry-run    # shows the steps, changes nothing
+proofkin setup work-drive --profile worker
+```
+
+| OS | What it does |
+| --- | --- |
+| Windows | Makes a Dev Drive, which Defender scans in performance mode, and moves the work folders onto it: the worktrees and clones by the profile's [work folder](work-folder.md), the caches by their variables |
+| WSL | Moves the worktrees and clones from `/mnt/` (Windows' file system, which WSL reaches over 9P) to the distribution's own file system, by the profile's work folder |
+| macOS | Keeps Spotlight and Time Machine out of the work folders |
+| Linux | Changes nothing, and says why |
+
+- [Consent and a dry run](#consent-and-a-dry-run)
+- [Windows](#windows)
+- [WSL](#wsl)
+- [macOS](#macos)
+- [Linux](#linux)
+- [How it copies](#how-it-copies)
+- [When it refuses](#when-it-refuses)
+- [Antivirus](#antivirus)
+- [After the move](#after-the-move)
+- [From a worker's join script](#from-a-workers-join-script)
+
+## Consent and a dry run
+
+It shows each step, with the commands it runs, before it does anything, then asks `Go ahead
+with these steps? [y/N]`. Only `y` or `yes` goes ahead. Anything else changes nothing, and so
+does running it without a terminal to ask on: it stops, saying to run it in a terminal, or
+with `--dry-run`.
+
+`--dry-run` shows the steps, asks nothing and changes nothing. If the setup couldn't run now, it
+still shows them, and ends with why (*Not now: profile 'worker''s agent is running…*).
+
+A dry run on Windows, shortened (the Dev Drive's file and size are the defaults, and its letter
+is the highest one free):
+
+```text
+Work drive of profile worker on Windows:
+Steps:
+  1. Make a Dev Drive: C:\ProgramData\Proofkin\work-drive.vhdx, a VHDX that grows as it fills, to at most 100 GB, formatted as a Dev Drive (ReFS) that Windows trusts, as W:; and a scheduled task, Proofkin\Mount work drive, that does nothing but mount it when Windows starts. Both need elevation: Windows asks once.
+       make the folder C:\ProgramData\Proofkin, which only SYSTEM and administrators may use
+       diskpart /s, with a script it writes in C:\ProgramData\Proofkin, reading:
+         …
+       check that W: is the partition diskpart made of C:\ProgramData\Proofkin\work-drive.vhdx, with no file system yet
+       format W: /DevDrv /Q /V:Proofkin, reading:
+         Y
+       fsutil devdrv trust W:
+       schtasks /Create /TN "Proofkin\Mount work drive" /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR "…"
+  2. Copy the worktrees (…) and the clones (…) beside their new places in W:\proofkin, gently: …
+  3. Point profile worker's work folder at W:\proofkin, as proofkin profile set work-dir does: …
+  4. Copy CARGO_HOME (…) to W:\proofkin\caches\cargo and RUSTUP_HOME (…) to W:\proofkin\caches\rustup gently, as above, and compare each copy with its original.
+  5. Point CARGO_HOME and RUSTUP_HOME at the copies for your account, and PATH at … in place of …, through the registry, keeping every other entry as it is:
+       set PATH in HKCU\Environment (REG_EXPAND_SZ) to: …
+       setx CARGO_HOME W:\proofkin\caches\cargo
+       setx RUSTUP_HOME W:\proofkin\caches\rustup
+  6. Remove the originals of CARGO_HOME (…) and RUSTUP_HOME (…), following no link: a link goes, never what it leads to.
+Notes:
+  - Antivirus exclusions stay as they are: what antivirus scans is each organization's security decision, and Proofkin never changes it. On a Dev Drive, Defender scans in performance mode, after each write.
+  - the pnpm store (…) stays where it is: no variable moves it; move it to the Dev Drive by its own setting.
+  - The setup makes the work folder W:\proofkin so that only your account, SYSTEM and administrators may use it, as your account's own folders are: no other account on this machine can change what runs from it.
+  - Close the terminals and editors that run these toolchains until the setup is done: they use the old folders.
+Nothing changed: --dry-run only shows the steps.
+```
+
+Without `--dry-run`, a setup that makes a Dev Drive asks two questions before it shows its steps:
+where the Dev Drive's file goes (by default `%ProgramData%\Proofkin\work-drive.vhdx`) and how
+large it may grow (by default 100, in GB, and at least 50). `--vhdx <file>` and `--size <GB>`
+answer them. In WSL it asks which folder on the distribution's own file system should hold the
+worktrees and clones (by default `~/proofkin-work`), which `--to <folder>` answers. With no
+terminal to ask on, a question gets its default.
+
+The setup exits with success when it did the steps, only showed them, had nothing to do, or you
+said no. When it refused, or a step failed, it exits with an error that says why.
+
+## Windows
+
+The setup works only where `fsutil devdrv query` says Dev Drives are allowed (Windows 11 22H2
+and later, unless the organization's policy turns them off); elsewhere it says why and changes
+nothing. Work folders on a Dev Drive Windows trusts stay where they are.
+
+1. **Make a Dev Drive.** It asks where its file goes and how large it may grow (see above).
+   It makes the folder that holds the file so that only SYSTEM and administrators may use it,
+   since SYSTEM mounts the file at start-up: a folder there already must be theirs, and not a
+   link (a junction or symbolic link), and gets the same permissions; one another account made
+   stops the step. It makes a dynamic VHDX, which grows as it fills, attaches it (`diskpart`,
+   with a script file, so it stops at the first command that fails), checks with Windows'
+   storage cmdlets that the drive letter is a partition of that VHDX with no file system yet,
+   formats it as a Dev Drive (`format /DevDrv`), trusts it (`fsutil devdrv trust`), and gives
+   it the highest free drive letter. A scheduled task, `Proofkin\Mount work drive`, run by
+   SYSTEM when Windows starts, does nothing but mount it (`Mount-DiskImage`). These steps need
+   elevation: Windows asks once, for all of them, to run this program again as an
+   administrator with only those steps.
+2. **Copy the worktrees and clones** beside their new places on it, gently (see [How it
+   copies](#how-it-copies)), and compare each copy with its original. It makes the work folder,
+   `<drive>:\proofkin`, so that only your account, SYSTEM and administrators may use it, as
+   your account's own folders are, whatever the drive's root lets every account do: no other
+   account can change the worktrees, clones and caches there, nor what runs from them. A work
+   folder there already must be your account's, SYSTEM's or the administrators', and not a
+   link.
+3. **Point the profile's work folder** at `<drive>:\proofkin`, as `proofkin profile set
+   work-dir` does: the worktrees go to `<drive>:\proofkin\worktrees\<profile>`, the clones to
+   `<drive>:\proofkin\repos\<profile>`, their shared folders and linked repositories follow, and
+   so do those of the other profiles that point into them (its digital workers'), git's links
+   to the worktrees are repaired, and the originals are removed.
+4. **Copy the caches** to `<drive>:\proofkin\caches`: `CARGO_HOME`, `RUSTUP_HOME`, and the
+   caches of npm, Yarn, pip, uv, Go, NuGet and Gradle where they exist, and compare them.
+5. **Point their variables at the copies** for your account (`setx`), and `PATH` at the new
+   `CARGO_HOME\bin` in place of the old one: your account's own `PATH` (`HKCU\Environment`), read
+   and written through the registry as Unicode, of the type it has, every other entry as it is
+   (none of a tool's text, which a console's code page would change), then running programs are
+   told, as `setx` does. No junction is left behind. The pnpm store and the Maven repository
+   have no variable that moves them: the setup names them, and they stay.
+6. **Remove the caches' originals.** One an earlier setup couldn't remove (a file in it was
+   open) goes in a later setup only while its copy has all it holds, compared again: what a
+   program that used the old folder wrote in it since keeps it there, and the setup says so.
+
+Then open a new terminal, or sign out and in, so programs see the new variables, and check
+the result with `proofkin doctor --profile <profile>`. Close the terminals and editors that
+run these toolchains until the setup is done: they use the old folders.
+
+The start-up task is why the work folders are there when Windows starts again: an agent whose
+work folder isn't there refuses to start ([when the agent
+starts](work-folder.md#when-the-agent-starts)). If you decline the elevation, or one of its
+steps fails, the setup stops there and says what failed. If the steps made the VHDX before they
+stopped, detach it in Disk Management and delete it before you run the setup again, since the
+setup refuses a file that is there already.
+
+The Proofkin home keeps a record of the drive (`work-drive.json`), so the setup of another
+profile on the machine uses the same Dev Drive, with no second elevation, and leaves what is on
+it where it is: unelevated, fsutil can't open a volume on most machines, so it can't tell that
+drive is a Dev Drive. To use a Dev Drive the machine has already, name a folder on it: `--to
+E:\proofkin`. It must be on a Dev Drive Windows trusts, with room for what moves, and no drive
+is made then. fsutil tells only from an elevated prompt on most machines: run the setup from
+one to use `--to`.
+
+The Dev Drive holds the worktrees, so the agent's disk floor, and the free disk space its
+machine line shows, count its free space too: the worktrees' volume, beside the Proofkin
+home's ([limits per agent](../README.md#limits-per-agent)).
+
+## WSL
+
+The worktrees and clones move from under `/mnt/` to `~/proofkin-work` (it asks, with that as
+its answer by default), or to the folder `--to` names, by the profile's work folder, as on
+Windows' steps 2 and 3. The folder must be an absolute path on the distribution's own file
+system, not under `/mnt/`: if your home folder is under `/mnt/` too, name one with `--to`. A
+cache under `/mnt/` stays: the setup names it and the variable that moves it, which your
+shell's profile sets. With the worktrees and clones on the distribution's own file system
+already, there is nothing to move.
+
+## macOS
+
+For each work folder Spotlight indexes, it writes a `.metadata_never_index` file in it, the
+mark `proofkin doctor` checks; if Spotlight still indexes one, add it in **System Settings ›
+Spotlight › Search Privacy**. For those Time Machine backs up, it runs `tmutil addexclusion`,
+which keeps each out wherever it moves and needs no administrator. It makes a folder that isn't
+there yet first, so there is something to exclude. Nothing moves. If both leave out every work
+folder already, there is nothing to do.
+
+## Linux
+
+It changes nothing, with `--dry-run` or without, and says why: what the setup fixes elsewhere
+(Defender's scans off a Dev Drive on Windows, WSL's `/mnt/`, Spotlight and Time Machine on
+macOS) doesn't slow builds on Linux. What can is an endpoint agent's scans, which Proofkin
+never changes: `proofkin doctor --profile <profile>` shows its share of the processors during
+the profile's last checks ([Linux](doctor-work-folders.md#linux)).
+
+## How it copies
+
+A fast copy starved the boss's web UI on 2026-12-12, so the setup copies gently:
+
+- on one thread, at low priority (Windows' background mode, which lowers the thread's
+  processor, disk and memory priority; in WSL, the lowest nice value and idle disk priority);
+- pausing while the processors are 80% busy or more: it looks at them before each file and
+  after every 16 MiB it reads or writes, and, once paused, every 5 seconds, going on when they
+  are under 80%. It says so as it goes (*paused: the processors are 91% busy; the copy goes on
+  once they are under 80%*, then *going on*).
+
+Files keep their contents, modification times (git and builds go by them) and read-only
+marks. Links are copied as links, never followed, and a link into a folder that moves points
+at the same place in the copy (on Windows, a folder's link to a place on the machine is
+copied as a junction, which needs no privilege; any other link is a symbolic link, which
+Windows lets you make with Developer Mode on, or elevated: without either the copy fails,
+saying so, and the original stays as it was).
+
+Each copy is then compared with its original, file by file and byte by byte. What differs is
+copied again; a copy that still differs fails the setup, and the original stays as it was.
+The originals are removed last, once the work folder or the variables point at the copies,
+following no link: a link goes, never what it leads to.
+
+So a setup that stops, or fails, loses nothing. Until the work folder points at them, the copies
+of the worktrees and clones wait beside their places as `.<name>.proofkin-copy`. Run the setup
+again: it makes no second Dev Drive, keeps the files it copied whole (the same size and
+modification time), copies again a file it was writing, removes from the copy what the original
+has no more, and goes on.
+
+## When it refuses
+
+It refuses, asking and changing nothing:
+
+- while the profile's agent runs: stop it, run the setup, then start it again (a digital
+  worker stops with its owner's agent). The setup holds the agent's lock while it works, so
+  no agent starts with the profile meanwhile;
+- while a `proofkin join` of the profile didn't finish: run that command again first;
+- while a task or check works in one of the profile's worktrees;
+- when it moves the caches every agent on the machine uses: while another profile's agent
+  runs on the machine, or a task or check runs there.
+
+A dry run shows its steps all the same, and ends with the reason (*Not now: …*). A real run
+also refuses, before it shows its steps, a work folder that `proofkin profile set work-dir`
+refuses ([setting it](work-folder.md#setting-it), [when a change is
+refused](work-folder.md#when-a-change-is-refused)): among them, while the agent of another
+profile whose shared folders point into the profile's clones, such as its digital worker's,
+runs. It holds those profiles too until it is done, so none of their agents starts meanwhile.
+
+Before it shows its steps, a real run or a dry run also refuses, saying why:
+
+- a profile that doesn't exist;
+- on Windows: a Dev Drive file that isn't the absolute path of a `.vhdx` file, has a control
+  character (such as a line break), `"`, `<`, `>`, `|`, `?`, `*` or `%` in its path, or is
+  there already; a size under 50 GB, or too small for what moves (those folders' size, a tenth
+  more and 1 GiB); a volume that holds the file with less room than that; no free drive letter
+  (D: to Z:); a `--to` folder that isn't an absolute path on a Dev Drive Windows trusts, or one
+  fsutil can't tell is (unelevated, on most machines), or has too little room for what moves
+  (`--to` can't be combined with `--vhdx` or `--size`); a Dev Drive an earlier setup made that
+  isn't mounted (start Windows again: the task mounts it); an account's own `PATH` the registry
+  can't give as text, when it moves `CARGO_HOME`: the PATH it wrote would lose the entries of
+  the one there;
+- in WSL: a folder that isn't an absolute path, is under `/mnt/`, or has too little room for
+  what moves.
+
+## Antivirus
+
+The setup never changes antivirus exclusions, on any OS: what antivirus scans is each
+organization's security decision, and the setup says so. On a Dev Drive, Defender still
+scans, in performance mode: after each write rather than during it. The elevated process the
+setup starts runs only the steps that make its Dev Drive and the start-up task, exactly as the
+setup builds them (`diskpart`, its check of the drive with Windows' own PowerShell, `format`,
+`fsutil devdrv trust` and `schtasks`, from the folder Windows says is its system folder, not
+one the environment names), and refuses anything else before it runs a thing.
+
+## After the move
+
+As each of a profile's checks runs, its agent measures what antivirus keeps busy of the
+processors meanwhile, what the check keeps busy itself, and how many checks run at once
+([how antivirus is measured](doctor-work-folders.md#how-antivirus-is-measured)). Once the work
+folder or the variables point at the copies, the setup keeps the profile's last checks as those
+before the move (*kept the profile's last 8 checks as those before the move: once 3 more ran in
+the new place, its boss's capacity check measures what the move freed of the processors, and
+suggests a higher machine task budget if that makes room for more tasks*). With none measured
+yet, it keeps nothing and says nothing. On macOS nothing moves and nothing is measured, so the
+capacity check has no move to look at.
+
+Once 3 of the profile's checks ran in the new place, the machine's report says what antivirus
+kept busy for each check running, before the move and since, for a day, and its boss's capacity
+check looks at it once, while the machine stays within its limits
+([capacity](../README.md#capacity)):
+
+- When the processors the move freed at the machine's task budget (what antivirus keeps busy
+  for each check running, less than before, times that budget) make room for more tasks, each
+  as busy as a check keeps it itself and antivirus with it (or, where the checks' own use isn't
+  measured, its share of the machine's processors at that budget), and at least one
+  processor, it suggests a budget higher by as many, at most double, with the evidence: *the
+  machine of w1 and w2: since its work folders moved, antivirus keeps 5.2 fewer processors
+  busy at its task budget of 4; suggest a machine task budget of 6*. The boss shows it in its
+  feed and on the machine's card, and, as with the capacity check's other proposals, applies it
+  only with automatic limits on and within the owner's ranges; otherwise it sends it to the peer
+  for its owner to apply.
+- It suggests nothing when the move freed less than a task's processors, for a machine without
+  a task budget (its agents' slots limit it, and the hourly review proposes a slot more when
+  tasks keep waiting), or when the budget changed since to less, or to what it would suggest
+  or more.
+
+## From a worker's join script
+
+The script that joins a worker, such as the kit's `join-worker.ps1`, is the place to offer the
+setup: once `proofkin join` has finished and before it starts the agent. The kit's scripts
+aren't part of this repository, so this page describes the command a join script runs and what
+that command needs, not a script's own questions:
+
+```powershell
+proofkin setup work-drive --profile worker
+```
+
+- **The agent stopped.** The setup refuses while the profile's agent runs, and while a `proofkin
+  join` of the profile didn't finish. `proofkin join --start` runs the agent in the terminal,
+  so a script that offers the setup leaves `--start` out, and starts the agent itself
+  afterwards (join prints the command: `Start the worker: proofkin --name=<name> …`).
+- **The profile.** The one `proofkin join` set up: `--profile` names it, and the setup stops
+  when there is none.
+- **A terminal, and someone there.** It asks for its owner's consent in the terminal, and
+  where it has none it changes nothing and says so. On Windows, Windows asks for elevation
+  once, when it makes the Dev Drive.
+- **Its own consent.** Whatever the script asked before, the command shows its steps and asks
+  `Go ahead with these steps? [y/N]` before it changes anything.
+- **Its exit status.** Success when it did the steps, only showed them, had nothing to do, or
+  its owner said no. An error, with the reason, when it refused or a step failed.
+
+A script can offer it like this, with the profile `proofkin join` set up:
+
+```powershell
+$workerProfile = "worker"
+$answer = Read-Host "Move profile $workerProfile's work folders where its builds run fast? (y/N)"
+if ($answer -match '^(y|yes)$') {
+    proofkin setup work-drive --profile $workerProfile
+}
+```
+
+Where it has nothing to do, on Linux or with the work folders in the right place already, it
+says so and changes nothing.

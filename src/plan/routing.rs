@@ -432,13 +432,14 @@ pub(super) async fn unless_moved(
 /// agent stops again, and a task doesn't keep this agent from restarting while it waits. A
 /// pull request step's (`pull`: the run's pauses, and the stop that hands on a round in
 /// progress) goes as [`pausing_rounds`] says. Its task's peer tells `clock` when the task runs
-/// there (see [`StepClock::at_member`]).
+/// there (see [`StepClock::at_member`]), and the run's `ledger` what it does.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
     agent: &Agent,
     sent: SentStep,
     progress: &tokio::sync::mpsc::UnboundedSender<(String, Progress)>,
     retro: &crate::retro::Trace,
+    ledger: &crate::run_ledger::Ledger,
     step: &str,
     approval_steps: Option<ApprovalSteps>,
     review: Option<crate::signoff::Review>,
@@ -456,6 +457,7 @@ pub(super) fn rejoin(
             // It doesn't keep this agent from restarting again while it waits (#1800).
             agent.keep_through_restart(sent.task_id);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
+            let report = ledger.watching(step, report);
             let report = clock.clone().reporting(report);
             match pull {
                 Some((pauses, hand_over)) => {

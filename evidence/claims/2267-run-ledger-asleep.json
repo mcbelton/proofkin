@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "RUN-LEDGER-5",
+      "area": "evidence",
+      "claim": "A run's ledger keeps the time the boss's machine sleeps (#243) out of its steps' times (#2267), as the limits the bottleneck flags compare them with (a step's grace for its member, the cap on one model run) count only awake time. A ticker tells the ledger every 10 s that the machine is awake; the first the ledger hears after more than a tick may take (as crate::awake counts a tick), from the run or the ticker, the time since the machine was last seen awake goes to asleep_ms, beside the wall time and in none of its parts, in the step and in the execution and attempt it went to, and their time goes on from then. A look 20 s after the last tick is no sleep. A step that waited for a free slot or for its member while the machine slept for hours gets no slot_waits or member_wait flag, and an attempt whose model timed out after 8 minutes of awake time gets no model_time_cap flag.",
+      "tests": [
+        "lib::run_ledger::a_sleep_of_the_bosss_machine_is_kept_out_of_its_steps_times"
+      ]
+    }
+  ]
+}

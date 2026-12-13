@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// The longest tick: a suspension costs a wait at most this much of its awake time.
-const TICK: Duration = Duration::from_secs(10);
+pub(crate) const TICK: Duration = Duration::from_secs(10);
 
 /// How much later than asked for a tick may end and still count (a busy machine's timers
 /// run a little late). A tick that ends later than that was suspended.

@@ -71,6 +71,10 @@ pub(crate) struct Machine {
     budget_env: Option<usize>,
     /// The machine's check slots, for its report.
     check_slots: Option<u32>,
+    /// For an agent in WSL, its link to its Windows host (see [`crate::machine_link`]), and
+    /// when it last registered there; none yet: at its next report.
+    host: Option<crate::machine_link::HostLink>,
+    renewed: Mutex<Option<std::time::Instant>>,
 }
 
 /// The tasks the agents on one machine run at once, all together; without it, each agent
@@ -116,12 +120,38 @@ impl Machine {
             check_slots: slot_limit()
                 .ok()
                 .and_then(|slots| u32::try_from(slots.get()).ok()),
+            host: None,
+            renewed: Mutex::default(),
         })
     }
 
     /// The machine's random ID, shared by the agents using this Proofkin home.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Reports `host`'s machine ID, that of the Windows that hosts this agent in WSL, as the
+    /// machine it runs on (#2268), and renews its registration there every
+    /// [`crate::machine_link::RENEW_EVERY`] as it reports.
+    pub fn with_host(self, host: Option<crate::machine_link::HostLink>) -> Self {
+        Self { host, ..self }
+    }
+
+    /// Registers this agent again as its Windows host's guest, when it is time to.
+    fn renew_host_link(&self) {
+        let Some(link) = &self.host else { return };
+        let mut renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
+        if renewed.is_some_and(|at| at.elapsed() < crate::machine_link::RENEW_EVERY) {
+            return;
+        }
+        *renewed = Some(std::time::Instant::now());
+        if let Err(error) = link.renew() {
+            eprintln!(
+                "could not register this agent again as its Windows host's guest, in {}: \
+                 {error}",
+                link.registration.display()
+            );
+        }
     }
 
     /// Reports the volumes and size of the agent's worktrees in `dir` too, and holds tasks
@@ -314,6 +344,10 @@ impl Machine {
             check_slots: self.check_slots,
             limits: self.limits(),
             owner: None,
+            host: self.host.as_ref().map(|link| link.id.clone()),
+            guests: Vec::new(),
+            moved: None,
+            joined_from: None,
         };
         let entries =
             fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?;
@@ -337,6 +371,14 @@ impl Machine {
             }
         }
         drop(queue);
+        // The agents in WSL that run here, and what moving work folders here freed (#2268).
+        load.guests = crate::machine_link::guests(&self.home);
+        self.renew_host_link();
+        load.moved = crate::work_folders::antivirus::move_report(
+            &self.home,
+            load.task_budget,
+            crate::check_history::now_ms(),
+        );
         let mut resources = self.gauge.read(&self.home, self.worktrees.as_deref());
         resources.session_logs_size = self
             .session_logs
@@ -776,6 +818,36 @@ fn slot_limit() -> Result<NonZeroUsize> {
 /// How a task says it waits for the machine's task budget, with `running` tasks running.
 pub(crate) fn budget_text(running: usize, budget: usize) -> String {
     format!("{MACHINE_FULL}: {running} of {budget} in use")
+}
+
+/// The tasks and the checks the agents using the Proofkin home `home` run now: the task locks
+/// and check slots of its `check-slots` folder that are held.
+pub(crate) fn running(home: &Path) -> Result<(usize, usize)> {
+    let dir = home.join("check-slots");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let (mut tasks, mut checks) = (0, 0);
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let count = if lock_number(name, "task-").is_some() {
+            &mut tasks
+        } else if lock_number(name, "slot-").is_some() {
+            &mut checks
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        if try_lock_file(file, &path, File::try_lock_shared)?.is_none() {
+            *count += 1;
+        }
+    }
+    Ok((tasks, checks))
 }
 
 /// The task budget in [`MACHINE_TASKS_ENV`], if it holds a positive whole number.

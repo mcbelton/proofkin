@@ -14,6 +14,7 @@ folder the worker shares. Use your own names.
 - [A test the sandbox blocked](#a-test-the-sandbox-blocked)
 - [A test that fails at its git clone in the sandbox](#a-test-that-fails-at-its-git-clone-in-the-sandbox)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
+- [A worker whose builds run slow](#a-worker-whose-builds-run-slow)
 - [Faster builds on a Windows worker](#faster-builds-on-a-windows-worker)
 - [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
@@ -39,6 +40,7 @@ Read what the boss already knows before you change anything.
 | The evidence run (**Evidence runs**, then the run) | How each step ended, with its signed result, its checks and their output, and the runs it resumes or is resumed by. |
 | `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load`, `machine` and `housekeeping`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). |
+| `proofkin runs stats`, `GET /api/runs/stats` and the web UI's **Performance** view (under **Evidence runs**) | Where each plan run's time went (the plan's waits, slot and hourly-limit waits, member waits, the model, each check, CI), largest first, its premium requests by step, its bottleneck flags with the plan change each suggests, and the tasks per day and per member, from the runs' ledgers ([Stats](run-ledger.md#stats), [Bottleneck flags](run-ledger.md#bottleneck-flags), [what each flag suggests](plan-conventions.md#what-a-runs-bottleneck-flags-suggest)). |
 | The run's folder | `run.json` in `~/.proofkin/profiles/<profile>/runs/<id>/` (or `$PROOFKIN_HOME/profiles/<profile>/...`): the signed record, with `resumes` and `automatic_resume`. |
 | The plan record on GitHub (tracked runs) | One comment on the run's issue, headed `📋 Plan <N> · run <id>`, that the boss edits as steps go, at most every 30 seconds: each step's row with its status, start and end, result, pull request and merge commit, the runs it resumes and the verdict. A step's issue gets `▶️ Plan <N> (run <id>) works on this in step <step> …` when the step starts, and `✅ Plan <N> (run <id>) passed and pull request #<PR> merged, so step <step> is done: …` if its run closes it once its pull requests merged ([more](#a-tracked-runs-step-issues)). A record over GitHub's comment limit says what it left out; the run's folder has it all. |
 
@@ -64,7 +66,7 @@ On the terminal prompt and the command line:
 | `proofkin runs verify <id> --profile boss` | Checks every signature in a run |
 | `proofkin audit --profile boss` | The audit log |
 | `proofkin squad list --profile boss` | Squads and their members |
-| `proofkin doctor` | Sign-ins and tools on this machine; with `--profile`, whether GitHub lets the profile's account push to each linked repository, and what to do when it refuses ([A peer's GitHub warning](#a-peers-github-warning)) |
+| `proofkin doctor` | Sign-ins and tools on this machine; where each profile's worktrees, clones and toolchain caches are for this OS, with what a bad place costs the checks ([A worker whose builds run slow](#a-worker-whose-builds-run-slow)); with `--profile`, whether GitHub lets the profile's account push to each linked repository, and what to do when it refuses ([A peer's GitHub warning](#a-peers-github-warning)) |
 | `proofkin worktrees --profile worker` | On the worker's machine: what its work keeps on disk (worktrees, build caches, task branches, model session logs), its footprint, its last cleanup with what that couldn't remove and why, and its housekeeping limits; `--clean --dry-run` lists what a cleanup would remove now, and `--clean` runs one ([Housekeeping](housekeeping.md#proofkin-worktrees)) |
 
 ## What the messages mean
@@ -298,7 +300,9 @@ a fix shows within the hour; restart the agent to see it at once.
 
 - linked repositories are cloned into `~/.proofkin-repos/<profile>/<name>`;
 - each task's worktree is under `~/.proofkin-worktrees/<profile>`;
-- with `PROOFKIN_HOME` set, both live under it.
+- with `PROOFKIN_HOME` set, both live under it;
+- with a [work folder](work-folder.md) set, they are in `<work folder>/repos/<profile>` and
+  `<work folder>/worktrees/<profile>`.
 
 rustup uses, in order: `RUSTUP_TOOLCHAIN`, a directory override, the repository's
 `rust-toolchain.toml`, then the machine's default. Without the others, that is the default,
@@ -323,7 +327,9 @@ cd $HOME/.proofkin-worktrees/worker;   rustup show active-toolchain
 
 Each names the toolchain and why rustup chose it: the default, a directory override,
 `RUSTUP_TOOLCHAIN` or a toolchain file. Run it in the worker's agent's environment: a
-`RUSTUP_TOOLCHAIN` set only there doesn't show in another terminal.
+`RUSTUP_TOOLCHAIN` set only there doesn't show in another terminal. These are the default
+places: with a [work folder](work-folder.md) set, use `<work folder>/repos/worker/app` and
+`<work folder>/worktrees/worker` here and in the fix below.
 
 **Fix.** Either:
 
@@ -505,6 +511,50 @@ caches at once, the least recently used first, until it has the floor plus 5 GiB
 **Details** show it within 10 minutes. Tasks waiting for disk space start once free space is
 back over the floor.
 
+## A worker whose builds run slow
+
+**Symptoms.** On one worker, a folder's checks take much longer than the same commit's on
+another machine, or `proofkin doctor --profile worker` has `MISS` lines for the profile's work
+folders: `dev drive`, `antivirus`, `wsl file system`, `spotlight` or `time machine`.
+
+**Cause.** The worker builds in its profile's work folders: its worktrees, its clones and the
+toolchains' caches. Where they are costs the checks time, for a reason of each OS:
+
+- Windows: a volume that isn't a Dev Drive, where Defender scans every file a build writes as
+  it is written.
+- WSL: a folder under `/mnt/`, on Windows' file system, which WSL reaches over 9P.
+- macOS: Spotlight indexes the folders, or Time Machine backs them up.
+- Linux: an endpoint agent, where the machine has one, scans them. What it scans is your
+  organization's security decision, which Proofkin never changes.
+
+**Diagnose.** On the worker's machine, as the user that runs the agent:
+
+```powershell
+proofkin doctor --profile worker
+```
+
+Its `Work folders of profile worker …` lines say, for each problem, what it costs and how to
+fix it ([what each line says](doctor-work-folders.md)). Its `antivirus` line gives what
+Defender, or the endpoint agent, took of the processors during the profile's last checks: it
+says `not measured yet` until some of the profile's checks have run.
+
+**Fix.** Stop the worker's agent, then:
+
+```powershell
+proofkin setup work-drive --profile worker --dry-run    # the steps, changing nothing
+proofkin setup work-drive --profile worker              # asks before it changes anything
+```
+
+On Windows it makes a Dev Drive and moves the worktrees, clones and toolchain caches onto it.
+In WSL it moves the worktrees and clones off `/mnt/`, and on macOS it keeps Spotlight and Time
+Machine out of them. It never changes antivirus exclusions ([work
+drive](work-drive.md)). Start the agent again. On Linux, ask the machine's administrators
+whether the endpoint agent can leave the work folders out, as the `antivirus` line says.
+
+**Verify.** `proofkin doctor --profile worker` shows `OK` lines, and its `antivirus` line
+follows what the profile's next checks measure. When the move freed processors, the boss may
+suggest a higher task budget for the machine ([after the move](work-drive.md#after-the-move)).
+
 ## Faster builds on a Windows worker
 
 **Symptoms.** On a Windows worker, a Rust folder's checks take much longer than the same
@@ -514,7 +564,10 @@ runs fmt, clippy, the tests and the claims gate in about 10.
 
 **Cause.**
 
-- Microsoft Defender scans each file the compiler and the linker read and write.
+- Microsoft Defender scans each file the compiler and the linker read and write. On a Dev
+  Drive it scans in performance mode, after each write; `proofkin doctor --profile worker`
+  says whether the work folders are on one, and how much of the processors Defender took
+  during the profile's last checks ([A worker whose builds run slow](#a-worker-whose-builds-run-slow)).
 - Each task's worktree builds into a target folder of its own, so its first check compiles
   every dependency again.
 - Housekeeping removes the build caches a worktree keeps for its next task once no task used
@@ -542,10 +595,12 @@ Add-MpPreference -ExclusionPath "$agent\.proofkin-worktrees", "$agent\.proofkin-
 (Get-MpPreference).ExclusionPath    # lists them
 ```
 
-With `PROOFKIN_HOME` set, exclude its folder instead of the two `.proofkin-` folders. Defender
-no longer scans what is in these folders: exclude only folders holding code the machine
-builds anyway. A managed machine's policy may ignore local exclusions; ask its administrator,
-or put the folders on a Windows 11 Dev Drive, which Defender scans in performance mode.
+With `PROOFKIN_HOME` set, exclude its folder instead of the two `.proofkin-` folders, and with
+a [work folder](work-folder.md) set, exclude that. Defender no longer scans what is in these
+folders: exclude only folders holding code the machine builds anyway. A managed machine's
+policy may ignore local exclusions; ask its administrator, or put the folders on a Windows 11
+Dev Drive, which Defender scans in performance mode: `proofkin setup work-drive --profile
+worker` makes one and moves them there, and changes no exclusion ([work drive](work-drive.md)).
 
 ### sccache, shared by the machine's worktrees
 
@@ -584,8 +639,8 @@ undo, set the variable to `$null` and restart the agent.
 
 ### Measure a check
 
-Time the folder's check in a task's worktree. For Proofkin's repository, that is `claims`
-(`python scripts/evidence.py --no-gates`):
+Time the folder's check in a task's worktree (under the profile's work folder, if it has one).
+For Proofkin's repository, that is `claims` (`python scripts/evidence.py --no-gates`):
 
 ```powershell
 cd $HOME\.proofkin-worktrees\worker\<worktree>
@@ -1089,6 +1144,11 @@ memory shows there as its peak memory.
   squad step on an agent of a machine with no free slot while a member on another machine
   can take it, and moves none there, nor a pull request step's round
   ([more](../README.md#squads-and-plans)).
+- An agent in WSL counts with its Windows host's agents, against the budget they report, once
+  they confirm it. One that says as it starts that bosses count it as a machine of its own
+  says why: see [When it can't](wsl-host.md#when-it-cant).
+- Checks can be slow for where the worker's work folders are, whatever its machine's load: see
+  [A worker whose builds run slow](#a-worker-whose-builds-run-slow).
 
 What usually makes a pull request slow:
 
