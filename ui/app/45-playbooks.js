@@ -472,10 +472,21 @@ function planCheckInfo(p) {
       why ? el("p", { class: "muted small", text: why }) : null));
 }
 
+/// What the plan's model steps run on and cost before it starts (#2269), as the check
+/// estimates it: the plan's total, then each step's model, reasoning effort and premium
+/// requests; nothing for a plan without model steps.
+function planCheckEstimate(estimate) {
+  if (!estimate?.steps?.length) return [];
+  return [
+    el("p", { class: "plan-estimate", text: estimate.text }),
+    el("ul", { class: "plan-estimate" }, ...estimate.steps.map((s) => el("li", { text: s.text }))),
+  ];
+}
+
 /// Checks the plan against connected peers, folders, checks, squads, knowledge and
 /// skills; shows the problems in `box` (under the plan's `input`), with buttons for
-/// the fixes the check offers (in the plan builder, on the cards), then its info notes;
-/// true if it can run.
+/// the fixes the check offers (in the plan builder, on the cards), then its info notes
+/// and what its model steps run on and cost; true if it can run.
 async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-input")) {
   const building = input.id === "plan-editor-text" && planBuilder.active();
   const graphing = input.id === "plan-editor-text";
@@ -499,8 +510,9 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
   const notes = res.problems.filter((p) => p.info);
   const problems = res.problems.filter((p) => !p.info);
   const ready = el("p", { class: "ok", text: `✓ Ready to run: ${nOf(res.steps, "step")}, ${nOf(res.claims, "claim")}` });
+  const estimate = planCheckEstimate(res.estimate);
   if (!res.problems.length) {
-    box.replaceChildren(ready);
+    box.replaceChildren(ready, ...estimate);
     return true;
   }
   box.replaceChildren(
@@ -508,7 +520,8 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
     el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
       el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message,
       planCheckFixes(p, (f) => fixButton(f, input, box)))),
-      ...notes.map(planCheckInfo)));
+      ...notes.map(planCheckInfo)),
+    ...estimate);
   return res.ok;
 }
 

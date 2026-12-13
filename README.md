@@ -3882,14 +3882,37 @@ When an issue calls for adding a Rust crate or changing a Cargo dependency, the 
 puts `deps` first in the `verify=` list of the step that edits `Cargo.toml`, rather than
 asking the model to run Cargo in a separate step.
 
+The drafter is told what each target (each connected peer, `#any` and each squad) offers: the
+models its members let a step ask for, their defaults, the reasoning efforts they allow, the
+context windows they allow (the largest only where a member allows it), and what each model
+costs (Copilot's premium requests a session; Claude and Codex have their own price). It is
+told the policy's pick for each kind of work there, and gives each model step the model,
+reasoning effort and context window its kind of work needs: mechanical changes (a version
+bump, a rename, a claims file fix) the smallest capable model at low, docs claude-sonnet-5.5
+at high, code the strongest coding model at high, and cross-cutting design and security or
+privacy reviews the strongest at max. A step runs on the normal context window, and on the
+long-context tier (`context=max`) only for a large context, such as big diffs or many files.
+A Copilot model run stops after an hour of work, so the drafter splits a step expected to
+need more than about an hour of its model's time into smaller steps, or gives it
+`attempts=3` with its `verify=`. A model or effort your goal names holds, and a repository's
+plan conventions can give kinds of work your own model and effort (`models:`), which hold
+over the picks. A plan's own `model:` and `effort:`, and a step's own `model=` and `effort=`,
+hold over `models:` in turn: Proofkin doesn't rewrite them. The plan check
+refuses a step whose model or effort no member of its target offers, and shows each model
+step's premium requests and the plan's total before it starts
+([what the plan check holds](docs/model-policy.md#what-the-plan-check-holds)). A pull request
+step's CI-fix and review rounds pick their model and effort by what each is about
+([model picks for plan steps](docs/model-policy.md)).
+
 When your goal or issue describes features in one folder that build on each other, the
 model can draft them as one plan. It gives each feature its own pull request step and
 makes the next feature wait for that pull request to merge.
 
 A repository can keep **plan conventions** in `.proofkin/plan-conventions.md`, beside its
 skills: its default squad, where checks run (`ci` or `local`), each step's `verify=` checks,
-whether plans wait for overlapping work, how many steps a change gets, and the labels its
-pull requests get (`pr_labels: windows`). The drafter reads them from your linked
+whether plans wait for overlapping work, how many steps a change gets, the labels its
+pull requests get (`pr_labels: windows`), and the model and effort each kind of work runs on
+(`models: docs claude-sonnet-5.5 high`). The drafter reads them from your linked
 repositories' clones, which the boss brings up to date first
 ([the boss's linked clones](#linked-clones)), and applies them to every plan for their
 folders, so a goal needs no conventions note. The plan check warns, without refusing it,
@@ -5392,6 +5415,16 @@ ship after ok pr @alice:shop
   that record only while it runs: after a restart, Retry can start one more CI fix on the
   head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- **The model a round runs on** (#2269). A CI fix or review round picks its model and
+  reasoning effort by what it is about, among the models the folder's agent offers: a fix of
+  the claims alone, where only CI's claims gate failed, runs on the smallest capable model at
+  low effort, and a fix of a build or test failure on the strongest coding model at high; a
+  review round whose threads are all on documentation runs on the docs model, and one with a
+  thread on code on the strongest coding model. A repository's `models:`
+  [plan convention](docs/plan-conventions.md#the-owners-models) holds over these picks. A
+  round runs on its model's normal context window (`context=default`) where its model also
+  offers a long-context tier, which costs more. The round's comment names the model, its
+  effort and why ([pull request rounds](docs/model-policy.md#pull-request-rounds)).
 - **Checks of a maintenance round.** A review round, a conflict resolution and a CI fix
   run the `verify=` checks of the step that made the branch's work. Their owner can name
   more of the folder's checks that every such round runs too, as the repository's CI does:
@@ -5886,7 +5919,7 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 Use each of these lines at most once, except `wait:`, which a plan may have several of.
 `model:`, `effort:` and `context:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
-choice or one a step's peer doesn't allow. Comments (`//`) stay out of the run, so say
+choice, and refuses one that no peer a step may go to offers. Comments (`//`) stay out of the run, so say
 what a plan is for with `about:`:
 
 ```text
@@ -5909,8 +5942,8 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt; a skill of your own only within its [sharing scope](docs/knowledge-sharing.md). See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
-| `model=name` | The model the step runs on, e.g. `model=claude-sonnet-5.5` (otherwise the plan's model, the named agent's, or the peer's default). The peer refuses a model its owner doesn't allow, so a squad step goes to another member; the plan check warns when the step's peer says it doesn't allow it (see [Models](#models)). Not on sign-offs, team steps or `@workiq` steps. |
-| `effort=level` | The reasoning effort its model works at: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (otherwise the plan's effort or the peer's default; a model that supports fewer takes the nearest below, see [Models](#models)). The peer refuses an effort its owner doesn't allow, so a squad step goes to another member; the plan check warns when the step's peer says it doesn't allow it. Not on sign-offs, team steps or `@workiq` steps. |
+| `model=name` | The model the step runs on, e.g. `model=claude-sonnet-5.5` (otherwise the plan's model, the named agent's, or the peer's default). The peer refuses a model its owner doesn't allow, so a squad step goes to another member; the plan check refuses the step when no peer it may go to offers the model: its owner doesn't allow it, or its Copilot model list doesn't have it (see [Models](#models)). Not on sign-offs, team steps or `@workiq` steps. |
+| `effort=level` | The reasoning effort its model works at: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (otherwise the plan's effort or the peer's default; a model that supports fewer takes the nearest below, see [Models](#models)). The peer refuses an effort its owner doesn't allow, so a squad step goes to another member; the plan check refuses the step when no peer it may go to allows it. Not on sign-offs, team steps or `@workiq` steps. |
 | `context=max` / `context=default` | The context window its model runs on: `max`, the largest the model it runs on offers on its provider (after a fallback, that model's), or `default`, the provider's normal one (otherwise the plan's `context:`, else the peer's default, else `max`; see [Models](#models)). A peer whose owner doesn't allow the window runs the step on the largest it allows, and the result says so. One window per step. Not on sign-offs, pull request steps, team steps or `@workiq` steps. |
 | `context=a,b` / `save=topic` | Puts knowledge base topics in the prompt / saves the step's verified result as a topic. Among `context=`'s items, `max` and `default` (any case) name the context window and every other item is a topic, so `context=max,arch` does both; a topic named `max` or `default` is put in only by `context=all`. Each topic goes to the step's peer only within its [sharing scope](docs/knowledge-sharing.md), and a new topic `save=` makes starts as `own`. |
 | `mcp=a,b` | Lets the model use those MCP servers the folder's owner offers you (see [MCP servers](#mcp-servers-owner-controlled-tools-for-peers-tasks)) |
@@ -6795,7 +6828,13 @@ with you.
   there, worktrees);
 - your squads, and for a step on the built-in `#any`, whether a connected peer can run it
   (a squad of your own named `any` hides `#any`, and the check warns);
-- knowledge topics, skills and agents.
+- knowledge topics, skills and agents;
+- the models and reasoning efforts the members of each step's target offer: a step whose
+  model or effort none of them offers is refused.
+
+Before the plan starts, the check also shows each model step's model, reasoning effort and
+the premium requests a session on its model costs, as its members' Copilot accounts list it,
+and the plan's total ([what the plan check holds](docs/model-policy.md#what-the-plan-check-holds)).
 
 `verify=` with the folder's own checks needs full access (the built-in `spec:`, `design:`,
 `review:` and `agent:` checks need only read access). The built-in `deps` check needs
@@ -13840,6 +13879,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/knowledge-sharing.md](docs/knowledge-sharing.md): the sharing scopes of knowledge topics and profile skills, the approval before sharing beyond them, delegated knowledge approvals, what a peer that gets them keeps, and the audit line of every share
 - [docs/owner-decisions.md](docs/owner-decisions.md), [src/knowledge/decisions.rs](src/knowledge/decisions.rs), [src/ui/develop/remember.rs](src/ui/develop/remember.rs) and [src/ui/decisions.rs](src/ui/decisions.rs): your decisions (`owner-decisions`): the topic, who reads it first and why it stays private, a lead's `remember`, `update` and `forget`, which always ask you first, and your edits and deletes on the Knowledge page
 - [docs/plan-conventions.md](docs/plan-conventions.md) and [src/plan/conventions.rs](src/plan/conventions.rs): a repository's plan conventions (`.proofkin/plan-conventions.md`), how the plan drafter applies them and how the plan check warns where a plan departs from them
+- [docs/model-policy.md](docs/model-policy.md) and [src/models/policy.rs](src/models/policy.rs): the model policy ([#2269](https://github.com/mcbelton/proofkin/issues/2269)): the model, reasoning effort and context window each kind of plan step runs on, picked from what its target's members offer, what the plan drafter is told of each target's models, their costs and the picks there, the owner's own models in plan conventions (`models:`), and the plan check's refusal of a model or effort no member offers and its estimate of each step's premium requests; and the model and effort a pull request step's CI-fix and review rounds pick by what each is about ([src/pulls/round_model.rs](src/pulls/round_model.rs))
 - [docs/usual-absences.md](docs/usual-absences.md), [src/presence.rs](src/presence.rs) and [src/plan/absences.rs](src/plan/absences.rs): how the boss learns when each peer is usually away, how long it expects a step to take, how it places squad steps around those absences, and what the Peers pane gets of them
 - [docs/pull-request-branch-holder.md](docs/pull-request-branch-holder.md), [src/plan/holder_waits.rs](src/plan/holder_waits.rs), [src/plan/remakes.rs](src/plan/remakes.rs) and [src/agent/upgrade_holds.rs](src/agent/upgrade_holds.rs): a pull request step that waits for the member holding its branch while it is away or restarts onto an upgrade, a resume that ships it from the kept work on another member while that member stays away, and the boss holding back that member's upgrade until the step has taken the branch
 - [docs/work-iq.md](docs/work-iq.md): the design for Microsoft 365 work context through Work IQ (being built, tracked in [#36](https://github.com/mcbelton/proofkin/issues/36))

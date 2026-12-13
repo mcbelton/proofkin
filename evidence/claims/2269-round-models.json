@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-ROUNDS-CI-FIX",
+      "area": "pull-requests",
+      "claim": "A pull request step's CI fix picks its model and reasoning effort by what failed, among the models the peer running it offers: a fix of the claims alone, each of its checks having failed on CI's claims gate alone, is mechanical work and runs on the cheapest small model at low effort; a fix of any other failure, such as a failed build, is code and runs on the strongest model at high, on its model's normal context window (context=default) where the model also offers a long-context tier, rather than the largest window a task that names none runs on. The repository's models: plan convention holds over the policy for the round's kind of work, its model where the peer offers it and its effort as the model takes it (an effort alone keeps the policy's model); a model the peer doesn't offer gives way to the policy's pick, an effort the peer's owner doesn't allow to the nearest it allows, and a peer whose account lists no model runs its default model at the picked effort. Plan conventions that can't be read count as none. The round's report names the model, the effort and why, with why the pick isn't the usual one where it isn't, and why the conventions couldn't be read where they couldn't.",
+      "tests": [
+        "lib::pulls::round_model::a_ci_fix_picks_a_light_model_when_only_the_claims_failed_and_a_strong_one_for_a_build",
+        "lib::agent::pull_rounds::ci_fix_and_review_rounds_run_on_the_model_their_work_picks_among_what_the_peer_offers"
+      ]
+    },
+    {
+      "id": "MODEL-ROUNDS-REVIEW",
+      "area": "pull-requests",
+      "claim": "A pull request step's review round picks its model and reasoning effort by the review's scope, the files its threads are on: all on documentation (Markdown, reStructuredText or AsciiDoc files), the claims files aside, is docs work, for claude-sonnet-5.5 at high effort or the docs model and effort the repository's models: plan convention gives, as the round's checkout has it; all on the claims files (evidence/claims.json, evidence/claims/*.json) is mechanical work; and any thread on another file, or on none, is code. Its report names the model, the effort and why.",
+      "tests": [
+        "lib::pulls::round_model::a_review_round_picks_by_the_files_its_threads_are_on",
+        "lib::agent::pull_rounds::ci_fix_and_review_rounds_run_on_the_model_their_work_picks_among_what_the_peer_offers"
+      ]
+    }
+  ]
+}

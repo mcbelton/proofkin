@@ -545,10 +545,12 @@ function ideaPreviewStep(s) {
 /** The check of the first stage's plan, as the plan editor shows a plan's. */
 function ideaShowPlanCheck(check) {
   const box = $("#idea-preview-check");
+  // What its model steps run on and cost (#2269), after what the check found.
+  const estimate = check.error ? [] : planCheckEstimate(check.estimate);
   if (check.error) {
     box.replaceChildren(el("p", { class: "bad", text: `Can't run yet: ${check.error}` }));
   } else if (!check.problems?.length) {
-    box.replaceChildren(el("p", { class: "ok", text: "✓ Its check found no problems." }));
+    box.replaceChildren(el("p", { class: "ok", text: "✓ Its check found no problems." }), ...estimate);
   } else {
     // Info notes ask nothing of the plan (#2034): info lines after the problems.
     const notes = check.problems.filter((p) => p.info);
@@ -559,7 +561,8 @@ function ideaShowPlanCheck(check) {
         : el("p", { class: "ok", text: "✓ Its check found no problems." }),
       el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
         el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message)),
-      ...notes.map(planCheckInfo)));
+      ...notes.map(planCheckInfo)),
+      ...estimate);
   }
 }
 

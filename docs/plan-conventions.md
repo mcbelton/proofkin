@@ -2,7 +2,8 @@
 
 A repository can say how plans for it are written: the squad its steps run on, where their
 checks run, the checks each step runs, whether a plan waits for overlapping work, how many
-steps a change gets, and the labels its pull requests get. These are its **plan
+steps a change gets, the labels its pull requests get, and the model and reasoning effort
+each kind of work runs on. These are its **plan
 conventions**. They live with its code in `.proofkin/plan-conventions.md`, beside its
 [skills](skills.md) (`.proofkin/skills/`), so they are versioned and reviewed like the code.
 
@@ -23,6 +24,7 @@ wait: overlapping
 shared: README.md, docs/**
 steps: 3-5
 pr_labels: windows
+models: docs claude-sonnet-5.5 high, design max
 ---
 - Each step runs only the tests it adds or changes.
 - A change gets steps that each change one area, then an independent review against its
@@ -38,6 +40,7 @@ pr_labels: windows
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
 | `pr_labels: a, b` | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
+| `models: kind model effort, ...` | The model, the reasoning effort or both that each kind of work in the folder runs on: `mechanical`, `docs`, `code` or `design`, as the [model policy](model-policy.md) tells them apart, then a model's name and an effort in either order (`docs claude-sonnet-5.5 high`, `design max`). They hold over the policy's picks, for the steps and for the CI-fix and review rounds of the repository's pull requests ([The owner's models](#the-owners-models)) | None: the model writes them as each step's `model=` and `effort=`, and the plan check warns |
 
 The time the runtime runs a step's `verify=` checks after its model, those a `verify:`
 convention adds among them, counts apart from the step's `timeout=`, on each attempt
@@ -84,7 +87,9 @@ It is a warning: the plan still runs, with the conventions of the clone as it is
 ## How the drafter applies them
 
 1. **It tells the model.** The prompt gets a **Plan conventions** section with each linked
-   repository's conventions and its text.
+   repository's conventions and its text, the model and effort each kind of work gets among
+   them (`models:`), which the model writes as each step's own
+   ([The owner's models](#the-owners-models)).
 2. **It applies them to the plan the model writes**, before the plan check, so the check
    sees the plan you'll run:
    - A step in the folder runs on the conventions' squad (`#squad:folder`), unless your
@@ -116,9 +121,61 @@ It is a warning: the plan still runs, with the conventions of the clone as it is
 
 The plan is still yours to change before **Run plan**. Conventions only shape the draft,
 except `checks: ci`, which also guides the review rounds and CI fixes of the repository's
-pull requests, whatever the plan's own `checks:` line says, and `pr_labels:`, which the boss
-gives every pull request step in the repository's folders when it sends it
-([Labels for pull requests](#labels-for-pull-requests)).
+pull requests, whatever the plan's own `checks:` line says, `models:`, which those rounds also
+pick their model and effort within ([The owner's models](#the-owners-models)), and
+`pr_labels:`, which the boss gives every pull request step in the repository's folders when it
+sends it ([Labels for pull requests](#labels-for-pull-requests)).
+
+## The owner's models
+
+`models:` is the repository owner's own [model policy](model-policy.md): it gives kinds of
+work their own model, reasoning effort or both, which hold over the policy's picks for the
+folder's steps ([#2269](https://github.com/mcbelton/proofkin/issues/2269)).
+
+Without it, the drafter picks each model step's model, effort and context window by its kind
+of work, from what the models of its target's members offer: `mechanical` work (a version
+bump, a rename, a claims file fix) the smallest capable model at low effort, `docs` claude-sonnet-5.5
+at high, `code` the strongest coding model at high, and `design` (cross-cutting design, security
+and privacy reviews) the strongest at max. A step runs on the normal context window, and on
+the long-context tier only for a large context. A step expected to need more than about an
+hour of its model's time is split, or gets `attempts=3`.
+
+```markdown
+---
+models: docs claude-sonnet-5.5 high, mechanical gpt-5-mini low, design max
+---
+```
+
+Each item is a kind of work (`mechanical`, `docs`, `code` or `design`, in any case, with a
+colon after it or not), then a model's name, a reasoning effort or both, in either order. A
+YAML list works too, a kind on each item (`- docs: claude-sonnet-5.5 high`). A YAML map, a
+kind on a line of its own under `models:`, doesn't: front matter keeps a map's keys, not its
+values, so the file is left out, with a warning that says the form that works. So is a file
+with a kind of work the policy doesn't know, a kind with neither a model nor an effort or with
+two of either, a word that is neither a model's name nor an effort, or a kind given twice.
+
+- **The drafter** is told them in the folder's part of its **Plan conventions** section, and
+  its **Models** section says that a folder's `models:` hold over the picks there. A step in
+  the folder takes the options its kind of work gets, and keeps the pick's others: its
+  `context=`, and its model where they give only an effort. Where the step's target doesn't
+  offer one of them, it takes the target's pick: the plan check refuses a model or effort no
+  member of the step's target offers
+  ([what the plan check holds](model-policy.md#what-the-plan-check-holds)).
+- **What the owner names holds over them**: a model or effort in the goal, and a plan's
+  `model:` and `effort:` lines or a step's own `model=` and `effort=`, in a plan you ask the
+  drafter to change or write yourself. A step doesn't say which kind of work it is, so
+  Proofkin doesn't rewrite its options from `models:`: the drafter writes them from its kind.
+- **The plan check** refuses a model step in the folder whose model or effort, its own or
+  from `models:`, no member of its target offers, and shows each model step's premium requests
+  and the plan's total ([what the plan check holds](model-policy.md#what-the-plan-check-holds)).
+  It warns of a model step in the folder that names neither a model nor an
+  effort, in a plan that names neither, as it then runs on its member's defaults. It offers a
+  fix for each kind of work, which adds that kind's options, e.g. **Add
+  model=claude-sonnet-5.5 effort=high (docs work)**.
+- **A pull request step's CI-fix and review rounds** take them too, for the kind of work each
+  round is (a fix of the claims alone is `mechanical`, a review on documentation `docs`), as
+  the round's checkout of the pull request has them, where the peer running the round offers
+  them ([pull request rounds](model-policy.md#pull-request-rounds)).
 
 ## Steps that need their machine
 
@@ -286,6 +343,7 @@ editor), and in the console's `/plan`.
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
+| A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |
 | With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning, which names the files that make the plan wait and the shared docs apart | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N** |
 
 An overlap that makes no plan wait, only in the shared docs or with a plan that hasn't

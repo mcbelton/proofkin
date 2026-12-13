@@ -1050,26 +1050,23 @@ pub fn preflight(
         if let Some(why) = super::pull_requests::azure_reviewers_warning(step, &able) {
             report(Some(step), false, why);
         }
-        // A squad can run the step if any eligible member allows the settings together.
+        // A squad can run the step if any eligible member offers the settings together: the
+        // check refuses a step whose model or effort no member offers (#2269).
         let model_peers = if able.is_empty() { &candidates } else { &able };
-        if !step.runs_model() || model_peers.iter().any(|p| admits_step(p, step)) {
+        if !step.runs_model() || model_peers.iter().any(|p| offers_step(p, step)) {
             continue;
         }
-        let mut warned = false;
+        let mut refused = false;
         if let Some(model) = &step.model {
             let refusing: Vec<String> = model_peers
                 .iter()
-                .filter_map(|p| {
-                    let choice = p.models.get(&step.provider)?;
-                    (!choice.allows(model))
-                        .then(|| format!("{} allows only {}", p.name, choice.allowed.join(", ")))
-                })
+                .filter_map(|p| model_not_offered(p, step.provider, model))
                 .collect();
             if refusing.len() == model_peers.len() {
-                warned = true;
+                refused = true;
                 report(
                     Some(step),
-                    false,
+                    true,
                     format!(
                         "model={model} would be refused for {}: {}",
                         step.provider,
@@ -1081,17 +1078,13 @@ pub fn preflight(
         if let Some(effort) = &step.effort {
             let refusing: Vec<String> = model_peers
                 .iter()
-                .filter_map(|p| {
-                    let choice = p.models.get(&step.provider)?;
-                    (!choice.allows_effort(effort))
-                        .then(|| format!("{} allows only {}", p.name, choice.efforts.join(", ")))
-                })
+                .filter_map(|p| effort_not_offered(p, step.provider, effort))
                 .collect();
             if refusing.len() == model_peers.len() {
-                warned = true;
+                refused = true;
                 report(
                     Some(step),
-                    false,
+                    true,
                     format!(
                         "effort={effort} would be refused for {}: {}",
                         step.provider,
@@ -1100,12 +1093,12 @@ pub fn preflight(
                 );
             }
         }
-        if !warned && let (Some(model), Some(effort)) = (&step.model, &step.effort) {
+        if !refused && let (Some(model), Some(effort)) = (&step.model, &step.effort) {
             report(
                 Some(step),
-                false,
+                true,
                 format!(
-                    "model={model} and effort={effort} would be refused for {}: no eligible squad member allows both",
+                    "model={model} and effort={effort} would be refused for {}: no eligible squad member offers both",
                     step.provider
                 ),
             );
@@ -1280,6 +1273,45 @@ pub(crate) fn admits_step(peer: &PeerInfo, step: &Step) -> bool {
         .is_none_or(|choice| choice.admits(step.model.as_deref(), step.effort.as_deref()))
 }
 
+/// Whether `peer` offers what `step` asks for (#2269): its model, one its owner allows and its
+/// account lists (Copilot lists its models), at its reasoning effort, one its owner allows.
+fn offers_step(peer: &PeerInfo, step: &Step) -> bool {
+    let model = step.model.as_deref();
+    let effort = step.effort.as_deref();
+    model.is_none_or(|m| model_not_offered(peer, step.provider, m).is_none())
+        && effort.is_none_or(|e| effort_not_offered(peer, step.provider, e).is_none())
+}
+
+/// Why `peer` doesn't offer `provider`'s model `model`: its owner doesn't allow it, or its
+/// account's model list doesn't have it. None where it does, or may (no list is known).
+fn model_not_offered(peer: &PeerInfo, provider: Provider, model: &str) -> Option<String> {
+    let choice = crate::models::choice(&peer.models, provider);
+    if !choice.allows(model) {
+        return Some(format!(
+            "{} allows only {}",
+            peer.name,
+            choice.allowed.join(", ")
+        ));
+    }
+    let listed = peer.offers.get(&provider)?;
+    let model = model.trim();
+    if listed.iter().any(|m| m.id.eq_ignore_ascii_case(model)) {
+        return None;
+    }
+    Some(if listed.is_empty() {
+        format!("{}'s {provider} model list is empty", peer.name)
+    } else {
+        format!("{}'s {provider} model list doesn't have it", peer.name)
+    })
+}
+
+/// Why `peer` doesn't offer reasoning effort `effort` for `provider`: its owner doesn't allow it.
+fn effort_not_offered(peer: &PeerInfo, provider: Provider, effort: &str) -> Option<String> {
+    let choice = crate::models::choice(&peer.models, provider);
+    (!choice.allows_effort(effort))
+        .then(|| format!("{} allows only {}", peer.name, choice.efforts.join(", ")))
+}
+
 /// Of the squad members that can run `step` (`able`), the ones it goes to: those that
 /// allow its model and reasoning effort (their hello says which; one that doesn't say
 /// allows any), as the others would turn it down; all of them if none does.
@@ -1442,7 +1474,7 @@ mod tests {
     use crate::trust::TrustStore;
 
     #[test]
-    fn steps_name_their_model_or_take_their_agents_and_the_check_warns_when_peers_refuse_it() {
+    fn steps_name_their_model_or_take_their_agents_and_the_check_refuses_one_no_peer_offers() {
         let dir = tempfile::tempdir().unwrap();
         let kb = KnowledgeBase::new(dir.path().join("kb"));
         let skills = Skills::new(dir.path().join("skills"));
@@ -1493,7 +1525,7 @@ mod tests {
         );
         fails("t team @lead:app effort=max Do", "is a team step");
 
-        // The check warns when the step's peer says it doesn't allow the model.
+        // The check refuses a step whose peer says it doesn't allow the model (#2269).
         let mut models = crate::models::Models::new();
         crate::models::set_allowed(&mut models, Provider::Copilot, &["gpt-5.5".into()]).unwrap();
         let peer = PeerInfo {
@@ -1536,7 +1568,7 @@ mod tests {
             about_models,
             [(
                 Some("b"),
-                false,
+                true,
                 "model=claude-opus-5.5 would be refused for copilot: x allows only gpt-5.5"
             )]
         );
@@ -1569,14 +1601,14 @@ mod tests {
             about_efforts,
             [(
                 Some("e"),
-                false,
+                true,
                 "effort=max would be refused for copilot: x allows only low, medium"
             )]
         );
     }
 
     #[test]
-    fn plan_check_warns_about_refused_and_unused_model_defaults() {
+    fn plan_check_refuses_model_defaults_no_peer_offers_and_warns_of_unused_ones() {
         let dir = tempfile::tempdir().unwrap();
         let kb = KnowledgeBase::new(dir.path().join("kb"));
         let skills = Skills::new(dir.path().join("skills"));
@@ -1623,11 +1655,13 @@ mod tests {
         let problems = check(
             "model: claude-sonnet-5.5\neffort: high\na @x Do it\nb @x model=gpt-5.5 effort=low Check it",
         );
+        // The plan's model and effort, which x doesn't allow, are refused on the step that
+        // takes them (#2269).
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(
             problems
                 .iter()
-                .all(|p| !p.error && p.step.as_deref() == Some("a"))
+                .all(|p| p.error && p.step.as_deref() == Some("a"))
         );
         assert!(problems[0].message.contains("model=claude-sonnet-5.5"));
         assert!(problems[1].message.contains("effort=high"));
@@ -1640,6 +1674,101 @@ mod tests {
             assert!(problems.iter().all(|p| !p.error && p.step.is_none()));
             assert!(problems[0].message.starts_with("model: has no model step"));
             assert!(problems[1].message.starts_with("effort: has no model step"));
+        }
+    }
+
+    /// Models `ids`, as a Copilot account lists them.
+    fn copilot_lists(ids: &[&str]) -> crate::models::Offers {
+        let offered = |id: &&str| crate::models::Offered {
+            id: (*id).into(),
+            name: (*id).into(),
+            ..Default::default()
+        };
+        BTreeMap::from([(Provider::Copilot, ids.iter().map(offered).collect())])
+    }
+
+    /// Issue #2269: the check refuses a model step whose model or reasoning effort no member of
+    /// its target offers: a model a member's owner doesn't allow or its Copilot account's model
+    /// list doesn't have (an empty list has none), an effort its owner doesn't allow, or a model
+    /// and an effort no one member offers together; the plan's count as the step's. A squad
+    /// step that one member offers them on passes, and so does a model on a member whose model
+    /// list isn't known.
+    #[test]
+    fn a_step_whose_model_or_effort_no_member_of_its_target_offers_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let mut w1 = any_peer("w1", vec![Provider::Copilot], &["app"]);
+        w1.offers = copilot_lists(&["claude-opus-5.5", "gpt-5.5"]);
+        let efforts = ["low".to_owned(), "high".to_owned()];
+        crate::models::set_efforts(&mut w1.models, Provider::Copilot, &efforts).unwrap();
+        let mut w2 = any_peer("w2", vec![Provider::Copilot], &["app"]);
+        w2.offers = copilot_lists(&["claude-sonnet-5.5"]);
+        let mut w3 = any_peer("w3", vec![Provider::Copilot], &["app"]);
+        w3.offers = copilot_lists(&[]);
+        let w4 = any_peer("w4", vec![Provider::Copilot], &["app"]);
+        let peers = [w1, w2, w3, w4];
+        let mut squads = SquadStore::default();
+        let members = vec!["w1".into(), "w2".into()];
+        squads.set("devs", members).unwrap();
+        let refused = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            preflight(&plan, &peers, &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.error)
+                .map(|p| format!("{}: {}", p.step.unwrap_or_default(), p.message))
+                .collect::<Vec<_>>()
+        };
+        for offered in [
+            "a #devs:app model=claude-opus-5.5 effort=high Do it",
+            "a #devs:app model=claude-sonnet-5.5 effort=max Do it",
+            "a @w4:app model=o9 effort=max Do it",
+        ] {
+            assert_eq!(refused(offered), Vec::<String>::new(), "{offered}");
+        }
+        let list = |peer: &str| format!("{peer}'s copilot model list");
+        for (text, said) in [
+            (
+                "a @w1:app model=claude-sonnet-5.5 Do it",
+                format!(
+                    "model=claude-sonnet-5.5 would be refused for copilot: {} doesn't have it",
+                    list("w1")
+                ),
+            ),
+            (
+                "a @w3:app model=gpt-5.5 Do it",
+                format!(
+                    "model=gpt-5.5 would be refused for copilot: {} is empty",
+                    list("w3")
+                ),
+            ),
+            (
+                "a #devs:app model=o9 Do it",
+                format!(
+                    "model=o9 would be refused for copilot: {} doesn't have it; {} doesn't have it",
+                    list("w1"),
+                    list("w2")
+                ),
+            ),
+            (
+                "model: o9\na @w1:app Do it",
+                format!(
+                    "model=o9 would be refused for copilot: {} doesn't have it",
+                    list("w1")
+                ),
+            ),
+            (
+                "a @w1:app effort=max Do it",
+                "effort=max would be refused for copilot: w1 allows only low, high".to_owned(),
+            ),
+            (
+                "a #devs:app model=claude-opus-5.5 effort=max Do it",
+                "model=claude-opus-5.5 and effort=max would be refused for copilot: no eligible \
+                 squad member offers both"
+                    .to_owned(),
+            ),
+        ] {
+            assert_eq!(refused(text), [format!("a: {said}")], "{text}");
         }
     }
 

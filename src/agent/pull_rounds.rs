@@ -23,6 +23,7 @@ use crate::pulls::maintenance::{
     KeptRound, MachineStop, RetryRound, Stop, WorkFailed, failed_checks, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
+use crate::pulls::round_model::{About, RoundPick};
 use crate::pulls::{
     CiLog, CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests,
     Updated,
@@ -2942,6 +2943,29 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let choice = crate::models::choice(&self.models.lock().unwrap(), provider);
         task.model = choice.pick(None)?;
         task.effort = choice.pick_effort(None)?;
+        // A CI fix or review round runs on the model and effort its work picks among what this
+        // agent offers, with its repository's `models:` over the policy, and on its model's
+        // normal context window where the model has a long-context tier (#2269).
+        let about = match work {
+            PullTask::Ci(..) => Some(About::ci_fix(claims_fix.is_some())),
+            PullTask::Reviews(threads) => Some(About::review(
+                threads.iter().map(|thread| thread.path.as_str()),
+            )),
+            PullTask::Conflicts(_) | PullTask::Fix(..) => None,
+        };
+        let picked = about.map(|about| self.round_pick(about, provider, &wt.path));
+        if let Some(picked) = &picked {
+            if let Some(model) = &picked.pick.model {
+                task.model = choice.pick(Some(model))?;
+            }
+            task.effort = match &picked.pick.effort {
+                Some(effort) => choice.pick_effort(Some(effort))?,
+                None => None,
+            };
+            if let Some(context) = &picked.pick.context {
+                task.context_window = Some(context.clone());
+            }
+        }
         let pinned = if let Some(deployed) = &self.deployed {
             deployed
                 .admit(&task, false)
@@ -3022,6 +3046,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     };
                     Some((whose, answer))
                 });
+                // Its report says why this agent's model ran on what it did, if it ran.
+                let picked = picked.as_ref().filter(|_| answered.is_none());
                 let (ran, by) = if let Some((whose, answer)) = answered {
                     // Its checks run again on the work handed on, without the model.
                     self.send_progress(
@@ -3356,7 +3382,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     || format!("{by} (model not reported)"),
                     |model| format!("{} ({by})", conflicts_named(&[model])),
                 );
-                let mut details = format!("Model: {model}.");
+                let why = picked.map(RoundPick::words).unwrap_or_default();
+                let mut details = format!("Model: {model}{why}.");
                 if let Some(note) = &handed_note {
                     details += note;
                 }
@@ -3429,6 +3456,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 None
             }
         }
+    }
+
+    /// The model and effort a round about `about` runs on (#2269): its pick among what this
+    /// agent offers `provider`'s tasks, as its accounts list them and its owner allows them,
+    /// with the `models:` of the plan conventions of the repository checked out at `root`.
+    fn round_pick(&self, about: About, provider: Provider, root: &Path) -> RoundPick {
+        let models = self.models.lock().unwrap().clone();
+        let offers = self.offers_for(Some(&[provider]));
+        let member = crate::models::policy::Member {
+            name: &self.name,
+            models: &models,
+            offers: &offers,
+        };
+        RoundPick::read(about, root, provider, member)
     }
 }
 
@@ -4694,6 +4735,243 @@ mod tests {
         let changed = git_in(&wt.path, &["diff", "--name-only", &head, &fixed.tree]);
         assert_eq!(changed, "evidence/claims.json\n");
         drop(wt);
+        agent.shutdown().await;
+    }
+
+    /// The model, reasoning effort and context window a task asked for.
+    type Asked = (Option<String>, Option<String>, Option<String>);
+
+    /// A model that records the model, reasoning effort and context window each task asks for,
+    /// then does what its round asks: cites the test the claims gate couldn't match,
+    /// `lib::x::tests::t`, by the id CI ran it by; fixes review thread `PRRT_1` in `README.md`;
+    /// or else fixes `a.txt`.
+    #[derive(Default)]
+    struct Picker {
+        asked: std::sync::Mutex<Vec<Asked>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Picker {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            let asked = (
+                task.model.clone(),
+                task.effort.clone(),
+                task.context_window.clone(),
+            );
+            self.asked.lock().unwrap().push(asked);
+            let claims = "## Fix the claims of a failing pull request check";
+            let output = if task.prompt.contains(claims) {
+                let path = ctx.workspace.join("evidence").join("claims.json");
+                let claims = std::fs::read_to_string(&path)?;
+                std::fs::write(&path, claims.replace("lib::x::tests::t", "lib::x::t"))?;
+                "Reason: cited the test by the gate's id"
+            } else if task.prompt.contains("## Pull request review comments") {
+                std::fs::write(ctx.workspace.join("README.md"), "Read me: fixed.\n")?;
+                r#"[{"thread_id":"PRRT_1","answer":"fixed","reply":"Said what it fixes."}]"#
+            } else {
+                std::fs::write(ctx.workspace.join("a.txt"), "one\nfixed\n")?;
+                "Reason: fixed a.txt"
+            };
+            Ok(Ran::new(output, task.model.clone()))
+        }
+    }
+
+    /// Runs `work` as a round of the pull request at `head` of `share`'s repository, in a
+    /// worktree under `root`: what its report says.
+    async fn round_report(
+        agent: &crate::agent::Agent,
+        share: &Share,
+        signed: &Evidence,
+        root: &Path,
+        head: &str,
+        work: PullTask<'_>,
+    ) -> String {
+        let wt = Worktree::for_pull_request(&share.path, root, "p2p/boss/1", head)
+            .await
+            .unwrap();
+        let done = agent
+            .inner
+            .run_pull_task(
+                &SecretKey::generate().public(),
+                7,
+                Access::Full,
+                share,
+                &wt,
+                work,
+                "round 1 of 3",
+                signed,
+                &mut RetryRound::default(),
+                CHECK_TIMEOUT,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(wt);
+        done.details
+    }
+
+    /// Issue #2269: a pull request step's CI fix and review round each run on the model and
+    /// reasoning effort their work picks among the models the peer running them offers, with
+    /// the `models:` of the repository's plan conventions over the policy, and their reports
+    /// say why. A fix of the claims alone runs on the cheapest small model at low effort, a fix
+    /// of a failed build on the strongest model at high, on its normal context window rather
+    /// than the long-context tier it offers (a task that names none runs on the largest), and a
+    /// review round on its thread on the README on the docs model and effort the conventions
+    /// give.
+    #[tokio::test]
+    async fn ci_fix_and_review_rounds_run_on_the_model_their_work_picks_among_what_the_peer_offers()
+    {
+        use crate::models::{Offered, Window};
+        use crate::pulls::ci::ClaimsFailure;
+        use crate::pulls::claims::{CiTests, Problem};
+
+        let repo = crate::worktree::tests::repo().await;
+        let claims = serde_json::json!({"claims": [
+            {"id": "C-1", "claim": "One.", "tests": ["lib::y::u"]},
+            {"id": "C-2", "claim": "Two.", "tests": ["lib::x::tests::t"]},
+        ]});
+        let conventions = "---\nmodels: docs claude-haiku-4.5 medium\n---\n";
+        for (path, text) in [
+            ("evidence/claims.json", claims.to_string()),
+            (".proofkin/plan-conventions.md", conventions.to_owned()),
+            ("README.md", "Read me.\n".to_owned()),
+        ] {
+            let path = repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        git_in(repo.path(), &["add", "-A"]);
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "docs",
+        ];
+        git_in(repo.path(), &commit);
+        let head = git_in(repo.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+
+        let model = Arc::new(Picker::default());
+        let mut config = crate::agent::tests::local_peer("w1");
+        config.executor = Some(model.clone());
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        // What w1's Copilot account offers: the strongest model, with a long-context tier, a
+        // mid one and two small ones, the cheapest free.
+        let offered = |id: &str, multiplier: &str| Offered {
+            id: id.into(),
+            name: id.into(),
+            multiplier: Some(multiplier.into()),
+            efforts: ["low", "medium", "high"].map(String::from).into(),
+            ..Default::default()
+        };
+        let window = |tier: &str, tokens| Window {
+            tier: tier.into(),
+            tokens: Some(tokens),
+        };
+        let strongest = Offered {
+            windows: vec![
+                window("default", 200_000),
+                window("long_context", 1_000_000),
+            ],
+            ..offered("claude-opus-5.5", "15")
+        };
+        let offers = vec![
+            strongest,
+            offered("claude-sonnet-5.5", "1"),
+            offered("claude-haiku-4.5", "0.33"),
+            offered("gpt-5-mini", "0"),
+        ];
+        agent.set_offers(Provider::Copilot, offers);
+        let command = "git grep -q fixed -- a.txt README.md";
+        let mut share = ci_share(&[]);
+        share.path = repo.path().to_owned();
+        share.checks = [("fixed".to_owned(), command.to_owned())].into();
+        let key = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+        signed.checks = vec![passed_check("fixed", command)];
+
+        let mut log = CiLog::read(
+            "FAIL: 1/2 claims proven, 2/2 tests passed.",
+            "the failed job's log",
+            1,
+        );
+        log.claims = Some(ClaimsFailure {
+            problems: [Problem::Test {
+                claim: "C-2".into(),
+                test: "lib::x::tests::t".into(),
+                status: "missing".into(),
+                windows: false,
+            }]
+            .into(),
+            tests: Some(CiTests {
+                windows: false,
+                tests: ["lib::x::t", "lib::y::u"]
+                    .into_iter()
+                    .map(|test| (test.to_owned(), "ok".to_owned()))
+                    .collect(),
+            }),
+        });
+        let claims_alone = [(FailedCheck::named("test"), log)];
+        let compile = "error: could not compile `app` (lib) due to 1 previous error";
+        let build = [(
+            FailedCheck::named("CI / build"),
+            CiLog::read(compile, "the failed job's log", 1),
+        )];
+        let thread = reviews::HostThread {
+            id: "PRRT_1".to_owned(),
+            path: "README.md".to_owned(),
+            line: Some(1),
+            comments: vec![reviews::HostComment {
+                id: "C_1".to_owned(),
+                author: Some("alice".to_owned()),
+                body: "Say what it fixes.".to_owned(),
+            }],
+        };
+        let found = reviews::ReviewThreads::from_host("w", vec![thread], None);
+        let threads: Vec<&ReviewThread> = found.candidates.iter().collect();
+
+        let run = |work| round_report(&agent, &share, &signed, &root, &head, work);
+        let reports = [
+            run(PullTask::Ci(&claims_alone, None, &head)).await,
+            run(PullTask::Ci(&build, None, &head)).await,
+            run(PullTask::Reviews(&threads)).await,
+        ];
+        let asked = model.asked.lock().unwrap().clone();
+        let asked: Vec<(Option<&str>, Option<&str>, Option<&str>)> = asked
+            .iter()
+            .map(|(model, effort, context)| {
+                (model.as_deref(), effort.as_deref(), context.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (Some("gpt-5-mini"), Some("low"), None),
+                (Some("claude-opus-5.5"), Some("high"), Some("default")),
+                (Some("claude-haiku-4.5"), Some("medium"), None),
+            ]
+        );
+        let said = [
+            "Model: `gpt-5-mini` (copilot), low reasoning, picked for a fix of the claims alone \
+             (mechanical work).",
+            "Model: `claude-opus-5.5` (copilot), high reasoning, picked for a fix of failed \
+             checks (code work).",
+            "Model: `claude-haiku-4.5` (copilot), medium reasoning, picked for review comments \
+             on documentation (docs work, by the plan conventions' `models:`).",
+        ];
+        for (report, said) in reports.iter().zip(said) {
+            assert!(report.starts_with(said), "{report}");
+        }
         agent.shutdown().await;
     }
 

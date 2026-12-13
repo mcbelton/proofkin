@@ -4,7 +4,8 @@
 //! may ask for, and likewise the context window tasks run on and the windows they may ask
 //! for. Peers learn them from the agent's hello (and whenever they change), with the
 //! models its account offers that they may ask for ([`for_peers`]), so they can offer
-//! exactly those.
+//! exactly those. Which of them a plan step should run on, by the kind of work it does, is the
+//! model policy's ([`policy`]).
 
 use std::collections::BTreeMap;
 
@@ -12,6 +13,8 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::Provider;
+
+pub mod policy;
 
 /// Reasoning efforts, least to most: what Copilot, the Claude Agent SDK and Codex call
 /// them. A model takes the ones it supports (see [`fit_effort`]).

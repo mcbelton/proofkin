@@ -1745,10 +1745,12 @@ function developApprovalNode(approval, session) {
 /** Shows a plan request's check (Run plan's own) in `box`: asked once per request. */
 async function developCheckNode(id, plan, box) {
   const draw = (checked) => {
+    // What its model steps run on and cost (#2269), after what the check found.
+    const estimate = checked.error ? [] : planCheckEstimate(checked.estimate);
     if (checked.error) {
       box.replaceChildren(el("p", { class: "bad", text: `Couldn't check the plan: ${checked.error}` }));
     } else if (!checked.problems?.length) {
-      box.replaceChildren(el("p", { class: "ok", text: "✓ Its check found no problems." }));
+      box.replaceChildren(el("p", { class: "ok", text: "✓ Its check found no problems." }), ...estimate);
     } else {
       // Info notes ask nothing of the plan (#2034): info lines after the problems.
       const notes = checked.problems.filter((p) => p.info);
@@ -1761,7 +1763,8 @@ async function developCheckNode(id, plan, box) {
           el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message,
           // Its plan is edited elsewhere: only the way to Settings for a tracker error.
           planCheckFixes(p, () => null))),
-        ...notes.map(planCheckInfo)));
+        ...notes.map(planCheckInfo)),
+        ...estimate);
     }
   };
   const known = developState.checks.get(id);

@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-POLICY-PICKS",
+      "area": "plans",
+      "claim": "The model policy picks each kind of step's model, reasoning effort and context window from what the members of its target offer: mechanical changes (a version bump, a rename, a claims file fix) the smallest capable model at low, docs claude-sonnet-5.5 at high, code the strongest coding model at high, and cross-cutting design and security or privacy reviews the strongest model at max, on its model's long-context tier (context=max) for a large context and on the normal window (context=default) otherwise. It tells a model's strength from its name (haiku, mini, nano, flash, lite small; sonnet mid; opus strong), else from its premium-request multiplier, and counts only the newest version of a family for every pick but the smallest, whatever each costs. Where the target doesn't offer a kind's usual model, effort or window, it takes the nearest one offered and says why: another mid model, else the cheapest of the least class above the small ones, else the strongest small one for docs; the most effort below the usual that the model takes and a member allows; no effort for a model that takes none; the normal window where only it is allowed. A squad offers what any of its members offers, each model with the efforts its members allow. Members whose provider lists no models are picked from the models their owners allow; one that allows any model gets the usual model by name where its provider runs it, else its default.",
+      "tests": [
+        "lib::models::policy::each_kind_of_work_gets_its_usual_model_and_effort_where_the_target_offers_them",
+        "lib::models::policy::a_kind_whose_usual_model_or_effort_isnt_offered_gets_the_nearest_the_target_offers",
+        "lib::models::policy::members_that_list_no_models_get_the_usual_one_by_name_where_their_provider_runs_it"
+      ]
+    },
+    {
+      "id": "MODEL-POLICY-DRAFTER",
+      "area": "plans",
+      "claim": "The plan drafter's prompt has a Models section with the model policy in words (each kind of work's model and effort, the long-context tier for a large context and the normal window otherwise, and that a step expected to need more than an hour of its model's time is split or gets attempts=3), then, as external content: each model the connected peers offer by provider, with what a session on it costs (Copilot's premium requests, or the provider's own price), the reasoning efforts and context windows it takes, and what it is good for; and each target (each peer, digital workers too, #any and each squad with a member connected) by provider, with the models its members let its steps ask for, their defaults, the efforts and context windows they allow, and the policy's picks there for each kind of work as the options to write on a step. Targets whose members offer the same share a line.",
+      "tests": [
+        "lib::plan_draft::the_drafter_is_told_each_targets_models_efforts_contexts_and_costs_and_the_picks_there"
+      ]
+    }
+  ]
+}

@@ -7501,6 +7501,27 @@ fn the_check_list_folds_shared_doc_overlaps_into_an_info_line_and_waits_name_the
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2269: before a plan starts, the plan check shows under it, after what it found, the
+/// plan's premium requests in all, then each model step's model, reasoning effort and premium
+/// requests, as the check says them; so do the Develop screen's plan request and the first
+/// stage's plan of New from an idea, and a plan without model steps shows none
+/// (tests/plan_estimate.test.cjs, run in node).
+#[test]
+fn the_plan_check_shows_each_model_steps_model_effort_and_premium_requests_and_the_total() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_estimate.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan estimate tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Runs one case of tests/plan_card.test.cjs (#1171) in node.
 fn plan_card_case(case: &str) {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_card.test.cjs");

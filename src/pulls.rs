@@ -47,6 +47,7 @@ pub mod peer_review;
 pub(crate) mod reruns;
 pub mod retry;
 pub(crate) mod reviews;
+pub(crate) mod round_model;
 pub use ci::{CiLog, FailedCheck};
 pub use copilot::CopilotReview;
 pub use reviews::ReviewThreads;
