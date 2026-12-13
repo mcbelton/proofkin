@@ -12,9 +12,15 @@
 //!   default, and acts on its own only in the repositories the owner opts in, while automatic
 //!   approvals aren't forbidden (#1209);
 //! - whether `auto` acts only while the owner is away, or always (see [`AutoWhen`]);
+//! - whether it practices, every change it proposes drafted for the owner to grade whatever
+//!   its policy, or is live, each change going by its policy (see [`Mode`]);
+//! - where it takes requests: in Teams 1:1 chats, group chats or channels, mail, GitHub or
+//!   Azure DevOps, or everywhere the Inbox reads (see [`Where`]);
 //! - whether it follows the item its request named until it is done, and for how long (see
 //!   [`Follow`]);
-//! - its daily budget of model calls, Work IQ calls and its follows' looks (see [`Budget`]).
+//! - its daily budget of model calls, Work IQ calls and its follows' looks (see [`Budget`]);
+//! - for a built-in handler's kind, the settings of its built-in's own, such as the largest
+//!   pull request #2189's reviews take (see [`Handler::settings`]).
 //!
 //! The owner adds, changes and removes handlers (see [`add`], [`set`] and [`remove`]). Each
 //! change is checked against the profile first, changes nothing when it fails, and says which
@@ -34,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::builtin::{self, BuiltIn};
-use crate::inbox::repos;
+use crate::inbox::{Item, Source, repos};
 use crate::mcp::McpServer;
 use crate::profile::Profile;
 use crate::repo_account::RepoAccounts;
@@ -263,6 +269,131 @@ impl AutoWhen {
     }
 }
 
+/// Whether a handler practices or is live, as a stand-in's place does (#1845).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Every change it proposes is drafted for the owner to grade, whatever its policy:
+    /// nothing is posted, approved, filed or started (see [`Handler::policy`]).
+    Practice,
+    /// Each change goes by its policy. A handler kept before modes came is live.
+    #[default]
+    Live,
+}
+
+impl Mode {
+    /// Its name, as `handlers.json` and the API name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Practice => "practice",
+            Self::Live => "live",
+        }
+    }
+
+    /// In words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Practice => {
+                "practice: it drafts every change for you to grade, whatever its policy"
+            }
+            Self::Live => "live: each change goes by its policy",
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        *self == Self::Live
+    }
+}
+
+/// Where a request was asked, as a handler takes requests by it (see [`Handler::places`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Where {
+    /// The owner's 1:1 chats in Teams.
+    OneOnOne,
+    /// Group and meeting chats in Teams.
+    GroupChats,
+    /// Teams channels.
+    Channels,
+    /// The owner's mail.
+    Mail,
+    /// GitHub's notifications.
+    Github,
+    /// Azure DevOps': its Azure Boards work items and Azure Repos pull requests.
+    AzureDevops,
+}
+
+impl Where {
+    /// Every place, in the order the Inbox lists them.
+    pub const ALL: [Self; 6] = [
+        Self::OneOnOne,
+        Self::GroupChats,
+        Self::Channels,
+        Self::Mail,
+        Self::Github,
+        Self::AzureDevops,
+    ];
+
+    /// Its name, as `handlers.json`, the API and the CLI name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OneOnOne => "one-on-one",
+            Self::GroupChats => "group-chats",
+            Self::Channels => "channels",
+            Self::Mail => "mail",
+            Self::Github => "github",
+            Self::AzureDevops => "azure-devops",
+        }
+    }
+
+    /// In words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::OneOnOne => "your 1:1 chats in Teams",
+            Self::GroupChats => "group and meeting chats in Teams",
+            Self::Channels => "Teams channels",
+            Self::Mail => "your mail",
+            Self::Github => "GitHub's notifications",
+            Self::AzureDevops => "Azure DevOps' work items and pull requests",
+        }
+    }
+
+    /// The place called `name`, in any case.
+    pub fn named(name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::ALL
+            .into_iter()
+            .find(|place| place.name().eq_ignore_ascii_case(name))
+    }
+
+    /// Where `item` was asked: in Teams, by its chat's or channel's ID, a channel's ending with
+    /// `@thread.tacv2` (or `@thread.skype`, in older teams) and a 1:1 chat's with
+    /// `@unq.gbl.spaces`; else by its source.
+    pub fn of(item: &Item) -> Self {
+        match item.source {
+            Source::Teams => {
+                let place = item.place.trim().to_ascii_lowercase();
+                if place.ends_with("@thread.tacv2") || place.ends_with("@thread.skype") {
+                    Self::Channels
+                } else if place.ends_with("@unq.gbl.spaces") {
+                    Self::OneOnOne
+                } else {
+                    Self::GroupChats
+                }
+            }
+            Source::Mail => Self::Mail,
+            Source::Github => Self::Github,
+            Source::AzureBoards => Self::AzureDevops,
+        }
+    }
+}
+
+impl std::fmt::Display for Where {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// When a follow is done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -434,6 +565,13 @@ pub struct Handler {
     /// Whether it runs.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub on: bool,
+    /// Whether it practices, drafting every change for the owner to grade, or is live.
+    #[serde(default, skip_serializing_if = "Mode::is_live")]
+    pub mode: Mode,
+    /// Where it takes requests (see [`Where`]): those asked elsewhere are left out before
+    /// anything is read of them (see [`super::rules`]). None: everywhere the Inbox reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<Where>,
     /// The owner's instructions to its model.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instructions: String,
@@ -455,21 +593,28 @@ pub struct Handler {
     pub follow: Option<Follow>,
     #[serde(default)]
     pub budget: Budget,
+    /// Its built-in's own settings, as the owner set them (see [`BuiltIn::settings`]), such as
+    /// the largest pull request #2189's reviews take (see [`super::pr_review::Settings`]):
+    /// those left out are at its defaults. A handler of the owner's own kind has none.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub settings: Map<String, Value>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
 
 impl Handler {
-    /// A handler, on, of the kind `kind`, which covers `about`, with nothing else set: no
-    /// instructions, skills, tools or actions, `auto` only while the owner is away, no follow
-    /// and the default budget.
+    /// A handler, on, of the kind `kind`, which covers `about`, with nothing else set: live,
+    /// taking requests everywhere, with no instructions, skills, tools or actions, `auto` only
+    /// while the owner is away, no follow, the default budget and no settings of a built-in's.
     pub fn new(kind: &str, about: &str) -> Self {
         Self {
             kind: kind.trim().to_owned(),
             about: about.trim().to_owned(),
             builtin: None,
             on: true,
+            mode: Mode::Live,
+            places: Vec::new(),
             instructions: String::new(),
             skills: Vec::new(),
             mcp: BTreeMap::new(),
@@ -477,16 +622,20 @@ impl Handler {
             auto: AutoWhen::Away,
             follow: None,
             budget: Budget::default(),
+            settings: Map::new(),
             other: Map::new(),
         }
     }
 
     /// The handler made from the built-in `builtin`: its kind, its actions with their
-    /// policies and nothing else, until the owner changes them.
+    /// policies, the mode it starts in, its follow, if it has one, and nothing else, its own
+    /// settings at their defaults, until the owner changes them.
     pub fn of_builtin(builtin: &dyn BuiltIn) -> Self {
         Self {
             builtin: Some(builtin.name().to_owned()),
             actions: builtin.actions(),
+            mode: builtin.mode(),
+            follow: builtin.follow(),
             ..Self::new(builtin.kind(), "")
         }
     }
@@ -497,11 +646,32 @@ impl Handler {
     }
 
     /// The policy of `action` in `repo` (`host/slug`), or where a request names none: off for
-    /// an action it doesn't have.
+    /// an action it doesn't have; in practice, `practice` for one that isn't off.
     pub fn policy(&self, action: ActionKind, repo: Option<&str>) -> Policy {
-        self.actions
+        let policy = self
+            .actions
             .get(&action)
-            .map_or(Policy::Off, |policy| policy.in_repo(repo))
+            .map_or(Policy::Off, |policy| policy.in_repo(repo));
+        match (self.mode, policy) {
+            (Mode::Practice, Policy::Ask | Policy::Auto) => Policy::Practice,
+            _ => policy,
+        }
+    }
+
+    /// Whether it takes requests asked where `item` was (see [`Handler::places`]).
+    pub fn takes(&self, item: &Item) -> bool {
+        self.places.is_empty() || self.places.contains(&Where::of(item))
+    }
+
+    /// Where it takes requests, in words: "everywhere the Inbox reads", or "your 1:1 chats in
+    /// Teams and your mail".
+    pub fn describe_places(&self) -> String {
+        let places: Vec<&str> = self.places.iter().map(|place| place.describe()).collect();
+        match places.as_slice() {
+            [] => "everywhere the Inbox reads".to_owned(),
+            [one] => (*one).to_owned(),
+            [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        }
     }
 
     /// The built-in it is, among `builtins`.
@@ -541,6 +711,13 @@ impl Handler {
         }
         self.skills = skills;
         self.mcp = crate::standin::trimmed_mcp(self.mcp);
+        let mut places = std::mem::take(&mut self.places);
+        places.sort();
+        places.dedup();
+        // Every place is everywhere the Inbox reads, the places it reads later too.
+        if places.len() < Where::ALL.len() {
+            self.places = places;
+        }
         for policy in self.actions.values_mut() {
             let mut named = BTreeMap::new();
             for (repo, set) in std::mem::take(&mut policy.repos) {
@@ -556,15 +733,16 @@ impl Handler {
     }
 
     /// Fails, saying which field is wrong (`kind`, `about`, `builtin`, `instructions`,
-    /// `skills`, `mcp`, `actions`, `follow` or `budget`) and why, unless the handler can work
-    /// with `profile` and the built-in handlers `builtins`: its kind is a name a profile could
-    /// have, not one triage keeps for itself (see [`RESERVED_KINDS`]); a custom kind says what
-    /// it covers in a line, and a built-in handler's kind is its built-in's; its instructions
-    /// are at most [`MAX_INSTRUCTIONS_CHARS`] characters; its skills exist; its MCP tools are
-    /// checked as a stand-in topic's are; it takes at least one action; approving
+    /// `skills`, `mcp`, `actions`, `follow`, `budget` or `settings`) and why, unless the handler
+    /// can work with `profile` and the built-in handlers `builtins`: its kind is a name a
+    /// profile could have, not one triage keeps for itself (see [`RESERVED_KINDS`]); a custom
+    /// kind says what it covers in a line, and a built-in handler's kind is its built-in's; its
+    /// instructions are at most [`MAX_INSTRUCTIONS_CHARS`] characters; its skills exist; its MCP
+    /// tools are checked as a stand-in topic's are; it takes at least one action; approving
     /// automatically is set only for repositories the owner names (see
-    /// [`Handler::check_auto_approvals`] for when they may); and its follow and budget are
-    /// within their bounds.
+    /// [`Handler::check_auto_approvals`] for when they may); its follow and budget are within
+    /// their bounds; and its settings are its built-in's (see [`BuiltIn::settings`]), none for
+    /// a kind of the owner's own.
     pub fn check_fields(
         &self,
         profile: &Profile,
@@ -583,7 +761,23 @@ impl Handler {
         if let Some(follow) = &self.follow {
             follow.check().map_err(|e| ("follow", e))?;
         }
-        self.budget.check().map_err(|e| ("budget", e))
+        self.budget.check().map_err(|e| ("budget", e))?;
+        self.check_settings(builtins).map_err(|e| ("settings", e))
+    }
+
+    /// Fails unless its settings are its built-in's, and valid: a kind of the owner's own has
+    /// none.
+    fn check_settings(&self, builtins: &[Arc<dyn BuiltIn>]) -> Result<()> {
+        match self.builtin_in(builtins) {
+            Some(builtin) => builtin.settings(&self.settings).map(drop),
+            None => {
+                ensure!(
+                    self.settings.is_empty(),
+                    "only a built-in handler has settings of its own"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Fails while automatic approvals are forbidden for `profile` (#1209) when the handler
@@ -618,10 +812,25 @@ impl Handler {
             .collect()
     }
 
+    /// The repositories it approves pull requests in on its own now: those the owner opted in,
+    /// once it is live.
+    fn approving_alone(&self) -> Vec<&str> {
+        match self.mode {
+            Mode::Live => self.auto_approving(),
+            Mode::Practice => Vec::new(),
+        }
+    }
+
     /// What the owner is told when the handler, as it was `before`, starts approving pull
-    /// requests on its own in a repository (see [`HUMAN_REVIEWER`]): None when it doesn't.
+    /// requests on its own in a repository, opted in while it is live or taken live with it
+    /// opted in (see [`HUMAN_REVIEWER`]): None when it doesn't.
     pub fn auto_approve_notice(&self, before: Option<&Handler>) -> Option<String> {
-        let added = self.auto_approving_since(before);
+        let had = before.map(Handler::approving_alone).unwrap_or_default();
+        let added: Vec<&str> = self
+            .approving_alone()
+            .into_iter()
+            .filter(|repo| !had.iter().any(|known| known.eq_ignore_ascii_case(repo)))
+            .collect();
         if added.is_empty() {
             return None;
         }
@@ -722,9 +931,10 @@ impl Handler {
     }
 
     /// The handler in words, as the Inbox's commands show it: its kind and what it covers,
-    /// then whether it is on, its actions with their policies (each repository's own in
-    /// brackets), when `auto` acts, the start of its instructions, its skills, tools, follow
-    /// and budget.
+    /// then whether it is on, whether it practices or is live, where it takes requests, its
+    /// actions with their policies (each repository's own in brackets), when `auto` acts, the
+    /// start of its instructions, its skills, tools, follow and budget, then its built-in's own
+    /// settings.
     pub fn describe(&self, builtins: &[Arc<dyn BuiltIn>]) -> String {
         /// The most characters of the instructions' first line shown.
         const INSTRUCTIONS_CHARS: usize = 160;
@@ -753,6 +963,8 @@ impl Handler {
         };
         let mut rows = vec![
             ("on", if self.on { "yes" } else { "no" }.to_owned()),
+            ("mode", self.mode.describe().to_owned()),
+            ("places", self.describe_places()),
             ("actions", or_none(actions.join("; "))),
             ("auto", self.auto.describe().to_owned()),
             ("instructions", or_none(instructions)),
@@ -777,6 +989,12 @@ impl Handler {
         if let Some(builtin) = &self.builtin {
             rows.insert(0, ("built in", builtin.clone()));
         }
+        if let Some(Ok(settings)) = self
+            .builtin_in(builtins)
+            .map(|builtin| builtin.settings(&self.settings))
+        {
+            rows.extend(settings);
+        }
         for (field, value) in rows {
             text.push_str(&format!("  {field:<12} {value}\n"));
         }
@@ -784,12 +1002,24 @@ impl Handler {
     }
 
     /// The handler as the web UI's API and `proofkin inbox action list --json` answer it: its
-    /// settings, with whether it is on, what its kind covers for triage (`about_shown`), and
-    /// the handler in words (`shown`).
+    /// settings, with whether it is on, whether it practices or is live (`mode`), where it
+    /// takes requests (`places`, none for everywhere), what its kind covers for triage
+    /// (`about_shown`), its built-in's own settings in words (`settings_shown`, each `{name,
+    /// value}`), and the handler in words (`shown`).
     pub fn to_json(&self, builtins: &[Arc<dyn BuiltIn>]) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
         value["on"] = json!(self.on);
+        value["mode"] = json!(self.mode.name());
+        value["places"] = json!(self.places.iter().map(|p| p.name()).collect::<Vec<_>>());
         value["about_shown"] = json!(self.about_for_triage(builtins));
+        let settings = self
+            .builtin_in(builtins)
+            .and_then(|builtin| builtin.settings(&self.settings).ok())
+            .unwrap_or_default();
+        value["settings_shown"] = settings
+            .into_iter()
+            .map(|(name, said)| json!({ "name": name, "value": said }))
+            .collect();
         value["shown"] = json!(self.describe(builtins));
         value
     }
@@ -814,6 +1044,9 @@ fn one_line(text: &str, max: usize, what: &str) -> Result<()> {
 pub struct HandlerChange {
     pub about: Option<String>,
     pub on: Option<bool>,
+    pub mode: Option<Mode>,
+    /// Where it takes requests, replacing where it took them: none for everywhere.
+    pub places: Option<Vec<Where>>,
     pub instructions: Option<String>,
     pub skills: Option<Vec<String>>,
     pub mcp: Option<BTreeMap<String, Vec<String>>>,
@@ -823,6 +1056,8 @@ pub struct HandlerChange {
     /// `Some(None)` stops following.
     pub follow: Option<Option<Follow>>,
     pub budget: Option<Budget>,
+    /// Its built-in's own settings, replacing those it had (see [`Handler::settings`]).
+    pub settings: Option<Map<String, Value>>,
 }
 
 impl HandlerChange {
@@ -833,6 +1068,12 @@ impl HandlerChange {
         }
         if let Some(on) = self.on {
             handler.on = on;
+        }
+        if let Some(mode) = self.mode {
+            handler.mode = mode;
+        }
+        if let Some(places) = self.places {
+            handler.places = places;
         }
         if let Some(instructions) = self.instructions {
             handler.instructions = instructions;
@@ -854,6 +1095,9 @@ impl HandlerChange {
         }
         if let Some(budget) = self.budget {
             handler.budget = budget;
+        }
+        if let Some(settings) = self.settings {
+            handler.settings = settings;
         }
         handler
     }
@@ -906,8 +1150,10 @@ impl Handlers {
 
     /// The handlers, and what a handler can be given, as the web UI's API and `proofkin inbox
     /// action list --json` answer them: each handler (see [`Handler::to_json`]), each action
-    /// with what it does and its policy when none is given, the policies, the built-in handlers
-    /// `builtins`, and what forbids automatic approvals for `profile`, if anything does.
+    /// with what it does and its policy when none is given, the policies, the places it may
+    /// take requests in (see [`Where`]), the built-in handlers `builtins`, each with what a
+    /// handler made from it starts with (its mode, actions and follow, and its own settings at
+    /// their defaults), and what forbids automatic approvals for `profile`, if anything does.
     pub fn to_json(&self, profile: &Profile, builtins: &[Arc<dyn BuiltIn>]) -> Value {
         let handlers: Vec<Value> = self
             .handlers
@@ -924,16 +1170,30 @@ impl Handlers {
                 })
             })
             .collect();
+        let places: Vec<Value> = Where::ALL
+            .iter()
+            .map(|place| json!({ "place": place.name(), "about": place.describe() }))
+            .collect();
         let builtins: Vec<Value> = builtins
             .iter()
             .map(|builtin| {
-                json!({ "name": builtin.name(), "kind": builtin.kind(), "about": builtin.about() })
+                let made = Handler::of_builtin(builtin.as_ref());
+                json!({
+                    "name": builtin.name(),
+                    "kind": builtin.kind(),
+                    "about": builtin.about(),
+                    "mode": made.mode.name(),
+                    "actions": made.actions,
+                    "follow": made.follow,
+                    "settings": builtin.defaults(),
+                })
             })
             .collect();
         json!({
             "handlers": handlers,
             "actions": actions,
             "policies": Policy::ALL.map(Policy::name),
+            "places": places,
             "builtins": builtins,
             "auto_approvals_forbidden_by": profile.auto_approvals().forbidden_by,
         })

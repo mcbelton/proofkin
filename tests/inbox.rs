@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use proofkin::inbox::actions::{
-    ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Followed, Follows, Handler, Handlers,
-    Policy, Run, Runs, Until, builtin,
+    ActionKind, ActionPolicy, AutoWhen, Budget, Follow, FollowStatus, Followed, Follows, Handler,
+    Handlers, Mode, Policy, Run, Runs, Until, Where, builtin,
 };
 use proofkin::inbox::{
     Arrived, Item, RepoChange, Requests, Sender, Source, State, Triage, Verdict, repos,
@@ -801,6 +801,227 @@ fn the_inbox_action_commands_refuse_what_a_handler_cant_have_and_change_nothing(
     assert_eq!(std::fs::read(&path).unwrap(), kept);
 }
 
+/// `proofkin inbox action follows list` lists the handlers' follows, newest first: what each
+/// follows and until when, where it stands with its runs and looks and why it waits, and while
+/// it follows, when it looks next and its deadline, in local time; `--json` answers as the API
+/// does. `extend` gives a follow more hours and runs, refusing an extension of nothing, or past
+/// 14 days from when it started or 100 runs, naming the option and changing nothing. `stop`
+/// ends it. Both refuse a follow that ended or isn't there.
+#[test]
+fn the_inbox_action_follows_commands_list_stop_and_extend_follows() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&root.path().join("profiles"), "alice").unwrap();
+    let seeded = seed(&profile);
+    let home = root.path();
+    let none = ok(home, "alice", &["action", "follows", "list"]);
+    assert!(none.starts_with("profile 'alice' has no follows"), "{none}");
+
+    let now = proofkin::runs::unix_now();
+    let local = |at: u64| {
+        let at = chrono::DateTime::from_timestamp(i64::try_from(at).unwrap(), 0).unwrap();
+        let at = at.with_timezone(&chrono::Local);
+        at.format("%Y-%m-%d %H:%M").to_string()
+    };
+    let why = "it waits for its handler's budget until midnight: its handler's daily budget of \
+               300 looks is spent";
+    let followed: Followed = serde_json::from_value(json!({
+        "id": "0a1b2c3d", "handler": "pr-review", "request": seeded.waiting,
+        "thing": { "kind": "pull-request", "repo": WIDGETS, "number": 12 },
+        "until": "pull-request-approved", "every_mins": 10, "max_runs": 5,
+        "started": now, "deadline": now + 72 * HOUR, "status": "following",
+        "runs": 1, "looks": 4, "why": why, "looked": now, "next": now + 600,
+        "paused": now + 3 * HOUR, "woken": "it waited for its budget",
+        "seen": { "at": now, "facts": { "state": "open" } },
+    }))
+    .unwrap();
+    Follows::update(&profile, |follows| {
+        follows.follows.push(followed);
+        Ok(())
+    })
+    .unwrap();
+    let listed = ok(home, "alice", &["action", "follows", "list"]);
+    let lines = [
+        "profile 'alice': 1 follow".to_owned(),
+        format!(
+            "0a1b2c3d  pr-review follows pull request {WIDGETS}#12 until its pull request is \
+             approved"
+        ),
+        format!("  state      following: 1 of 5 runs, 4 looks; {why}"),
+        format!("  next look  {}", local(now + 3 * HOUR)),
+        format!("  deadline   {}", local(now + 72 * HOUR)),
+    ];
+    assert_eq!(listed, format!("{}\n", lines.join("\n")));
+    let json: Value =
+        serde_json::from_str(&ok(home, "alice", &["action", "follows", "list", "--json"])).unwrap();
+    let follow = &json["follows"][0];
+    assert_eq!(follow["id"], "0a1b2c3d", "{json}");
+    assert_eq!(follow["what"], format!("pull request {WIDGETS}#12"));
+    assert_eq!(follow["deadline_ms"], (now + 72 * HOUR) * 1000);
+
+    let kept = std::fs::read(Follows::path(&profile)).unwrap();
+    for (more, said) in [
+        (&[][..], "--hours: give the hours or the runs to add"),
+        (
+            &["--hours", "300"][..],
+            "--hours: a follow lasts at most 14 days from when it started: it can have 264 more \
+             hours at most",
+        ),
+        (
+            &["--runs", "96"][..],
+            "--runs: a follow runs at most 100 times: it can have 95 more runs at most",
+        ),
+    ] {
+        let mut args = vec!["action", "follows", "extend", "0a1b2c3d"];
+        args.extend_from_slice(more);
+        let (success, _, err) = inbox(home, "alice", &args);
+        assert!(!success, "{args:?}");
+        assert!(err.contains(said), "{err}");
+    }
+    assert_eq!(std::fs::read(Follows::path(&profile)).unwrap(), kept);
+    let more = [
+        "action", "follows", "extend", "0a1b2c3d", "--hours", "24", "--runs", "2",
+    ];
+    let extended = ok(home, "alice", &more);
+    assert!(
+        extended.starts_with("profile 'alice': extended the follow 0a1b2c3d\n"),
+        "{extended}"
+    );
+    let deadline = format!("  deadline   {}\n", local(now + 96 * HOUR));
+    assert!(extended.contains(&deadline), "{extended}");
+    let kept = Follows::load(&profile).unwrap().follows[0].clone();
+    assert_eq!((kept.deadline, kept.max_runs), (now + 96 * HOUR, 7));
+
+    let stopped = ok(home, "alice", &["action", "follows", "stop", "0a1b2c3d"]);
+    let said = "profile 'alice': stopped the follow 0a1b2c3d: it looks no more, and its handler \
+                goes on running on its request's triages\n";
+    assert!(stopped.starts_with(said), "{stopped}");
+    let state = "  state      stopped: 1 of 7 runs, 4 looks; stopped by you\n";
+    assert!(stopped.contains(state), "{stopped}");
+    let kept = Follows::load(&profile).unwrap().follows[0].clone();
+    assert_eq!(kept.status, FollowStatus::Stopped);
+    let ended = "it doesn't follow any more: it is stopped (stopped by you) (proofkin inbox action \
+                 follows list lists them)";
+    let missing = "there is no follow \"ffffffff\" (proofkin inbox action follows list lists them)";
+    for (args, said) in [
+        (&["action", "follows", "stop", "0a1b2c3d"][..], ended),
+        (
+            &["action", "follows", "extend", "0a1b2c3d", "--hours", "1"][..],
+            ended,
+        ),
+        (&["action", "follows", "stop", "ffffffff"][..], missing),
+    ] {
+        let (success, _, err) = inbox(home, "alice", args);
+        assert!(!success, "{args:?}");
+        assert!(err.contains(said), "{err}");
+    }
+}
+
+/// #2189's settings from the CLI: `proofkin inbox action add pr-review --builtin pr-review`
+/// makes the handler in practice, replying and reviewing on its own and approving at ask once
+/// it is live, following its pull request every 10 minutes for 72 hours and 5 runs; `--places`
+/// names where it takes requests and `--setting` its built-in's own settings, which `list`
+/// shows in words. `set` takes it live, changes only the settings it names, puts one back at
+/// its default with `NAME=`, and takes requests everywhere again with `--places everywhere`. A
+/// setting out of bounds or of the wrong shape, a place Proofkin doesn't know and a mode that
+/// isn't one are refused, naming the option, and change nothing.
+#[test]
+fn the_inbox_action_commands_set_a_handlers_mode_places_and_built_in_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&root.path().join("profiles"), "alice").unwrap();
+    seed(&profile);
+    let home = root.path();
+    let kept = || Handlers::load(&profile).unwrap().handlers;
+    let settings = |value: Value| value.as_object().cloned().unwrap();
+
+    let added = ok(
+        home,
+        "alice",
+        &[
+            "action",
+            "add",
+            "pr-review",
+            "--builtin",
+            "pr-review",
+            "--places",
+            "mail,one-on-one",
+            "--setting",
+            "max_lines=800",
+            "--setting",
+            "tone=friendly",
+        ],
+    );
+    let handler = kept()[0].clone();
+    assert_eq!(handler.mode, Mode::Practice);
+    assert_eq!(handler.places, [Where::OneOnOne, Where::Mail]);
+    let given = settings(json!({ "max_lines": 800, "tone": "friendly" }));
+    assert_eq!(handler.settings, given);
+    let head = "profile 'alice': added the handler 'pr-review'";
+    assert_eq!(added, listed(head, &[&handler]));
+    for row in [
+        "  mode         practice: it drafts every change for you to grade, whatever its policy\n",
+        "  places       your 1:1 chats in Teams and your mail\n",
+        "  actions      reply: auto; review: auto; approve: ask\n",
+        "  follow       until its pull request is approved, looking every 10 minutes, for 72 \
+         hours and 5 runs at most\n",
+        "  size limit   800 lines and 60 files\n",
+        "  reviews      3 times a day at most\n",
+        "  tone         friendly\n",
+    ] {
+        assert!(added.contains(row), "{row}: {added}");
+    }
+
+    let set = ok(
+        home,
+        "alice",
+        &[
+            "action",
+            "set",
+            "pr-review",
+            "--mode",
+            "live",
+            "--places",
+            "everywhere",
+            "--setting",
+            "max_lines=",
+            "--setting",
+            "max_reviews_per_day=2",
+        ],
+    );
+    let handler = kept()[0].clone();
+    assert_eq!((handler.mode, handler.places.clone()), (Mode::Live, vec![]));
+    let given = settings(json!({ "tone": "friendly", "max_reviews_per_day": 2 }));
+    assert_eq!(handler.settings, given);
+    for row in [
+        "  mode         live: each change goes by its policy\n",
+        "  places       everywhere the Inbox reads\n",
+        "  size limit   1,500 lines and 60 files\n",
+        "  reviews      2 times a day at most\n",
+    ] {
+        assert!(set.contains(row), "{row}: {set}");
+    }
+
+    let before = std::fs::read(Handlers::path(&profile)).unwrap();
+    for (args, said) in [
+        (
+            &["--setting", "max_lines=0"][..],
+            "--setting: the handler reviews pull requests of 1 to 20,000 lines at most, not 0",
+        ),
+        (
+            &["--setting", "tone=loud"][..],
+            "--setting: max_lines and max_files are whole numbers",
+        ),
+        (&["--places", "chats"][..], "\"chats\" isn't a place"),
+        (&["--mode", "sometimes"][..], "invalid value 'sometimes'"),
+    ] {
+        let mut all = vec!["action", "set", "pr-review"];
+        all.extend_from_slice(args);
+        let (success, _, err) = inbox(home, "alice", &all);
+        assert!(!success, "{args:?}");
+        assert!(err.contains(said), "{args:?}: {err}");
+    }
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), before);
+}
+
 struct Response {
     status: u16,
     body: Value,
@@ -1358,6 +1579,201 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
         assert!(error.contains("is a digital worker of 'alice'"), "{error}");
     }
     worker.shutdown().await;
+}
+
+/// #2189's settings through the web UI's API: the built-ins' list gives what a pr-review
+/// handler starts with (in practice, replying and reviewing on its own and approving at ask
+/// once live, its follow) and its own settings' defaults, with the places a handler may take
+/// requests in. The owner adds the handler from its built-in with where it takes requests and
+/// some of its settings; each setting a change gives changes only itself, and null puts one
+/// back at its default. Taken live, approving on its own in widgets, with its follow changed,
+/// it answers the notice that her organization may require a human reviewer. A wrong mode,
+/// place or setting is refused, naming its field, and changes nothing. All of it is kept across
+/// a restart of the agent and goes by its policies as kept. Its follow of a pull request lists
+/// with where it stands, its next look and its deadline: extended through the API, it isn't due
+/// at its old deadline but at its new one; stopped, it looks no more.
+#[tokio::test]
+async fn the_pr_review_handlers_settings_and_follows_are_changed_through_the_api() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let path = "/api/inbox/actions/pr-review";
+
+    let listed = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let builtins = listed.body["builtins"].as_array().unwrap();
+    let reviews = builtins.iter().find(|b| b["name"] == "pr-review").unwrap();
+    assert_eq!(reviews["mode"], "practice");
+    let actions = json!({
+        "reply": { "policy": "auto" }, "review": { "policy": "auto" }, "approve": { "policy": "ask" },
+    });
+    assert_eq!(reviews["actions"], actions);
+    let follow = json!({
+        "until": "pull-request-approved", "every_mins": 10, "for_hours": 72, "max_runs": 5,
+    });
+    assert_eq!(reviews["follow"], follow);
+    let defaults = json!({ "max_lines": 1500, "max_files": 60, "max_reviews_per_day": 3 });
+    assert_eq!(reviews["settings"], defaults);
+    let places: Vec<&str> = listed.body["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|place| place["place"].as_str().unwrap())
+        .collect();
+    let all = [
+        "one-on-one",
+        "group-chats",
+        "channels",
+        "mail",
+        "github",
+        "azure-devops",
+    ];
+    assert_eq!(places, all);
+
+    let add = json!({
+        "kind": "pr-review", "builtin": "pr-review", "places": ["one-on-one", "group-chats"],
+        "settings": { "max_lines": 800, "tone": "friendly" },
+    });
+    let added = call(port, owner, "POST", "/api/inbox/actions", add).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let handler = &added.body["handler"];
+    assert_eq!(handler["mode"], "practice");
+    assert_eq!(handler["places"], json!(["one-on-one", "group-chats"]));
+    assert_eq!(
+        (&handler["actions"], &handler["follow"]),
+        (&actions, &follow)
+    );
+    assert_eq!(
+        handler["settings"],
+        json!({ "max_lines": 800, "tone": "friendly" })
+    );
+    let shown = json!([
+        { "name": "size limit", "value": "800 lines and 60 files" },
+        { "name": "squad", "value": "each repository's, by its plan conventions" },
+        { "name": "reviews", "value": "3 times a day at most" },
+        { "name": "tone", "value": "friendly" },
+    ]);
+    assert_eq!(handler["settings_shown"], shown);
+    assert_eq!(added.body["notice"], Value::Null);
+
+    let change = json!({
+        "settings": { "max_reviews_per_day": 2, "squad": "#devboxes", "max_lines": null },
+    });
+    let set = call(port, owner, "PUT", path, change).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let kept = json!({ "tone": "friendly", "max_reviews_per_day": 2, "squad": "#devboxes" });
+    assert_eq!(set.body["handler"]["settings"], kept);
+
+    let live = json!({
+        "mode": "live", "places": null,
+        "actions": {
+            "reply": "auto", "review": "auto",
+            "approve": { "policy": "ask", "repos": { WIDGETS: "auto" } },
+        },
+        "follow": { "until": "pull-request-merged", "every_mins": 30, "for_hours": 48, "max_runs": 3 },
+    });
+    let set = call(port, owner, "PUT", path, live).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let notice = set.body["notice"].as_str().unwrap_or_default();
+    let approves = format!("now approves pull requests on its own, in your name, in {WIDGETS}");
+    assert!(notice.contains(&approves), "{}", set.body);
+    assert!(
+        notice.contains("Your organization may require a human reviewer"),
+        "{}",
+        set.body
+    );
+    let handler = &set.body["handler"];
+    assert_eq!(
+        (&handler["mode"], &handler["places"]),
+        (&json!("live"), &json!([]))
+    );
+    assert_eq!(handler["settings"], kept);
+
+    let file = std::fs::read(Handlers::path(&profile)).unwrap();
+    for (body, field) in [
+        (json!({ "mode": "sometimes" }), "mode"),
+        (json!({ "places": [] }), "places"),
+        (json!({ "places": ["chats"] }), "places"),
+        (json!({ "settings": { "max_lines": 0 } }), "settings"),
+        (json!({ "settings": { "tone": "loud" } }), "settings"),
+        (json!({ "settings": "friendly" }), "settings"),
+    ] {
+        let refused = call(port, owner, "PUT", path, body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), file);
+    agent.shutdown().await;
+
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let listed = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+    let handler = &listed.body["handlers"][0];
+    assert_eq!(
+        (&handler["mode"], &handler["settings"]),
+        (&json!("live"), &kept)
+    );
+    assert_eq!(
+        handler["follow"]["until"], "pull-request-merged",
+        "{handler}"
+    );
+    let handlers = Handlers::load(&profile).unwrap();
+    let handler = handlers.get("pr-review").unwrap();
+    assert_eq!(
+        handler.policy(ActionKind::Approve, Some(WIDGETS)),
+        Policy::Auto
+    );
+    assert_eq!(handler.policy(ActionKind::Review, None), Policy::Auto);
+
+    let now = proofkin::runs::unix_now();
+    let followed: Followed = serde_json::from_value(json!({
+        "id": "0a1b2c3d", "handler": "pr-review", "request": seeded.waiting,
+        "thing": { "kind": "pull-request", "repo": WIDGETS, "number": 12 },
+        "until": "pull-request-merged", "every_mins": 30, "max_runs": 3,
+        "started": now, "deadline": now + HOUR, "status": "following", "runs": 1, "looks": 2,
+        "looked": now, "next": now + 1800, "seen": { "at": now, "facts": { "state": "open" } },
+    }))
+    .unwrap();
+    Follows::update(&profile, |follows| {
+        follows.follows.push(followed);
+        Ok(())
+    })
+    .unwrap();
+    let listed = call(port, owner, "GET", "/api/inbox/follows", Value::Null).await;
+    let follow = &listed.body["follows"][0];
+    assert_eq!(follow["handler"], "pr-review", "{}", listed.body);
+    assert_eq!(follow["status"], "following");
+    assert_eq!(follow["next_ms"], (now + 1800) * 1000);
+    assert_eq!(follow["deadline_ms"], (now + HOUR) * 1000);
+    let extend = "/api/inbox/follows/0a1b2c3d/extend";
+    let extended = call(
+        port,
+        owner,
+        "POST",
+        extend,
+        json!({ "hours": 2, "runs": 2 }),
+    )
+    .await;
+    assert_eq!(extended.status, 200, "{}", extended.body);
+    assert_eq!(
+        extended.body["follow"]["deadline_ms"],
+        (now + 3 * HOUR) * 1000
+    );
+    assert_eq!(extended.body["follow"]["max_runs"], 5);
+    let kept = Follows::load(&profile).unwrap().follows[0].clone();
+    assert!(!kept.due(now + HOUR, true), "not at its old deadline");
+    assert!(kept.due(now + 3 * HOUR, true), "at its new one");
+    let stop = "/api/inbox/follows/0a1b2c3d/stop";
+    let stopped = call(port, owner, "POST", stop, Value::Null).await;
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_eq!(stopped.body["follow"]["status"], "stopped");
+    assert_eq!(stopped.body["follow"]["why"], "stopped by you");
+    let kept = Follows::load(&profile).unwrap().follows[0].clone();
+    assert_eq!(kept.status, FollowStatus::Stopped);
+    assert!(!kept.due(now + 3 * HOUR, false), "it looks no more");
+    agent.shutdown().await;
 }
 
 /// The run seeded for the answers' test: a review handler's run on `request`, at `now`, with a

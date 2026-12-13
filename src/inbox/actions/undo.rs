@@ -91,7 +91,9 @@ pub async fn undo(
     };
     let (status, ended) = match action.undo(&acting, &change, &made).await {
         Made::Done { .. } => (Status::Undone, Ended::new(now, "Undone, at your ask")),
-        Made::Failed(why) => (Status::Done, Ended::new(now, &format!("Not undone: {why}"))),
+        Made::Failed(why) | Made::Again(why) => {
+            (Status::Done, Ended::new(now, &format!("Not undone: {why}")))
+        }
         Made::Uncertain(why) => {
             let text = format!("Whether it was undone isn't known ({why}): check it");
             (Status::Done, Ended::new(now, &text))

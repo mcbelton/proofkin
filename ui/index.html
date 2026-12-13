@@ -1212,7 +1212,7 @@
               </span>
             </div>
             <div class="setting-about"></div>
-            <p class="muted small" id="inbox-actions-about">A handler acts on the requests triage gives its kind, each action by its policy in the request's repository: off; practice, which drafts it for you to grade; ask, which waits for your sign-off; or auto, which acts on its own. Its drafts and sign-offs wait for you on their requests in the Inbox, in the Tasks pane. Which repositories the Inbox reads: their Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+            <p class="muted small" id="inbox-actions-about">A handler acts on the requests triage gives its kind, each action by its policy in the request's repository: off; practice, which drafts it for you to grade; ask, which waits for your sign-off; or auto, which acts on its own. A handler in practice drafts every change for you to grade. Its drafts and sign-offs wait for you on their requests in the Inbox, in the Tasks pane. Under each handler, what it follows now: Extend… gives a follow more time or runs, and Stop ends it. Which repositories the Inbox reads: their Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
             <p class="small warn-text inbox-actions-notice" id="inbox-actions-notice" role="status"></p>
             <p class="form-error" id="inbox-actions-error" role="alert"></p>
             <ul class="inbox-handlers" id="inbox-handlers" role="list" aria-labelledby="inbox-actions-h"><li class="empty muted small">Loading…</li></ul>
@@ -3623,6 +3623,15 @@
           <span class="muted small" id="inbox-handler-on-hint">Off: it doesn't run, and its follows stop. Triage still names its kind.</span>
         </div>
       </section>
+      <section class="form-section" aria-labelledby="inbox-handler-places-h">
+        <fieldset class="field" id="inbox-handler-places" aria-describedby="inbox-handler-places-hint inbox-handler-places-error">
+          <legend><h3 id="inbox-handler-places-h">Where it takes requests</h3></legend>
+          <p class="form-section-about muted small">It runs only on what was asked in the places you tick. The rest waits for you, and it reads nothing of it.</p>
+          <div class="share-checks" id="inbox-handler-places-list"></div>
+          <span class="muted small" id="inbox-handler-places-hint">All ticked: everywhere the Inbox reads.</span>
+          <p class="form-error field-error" id="inbox-handler-places-error" role="alert"></p>
+        </fieldset>
+      </section>
       <section class="form-section" aria-labelledby="inbox-handler-model-h">
         <div class="form-section-head">
           <h3 id="inbox-handler-model-h">How its model decides</h3>
@@ -3659,6 +3668,13 @@
           <h3 id="inbox-handler-actions-h">What it may do</h3>
           <p class="form-section-about muted small" id="inbox-handler-actions-about">Each action it may take, with its policy. Off: it doesn't. Practice: it drafts the exact change for you to grade, and makes nothing. Ask: the exact change waits for your sign-off. Auto: it makes it on its own. A repository can have a policy of its own. An action you don't tick is off.</p>
         </div>
+        <fieldset class="field" id="inbox-handler-mode" aria-describedby="inbox-handler-mode-hint inbox-handler-mode-error">
+          <legend>Practice or live</legend>
+          <label class="check"><input type="radio" name="inbox-handler-mode" value="practice"><span>Practice: it drafts every change for you to grade</span></label>
+          <label class="check"><input type="radio" name="inbox-handler-mode" value="live" checked><span>Live: each change goes by its policy below</span></label>
+          <span class="muted small" id="inbox-handler-mode-hint">In practice, it posts, approves, files and starts nothing, whatever the policies below: you grade what it drafted under each request in the Inbox. A handler made from a built-in one starts in practice.</span>
+          <p class="form-error field-error" id="inbox-handler-mode-error" role="alert"></p>
+        </fieldset>
         <p class="small" id="inbox-handler-approve-forbidden" hidden></p>
         <ul class="inbox-handler-actions" id="inbox-handler-actions" role="list" aria-labelledby="inbox-handler-actions-h"></ul>
         <p class="form-error field-error" id="inbox-handler-actions-error" role="alert"></p>
@@ -3669,6 +3685,45 @@
           <span class="muted small" id="inbox-handler-auto-hint">Away: while your Outlook automatic replies are on, as the stand-in reads them; otherwise auto asks you. Either way, approving on its own stays only in the repositories you opt in.</span>
           <p class="form-error field-error" id="inbox-handler-auto-error" role="alert"></p>
         </fieldset>
+      </section>
+      <section class="form-section" id="inbox-handler-pr-review" aria-labelledby="inbox-handler-pr-review-h" hidden>
+        <div class="form-section-head">
+          <h3 id="inbox-handler-pr-review-h">Pull request reviews</h3>
+          <p class="form-section-about muted small">The largest pull request it reviews, how often it reviews one a day, the squad whose members review, and the tone of its reply to whoever asked.</p>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="inbox-handler-max-lines">Most lines</label>
+            <input id="inbox-handler-max-lines" type="number" min="1" max="20000" step="1" inputmode="numeric" aria-describedby="inbox-handler-max-lines-hint">
+            <span class="muted small" id="inbox-handler-max-lines-hint">The lines a pull request changes, added and deleted: 1 to 20000. A bigger one gets a polite reply and waits for you.</span>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-max-files">Most files</label>
+            <input id="inbox-handler-max-files" type="number" min="1" max="300" step="1" inputmode="numeric" aria-describedby="inbox-handler-max-files-hint">
+            <span class="muted small" id="inbox-handler-max-files-hint">The files it changes: 1 to 300.</span>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-reviews">Reviews a day</label>
+            <input id="inbox-handler-reviews" type="number" min="1" max="20" step="1" inputmode="numeric" aria-describedby="inbox-handler-reviews-hint">
+            <span class="muted small" id="inbox-handler-reviews-hint">Of each pull request, a review of each new head: 1 to 20. After that, a new head waits for midnight.</span>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-tone">Reply's tone</label>
+            <select id="inbox-handler-tone" aria-describedby="inbox-handler-tone-hint">
+              <option value="">Each place's own</option>
+              <option value="professional">Professional</option>
+              <option value="friendly">Friendly</option>
+              <option value="brief">Brief</option>
+            </select>
+            <span class="muted small" id="inbox-handler-tone-hint">Each place's own: the tone you set for the chat or channel in the stand-in's settings, else professional.</span>
+          </div>
+          <div class="field">
+            <label for="inbox-handler-squad">Squad <span class="muted">(optional)</span></label>
+            <input id="inbox-handler-squad" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. devboxes…" aria-describedby="inbox-handler-squad-hint">
+            <span class="muted small" id="inbox-handler-squad-hint">The squad whose members review. Empty: the one each repository's plan conventions name.</span>
+          </div>
+        </div>
+        <p class="form-error field-error" id="inbox-handler-settings-error" role="alert"></p>
       </section>
       <section class="form-section" aria-labelledby="inbox-handler-follow-h">
         <div class="form-section-head">

@@ -1,8 +1,10 @@
-// Cases for the Inbox's handlers in the web UI (ui/inbox.js, #2188), run by tests/ui.rs. Settings ›
-// Inbox › Inbox actions and its handler dialog load from ui/index.html on the small fake page of
-// tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an API that records
-// each request and answers as the agent's GET, POST, PUT and DELETE /api/inbox/actions, GET
-// /api/standin (what a topic, and so a handler, picks from) and GET /api/inbox/repos would.
+// Cases for the Inbox's handlers in the web UI (ui/inbox.js, #2188, #2189), run by tests/ui.rs.
+// Settings › Inbox › Inbox actions and its handler dialog load from ui/index.html on the small
+// fake page of tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an
+// API that records each request and answers as the agent's GET, POST, PUT and DELETE
+// /api/inbox/actions, GET /api/standin (what a topic, and so a handler, picks from), GET
+// /api/inbox/repos, GET /api/inbox, /api/inbox/runs and /api/inbox/follows, and POST
+// /api/inbox/follows/{id}/{extend,stop} would.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -40,7 +42,7 @@ const sandbox = Object.assign(loadApp({}), {
 });
 vm.runInContext(read("inbox.js"), sandbox, { filename: "inbox.js" });
 vm.runInContext('initInbox(); guardDialog($("#inbox-handler-dialog")); guardDialog($("#confirm-dialog"));', sandbox);
-const S = vm.runInContext("({ loadInboxHandlers, inboxState })", sandbox);
+const S = vm.runInContext("({ loadInboxHandlers, loadInbox, inboxState })", sandbox);
 
 // ---------- helpers ----------
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -90,6 +92,14 @@ async function choose(radio) {
 }
 
 // ---------- what the agent has ----------
+const PLACES = [
+  { place: "one-on-one", about: "your 1:1 chats in Teams" },
+  { place: "group-chats", about: "group and meeting chats in Teams" },
+  { place: "channels", about: "Teams channels" },
+  { place: "mail", about: "your mail" },
+  { place: "github", about: "GitHub's notifications" },
+  { place: "azure-devops", about: "Azure DevOps' work items and pull requests" },
+];
 const ACTIONS = [
   { action: "reply", about: "reply in the Teams thread it was asked in", policy: "practice" },
   { action: "reply-mail", about: "reply to the mail it was asked in", policy: "practice" },
@@ -114,7 +124,8 @@ const deploy = {
   budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 }, about_shown: "Someone asks when a release ships",
 };
 const handlers = (list, more = {}) => ({
-  handlers: list, actions: ACTIONS, policies: ["off", "practice", "ask", "auto"], builtins: [], auto_approvals_forbidden_by: null, ...more,
+  handlers: list, actions: ACTIONS, policies: ["off", "practice", "ask", "auto"], places: PLACES, builtins: [], auto_approvals_forbidden_by: null,
+  ...more,
 });
 const standin = {
   offer: {
@@ -136,6 +147,14 @@ const picking = (call) => {
   return assert.fail(`no answer for ${call}`);
 };
 const HUMAN = "Your organization may require a human reviewer, and an automatic approval isn't one: check its rules before you rely on it.";
+// #2189's pull request reviews, as GET /api/inbox/actions lists the built-in handler: what a
+// handler made from it starts with, and its own settings at their defaults.
+const PR_REVIEW = {
+  name: "pr-review", kind: "pr-review", about: "Someone asks you to review or approve a pull request on GitHub or Azure Repos", mode: "practice",
+  actions: { reply: { policy: "auto" }, review: { policy: "auto" }, approve: { policy: "ask" } },
+  follow: { until: "pull-request-approved", every_mins: 10, for_hours: 72, max_runs: 5 },
+  settings: { max_lines: 1500, max_files: 60, max_reviews_per_day: 3 },
+};
 
 (async () => {
   // Until they load, the card says so and offers nothing.
@@ -153,6 +172,8 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   assert.deepEqual(head("review"), ["review", "On"]);
   assert.equal(words(card("review").querySelector(".inbox-handler-about")), "Someone asks you to review a pull request");
   assert.deepEqual(facts("review"), {
+    Mode: "Live: each change goes by its policy",
+    Places: "Everywhere the Inbox reads",
     Actions: `Review: practice; Approve: ask (${APP}: auto)`,
     "Auto acts": "Only while you are away",
     Follows: "Until its pull request is approved, looking every 15 minutes, for 72 hours and 10 runs at most",
@@ -165,6 +186,7 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   assert.equal(button("review", "change").getAttribute("aria-describedby"), "inbox-handler-item-review-h");
   assert.deepEqual(head("deploy"), ["deploy", "Off"]);
   assert.deepEqual(facts("deploy"), {
+    Mode: "Live: each change goes by its policy", Places: "Everywhere the Inbox reads",
     Actions: "Reply in Teams: ask", "Auto acts": "Always", Follows: "No", Instructions: "None", Skills: "None", Tools: "None",
     Budget: "50 model calls, 50 Work IQ calls and 300 looks a day",
   });
@@ -185,6 +207,15 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   assert.equal($("#inbox-handler-kind").hasAttribute("readonly"), false);
   assert.equal($("#inbox-handler-builtin-field").hidden, true, "no built-in handler to start from yet");
   assert.equal($("#inbox-handler-on").checked, true);
+  // Live, taking requests everywhere: each place the agent lists, ticked; no built-in's settings.
+  assert.equal($('input[name="inbox-handler-mode"][value="live"]').checked, true);
+  const placeBoxes = () => $("#inbox-handler-places-list").querySelectorAll("input");
+  assert.deepEqual(placeBoxes().map((box) => [box.value, box.checked]), PLACES.map((p) => [p.place, true]));
+  assert.deepEqual($("#inbox-handler-places-list").querySelectorAll("label.check").map(words), [
+    "Your 1:1 chats in Teams", "Group and meeting chats in Teams", "Teams channels", "Your mail", "GitHub's notifications",
+    "Azure DevOps' work items and pull requests",
+  ]);
+  assert.equal($("#inbox-handler-pr-review").hidden, true);
   assert.deepEqual(actionRows().map((row) => words(row.querySelector("label.check"))), [
     "Reply in the Teams thread it was asked in", "Reply to the mail it was asked in", "Comment on a work item or an issue",
     "Comment on or review a pull request, in its threads", "Approve a pull request, in your name",
@@ -222,6 +253,14 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   assert.equal(document.activeElement, $("#inbox-handler-kind"));
   await type($("#inbox-handler-kind"), "release-question");
   assert.equal($("#inbox-handler-kind").hasAttribute("aria-invalid"), false);
+  // Where it takes requests: none ticked is said inline, and nothing is sent.
+  for (const box of placeBoxes()) await tick_(box, false);
+  await fire(form, "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-handler-places-error")), "Tick at least one place it takes requests in.");
+  assert.equal(document.activeElement, placeBoxes()[0]);
+  await tick_(placeBoxes()[0]);
+  await tick_(placeBoxes()[3]);
   await type($("#inbox-handler-about"), "Someone asks when a release ships");
   await type($("#inbox-handler-instructions"), "Answer from the release plan.");
   await tick_($("#inbox-handler-skills-list").querySelector('input[value="release-notes"]'));
@@ -261,7 +300,8 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   // Saved: it says so meanwhile; a refusal shows under the field the agent names, in its
   // words, keeping what was typed.
   const sent = {
-    kind: "release-question", about: "Someone asks when a release ships", on: true, instructions: "Answer from the release plan.",
+    kind: "release-question", about: "Someone asks when a release ships", on: true, mode: "live", places: ["one-on-one", "mail"],
+    instructions: "Answer from the release plan.",
     skills: ["release-notes"], mcp: { wiki: ["get_page"], tracker: ["find_issue", "read_issue"] },
     actions: { reply: "practice", approve: { policy: "ask", repos: { [APP]: "auto" } } },
     auto: "always", follow: { until: { custom: "Ada says the release date is set" }, every_mins: 30, for_hours: 72, max_runs: 10 },
@@ -290,8 +330,8 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   // Added: the dialog closes, the card lists it and says what approving on its own means, and
   // focus goes to its Change….
   const added = {
-    kind: "release-question", about: sent.about, on: true, instructions: sent.instructions, skills: sent.skills, mcp: sent.mcp,
-    actions: { reply: { policy: "practice" }, approve: { policy: "ask", repos: { [APP]: "auto" } } },
+    kind: "release-question", about: sent.about, on: true, mode: "live", places: sent.places, instructions: sent.instructions, skills: sent.skills,
+    mcp: sent.mcp, actions: { reply: { policy: "practice" }, approve: { policy: "ask", repos: { [APP]: "auto" } } },
     auto: "always", follow: sent.follow, budget: sent.budget, about_shown: sent.about,
   };
   const notice = `The handler release-question now approves pull requests on its own, in your name, in ${APP} (always). ${HUMAN}`;
@@ -304,6 +344,7 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   assert.equal($("#inbox-actions-notice").getAttribute("role"), "status");
   assert.deepEqual(toasts.splice(0), [{ text: "Added the handler release-question", kind: undefined }]);
   assert.equal(document.activeElement, button("release-question", "change"));
+  assert.equal(facts("release-question").Places, "Your 1:1 chats in Teams and your mail");
 
   // ---------- changing one ----------
   // Change… opens the dialog with the handler as it is: its kind, which names it, read-only.
@@ -331,19 +372,24 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   await type($("#inbox-handler-instructions"), "Check the tests first.");
   await tick_($("#inbox-handler-action-review-take"), false);
   assert.equal($("#inbox-handler-action-review-body").hidden, true);
+  // Into practice: every change it proposes is drafted for the owner to grade.
+  assert.equal($('input[name="inbox-handler-mode"][value="live"]').checked, true);
+  await choose($('input[name="inbox-handler-mode"][value="practice"]'));
   const changes = {
-    about: "Someone asks you to review a pull request", on: true, instructions: "Check the tests first.",
+    about: "Someone asks you to review a pull request", on: true, mode: "practice", places: null, instructions: "Check the tests first.",
     skills: ["code-review"], mcp: { wiki: ["search_pages"] }, actions: { approve: { policy: "ask", repos: { [APP]: "auto" } } },
     auto: "away", follow: { until: "pull-request-approved", every_mins: 15, for_hours: 72, max_runs: 10 },
     budget: { model_calls_per_day: 20, workiq_calls_per_day: 50, looks_per_day: 300 },
   };
-  const changed = { ...review, instructions: "Check the tests first.", actions: changes.actions };
+  const changed = { ...review, mode: "practice", instructions: "Check the tests first.", actions: changes.actions };
   answer = () => ({ body: { handler: changed, notice: null, handlers: handlers([changed, deploy, added]) } });
   await fire(form, "submit");
   assert.deepEqual(requests.splice(0), [`PUT /api/inbox/actions/review ${JSON.stringify(changes)}`]);
   assert.equal(dialog.open, false);
   assert.equal(words($("#inbox-actions-notice")), "", "nothing new approves on its own");
   assert.equal(facts("review").Instructions, "Check the tests first.");
+  assert.equal(facts("review").Mode, "Practice: it drafts every change for you to grade");
+  assert.deepEqual(head("review"), ["review", "On", "Practice"]);
   assert.deepEqual(toasts.splice(0), [{ text: "Saved the handler review", kind: undefined }]);
   assert.equal(document.activeElement, button("review", "change"));
 
@@ -386,7 +432,7 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   const off = { ...changed, on: false };
   release({ body: { handler: off, notice: null, handlers: handlers([off, deploy, added]) } });
   await switching;
-  assert.deepEqual(head("review"), ["review", "Off"]);
+  assert.deepEqual(head("review"), ["review", "Off", "Practice"]);
   assert.equal(document.activeElement, button("review", "switch"));
   assert.equal(words(button("review", "switch")), "Turn on");
   assert.deepEqual(toasts.splice(0), [{ text: "Turned the handler review off", kind: undefined }]);
@@ -418,6 +464,191 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   assert.equal(document.activeElement, $("#inbox-actions-h"));
   assert.deepEqual(toasts.splice(0), [{ text: "Removed the handler deploy", kind: undefined }]);
 
+  // ---------- a built-in handler: pull request reviews (#2189) ----------
+  answer = () => ({ body: handlers([], { builtins: [PR_REVIEW] }) });
+  await S.loadInboxHandlers();
+  requests.length = 0;
+  // Start from brings what a handler made from it starts with: in practice; replying and
+  // reviewing on its own and approving at ask once it is live; its follow; and its own settings
+  // at their defaults, in a section of their own.
+  answer = picking;
+  await fire($("#inbox-handler-add"), "click");
+  requests.length = 0;
+  assert.equal($("#inbox-handler-builtin-field").hidden, false);
+  assert.deepEqual(options($("#inbox-handler-builtin")), ["", "pr-review"]);
+  assert.equal($("#inbox-handler-pr-review").hidden, true);
+  await pick($("#inbox-handler-builtin"), "pr-review");
+  assert.equal($("#inbox-handler-kind").value, "pr-review");
+  assert.equal($("#inbox-handler-kind").hasAttribute("readonly"), true);
+  assert.equal($('input[name="inbox-handler-mode"][value="practice"]').checked, true);
+  const ticked = () => actionRows().filter((row) => row.inputs.take.checked).map((row) => [row.dataset.action, row.inputs.policy.value]);
+  assert.deepEqual(ticked(), [["reply", "auto"], ["review", "auto"], ["approve", "ask"]]);
+  assert.equal($("#inbox-handler-follow").checked, true);
+  assert.deepEqual(["until", "every", "for", "runs"].map((id) => $(`#inbox-handler-${id}`).value), ["pull-request-approved", "10", "72", "5"]);
+  assert.equal($("#inbox-handler-pr-review").hidden, false);
+  const settingFields = () => ["max-lines", "max-files", "reviews", "tone", "squad"].map((id) => $(`#inbox-handler-${id}`).value);
+  assert.deepEqual(settingFields(), ["1500", "60", "3", "", ""]);
+  assert.deepEqual($("#inbox-handler-tone").querySelectorAll("option").map(words), ["Each place's own", "Professional", "Friendly", "Brief"]);
+  // A number missing is said under the section, and nothing is sent.
+  await type($("#inbox-handler-max-files"), "");
+  await fire(form, "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-handler-settings-error")), "Give the most files it reviews as a whole number.");
+  assert.equal($("#inbox-handler-max-files").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, $("#inbox-handler-max-files"));
+  await type($("#inbox-handler-max-files"), "60");
+  assert.equal($("#inbox-handler-max-files").hasAttribute("aria-invalid"), false);
+  await type($("#inbox-handler-max-lines"), "800");
+  await pick($("#inbox-handler-tone"), "friendly");
+  await type($("#inbox-handler-squad"), "dev boxes");
+  // Sent with its built-in's settings, each at its default as null so that it stays the
+  // default; the agent's refusal of one shows under the section, keeping what was typed.
+  const made = {
+    kind: "pr-review", builtin: "pr-review", about: "", on: true, mode: "practice", places: null, instructions: "", skills: [], mcp: {},
+    actions: { reply: "auto", review: "auto", approve: "ask" }, auto: "away",
+    follow: { until: "pull-request-approved", every_mins: 10, for_hours: 72, max_runs: 5 },
+    budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 },
+    settings: { max_lines: 800, max_files: null, max_reviews_per_day: null, tone: "friendly", squad: "dev boxes" },
+  };
+  answer = () => ({ status: 400, body: { error: "squad: \"dev boxes\" isn't a squad's name", field: "settings" } });
+  await fire(form, "submit");
+  assert.deepEqual(requests.splice(0), [`POST /api/inbox/actions ${JSON.stringify(made)}`]);
+  assert.equal(words($("#inbox-handler-settings-error")), "squad: \"dev boxes\" isn't a squad's name");
+  assert.equal(document.activeElement, $("#inbox-handler-max-lines"));
+  assert.equal($("#inbox-handler-squad").value, "dev boxes");
+  await type($("#inbox-handler-squad"), "devboxes");
+  // Added: its card says it practices, and its own settings in the agent's words.
+  const reviewing = {
+    kind: "pr-review", builtin: "pr-review", about: "", on: true, mode: "practice", places: [], actions: PR_REVIEW.actions, auto: "away",
+    follow: PR_REVIEW.follow, budget: made.budget, settings: { max_lines: 800, tone: "friendly", squad: "devboxes" },
+    about_shown: PR_REVIEW.about,
+    settings_shown: [
+      { name: "size limit", value: "800 lines and 60 files" }, { name: "squad", value: "#devboxes" },
+      { name: "reviews", value: "3 times a day at most" }, { name: "tone", value: "friendly" },
+    ],
+  };
+  answer = () => ({ body: { handler: reviewing, notice: null, handlers: handlers([reviewing], { builtins: [PR_REVIEW] }) } });
+  await fire(form, "submit");
+  assert.deepEqual(requests.splice(0), [`POST /api/inbox/actions ${JSON.stringify({ ...made, settings: { ...made.settings, squad: "devboxes" } })}`]);
+  assert.equal(dialog.open, false);
+  assert.deepEqual(head("pr-review"), ["pr-review", "On", "Practice", "Built in: pr-review"]);
+  const reviewFacts = facts("pr-review");
+  assert.deepEqual([reviewFacts.Mode, reviewFacts.Places, reviewFacts.Actions], [
+    "Practice: it drafts every change for you to grade", "Everywhere the Inbox reads", "Reply in Teams: auto; Review: auto; Approve: ask",
+  ]);
+  assert.deepEqual([reviewFacts["Size limit"], reviewFacts.Squad, reviewFacts.Reviews, reviewFacts.Tone],
+    ["800 lines and 60 files", "#devboxes", "3 times a day at most", "Friendly"]);
+  toasts.length = 0;
+  // Change… shows its settings over their defaults. Taken live, taking requests in Teams and
+  // mail only, reviewing a pull request twice a day at most, on each repository's squad.
+  answer = picking;
+  await fire(button("pr-review", "change"), "click");
+  requests.length = 0;
+  assert.equal($("#inbox-handler-pr-review").hidden, false);
+  assert.deepEqual(settingFields(), ["800", "60", "3", "friendly", "devboxes"]);
+  assert.equal($('input[name="inbox-handler-mode"][value="practice"]').checked, true);
+  assert.ok(placeBoxes().every((box) => box.checked), "it takes requests everywhere");
+  await choose($('input[name="inbox-handler-mode"][value="live"]'));
+  await tick_(placeBoxes()[4], false);
+  await tick_(placeBoxes()[5], false);
+  await type($("#inbox-handler-reviews"), "2");
+  await type($("#inbox-handler-squad"), "");
+  const live = {
+    ...reviewing, mode: "live", places: ["one-on-one", "group-chats", "channels", "mail"],
+    settings: { max_lines: 800, max_reviews_per_day: 2, tone: "friendly" },
+    settings_shown: [
+      { name: "size limit", value: "800 lines and 60 files" }, { name: "squad", value: "each repository's, by its plan conventions" },
+      { name: "reviews", value: "2 times a day at most" }, { name: "tone", value: "friendly" },
+    ],
+  };
+  answer = () => ({ body: { handler: live, notice: null, handlers: handlers([live], { builtins: [PR_REVIEW] }) } });
+  await fire(form, "submit");
+  const livening = {
+    about: "", on: true, mode: "live", places: ["one-on-one", "group-chats", "channels", "mail"], instructions: "", skills: [], mcp: {},
+    actions: made.actions, auto: "away", follow: made.follow, budget: made.budget,
+    settings: { max_lines: 800, max_files: null, max_reviews_per_day: 2, tone: "friendly", squad: null },
+  };
+  assert.deepEqual(requests.splice(0), [`PUT /api/inbox/actions/pr-review ${JSON.stringify(livening)}`]);
+  assert.deepEqual(head("pr-review"), ["pr-review", "On", "Built in: pr-review"]);
+  assert.equal(facts("pr-review").Places, "Your 1:1 chats in Teams, group and meeting chats in Teams, Teams channels and your mail");
+  assert.equal(facts("pr-review").Reviews, "2 times a day at most");
+  toasts.length = 0;
+
+  // ---------- what a handler follows now (#2189) ----------
+  // Its card lists each of its follows that follows still: what it follows and until when,
+  // where it stands, its runs and looks, its next look and its deadline, Extend… and Stop. Not
+  // those that ended, nor another handler's.
+  const follow = {
+    id: "5e6f7a8b", handler: "pr-review", request: "a1b2c3d4", thing: { kind: "pull-request", repo: APP, number: 12 },
+    until: "pull-request-approved", every_mins: 10, max_runs: 5, started: 1, deadline: 2000, status: "following", runs: 1, looks: 3,
+    why: "its review of head 4f2a9c1 runs on #devboxes", what: `pull request ${APP}#12`, until_shown: "its pull request is approved",
+    started_ms: 1000, deadline_ms: 2000000, next_ms: 5000, looked_ms: 4000, ended_ms: null,
+  };
+  const done = { ...follow, id: "6f7a8b9c", status: "done", why: "what it waited for came", next_ms: null, ended_ms: 3000 };
+  const others = { ...follow, id: "7a8b9c0d", handler: "review" };
+  answer = (call) => {
+    if (call === "GET /api/inbox") return { body: { on: true, requests: [], counts: { waiting: 0, new: 0, triaged: 0, ignored: 0 }, tallies: {} } };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [follow, done, others] } };
+    return assert.fail(`no answer for ${call}`);
+  };
+  await S.loadInbox();
+  assert.deepEqual(requests.splice(0), ["GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
+  const follows = () => card("pr-review").querySelector(".inbox-handler-follows");
+  const followed = () => follows()?.querySelector('[data-follow="5e6f7a8b"]') ?? null;
+  const cardControl = (key) => $("#inbox-handlers").querySelector(`[data-inbox-focus="${key}"]`);
+  assert.equal(words(follows().querySelector("h5")), "What it follows now (1)");
+  assert.equal(follows().querySelector("ul").getAttribute("aria-labelledby"), "inbox-handler-item-pr-review-follows-h");
+  assert.deepEqual(follows().querySelectorAll("[data-follow]").map((li) => li.dataset.follow), ["5e6f7a8b"]);
+  assert.equal(words(followed().querySelector(".inbox-follow-what")), `Pull request ${APP}#12, until its pull request is approved`);
+  assert.equal(words(followed().querySelector(".status")), "Following");
+  assert.deepEqual(followed().querySelectorAll("p").filter((p) => p.textContent).map(words), [
+    "1 of 5 runs · 3 looks · looks next at 5000 · last looked at 4000 · stops by at 2000000", "Its review of head 4f2a9c1 runs on #devboxes.",
+  ]);
+  assert.deepEqual(followed().querySelector(".inbox-answer-buttons").children.map(words), ["Extend…", "Stop"]);
+  // Extend… asks for more hours or runs under it, then shows its new deadline and runs.
+  await fire(cardControl("hf-5e6f7a8b-extend"), "click");
+  assert.equal(cardControl("hf-5e6f7a8b-extend").getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, $("#inbox-hf-5e6f7a8b-hours"));
+  await type($("#inbox-hf-5e6f7a8b-hours"), "24");
+  release = deferred();
+  submitted = fire($("#inbox-hf-5e6f7a8b-extend"), "submit");
+  await tick();
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/follows/5e6f7a8b/extend {"hours":24}']);
+  assert.equal(words($("#inbox-hf-5e6f7a8b-extend").querySelector('button[type="submit"]')), "Extending…");
+  const extended = { ...follow, deadline_ms: 88400000 };
+  release({ body: { follow: extended } });
+  await submitted;
+  assert.equal($("#inbox-hf-5e6f7a8b-extend"), null);
+  assert.match(words(followed().querySelector(".task-meta")), /stops by at 88400000$/);
+  assert.equal(document.activeElement, cardControl("hf-5e6f7a8b-extend"));
+  assert.deepEqual(toasts.splice(0), [{ text: `Extended the follow of pull request ${APP}#12`, kind: undefined }]);
+  // Stop asks first; a refusal shows on the follow, in the agent's words.
+  answer = () => ({ status: 409, body: { error: "it doesn't follow any more: it is done (what it waited for came)" } });
+  let stopping = fire(cardControl("hf-5e6f7a8b-stop"), "click");
+  await tick();
+  assert.equal(words($("#confirm-h")), `Stop following pull request ${APP}#12?`);
+  confirmWith(true);
+  await stopping;
+  assert.deepEqual(requests.splice(0), ["POST /api/inbox/follows/5e6f7a8b/stop"]);
+  assert.equal(words($("#inbox-hf-5e6f7a8b-error")), "it doesn't follow any more: it is done (what it waited for came)");
+  assert.equal(document.activeElement, cardControl("hf-5e6f7a8b-stop"));
+  // Stopped: it says so while it stops, then the card drops it, and focus goes to the handler.
+  release = deferred();
+  stopping = fire(cardControl("hf-5e6f7a8b-stop"), "click");
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.deepEqual(requests.splice(0), ["POST /api/inbox/follows/5e6f7a8b/stop"]);
+  assert.equal(words(cardControl("hf-5e6f7a8b-stop")), "Stopping…");
+  assert.equal(cardControl("hf-5e6f7a8b-stop").disabled, true);
+  release({ body: { follow: { ...extended, status: "stopped", why: "stopped by you", next_ms: null, ended_ms: 20000 } } });
+  await stopping;
+  assert.equal(follows(), null, "it follows nothing now");
+  assert.equal(document.activeElement, card("pr-review").querySelector("h4"));
+  assert.deepEqual(toasts.splice(0), [{ text: `Stopped following pull request ${APP}#12`, kind: undefined }]);
+  assert.equal(S.inboxState.follows.find((f) => f.id === "5e6f7a8b").status, "stopped");
+
   // ---------- none, and a digital worker's ----------
   answer = () => ({ body: handlers([]) });
   await S.loadInboxHandlers();
@@ -430,7 +661,7 @@ const HUMAN = "Your organization may require a human reviewer, and an automatic 
   assert.equal($("#inbox-handler-add").hidden, true);
   assert.deepEqual(toasts, []);
 
-  console.log("ok: Settings › Inbox › Inbox actions lists the handlers and adds, changes, turns off and removes them, picking skills and MCP tools as a topic does, each action's policy per repository (approving at ask unless a repository is opted in while automatic approvals aren't forbidden, which warns of a human reviewer), when auto acts, and the follow option");
+  console.log("ok: Settings › Inbox › Inbox actions lists the handlers and adds, changes, turns off and removes them, picking skills and MCP tools as a topic does, where it takes requests, practice or live, each action's policy per repository (approving at ask unless a repository is opted in while automatic approvals aren't forbidden, which warns of a human reviewer), when auto acts, the follow option and a built-in handler's own settings (#2189's size limit, reviews a day, squad and the reply's tone); each handler's card lists what it follows now, with Extend… and Stop");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

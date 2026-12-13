@@ -24,11 +24,15 @@
 //! Azure Boards item that counts is about it; and the repository triage named, the same way.
 //! What doesn't count is left out, each with why, in words that name no one. What a look read
 //! of a place or a repository is kept for the rest of the look (see [`Rules`]).
+//!
+//! Before them, an item asked where the handler doesn't take requests (see
+//! [`super::Handler::places`]) is left out, with nothing read of it.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
+use super::handlers::Where;
 use crate::inbox::sources::{self, MAX_PAGES, Meter, Stop, mail};
 use crate::inbox::triage::{self, Owner};
 use crate::inbox::{InboxRepos, Item, Ref, Request, Source};
@@ -52,6 +56,8 @@ pub struct Allowed {
     pub repo: Option<String>,
     /// What was left out, and why.
     pub left_out: Vec<String>,
+    /// How many of the items left out were asked where the handler doesn't take requests.
+    pub elsewhere: usize,
 }
 
 /// Whether a place or a repository counts: when only the owner's organization reads it, or
@@ -136,18 +142,31 @@ impl<'a> Rules<'a> {
         std::mem::take(&mut self.read)
     }
 
-    /// What a handler may act for in `request` (see the module's documentation), reading
-    /// Teams' members through `client`, each call taken from `meter`. Stops at the handler's
-    /// budget, and when Work IQ fails or can't be reached.
+    /// What a handler that takes requests in `places` (none: everywhere) may act for in
+    /// `request` (see the module's documentation), reading Teams' members through `client`,
+    /// each call taken from `meter`. Stops at the handler's budget, and when Work IQ fails or
+    /// can't be reached.
     pub async fn check(
         &mut self,
         request: &Request,
+        places: &[Where],
         client: Option<&Client>,
         meter: &mut Meter<'_>,
     ) -> Result<Allowed, Stop> {
         let mut allowed = Allowed::default();
         for (at, item) in request.items.iter().enumerate() {
             if triage::skip(item, &self.owner).is_some() {
+                continue;
+            }
+            let place = Where::of(item);
+            if !places.is_empty() && !places.contains(&place) {
+                allowed.elsewhere += 1;
+                allowed.left_out.push(format!(
+                    "{} item {}: asked in {}, where the handler doesn't take requests",
+                    item.source.name(),
+                    at + 1,
+                    place.describe()
+                ));
                 continue;
             }
             let fits = match item.source {

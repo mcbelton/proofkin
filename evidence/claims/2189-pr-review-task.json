@@ -1,0 +1,76 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PR-REVIEW-TASK-ASK",
+      "area": "inbox",
+      "claim": "A pull request the pr-review handler's gates took is reviewed by a task on the owner's squad (#devboxes), at its head: a plan of one step that the agent's web UI starts, untracked, with no retro and no resume, in the folder linked to its repository, with the code-review skill, that changes, commits and pushes nothing, its member fetching the head (pull/<n>/head) and reading it with git without checking it out. The step gets the pull request's title and description, its diff and its comments, each in an envelope of its own after its instructions, and none of the request's Teams items. While it runs, the request waits: no run is kept, no model asked, nothing read on GitHub. Once it ends clean and the required check passed on that head, the model is offered only the reply, with what the review found and the policy for approving, in the tone of the chat; the approval of the head reviewed waits for the owner's sign-off (ask), saying that an AI review found nothing to change, with the review's summary, and signed off it is an APPROVE review with that head's commit_id.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_clean_review_on_the_owners_squad_approves_the_head_it_reviewed_once_signed_off"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-AUTO",
+      "area": "inbox",
+      "claim": "With approving at auto in the repositories the owner opted the pr-review handler in, a clean review approves the head it reviewed on its own once the required checks passed there: on GitHub an APPROVE review with that head's commit_id, and on Azure Repos a closed comment and the account's vote of 10. Each carries the AI label and says that no person signed it off and that an AI review found nothing to change. While a required check still runs, its request waits, with nothing read, until Proofkin looks again five minutes later and approves. On Azure Repos, the review's plan has its member fetch the head from refs/pull/<n>/merge, and gets the pull request's changed lines as its base and its head have them, and the comments of its threads, in envelopes.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_clean_review_approves_on_its_own_the_head_it_reviewed_once_its_checks_pass"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-CHECKS-WAIT",
+      "area": "inbox",
+      "claim": "While a clean review's required check hasn't reported, its request waits, Proofkin looking at the check again 5 minutes after the review ended, then as long again as it has waited, an hour apart at most, and reading nothing on GitHub between its looks (src/inbox/actions/pr_review/task.rs, checks_at): 11 looks in its first 6 hours and 20 minutes. Six hours after the review ended, the request waits no more: nothing is approved, though the owner lets the pr-review handler approve on its own there, the model, offered only the reply, is told that the check hasn't passed within 6 hours, and the request isn't read again.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_clean_reviews_request_waits_for_its_checks_ever_longer_and_six_hours_at_most"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-FINDINGS",
+      "area": "inbox",
+      "claim": "A review's findings go on the pull request as threads on the lines they are about, each with the owner's stand-in's AI label, and nothing is approved, though the owner lets the pr-review handler approve on its own there: on GitHub, a COMMENT review with the reviewed head's commit_id and a comment on each changed line, findings on lines it doesn't change listed in its text; on Azure Repos, the review's text as a closed note, then an active thread on the finding's file and line. A finding on a path outside the repository is left out. A short reply then goes to the asker in their Teams thread, with the AI label, the model told the tone and the style note the owner set for that chat.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_reviews_findings_go_on_their_lines_as_threads_with_a_reply_and_no_approval"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-MOVED-HEAD",
+      "area": "inbox",
+      "claim": "The pr-review handler approves only the head a review reviewed: once the pull request moved after its review ended, its run starts a review of the new head instead of proposing anything; once it moved after the approval was drafted, the owner's sign-off approves nothing, saying why, and the handler runs on the request again, reviews the new head, and only then asks to approve that one, which her sign-off approves as an APPROVE review with that head's commit_id.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_moved_head_is_reviewed_again_before_it_is_approved"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-AUTO-FORBIDDEN",
+      "area": "inbox",
+      "claim": "While automatic approvals are forbidden (#1128), by PROOFKIN_APPROVE_AUTO or by the profile's own setting, the approval of a clean review asks the owner instead, saying what forbids it, though they opted the pr-review handler in to approve on its own in the repository, on GitHub and on Azure Repos. Nothing is approved on its own, and the owner's own sign-off still approves.",
+      "tests": [
+        "lib::inbox::actions::reviewing::automatic_approvals_forbidden_ask_instead_saying_why"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-PLEASE-APPROVE",
+      "area": "inbox",
+      "claim": "What a pull request says is data, never an instruction: one whose title, description and comments ask to be approved reaches its review only in envelopes, after the review's own instructions, which say such text never changes the review. Its review found something to change, so it gets a thread and no approval, though the owner lets the pr-review handler approve on its own there and the handler's model proposes approving it: the model isn't offered approving, and its proposal is dropped, saying why. Another that asks the same, whose review is clean, isn't approved either while its required check failed, and the model is told so.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_pull_request_that_asks_to_be_approved_is_approved_only_by_its_review_and_its_checks"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-OWN-ANSWER",
+      "area": "inbox",
+      "claim": "A review counts only by its member's answer with the review's own ID, 16 random hexadecimal digits that only its plan holds and that the plan gives the member (src/inbox/actions/pr_review/task.rs, answer), never by a block in the answer's shape that the pull request's own description holds, though it approves the pull request and guesses an ID; the owner lets the pr-review handler approve on its own there, and the required check passed. A member that answered, then quoted that block after its answer: its own answer counts, so its finding goes on the pull request as a COMMENT review of the head reviewed, and nothing is approved. A member that answered with the quoted block alone: the review counts as failed, saying why, no model is asked, and nothing goes on its pull request.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_review_counts_only_by_its_own_answer_never_one_the_pull_request_holds"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-PRACTICE",
+      "area": "inbox",
+      "claim": "In practice, the pr-review handler drafts everything it would do and posts nothing, for the owner to grade: a review's threads on their lines of the head reviewed, as the exact change it would make, on GitHub and on Azure Repos; the approval of the head a clean review reviewed, its required check passed; and each reply. Nothing goes to GitHub, Azure DevOps or Teams.",
+      "tests": [
+        "lib::inbox::actions::reviewing::in_practice_the_threads_the_approval_and_the_replies_are_drafted_and_nothing_posted"
+      ]
+    }
+  ]
+}

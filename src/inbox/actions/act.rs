@@ -58,11 +58,14 @@ mod plans;
 mod replies;
 mod repos;
 
+pub(super) use plans::{NO_PLANNER, served};
 pub use plans::{Plan, Planner, Started, goal_in, serve, works_only_in};
 pub(super) use replies::mail_id_ok;
 pub use replies::{Reply, ReplyMail};
-pub(super) use repos::Repository;
-pub use repos::{Approve, Comment, File, Review};
+pub use repos::{Answer, Approve, Comment, File, Review, ThreadAt};
+pub(super) use repos::{
+    Checks, GIT_VERSION, MAX_THREAD_CHARS, MAX_THREADS, Repository, Rest, Thread, thread_path_ok,
+};
 
 /// An action Proofkin takes for a handler: it drafts the exact change it would make for a
 /// proposal, makes it, and undoes it where its host allows (see the module's documentation).
@@ -198,6 +201,10 @@ pub enum Made {
     Done { link: Option<String>, made: Value },
     /// Not made, or not undone, as it says.
     Failed(String),
+    /// Not made, as it says, because what it acts on moved since the run that proposed it, such
+    /// as a pull request whose head moved since its review (#2189): its handler runs on the
+    /// request again (see [`super::runs::Run::again`]).
+    Again(String),
     /// Whether it was made, or undone, isn't known, as it says: check before trying again.
     Uncertain(String),
 }

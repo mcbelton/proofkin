@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 use proofkin::inbox::actions::{
-    self, ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers,
-    Policy, Until, builtin,
+    self, ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Followed, Follows, Handler,
+    HandlerChange, Handlers, Mode, Policy, Until, Where, builtin,
 };
 use proofkin::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State, WorkItems, digest, repos, view,
@@ -107,10 +107,14 @@ examples:
 examples:
   proofkin inbox action add review --about \"Someone asks you to review a pull request\" --action review --action approve --profile alice
   proofkin inbox action add review --about \"Someone asks you to review a pull request\" --instructions \"Look at the tests first.\" --skills code-review --mcp tickets=get_ticket --action review=ask --action approve@github.com/contoso-labs/widgets=auto --auto always --until pull-request-approved --every-mins 10 --profile alice
-  proofkin inbox action add release --about \"Someone asks when a release ships\" --action reply --until-condition \"the release date is posted\" --for-hours 48 --profile alice
+  proofkin inbox action add release --about \"Someone asks when a release ships\" --action reply --until-condition \"the release date is posted\" --for-hours 48 --places one-on-one,mail --profile alice
+  proofkin inbox action add pr-review --builtin pr-review --setting max_lines=800 --setting tone=friendly --profile alice
 A policy is off (it doesn't take the action), practice (the default: it drafts the exact change
 it would make, for you to grade), ask (the exact change waits for your sign-off) or auto (it
 makes it at once, within the handler's limits, only while you are away unless --auto always).
+In practice (--mode practice), every change it proposes is drafted for you to grade, whatever
+its policy; live, each goes by its policy. A handler of your own kind starts live, and one made
+from a built-in handler in practice, until you take it live (--mode live).
 Approving a pull request asks unless you say otherwise. It approves on its own only in the
 repositories you opt in, one by one (--action approve@<repo>=auto), while automatic approvals
 aren't forbidden (proofkin share approve-auto): your organization may require a human reviewer,
@@ -119,7 +123,8 @@ by its URL. The skills (proofkin skill list) and MCP servers (proofkin mcp list)
 profile's: name each server's tools one by one, and pick ones that only read; Work IQ can't be
 one. With --until or --until-condition, it follows what each request names (a pull request, a
 work item or issue, a mail or Teams thread) until that is done, looking every 15 minutes, for 72
-hours and 10 runs at most unless you say otherwise.")]
+hours and 10 runs at most unless you say otherwise. A built-in handler's own settings are
+--setting NAME=VALUE: pr-review's max_lines, max_files, max_reviews_per_day, squad and tone.")]
     Add {
         /// The kind of request it handles, as triage names it: letters, digits, '-', '_' and
         /// '.'.
@@ -143,10 +148,12 @@ examples:
   proofkin inbox action set review --action approve@github.com/contoso-labs/widgets=auto --profile alice
   proofkin inbox action set review --action review=ask --no-action plan --profile alice
   proofkin inbox action set review --until pull-request-merged --max-runs 20 --profile alice
+  proofkin inbox action set pr-review --mode live --setting max_reviews_per_day=2 --profile alice
   proofkin inbox action set review --off --profile alice
 --action changes only the actions it names, and --no-action takes one away, or with @<repo> only
-that repository's own policy of it. --skills and --mcp replace the lists. A new --until keeps
-the follow's bounds. Opting a repository in to approving on its own prints that your
+that repository's own policy of it. --skills, --mcp and --places replace the lists. A new
+--until keeps the follow's bounds. --setting changes only the settings it names, and NAME= puts
+one back at its default. Opting a repository in to approving on its own prints that your
 organization may require a human reviewer, and is refused while automatic approvals are
 forbidden. The agent uses the change from its next look.")]
     Set {
@@ -186,6 +193,56 @@ forbidden. The agent uses the change from its next look.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// The handlers' follows: list them, each with where it stands, its next look and its
+    /// deadline; stop one; or give one more time or runs.
+    #[command(subcommand)]
+    Follows(InboxFollowsCommand),
+}
+
+#[derive(Subcommand)]
+pub(super) enum InboxFollowsCommand {
+    /// List the follows, newest first: what each follows and until when; where it stands, with
+    /// its runs and looks, and why it waits or ended; and while it follows, when it looks next
+    /// and when it stops at the latest.
+    #[command(after_help = "\
+examples:
+  proofkin inbox action follows list --profile alice
+  proofkin inbox action follows list --json --profile alice
+A pull request review handler's follow (pr-review) makes a run of each review of a new head: it
+stops after its last, past its deadline, or once the pull request is approved, merged or closed.")]
+    List {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop a follow: it looks no more, and its handler goes on running on its request's
+    /// triages.
+    Stop {
+        /// The follow's ID, as `proofkin inbox action follows list` shows it.
+        id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Give a follow more time or more runs: never past 14 days from when it started, nor 100
+    /// runs.
+    #[command(after_help = "\
+examples:
+  proofkin inbox action follows extend 0a1b2c3d --hours 24 --profile alice
+  proofkin inbox action follows extend 0a1b2c3d --runs 2 --profile alice")]
+    Extend {
+        /// The follow's ID, as `proofkin inbox action follows list` shows it.
+        id: String,
+        /// The hours to add to its deadline.
+        #[arg(long, value_name = "HOURS")]
+        hours: Option<u32>,
+        /// The runs to add to its most runs.
+        #[arg(long, value_name = "N")]
+        runs: Option<u32>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// A handler's settings, as `proofkin inbox action add` and `set` take them.
@@ -195,6 +252,14 @@ pub(super) struct HandlerArgs {
     /// handler's kind has its built-in's unless you give one.
     #[arg(long, value_name = "TEXT")]
     about: Option<String>,
+    /// Whether it practices, drafting every change for you to grade whatever its policy, or
+    /// is live, each change going by its policy.
+    #[arg(long, value_enum)]
+    mode: Option<ModeArg>,
+    /// Where it takes requests, separated by commas: one-on-one (your 1:1 chats in Teams),
+    /// group-chats, channels, mail, github and azure-devops; or everywhere (the default).
+    #[arg(long, value_name = "PLACES", value_parser = places_named)]
+    places: Option<Places>,
     /// Your instructions to its model, at most 4000 characters; "" for none.
     #[arg(long, value_name = "TEXT")]
     instructions: Option<String>,
@@ -245,6 +310,85 @@ pub(super) struct HandlerArgs {
     /// The most looks its follows make a day: 1 to 5000 (300 by default).
     #[arg(long, value_name = "N")]
     looks_per_day: Option<u32>,
+    /// One of a built-in handler's own settings, NAME=VALUE (repeat for more), such as
+    /// max_lines=800 or tone=friendly for pr-review; NAME= puts it back at its default.
+    #[arg(long = "setting", value_name = "NAME=VALUE", value_parser = setting_of)]
+    setting: Vec<SettingArg>,
+}
+
+/// Whether a handler practices or is live, as `--mode` takes it.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum ModeArg {
+    /// Every change it proposes is drafted for you to grade, whatever its policy.
+    Practice,
+    /// Each change goes by its policy.
+    Live,
+}
+
+impl ModeArg {
+    fn mode(self) -> Mode {
+        match self {
+            Self::Practice => Mode::Practice,
+            Self::Live => Mode::Live,
+        }
+    }
+}
+
+/// Where a handler takes requests, as `--places` takes them: none for everywhere.
+#[derive(Clone)]
+pub(super) struct Places(Vec<Where>);
+
+/// `--places`' value: `everywhere`, or places separated by commas, each named once or more.
+fn places_named(given: &str) -> Result<Places, String> {
+    if given.trim().eq_ignore_ascii_case("everywhere") {
+        return Ok(Places(Vec::new()));
+    }
+    let named = given
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let places = named
+        .map(|name| {
+            Where::named(name).ok_or_else(|| {
+                let known = Where::ALL.map(Where::name).join(", ");
+                format!("{name:?} isn't a place (they are {known}, or everywhere)")
+            })
+        })
+        .collect::<Result<Vec<Where>, String>>()?;
+    if places.is_empty() {
+        return Err("name the places it takes requests in, or everywhere".to_owned());
+    }
+    Ok(Places(places))
+}
+
+/// A built-in handler's own setting, as `--setting` takes it: its name, and its value, none
+/// for its default.
+#[derive(Clone)]
+pub(super) struct SettingArg {
+    name: String,
+    value: serde_json::Value,
+}
+
+/// `--setting`'s value: `NAME=VALUE`, a whole number or true or false as such and anything
+/// else as text; `NAME=` for its default.
+fn setting_of(given: &str) -> Result<SettingArg, String> {
+    let Some((name, value)) = given.split_once('=') else {
+        return Err(format!("give the setting as NAME=VALUE, not {given:?}"));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("name the setting before the = of {given:?}"));
+    }
+    let value = value.trim();
+    let value = match serde_json::from_str::<serde_json::Value>(value) {
+        _ if value.is_empty() => serde_json::Value::Null,
+        Ok(plain @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_))) => plain,
+        _ => serde_json::Value::String(value.to_owned()),
+    };
+    Ok(SettingArg {
+        name: name.to_owned(),
+        value,
+    })
 }
 
 /// When a handler's auto acts, as `--auto` takes it.
@@ -707,7 +851,8 @@ struct Cleared {
 /// The change `settings` and `cleared` make to `handler`, whose repositories `accounts`
 /// connected: each setting given is set, the others stay. `--action` and `--no-action` change
 /// only the actions they name (see [`actions_changed`]), a follow's bounds left out stay as
-/// they were (see [`follow_changed`]), and so do a budget's numbers.
+/// they were (see [`follow_changed`]), and so do a budget's numbers and the built-in's own
+/// settings `--setting` doesn't name.
 fn handler_change(
     settings: HandlerArgs,
     cleared: Cleared,
@@ -744,9 +889,22 @@ fn handler_change(
             .looks_per_day
             .unwrap_or(handler.budget.looks_per_day),
     });
+    let own = (!settings.setting.is_empty()).then(|| {
+        let mut kept = handler.settings.clone();
+        for SettingArg { name, value } in settings.setting {
+            if value.is_null() {
+                kept.remove(&name);
+            } else {
+                kept.insert(name, value);
+            }
+        }
+        kept
+    });
     Ok(HandlerChange {
         about: settings.about,
         on: None,
+        mode: settings.mode.map(ModeArg::mode),
+        places: settings.places.map(|Places(places)| places),
         instructions: settings.instructions,
         skills: if cleared.skills {
             Some(Vec::new())
@@ -758,6 +916,7 @@ fn handler_change(
         auto: settings.auto.map(AutoArg::when),
         follow,
         budget,
+        settings: own,
     })
 }
 
@@ -879,6 +1038,7 @@ fn refused((field, e): actions::Refused) -> anyhow::Error {
         "skills" => "--skills",
         "mcp" => "--mcp",
         "actions" => "--action",
+        "settings" => "--setting",
         _ => return e,
     };
     anyhow!("{option}: {e:#}")
@@ -1015,6 +1175,77 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
                 "profile '{}': removed the handler '{}': its follows stop, and its runs stay in the Inbox until they expire",
                 profile.name, removed.kind
             );
+        }
+        InboxActionCommand::Follows(command) => run_inbox_follows(command)?,
+    }
+    Ok(())
+}
+
+/// A refusal of a follow's stop or extension, naming the option it is about.
+fn follow_refused(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<actions::Refusal>() {
+        Some(actions::Refusal::Bad(field, why)) => anyhow!("--{field}: {why}"),
+        Some(actions::Refusal::Unknown(why) | actions::Refusal::Conflict(why)) => {
+            anyhow!("{why} (proofkin inbox action follows list lists them)")
+        }
+        None => e,
+    }
+}
+
+/// Lists the handlers' follows, stops one or extends it.
+fn run_inbox_follows(command: InboxFollowsCommand) -> Result<()> {
+    let now = proofkin::runs::unix_now();
+    match command {
+        InboxFollowsCommand::List { json, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let follows = Follows::load(&profile)?;
+            let listed: Vec<&Followed> = follows.follows.iter().rev().collect();
+            if json {
+                let listed: Vec<serde_json::Value> =
+                    listed.into_iter().map(view::follow_json).collect();
+                let out = serde_json::json!({ "follows": listed });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            let name = &profile.name;
+            match listed.len() {
+                0 => {
+                    println!(
+                        "profile '{name}' has no follows: a handler with a follow starts one on what a request names when it runs on it (proofkin inbox action list shows each handler's follow)"
+                    );
+                    return Ok(());
+                }
+                1 => println!("profile '{name}': 1 follow"),
+                count => println!("profile '{name}': {count} follows"),
+            }
+            for follow in listed {
+                print!("{}", view::describe_follow(follow, now, &chrono::Local));
+            }
+        }
+        InboxFollowsCommand::Stop { id, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let stopped = actions::follows::stop(&profile, &id, now).map_err(follow_refused)?;
+            println!(
+                "profile '{}': stopped the follow {}: it looks no more, and its handler goes on running on its request's triages",
+                profile.name, stopped.id
+            );
+            print!("{}", view::describe_follow(&stopped, now, &chrono::Local));
+        }
+        InboxFollowsCommand::Extend {
+            id,
+            hours,
+            runs,
+            profile,
+        } => {
+            let profile = owners_profile(&profile.name)?;
+            let (hours, runs) = (hours.unwrap_or(0), runs.unwrap_or(0));
+            let extended =
+                actions::follows::extend(&profile, &id, hours, runs).map_err(follow_refused)?;
+            println!(
+                "profile '{}': extended the follow {}",
+                profile.name, extended.id
+            );
+            print!("{}", view::describe_follow(&extended, now, &chrono::Local));
         }
     }
     Ok(())

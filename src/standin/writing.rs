@@ -84,8 +84,9 @@ impl Tone {
         }
     }
 
-    /// How the writing step's model is told to write in it.
-    fn how(self) -> &'static str {
+    /// How the writing step's model is told to write in it; the Inbox's pull request reviews
+    /// tell their reply's model the same (#2189).
+    pub(crate) fn how(self) -> &'static str {
         match self {
             Self::Professional => {
                 "Write in a professional tone: courteous and businesslike, in complete \

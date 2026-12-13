@@ -33280,17 +33280,27 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
 }
 
 /// Issue #2188: Settings › Inbox › Inbox actions lists the owner's handlers as GET
-/// /api/inbox/actions answers, each with its kind, whether it is on, what it covers, its actions
-/// with their policies, when auto acts, its follow, instructions, skills, tools and budget, and
-/// Change…, Turn off (or on) and Remove (which asks first). Add a handler… opens a dialog with the
-/// skills and read-only MCP tools to pick as a stand-in topic's (from GET /api/standin's offer),
-/// each action to tick with its policy, approving at ask and acting on its own only in a
-/// connected repository named, which warns that an organization may require a human reviewer,
-/// and never while automatic approvals are forbidden (one already opted in keeps it); when auto
-/// acts; and a follow until a built-in condition or one of the owner's own, every so many minutes
-/// for so many hours and runs. It asks inline for what it needs, sends the handler with POST (or
-/// PUT, to change one), says "Saving…", shows a refusal under the field the agent names keeping
-/// what was typed, and once saved shows the agent's notice of approving on its own. A digital
+/// /api/inbox/actions answers, each with its kind, whether it is on, whether it practices or is
+/// live, where it takes requests, what it covers, its actions with their policies, when auto
+/// acts, its follow, instructions, skills, tools and budget, and Change…, Turn off (or on) and
+/// Remove (which asks first). Add a handler… opens a dialog with the places it takes requests in
+/// (all of them ticked, everywhere; none ticked is said inline), practice or live, the skills and
+/// read-only MCP tools to pick as a stand-in topic's (from GET /api/standin's offer), each action
+/// to tick with its policy, approving at ask and acting on its own only in a connected repository
+/// named, which warns that an organization may require a human reviewer, and never while
+/// automatic approvals are forbidden (one already opted in keeps it); when auto acts; and a
+/// follow until a built-in condition or one of the owner's own, every so many minutes for so many
+/// hours and runs. It asks inline for what it needs, sends the handler with POST (or PUT, to
+/// change one), says "Saving…", shows a refusal under the field the agent names keeping what was
+/// typed, and once saved shows the agent's notice of approving on its own. Issue #2189: Start
+/// from pr-review brings what a handler made from it starts with (in practice, replying and
+/// reviewing on its own and approving at ask once live, its follow) and its own settings at their
+/// defaults: the size limit, reviews of a pull request a day, the reply's tone and the squad,
+/// each sent as null at its default, a missing number said inline and the agent's refusal under
+/// them; Change… shows them over their defaults, and its card says them in the agent's words.
+/// Each handler's card lists what it follows now (not what ended, nor another handler's), each
+/// with where it stands, its next look and its deadline: Extend… gives it more time, and Stop
+/// asks first, shows a refusal in the agent's words, then drops it from the card. A digital
 /// worker's agent has no Inbox, and the card says so (tests/inbox_actions.test.cjs, run in node).
 #[test]
 fn inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows() {

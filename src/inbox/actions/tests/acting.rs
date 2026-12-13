@@ -991,6 +991,7 @@ async fn an_action_posts_nothing_for_an_asker_outside_the_organization_or_where_
         policy: Policy::Auto,
         title: None,
         text: "Here it is.".into(),
+        at: Value::Null,
         acted: None,
     };
     let outside = "its sender isn't in your organization: a handler replies only to askers in it";
@@ -1416,4 +1417,113 @@ async fn undoing_on_azure_devops_resets_the_vote_and_deletes_the_comments_and_th
     assert!(items.iter().all(|item| item["id"] != filed), "{items:?}");
     let deleted = acts.az_lines("workitems.jsonl");
     assert_eq!(deleted.last(), Some(&json!({ "deleted": filed })));
+}
+
+/// #2189's practice or live: a handler in practice drafts every change it proposes for Alice to
+/// grade, whatever its policy. Its reply at auto is a practice draft, going by the policy
+/// practice, and nothing is posted; its description and the API's answer say it practices.
+/// Taken live, the same reply goes by its policy, auto, and is posted at once.
+#[tokio::test]
+async fn a_handler_in_practice_drafts_every_change_whatever_its_policy_until_it_is_live() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    alice.chat(CHAT, &[(OWNER, TENANT), (ADA, TENANT)]);
+    let practicing = Handler {
+        mode: Mode::Practice,
+        ..handler("question", &[ActionKind::Reply], Policy::Auto)
+    };
+    handlers::add(&alice.profile, practicing, &[]).unwrap();
+    let kept = Handlers::load(&alice.profile).unwrap();
+    let question = kept.get("question").unwrap();
+    assert_eq!(question.policy(ActionKind::Reply, None), Policy::Practice);
+    let shown = question.describe(&[]);
+    let practice = "\n  mode         practice: it drafts every change for you to grade, whatever its \
+                    policy\n";
+    assert!(shown.contains(practice), "{shown}");
+    assert_eq!(question.to_json(&[])["mode"], "practice");
+    let reply = |text: &str| proposing(json!([propose("reply", "T1", None, text)]));
+    let model = Model::new(vec![reply("I'll look today."), reply("I'll look now.")]);
+    let asked = |id: &str, text: &str| teams(id, ADA, CHAT, text, alice.now());
+
+    let run = acts
+        .ask(&model, asked("t1", "Can you look?"), "question", None)
+        .await;
+    assert_eq!(run.proposals[0].policy, Policy::Practice);
+    let drafted = did(&run, 1);
+    assert_eq!(
+        (drafted.status, drafted.policy),
+        (Status::Practice, Policy::Practice)
+    );
+    let at = json!({ "chat": CHAT, "message": "t1", "label": LABEL });
+    assert_eq!(drafted.change.unwrap().at, at);
+    assert!(acts.posts().is_empty());
+
+    let live = HandlerChange {
+        mode: Some(Mode::Live),
+        ..HandlerChange::default()
+    };
+    let set = handlers::set(&alice.profile, "question", live, &[]).unwrap();
+    assert_eq!(set.handler.policy(ActionKind::Reply, None), Policy::Auto);
+    let run = acts
+        .ask(&model, asked("t2", "And now?"), "question", None)
+        .await;
+    let made = did(&run, 1);
+    assert_eq!((made.status, made.policy), (Status::Done, Policy::Auto));
+    assert_eq!(acts.posts().len(), 1);
+}
+
+/// #2189's places: a handler takes requests only where Alice lets it. Taking them in her 1:1
+/// chats and her mail only (given in any order, each kept once, in the Inbox's order), its run
+/// on a request asked in a Teams channel is refused before anything is read of the channel, no
+/// Work IQ call made, saying where it takes requests, and no model is asked. Asked in her 1:1
+/// chat with Ada, it runs and replies there. Every place, given one by one, is everywhere.
+#[tokio::test]
+async fn a_handler_takes_requests_only_in_the_places_the_owner_gives_it() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let one_on_one = "19:ada_alice@unq.gbl.spaces";
+    alice.chat(one_on_one, &[(OWNER, TENANT), (ADA, TENANT)]);
+    let question = Handler {
+        places: vec![Where::Mail, Where::OneOnOne, Where::Mail],
+        ..handler("question", &[ActionKind::Reply], Policy::Auto)
+    };
+    let added = handlers::add(&alice.profile, question, &[]).unwrap();
+    assert_eq!(added.handler.places, [Where::OneOnOne, Where::Mail]);
+    let shown = added.handler.describe(&[]);
+    let places = "\n  places       your 1:1 chats in Teams and your mail\n";
+    assert!(shown.contains(places), "{shown}");
+    let reply = proposing(json!([propose("reply", "T1", None, "I'll look today.")]));
+    let model = Model::new(vec![reply]);
+
+    let asked = teams("t1", ADA, CHANNEL, "Can you look?", alice.now());
+    let id = alice.ask(asked, Verdict::Act, Some("question"), None);
+    let looked = acts.look(&model).await;
+    assert_eq!((looked.runs, looked.refused), (1, 1), "{looked:?}");
+    let run = alice.runs().of_request(&id)[0].clone();
+    assert_eq!(run.outcome, Outcome::Refused);
+    let why = "it was asked only where the handler doesn't take requests: it takes them in your \
+               1:1 chats in Teams and your mail, so no model was asked";
+    assert_eq!(run.why, why);
+    let left_out = "Teams item 1: asked in Teams channels, where the handler doesn't take requests";
+    assert_eq!(run.left_out, [left_out]);
+    assert!(model.prompts().is_empty());
+    assert!(alice.workiq_purposes().is_empty(), "nothing is read of it");
+
+    let asked = teams("t2", ADA, one_on_one, "Can you look?", alice.now());
+    let run = acts.ask(&model, asked, "question", None).await;
+    assert_eq!(did(&run, 1).status, Status::Done);
+    let quoted = format!("/chats/{one_on_one}/messages/replyWithQuote");
+    assert_eq!(acts.posts()[0].1, quoted);
+
+    let everywhere = HandlerChange {
+        places: Some(Where::ALL.to_vec()),
+        ..HandlerChange::default()
+    };
+    let set = handlers::set(&alice.profile, "question", everywhere, &[]).unwrap();
+    assert!(set.handler.places.is_empty());
+    assert!(
+        set.handler
+            .describe(&[])
+            .contains("\n  places       everywhere the Inbox reads\n")
+    );
 }

@@ -13,10 +13,13 @@
 // (src/inbox/actions/tests.rs) add the repositories any signed-in account can read
 // (`repos`, by owner/repo: `private`), which `gh api repos/<owner>/<repo>` shows; and the pull
 // requests their actions read (`pulls`, by owner/repo#number: its `head` commit, and its `state`,
-// open unless it says otherwise). Their actions' calls (`--method`, the body read from
-// `--input`) post a pull request's reviews and dismiss them, comment on an issue and delete a
-// comment, and file an issue and close it: each change adds a line to <log>.writes.jsonl (its
-// method, endpoint and body), and what it made is kept in <log>.github.json.
+// open unless it says otherwise; who opened it, `author`, ben unless it says otherwise; and the
+// lines and files it changes, `additions`, `deletions` and `changed_files`, none unless it says).
+// Their actions' calls (`--method`, the body read from
+// `--input`) post a pull request's reviews (with their comments on its lines) and dismiss them,
+// comment on an issue and delete a comment, and file an issue and close it: each change adds a
+// line to <log>.writes.jsonl (its method, endpoint and body), and what it made is kept in
+// <log>.github.json.
 //
 // Their follows read a pull request's `merged`, `mergeable`, `draft` and `base` (main unless it
 // says otherwise), its reviews (its own `reviews`, each `{ user, state }`, then those the actions
@@ -80,6 +83,8 @@ if (args[0] === "auth" && args[1] === "token") {
   }
   const answer = ["HTTP/2.0 200 OK", "Content-Type: application/json; charset=utf-8", ...head, ""];
   process.stdout.write([...answer, JSON.stringify(feed.threads || [])].join("\r\n"));
+} else if (args[0] === "api" && args[args.length - 1] === "graphql") {
+  graphql();
 } else if (args[0] === "api") {
   const endpoint = args[args.length - 1];
   const [, owner, name, rest] = endpoint.match(/^repos\/([^/]+)\/([^/?]+)(\/[^?]*)?/) || [];
@@ -155,10 +160,26 @@ function forward() {
 
 // The Inbox's handlers' actions on repository `slug` (see above): `rest` is the endpoint after
 // repos/<owner>/<repo>.
+//
+// Their pull request reviews (#2189) also read a pull request's `title` and `body`, its head's
+// `branch` (feature unless it says otherwise) and its base commit (`baseSha`, b's unless it says
+// otherwise); its `files` (`gh api …/pulls/<n>/files`, each `{ filename, status, additions,
+// deletions, patch }`, 100 a page), its conversation's `comments` and its `review_comments`
+// (each `{ user: { login }, body }`, and `path` and `line` for one on its lines); the protection
+// of a base branch (`branches`, by name: its required status checks' `contexts`, unprotected
+// unless it says), its rulesets' rules (`rules`, by branch), and a commit's check runs and
+// statuses (`checkRuns` and `statuses`, by commit: each `{ name, status, conclusion }` and
+// `{ context, state }`).
+//
+// Their re-reviews and follows read the threads their reviews posted (see reviewThreads) and
+// how many comments a pull request has on its lines (`review_comments`), reply in a thread
+// (`…/pulls/<n>/comments/<id>/replies`) and resolve one, through GitHub's GraphQL API (see
+// graphql).
 function actions(slug, rest, write) {
   const method = (flag("--method") || "GET").toUpperCase();
   const input = flag("--input");
   const body = input ? JSON.parse(fs.readFileSync(input, "utf8")) : null;
+  const page = Number((args[args.length - 1].match(/[?&]page=(\d+)/) || [])[1] || 1);
   if (method !== "GET") {
     if (!write) fail(403, "Resource not accessible by integration");
     const line = { method, endpoint: `repos/${slug}${rest}`, body };
@@ -185,10 +206,42 @@ function actions(slug, rest, write) {
       merged: found.merged === true,
       mergeable: found.mergeable === undefined ? null : found.mergeable,
       draft: found.draft === true,
-      head: { sha: found.head },
-      base: { ref: found.base || "main" },
+      title: found.title || "A change",
+      body: found.body || null,
+      head: { sha: found.head, ref: found.branch || "feature" },
+      base: { ref: found.base || "main", sha: found.baseSha || "b".repeat(40) },
+      user: { login: found.author || "ben" },
+      additions: found.additions || 0,
+      deletions: found.deletions || 0,
+      changed_files: found.changed_files || 0,
+      review_comments: (found.review_comments || []).length + postedComments(slug, m[1]).length,
       html_url: `${web}/pull/${m[1]}`,
     }));
+  } else if ((m = rest.match(/^\/pulls\/(\d+)\/files$/)) && method === "GET") {
+    console.log(JSON.stringify((pull(m[1]).files || []).slice((page - 1) * 100, page * 100)));
+  } else if ((m = rest.match(/^\/pulls\/(\d+)\/comments$/)) && method === "GET") {
+    console.log(JSON.stringify([...(pull(m[1]).review_comments || []), ...postedComments(slug, m[1])]));
+  } else if ((m = rest.match(/^\/pulls\/(\d+)\/comments\/(\d+)\/replies$/)) && method === "POST") {
+    pull(m[1]);
+    const id = next("reviewComments", 300);
+    inbox.replies = [...(inbox.replies || []), { id, to: Number(m[2]), user: { login: "octo" }, body: body.body }];
+    save();
+    console.log(JSON.stringify({ id, html_url: `${web}/pull/${m[1]}#discussion_r${id}` }));
+  } else if ((m = rest.match(/^\/issues\/(\d+)\/comments$/)) && method === "GET") {
+    console.log(JSON.stringify(pull(m[1]).comments || []));
+  } else if ((m = rest.match(/^\/branches\/(.+)$/)) && method === "GET") {
+    const protection = (inbox.branches || {})[m[1]];
+    const shown = { name: m[1], protected: Boolean(protection) };
+    if (protection) shown.protection = { enabled: true, required_status_checks: { contexts: protection.contexts || [], checks: [] } };
+    console.log(JSON.stringify(shown));
+  } else if ((m = rest.match(/^\/rules\/branches\/(.+)$/)) && method === "GET") {
+    console.log(JSON.stringify((inbox.rules || {})[m[1]] || []));
+  } else if ((m = rest.match(/^\/commits\/([0-9a-f]+)\/check-runs$/)) && method === "GET") {
+    const runs = ((inbox.checkRuns || {})[m[1]] || []).map((run, at) => ({ id: at + 1, ...run }));
+    console.log(JSON.stringify({ total_count: runs.length, check_runs: runs }));
+  } else if ((m = rest.match(/^\/commits\/([0-9a-f]+)\/status$/)) && method === "GET") {
+    const statuses = (inbox.statuses || {})[m[1]] || [];
+    console.log(JSON.stringify({ state: statuses.length ? "pending" : "success", statuses }));
   } else if ((m = rest.match(/^\/pulls\/(\d+)\/reviews$/)) && method === "GET") {
     const found = pull(m[1]);
     const posted = Object.entries(inbox.reviews || {})
@@ -206,7 +259,8 @@ function actions(slug, rest, write) {
     if ((pull(m[1]).state || "open") !== "open") fail(422, "Pull request is closed");
     const id = next("reviews", 100);
     const state = body.event === "APPROVE" ? "APPROVED" : "COMMENTED";
-    inbox.reviews = { ...(inbox.reviews || {}), [id]: { pull: `${slug}#${m[1]}`, ...body, state } };
+    const comments = (body.comments || []).map((comment) => ({ ...comment, id: next("reviewComments", 300) }));
+    inbox.reviews = { ...(inbox.reviews || {}), [id]: { pull: `${slug}#${m[1]}`, ...body, comments, state } };
     save();
     console.log(JSON.stringify({ id, state, html_url: `${web}/pull/${m[1]}#pullrequestreview-${id}` }));
   } else if ((m = rest.match(/^\/pulls\/(\d+)\/reviews\/(\d+)\/dismissals$/)) && method === "PUT") {
@@ -237,5 +291,86 @@ function actions(slug, rest, write) {
     console.log(JSON.stringify({ number: Number(m[1]), state: issue.state }));
   } else {
     fail(404, "Not Found");
+  }
+}
+
+// The comments on pull request `number`'s lines that the actions posted (see reviewThreads), as
+// GitHub lists a pull request's review comments: each review's, then the replies in its thread.
+function postedComments(slug, number) {
+  const listed = [];
+  for (const thread of reviewThreads(slug, number)) {
+    const [first, ...replies] = thread.comments.nodes;
+    listed.push({
+      id: first.databaseId, pull_request_review_id: first.pullRequestReview.databaseId,
+      user: first.author, body: first.body, path: thread.path, line: thread.line,
+    });
+    for (const reply of replies) {
+      listed.push({
+        id: reply.databaseId, in_reply_to_id: first.databaseId, user: reply.author, body: reply.body,
+        path: thread.path, line: thread.line,
+      });
+    }
+  }
+  return listed;
+}
+
+// The review threads of pull request `number` (#2189): each comment of a review the actions
+// posted on it begins a thread of its own (its node `PRRT_<review>_<n>`), its comments numbered
+// from 301 (`id`); `replies` are the comments made in them since, each `{ id, to, user: { login
+// }, body }` (a test adds others', and the actions' replies add octo's), and `resolved` the
+// threads resolved, by node.
+function reviewThreads(slug, number) {
+  const threads = [];
+  for (const [id, review] of Object.entries(inbox.reviews || {})) {
+    if (review.pull !== `${slug}#${number}`) continue;
+    (review.comments || []).forEach((comment, n) => {
+      const node = `PRRT_${id}_${n}`;
+      const replies = (inbox.replies || []).filter((reply) => reply.to === comment.id);
+      threads.push({
+        id: node,
+        isResolved: Boolean((inbox.resolved || {})[node]),
+        path: comment.path,
+        line: comment.line,
+        originalLine: comment.line,
+        comments: {
+          nodes: [
+            {
+              databaseId: comment.id, body: comment.body, author: { login: "octo" },
+              pullRequestReview: { databaseId: Number(id) },
+            },
+            ...replies.map((reply) => ({
+              databaseId: reply.id, body: reply.body, author: reply.user, pullRequestReview: null,
+            })),
+          ],
+        },
+      });
+    });
+  }
+  return threads;
+}
+
+// GitHub's GraphQL API, `gh api graphql --input <file>`, for the pull request reviews (#2189):
+// a pull request's review threads (see reviewThreads), and resolving one, which adds a line to
+// <log>.writes.jsonl.
+function graphql() {
+  const input = flag("--input");
+  const body = input ? JSON.parse(fs.readFileSync(input, "utf8")) : {};
+  const query = body.query || "";
+  const variables = body.variables || {};
+  const signedInToken = Object.values(signedIn).some((users) => Object.values(users).includes(process.env.GH_TOKEN));
+  if (!tokens[process.env.GH_TOKEN] && !signedInToken) fail(401, "Bad credentials");
+  if (query.includes("resolveReviewThread")) {
+    inbox.resolved = { ...(inbox.resolved || {}), [variables.id]: true };
+    fs.writeFileSync(inboxPath, JSON.stringify(inbox));
+    const line = { method: "POST", endpoint: "graphql", body: { resolveReviewThread: variables.id } };
+    fs.appendFileSync(`${log}.writes.jsonl`, `${JSON.stringify(line)}\n`);
+    console.log(JSON.stringify({ data: { resolveReviewThread: { thread: { isResolved: true } } } }));
+  } else if (query.includes("reviewThreads")) {
+    const slug = `${variables.owner}/${variables.name}`;
+    if (!(inbox.repos || {})[slug]) fail(404, "Could not resolve to a Repository");
+    const nodes = reviewThreads(slug, variables.number);
+    console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } }));
+  } else {
+    fail(400, "unexpected query");
   }
 }

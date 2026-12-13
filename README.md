@@ -12954,7 +12954,15 @@ Only the [handlers](docs/inbox.md#actions) you add act on requests
 and proposes replies, comments, reviews, approvals, plans, or new issues and work items, each
 by its policy in the repository: `off`, `practice`, `ask` or `auto`. Approving asks you unless
 you opt a repository in, `auto` acts only while you are away unless you choose always, and
-what a handler posts carries the AI label and goes only to people in your organization.
+what a handler posts carries the AI label and goes only to people in your organization. The
+built-in handler `pr-review` takes the requests to review or approve a pull request
+([#2189](https://github.com/mcbelton/proofkin/issues/2189), preview): it reviews each one on
+your squad, posts the findings, approves a clean one as you allow, replies politely and follows
+the pull request until it is done. It starts in practice, drafting everything for you to
+grade; see [Reviews it's asked for](docs/stand-in.md#reviews-its-asked-for) and
+[pull request reviews](docs/inbox.md#pull-request-reviews). Its form under
+**Settings › Inbox** (or `proofkin inbox action set pr-review --mode live`) sets it, and
+`proofkin inbox action follows list|stop|extend` manages what it follows.
 
 See [docs/inbox.md](docs/inbox.md) for its sources and budget, a repository's Inbox settings,
 triage and its grading, the handlers with their policies, actions and follows, the commands,
@@ -14273,7 +14281,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
 - [src/standin/sources.rs](src/standin/sources.rs), [src/knowledge/link_source.rs](src/knowledge/link_source.rs) and [src/ui/standin_sources.rs](src/ui/standin_sources.rs): a stand-in topic's sources (files, links and Microsoft 365 searches, each kept as a private knowledge base topic), their limits, refreshes and weekly refresh; fetching a link under its address, redirect, size and time rules; and their web UI API (`/api/standin/topics/{name}/sources`)
 - [src/boundary.rs](src/boundary.rs): the external-content envelope and standing rule against prompt injection
-- [src/inbox.rs](src/inbox.rs) and [src/inbox/](src/inbox): the [Inbox](docs/inbox.md): its items and requests (`inbox/requests.json`, owner-only), each connected repository's Inbox settings, its sources with their checkpoints and budgets, triage and its grades, how requests show, and the daily digest; [src/inbox/actions/](src/inbox/actions): its handlers, the engine that runs them, Proofkin's rules for them, the policies their proposals go by, the actions they take and undo, the built-in handlers' extension points, and their follows; [src/main/inbox.rs](src/main/inbox.rs): `proofkin inbox`; [src/ui/inbox.rs](src/ui/inbox.rs) and [ui/inbox.js](ui/inbox.js): its API and the Inbox panel
+- [src/inbox.rs](src/inbox.rs) and [src/inbox/](src/inbox): the [Inbox](docs/inbox.md): its items and requests (`inbox/requests.json`, owner-only), each connected repository's Inbox settings, its sources with their checkpoints and budgets, triage and its grades, how requests show, and the daily digest; [src/inbox/actions/](src/inbox/actions): its handlers, the engine that runs them, Proofkin's rules for them, the policies their proposals go by, the actions they take and undo, the built-in handlers' extension points and #2189's pull request reviews (`pr_review.rs`, with their review task and what it reads in `pr_review/`), and their follows; [src/main/inbox.rs](src/main/inbox.rs): `proofkin inbox`; [src/ui/inbox.rs](src/ui/inbox.rs) and [ui/inbox.js](ui/inbox.js): its API and the Inbox panel
 - [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)

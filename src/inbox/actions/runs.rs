@@ -56,7 +56,9 @@ pub enum Outcome {
     Proposed,
     /// The model proposed nothing the handler may take.
     Nothing,
-    /// Proofkin's rules left nothing to act for: no model was asked.
+    /// Proofkin's rules left nothing to act for, or its built-in handler's own declined it (see
+    /// [`super::Declined`]): no model was asked. A built-in's decline may propose its polite
+    /// reply.
     Refused,
     /// The model's answer wasn't the JSON asked for.
     Failed,
@@ -110,6 +112,11 @@ pub struct Proposal {
     pub title: Option<String>,
     /// What it would post or do, in plain text.
     pub text: String,
+    /// Where exactly its built-in handler's own rules said it acts, for its action's draft (see
+    /// [`super::Ruling`]): the threads a review posts on the head it reviewed, or the head an
+    /// approval approves (#2189). Null for the model's proposals.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub at: Value,
     /// What Proofkin did with it by its policy: none until it acts on it, and for an action it
     /// can't take yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +308,12 @@ pub struct Run {
     /// follow follows, or to hand its request over to the owner. None for a run on a triage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<String>,
+    /// When a change it proposed found that what it acts on had moved since (see
+    /// [`super::act::Made::Again`]), such as a pull request whose head moved since its review,
+    /// in seconds since the Unix epoch: it no longer counts as its handler's run on the
+    /// request's triage, so its handler runs on the request again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<u64>,
 }
 
 /// A handler's calls on a day, against its daily budget.
@@ -408,11 +421,13 @@ impl Runs {
     }
 
     /// Whether the handler of the kind `handler` ran on the revision `revision` of request
-    /// `request`, triaged at `triaged`: a follow's runs don't count.
+    /// `request`, triaged at `triaged`: a follow's runs don't count, nor one whose handler runs
+    /// again (see [`Run::again`]).
     pub fn ran(&self, handler: &str, request: &str, revision: u32, triaged: u64) -> bool {
         self.runs.iter().any(|run| {
             run.handler.eq_ignore_ascii_case(handler)
                 && run.follow.is_none()
+                && run.again.is_none()
                 && run.request == request
                 && run.revision == revision
                 && run.triaged == triaged

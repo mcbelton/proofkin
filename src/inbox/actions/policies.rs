@@ -434,7 +434,8 @@ fn draw_model_calls(
 
 /// Keeps how making `change`, the proposal at `at` in `run`, by `policy` (`auto` on its own,
 /// `ask` signed off), ended as `made` says, and notes it in the agent's audit log; returns how
-/// it ended.
+/// it ended. One not made because what it acts on moved (see [`Made::Again`]) has its handler
+/// run on the request again.
 fn finish(
     profile: &Profile,
     tools: &Tools<'_>,
@@ -445,6 +446,7 @@ fn finish(
     made: Made,
 ) -> Result<Status> {
     let now = seconds(tools.clock);
+    let mut again = false;
     let (status, ended) = match made {
         Made::Done { link, made } => {
             let link = link.filter(|link| link.starts_with("https://"));
@@ -458,6 +460,11 @@ fn finish(
             )
         }
         Made::Failed(why) => (Status::Failed, Ended::new(now, &format!("Not made: {why}"))),
+        Made::Again(why) => {
+            again = true;
+            let text = format!("Not made: {why}; its handler runs on the request again");
+            (Status::Failed, Ended::new(now, &text))
+        }
         Made::Uncertain(why) => {
             let text =
                 format!("Whether it was made isn't known ({why}): check before making it again");
@@ -469,6 +476,11 @@ fn finish(
         if let Some(acted) = acted {
             acted.status = status;
             acted.ended = Some(ended.clone());
+        }
+        // What it acts on moved since its run: the run no longer counts as its handler's run on
+        // the request's triage, so its handler runs on the request again.
+        if again && let Some(kept) = runs.runs.iter_mut().find(|kept| kept.id == run.id) {
+            kept.again.get_or_insert(now);
         }
         Ok(())
     })?;

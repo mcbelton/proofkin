@@ -182,6 +182,17 @@ impl Seen {
         }
         changed
     }
+
+    /// The names of the facts that changed from `before`, as [`Seen::changes_from`] counts
+    /// them.
+    pub fn changed_from(&self, before: &Seen) -> Vec<&str> {
+        let same = |name: &String, now: &String| before.facts.get(name) == Some(now);
+        self.facts
+            .iter()
+            .filter(|(name, now)| !same(name, now))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
 }
 
 /// Whether a follow listens to what it follows on github.com (see [`listen`]), as the agent

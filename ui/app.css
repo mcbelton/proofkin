@@ -1533,6 +1533,11 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .inbox-handler-about { margin: 0; overflow-wrap: anywhere; }
 .inbox-handler-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+/* What a handler follows now, under its buttons (#2189): each follow a card as under a request. */
+.inbox-handler-follows { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.inbox-handler-follows-h { margin: 0; font-size: 12.5px; font-weight: 600; }
+.inbox-handler-follows .inbox-follow p { margin: 0; }
+.inbox-handler-follows .btn.small { margin-top: 0; align-self: center; }
 /* The handler dialog: its sections, an action's policies under its box once it is ticked, each
    repository's own policy a row with Remove level with the fields. */
 #inbox-handler-dialog fieldset { min-width: 0; }

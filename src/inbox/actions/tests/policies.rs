@@ -489,6 +489,7 @@ async fn off_does_nothing_and_a_change_the_agent_stopped_making_is_never_made_ag
         policy,
         title: None,
         text: "Proposed".into(),
+        at: Value::Null,
         acted: None,
     };
     let record = |proposals: Vec<Proposal>| -> String {
@@ -509,6 +510,7 @@ async fn off_does_nothing_and_a_change_the_agent_stopped_making_is_never_made_ag
             model_calls: 1,
             workiq_calls: 0,
             follow: None,
+            again: None,
         };
         Runs::update(&alice.profile, |runs| Ok(runs.record(run))).unwrap()
     };

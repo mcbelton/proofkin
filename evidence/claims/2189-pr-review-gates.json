@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PR-REVIEW-RECOGNIZED",
+      "area": "inbox",
+      "claim": "#2189's pull request reviews are Proofkin's first built-in Inbox handler (src/inbox/actions/pr_review.rs, kind and name pr-review), registered with the actions engine: triage's catalog lists its kind with what it covers, and triage's model, against a fake model, gives the kind, in any case, to a Teams request in a chat only the owner's organization reads that asks to review or approve a pull request, and not to one that only thanks for a review, on which the handler doesn't run. The pull requests are the links the messages name, on GitHub and on Azure Repos at dev.azure.com or the organization's visualstudio.com, both links to one pull request naming it once. Each passes the gates read with its repository's account against the fake gh and az (open, not the owner's, one she may review: on Azure Repos her account has Contribute to pull requests on its repository, as Azure DevOps' security API says; within the size she reviews: on Azure Repos its files listed from its common commit with its base, at most one more than the limit, folders left out, and their lines counted through Git's file diffs, an edited line twice), and the handler's model then gets the built-in's instructions before the owner's and what the gates read in an envelope of its own, as data.",
+      "tests": [
+        "lib::inbox::actions::reviewing::triage_recognizes_a_review_or_approval_request_by_its_pull_request_links"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-TOO-BIG",
+      "area": "inbox",
+      "claim": "A pull request bigger than the owner set for the pr-review handler is refused, saying why, with no model asked: on GitHub by the lines and files it says it changes, and on Azure Repos by the lines Proofkin counted; so is a request that names more than 3 pull requests. Each gets a polite reply to whoever asked, greeting them by their first name, drafted in practice by the policy of replying, in the Teams thread they asked in with the AI label, and its request is handed over to the owner: it waits for her, a new message on it runs no handler until she has it triaged again, and then it runs again. The agent's audit log says Proofkin's rules declined it, proposing only a reply. The size limit is the handler's own setting, 1,500 lines and 60 files unless the owner says otherwise, shown by the handler's description; a setting out of bounds or not a whole number is refused, naming settings, as are settings on a handler of the owner's own kind, changing nothing.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_pull_request_too_big_to_review_is_refused_with_a_polite_reply_and_waits_for_the_owner"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-OWNERS-OWN",
+      "area": "inbox",
+      "claim": "A pull request the owner opened herself is refused by the pr-review handler, saying why, with no model asked: on GitHub, one her account for its repository opened, in any case; on Azure Repos, one opened as her Microsoft 365 sign-in, in any case, before Proofkin lists what it changes. Whoever asked last where the handler may reply gets a polite reply in practice: the Teams asker, though a mail from a colleague about the same pull request came later, as the handler doesn't take reply-mail unless the owner gives it. The request is handed over to her.",
+      "tests": [
+        "lib::inbox::actions::reviewing::the_owners_own_pull_request_is_refused_with_a_polite_reply_and_waits_for_the_owner"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-OUTSIDERS",
+      "area": "inbox",
+      "claim": "An ask for a pull request review from outside the owner's organization, or where people outside it can read, is refused by Proofkin's rules (#1785) before the pr-review handler's gates, saying why, with no model asked and no pull request read on GitHub: a guest's Teams message in a chat a guest of another organization is in, and mail from outside the organization. No reply goes to them, and the request still waits for the owner, not handed over.",
+      "tests": [
+        "lib::inbox::actions::reviewing::an_outsiders_ask_for_a_review_is_refused_by_proofkins_rules_without_a_reply"
+      ]
+    },
+    {
+      "id": "INBOX-PR-REVIEW-MAY-NOT",
+      "area": "inbox",
+      "claim": "A pull request the pr-review handler may not review is refused, saying why, with no model asked and no reply: one in a repository the owner didn't connect, which Proofkin's rules leave out so the request names none it may review; one merged on GitHub; one abandoned on Azure Repos; one its repository's account can't find; and one on Azure Repos where the owner's account lacks Contribute to pull requests on its repository, as Azure DevOps' security API says, before Proofkin lists what it changes. Each request still waits for the owner, not handed over, so a later triage of it runs the handler again.",
+      "tests": [
+        "lib::inbox::actions::reviewing::a_pull_request_the_handler_may_not_review_is_refused_saying_why_without_a_reply"
+      ]
+    }
+  ]
+}

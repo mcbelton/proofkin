@@ -2,13 +2,14 @@
 //! request triage names, and what they do with the Inbox's triaged requests of their kind.
 //!
 //! - A [`Handler`] (see [`handlers`]) handles one kind of request: its instructions, skills
-//!   and read-only MCP tools, picked and checked as a stand-in topic's are; the actions it may
-//!   take, each with a policy (`off`, `practice`, `ask` or `auto`) per repository, approving at
-//!   `ask` by default; whether `auto` acts only while the owner is away, or always; whether it
-//!   follows what its requests name until it is done; and its daily budget. Triage names the
-//!   kinds the handlers handle (see [`crate::inbox::triage::actions`]). They are kept across
-//!   restarts in `inbox/handlers.json`, and changed through the web UI's API and `proofkin
-//!   inbox action`.
+//!   and read-only MCP tools, picked and checked as a stand-in topic's are; where it takes
+//!   requests; the actions it may take, each with a policy (`off`, `practice`, `ask` or `auto`)
+//!   per repository, approving at `ask` by default; whether it practices, every change drafted
+//!   for the owner to grade, or is live; whether `auto` acts only while the owner is away, or
+//!   always; whether it follows what its requests name until it is done; and its daily budget.
+//!   Triage names the kinds the handlers handle (see [`crate::inbox::triage::actions`]). They
+//!   are kept across restarts in `inbox/handlers.json`, and changed through the web UI's API
+//!   and `proofkin inbox action`.
 //! - The engine (see [`engine`]) runs each handler that is on, on the Inbox's requests waiting
 //!   for the owner whose triage names its kind, whatever source they came from: Proofkin's
 //!   rules first (see [`rules`]), the stand-in's own (#1785), so that it acts only for askers
@@ -31,8 +32,13 @@
 //!   approving it, drafting and starting a plan on the owner's peers, and filing a work item
 //!   or an issue. Everything they post carries the AI label, and goes only to askers in the
 //!   owner's organization and to places outsiders can't read, checked again when it is made.
-//!   Built-in handlers, such as #2189's pull request reviews and #2193's work items to pull
-//!   requests, plug in through [`builtin`], and reach the actions there.
+//!   Built-in handlers, such as #2189's pull request reviews (see [`pr_review`]) and #2193's
+//!   work items to pull requests, plug in through [`builtin`], and reach the actions there. A
+//!   built-in's own rules may decline a request before any model is asked: a pull request too
+//!   big to review, or the owner's own, gets a polite reply and is handed over to the owner.
+//!   They may also decide proposals themselves, as #2189's reviews post a review's findings as
+//!   threads and approve a clean one, while the model writes the reply; and a request waits
+//!   while what they started for it runs, such as a review on the owner's squad.
 //! - The owner undoes a change made, where its host allows (see [`undo`]): a reply or a
 //!   comment deleted, an approval withdrawn, a work item deleted, an issue closed.
 //! - A handler with a follow follows what a request it ran on named (a pull request, a work item
@@ -44,7 +50,8 @@
 //!
 //! The handlers and their runs are the owner's alone, as the Inbox is (see
 //! [`crate::inbox::owners_only`]): they stay on the owner's machine, in owner-only files, and
-//! are never sent to peers.
+//! are never sent to peers. A pull request review that #2189's handler runs on the owner's
+//! squad gets the pull request's own texts and diff, never the request's items.
 
 pub mod act;
 pub mod builtin;
@@ -52,6 +59,7 @@ pub mod engine;
 pub mod follows;
 pub mod handlers;
 pub mod policies;
+pub mod pr_review;
 pub mod rules;
 pub mod runs;
 #[cfg(test)]
@@ -59,12 +67,12 @@ mod tests;
 pub mod undo;
 
 pub use act::{Acting, Action, Change, Draft, Made, Planner, Started};
-pub use builtin::{About, BuiltIn, Material};
+pub use builtin::{About, BuiltIn, Declined, Gathered, Material, ReplyTo, Ruled, Ruling};
 pub use engine::{Engine, Looked, Tools, spawn};
 pub use follows::{FollowStatus, Followed, Follows, Listener, Seen, Thing, Watched};
 pub use handlers::{
-    ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers, Policy,
-    Refused, Saved, Until,
+    ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Handler, HandlerChange, Handlers, Mode,
+    Policy, Refused, Saved, Until, Where,
 };
 pub use policies::{Edit, Grading, Refusal, Tally};
 pub use runs::{Acted, Ended, Graded, On, Outcome, Proposal, Run, Runs, SignedOff, Status};
@@ -72,9 +80,11 @@ pub use runs::{Acted, Ended, Graded, On, Outcome, Proposal, Run, Runs, SignedOff
 use crate::profile::Profile;
 
 /// Removes from `profile`'s Inbox at `now` the handlers' runs older than the retention period
-/// of `retention_secs` (see [`runs::prune`]), and the follows that ended longer ago (see
-/// [`follows::prune`]).
+/// of `retention_secs` (see [`runs::prune`]), the follows that ended longer ago (see
+/// [`follows::prune`]), and the pull request reviews started longer ago (see
+/// [`pr_review::prune`]).
 pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> anyhow::Result<usize> {
     follows::prune(profile, now, retention_secs)?;
+    pr_review::prune(profile, now, retention_secs)?;
     runs::prune(profile, now, retention_secs)
 }
