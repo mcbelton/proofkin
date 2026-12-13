@@ -8098,6 +8098,47 @@ fn a_drafted_plans_work_item_shows_in_its_tracking_choice_as_an_issue_does() {
     tracker_boards_case("workitem");
 }
 
+/// Runs one section of the cases for the questions a plan's draft leaves open
+/// (tests/plan_draft_questions.test.cjs, #2277) in node: Plan › Draft with a model…'s Describe
+/// view from ui/index.html, with app.js's own functions (tests/app-loader.cjs), on the small
+/// fake page of tests/fake-page.cjs.
+fn plan_draft_questions_case(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/plan_draft_questions.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan draft's questions' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+/// Issue #2277: Plan › Draft with a model… shows the questions POST /api/plans/draft answers
+/// beside the drafted plan, in Describe above What should change?, each with a field for its
+/// answer, the first one focused. Draft plan sends the plan with what the owner answered (each
+/// with its question as the draft asked it) and any note, asking nothing before the plan
+/// changes, and the questions the redraft leaves open show again. What was answered stays
+/// through a refusal and while the editor closes and opens on the same plan; another plan, or
+/// none, drops them.
+#[test]
+fn plan_draft_shows_the_drafts_questions_and_sends_the_answers_with_the_redraft() {
+    plan_draft_questions_case("questions");
+}
+
+/// Issue #2277: a draft that asks nothing, or an agent that answers no questions list, leaves
+/// Plan › Draft with a model… as it was: no questions and no answers in the next request, the
+/// plan shown in the view it is edited in, and Replace the plan in the editor? asked before a
+/// draft without a note replaces it.
+#[test]
+fn plan_draft_with_no_questions_works_as_before() {
+    plan_draft_questions_case("none");
+}
+
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
 /// folder's pull request CI also runs go: local by default, each mode saved to the profile,
 /// a bad one refused.
@@ -16813,6 +16854,17 @@ fn view_graphs_table_fits_plan_698_in_a_1024_px_window_without_scrolling_sideway
 #[test]
 fn view_graph_fits_a_one_row_plans_canvas_to_its_drawing() {
     plan_view_places_cases("fit");
+}
+
+/// Issue #2309: a plan whose steps run in parallel, joined by a fan-in (`apply=a,b`), in the
+/// plan editor's Graph tab, a running plan's View graph and an evidence run's report: the steps
+/// it joins stacked in one layer, each card saying which runs in parallel with it, the fan-in's
+/// card naming each step it applies, in order, with a solid arrow from each, and the table, the
+/// legend and How to read this saying so. Joined to one step again in the Builder, the plan
+/// looks as a plan without a fan-in does.
+#[test]
+fn the_plan_view_shows_parallel_steps_and_the_fan_in_that_joins_them() {
+    plan_view_places_cases("fanin");
 }
 
 /// Runs one section of the plan view layout's cases (tests/plan_layout.test.cjs, #1399) in

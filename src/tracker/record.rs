@@ -333,8 +333,8 @@ impl Run {
             if !step.after.is_empty() {
                 order.push(format!("after {}", step.after.join(", ")));
             }
-            if let Some(apply) = &step.apply {
-                order.push(format!("applies {apply}"));
+            if !step.apply.is_empty() {
+                order.push(format!("applies {}", step.apply.join(", ")));
             }
             let issue = self.steps.get(&step.id).map(|i| {
                 if i.repo.eq_ignore_ascii_case(&self.tracker.config.repo) {

@@ -81,6 +81,7 @@ mod checking;
 mod controls;
 pub mod conventions;
 mod estimate;
+mod fan_in;
 mod finished_runs;
 mod forecast;
 mod holder_waits;
@@ -116,12 +117,13 @@ pub use controls::{
     StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
 };
 pub use estimate::{Estimate, StepEstimate, estimate};
+pub(crate) use fan_in::applied;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
 pub use managed::hand_refusal;
-pub(crate) use parsing::parse_timeout;
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
+pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at};
 pub(crate) use placement::pause_wait;
 pub use placement::{Choice, choose_peer, model_wait};
 pub use priority::{
@@ -322,9 +324,12 @@ pub struct Step {
     /// Claims this step provides evidence for (`claims=C-1,C-2`).
     #[serde(default)]
     pub claims: Vec<String>,
-    /// A prerequisite whose commit (patch) is applied before this step (`apply=step`).
-    #[serde(default)]
-    pub apply: Option<String>,
+    /// The prerequisites whose commits (patches) it starts from (`apply=step`, or
+    /// `apply=a,b` for several, in order): the first's is applied, and the others' are merged
+    /// onto it in that order (a fan-in, #2309). Saved as one step's name, as before fan-ins, or
+    /// a list of several.
+    #[serde(default, with = "applied")]
+    pub apply: Vec<String>,
     /// A team member's sign-off instead of an LLM task (`approve @person`).
     #[serde(default)]
     pub approve: bool,
@@ -617,7 +622,16 @@ impl Step {
     /// For a `@workiq apply=STEP` step: STEP, whose proposed Microsoft 365 changes it makes
     /// once its owner signed them off (see [`crate::workiq::changes`]).
     pub fn applies_changes(&self) -> Option<&str> {
-        self.apply.as_deref().filter(|_| self.is_workiq())
+        self.apply
+            .first()
+            .map(String::as_str)
+            .filter(|_| self.is_workiq())
+    }
+
+    /// Whether it applies the work of several earlier steps (`apply=a,b`): a fan-in, which
+    /// merges the others' work onto the first's (#2309).
+    pub fn fans_in(&self) -> bool {
+        self.apply.len() > 1
     }
 
     /// Whether the step's own output or results are Microsoft 365 content whose labels are
@@ -663,6 +677,13 @@ impl Step {
         ];
         if let Some((what, _)) = has.iter().find(|(_, present)| *present) {
             return Some(never_proof(what));
+        }
+        if self.fans_in() {
+            return Some(format!(
+                "@workiq step '{}' makes the Microsoft 365 changes one step proposed: apply= names that step, not {}",
+                self.id,
+                self.apply.join(",")
+            ));
         }
         if let Some(proposer) = self.applies_changes() {
             let given = [

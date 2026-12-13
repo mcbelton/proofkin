@@ -176,6 +176,7 @@ pub(crate) struct Tried<T> {
 }
 
 /// A model and effort the profile allows, with its defaults filled in if none were asked for.
+#[derive(Clone)]
 pub(crate) struct DraftModel {
     pub(crate) provider: Provider,
     model: Option<String>,

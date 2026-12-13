@@ -290,8 +290,19 @@ pub(super) fn step_body(
             }
         ));
     }
-    if let Some(apply) = &step.apply {
-        facts.push(format!("Starts from the work of `{apply}`"));
+    if let Some((first, others)) = step.apply.split_first() {
+        facts.push(if others.is_empty() {
+            format!("Starts from the work of `{first}`")
+        } else {
+            format!(
+                "Starts from the work of `{first}`, with that of {} merged onto it",
+                others
+                    .iter()
+                    .map(|o| format!("`{o}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )
+        });
     }
     if let Some(secs) = step.timeout {
         facts.push(format!("Time limit: {}", crate::plan::timeout_text(secs)));
@@ -528,24 +539,26 @@ pub(super) fn run_comment(
 }
 
 /// Each step's issue references for its task: its own, then those of the steps
-/// whose work it applies.
+/// whose work it applies (each a fan-in applies, in order, #2309), and theirs.
 pub(super) fn issue_refs(plan: &Plan, run: &Run) -> HashMap<String, Vec<String>> {
     let mut refs = HashMap::new();
     for step in &plan.steps {
         let mut list = Vec::new();
         let mut seen = HashSet::new();
-        let mut at = Some(step);
-        while let Some(s) = at {
+        let mut todo = vec![step];
+        while let Some(s) = todo.pop() {
             if !seen.insert(s.id.as_str()) {
-                break;
+                continue;
             }
             if let Some(issue) = run.steps.get(&s.id) {
                 list.push(format!("{}#{}", issue.repo, issue.number));
             }
-            at = s
-                .apply
-                .as_ref()
-                .and_then(|a| plan.steps.iter().find(|x| &x.id == a));
+            todo.extend(
+                s.apply
+                    .iter()
+                    .rev()
+                    .filter_map(|a| plan.steps.iter().find(|x| &x.id == a)),
+            );
         }
         if !list.is_empty() {
             refs.insert(step.id.clone(), list);

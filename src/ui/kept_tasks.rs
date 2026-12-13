@@ -487,6 +487,29 @@ mod tests {
         assert!(views[2].get("shape").is_none(), "{}", views[2]);
     }
 
+    /// Issue #2309: a fan-in step's card gives the plan's graph every step whose work it
+    /// applies, in order, as a list (one step's stays its name, above), and keeps them saved.
+    #[test]
+    fn a_fan_in_steps_card_carries_every_step_it_applies_and_keeps_them_saved() {
+        let plan = Plan::parse(
+            "core @worker:app Write it\n\
+             docs @worker:app Document it\n\
+             join after core,docs @worker:app apply=docs,core Join them",
+        )
+        .unwrap();
+        let step = &plan.steps[2];
+        let mut card = step_view(1, 1, step, None);
+        card.shape = StepShape::of(step, None);
+        card.status = "done";
+        let view = serde_json::to_value(&card).unwrap();
+        assert_eq!(view["shape"], json!({ "apply": ["docs", "core"] }));
+        let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
+        let restored = serde_json::from_value::<StoredTask>(saved)
+            .unwrap()
+            .into_view();
+        assert_eq!(restored.shape.apply, ["docs", "core"]);
+    }
+
     #[test]
     fn availability_step_cards_keep_the_controlled_peer_as_the_target() {
         let plan = Plan::parse("night offline @belton-devbox now").unwrap();

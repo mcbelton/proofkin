@@ -158,28 +158,27 @@ pub(crate) fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
         .collect()
 }
 
-/// Whether the work of `step` starts from that of step `id`: its `apply=` chain reaches it.
+/// Whether the work of `step` starts from that of step `id`: its `apply=` steps, theirs and so
+/// on reach it (all of them, for a fan-in that applies several, #2309).
 fn applies(plan: &Plan, step: &Step, id: &str) -> bool {
     let mut seen = HashSet::new();
-    let mut at = step.apply.as_deref();
-    while let Some(applied) = at {
+    let mut todo: Vec<&str> = step.apply.iter().map(String::as_str).collect();
+    while let Some(applied) = todo.pop() {
         if applied == id {
             return true;
         }
         if !seen.insert(applied) {
-            break;
+            continue;
         }
-        at = plan
-            .steps
-            .iter()
-            .find(|s| s.id == applied)
-            .and_then(|s| s.apply.as_deref());
+        if let Some(earlier) = plan.steps.iter().find(|s| s.id == applied) {
+            todo.extend(earlier.apply.iter().map(String::as_str));
+        }
     }
     false
 }
 
 /// Those of `steps` whose work none of the others starts from: one means its branch has
-/// the work of all of them (they are on its `apply=` chain).
+/// the work of all of them (they are on its `apply=` chain, or a fan-in's chains).
 pub(super) fn chain_ends<'a>(plan: &Plan, steps: &[&'a Step]) -> Vec<&'a Step> {
     steps
         .iter()
@@ -408,11 +407,15 @@ pub(crate) fn pr_ask(
         ),
         [tip] => *tip,
         many => bail!(
-            "steps {} committed to '{folder}' on {peer} on separate branches: a step has another's work only with apply=",
+            "steps {} committed to '{folder}' on {peer} on separate branches: a step has others' work only with apply=, as one that applies all of theirs (apply={})",
             many.iter()
                 .map(|s| s.id.as_str())
                 .collect::<Vec<_>>()
-                .join(" and ")
+                .join(" and "),
+            many.iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         ),
     };
     let git = made
@@ -420,10 +423,11 @@ pub(crate) fn pr_ask(
         .find(|(s, _)| s.id == tip.id)
         .map(|(_, g)| *g)
         .expect("a step with a commit");
-    // Without words of its own, the title is that of the step that started the work.
+    // Without words of its own, the title is that of the step that started the work (a
+    // fan-in's starts from the first step it applies).
     let first = std::iter::successors(Some(tip), |s| {
         s.apply
-            .as_ref()
+            .first()
             .and_then(|a| plan.steps.iter().find(|x| &x.id == a))
     })
     .take(plan.steps.len())

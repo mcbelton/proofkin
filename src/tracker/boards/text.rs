@@ -225,8 +225,19 @@ pub(super) fn task_description(
     if !step.after.is_empty() {
         facts.push(format!("After: {}", list(&step.after)));
     }
-    if let Some(apply) = &step.apply {
-        facts.push(format!("Starts from the work of `{apply}`"));
+    if let Some((first, others)) = step.apply.split_first() {
+        facts.push(if others.is_empty() {
+            format!("Starts from the work of `{first}`")
+        } else {
+            format!(
+                "Starts from the work of `{first}`, with that of {} merged onto it",
+                others
+                    .iter()
+                    .map(|o| format!("`{o}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )
+        });
     }
     if let Some(secs) = step.timeout {
         facts.push(format!("Time limit: {}", crate::plan::timeout_text(secs)));

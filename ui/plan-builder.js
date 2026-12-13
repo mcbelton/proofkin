@@ -439,7 +439,9 @@ const planBuilder = (() => {
       ...s.after.filter((d) => d === s.id || circular.has(d) || !plan.steps.some((o) => o.id === d))];
     const boxes = [...new Set(ids)].map((id) => checkbox(`${k}-after-${id}`, el("span", { class: "mono", text: id }), s.after.includes(id), (on) => {
       s.after = on ? [...s.after, id] : s.after.filter((d) => d !== id);
-      if (!on && planText.valuesOf(s, "apply")[0] === id) planText.setValues(s, "apply", null);
+      // It no longer starts from that step's work: a fan-in keeps the others it applies.
+      const applied = planText.valuesOf(s, "apply");
+      if (!on && applied.includes(id)) planText.setValues(s, "apply", applied.filter((d) => d !== id));
       changed(true);
     }));
     const hint = boxes.length ? `It starts once these are done, and gets their results; without any, it starts right away.${circular.size ? " Steps that wait for it aren't listed." : ""}`
@@ -630,8 +632,17 @@ const planBuilder = (() => {
         mcp.includes(m), (on) => { toggle(s, "mcp", m)(on); changed(true); }))));
       set += mcp.length > 0;
     }
-    const applied = planText.valuesOf(s, "apply")[0] ?? "";
-    if (!s.team && ((folder?.worktrees && s.after.length) || applied)) {
+    const appliedAll = planText.valuesOf(s, "apply");
+    const applied = appliedAll[0] ?? "";
+    if (!s.team && appliedAll.length > 1) {
+      // A fan-in (#2309): one choice would drop the others it joins, so its list, in order, is
+      // shown as it is and changed in the plan's text.
+      const joins = el("input", { type: "text", class: "mono", readonly: true });
+      joins.value = appliedAll.join(", ");
+      items.push(field(`${k}-apply`, "Start from", joins,
+        `A fan-in: it starts from what ${applied} changed and merges the others' work onto it, in this order. Change the list in the plan's text (apply=)`));
+      set += 1;
+    } else if (!s.team && ((folder?.worktrees && s.after.length) || applied)) {
       const apply = el("select", {}, el("option", { value: "", text: "Nothing: start from the folder as it is" }),
         ...s.after.map((d) => el("option", { value: d, text: `What ${d} changed (its commit)` })));
       apply.value = applied;

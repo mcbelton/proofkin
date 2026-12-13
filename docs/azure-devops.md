@@ -740,11 +740,14 @@ project, which needs Work Items (Read) there. A work item the agent can't read i
 before any model is asked: **Describe** says why next to the field, in the agent's words, and
 keeps what you typed (*Couldn't read work item 42 of acme/shop: no repository of Azure DevOps
 project acme/shop is connected …*). `POST /api/plans/draft` then answers HTTP 400 with
-`"field": "issue"`.
+`"field": "issue"`. Otherwise it answers the plan with its `questions`: what none of your
+goal, the work item's text and your decisions settles, which **Describe** shows with a field
+for each answer (it takes your `answers` with the next draft, as for an issue: [Drafting a
+plan with a model](../README.md#drafting-a-plan-with-a-model)).
 
 A lead's `draft_plan` drafts with its session's provider and model, in the background (see
 [Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)): its end wakes the lead with
-the plan and its problems, not the work item's text.
+the plan, its problems and the questions the draft leaves open, not the work item's text.
 
 ### Work items assigned to you, in the Inbox
 

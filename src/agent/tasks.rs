@@ -194,11 +194,19 @@ impl Inner {
                 share.name
             );
         }
-        if task.patch.is_some() && !(share.worktrees && access >= Access::WorkspaceWrite) {
+        if (task.patch.is_some() || task.fan_in.is_some())
+            && !(share.worktrees && access >= Access::WorkspaceWrite)
+        {
             bail!(
                 "applying a patch needs edit access in a folder shared with --worktrees; '{}' on {} isn't",
                 share.name,
                 self.name
+            );
+        }
+        // A fan-in merges the other steps' work onto the work it starts from (#2309).
+        if task.fan_in.is_some() && (task.patch.is_none() || task.kept_work) {
+            bail!(
+                "a task merges the work of other steps only onto the earlier work it starts from"
             );
         }
         // The work context its signed evidence will record must be in its prompt.
@@ -582,6 +590,7 @@ impl Inner {
                 || !task.left_to_ci.is_empty()
                 || task.attempts.is_some()
                 || task.patch.is_some()
+                || task.fan_in.is_some()
                 || task.pull_request.is_some()
                 || !task.context.is_empty()
                 || !task.m365.is_empty()
@@ -1445,12 +1454,40 @@ impl Inner {
             (Some(patch), Some(wt)) => wt.apply_for_step(patch, &task.changes).await?,
             _ => crate::worktree::Applied::default(),
         };
+        // A fan-in's other earlier work, merged onto the first's in order (#2309): their
+        // conflicts are left for the model too.
+        let fan_in = task
+            .fan_in
+            .as_ref()
+            .filter(|fan_in| !fan_in.merges.is_empty() && task.patch.is_some());
+        let mut joined: Vec<String> = Vec::new();
+        // Files one side deleted and the other changed, with no markers: what its model is told.
+        let mut deleted: Vec<String> = Vec::new();
+        let mut left: Vec<String> = Vec::new();
+        if let (Some(fan_in), Some(wt)) = (fan_in, &worktree) {
+            for work in &fan_in.merges {
+                let merged = wt
+                    .merge_work(&work.patch, work.shared.as_deref(), &task.changes)
+                    .await
+                    .with_context(|| format!("merging the work of step {}", work.step))?;
+                for path in merged.conflicts {
+                    if !joined.contains(&path) {
+                        joined.push(path);
+                    }
+                }
+                for file in &merged.deleted {
+                    deleted.push(crate::evidence::deleted_note(&work.step, file));
+                    left.push(file.left.clone());
+                }
+            }
+        }
         // The step's kept work that applies without conflicts is its first attempt's work, as it
         // was: no model runs on it (#2176).
         let kept_as_is = task.kept_work
             && task.patch.is_some()
             && worktree.is_some()
-            && applied.conflicts.is_empty();
+            && applied.conflicts.is_empty()
+            && joined.is_empty();
         // What the runtime's deps says changed in Cargo.lock is since the work started, or deps
         // last passed: the model's checks may have updated it already.
         let mut lock = if deps {
@@ -1618,13 +1655,32 @@ impl Inner {
             None => with_skills.to_owned(),
         };
         // Conflicts merging the earlier work left come first: the model resolves them, then
-        // does the task. Kept work's task is done: its model only resolves them.
-        let task_prompt = if applied.conflicts.is_empty() {
+        // does the task. Kept work's task is done: its model only resolves them. A fan-in's
+        // model is told how the work it joins came together (#2309).
+        let merged_steps: Vec<&str> = fan_in
+            .map(|fan_in| fan_in.merges.iter().map(|w| w.step.as_str()).collect())
+            .unwrap_or_default();
+        let task_prompt = if applied.conflicts.is_empty() && joined.is_empty() {
             own_prompt
         } else if task.kept_work {
             crate::evidence::kept_merge_prompt(
                 &own_prompt,
                 &crate::worktree::conflicts_named(&applied.conflicts),
+            )
+        } else if let Some(fan_in) = fan_in {
+            let mut conflicts = applied.conflicts.clone();
+            conflicts.extend(
+                joined
+                    .iter()
+                    .filter(|p| !applied.conflicts.contains(p) && !left.contains(p))
+                    .cloned(),
+            );
+            crate::evidence::fan_in_prompt(
+                &own_prompt,
+                &crate::worktree::conflicts_named(&conflicts),
+                &fan_in.first,
+                &merged_steps,
+                &deleted,
             )
         } else {
             crate::evidence::merge_prompt(
@@ -1733,7 +1789,12 @@ Your task:
         // attempt's, as its provider says. What the attempts used, added up.
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
         let mut window_used = None;
-        let mut updates = Vec::new();
+        // A fan-in's result says how the work it joins came together (#2309).
+        let mut updates: Vec<String> = fan_in
+            .filter(|_| worktree.is_some())
+            .map(|fan_in| crate::evidence::fan_in_note(&fan_in.first, &merged_steps, &joined))
+            .into_iter()
+            .collect();
         let mut resolving_update = false;
         let mut fallback_progress = None;
         while used < attempts || resolving_update || fallback_progress.is_some() {

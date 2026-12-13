@@ -2852,7 +2852,8 @@ report after api,tests @helper Write a one-paragraph status report
 - **A step that checks another step's work goes to another member.** A step with `apply=X`
   checks X's work if it has no `issue=` or names the same issue as X. If it names an issue
   X does not, it builds new work instead. There's no same-peer warning, and a squad picks
-  as usual, so the peer that did X can continue the work.
+  as usual, so the peer that did X can continue the work. A step that applies the work of
+  several steps (`apply=a,b`, a [fan-in](#fan-in-steps)) builds on all of it and checks none.
 
   A check on a squad (`#any` included) goes to a member other than the peer that did X
   when another member can run it, even a busier one, so the check is independent. That
@@ -2951,7 +2952,8 @@ report after api,tests @helper Write a one-paragraph status report
   timeout ([resuming a run](#run-resume)).
 - A step starts when the steps it waits for (`after`) are done, and gets what each was asked
   (up to 1,000 characters) and its result (up to 8,000 characters) ahead of its prompt.
-  Steps without dependencies run at once.
+  Steps without dependencies run at once. A step that needs the work of several of them
+  names each in `apply=a,b`: a [fan-in](#fan-in-steps), which joins their work in one branch.
 - If a step fails, the steps that depend on it are **skipped**; independent steps still run.
   Unknown steps, duplicate ids and dependency cycles are rejected before anything runs.
 - A delegated task uses the peer's allowlist, folder grants, hourly limit, access level
@@ -3549,13 +3551,15 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   If an older receipt doesn't name the step folder's repository, the step waits for the
   original signer or a person. The boss doesn't move it or watch it on its own.
 - **Send its work back** (`--send-back STEP`), for a failed step that builds on a model
-  step's work: the step it applies (`apply=`), else the model steps it runs after that
+  step's work: the step it applies (`apply=`; for a [fan-in](#fan-in-steps), each step it
+  applies that made work), else the model steps it runs after that
   committed work. Those are done again first, each from its own earlier work (merged onto
   the repository as it is now), told as external content what the failed step found
   (*Step review on worker found these problems in your work:* and its result) and your
   `--note`. Then the failed step runs again, on the new work. It is the rework a sign-off's
   **Ask for changes** does, with the failed step's result as the note. If the step it applies
-  or opens as a pull request left no work, `--send-back` runs that model step first with your
+  or opens as a pull request left no work (for a fan-in, one of the steps it applies),
+  `--send-back` runs that model step first with your
   note, without an earlier patch. This also works if the later step was skipped because the
   model changed nothing. Without `--send-back`, resume simply retries the failed model step
   and runs what comes after it.
@@ -4122,15 +4126,34 @@ When your goal or issue describes features in one folder that build on each othe
 model can draft them as one plan. It gives each feature its own pull request step and
 makes the next feature wait for that pull request to merge.
 
+When parts of the work don't need each other's work, such as code in one area and its docs
+or tests in another, the model lays them out in parallel: a step of its own for each part,
+with no `after` between them. A [fan-in step](#fan-in-steps) on a light model (the mechanical
+pick, at low effort) then joins their work, with `after` and `apply=` naming each, only to
+merge it and resolve any conflict. The review applies the fan-in's work, and the pull
+request step after the review opens one pull request with all of it. Steps that build on
+each other's work stay in order (`after`, with `apply=`).
+
+In a draft from the Plan box (`POST /api/plans/draft`), the drafter is also told the
+tracker's other open issues that no plan running here works on (at most 50, with their
+labels, as the board shows them). It takes into the plan those that change the same area or
+files as its work, or that build on it or it on theirs, each with `issue=` on the step that
+does its work, so the pull request closes it, and leaves the others out. When it is unsure
+whether an issue belongs, it leaves it out and asks you about it, naming it
+([questions](#draft-questions)).
+
 A repository can keep **plan conventions** in `.proofkin/plan-conventions.md`, beside its
 skills: its default squad, where checks run (`ci` or `local`), each step's `verify=` checks,
 whether plans wait for overlapping work, how many steps a change gets, the labels its
 pull requests get (`pr_labels: windows`), and the model and effort each kind of work runs on
-(`models: docs claude-sonnet-5.5 high`). The drafter reads them from your linked
-repositories' clones, which the boss brings up to date first
-([the boss's linked clones](#linked-clones)), and applies them to every plan for their
-folders, so a goal needs no conventions note. The plan check warns, without refusing it,
-where a plan you write by hand departs from them, naming the convention
+(`models: docs claude-sonnet-5.5 high`). The drafter fetches your linked repositories'
+clones first ([the boss's linked clones](#linked-clones)), reads them as each repository's
+default branch has them on origin (`origin/main`), not from a working copy that may be
+behind, names the commit in the draft's first lines
+([where it finds them](docs/plan-conventions.md#where-the-drafter-finds-them)), and applies
+them to every plan for their folders, so a goal needs no conventions note. The plan check
+warns, without refusing it, where a plan you write by hand departs from them, naming the
+convention
 ([docs/plan-conventions.md](docs/plan-conventions.md)). Their `pr_labels:` go on the pull
 request steps of their folders in plans you write by hand too: the boss adds them when it
 sends the step ([labels](#pull-request-labels)). What to write in them comes from the runs:
@@ -4179,6 +4202,14 @@ makes no wait), like plan 1381 ...*).
   - With a plan in the editor, Describe also asks *What should change?* (for example, "add
     a review by #qa before the sign-off"). The model gets the plan and your note, and
     writes the whole plan again.
+  - What the model couldn't settle shows as **The model's questions** (see [Questions, not
+    placeholders](#draft-questions)): the draft is in the editor, and **Describe** stays on
+    screen with a field for your answer under each question, above *What should change?*.
+    Answer what you can and press **Draft plan**. The model gets the plan, your answers and
+    your note if you wrote one, and writes the whole plan again, with no *Replace the plan?*
+    question first. A question you leave empty stays open, and the questions the new draft
+    still has show again. With none left, the plan shows in the editor's views as after any
+    draft. Opening the editor on another plan drops the questions.
   - **Run plan** stays your click, with the editor's check and tracking choice.
     The model leaves tracking to you; if a draft says `track: off`, **Describe** tells
     you.
@@ -4186,8 +4217,10 @@ makes no wait), like plan 1381 ...*).
     **Describe** says why next to its field (*Couldn't read work item 42 of acme/shop: …*)
     and keeps what you typed.
 - **From the command line:** `plan draft` prints the plan, or writes it to `--out`, then
-  its problems. It exits 1 while errors remain. Choose a provider with `--using`, or
-  override its defaults with `--model <name>` and `--effort <level>`. With
+  the questions the draft leaves open (`question: …`) and its problems. Answer the questions
+  in a `--note` with `--from` the plan, as below. It exits 1 while errors remain. Choose a
+  provider with `--using`, or override its defaults with `--model <name>` and
+  `--effort <level>`. With
   `--project <name>`, it drafts for a [project](#projects-an-app-of-several-repositories)
   of several repositories.
 
@@ -4200,18 +4233,25 @@ makes no wait), like plan 1381 ...*).
   ```
 
 - **For other agents:** the `draft_plan` MCP tool (`goal`, `issue`, `plan`, `note`, and
-  optional `provider`, `model`, `effort`, `project`) answers the plan and its problems
+  optional `provider`, `model`, `effort`, `project`) answers the plan, its problems and its
+  `questions`; to answer them, it takes the plan again with a `note` that gives the answers
   ([Connect other agents](#connect-other-agents-mcp-and-a2a)).
   `run_plan` still runs a plan, so an agent can draft one, show it to its user, then run
   it.
-- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, project?, images?, attachments?}`
-  answers `{plan, problems, provider, model, effort, tries, untracked?, offers?}`. With no provider
-  named, the first signed-in provider writes it. Omit model or effort to use the profile's
-  default.
+- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, answers?, project?, images?, attachments?}`
+  answers `{plan, problems, questions, provider, model, effort, tries, untracked?, offers?}`.
+  `questions` lists what the draft leaves open for you, a string each, at most 10 of one
+  line: `[]` when nothing is open. `answers` are your answers to an earlier draft's
+  questions, `[{"question": "...", "answer": "..."}]`: at most 20, each with the question it
+  answers, and a blank answer is left out. They go into the prompt as your decisions
+  ([questions](#draft-questions)), and with a `plan` they can stand for the `note`. With no
+  provider named, the first signed-in provider writes it. Omit model or effort to use the
+  profile's default.
   Issue references can be a number or an `owner/repo#N` string, and an Azure Boards work
   item an `ado:organization/project#N` string.
-  Invalid or disallowed model and reasoning choices are refused with HTTP 400 before
-  looking up an issue or asking a model. An issue or work item it can't read is refused with
+  Invalid or disallowed model and reasoning choices, too many answers, and an answer
+  without its question are refused with HTTP 400 before looking up an issue or asking a
+  model. An issue or work item it can't read is refused with
   HTTP 400 and `"field": "issue"`, its `error` saying why. Progress goes out as events.
 
 **What the model gets:**
@@ -4238,8 +4278,8 @@ makes no wait), like plan 1381 ...*).
   - docs: **Missing or wrong**, **The docs will say**, **Where**;
   - task: **Goal**, **Deliverable** (what, for whom, by when), **Sources**, **Done when**.
 
-  It writes there only what you said or the issue's text, and marks what isn't known
-  *to confirm*.
+  It writes there what you said and what the issue's text and your decisions say, and never
+  a placeholder for what they settle ([questions](#draft-questions)).
 - A `priority:` line, only when the goal or the issue says how much the work matters:
   `urgent` when it says the work is urgent or a hotfix ("urgent", "hotfix", "asap",
   "production is down"), `high` when the work goes before other work, and `low` when it can
@@ -4262,6 +4302,12 @@ makes no wait), like plan 1381 ...*).
   in 6,000 characters, as external content, ahead of the lessons; the model is told they
   outrank any lesson, and not to copy them into the plan. A plan a lead drafts in a
   turn that runs on a peer has none: it goes back to the peer's model.
+- **Your answers** to the questions an earlier draft asked, when you draft again with them:
+  as your decisions for this plan, as external content. They outrank your other decisions
+  and any lesson where they disagree, and the model doesn't ask them again.
+- **The tracker's other open issues** that no plan running here works on, for your own
+  draft in the Plan box: at most 50, each with its number, title and labels, as external
+  content. The model takes in those that touch the same work and leaves the rest out.
 - **Lessons from earlier runs:** up to 20 planning lessons, pinned ones first, then the most
   confirmed, then the newest, leaving out those marked not useful and those contradicted more
   often than confirmed (unless marked useful), as external content.
@@ -4293,11 +4339,33 @@ won't get it: **Run plan**'s check refuses the plan until the topic exists. Only
 draft in **Describe** takes attachments: `plan draft`, `draft_plan` and a lead's drafts
 are refused any.
 
-**How it is written.** The model answers with the plan in one ```` ```plan ```` block; the
-text around it is dropped. The plan is checked as **Run plan** checks it. While it has
-errors, the model gets them and writes the whole plan again, at most 3 tries in all.
+<a id="draft-questions"></a>
+
+**Questions, not placeholders** (issue #2277). A draft never holds a placeholder (*to
+confirm*, TBD) for anything your goal, the issue or your decisions settle: the plan says
+what they say. Under **Not included** it lists the concrete things your goal names as left
+out, or leaves the part out. What none of them settles, the model leaves out of the plan and
+asks you after it, in a block of its own with one question a line, never in the plan's text.
+The draft answers them as `questions`, empty when nothing is open, and **Describe** shows
+them with a field for each answer. Your answers go back with the next draft (`answers`) as
+your decisions for that plan, and the model doesn't ask them again.
+
+**How it is written.** The model answers with the plan in one ```` ```plan ```` block, and
+its questions, if any, in a ```` ```questions ```` block after it; the text around them is
+dropped. The plan is checked as **Run plan** checks it. While it has errors, the model gets
+them and writes the whole plan again, at most 3 tries in all.
 Warnings are kept and shown. The plan starts with a comment naming the model and the
-goal's first line (redacted): `// Drafted by copilot (claude-opus-5.5): <goal>`.
+goal's first line (redacted): `// Drafted by copilot (claude-opus-5.5): <goal>`. Under it, a
+line for each linked repository whose plan conventions the drafter read names the commit it
+read them at: `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`.
+
+Before a draft is returned, Proofkin tidies it (issue #2277). A draft with no claims, or
+with a placeholder, goes back to the model once more with what is missing named, and if what
+comes back has more errors, the earlier draft is kept; that try counts in `tries`, so a
+draft can have a fourth. Then, without the model, a word in a step's text that the plan
+check would read as an option typed after the task text (`attempts=3`) is put in backticks,
+so it reads as the example it is, and a placeholder that is still there is taken out of the
+plan and asked of you instead (one under **Not included** is dropped).
 
 A draft uses the linked [tracker](#tracked-work) by default. If your request or the issue
 is about another repository, the draft writes `tracker: owner/repo` for it and uses
@@ -4356,10 +4424,14 @@ zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/pl
 - **Arrows**: in a part, the steps go left to right in layers, the steps that can run at once
   stacked in one, and the layers wrap onto new rows like text, as many to a row as fit. An
   arrow is drawn only where no other path already makes a step wait: solid where a step builds
-  on another's work (`apply=`), dotted where it only runs after it, with no label over its
+  on another's work (`apply=`; a [fan-in](#fan-in-steps), which joins the work of several
+  steps, has one from each), dotted where it only runs after it, with no label over its
   head. An arrow to a later row leaves its card's bottom and enters the other card's top, and
   no arrow crosses a card. A legend in short under the toolbar says what the lines and the
   status icons mean, on one line while that fits; **How to read this** has the legend in full.
+  When the plan has a fan-in, both also say what its arrows are (*Solid arrows into one step:
+  a fan-in, which joins the work of the steps they come from*); a plan without one looks as
+  it did.
 - **Implied arrows**: the dependencies another path already implies are hidden and counted in
   the toolbar ("15 implied arrows hidden"). Hovering or focusing a step shows its own, dashed,
   and lists each under the drawing, in the box it scrolls in, with the path that implies it
@@ -4378,6 +4450,8 @@ zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/pl
     it failed; or what it waits for and for how long: the plan's `wait:` issues (and whether
     each is open) and plans, the steps before it, its owner's pause, a free slot, CI, a person,
     the merge, GitHub or a sign-off's approver;
+  - for a fan-in, the steps it joins (*Fan-in: joins the work of core and docs*), and on each
+    step it joins that runs in parallel with another, which one (*In parallel with docs*);
   - its checks: those it asks for, how each is going, or how each ended and how long it took;
   - its model and reasoning effort as they resolve, saying which are defaults and whose (the
     plan's, its agent's or its peer's);
@@ -4406,7 +4480,7 @@ zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/pl
   striped on its bar, apart from its work, and a step that hasn't started says what it waits
   for. It keeps up as the plan runs. See [docs/plan-timeline.md](docs/plan-timeline.md).
 - **Table**: the **Table** view lists the same steps, a row each: its kind, who runs it, what
-  it depends on (the steps it runs after, the one whose work it applies marked "(applies)"),
+  it depends on (the steps it runs after, each one whose work it applies marked "(applies)"),
   its model and effort as they resolve ("claude-opus-5.5 · high (default)", a column shown when
   a step has one), its checks, its status in a running plan or its problems in the editor, and
   its links: a button that shows its task (or edits the step, in the editor), then its issue
@@ -4448,7 +4522,7 @@ ui/plan-summary.js, and its Timeline from ui/plan-timeline.js. The cards
 it draws from carry each step's `apply=`, checks and model, and a running plan's steps what
 [docs/plan-view-data.md](docs/plan-view-data.md) lists. `GET /api/runs/ID` gives a
 saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `checks`,
-`after`, `apply`, `status`, `activity` and `issue`.
+`after`, `apply` (one step's name, or a list of them for a fan-in), `status`, `activity` and `issue`.
 
 #### The Plans view
 
@@ -4572,9 +4646,12 @@ graph again.
   Dragging from a step's round handle to another step is a shortcut that makes the second
   run after the first. A loop or a step after itself is refused, and the editor says why.
 - **Builds on the work of** sets what the step applies (`apply=`). The step runs after that
-  step too, and its arrow is solid.
+  step too, and its arrow is solid. It takes one step: write a [fan-in](#fan-in-steps)'s
+  `apply=a,b` in the **Text** view, where the graph draws a solid arrow from each step it
+  joins, and choosing a step in this field replaces the list with that one.
 - **Delete a step**: **Delete step** in the toolbar or the panel, or Delete on a focused step.
-  Steps that ran after it or applied its work no longer do.
+  Steps that ran after it or applied its work no longer do (a fan-in keeps the others it
+  applies).
 - **Undo** and **Redo** (Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z) go back and forth through your
   edits.
 - The plan check runs as you edit. Its problems show on their steps and in the panel.
@@ -4861,8 +4938,9 @@ send after ok @workiq apply=draft
   report includes Work IQ's error code and the first sentence of its message when available,
   redacted and shortened. A change is never sent again, even if the agent restarts.
 - The plan check refuses an apply step, naming the fix, without your sign-off between the
-  two steps, with changes off or without the Work IQ sign-in, or when another step applies
-  the same step. Both steps' results stay in the run's record, never on GitHub.
+  two steps, with changes off or without the Work IQ sign-in, when another step applies
+  the same step, or when `apply=` names more than one step (it takes only the step that
+  proposes the changes). Both steps' results stay in the run's record, never on GitHub.
 
 ### Team steps: handing work down a level
 
@@ -4980,11 +5058,19 @@ ship after ok pr @alice:shop
 
 - A pull request step opens only the work it waits for in its folder that an earlier
   pull request step hasn't already covered. It uses the branch with all that work: use
-  `apply=` to combine several work steps, or put a pull request step between them. The
-  plan check refuses a pull request step with no new work or with work on separate
-  branches. An attempt that leaves the branch with no changes fails at the model step,
+  `apply=` to combine several work steps ([`apply=a,b`](#fan-in-steps) joins steps that ran
+  in parallel), or put a pull request step between them. The plan check refuses a pull
+  request step with no new work or with work on separate branches. For work on separate
+  branches it suggests the fan-in step that joins it, or a pull request for each:
+  `join after core,docs @bob:app apply=core,docs Join the work of core and docs, with ship after join`.
+  An attempt that leaves the branch with no changes fails at the model step,
   before checks. A title after the folder names the pull request; without one it takes
-  the title of the step that started the work.
+  the title of the step that started the work (a fan-in's work starts with the first step it
+  applies).
+- After a [fan-in](#fan-in-steps), a pull request step opens one pull request with all the
+  work the fan-in joins: from the fan-in's branch, which has the work of each step it
+  applies. The pull request closes the issue of each of those steps too, on a
+  [tracked run](#tracked-work).
 - **Run the tests a step adds before its pull request opens.** In a Rust folder, a model
   step whose work goes to a pull request uses `verify=fmt,clippy,changed`: its worker runs
   `fmt`, `clippy` and the tests the change adds or edits, with the unit tests of the source
@@ -6166,7 +6252,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). |
 | `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
-| `apply=step` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). A change in that work to a file in the repository's `.proofkin/` applies only if this step's own words name the file as one it changes ([What tasks may do](#what-tasks-may-do)). Needs edit access in a `--worktrees` folder. |
+| `apply=step` or `apply=a,b` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The step must run after each step it applies (`after`), and the earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). A change in that work to a file in the repository's `.proofkin/` applies only if this step's own words name the file as one it changes ([What tasks may do](#what-tasks-may-do)). Needs edit access in a `--worktrees` folder. Several steps (`apply=a,b`) make a [fan-in](#fan-in-steps): it runs after all of them, starts from the first one's commit, merges the others' patches onto it in the order given, and leaves any conflict for its model. |
 | `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt; a skill of your own only within its [sharing scope](docs/knowledge-sharing.md). See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
@@ -6191,6 +6277,45 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
 | `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot, its [hourly limit](#plan-hourly-limit) or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
 | `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
+
+<a id="fan-in-steps"></a>
+
+**Steps in parallel, and the fan-in step that joins them** (issue #2309). Steps with no
+`after` between them run at once, each in its own worktree. A step that needs the work of
+several of them is a **fan-in**: it runs `after` each of them and names each in `apply=`, in
+the order their work should merge:
+
+```text
+claim: F-1 Reports can be exported as CSV
+core @alice:shop verify=test claims=F-1 Change src/export.rs: write the report as CSV
+docs @alice:shop Change docs/export.md: describe the CSV export
+join after core,docs @alice:shop apply=core,docs effort=low Join the work of core and docs: resolve any conflict, and change nothing else
+review after join #qa:shop apply=join verify=test claims=F-1 Review the whole change
+ok after review approve @carol claims=F-1 Ship the CSV export?
+ship after ok pr @alice:shop
+```
+
+- It starts only once every step it applies is done. The plan check refuses a step that
+  doesn't run after each step it applies, as it does for a step that applies one.
+- It starts from the commit of the first step it applies (`core`) and merges the others'
+  patches onto it, in the order `apply=` names them (here `docs`). Work they share from an
+  earlier step is merged once.
+- A conflict between their work is left in its worktree, as for *Earlier work on a
+  repository that moved on* below. Its model is told which files have conflicts and how the
+  work came together, resolves them, then does its task, so a light model is enough for a
+  step like `join`. Its result says how the work came together: "It started from the work
+  of step `core`, with the work of step `docs` merged onto it (1 file had conflicts for its
+  model to resolve: `README.md`)."
+- Its commit has all the work. A step after it applies it (`apply=join`, here a review), and a
+  [pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan) after it
+  opens one pull request with all of it. Where a pull request step has work on separate
+  branches, the plan check suggests the fan-in that joins it.
+- It goes only to a peer on v0.56.17 or later, whose release merges the work of each step it
+  applies: the plan check names a peer that doesn't (*bob runs v0.56.16: it would start from
+  the work of core alone (v0.56.17 merges the work of each step it applies)*), and a squad
+  leaves it out.
+- The [plan graph](#the-plan-graph) draws a solid arrow from each step it joins, and the
+  [drafter](#drafting-a-plan-with-a-model) lays out independent steps this way.
 
 <a id="checks-that-fail-without-the-change"></a>
 
@@ -6281,7 +6406,8 @@ review @alice:app verify=test Check the change:
   its task, to resolve each, keeping both sides' intent. Work that can't be merged even so
   (the version it was made on isn't in the repository, say) fails the step, saying why. The
   result and the run's report say so: "Its earlier work was merged onto the current
-  repository (1 file had conflicts, which it resolved)".
+  repository (1 file had conflicts, which it resolved)". A [fan-in](#fan-in-steps) merges
+  the other steps' work onto the first's the same way, in the order `apply=` names them.
 - <a id="worktrees"></a>**Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
   its own branch `p2p/<peer>/<task>-<time>` in its own worktree under
   `~/.proofkin-worktrees/<profile>` (in the profile's [work folder](docs/work-folder.md) when it
@@ -6458,6 +6584,8 @@ review @alice:app verify=test Check the change:
   **Signed (earlier result)** if signed. A step that only reviewed another step's work (it applied it with
   `apply=` and made none of its own) can't change that work: the step whose work it applied
   is done again with the note instead, then the reviewing step runs again on the new work.
+  A [fan-in](#fan-in-steps) isn't one: it joins the work of several steps, so it is done
+  again itself.
   Meanwhile the sign-off shows **Waiting** and says, for example, **asks you again once
   fix is redone (round 1 of 3)**. When it asks again it shows **Waiting for you**, with the
   new results and your note in the approval request. A sign-off allows 2 rounds of changes
@@ -11168,7 +11296,8 @@ checks, squads with the built-in `#any`, and each peer's [capacity](#capacity)),
 expected to have room), `delegate` (a task on a peer, in a folder it shares), `get_task` (waits for
 the result, up to `wait_seconds`), `cancel_task`, `check_plan`, `draft_plan` (the
 profile's model writes a plan from a goal, an issue or an Azure Boards work item, or a plan
-and a note, and answers it with its problems; it runs nothing: see [Drafting a plan with a
+and a note, and answers it with its problems and the questions it leaves open; it runs
+nothing: see [Drafting a plan with a
 model](#drafting-a-plan-with-a-model)), `run_plan` (an evidence
 plan), `get_run` (its evidence report) and `import_spec` ([Spec Kit and
 OpenSpec](#spec-kit-and-openspec)). For the [agent factory](#the-agent-factory):
@@ -11784,11 +11913,13 @@ kept plans change.
     the call answers at once with the draft's id, and the lead tells you it is drafting and
     ends its turn. Until the draft ends, the session shows "Drafting a plan for #2324
     (started 18:48)", and you may write to the lead meanwhile. The end wakes the lead at
-    once (see [Follow-through](#follow-through)), with the plan and the problems its check
-    found (**Plan drafted**) or with why it wasn't drafted (**Plan not drafted**). The lead
-    then asks you to run the plan (`run_plan`, a card you approve) or drafts it again with a
-    note, as you asked. A session drafts at most 3 plans at once, one at a time for an
-    issue (see [Plans a lead drafts](docs/develop-sessions.md#plans-a-lead-drafts)).
+    once (see [Follow-through](#follow-through)), with the plan, the problems its check
+    found and the questions the draft leaves open for you (**Plan drafted**, see
+    [questions](#draft-questions)) or with why it wasn't drafted (**Plan not drafted**).
+    The lead then asks you its questions, or to run the plan (`run_plan`, a card you
+    approve), or drafts it again with a note, as you asked (with your answers, if it asked).
+    A session drafts at most 3 plans at once, one at a time for an issue (see
+    [Plans a lead drafts](docs/develop-sessions.md#plans-a-lead-drafts)).
   - `file_issue`: files an issue (`title`, `body`, `kind` bug, feature or task, `parent`,
     `labels`) in the tracker this agent links: with the kind's label and issue type, as a
     sub-issue of the parent and in Ready on the board.
@@ -11911,9 +12042,9 @@ comes through the agent's own event flow:
 - an issue closed (as the tracker's settling and sync see it);
 - a release it asked for was published or wasn't (**Release published**, **Release not
   published**);
-- a plan it asked to draft was drafted, with the plan and its check's problems, or wasn't,
-  with why (**Plan drafted**, **Plan not drafted**: see `draft_plan` in
-  [How a lead works](#how-a-lead-works)).
+- a plan it asked to draft was drafted, with the plan, its check's problems and the questions
+  it leaves open, or wasn't, with why (**Plan drafted**, **Plan not drafted**: see `draft_plan`
+  in [How a lead works](#how-a-lead-works)).
 
 Each is told once. Events are gathered for 2 minutes after the first, then wake the lead
 for a turn of its own, with all of them as its message (as external content, never as

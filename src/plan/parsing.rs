@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::checking::free_id;
 use super::priority::parse_line as parse_priority;
 use super::pull_requests::{chain_ends, pr_sources, previous_prs, same_pr_folder};
 use super::{
@@ -495,9 +496,9 @@ impl Plan {
                     step.id
                 );
             }
-            if let Some(apply) = &step.apply
-                && !step.is_workiq()
-                && !step.after.contains(apply)
+            // Each step whose work it applies runs before it (#2309: several, for a fan-in).
+            if !step.is_workiq()
+                && let Some(apply) = step.apply.iter().find(|a| !step.after.contains(a))
             {
                 bail!(
                     "step '{}' applies the work of '{apply}', so it must run after it (after {apply})",
@@ -511,7 +512,7 @@ impl Plan {
                 );
             }
             if step.approve
-                && (!step.checks.is_empty() || step.apply.is_some() || step.share.is_some())
+                && (!step.checks.is_empty() || !step.apply.is_empty() || step.share.is_some())
             {
                 bail!(
                     "approval step '{}' can't have checks, a folder or a patch",
@@ -539,7 +540,7 @@ impl Plan {
             if step.team.is_some()
                 && (!step.checks.is_empty()
                     || step.attempts.is_some()
-                    || step.apply.is_some()
+                    || !step.apply.is_empty()
                     || !step.mcp.is_empty()
                     || step.agent.is_some())
             {
@@ -598,13 +599,14 @@ impl Plan {
                 .collect();
             let ends = chain_ends(self, &here);
             if ends.len() > 1 {
+                // A fan-in joins them: one step that applies the work of each (#2309).
+                let ids: Vec<&str> = ends.iter().map(|s| s.id.as_str()).collect();
+                let join = free_id(self, "join");
                 bail!(
-                    "pull request step '{}' comes after steps {} that work in {place} on separate branches: a step builds on another's work only with apply=; or open a pull request for each",
-                    step.id,
-                    ends.iter()
-                        .map(|s| s.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" and ")
+                    "pull request step '{pr}' comes after steps {and} that work in {place} on separate branches: a step builds on others' work only with apply=, so join theirs in one step and open the pull request after it, e.g. {join} after {list} {place} apply={list} Join the work of {and}, with {pr} after {join}; or open a pull request for each",
+                    pr = step.id,
+                    list = ids.join(","),
+                    and = ids.join(" and "),
                 );
             }
             let before = ancestors(self, &step.id);
@@ -842,8 +844,13 @@ request opens. `changed` needs full access.
 - `attempts=N` (1 to 5): the model tries again after failed checks or if it leaves no work \
 that a later `apply=` or pull request step needs; needs `verify=`.
 - `claims=ID,ID` (or `claim=ID`): the claims the step's checks prove.
-- `apply=step`: it starts from the work (the commit) of an earlier step, which it must run \
-after.
+- `apply=a,b`: it starts from the work (the commit) of earlier steps, and runs after each of \
+them (`after a,b`). With one step, it starts from that step's work. With several (a fan-in), it \
+starts from the first's work and merges the others' onto it in the order given: work they \
+share from an earlier step is merged once, and a conflict is left in its folder for its model \
+to resolve. A fan-in runs only on a peer whose release merges the work of each step it applies \
+(the plan check names one that doesn't). A pull request step after a fan-in opens one pull \
+request with all the work it joins.
 - `base=RUN:STEP`: it starts from the work step STEP of an earlier evidence run RUN made; \
 not with `apply=`, and it needs a folder.
 - `model=name` and `effort=minimal|low|medium|high|xhigh|max`: the model and reasoning \
@@ -958,7 +965,7 @@ pub fn timeout_text(secs: u64) -> String {
 }
 
 /// Whether `word` sets a step option.
-pub(super) fn is_option(word: &str) -> bool {
+pub(crate) fn is_option(word: &str) -> bool {
     word.split_once('=')
         .is_some_and(|(key, value)| !value.is_empty() && STEP_OPTIONS.contains(&key))
 }
@@ -1008,7 +1015,7 @@ fn add(list: &mut Vec<String>, value: &str) {
 /// The lines after the step line `lines[at]` that are indented more than it, with their
 /// common indentation removed and blank lines between them kept, and the index of the
 /// first line after them. A blank line followed by a line not indented more ends the step.
-pub(super) fn continuation_after(lines: &[&str], at: usize) -> (String, usize) {
+pub(crate) fn continuation_after(lines: &[&str], at: usize) -> (String, usize) {
     let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
     let base = indent(lines[at]);
     let mut end = at + 1;
@@ -1043,6 +1050,29 @@ pub(super) fn continuation_after(lines: &[&str], at: usize) -> (String, usize) {
         .collect::<Vec<_>>()
         .join("\n");
     (text, last + 1)
+}
+
+/// Where the task text of step line `line` starts, as a byte offset into it: after its name,
+/// `after`, kind, who runs it and the options [`parse_step`] reads before what to do. None when
+/// the parser doesn't take the line as a step, or its task text is all on the lines under it.
+pub(crate) fn step_text_at(line: &str) -> Option<usize> {
+    // Lines under it, so a step whose text is all there parses: its first line then has none.
+    let step = parse_step(line, "x").ok()?;
+    let first = step.prompt.strip_suffix("\nx")?;
+    let words = first.split_whitespace().count();
+    let starts: Vec<usize> = line
+        .char_indices()
+        .filter(|&(i, c)| {
+            !c.is_whitespace()
+                && line[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let at = starts.len().checked_sub(words)?;
+    (words > 0).then(|| starts[at])
 }
 
 fn parse_step(line: &str, continuation: &str) -> Result<Step> {
@@ -1186,7 +1216,8 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     }
     let mut provider = Provider::Copilot;
     let mut using = false;
-    let (mut checks, mut attempts, mut claims, mut apply) = (Vec::new(), None, Vec::new(), None);
+    let (mut checks, mut attempts, mut claims) = (Vec::new(), None, Vec::new());
+    let mut apply: Vec<String> = Vec::new();
     let (mut context, mut save, mut skills, mut mcp) = (Vec::new(), None, Vec::new(), Vec::new());
     let mut agent = None;
     let mut workiq = Vec::new();
@@ -1306,7 +1337,9 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         attempts = Some(n);
                     }
                     "claims" | "claim" => add(&mut claims, value),
-                    "apply" => apply = Some(value.to_owned()).filter(|v| !v.is_empty()),
+                    // The steps whose work it starts from, in order: the first's, then the
+                    // others' merged onto it (#2309).
+                    "apply" => add(&mut apply, value),
                     // `max` and `default` name the step's context window; the rest are topics.
                     "context" => {
                         for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
@@ -1478,7 +1511,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     if prompt.is_empty()
         && !pr
         && availability.is_none()
-        && !(target == Target::Workiq && apply.is_some())
+        && !(target == Target::Workiq && !apply.is_empty())
     {
         bail!("missing the task prompt: what to do comes last, after who runs it and the options");
     }
@@ -1488,7 +1521,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             ("verify=", !checks.is_empty()),
             ("attempts=", attempts.is_some()),
             ("claims=", !claims.is_empty()),
-            ("apply=", apply.is_some()),
+            ("apply=", !apply.is_empty()),
             ("context=", !context.is_empty() || context_window.is_some()),
             ("save=", save.is_some()),
             ("skill=", !skills.is_empty()),
@@ -1546,7 +1579,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                 }
             );
         }
-        if apply.is_some() {
+        if !apply.is_empty() {
             bail!(
                 "step '{id}' starts from one earlier work: base= (another run's) or apply= (this run's), not both"
             );
@@ -1995,7 +2028,7 @@ mod tests {
         assert_eq!(impl_.attempts, Some(3));
         assert_eq!(impl_.claims, ["C-1"]);
         assert_eq!(impl_.prompt, "Fix the parser");
-        assert_eq!(plan.steps[1].apply.as_deref(), Some("impl"));
+        assert_eq!(plan.steps[1].apply, ["impl"]);
         let signoff = &plan.steps[2];
         assert!(signoff.approve && !impl_.approve);
         assert_eq!(signoff.target, Target::Peer("alice".into()));
@@ -2557,6 +2590,130 @@ ok approve @me Approve it",
             error.contains("'repeat' comes after no step that works in @bob:app"),
             "{error}"
         );
+    }
+
+    /// Issue #2309: `apply=a,b` names several earlier steps whose work a step starts from (a
+    /// fan-in), in the order given; one `apply=` names one, as before. `apply=` is still given
+    /// once, base= still doesn't go with it, and a `@workiq` step makes one step's changes.
+    #[test]
+    fn apply_names_several_steps_in_order_and_one_as_before() {
+        let plan = Plan::parse(
+            "core @w1:app Write the core\n\
+             tests @w1:app Write the tests\n\
+             docs @w1:app Write the docs\n\
+             join after docs,core,tests @w1:app apply=tests,core,docs,core Join them\n\
+             review after join @w1:app apply=join Review it",
+        )
+        .unwrap();
+        assert_eq!(plan.steps[3].apply, ["tests", "core", "docs"]);
+        assert!(plan.steps[3].fans_in());
+        assert_eq!(plan.steps[4].apply, ["join"]);
+        assert!(!plan.steps[4].fans_in());
+        assert!(plan.steps[0].apply.is_empty());
+        let fails = |text: &str, expected: &str| {
+            let err = Plan::parse(text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text:?}: {err}");
+        };
+        fails(
+            "a @x:app do\nb @x:app do\nc after a,b @x:app apply=a apply=b Join",
+            "apply= is given twice; a step has one",
+        );
+        fails(
+            "a @x:app do\nb @x:app do\nc after a,b @x:app apply=a,b base=r1:x Join",
+            "step 'c' starts from one earlier work: base= (another run's) or apply= (this run's), not both",
+        );
+        fails(
+            "draft @worker:app Draft\nok after draft approve @me Fine?\n\
+             send after ok @workiq apply=draft,ok",
+            "@workiq step 'send' makes the Microsoft 365 changes one step proposed: apply= names that step, not draft,ok",
+        );
+    }
+
+    /// Issue #2309: a step runs after each step whose work it applies, as it runs after the one
+    /// step it applies: the plan check refuses one that doesn't, naming the step it misses.
+    #[test]
+    fn a_step_that_doesnt_run_after_each_step_it_applies_is_refused() {
+        let err = |text: &str| Plan::parse(text).unwrap_err().to_string();
+        assert!(
+            err("a @x do\nb @x do\nc after a @x apply=a,b Join")
+                .contains("step 'c' applies the work of 'b', so it must run after it (after b)")
+        );
+        assert!(
+            err("a @x do\nb @x do\nc after b @x apply=a,b Join")
+                .contains("step 'c' applies the work of 'a', so it must run after it (after a)")
+        );
+        // Through another step isn't after it.
+        assert!(
+            err("a @x do\nb after a @x do\nc after b @x apply=a,b Join")
+                .contains("step 'c' applies the work of 'a', so it must run after it (after a)")
+        );
+        assert!(err("a @x do\nb @x apply=a check").contains("must run after it (after a)"));
+        Plan::parse("a @x do\nb @x do\nc after a,b @x apply=a,b Join").unwrap();
+    }
+
+    /// Issue #2309: when a pull request step's work in its folder is on separate branches, the
+    /// plan check suggests a step that joins it, applying the work of each, with the pull
+    /// request step after it (named so no step has its name); a fan-in that joins them, and a
+    /// step that builds on the fan-in, make one branch, and then there is nothing to suggest.
+    #[test]
+    fn the_plan_check_suggests_a_fan_in_for_work_on_separate_branches_but_not_after_one() {
+        let err = Plan::parse(
+            "core @bob:app Write the core\n\
+             docs @bob:app Write the docs\n\
+             ship after core,docs pr @bob:app",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "pull request step 'ship' comes after steps core and docs that work in @bob:app on \
+                 separate branches: a step builds on others' work only with apply=, so join \
+                 theirs in one step and open the pull request after it, e.g. join after \
+                 core,docs @bob:app apply=core,docs Join the work of core and docs, with ship \
+                 after join; or open a pull request for each"
+            ),
+            "{err}"
+        );
+        let err = Plan::parse(
+            "join @bob:web Other work\n\
+             core #devs:app Write the core\n\
+             docs #devs:app Write the docs\n\
+             ship after core,docs pr #devs:app",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "e.g. join-2 after core,docs #devs:app apply=core,docs Join the work of core and \
+                 docs, with ship after join-2;"
+            ),
+            "{err}"
+        );
+        for (text, branch) in [
+            (
+                "core @bob:app Write the core\n\
+                 docs @bob:app Write the docs\n\
+                 join after core,docs @bob:app apply=core,docs Join them\n\
+                 ship after join pr @bob:app",
+                "join",
+            ),
+            (
+                "core #devs:app Write the core\n\
+                 docs #devs:app Write the docs\n\
+                 join after core,docs #devs:app apply=core,docs Join them\n\
+                 review after join #devs:app apply=join Review it\n\
+                 ship after review pr #devs:app",
+                "review",
+            ),
+        ] {
+            let plan = Plan::parse(text).unwrap();
+            let ship = plan.steps.iter().find(|s| s.pr).unwrap();
+            let sources: Vec<&str> = crate::plan::pr_branch_sources(&plan, ship)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect();
+            assert_eq!(sources, [branch], "{text}");
+        }
     }
 
     #[test]

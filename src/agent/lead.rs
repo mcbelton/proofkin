@@ -259,6 +259,7 @@ pub(super) fn check(task: &LlmTask) -> Result<()> {
         || !task.checks.is_empty()
         || !task.mcp.is_empty()
         || task.patch.is_some()
+        || task.fan_in.is_some()
         || task.for_pull_request
         || task.attempts.is_some_and(|n| n > 1)
     {

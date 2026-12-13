@@ -297,10 +297,10 @@ fn started(draft: &Drafting) -> String {
 }
 
 /// What the lead is told of the plan drafted for `draft`: what its check (Run plan's) found,
-/// then the plan whole. Problems that don't fit beside the plan in
-/// [`develop::MAX_DRAFTED_CHARS`] are left out, saying how many; a plan longer than
-/// [`develop::MAX_DRAFTED_PLAN_CHARS`] isn't given at all, since a plan cut short could still
-/// run as a shorter one.
+/// the questions it leaves open for the owner (#2277), then the plan whole. Problems that don't
+/// fit beside the questions and the plan in [`develop::MAX_DRAFTED_CHARS`] are left out, saying
+/// how many; a plan longer than [`develop::MAX_DRAFTED_PLAN_CHARS`] isn't given at all, since a
+/// plan cut short could still run as a shorter one.
 fn drafted_text(draft: &Drafting, drafted: &Drafted) -> String {
     // Room for the line saying how many problems were left out.
     const LEFT_OUT_CHARS: usize = 200;
@@ -335,6 +335,7 @@ fn drafted_text(draft: &Drafting, drafted: &Drafted) -> String {
     if drafted.untracked {
         tail.push_str(&format!("\n{}", crate::plan_draft::UNTRACKED_NOTICE));
     }
+    tail.push_str(&redacted(&asked_text(&drafted.questions)));
     let plan = redacted(drafted.plan.trim());
     let plan_chars = plan.chars().count();
     if plan_chars > develop::MAX_DRAFTED_PLAN_CHARS {
@@ -374,6 +375,29 @@ fn drafted_text(draft: &Drafting, drafted: &Drafted) -> String {
         text.push_str(&line);
     }
     text.push_str(&tail);
+    text
+}
+
+/// What the lead is told of `questions`, those a draft leaves open for the owner (#2277): what
+/// none of the goal, the issue and the owner's decisions settles, to ask the owner, then to
+/// draft the plan again with their answers. Nothing when it leaves none.
+fn asked_text(questions: &[String]) -> String {
+    if questions.is_empty() {
+        return String::new();
+    }
+    let mut text = format!(
+        "\n\nIt leaves {} open for the owner, which none of the goal, the issue and the owner's \
+         decisions settles: ask the owner, then draft the plan again with it and a note that \
+         gives their answers.",
+        if questions.len() == 1 {
+            "this question"
+        } else {
+            "these questions"
+        }
+    );
+    for question in questions {
+        text.push_str(&format!("\n- {question}"));
+    }
     text
 }
 
@@ -456,6 +480,7 @@ mod tests {
             goal_chars: 0,
             images: Vec::new(),
             offers: Vec::new(),
+            questions: Vec::new(),
         }
     }
 
@@ -630,6 +655,83 @@ mod tests {
         assert_eq!(approval["tool"], "run_plan", "{approval}");
         assert_eq!(approval["arguments"]["plan"], plan);
         f.agent.shutdown().await;
+    }
+
+    /// Issue #2277 with #2326: a draft that leaves questions open for the owner wakes the lead
+    /// with them, after what its check found and before the plan, as external content: to ask
+    /// the owner, then to draft the plan again with their answers. The most questions a draft
+    /// returns, each as long as one may be, beside the longest plan the lead is given, leave
+    /// that plan whole.
+    #[tokio::test]
+    async fn a_drafts_questions_wake_the_lead_before_its_plan_to_ask_the_owner() {
+        let f = fixture(false).await;
+        let (_drafter, end) = fake_drafter(&f);
+        f.sign_in(copilot);
+        let id = f.session().await;
+        f.script(vec![vec![("draft_plan", json!({ "issue": 2324 }))], vec![]]);
+        let _ = f.ask(&id, "Plan #2324").await.unwrap();
+        f.messages(&id, 2).await;
+        let plan = "ok approve @me Approve the release";
+        let questions = [
+            "Which peer should write the docs: w2 or w3?",
+            "Should the export include archived orders?",
+        ];
+        let asking = Drafted {
+            questions: questions.map(str::to_owned).to_vec(),
+            ..drafted(plan, Vec::new())
+        };
+        end.send(Ok(asking)).unwrap();
+        let session = f.messages(&id, 4).await;
+        let woke = &session["messages"][2];
+        assert_eq!(woke["events"][0]["kind"], "plan_drafted", "{woke}");
+        let told = format!(
+            "Its check found no problems.\n\nIt leaves these questions open for the owner, which \
+             none of the goal, the issue and the owner's decisions settles: ask the owner, then \
+             draft the plan again with it and a note that gives their answers.\n- {}\n- {}\n\n\
+             The plan:\n{plan}",
+            questions[0], questions[1]
+        );
+        let text = woke["text"].as_str().unwrap();
+        assert!(text.ends_with(&told), "{text}");
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(prompt.contains(&told), "{prompt}");
+        f.agent.shutdown().await;
+
+        let longest: String = steps("part", 1_400)
+            .chars()
+            .take(develop::MAX_DRAFTED_PLAN_CHARS)
+            .collect();
+        let longest = longest.trim();
+        let most: Vec<String> = (0..crate::plan_draft::MAX_QUESTIONS)
+            .map(|n| format!("{n}{}", "?".repeat(crate::plan_draft::MAX_QUESTION - 1)))
+            .collect();
+        let draft = Drafting {
+            id: develop::new_id(),
+            issue: Some("#2324".to_owned()),
+            started_ms: now(),
+        };
+        let problem = Problem {
+            step: None,
+            claim: None,
+            code: None,
+            error: false,
+            info: false,
+            message: "nothing checks the release".to_owned(),
+            fixes: Vec::new(),
+        };
+        let text = drafted_text(
+            &draft,
+            &Drafted {
+                untracked: true,
+                questions: most.clone(),
+                ..drafted(longest, vec![problem])
+            },
+        );
+        assert!(text.chars().count() <= develop::MAX_DRAFTED_CHARS);
+        assert!(text.ends_with(&format!("\n\nThe plan:\n{longest}")));
+        for question in &most {
+            assert!(text.contains(&format!("\n- {question}\n")), "{question}");
+        }
     }
 
     /// DRAFT-3 (#2326): a draft that fails wakes the lead at once with why, secrets redacted,

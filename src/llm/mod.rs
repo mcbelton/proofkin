@@ -168,6 +168,12 @@ pub struct LlmTask {
     /// run the model on it, so placement doesn't send them one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept_work: bool,
+    /// For a step that applies the work of several earlier steps (`apply=a,b`, #2309): the
+    /// others' work, which the worker merges onto [`LlmTask::patch`], the first's, in order,
+    /// leaving their conflicts for the model. Workers before [`FAN_IN_SINCE`] ignore it, so
+    /// placement doesn't send them such a step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_in: Option<FanIn>,
     /// Names of the folder's owner-defined MCP servers the model may use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
@@ -258,6 +264,34 @@ pub struct LlmTask {
 /// ([`LlmTask::kept_work`]).
 pub const KEPT_WORK_SINCE: &str = "0.56.14";
 
+/// The first release whose workers merge the work of the other steps a fan-in applies onto the
+/// first's ([`LlmTask::fan_in`]): the release after 0.56.16, which shipped without it.
+pub const FAN_IN_SINCE: &str = "0.56.17";
+
+/// What a step that applies the work of several earlier steps (`apply=a,b`, #2309) merges onto
+/// the first one's work, [`LlmTask::patch`]: each other step's, in the order the step names
+/// them (see [`crate::worktree::Worktree::merge_work`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanIn {
+    /// The step whose work [`LlmTask::patch`] is: the one it starts from.
+    pub first: String,
+    /// The other steps' work, merged onto it in this order.
+    pub merges: Vec<StepWork>,
+}
+
+/// The work of one of the steps a [`FanIn`] merges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepWork {
+    pub step: String,
+    /// Its commit, as a patch from the commit it was made on.
+    pub patch: String,
+    /// The earlier work in `patch` the worktree has already, from the work merged before it
+    /// (an earlier step's both build on), as a patch from the same commit: only what `patch`
+    /// adds to it is merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<String>,
+}
+
 /// Where checks run on demand run: the folder's default branch, or a branch (a pull
 /// request's) the worker fetches.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -333,6 +367,7 @@ impl LlmTask {
             left_to_ci: Vec::new(),
             patch: None,
             kept_work: false,
+            fan_in: None,
             mcp: Vec::new(),
             team: None,
             title: None,
