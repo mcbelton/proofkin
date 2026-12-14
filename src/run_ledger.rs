@@ -722,7 +722,8 @@ pub struct Execution {
 }
 
 impl Execution {
-    fn all_attempts(&self) -> impl Iterator<Item = &Attempt> {
+    /// Its attempts, its rounds' included.
+    pub(crate) fn all_attempts(&self) -> impl Iterator<Item = &Attempt> {
         self.attempts
             .iter()
             .chain(self.rounds.iter().flat_map(|round| &round.attempts))

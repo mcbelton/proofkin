@@ -2,11 +2,14 @@
 // resumes show inside its card as its children (a second resume under the first), the outer
 // card sums up the family's newest run, a failed step an earlier run left shows resumed, and
 // only the newest run offers Resume…: an earlier one links to the run that resumed it ("Resumed
-// in plan N"). A stopped run the boss will resume by itself says when, with Resume now. What
-// the page reads comes from GET /api/state and /api/runs (`run_links`, `auto_resumes`): nothing
-// is inferred. The pure helpers at the top are tested in node (tests/plan_family.test.cjs); the
+// in plan N"). A stopped run the boss will resume by itself says when, with Resume now. A plan
+// that builds on a run's work (base=RUN:STEP, or Build on it…) is linked both ways: the run's
+// card says "Continued in plan N", the plan's "Builds on plan M's run" (#2534). What
+// the page reads comes from GET /api/state and /api/runs (`run_links`, `auto_resumes`, each
+// step's `shape.base`): nothing is inferred. The pure helpers at the top are tested in node
+// (tests/plan_family.test.cjs, tests/plan_builds_on.test.cjs); the
 // rest uses app.js and resume.js helpers (el, api, toast, stamp, state, renderTasks, openRun,
-// resumeButton) when it runs.
+// resumeButton, confirmDialog) when it runs.
 "use strict";
 
 const planFamilyGoing = (s) => s.status === "running" || s.status === "waiting";
@@ -56,7 +59,74 @@ function planFamilies(tasks, links = []) {
   }
   for (const p of plans.values()) if (p.parent != null) plans.get(p.parent).children.push(p.id);
   for (const p of plans.values()) p.children.sort((a, b) => a - b);
+  planFamilyBuilds(plans, byRun);
   return plans;
+}
+
+/** The evidence run whose work step `s` starts from (`base=RUN:STEP`, as Build on it…
+ * writes it), or null. */
+function planBaseRun(s) {
+  const base = s.shape?.base;
+  const at = typeof base === "string" ? base.indexOf(":") : -1;
+  return at > 0 ? base.slice(0, at) : null;
+}
+
+/** Links each plan in `plans` with the runs whose work it builds on (`buildsOn`: { run, plan },
+ * `plan` the listed plan that ran it, else null) and each plan with those that build on its
+ * run (`continuedIn`, plan ids). A resume of a plan that builds on the same run goes on from
+ * that plan: only the first is named, and a plan never continues its own family (#2534). */
+function planFamilyBuilds(plans, byRun) {
+  const runs = new Map([...plans.values()].map((p) => [p.id, new Set(p.steps.map(planBaseRun).filter(Boolean))]));
+  for (const p of plans.values()) {
+    const parentRuns = p.parent != null ? runs.get(p.parent) : new Set();
+    p.buildsOn = [...runs.get(p.id)].filter((run) => !parentRuns.has(run)).map((run) => {
+      const plan = byRun.get(run);
+      return { run, plan: plan != null && plans.get(plan).root !== p.root ? plan : null };
+    });
+    p.continuedIn = [];
+  }
+  for (const p of plans.values()) {
+    for (const b of p.buildsOn) if (b.plan != null) plans.get(b.plan).continuedIn.push(p.id);
+  }
+  for (const p of plans.values()) p.continuedIn.sort((a, b) => a - b);
+}
+
+/** Where plan `p`'s run goes on in plans that build on its work, on its title line:
+ * { plan, run: null, text, going }, text "Continued in plan 91 · running" (its family's newest
+ * run: running, done or stopped). */
+function planFamilyContinued(p, plans) {
+  return (p.continuedIn ?? []).map((id) => {
+    const newest = planFamilyNewest(plans, plans.get(id).root);
+    const going = newest.steps.some(planFamilyGoing);
+    const word = going ? "running" : newest.steps.every((s) => s.status === "done") ? "done" : "stopped";
+    return { plan: id, run: null, text: `Continued in plan ${id} · ${word}`, going };
+  });
+}
+
+/** What plan `p`'s card says of the runs whose work it builds on: "Builds on plan 70's run"
+ * (a link to its card), or "Builds on run R" when that plan isn't listed (to the run). */
+function planFamilyBuildsOn(p) {
+  return (p.buildsOn ?? []).map((b) => (b.plan != null
+    ? { plan: b.plan, run: null, text: `Builds on plan ${b.plan}'s run` }
+    : { plan: null, run: b.run, text: `Builds on run ${b.run}` }));
+}
+
+/** A plan still going (running or waiting) in `tasks` that builds on run `runId`'s work, or
+ * null: resuming the run, or trying its step again, would do that work a second time. */
+function planContinuedBy(tasks, runId) {
+  if (!runId) return null;
+  const going = new Set(tasks.filter((t) => t.plan != null && planFamilyGoing(t)).map((t) => t.plan));
+  return tasks.find((t) => going.has(t.plan) && planBaseRun(t) === runId)?.plan ?? null;
+}
+
+/** Asks before resuming run `runId` while plan `plan` builds on its work (see planContinuedBy):
+ * true to go on. */
+function planContinuedConfirm(plan, runId) {
+  return confirmDialog({
+    title: `Plan ${plan} already builds on this run's work`,
+    body: `Plan ${plan} is running from run ${runId}'s work. Resuming this run does that work again in another run.`,
+    confirm: "Resume anyway",
+  });
 }
 
 /** The plans of the family `root` starts, by id, oldest first. */
@@ -173,13 +243,21 @@ function planResumedLink(r) {
 
 /** Plan `p`'s Resume… controls (`plans`, its family; `offer`, what resumeOffer says of it),
  * as planFamilyResume says with the pending automatic resumes and the owner's setting:
- * `actions` for its title line, and `line`, what it says of resuming below it, or null. */
+ * `actions` for its title line, with where its run goes on in plans that build on its work
+ * ("Continued in plan N · running"); `line`, what it says of resuming below it, or null; and
+ * `basis`, the line naming the runs whose work it builds on, or null (#2534). Resume… asks
+ * first while a plan that builds on the run's work goes on. */
 function planResumeParts(p, plans, offer) {
   const st = planFamilyResume(p, plans, offer, state.autoResumes ?? [], autoResumeEnabled);
   const [planId, runId] = [p.id, offer.runId];
   const actions = [];
   if (st.resumedIn) actions.push(planResumedLink(st.resumedIn));
-  else if (st.offer) actions.push(resumeButton(runId));
+  else if (st.offer) actions.push(resumeButton(runId, null, planContinuedBy(state.tasks ?? [], runId)));
+  actions.push(...planFamilyContinued(p, plans).map(planResumedLink));
+  const builds = planFamilyBuildsOn(p);
+  const basis = builds.length
+    ? el("p", { class: "task-meta plan-builds-on" }, ...builds.flatMap((b, i) => [i ? " · " : null, planResumedLink(b)]))
+    : null;
   let line = null;
   if (st.pending) {
     const busy = planResumeNowBusy.has(runId);
@@ -198,5 +276,5 @@ function planResumeParts(p, plans, offer) {
       text: "Automatic resumes are turned off (see Plans): Resume… is how this run goes on.",
     });
   }
-  return { actions, line };
+  return { actions, line, basis };
 }

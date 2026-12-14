@@ -293,6 +293,28 @@ impl FakeExecutor {
             std::fs::write(ctx.workspace.join("started.txt"), "started\n")?;
             anyhow::bail!("Copilot task failed: timed out after 1200s");
         }
+        // "past-limit": its run stops at its provider's time limit (Copilot's hour) after
+        // changing files, unless it was told its last run stopped: then it finishes.
+        // "past-limit-always" stops there every time, and "provider-fails" fails another way
+        // after changing files (#2490).
+        let past_limit = task.prompt.ends_with("past-limit");
+        if past_limit || task.prompt.ends_with("past-limit-always") {
+            if past_limit && task.prompt.contains("stopped before you finished") {
+                std::fs::write(ctx.workspace.join("finished.txt"), "finished\n")?;
+                return Ok("finished it past the limit".into());
+            }
+            std::fs::write(ctx.workspace.join("started.txt"), "started\n")?;
+            let timeout = proofkin::llm::ModelTimeout("timed out after 3600s".into());
+            return Err(anyhow::Error::new(timeout).context("Copilot task failed"));
+        }
+        if task.prompt.ends_with("provider-fails") {
+            std::fs::write(ctx.workspace.join("started.txt"), "started\n")?;
+            anyhow::bail!("Copilot task failed: the provider's service is unavailable");
+        }
+        if task.prompt.ends_with("times-out-idle") {
+            let timeout = proofkin::llm::ModelTimeout("timed out after 3600s".into());
+            return Err(anyhow::Error::new(timeout).context("Copilot task failed"));
+        }
         // Done again for the changes a sign-off asked for: it says whether its earlier work
         // is there, and writes down what it was asked.
         if let Some((_, asked)) = task.prompt.split_once("## Changes asked for\n\n") {
@@ -6766,6 +6788,99 @@ async fn a_model_run_that_stops_is_a_failed_attempt_and_keeps_its_work() {
     assert_eq!(String::from_utf8_lossy(&shown.stdout), "started\n");
 }
 
+/// #2490: when its last attempt's model run stops at the provider's time limit after changing
+/// files, the task goes on once from where it stopped, and is done when its checks pass. A
+/// second time-out fails it, and a provider failure on the last attempt fails it at once.
+#[tokio::test]
+async fn a_last_attempt_that_times_out_at_work_goes_on_once_past_the_limit() {
+    let repo = git_repo();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let checks = parse_checks(&[format!("finished={}", exists_check("finished.txt"))]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let run = |what: &str| {
+        let task = LlmTask::new(Provider::Copilot, format!("Review the change {what}"))
+            .in_share("app")
+            .with_checks(vec!["finished".into()], None);
+        let mut seen = Vec::new();
+        let sent = boss.send_task(worker.id(), task, None).unwrap();
+        async move {
+            let done = sent.finish(|p| seen.push(p.text)).await.unwrap();
+            (done, seen)
+        }
+    };
+    const PAST: &str = "the model is working, going on past the 1 h limit (once)";
+    let timed_out = "Copilot task failed: timed out after 3600s";
+
+    // Its one attempt times out having changed files: it goes on once, and its check passes.
+    let (done, seen) = run("past-limit").await;
+    assert!(
+        done.ok
+            && done.output.starts_with(&format!(
+                "The model's run stopped before it finished: {timed_out}\n\n\
+                 Attempt 1 of 1, going on past the 1 h limit (once), after the model's run \
+                 stopped at its time limit while still at work\n\n\
+                 finished it past the limit"
+            )),
+        "{}",
+        done.output
+    );
+    assert!(done.stopped.is_none());
+    assert_eq!(seen.iter().filter(|t| *t == PAST).count(), 1, "{seen:?}");
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.attempts, 1);
+    assert!(evidence.checks_passed(), "{:?}", evidence.checks);
+    assert_eq!(evidence.git.unwrap().files, ["finished.txt", "started.txt"]);
+
+    // It times out again past the limit: the task fails, having gone on only once.
+    let (failed, seen) = run("past-limit-always").await;
+    assert!(!failed.ok, "{}", failed.output);
+    assert_eq!(
+        failed.stopped.as_deref(),
+        Some(format!("the model's run stopped: {timed_out}").as_str())
+    );
+    assert_eq!(seen.iter().filter(|t| *t == PAST).count(), 1, "{seen:?}");
+    assert_eq!(failed.evidence.as_ref().unwrap().attempts, 1);
+
+    // Its provider fails on the last attempt: the task fails at once.
+    let (failed, seen) = run("provider-fails").await;
+    assert!(!failed.ok, "{}", failed.output);
+    assert_eq!(
+        failed.stopped.as_deref(),
+        Some("the model's run stopped: Copilot task failed: the provider's service is unavailable")
+    );
+    assert!(
+        !seen.iter().any(|t| t.contains("past the 1 h limit")),
+        "{seen:?}"
+    );
+    assert!(
+        !failed.output.contains("past the 1 h limit"),
+        "{}",
+        failed.output
+    );
+
+    // It times out having changed nothing: the task fails at once.
+    let (failed, seen) = run("times-out-idle").await;
+    assert!(!failed.ok, "{}", failed.output);
+    assert_eq!(
+        failed.stopped.as_deref(),
+        Some(format!("the model's run stopped: {timed_out}").as_str())
+    );
+    assert!(
+        !seen.iter().any(|t| t.contains("past the 1 h limit")),
+        "{seen:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_machine_check_failure_stops_and_keeps_work_without_spending_an_attempt() {
     let repo = git_repo();
@@ -9579,6 +9694,173 @@ async fn a_sign_off_asks_for_changes_and_the_work_is_done_again_from_where_it_wa
         matches!(&states["ok"], StepState::Done { output, .. } if output == "Approved by boss: Good now"),
         "{:?}",
         states["ok"]
+    );
+}
+
+/// A shell command that succeeds unless `made` exists in the current folder and `needed`
+/// doesn't: it passes on the repository as it was, so it fails only because of the work.
+fn needs_once_made_check(made: &str, needed: &str) -> String {
+    if cfg!(windows) {
+        format!("if exist {made} type {needed}")
+    } else {
+        format!("test ! -f {made} || cat {needed}")
+    }
+}
+
+/// A worker sharing "app" with the check "test" (`needs_once_made_check("feature.txt",
+/// needed)`), and a boss connected to it with full access.
+async fn review_fix_nodes(
+    needed: &str,
+) -> (
+    tempfile::TempDir,
+    Agent,
+    Agent,
+    [UnboundedReceiver<Event>; 2],
+) {
+    let repo = git_repo();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let check = format!("test={}", needs_once_made_check("feature.txt", needed));
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::Full,
+            parse_checks(&[check]).unwrap(),
+            true,
+        )
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, we) = worker.start().await;
+    let (boss, be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    (repo, worker, boss, [we, be])
+}
+
+const REPORT_ONLY_PLAN: &str = "impl @worker:app create feature.txt\n\
+     review after impl @worker:app apply=impl verify=test Change nothing. Report each finding \
+     with its file and line.";
+
+/// Issue #2531: a review told to change nothing whose checks fail on the work it reviews
+/// sends that work back to the step that made it, with what it found and the failing check's
+/// output, then reviews the fixed work again, and the plan goes on.
+#[tokio::test]
+async fn a_review_that_changes_nothing_sends_work_its_checks_fail_on_back_and_reviews_the_fix() {
+    let (_repo, _worker, boss, _ends) = review_fix_nodes("changes.txt").await;
+    let plan = Plan::parse(REPORT_ONLY_PLAN).unwrap();
+    let said = Arc::new(Mutex::new(Vec::<String>::new()));
+    let states = {
+        let said = said.clone();
+        timeout(
+            wait(),
+            run_plan_with(
+                &boss,
+                &SquadStore::default(),
+                &plan,
+                &RunContext::default(),
+                move |id, state| {
+                    if let StepState::Running {
+                        progress: Some(p), ..
+                    } = state
+                    {
+                        said.lock().unwrap().push(format!("{id}: {}", p.text));
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    // impl was done again from its earlier work, told what the review found.
+    let StepState::Done {
+        output,
+        patch: Some(patch),
+        ..
+    } = &states["impl"]
+    else {
+        panic!("{:?}", states["impl"]);
+    };
+    assert!(
+        output.starts_with("changed it; its earlier work said \"made by the model\\n\""),
+        "{output}"
+    );
+    for told in [
+        "Step review on worker found these problems in your work",
+        "These checks failed on the work:",
+        "### Check `test`",
+    ] {
+        assert!(patch.contains(told), "{told}: {patch}");
+    }
+    // The review ran again on the fixed work, and its checks passed.
+    let StepState::Done {
+        evidence: Some(e), ..
+    } = &states["review"]
+    else {
+        panic!("{:?}", states["review"]);
+    };
+    assert!(e.checks_passed(), "{e:?}");
+    let said = said.lock().unwrap().clone();
+    for text in [
+        "review: test failed on the work it reviews (fix round 1 of 2); reviews again once impl \
+         is fixed",
+        "impl: done again with what step review on worker found in its work",
+    ] {
+        assert!(said.contains(&text.to_owned()), "{text}: {said:?}");
+    }
+}
+
+/// Issue #2531: a review that changes nothing sends the work back at most twice; when its
+/// checks still fail, it fails saying so, and the owner chooses by resuming the run.
+#[tokio::test]
+async fn a_review_that_changes_nothing_fails_once_its_fix_rounds_are_used() {
+    let (_repo, _worker, boss, _ends) = review_fix_nodes("never.txt").await;
+    let plan = Plan::parse(REPORT_ONLY_PLAN).unwrap();
+    let rounds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let states = {
+        let rounds = rounds.clone();
+        timeout(
+            wait(),
+            run_plan_with(
+                &boss,
+                &SquadStore::default(),
+                &plan,
+                &RunContext::default(),
+                move |id, state| {
+                    if let StepState::Running {
+                        progress: Some(p), ..
+                    } = state
+                        && id == "review"
+                        && p.text.contains("fix round")
+                    {
+                        rounds.lock().unwrap().push(p.text.clone());
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let rounds = rounds.lock().unwrap().clone();
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+    assert!(rounds[1].contains("(fix round 2 of 2)"), "{rounds:?}");
+    let StepState::Failed { error, .. } = &states["review"] else {
+        panic!("{:?}", states["review"]);
+    };
+    assert!(
+        error.contains(
+            "Its checks still fail after 2 rounds of fixes, the most a review that changes \
+             nothing sends the work back for. Resume the run to choose: send its findings back \
+             to be fixed once more, or run it again."
+        ),
+        "{error}"
+    );
+    assert!(
+        matches!(&states["impl"], StepState::Done { .. }),
+        "{:?}",
+        states["impl"]
     );
 }
 

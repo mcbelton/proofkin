@@ -519,6 +519,60 @@ mod tests {
         assert_eq!(restored.shape.apply, ["docs", "core"]);
     }
 
+    /// Issue #2534: a step that starts from an earlier run's work, typed as base= or written
+    /// by Build on it…, names that work on its card, so Tasks links the run's card and its
+    /// plan's, and keeps it saved.
+    #[test]
+    fn a_step_built_on_a_runs_work_names_that_work_on_its_card_and_keeps_it_saved() {
+        let typed = "next @worker:app base=20261213-183012-106f3:docs Fix the review";
+        // As planFromWork (ui/app/40-schedules.js) writes it.
+        let build_on_it = "next @worker:app base=run-7:impl What to do";
+        for (text, base) in [
+            (typed, "20261213-183012-106f3:docs"),
+            (build_on_it, "run-7:impl"),
+        ] {
+            let plan = Plan::parse(text).unwrap();
+            let mut card = step_view(1, 1, &plan.steps[0], None);
+            card.shape = StepShape::of(&plan.steps[0], None);
+            card.status = "running";
+            let view = serde_json::to_value(&card).unwrap();
+            assert_eq!(view["shape"]["base"], base, "{text}");
+            let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
+            let restored = serde_json::from_value::<StoredTask>(saved)
+                .unwrap()
+                .into_view();
+            assert_eq!(restored.shape.base.as_deref(), Some(base), "{text}");
+        }
+    }
+
+    /// A review told to change nothing that applies a step's work says so in its card's shape,
+    /// which Tasks reads to offer Fix with these findings (#2531), and keeps it saved.
+    #[test]
+    fn a_review_that_changes_nothing_says_so_on_its_card_and_keeps_it_saved() {
+        let plan = Plan::parse(
+            "impl @worker:app Make it\n\
+             review after impl @worker:app apply=impl verify=clippy Change nothing.\n\
+             fix after impl @worker:app apply=impl verify=clippy Fix what you find.",
+        )
+        .unwrap();
+        for (step, says) in [(0, false), (1, true), (2, false)] {
+            let mut card = step_view(1, 1, &plan.steps[step], None);
+            card.shape = StepShape::of(&plan.steps[step], None);
+            card.status = "failed";
+            let view = serde_json::to_value(&card).unwrap();
+            assert_eq!(
+                view["shape"].get("changes_nothing").is_some(),
+                says,
+                "{step}"
+            );
+            let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
+            let restored = serde_json::from_value::<StoredTask>(saved)
+                .unwrap()
+                .into_view();
+            assert_eq!(restored.shape.changes_nothing, says, "{step}");
+        }
+    }
+
     #[test]
     fn availability_step_cards_keep_the_controlled_peer_as_the_target() {
         let plan = Plan::parse("night offline @belton-devbox now").unwrap();

@@ -1,7 +1,8 @@
 // A step's timeout in the web UI, now that only the time its task runs counts (#1629): a
 // running step's card says how much of its timeout it has used, and the Resume… dialog says how
 // long a step its timeout cancelled ran and had waited, and offers it a new timeout beside the
-// one it ran with, which resuming asks for as {"how":"again","timeout":…}. app.js's taskNode
+// one it ran with, which resuming asks for as {"how":"again","timeout":…}. A cancelled or
+// failed step is offered one too (#2535). app.js's taskNode
 // and resume.js's dialog run on the small fake page of tests/fake-page.cjs, with the agent's
 // answers to POST /api/runs/ID/resume played by a fake fetch. tests/ui.rs runs this with node.
 "use strict";
@@ -123,10 +124,10 @@ const preview = {
 };
 const opener = sandbox.el("button", { type: "button", "aria-label": "Resume evidence run r1" });
 document.body.append(opener);
-const open = () => sandbox.openResumeDialog("r1", opener, { resume: preview });
-const fieldset = (step) => $("#resume-failed").querySelectorAll("fieldset")
-  .find((f) => f.querySelector("legend").textContent === `Step ${step} failed on w1`);
-const field = () => document.getElementById("resume-timeout-docs");
+const open = (resume = preview) => sandbox.openResumeDialog("r1", opener, { resume });
+const fieldset = (step, status = "failed") => $("#resume-failed").querySelectorAll("fieldset")
+  .find((f) => f.querySelector("legend").textContent === `Step ${step} ${status} on w1`);
+const field = (step = "docs") => document.getElementById(`resume-timeout-${step}`);
 const type = (input, value) => {
   input.value = value;
   return fire(input, "input");
@@ -144,32 +145,39 @@ async function resume(status = 200, body = { plan: 4, run: "r2", steps: {} }) {
 
 async function dialogCases() {
   await open();
-  // It says how long the step ran and had waited, and offers a new timeout under Run it again:
-  // labelled above, the timeout it ran with beside it, hinted below.
+  // It says how long the step ran and had waited, and offers a timeout under Run it again:
+  // labelled above, filled in with twice the timeout it ran with, which shows beside it,
+  // hinted below.
   assert.equal(fieldset("docs").querySelector(".resume-timed-out").textContent,
     "Its timeout=1h cancelled it: it ran 1 h and had waited 44 min.");
   const label = field().closest("label");
   assert.ok(fieldset("docs").querySelector(".team-sub").contains(label));
-  assert.equal(label.children[0].textContent, "New timeout (optional)");
+  assert.equal(label.children[0].textContent, "Timeout (optional)");
   assert.equal(field().type, "text");
+  assert.equal(field().value, "2h");
   assert.equal(field().nextElementSibling.textContent, "instead of 1h");
   const hint = document.getElementById(field().getAttribute("aria-describedby"));
   assert.equal(label.children.at(-1), hint);
   assert.equal(hint.className, "muted small");
   assert.equal(hint.textContent, "Written as in the plan, such as 90m, 2h or 1d (s, m, h or d; at most 7d). "
     + "Only the time it runs counts. Leave it empty to keep 1h.");
-  // Another failure, even of a step with a timeout, is offered none.
-  assert.equal(document.getElementById("resume-timeout-review"), null);
-  assert.doesNotMatch(fieldset("review").textContent, /timeout/i);
+  // Another failure is offered one too (#2535), filled in with the timeout it ran with.
+  assert.equal(field("review").value, "30m");
+  assert.equal(field("review").nextElementSibling, null, "nothing beside the timeout it ran with");
 
-  // Without a new timeout, it asks as before.
-  assert.deepEqual(await resume(), { steps: {} });
-  assert.ok(!$("#resume-dialog").open);
-
-  // With one, the step runs again with it; elsewhere too.
-  await open();
-  await type(field(), "2h");
+  // As filled in, the step its timeout cancelled runs again with twice its timeout, and the
+  // other with the one it had, so it isn't named.
   assert.deepEqual(await resume(), { steps: { docs: { how: "again", timeout: "2h" } } });
+  assert.ok(!$("#resume-dialog").open);
+  // Emptied, it keeps the timeout it ran with.
+  await open();
+  await type(field(), "");
+  assert.deepEqual(await resume(), { steps: {} });
+
+  // With another, the step runs again with it; elsewhere too.
+  await open();
+  await type(field(), "3h");
+  assert.deepEqual(await resume(), { steps: { docs: { how: "again", timeout: "3h" } } });
   await open();
   const where = document.getElementById("resume-on-docs");
   where.value = "@w2:app";
@@ -200,8 +208,63 @@ async function dialogCases() {
   assert.deepEqual(await resume(), { steps: { docs: { how: "send_back" } } });
 }
 
-dialogCases().then(() => {
-  console.log("ok: a step's card says what it used of its timeout, and Resume… gives a step its timeout cancelled more time");
+// Issue #2535: run r1 stopped when its owner cancelled it: fix, with timeout=150m, was
+// cancelled on w1, after it took 2 h 20 min there last time; lint, with timeout=30m, had
+// failed its check; wait, an availability step, takes no timeout; notes had none.
+const fix = {
+  step: "fix", cancelled: true, peer: "w1", on: "@w1:app", movable: true, places: [],
+  send_back: [], runs_if_sent_back: [], timeout_secs: 9000, timed_out: null,
+  last_run: { member: "w1", took_secs: 8400, model_secs: 6000, checks_secs: 2400, attempts: 1 },
+};
+const lint = {
+  step: "lint", peer: "w1", on: "@w1:app", movable: true, places: [], send_back: [],
+  runs_if_sent_back: [], timeout_secs: 1800, timed_out: null, last_run: null,
+};
+const wait = {
+  step: "wait", cancelled: true, peer: "w1", on: "@w1", movable: true, places: [], send_back: [],
+  runs_if_sent_back: [], timeout_secs: null, takes_timeout: false, timed_out: null,
+};
+const notes = {
+  step: "notes", cancelled: true, peer: "w1", on: "@w1:app", movable: true, places: [], send_back: [],
+  runs_if_sent_back: [], timeout_secs: null, timed_out: null,
+};
+const stopped = {
+  steps: ["fix", "lint", "wait", "notes"].map((step) => ({ step, status: step === "lint" ? "failed" : "cancelled", after: [] })),
+  reused: [], runs: ["fix", "lint", "wait", "notes"], failed: [fix, lint, wait, notes],
+};
+
+async function cancelledAndFailedCases() {
+  await open(stopped);
+  // The cancelled step says what it took last time, and its timeout is filled in with the
+  // one it ran with; so is the failed step's.
+  assert.equal(fieldset("fix", "was cancelled").querySelector(".resume-last-run").textContent,
+    "Last time it took 2 h 20 min on w1: 1 h 40 min of model time and 40 min of checks, in 1 attempt.");
+  assert.equal(field("fix").value, "150m");
+  assert.equal(field("lint").value, "30m");
+  assert.equal(fieldset("lint").querySelector(".resume-last-run"), null, "its run's ledger has none");
+  // A step with no timeout is offered one, empty; an availability step none.
+  assert.equal(field("notes").value, "");
+  assert.equal(document.getElementById("resume-timeout-notes-hint").textContent.endsWith("Leave it empty for no timeout."), true);
+  assert.equal(field("wait"), null);
+  // As filled in, each keeps its timeout.
+  assert.deepEqual(await resume(), { steps: {} });
+
+  // The cancelled step and the failed one each run again with the timeout typed for them.
+  await open(stopped);
+  await type(field("fix"), "4h");
+  await type(field("lint"), "1h");
+  await type(field("notes"), "45m");
+  assert.deepEqual(await resume(), {
+    steps: {
+      fix: { how: "again", timeout: "4h" },
+      lint: { how: "again", timeout: "1h" },
+      notes: { how: "again", timeout: "45m" },
+    },
+  });
+}
+
+dialogCases().then(cancelledAndFailedCases).then(() => {
+  console.log("ok: a step's card says what it used of its timeout, and Resume… gives each step that runs again a timeout");
 }, (err) => {
   console.error(err);
   process.exit(1);

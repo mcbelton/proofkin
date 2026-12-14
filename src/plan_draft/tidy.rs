@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::plan::{continuation_after, is_option, step_text_at};
+use crate::plan::{Plan, continuation_after, is_option, step_text_at};
 use crate::team::{clip, one_line};
 
 /// What a draft without claims is told when it goes back to the model.
@@ -154,6 +154,40 @@ pub(super) fn options_in_backticks(text: &str) -> String {
         for (line, part) in out[at + 1..next].iter_mut().zip(parts) {
             *line = part.to_owned();
         }
+    }
+    rejoined(out.into_iter().map(Some), text)
+}
+
+/// Plan `text` with `attempts=2` on each review step ([`Step::is_review`]) that has checks
+/// and no `attempts=` (#2490), before its task text: a whole-change review often passes its
+/// model's hour, and its work then goes on in another attempt. A plan that doesn't parse is
+/// left as it is.
+///
+/// [`Step::is_review`]: crate::plan::Step::is_review
+pub(super) fn review_attempts(text: &str) -> String {
+    let Ok(plan) = Plan::parse(text) else {
+        return text.to_owned();
+    };
+    let reviews: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(|s| s.is_review() && !s.checks.is_empty() && s.attempts.is_none())
+        .map(|s| s.id.as_str())
+        .collect();
+    if reviews.is_empty() {
+        return text.to_owned();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    for (at, _) in blocks(&lines) {
+        let line = lines[at];
+        if !reviews.contains(line.split_whitespace().next().unwrap_or_default()) {
+            continue;
+        }
+        out[at] = match step_text_at(line) {
+            Some(start) => format!("{}attempts=2 {}", &line[..start], &line[start..]),
+            None => format!("{} attempts=2", line.trim_end()),
+        };
     }
     rejoined(out.into_iter().map(Some), text)
 }

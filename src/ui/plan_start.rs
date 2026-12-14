@@ -284,7 +284,8 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
     });
 }
 
-/// A sign-off waits while the steps sent back have only their earlier results.
+/// A sign-off waits while the steps sent back have only their earlier results, and a review
+/// that changes nothing waits while the work it reviewed is fixed (#2531).
 pub(super) fn show_review_round(
     task: &mut TaskView,
     review: &crate::plan::ReviewRound,
@@ -295,12 +296,18 @@ pub(super) fn show_review_round(
     if task.id == signoff_task {
         let steps = review.steps.join(", ");
         let verb = if review.steps.len() == 1 { "is" } else { "are" };
-        task.approval_wait = Some(ApprovalWait::Redo {
-            text: format!(
+        let text = if review.fix {
+            format!(
+                "reviews again once {steps} {verb} fixed with what it found (fix round {} of {})",
+                review.round, review.allowed,
+            )
+        } else {
+            format!(
                 "asks {} again once {steps} {verb} redone (round {} of {})",
                 task.target, review.round, review.allowed,
-            ),
-        });
+            )
+        };
+        task.approval_wait = Some(ApprovalWait::Redo { text });
     } else {
         task.redo = Some(RedoView {
             signoff: review.signoff.clone(),

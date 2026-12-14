@@ -90,6 +90,14 @@ impl ActivityReporter {
         )
     }
 
+    /// Whether the model's last event came less than `window` ago.
+    pub(crate) fn active_within(&self, window: Duration) -> bool {
+        self.0
+            .borrow()
+            .last_event
+            .is_some_and(|at| at.elapsed() < window)
+    }
+
     #[cfg(test)]
     pub(super) fn snapshot(&self) -> Activity {
         self.0.borrow().summary.clone()
