@@ -224,14 +224,20 @@ pub(super) async fn grade(
     let right_kind = match body.get("right_kind") {
         None | Some(Value::Null) => None,
         Some(Value::String(kind)) if !kind_right => {
-            let catalogs = triage::Catalogs::load(&owners(&s)?).map_err(failed)?;
             let kind = kind.trim();
-            let known = catalogs.kind(kind).map(str::to_owned).or_else(|| {
-                triage::VERDICT_KINDS
-                    .iter()
-                    .find(|verdict| verdict.eq_ignore_ascii_case(kind))
-                    .map(|verdict| (*verdict).to_owned())
-            });
+            // No handler's kind may be a verdict's name, so a verdict is known without the
+            // catalog: grading with one works while the catalog can't be read.
+            let verdict = triage::VERDICT_KINDS
+                .iter()
+                .find(|verdict| verdict.eq_ignore_ascii_case(kind))
+                .map(|verdict| (*verdict).to_owned());
+            let known = match verdict {
+                Some(verdict) => Some(verdict),
+                None => {
+                    let catalogs = triage::Catalogs::load(&owners(&s)?).map_err(failed)?;
+                    catalogs.kind(kind).map(str::to_owned)
+                }
+            };
             Some(known.ok_or_else(|| {
                 refused(
                     "right_kind",

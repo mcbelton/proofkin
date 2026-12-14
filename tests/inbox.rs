@@ -1557,6 +1557,37 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
     worker.shutdown().await;
 }
 
+/// While the handlers can't be read, the Inbox's list offers only the verdicts as the right
+/// kind, and says why (`kinds_error`); a grade naming one of those verdicts is still saved,
+/// while one naming a handler's kind fails, saving nothing (#2564, review).
+#[tokio::test]
+async fn a_grade_names_a_verdict_as_the_right_kind_while_the_handlers_cant_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    std::fs::write(Handlers::path(&profile), "{ not json").unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+
+    let listed = call(port, owner, "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["kinds"], json!(["act", "fyi", "none"]));
+    assert!(listed.body["kinds_error"].is_string(), "{}", listed.body);
+
+    let one = format!("/api/inbox/requests/{}/grade", seeded.waiting);
+    let review = json!({ "kind_right": false, "repo_right": true, "right_kind": "review" });
+    let failed = call(port, owner, "POST", &one, review).await;
+    assert_eq!(failed.status, 500, "{}", failed.body);
+    let kept = Requests::load(&profile).unwrap();
+    assert!(kept.get(&seeded.waiting).unwrap().grades.is_empty());
+
+    let fyi = json!({ "kind_right": false, "repo_right": true, "right_kind": "FYI" });
+    let graded = call(port, owner, "POST", &one, fyi).await;
+    assert_eq!(graded.status, 200, "{}", graded.body);
+    assert_eq!(graded.body["request"]["graded"]["right_kind"], "fyi");
+    agent.shutdown().await;
+}
+
 /// The Inbox's handlers' API (#2188) answers only the owner's own session, as the Inbox's
 /// does: without a token, or with the token of agents connected over MCP or A2A, each route is
 /// refused and changes nothing, answering a proposal (grading, editing, signing off, declining
