@@ -143,7 +143,7 @@ test.describe("Set up answering here", () => {
           const heading = page.locator("#standin-setup-step-h");
           await expect(heading).toHaveText("All steps done");
           await expect(heading).toBeFocused();
-          await expect(announce).toHaveText(`Practice, then go live saved. Set-up finished in ${place.name}.`);
+          await expect(announce).toHaveText(`Practice, then go live saved. Set-up finished in ${place.shown}.`);
           await expect(page.getByRole("button", { name: "Skip this step", exact: true })).toBeHidden();
           await check("finished");
           await tabTo(page, submit);

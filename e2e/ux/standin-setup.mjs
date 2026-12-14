@@ -43,11 +43,13 @@ const READ = {
 };
 
 /** A place of its own for each test, on the agent its worker shares: a group chat named
- * `${word} crew ${width}`, and the topic its flow makes. */
+ * `${word} crew ${width}`, the topic its flow makes, and the place as the flow names it
+ * (`shown`, the agent's words: the group chat "…"). */
 export function placeFor(testInfo, word, width) {
   const n = `${width}${testInfo.repeatEachIndex ? `r${testInfo.repeatEachIndex}` : ""}`;
   const key = word.toLowerCase();
-  return { id: `19:${key}${n}@thread.v2`, name: `${word} crew ${n}`, kind: "group", topic: `${key}${n}faq` };
+  const name = `${word} crew ${n}`;
+  return { id: `19:${key}${n}@thread.v2`, name, kind: "group", topic: `${key}${n}faq`, shown: `the group chat "${name}"` };
 }
 
 /** Each question of Try it's batch as POST /api/standin/try judges one: the first answered from
@@ -158,7 +160,7 @@ export async function addPlace(page, place) {
 export async function setUpHere(page, place) {
   await tabTo(page, page.getByRole("button", { name: `Set up answering here: ${place.name}`, exact: true }));
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("dialog", { name: `Set up answering in ${place.name}`, exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: `Set up answering in ${place.shown}`, exact: true })).toBeVisible();
 }
 
 /** The flow shows step `n`, `name`: its heading has the focus, and the list of steps marks it as
