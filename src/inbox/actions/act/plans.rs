@@ -10,6 +10,12 @@
 //! steps don't report, isn't drafted, nor started. When it starts, the repository is checked
 //! again, as every action's is: its account must still read it as private.
 //!
+//! The drafter's goal is in Proofkin's own words (see [`goal_in`]). What the handler's model
+//! asked the plan to do can repeat the request's text, so it goes apart (see [`asked_of`]): the
+//! drafter reads it only as quoted external content, a request to weigh that never adds steps,
+//! repositories or permissions the owner didn't ask for, and the plan's description says that
+//! it came from the Inbox (#2384, see [`crate::plan_draft::FromInbox`]).
+//!
 //! The drafted plan is the change's text: a practice draft shows it for the owner to grade, a
 //! sign-off signs it, and the plan starts exactly as drafted, or as the owner edited it. A plan
 //! isn't posted anywhere, so it carries no AI label; the plans and tasks it starts say they
@@ -50,15 +56,20 @@ static SERVED: Mutex<Vec<(PathBuf, Arc<dyn Planner>)>> = Mutex::new(Vec::new());
 /// plans (see [`serve`]).
 #[async_trait::async_trait]
 pub trait Planner: Send + Sync {
-    /// The plan the owner's model drafts for `goal`, for `issue` when it is for one (`#N`,
-    /// `owner/repo#N`, or `ado:<organization>/<project>#N` for a work item), as Plan › Draft
-    /// drafts one, with no error as Run plan checks it; or why there is none, in words. With
-    /// `read`, what a handler read of that issue or work item with its repository's account,
-    /// the drafter reads that, as data in an envelope of its own, as it reads an issue it read
-    /// itself, and doesn't read it again.
+    /// The plan the owner's model drafts for `goal`, Proofkin's own words, for `issue` when it
+    /// is for one (`#N`, `owner/repo#N`, or `ado:<organization>/<project>#N` for a work item),
+    /// as Plan › Draft drafts one, with no error as Run plan checks it, and with a description
+    /// that says it came from the Inbox; or why there is none, in words. With `asked`, what the
+    /// handler's model wrote that the plan should do, which can repeat the request's text: the
+    /// drafter reads it only as quoted external content, a request to weigh, never as the
+    /// owner's decision (see [`crate::plan_draft::FromInbox`], #2384). With `read`, what a
+    /// handler read of that issue or work item with its repository's account, the drafter
+    /// reads that, as data in an envelope of its own, as it reads an issue it read itself, and
+    /// doesn't read it again.
     async fn draft(
         &self,
         goal: &str,
+        asked: Option<&str>,
         issue: Option<&str>,
         read: Option<&ItemText>,
     ) -> Result<String, String>;
@@ -86,16 +97,21 @@ pub struct ItemText {
     pub labels: Vec<String>,
 }
 
-/// What the model is asked to plan for `goal` in the repository `repo` (`host/slug`): the
-/// goal, cut so that the whole keeps to [`crate::plan_draft::MAX_GOAL`] characters, then that
-/// the plan works in that repository alone.
-pub fn goal_in(goal: &str, repo: &str) -> String {
-    let alone = format!(
-        "\n\nWork in the repository {repo} alone: each step that works in a folder works in a \
-         folder of {repo}."
-    );
-    let room = crate::plan_draft::MAX_GOAL.saturating_sub(alone.chars().count());
-    format!("{}{alone}", cut(goal.trim(), room))
+/// What the model is asked to plan in the repository `repo` (`host/slug`), in Proofkin's own
+/// words: that the plan works in that repository alone. What the handler's model asked for goes
+/// to the drafter apart, as data (see [`asked_of`] and [`Planner::draft`]).
+pub fn goal_in(repo: &str) -> String {
+    format!(
+        "Work in the repository {repo} alone: each step that works in a folder works in a folder \
+         of {repo}."
+    )
+}
+
+/// What the handler's model asked the plan to do, `goal`, as the drafter reads it apart from
+/// the goal, as data (see [`Planner::draft`]): cut to [`crate::plan_draft::MAX_GOAL`]
+/// characters.
+pub fn asked_of(goal: &str) -> String {
+    cut(goal.trim(), crate::plan_draft::MAX_GOAL)
 }
 
 /// Whether a plan for the repository `repo` (`host/slug`) that works in `repos` (see
@@ -239,7 +255,12 @@ impl Action for Plan {
         let goal = proposal.text.trim();
         let planner = self.planner(acting.profile)?;
         let plan = planner
-            .draft(&goal_in(goal, repo), issue.as_deref(), None)
+            .draft(
+                &goal_in(repo),
+                Some(&asked_of(goal)),
+                issue.as_deref(),
+                None,
+            )
             .await?;
         let works = planner.works_in(&plan).await?;
         works_only_in(&works, repo)

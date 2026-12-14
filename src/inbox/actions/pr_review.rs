@@ -1597,10 +1597,9 @@ async fn azure(
             "Proofkin couldn't read {pull} with its repository's account: {why}"
         ))
     })?;
-    let in_repository = read["repository"]["name"].as_str();
-    if in_repository.is_some_and(|name| !name.eq_ignore_ascii_case(&azure.repository)) {
+    if let Err(why) = azure.holds_pull_request(&read) {
         return Err(cannot(format!(
-            "{pull} isn't in {}: it is in another repository",
+            "{pull} isn't in {}: {why}",
             repository.repo()
         )));
     }

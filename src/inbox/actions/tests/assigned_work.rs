@@ -1108,6 +1108,7 @@ async fn a_plan_for_an_issue_on_github_com_or_ghe_com_is_drafted_runs_by_policy_
     let told = goal_for("issue contoso-labs/widgets#5", WIDGETS, &allowed);
     let for_five = (told, Some("contoso-labs/widgets#5".to_owned()));
     assert_eq!(asked, [for_five]);
+    assert_eq!(*acts.plans.asked.lock().unwrap(), [None]);
     let required = format!(
         "Do the work that issue contoso-labs/widgets#5 describes, as its own text says it, and \
          by its acceptance criteria when it gives some.\n\nWork in the repository {WIDGETS} \

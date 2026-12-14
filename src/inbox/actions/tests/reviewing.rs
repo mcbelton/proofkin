@@ -62,6 +62,7 @@ impl Planner for WebUi {
     async fn draft(
         &self,
         _goal: &str,
+        _asked: Option<&str>,
         _issue: Option<&str>,
         _read: Option<&ItemText>,
     ) -> std::result::Result<String, String> {

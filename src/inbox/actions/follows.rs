@@ -229,6 +229,9 @@ pub struct Listening {
     /// How many times it connected: the first time, each renewal and each reconnect.
     #[serde(default)]
     pub connects: u32,
+    /// How many follows share its subscription: a repository has one (see [`listen`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shared: u32,
     /// Why it doesn't listen, when it doesn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -431,6 +434,23 @@ impl Followed {
         )
     }
 
+    /// When it follows still but looks instead of listening, as it would on github.com, that it
+    /// does and why: its subscription ended or didn't start (see [`listen`]).
+    pub fn looks_instead(&self) -> Option<String> {
+        let listening = self
+            .listening
+            .as_ref()
+            .filter(|l| self.following() && !l.on)?;
+        let why = listening
+            .why
+            .as_deref()
+            .unwrap_or("its subscription to them isn't connected");
+        Some(format!(
+            "It looks every {} minutes instead of listening to its pull request's events: {why}",
+            self.every_mins
+        ))
+    }
+
     /// The follow as the web UI's API and `proofkin inbox follow list --json` answer it: as
     /// kept, with what it follows, until when and where it stands in words, and its times in
     /// milliseconds since the Unix epoch.
@@ -440,6 +460,7 @@ impl Followed {
         value["what"] = json!(self.what());
         value["until_shown"] = json!(self.until.describe());
         value["shown"] = json!(self.describe());
+        value["looks_instead"] = json!(self.looks_instead());
         value["started_ms"] = ms(self.started);
         value["deadline_ms"] = ms(self.deadline);
         value["next_ms"] = self.next.map_or(Value::Null, ms);

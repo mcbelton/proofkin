@@ -129,7 +129,9 @@ pub(in crate::inbox::actions) async fn draft(
         labels: work.labels,
     };
     let goal = goal_for(&item_named(named, &issue), &repo, &members);
-    let plan = planner.draft(&goal, Some(&issue), Some(&read)).await?;
+    let plan = planner
+        .draft(&goal, None, Some(&issue), Some(&read))
+        .await?;
     let works = planner.works_in(&plan).await?;
     keeps_to(&plan, &works, &repo, &members)
         .map_err(|why| format!("its model drafted a plan, but {why}"))?;

@@ -59,7 +59,7 @@ mod plans;
 mod replies;
 mod repos;
 
-pub use plans::{ItemText, Plan, Planner, Started, goal_in, serve, works_only_in};
+pub use plans::{ItemText, Plan, Planner, Started, asked_of, goal_in, serve, works_only_in};
 pub(super) use plans::{NO_PLANNER, served};
 pub(super) use replies::mail_id_ok;
 pub use replies::{Reply, ReplyMail};

@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "FWD-1",
+      "area": "inbox",
+      "claim": "The follows of one github.com repository's pull requests share one gh webhook forward, which GitHub may allow only one of per repository (src/inbox/actions/follows/listen.rs, #2384): two follows subscribe through one forward that counts them both, and an event it prints wakes only the follow it is about. Once one stops, the other listens on through the same forward, with no new one; once the last stops, the forward ends, and so does the webhook extension gh runs for it.",
+      "tests": [
+        "lib::inbox::actions::following::two_follows_on_one_repository_share_one_webhook_forward_until_the_last_stops"
+      ]
+    },
+    {
+      "id": "FWD-2",
+      "area": "inbox",
+      "claim": "A follow whose gh webhook forward can't run falls back to looking and says so and why (#2384): with gh lacking its webhook extension, the web UI's API (looks_instead), its card in the Inbox panel and proofkin inbox action follows list say it looks every N minutes instead of listening to its pull request's events because gh has no webhook extension, and once it didn't connect three times in a row, that it tries again in a day. A follow that listens says so instead.",
+      "tests": [
+        "lib::inbox::actions::following::a_follow_whose_forward_fails_says_it_looks_instead_and_why",
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo"
+      ]
+    },
+    {
+      "id": "ADO-1",
+      "area": "inbox",
+      "claim": "An Azure Repos pull request, read by its organization-wide ID with az repos pr show, matches a repository only by its organization, project and repository (AzureRepo::holds_pull_request in src/repo_account.rs, used by src/azure_repos.rs, the Inbox's actions, follows and pull request reviews, #2384): one in a same-named repository of another project, in another repository, in another organization, or whose project Azure DevOps didn't name, doesn't match; names compare in any case. An approval that reads another project's pull request of its number isn't drafted, and votes on nothing.",
+      "tests": [
+        "lib::repo_account::a_pull_request_in_another_project_with_a_same_named_repository_doesnt_match",
+        "lib::inbox::actions::acting::an_azure_approval_of_another_projects_pull_request_isnt_drafted"
+      ]
+    }
+  ]
+}
