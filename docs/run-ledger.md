@@ -10,8 +10,10 @@ comes, and at most every 15 seconds otherwise, as a whole file put in place at o
 run ends, the ledger takes the run's issues from its record and is written one last time.
 
 It keeps only times, counts, ids, member, model and check names, and kinds of ending or
-reason. Never a prompt or an output, a tool's arguments, a file's contents or path, a round's
-report, or anything of other people's tasks beyond what the boss already keeps: a wait for a
+reason, and, for each model attempt, its totals of time by tool kind and shell class, of the
+provider's time per turn, of the machine's load and of its checks' build and run times
+([below](#time-inside-a-model-attempt)). Never a prompt or an output, a command or its
+arguments, a tool's arguments, a file's contents or path, a round's report, or anything of other people's tasks beyond what the boss already keeps: a wait for a
 slot says how long it lasted, not whose task held the slot. A name a member reports is kept on
 one line, without control characters, so it can't carry a terminal's escape codes into
 `proofkin runs stats`.
@@ -108,6 +110,39 @@ and the [bottleneck flags](#bottleneck-flags) leave it out.
 and `issues` the run's issue (all its steps) and each step's issue (its steps). The time of a
 run or an issue is its steps' times added up: steps that ran at once each count.
 
+### Time inside a model attempt
+
+Issue [#2470](https://github.com/mcbelton/proofkin/issues/2470). A worker times each model
+attempt of a task it runs and sends it with the task's result, in its optional `timing` field
+(a list, one entry per attempt; older workers don't send it, and a boss that can't read it
+leaves it out):
+
+| Field | What it is |
+|---|---|
+| `attempt`, `model_ms` | The attempt's number and how long its model ran |
+| `calls` | Each tool call (up to 500): its `kind` (`shell`, `read`, `edit`, `mcp`, `other`), a shell command's `class` (`build`, `test`, `git`, `other`) and `ms` |
+| `kinds`, `shell` | Calls and time added up by kind, and the shell's by class |
+| `turns`, `provider` | Each model call (Copilot) or the model's time between tool calls (Claude, Codex), with time to the first token, retries and rate-limit waits where the provider reports them, and their totals |
+| `load` | The machine's processor use (average, peak, samples at 90% or more), available memory (average, least) and its other tasks (most, average), sampled at the start and every 30 s while the model ran |
+| `checks` | Each check's time, with `build_ms` and `run_ms` where cargo's output says how long its build took |
+
+A shell command is classed by its first words only, past a `cd`, variable settings and a shell
+it is wrapped in: `cargo test` and `cargo nextest` are tests, `cargo build`, `check` and
+`clippy` builds, `git` and `gh` git. The timing never keeps a command's arguments or output, a
+tool's arguments or a file's contents: only kinds, classes, durations, counts and load numbers.
+Durations count only the time the worker's machine was awake: a load sample that comes much
+later than asked for marks a suspension, which is left out of the model time, the tool calls
+and the turns.
+
+The boss keeps each attempt's totals in its ledger, under the attempt's `timing`: `model_ms`,
+`kinds` and `shell` (each kind's and class's `calls` and `ms`), `provider` (the turns' totals),
+`load` and `checks`. It never keeps each call or turn, and caps each figure at the longest time
+the ledger says, so a malformed result can't overflow its totals. An attempt with no timing
+(from an older worker, or a ledger from before) has none, and reads as before. The
+[stats](#stats) add the timings up for each run, and three
+[bottleneck flags](#bottleneck-flags) read them: `shell_tests`, `loaded_machine` and
+`rate_limits`.
+
 ## Resumes and restarts
 
 A run that goes on after the boss restarted continues its ledger: the task it takes up again
@@ -148,7 +183,10 @@ proofkin runs stats --plan 12 --json --profile boss    # plan 12's runs, as JSON
   request's CI, and anything else), its premium requests by step, largest first, and its
   totals: its steps' wall time added up (steps that ran at once each count), its tasks, those
   done and cancelled, its attempts, rounds, moves and refusals, its premium requests, tokens
-  and cost. Then its [bottleneck flags](#bottleneck-flags), if it has any, each with the plan
+  and cost. Then where its models spent their time, as its members
+  [timed each attempt](#time-inside-a-model-attempt): its tool calls by kind, the shell's by
+  class, its model turns, its machines' load and its checks' builds apart from their runs. Then
+  its [bottleneck flags](#bottleneck-flags), if it has any, each with the plan
   change that would have helped.
 - **Per day** (UTC) and **per member**: the tasks the runs placed that day or on that member,
   those done and those cancelled (by the run, a pause or a timeout), their premium requests,
@@ -175,6 +213,11 @@ Run 20261201-100000-000aa · plan 7 · acme/app#10 · started 2026-12-01 10:00:0
     ship         30
     build        15
   Tasks: 3 (2 done, 0 cancelled) · 2 attempts · 2 rounds · 1 move · 0 refusals
+  Inside its models (2 attempts timed): 50 min of model time
+    Tool calls: shell 24 min in 7 calls (test 16 min, build 8 min); edits 1 min in 9 calls
+    Model turns: 25 for 8 min, 1 min to their first tokens, 1 retry, 1 min waiting on rate limits
+    Load (80 samples): processor 60% on average, 100% at the most, 25% of the time at or above 90%; memory available 7 GiB on average, 2 GiB at the least; other tasks 0.8 on average, 2 at the most
+    Check test: 15 min in 2 runs (build 4 min, run 6 min)
 
 Per day (UTC, each task on the day it was placed):
   day          tasks    done  cancelled   premium   model h   check h
@@ -209,10 +252,11 @@ a figure no task reported (premium requests, tokens, cost) is `null`, never 0.
 | --- | --- |
 | `since`, `since_unix_ms` | The duration as given, and since when that is; `null` for every run |
 | `plan` | The plan whose runs they keep; `null` for every plan's |
-| `runs` | Each run, newest first: `run`, `plan`, `resumes`, `issue`, `started_unix_ms`, `updated_unix_ms`, `finished_unix_ms`, `time_by_part`, `premium_requests_by_step`, `totals` and `bottlenecks` |
+| `runs` | Each run, newest first: `run`, `plan`, `resumes`, `issue`, `started_unix_ms`, `updated_unix_ms`, `finished_unix_ms`, `time_by_part`, `premium_requests_by_step`, `totals`, `timing` and `bottlenecks` |
 | `runs[].time_by_part` | Each part of its time, largest first: `part` (`plan_waits`, `slot`, `member`, `model`, `checks`, `ci` or `other`, as the ledger names them), `check` (a check's name, for `checks`) and `ms` |
 | `runs[].premium_requests_by_step` | Each step whose tasks reported premium requests, largest first: `step` and `premium_requests` |
 | `runs[].totals` | `wall_ms`, `tasks`, `done`, `cancelled`, `attempts`, `rounds`, `moves`, `refusals`, `premium_requests`, `input_tokens`, `output_tokens` and `cost_usd` |
+| `runs[].timing` | Its attempts' timings added up ([#2470](https://github.com/mcbelton/proofkin/issues/2470)); `null` when its members timed none (older workers, or a run from before): `attempts` and `model_ms`; `kinds` (`kind`, `calls`, `ms`) and `shell` (`class`, `calls`, `ms`), the longest first; `provider` (`turns`, `ms`, `first_token_ms`, `retries`, `rate_limit_wait_ms`) or `null`; `load` (`samples`, `cpu_avg`, `cpu_peak`, `cpu_busy_percent`, `memory_available_avg`, `memory_available_min` in bytes, `other_tasks_avg`, `other_tasks_peak`) or `null`; `checks` (`check`, `runs`, `ms`, `build_ms`, `run_ms`), the longest first |
 | `runs[].bottlenecks` | Its [bottleneck flags](#bottleneck-flags), in their order: each one's `flag` (its kind), its evidence, `says` and `fix`; an empty list when it has none |
 | `days` | Each day, newest first: `day` (`2026-12-01`), `tasks`, `done`, `cancelled`, `premium_requests`, `model_ms` and `checks_ms` |
 | `members` | Each member, the one with the most tasks first: `member` and the same counts |
@@ -236,7 +280,10 @@ performance**. It asks `GET /api/runs/stats` and infers none of it.
   when the page lists the run, its issue, the run it resumes, when it started and finished (or,
   for one that hasn't, when its ledger was last written), and its totals; two tables, where its
   time went, each part with its share of the whole, and its premium requests by step, largest
-  first (*none reported* when no task reported any); and its [bottleneck flags](#bottleneck-flags),
+  first (*none reported* when no task reported any); for a run whose members timed its attempts,
+  **Inside its models**: a table of its tool calls by kind, each with its calls and time, the
+  shell's classes under it, and its model turns, its machines' load and its checks' builds apart
+  from their runs; and its [bottleneck flags](#bottleneck-flags),
   each with a name, what it found, its evidence and the fix it suggests. **Per day** and **Per
   member** are the command's two tables.
 - The line above the tabs says what the runs are of, how many runs were left out for having no
@@ -276,12 +323,16 @@ person said. Each threshold is a named constant in `src/run_bottlenecks.rs`.
 | `slot_waits` | The run's steps waited 30 minutes or more in all for free slots or hourly limits | `waited_ms`, `places` (each `member` they waited at, `null` for the boss, with its `ms`, the longest first); `at_least_ms` (30 minutes) | Add capacity where they waited longest. On a member: raise its machine's task budget (`proofkin agent limits --machine-tasks`) or its hourly limit for this boss, or add a member on another machine to the squads. At the boss: add members to the squads, or raise their machines' budgets |
 | `slow_check` | A check took more than 2 times its member's median for it, and at least 5 minutes more | `step`, `round` (when it ran in a pull request's round), `member`, `model`, `check`, `passed`, `ms`, `median_ms`, `earlier_runs`; `times` (2), `margin_ms` (5 minutes), `needs_runs` (3) | Run the step on another member of its squad (`#squad:<folder>`), or leave the check to the pull request's CI (`checks: ci`) |
 | `docs_on_costly_model` | A model step changed only documentation on the run's most expensive model: the one whose tasks report the most premium requests per attempt, when that is more than a standard model's 1 | `step`, `member`, `model`, `files_changed`, `premium_requests` (its task's), `premium_per_attempt` (the model's in the run); `more_than` (1) | A cheaper model: the cheapest the run used, else `model=claude-sonnet-5.5` |
+| `shell_tests` | A step's models ran tests in their shell (`cargo test`, `cargo nextest`) for at least 25% of their model time and at least 5 minutes, as their members [timed it](#time-inside-a-model-attempt) ([#2470](https://github.com/mcbelton/proofkin/issues/2470)) | `step`, `member` and `model` (of the task whose models ran tests the longest), `test_ms`, `model_ms`, `share_percent`; `at_least_percent` (25), `at_least_ms` (5 minutes) | Tell the step's model to run only the tests it adds or changes, by name, in the step's text or the folder's plan conventions, and leave the suite to the pull request's CI (`checks: ci`) |
+| `loaded_machine` | A member's processor was at or above 90% in at least 25% of the load samples (one every 30 s, at least 4) taken while the run's models ran there beside other tasks (not an attempt that ran alone, busy with its own builds and tests) | `member`, `steps`, `busy_samples`, `samples`, `share_percent`, `cpu_avg`, `cpu_peak`, `other_tasks_peak`; `busy_cpu` (90), `at_least_percent` (25), `at_least_samples` (4) | Fewer tasks at once on its machine (`proofkin agent limits --machine-tasks`), or run those steps on a less loaded member of their squad (`#squad:<folder>`) |
+| `rate_limits` | The run's model turns waited 5 minutes or more in all on their providers' rate limits, where the provider reports them | `waited_ms`, `retries`, `waits` (each `step` on a `member` with its `ms`, the longest first); `at_least_ms` (5 minutes) | Run the steps that waited one after another (`<step> after <other>`), or on members signed in with other accounts, so fewer model turns share one account's rate limit |
 
 A check's median is that of its member's last 5 passing runs of the check in other runs,
 before this one started and within the 14 days before, read from their ledgers. A median
 needs at least 3 such runs: a check with fewer isn't flagged. A model's premium requests per
 attempt are what its tasks' results report in the run, over their attempts. A run whose tasks
-report no premium requests has no `docs_on_costly_model` flag.
+report no premium requests has no `docs_on_costly_model` flag. The last three read only the
+attempts their members timed: a run whose members are too old to time them has none of them.
 
 ```text
   Bottlenecks: 1

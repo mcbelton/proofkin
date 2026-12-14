@@ -228,6 +228,23 @@ fn claude_and_codex_ask_for_a_larger_context_window_only_where_their_sdk_offers_
     );
 }
 
+/// #2470: the bridge times Claude's and Codex's tool calls by kind and their model turns with
+/// the provider's rate-limited retries, and its timing holds no command output or file content.
+#[test]
+fn the_bridge_times_tool_calls_by_kind_and_model_turns_without_their_output() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests/fixtures/bridge_timing.mjs"))
+        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
+        .output()
+        .expect("node must be installed to run bridge tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// #1401: Claude may read a task's images, and a chat question only those, with Read; Codex's
 /// CLI gets each with its `--image` option, from a question's command or through its SDK.
 #[test]

@@ -10,12 +10,16 @@
 //            read them, their paths being in its prompt, and Codex gets each with --image)
 //            "changes":["<path from the folder's top>", ...] (optional: the files the task's plan step
 //            names as files it changes; of a repository's .proofkin/, Claude may change only these)
-//   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...},"context_window":1000000}
-//           or {"id":1,"ok":false,"error":"..."}
+//   stdout: {"id":1,"ok":true,"text":"...","model":"...","effort":"...","usage":{...},"context_window":1000000,
+//            "timing":{"calls":[{"kind":"shell"|"read"|"edit"|"mcp"|"other","command":"<first 200 chars>","at":0,"ms":0}],
+//                      "turns":[{"at":0,"ms":0,"retries":0,"rate_limit_wait_ms":0}]}}
+//           or {"id":1,"ok":false,"error":"...","timing":{...}}
 //           (model: the model that answered, when the SDK says; effort: the effort it was given;
 //            usage: input_tokens (cached ones included), cached_input_tokens, output_tokens,
 //            cost_usd and context_window, each only when the SDK reports it; context_window: the
-//            window the model ran on, in tokens, and context_tier its name, when the SDK says)
+//            window the model ran on, in tokens, and context_tier its name, when the SDK says;
+//            timing: what the run spent its time on, see Timing: the agent classes a shell call's
+//            command by its first words and keeps only the class)
 //   stdin : {"id":2,"features":true} asks what this bridge can do: {"id":2,"ok":true,"text":"<FEATURES, space-separated>"}
 //           (a bridge from before the question answers ok:false, "unknown provider")
 // stdout is reserved for protocol lines; all logging goes to stderr.
@@ -747,10 +751,134 @@ async function listClaudeModels(query, cwd) {
   }
 }
 
+/** What kind of tool Claude's `name` is, as the agent's timing names them (#2470). */
+export function claudeToolKind(name) {
+  if (mcpParts(name)) return "mcp";
+  if (READ.includes(name)) return "read";
+  if (WRITE.includes(name) || name === "MultiEdit") return "edit";
+  if (["Bash", "BashOutput", "KillShell", "KillBash"].includes(name)) return "shell";
+  return "other";
+}
+
+// The most tool calls and model turns one run reports (the agent keeps fewer).
+const MAX_TIMED = 2000;
+// How much of a shell command goes to the agent, which classes it by its first words and keeps
+// only the class.
+const COMMAND_HEAD = 200;
+
+/** What a model run spent its time on (#2470): each tool call's kind and duration, a shell
+ * command's first words for the agent to class, and the model's turns between tool calls with
+ * the provider's retries. Never a command's output or a file's content. */
+export class Timing {
+  constructor(now = () => performance.now()) {
+    this.now = now;
+    this.calls = [];
+    this.turns = [];
+    this.open = new Map();
+    this.start = now();
+    this.turnStart = this.start;
+    this.retries = 0;
+    this.rateLimitWaitMs = 0;
+  }
+
+  /** Tool call `id` of `kind` started; `command` is a shell command's text. */
+  started(id, kind, command) {
+    if (this.open.size === 0) this.closeTurn();
+    this.open.set(id, { kind, command, at: this.now() });
+  }
+
+  /** Tool call `id` ended. One of `kind` the run never said started counts as instant. */
+  ended(id, kind, command) {
+    const call = this.open.get(id);
+    if (!call) {
+      if (kind) this.call(kind, command, this.now(), 0);
+      return;
+    }
+    this.open.delete(id);
+    this.call(call.kind, call.command, call.at, this.now() - call.at);
+    if (this.open.size === 0) this.turnStart = this.now();
+  }
+
+  /** The provider failed a model call and it is tried again, after `waitMs` when rate limited. */
+  retried(rateLimited, waitMs) {
+    this.retries += 1;
+    if (rateLimited && Number.isFinite(waitMs) && waitMs > 0) this.rateLimitWaitMs += waitMs;
+  }
+
+  /** When `at` was, in ms since the run started: the agent leaves out time its machine slept. */
+  since(at) {
+    return Math.max(0, Math.round(at - this.start));
+  }
+
+  call(kind, command, at, ms) {
+    if (this.calls.length >= MAX_TIMED) return;
+    const shell = kind === "shell" && typeof command === "string";
+    this.calls.push({
+      kind,
+      ...(shell ? { command: command.slice(0, COMMAND_HEAD) } : {}),
+      at: this.since(at),
+      ms: Math.max(0, Math.round(ms)),
+    });
+  }
+
+  closeTurn() {
+    if (this.turnStart === undefined) return;
+    if (this.turns.length < MAX_TIMED) {
+      this.turns.push({
+        at: this.since(this.turnStart),
+        ms: Math.max(0, Math.round(this.now() - this.turnStart)),
+        retries: this.retries,
+        rate_limit_wait_ms: Math.round(this.rateLimitWaitMs),
+      });
+    }
+    this.turnStart = undefined;
+    this.retries = 0;
+    this.rateLimitWaitMs = 0;
+  }
+
+  /** What the run spent, for its reply: calls still running count until now. */
+  report() {
+    for (const id of [...this.open.keys()]) this.ended(id);
+    this.closeTurn();
+    return { calls: this.calls, turns: this.turns };
+  }
+}
+
+/** Times Claude's tool calls and retries from the SDK's `message`. */
+function timeClaude(timing, message) {
+  const content = Array.isArray(message.message?.content) ? message.message.content : [];
+  if (message.type === "assistant") {
+    for (const block of content) {
+      if (block?.type !== "tool_use") continue;
+      const kind = claudeToolKind(block.name);
+      timing.started(block.id, kind, block.name === "Bash" ? block.input?.command : undefined);
+    }
+  } else if (message.type === "user") {
+    for (const block of content) {
+      if (block?.type === "tool_result") timing.ended(block.tool_use_id);
+    }
+  } else if (message.type === "system" && message.subtype === "api_retry") {
+    timing.retried(message.error_status === 429, Number(message.retry_delay_ms));
+  }
+}
+
+/** Times Codex's tool calls from a streamed `event`. */
+function timeCodex(timing, event) {
+  const item = event.item;
+  const kind = {
+    command_execution: "shell",
+    file_change: "edit",
+    mcp_tool_call: "mcp",
+  }[item?.type];
+  if (!kind) return;
+  if (event.type === "item.started") timing.started(item.id, kind, item.command);
+  else if (event.type === "item.completed") timing.ended(item.id, kind, item.command);
+}
+
 export async function runClaude(
   { prompt, cwd, model, effort, context, access, mcp, question_only, review_files, images = [], changes = [] },
   abortController,
-  { loadSdk = () => import("@anthropic-ai/claude-agent-sdk") } = {},
+  { loadSdk = () => import("@anthropic-ai/claude-agent-sdk"), timing = new Timing() } = {},
 ) {
   const { query } = await loadSdk();
   // `max`: the model's largest window, where the SDK lists a larger one for it.
@@ -816,6 +944,7 @@ export async function runClaude(
     // The session's first message says which model answers.
     if (message.type === "system" && message.subtype === "init") used = message.model;
     if (message.type === "result") result = message;
+    timeClaude(timing, message);
   }
   if (!result) throw new Error("Claude returned no result");
   if (result.subtype !== "success" || result.is_error) {
@@ -1073,6 +1202,7 @@ let codex;
 export async function runCodex(request, abortController, {
   launch = spawnCodexQuestion,
   loadSdk = () => import("@openai/codex-sdk"),
+  timing = new Timing(),
 } = {}) {
   const { prompt, cwd, model, effort, access, mcp, question_only, images = [] } = request;
   if (Object.keys(mcp ?? {}).length > 0) throw new Error("Codex tasks can't use MCP servers here");
@@ -1101,13 +1231,36 @@ export async function runCodex(request, abortController, {
   const input = images.length === 0
     ? prompt
     : [{ type: "text", text: prompt }, ...images.map((path) => ({ type: "local_image", path }))];
-  const turn = await thread.run(input, { signal: abortController.signal });
+  const turn = await codexTurn(thread, input, abortController.signal, timing);
   return {
     text: turn.finalResponse,
     model: model ?? codexConfigModel(),
     effort: effort ?? undefined,
     usage: codexUsage(turn),
   };
+}
+
+/** Runs Codex's turn on `thread`, timing its tool calls from its events where the SDK streams
+ * them: the final response and usage as `thread.run` gives them, failing only on `turn.failed`
+ * as it does. An `error` event is a stream error Codex retries itself, counted as a retry. */
+async function codexTurn(thread, input, signal, timing) {
+  if (typeof thread.runStreamed !== "function") return thread.run(input, { signal });
+  const { events } = await thread.runStreamed(input, { signal });
+  let finalResponse = "";
+  let usage = null;
+  for await (const event of events) {
+    timeCodex(timing, event);
+    if (event.type === "item.completed" && event.item?.type === "agent_message") {
+      finalResponse = event.item.text;
+    } else if (event.type === "turn.completed") {
+      usage = event.usage;
+    } else if (event.type === "turn.failed") {
+      throw new Error(event.error?.message ?? "Codex turn failed");
+    } else if (event.type === "error") {
+      timing.retried(false);
+    }
+  }
+  return { finalResponse, usage };
 }
 
 const PROVIDERS = { claude: runClaude, codex: runCodex };
@@ -1138,6 +1291,7 @@ async function handle(line) {
   }
   const controller = new AbortController();
   running.set(id, controller);
+  const timing = new Timing();
   try {
     const run = PROVIDERS[provider];
     if (!run) throw new Error(`unknown provider: ${provider}`);
@@ -1145,12 +1299,18 @@ async function handle(line) {
     if (request.review_files && (access !== "read-only" || Object.keys(request.mcp ?? {}).length)) {
       throw new Error("sign-off reviews can only read files in their review folder");
     }
-    const { text, model, effort, usage, context_window, context_tier } = await run(request, controller);
+    const { text, model, effort, usage, context_window, context_tier } = await run(request, controller, { timing });
     reply({
       id, ok: true, text, model: model || undefined, effort: effort || undefined, usage, context_window, context_tier,
+      timing: timing.report(),
     });
   } catch (err) {
-    reply({ id, ok: false, error: controller.signal.aborted ? "cancelled" : String(err?.message ?? err) });
+    reply({
+      id,
+      ok: false,
+      error: controller.signal.aborted ? "cancelled" : String(err?.message ?? err),
+      timing: timing.report(),
+    });
   } finally {
     running.delete(id);
   }

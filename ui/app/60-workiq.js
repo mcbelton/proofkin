@@ -1136,13 +1136,7 @@ function trackerPlanLink(plan) {
     onclick: (event) => {
       event.preventDefault();
       $("#tracker-items-dialog").close();
-      const card = document.getElementById(`plan-${plan}`);
-      if (!card) {
-        toast(`Plan ${plan} isn't in Tasks any more`, "error");
-        return;
-      }
-      card.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-      card.focus();
+      taskGroupsReveal(`plan:${plan}`);
     },
   }, `plan ${plan}`);
 }

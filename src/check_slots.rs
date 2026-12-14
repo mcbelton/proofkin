@@ -407,6 +407,21 @@ impl Machine {
             ..self.gauge.sample_now(&self.home, self.worktrees.as_deref())
         }
     }
+
+    /// The machine's load now, for the timing of a task's model run that holds one of its task
+    /// locks (#2470): processor use over the last minute, available memory, and the other
+    /// tasks its agents run. Read as admission reads it, at most every 30 seconds.
+    pub fn load_now(&self) -> crate::llm::timing::LoadSample {
+        let resources = self.gauge.read(&self.home, None);
+        crate::llm::timing::LoadSample {
+            cpu_percent: resources.cpu_percent,
+            memory_available: resources.memory_available,
+            other_tasks: self
+                .running_tasks()
+                .ok()
+                .map(|running| u32::try_from(running.saturating_sub(1)).unwrap_or(u32::MAX)),
+        }
+    }
 }
 
 fn read_machine_id(path: &Path) -> Result<Option<String>> {

@@ -3,7 +3,9 @@
 // cancelled ones and keeps the failed ones. Each finished card has a checkbox; once one is
 // ticked, a bar offers Clear selected (N), Select failed and Select all finished. A plan and
 // the runs that resume it are one card, with one checkbox on its outer card, and clear
-// together (ui/plan-family.js). The pure helpers at the
+// together (ui/plan-family.js). While the section's filters or the pane's find hide some cards
+// (ui/task-groups.js), Select failed, Select all finished and Clear finished act on the cards
+// shown and say how many are hidden. The pure helpers at the
 // top are tested in node (tests/task_clear.test.cjs); the rest uses app.js helpers ($, el,
 // api, toast, confirmDialog, stamp, state, renderTasks) when it runs.
 "use strict";
@@ -86,19 +88,31 @@ function taskClearKept(tasks) {
 }
 
 /** The Tasks head: Clear finished, disabled with the reason while nothing can be cleared, and
- * how many failed plans and tasks are kept, with Select failed. */
-function renderTaskClearHead(tasks) {
+ * how many failed plans and tasks are kept, with Select failed. While filters or the find
+ * hide some cards (`shown`, the keys of those shown; null shows all), both count only the
+ * cards shown and say how many more the filters hide. */
+function renderTaskClearHead(tasks, shown = null) {
   const button = $("#clear-tasks-btn");
-  const none = !taskClearFinished(tasks).length;
+  const finished = taskClearFinished(tasks);
+  const here = shown ? finished.filter((i) => shown.has(i.key)) : finished;
+  const none = !here.length;
+  const hidden = finished.length - here.length;
+  const why = !none ? hidden ? `Clears the ${here.length} finished shown; ${hidden} more ${hidden === 1 ? "is" : "are"} hidden and stay${hidden === 1 ? "s" : ""}` : ""
+    : hidden ? `Nothing finished is shown: ${hidden} ${hidden === 1 ? "is" : "are"} hidden` : TASK_CLEAR_NOTHING;
   if (none && button.contains(document.activeElement)) $("#tasks-h").focus();
   button.disabled = none;
-  if (none) button.setAttribute("title", TASK_CLEAR_NOTHING);
+  if (why) button.setAttribute("title", why);
   else button.removeAttribute("title");
-  taskClearSay($("#clear-tasks-why"), none ? TASK_CLEAR_NOTHING : "");
-  const failed = taskClearItems(tasks).filter((i) => i.status === "failed").length;
+  taskClearSay($("#clear-tasks-why"), why);
+  const allFailed = taskClearItems(tasks).filter((i) => i.status === "failed");
+  const failed = shown ? allFailed.filter((i) => shown.has(i.key)).length : allFailed.length;
+  const hiddenFailed = allFailed.length - failed;
   const count = $("#task-failed-count");
-  count.hidden = !failed;
-  taskClearSay(count, failed ? `${failed} failed, kept until you clear them` : "");
+  count.hidden = !failed && !hiddenFailed;
+  taskClearSay(count, [
+    failed ? `${failed} failed, kept until you clear them` : "",
+    hiddenFailed ? `${hiddenFailed} ${failed ? "more " : ""}failed hidden` : "",
+  ].filter(Boolean).join("; "));
   const select = $("#select-failed-head-btn");
   if (!failed && select.contains(document.activeElement)) $("#tasks-h").focus();
   select.hidden = !failed;
@@ -112,11 +126,21 @@ function taskClearPrune(picked, tasks) {
 }
 
 /** Adds to `picked` what Select failed (`which` "failed") or Select all finished
- * ("finished") picks of `tasks`, keeping what was picked; how many it added. */
-function taskClearSelect(picked, tasks, which) {
+ * ("finished") picks of `tasks`, keeping what was picked; how many it added. With `shown`
+ * (the keys of the cards shown, see renderTaskClearHead), only those. */
+function taskClearSelect(picked, tasks, which, shown = null) {
   const before = picked.size;
-  for (const i of taskClearItems(tasks)) if (which === "finished" || i.status === which) picked.add(i.key);
+  for (const i of taskClearItems(tasks)) {
+    if ((which === "finished" || i.status === which) && (!shown || shown.has(i.key))) picked.add(i.key);
+  }
   return picked.size - before;
+}
+
+/** How many of what Select failed or Select all finished (`which`) would pick of `tasks` the
+ * filters hide (not in `shown`; none without it). */
+function taskClearHidden(tasks, which, shown = null) {
+  if (!shown) return 0;
+  return taskClearItems(tasks).filter((i) => (which === "finished" || i.status === which) && !shown.has(i.key)).length;
 }
 
 /** The body of DELETE /api/tasks for `picked`: its plans and its tasks by ID. A plan picked
@@ -147,12 +171,12 @@ function taskClearName(item) {
   return `Select ${what}${along} (${item.status}) to clear`;
 }
 
-/** Puts a checkbox on the title line of each finished card in `list` (the cards
- * renderTasks drew from `tasks`), ticked as picked, and gives focus back to the one that
- * had it before the list was drawn again (`focused`, its key). */
+/** Puts a checkbox on the title line of each finished card in `list` (the list renderTasks
+ * drew from `tasks`, or the cards it drew), ticked as picked, and gives focus back to the one
+ * that had it before the list was drawn again (`focused`, its key). */
 function taskClearMark(list, tasks, focused = null) {
   const items = new Map(taskClearItems(tasks).map((i) => [i.key, i]));
-  for (const card of list.children) {
+  for (const card of Array.isArray(list) ? list : list.children) {
     const key = card.hasAttribute("data-plan") ? `plan:${card.getAttribute("data-plan")}`
       : card.hasAttribute("data-task") ? `task:${card.getAttribute("data-task")}` : null;
     const item = items.get(key);
@@ -209,16 +233,56 @@ function renderTaskClearBar() {
   }
 }
 
-/** Select failed or Select all finished (`which`): picks them, keeping what was picked. */
+/** The keys of the cards Tasks shows while its filters or the find hide some, else null. */
+function taskClearShown() {
+  return typeof taskGroupsShown === "function" ? taskGroupsShown() : null;
+}
+
+/** Select failed or Select all finished (`which`): picks them, keeping what was picked; of
+ * the cards shown, saying how many more the filters hide. */
 function taskClearSelectAll(which) {
-  const added = taskClearSelect(taskClearPicked, state.tasks, which);
+  const shown = taskClearShown();
+  const added = taskClearSelect(taskClearPicked, state.tasks, which, shown);
+  const hidden = taskClearHidden(state.tasks, which, shown);
   $("#task-clear-error").textContent = "";
   renderTasks();
+  const more = hidden ? ` ${hidden} more ${which} ${hidden === 1 ? "is" : "are"} hidden, not selected.` : "";
   // Nothing more to tick: say so, rather than seem to do nothing.
   if (!added) {
-    $("#task-clear-status").textContent = which === "failed"
-      ? "No other failed plans or tasks to select."
-      : "Every finished plan and task is selected.";
+    $("#task-clear-status").textContent = (which === "failed"
+      ? `No other failed plans or tasks${shown ? " shown" : ""} to select.`
+      : `Every finished plan and task${shown ? " shown" : ""} is selected.`) + more;
+  } else if (hidden) {
+    $("#task-clear-status").textContent = `${added} shown selected.${more}`;
+  }
+}
+
+/** Clear finished while filters or the find hide some cards: asks once, saying how many it
+ * clears and how many the filters hide, then clears only the finished ones shown (`shown`,
+ * their keys); failed ones stay, as Clear finished always keeps them. */
+async function taskClearShownFinished(shown) {
+  const finished = taskClearFinished(state.tasks);
+  const picked = new Set(finished.filter((i) => shown.has(i.key)).map((i) => i.key));
+  if (!picked.size) return;
+  const words = taskClearWords(picked);
+  const hidden = finished.length - picked.size;
+  const rest = hidden ? ` ${hidden} more finished ${hidden === 1 ? "is" : "are"} hidden and stay${hidden === 1 ? "s" : ""}.` : "";
+  const ok = await confirmDialog({
+    title: `Clear the ${words} shown?`,
+    body: `The ${words} shown, done or cancelled, leave this list, a plan with all its steps and the runs that resume it.${rest} Failed plans and tasks stay until you clear them, and so do evidence runs.`,
+    confirm: "Clear finished",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await api("/api/tasks", { method: "DELETE", body: JSON.stringify(taskClearBody(picked, state.tasks)) });
+    for (const key of picked) taskClearPicked.delete(key);
+    state.tasks = res.tasks;
+    renderTasks();
+    if ($("#clear-tasks-btn").disabled) $("#tasks-h").focus();
+    toast(`Cleared ${words}.${rest}`);
+  } catch (err) {
+    toast(err.message, "error");
   }
 }
 

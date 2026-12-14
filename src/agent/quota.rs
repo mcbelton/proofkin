@@ -292,6 +292,7 @@ mod tests {
             model: None,
             fallback: None,
             usage: None,
+            timing: Vec::new(),
         }
     }
 

@@ -68,6 +68,8 @@ Object.assign(sandbox, {
   submitComposer: () => assert.fail("Enter in a watch field never sends a message"),
 });
 vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
+// A plan's link shows its card in Tasks through taskGroupsReveal.
+vm.runInContext(fs.readFileSync(path.join(ui, "task-groups.js"), "utf8"), sandbox, { filename: "task-groups.js" });
 const D = vm.runInContext("({ developState, developShow, developOpen, developComposer, loadDevelop, initDevelop })", sandbox);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 

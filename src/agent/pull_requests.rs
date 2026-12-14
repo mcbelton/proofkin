@@ -695,6 +695,7 @@ impl Inner {
                 model: None,
                 fallback: None,
                 usage: None,
+                timing: Vec::new(),
             })
         };
         let agent = Arc::clone(self);

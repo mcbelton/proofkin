@@ -901,6 +901,7 @@ impl Inner {
             model: None,
             fallback: None,
             usage: None,
+            timing: Vec::new(),
         })
     }
 
@@ -1797,6 +1798,8 @@ Your task:
             .collect();
         let mut resolving_update = false;
         let mut fallback_progress = None;
+        // What each attempt's model runs spent their time on, for the run ledger (#2470).
+        let mut timings = crate::llm::timing::Attempts::default();
         while used < attempts || resolving_update || fallback_progress.is_some() {
             let resolving = std::mem::take(&mut resolving_update);
             let switching = fallback_progress.take();
@@ -1836,24 +1839,42 @@ Your task:
                     crate::evidence::KEPT_WORK_COMMITTED,
                     None,
                 ))
-            } else if let Some(activity) = &activity {
-                activity
-                    .during(
-                        executor.execute_with_activity(&prompt, &ctx, Some(activity)),
-                        |activity| {
-                            self.send_progress(
-                                id,
-                                task_id,
-                                Progress {
-                                    activity: Some(activity),
-                                    ..progress.clone()
-                                },
-                            );
-                        },
-                    )
-                    .await
             } else {
-                executor.execute(&prompt, &ctx).await
+                let timing = timings.recorder(used);
+                ctx.timing = Some(timing.clone());
+                let model_started = std::time::Instant::now();
+                let run = async {
+                    if let Some(activity) = &activity {
+                        activity
+                            .during(
+                                executor.execute_with_activity(&prompt, &ctx, Some(activity)),
+                                |activity| {
+                                    self.send_progress(
+                                        id,
+                                        task_id,
+                                        Progress {
+                                            activity: Some(activity),
+                                            ..progress.clone()
+                                        },
+                                    );
+                                },
+                            )
+                            .await
+                    } else {
+                        executor.execute(&prompt, &ctx).await
+                    }
+                };
+                // The machine's load while the model runs, sampled as it runs.
+                let machine = self.machine.as_ref();
+                let ran = crate::llm::timing::sampling_load(
+                    &timing,
+                    || machine.map(crate::check_slots::Machine::load_now),
+                    run,
+                )
+                .await;
+                timings.ran(used, model_started, std::time::Instant::now());
+                ctx.timing = None;
+                ran
             };
             let ran = match ran {
                 Ok(ran) => ran,
@@ -2158,6 +2179,7 @@ Your task:
                 )
                 .await;
             results = checked;
+            timings.checked(used, &results);
             for note in notes {
                 if !updates.contains(&note) {
                     updates.push(note);
@@ -2463,6 +2485,7 @@ Your task:
             model: crate::models::shown_model(model, effort.as_deref(), window_used.as_ref()),
             fallback,
             usage,
+            timing: timings.finish(),
         })
     }
 

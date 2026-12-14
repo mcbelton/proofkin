@@ -20,6 +20,10 @@
 //!   ([`Event`]);
 //! - the tool calls, edits and files changed its member reported (counts, and whether the
 //!   files were only documentation);
+//! - where each attempt's model spent its time, as its member timed it ([`Timing`], #2470):
+//!   its tool calls' time by kind, its shell commands' by class (build, test, git, other), its
+//!   model turns' time with the provider's retries and rate-limit waits, its machine's load,
+//!   and its checks' build and run times;
 //! - what its task's result says it used ([`Usage`]): tokens, premium requests and cost.
 //!
 //! It totals them ([`Totals`]) per step, per run ([`RunLedger::runs`]) and per issue: the
@@ -55,6 +59,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::agent::Delivered;
 use crate::evidence::{EvidenceKind, MAX_ATTEMPTS};
+use crate::llm::timing::{
+    AttemptTiming, CheckTime, LONGEST_MS, Load, ProviderTime, ShellClass, ToolKind, Total,
+};
 use crate::plan::{Plan, RunPauses, Step, StepState};
 use crate::protocol::{Phase, Progress, Waiting};
 use crate::retro::{AttemptEnd, Observation, RoundKind};
@@ -547,6 +554,96 @@ pub struct Attempt {
     pub files_changed: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docs_only: Option<bool>,
+    /// What its model spent its time on, as its member timed it (#2470); none from a member
+    /// that doesn't, or a reading this version can't make out.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub timing: Option<Timing>,
+}
+
+/// What an attempt's model spent its time on, as its member timed it and sent it with its
+/// task's result (#2470): its tool calls' time by kind and its shell commands' by class, its
+/// model turns' time with the provider's retries and rate-limit waits, its machine's load while
+/// it ran, and its checks' build and run times. Only kinds, classes, times, counts and load
+/// numbers: never a command, its output or a file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Timing {
+    /// How long its model ran, while the member's machine was awake.
+    pub model_ms: u64,
+    /// Its tool calls by kind (`shell`, `read`, `edit`, `mcp`, `other`), and its shell
+    /// commands by class (`build`, `test`, `git`, `other`): how many, and their time.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub kinds: BTreeMap<ToolKind, Total>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shell: BTreeMap<ShellClass, Total>,
+    /// Its model turns, added up: how many and their time, the time to their first tokens,
+    /// the provider's retries and its waits on rate limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderTime>,
+    /// Its member's machine's load while its model ran, sampled every 30 s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
+    /// Its checks' times, each with its build apart from its run where the runner said.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckTime>,
+}
+
+impl Timing {
+    /// What the ledger keeps of a member's timing of an attempt: its totals (not each call or
+    /// turn, so the ledger's size stays bounded), its checks' names kept as any name, and
+    /// readings no member could have made (over 100% CPU, a time over [`LONGEST_MS`]) brought
+    /// within bounds.
+    fn of(timed: &AttemptTiming) -> Self {
+        let ms = |ms: u64| ms.min(LONGEST_MS);
+        let provider = timed.provider.map(|provider| ProviderTime {
+            ms: ms(provider.ms),
+            first_token_ms: ms(provider.first_token_ms),
+            rate_limit_wait_ms: ms(provider.rate_limit_wait_ms),
+            ..provider
+        });
+        let load = timed.load.map(|mut load| {
+            load.cpu_avg = load.cpu_avg.map(|cpu| cpu.min(100));
+            load.cpu_peak = load.cpu_peak.map(|cpu| cpu.min(100));
+            load.cpu_samples = load.cpu_samples.min(load.samples);
+            load.cpu_busy = load.cpu_busy.min(load.cpu_samples);
+            load.task_samples = load.task_samples.min(load.samples);
+            load
+        });
+        Self {
+            model_ms: ms(timed.model_ms),
+            kinds: bounded(&timed.kinds),
+            shell: bounded(&timed.shell),
+            provider,
+            load,
+            checks: timed
+                .checks
+                .iter()
+                .take(MAX_CHECKS)
+                .map(|check| CheckTime {
+                    name: clean(&check.name),
+                    ms: ms(check.ms),
+                    build_ms: check.build_ms.map(ms),
+                    run_ms: check.run_ms.map(ms),
+                })
+                .collect(),
+        }
+    }
+
+    /// Its shell commands' time in class `class`.
+    pub fn shell_ms(&self, class: ShellClass) -> u64 {
+        self.shell.get(&class).map_or(0, |total| total.ms)
+    }
+}
+
+/// `totals`, each time no longer than [`LONGEST_MS`].
+fn bounded<K: Copy + Ord>(totals: &BTreeMap<K, Total>) -> BTreeMap<K, Total> {
+    totals
+        .iter()
+        .map(|(key, total)| {
+            let ms = total.ms.min(LONGEST_MS);
+            (*key, Total { ms, ..*total })
+        })
+        .collect()
 }
 
 /// A maintenance round of a pull request step: what it was about, as its member said when it
@@ -1894,9 +1991,9 @@ impl Book {
     }
 }
 
-/// Takes in what a task's result says of `execution`: the model it ran with, what it used, how
-/// its attempts ended and the files its commit changed. Its output, and its evidence's commands
-/// and outputs, are never kept.
+/// Takes in what a task's result says of `execution`: the model it ran with, what it used, where
+/// each attempt's model spent its time ([`Timing`]), how its attempts ended and the files its
+/// commit changed. Its output, and its evidence's commands and outputs, are never kept.
 fn took_in(execution: &mut Execution, delivered: &Delivered) {
     if let Some(named) = &delivered.model {
         // As its member names them: kept as the ledger keeps any name.
@@ -1914,6 +2011,13 @@ fn took_in(execution: &mut Execution, delivered: &Delivered) {
         .as_ref()
         .map(Usage::of)
         .filter(|usage| !usage.is_empty());
+    if execution.rounds.is_empty() {
+        for timed in delivered.timing.iter().take(MAX_ATTEMPTS as usize) {
+            if let Some(attempt) = attempt_mut(&mut execution.attempts, timed.attempt) {
+                attempt.timing.get_or_insert_with(|| Timing::of(timed));
+            }
+        }
+    }
     let Some(evidence) = delivered.evidence.as_ref().filter(|_| delivered.verified) else {
         return;
     };
@@ -2893,6 +2997,127 @@ mod tests {
             (round.kind, round.failing_checks.as_slice()),
             (Some(RoundKind::Ci), ["test".to_owned()].as_slice())
         );
+    }
+
+    /// Issue #2470: each attempt's timing that a task's result carries reaches the ledger as
+    /// its totals only: tool calls' time by kind, shell commands' by class, the model turns'
+    /// time with their retries and rate-limit waits, the machine's load and the checks' build
+    /// and run times. Each call and turn, and an attempt the task can't have had, aren't kept;
+    /// a CPU reading over 100% and a time longer than a week are brought within bounds. An
+    /// older ledger without timing, or with one this version can't read, loads without it.
+    #[test]
+    fn each_attempts_timing_reaches_the_ledger_as_its_totals_only() {
+        use crate::llm::timing::{ModelTurn, ToolCall};
+        let dir = tempfile::tempdir().unwrap();
+        let time = Time::new();
+        let plan = Plan::parse("build @w1:app Build it").unwrap();
+        let ledger = Ledger::open_with(dir.path(), "r1", None, time.clock());
+        ledger.begin(&plan, &RunPauses::default());
+        let total = |calls, ms| Total { calls, ms };
+        let shell = ToolCall {
+            kind: ToolKind::Shell,
+            class: Some(ShellClass::Test),
+            ms: 240 * S,
+        };
+        let turn = ModelTurn {
+            first_token_ms: Some(2 * S),
+            ms: 30 * S,
+            retries: 1,
+            rate_limit_wait_ms: 20 * S,
+        };
+        let provider = ProviderTime {
+            turns: 2,
+            ms: 60 * S,
+            first_token_ms: 4 * S,
+            retries: 1,
+            rate_limit_wait_ms: 20 * S,
+        };
+        let load = Load {
+            samples: 10,
+            cpu_avg: Some(140),
+            cpu_peak: Some(250),
+            cpu_busy: 12,
+            cpu_samples: 10,
+            memory_available_avg: Some(4 << 30),
+            memory_available_min: Some(2 << 30),
+            other_tasks_sum: 20,
+            other_tasks_peak: 3,
+            task_samples: 10,
+        };
+        let timed = AttemptTiming {
+            attempt: 1,
+            model_ms: 600 * S,
+            calls: vec![shell; 3],
+            kinds: BTreeMap::from([
+                (ToolKind::Shell, total(3, 720 * S)),
+                (ToolKind::Edit, total(4, 9 * S)),
+            ]),
+            shell: BTreeMap::from([(ShellClass::Test, total(3, LONGEST_MS + 1))]),
+            turns: vec![turn; 2],
+            provider: Some(provider),
+            load: Some(load),
+            checks: vec![CheckTime {
+                name: "test".into(),
+                ms: 90 * S,
+                build_ms: Some(60 * S),
+                run_ms: Some(30 * S),
+            }],
+        };
+        let beyond = AttemptTiming {
+            attempt: MAX_ATTEMPTS + 1,
+            ..timed.clone()
+        };
+        ledger.state("build", &running("w1", None));
+        ledger.placed("build", "w1", Some(1));
+        let built = Ok(Delivered {
+            ok: true,
+            timing: vec![timed, beyond],
+            ..Delivered::default()
+        });
+        ledger.task_ended("build", "w1", &built, TaskEnd::Finished, None);
+        ledger.state("build", &done("w1"));
+        ledger.finish(&record("r1", &plan, &[("build", done("w1"))], &[]));
+
+        let saved = RunLedger::load(dir.path(), "r1").unwrap();
+        let attempts = &saved.steps["build"].executions[0].attempts;
+        let kept = Timing {
+            model_ms: 600 * S,
+            kinds: BTreeMap::from([
+                (ToolKind::Shell, total(3, 720 * S)),
+                (ToolKind::Edit, total(4, 9 * S)),
+            ]),
+            shell: BTreeMap::from([(ShellClass::Test, total(3, LONGEST_MS))]),
+            provider: Some(provider),
+            load: Some(Load {
+                cpu_avg: Some(100),
+                cpu_peak: Some(100),
+                cpu_busy: 10,
+                ..load
+            }),
+            checks: vec![CheckTime {
+                name: "test".into(),
+                ms: 90 * S,
+                build_ms: Some(60 * S),
+                run_ms: Some(30 * S),
+            }],
+        };
+        let timings: Vec<_> = attempts.iter().map(|a| (a.n, a.timing.as_ref())).collect();
+        assert_eq!(timings, [(1, Some(&kept))]);
+        let text = std::fs::read_to_string(RunLedger::path(dir.path(), "r1")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let attempt = &json["steps"]["build"]["executions"][0]["attempts"][0]["timing"];
+        assert_eq!(
+            attempt["kinds"]["shell"],
+            serde_json::json!({"calls": 3, "ms": 720_000})
+        );
+        assert_eq!(attempt["calls"], serde_json::Value::Null, "{attempt}");
+        assert_eq!(attempt["turns"], serde_json::Value::Null, "{attempt}");
+
+        // An older ledger's attempt, and one whose timing this version can't read.
+        let older: Attempt = serde_json::from_str(r#"{"n": 1}"#).unwrap();
+        let unread: Attempt = serde_json::from_str(r#"{"n": 2, "timing": [1, 2]}"#).unwrap();
+        assert_eq!((older.n, older.timing), (1, None));
+        assert_eq!((unread.n, unread.timing), (2, None));
     }
 
     /// Issue #2267: a missing, older or malformed ledger fails no run and no reader: reading

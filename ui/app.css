@@ -1696,6 +1696,8 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .run-stats-bar { display: inline-block; width: 64px; height: 8px; margin-right: 6px; overflow: hidden; vertical-align: middle; border-radius: 4px; background: var(--surface-3); }
 .run-stats-bar > span { display: block; height: 100%; background: var(--accent); }
 .run-stats-flags { display: flex; flex-direction: column; gap: 6px; }
+.run-stats-timing { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.run-stats-timing h4 { margin: 0; font-size: 13px; }
 .run-stats-flags h4 { margin: 0; font-size: 13px; }
 .run-stats-flag-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .run-stats-flag { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); background: var(--surface-2); }
@@ -1817,6 +1819,66 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .task-clear-bar .form-error { flex-basis: 100%; }
 .task-clear-bar .form-error:empty { display: none; }
 .task-clear-bar #task-clear-kept { flex-basis: 100%; margin: 0; }
+/* A section's filter-and-sort toolbar (ui/pane-filter.js, #2497): a pressed chip shows it by a
+   check mark and a thicker border, not by color alone. */
+.pane-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; }
+.pane-filter-chips, .pane-filter-sort { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pane-filter-chip { min-height: 24px; font: inherit; font-size: 12.5px; }
+.pane-filter-chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); color: var(--text); }
+.pane-filter-chip[aria-pressed="true"]::before { content: "✓ " / ""; }
+.pane-filter .btn.small { align-self: center; margin-left: auto; }
+.pane-filter .btn[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
+.pane-filter-chip-list { display: inline-flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.pane-filter-chip { overflow-wrap: anywhere; }
+.pane-filter-more { flex-basis: 100%; order: 1; }
+.pane-filter-more > summary { cursor: pointer; font-size: 13px; color: var(--muted); width: fit-content; }
+.pane-filter-more > summary:hover { color: var(--text); }
+.pane-filter-more-body { display: flex; flex-direction: column; gap: 8px; padding: 8px 0 2px; }
+/* Tasks by status (ui/task-groups.js, #2498): each group a heading with a toggle that collapses
+   it, then its cards. */
+.task-filter-host[hidden] { display: none; }
+.task-group { display: flex; flex-direction: column; gap: 8px; }
+.task-group-head { margin: 4px 0 0; font-size: 14px; font-weight: 600; }
+.task-group-ended-earlier .task-group-head { font-size: 13px; }
+.task-group-toggle {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 2px 6px 2px 2px;
+  font: inherit; color: var(--text); background: none; border: 0; border-radius: var(--radius-sm); cursor: pointer;
+}
+.task-group-toggle::before { content: "▾" / ""; display: inline-block; width: 1em; color: var(--muted); transition: transform 0.15s; }
+.task-group-toggle[aria-expanded="false"]::before { transform: rotate(-90deg); }
+.task-group-toggle:hover { background: var(--surface-3); }
+.task-group-list[hidden] { display: none; }
+/* The Tasks pane's find bar (ui/pane-find.js, #2497): a card it doesn't match is hidden by a
+   class of its own, so a card its section hides itself stays so once the find is cleared. */
+.pane-find { display: flex; flex-direction: column; gap: 4px; margin: 0 0 14px; }
+.pane-find label { font-size: 13px; font-weight: 600; }
+.pane-find input {
+  width: 100%; font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 7px 10px;
+}
+.pane-find input[aria-invalid="true"] { border-color: var(--danger); }
+.pane-find p { margin: 0; }
+.pane-find .form-error:empty { display: none; }
+.pane-find-sections ul { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.pane-find-sections a { display: inline-flex; align-items: center; gap: 4px; }
+.pane-find-miss { display: none !important; }
+/* What the find asks of qualifiers, each a chip whose × takes it out; the words it matches,
+   marked in the cards; and a section without a match, folded to its heading. */
+.pane-find-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.pane-find-chips[hidden] { display: none; }
+.pane-find-chip { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px 0 10px; cursor: default; color: var(--text); overflow-wrap: anywhere; }
+.pane-find-chip button {
+  min-width: 24px; min-height: 24px; font: inherit; line-height: 1; color: var(--muted);
+  background: none; border: 0; border-radius: 999px; cursor: pointer;
+}
+.pane-find-chip button:hover { color: var(--text); background: var(--surface-3); }
+mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radius: 2px; box-shadow: 0 0 0 1px var(--warn); }
+.pane-find-folded > :not(.panel-head):not(.pane-find-keep) { display: none !important; }
+.task-reveal { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 13px; }
+.task-reveal[hidden] { display: none; }
+@media (forced-colors: active) {
+  mark.pane-find-mark { background: Mark; color: MarkText; }
+}
 .plan-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--surface-3); }
 .plan-bar .seg { min-width: 6px; }
 .plan-bar .seg.done { background: var(--success); }

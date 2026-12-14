@@ -2704,6 +2704,7 @@ mod tests {
             round: None,
             model_refused: None,
             quota_refused: false,
+            timing: Vec::new(),
         };
         let StepState::Failed { error, .. } =
             StepState::from_delivered("w".into(), &step, delivered(false))

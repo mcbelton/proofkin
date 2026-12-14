@@ -234,6 +234,11 @@ const BRANCHES_JS: &str = include_str!("../ui/branches.js");
 const RESUME_JS: &str = include_str!("../ui/resume.js");
 const TASK_CLEAR_JS: &str = include_str!("../ui/task-clear.js");
 const TASK_ASK_AGAIN_JS: &str = include_str!("../ui/task-ask-again.js");
+/// The filter-and-sort toolbar a pane's sections share (#2497).
+const PANE_FILTER_JS: &str = include_str!("../ui/pane-filter.js");
+/// The Tasks pane's find bar, with its qualifiers and a count per section (#2497).
+const PANE_FIND_JS: &str = include_str!("../ui/pane-find.js");
+const TASK_GROUPS_JS: &str = include_str!("../ui/task-groups.js");
 const PLAN_FAMILY_JS: &str = include_str!("../ui/plan-family.js");
 const PLAN_PRIORITY_JS: &str = include_str!("../ui/plan-priority.js");
 const PLANS_GRAPH_JS: &str = include_str!("../ui/plans-graph.js");
@@ -2910,6 +2915,18 @@ async fn start_inner(
         .route(
             "/task-ask-again.js",
             get(|| async { asset("text/javascript; charset=utf-8", TASK_ASK_AGAIN_JS) }),
+        )
+        .route(
+            "/pane-filter.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PANE_FILTER_JS) }),
+        )
+        .route(
+            "/pane-find.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PANE_FIND_JS) }),
+        )
+        .route(
+            "/task-groups.js",
+            get(|| async { asset("text/javascript; charset=utf-8", TASK_GROUPS_JS) }),
         )
         .route(
             "/layout.js",

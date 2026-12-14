@@ -7,6 +7,7 @@ pub mod changes;
 pub mod copilot;
 pub mod images;
 pub mod policy;
+pub mod timing;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -436,6 +437,9 @@ pub struct TaskContext {
     /// while the task runs or its result waits for its requester (see
     /// [`crate::housekeeping`]). None: nobody asks.
     pub sessions: Option<crate::housekeeping::SessionIds>,
+    /// Told what the task's model runs spend their time on: tool calls, model turns (see
+    /// [`timing`]). None: nobody asks.
+    pub timing: Option<timing::TimingRecorder>,
 }
 
 impl TaskContext {
@@ -446,6 +450,7 @@ impl TaskContext {
             mcp: BTreeMap::new(),
             review_files: false,
             sessions: None,
+            timing: None,
         }
     }
 
@@ -962,6 +967,7 @@ impl Executor for SdkExecutor {
                             &choice.allowed,
                             activity,
                             ctx.sessions.as_ref(),
+                            ctx.timing.as_ref(),
                         )
                         .await
                 }
@@ -969,7 +975,14 @@ impl Executor for SdkExecutor {
                     self.bridge
                         .as_ref()
                         .expect("enabled")
-                        .run_task(task, &ctx.workspace, ctx.access, &ctx.mcp, ctx.review_files)
+                        .run_task(
+                            task,
+                            &ctx.workspace,
+                            ctx.access,
+                            &ctx.mcp,
+                            ctx.review_files,
+                            ctx.timing.as_ref(),
+                        )
                         .await
                 }
             }?;

@@ -6734,7 +6734,10 @@ proofkin runs stats --plan 12 --json --profile boss  # plan 12's runs, as JSON
 - **Per run**, newest first: its time split into where it went, largest first (the plan's
   waits, slot and hourly-limit waits, member waits, the model, each check by name, the pull
   request's CI); its premium requests by step, largest first; its totals (tasks, how many are
-  done and cancelled, attempts, rounds, moves, refusals, tokens and cost); and its
+  done and cancelled, attempts, rounds, moves, refusals, tokens and cost); where its models
+  spent their time, as its members timed each attempt (tool calls by kind, the shell's by
+  build, test, git or other, model turns, the machines' load, and checks' builds apart from
+  their runs; never a command or its output); and its
   [bottleneck flags](#run-bottleneck-flags), if it has any.
 - **Per day** (UTC) and **per member**: the tasks the runs placed that day or on that member,
   how many are done and cancelled, their premium requests, and their model and check hours.
@@ -6797,7 +6800,9 @@ like the rest of the page's API) and infers none of it.
 - **Runs** has a card for each run, newest first: its plan and id, with **Open evidence run**
   for one the page lists, its issue, the run it resumes, when it started and finished, and its
   totals; a table of where its time went, each part with its share of the whole, and one of its
-  premium requests by step, largest first; and its flags, each with a name, what it found, its
+  premium requests by step, largest first; for a run whose members timed its attempts, a table
+  of its tool calls by kind, the shell's classes under it, with its model turns, load and
+  checks; and its flags, each with a name, what it found, its
   evidence (the step, round, member, model, check or wait, its numbers and the threshold they
   passed) and the fix it suggests. **Per day** and **Per member** are the command's two tables.
 - The line above the tabs says what the runs are of, how many runs were left out for having no
@@ -6813,12 +6818,14 @@ like the rest of the page's API) and infers none of it.
 <a id="run-bottleneck-flags"></a>**Bottleneck flags.** Each run's stats name what held it up,
 or spent premium requests where a cheaper model would do. A flag has its evidence (the step,
 round, member, model, check or wait, its numbers and the threshold they passed), says what it
-found, and gives the plan change that would have helped. There are eight: a step placed over and
+found, and gives the plan change that would have helped. There are eleven: a step placed over and
 over in a few minutes; many tasks cancelled by a timeout or a pause; a model that ran into the
 hour's cap and went on in another attempt; a pull request's round that ran the whole test suite
 where its CI runs it; a step that waited for its member past its grace; long waits for free
-slots; a check much slower than its member's median; and a step that changed only documentation
-on the run's most expensive model. When a plan finishes without being cancelled, its
+slots; a check much slower than its member's median; a step that changed only documentation
+on the run's most expensive model; a step whose models spent much of their time running tests
+in their shell; a member whose machine's processor was busy for much of the time models ran
+there; and long waits on the providers' rate limits. When a plan finishes without being cancelled, its
 [retrospective](#plans-learn-from-their-runs) gets the flags as facts.
 [Plan conventions](docs/plan-conventions.md#what-a-runs-bottleneck-flags-suggest) says what
 triggers each, with its threshold and evidence, and what it suggests for step size, attempts,
@@ -10006,6 +10013,19 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   evidence run keeps (`plan` in `run.json`, shown by `proofkin runs list` and `runs show`).
   A plan ID is never given to another plan or task, even after **Clear finished** and a
   restart. Starting a resume names both plans: *Resuming run 1716… (plan 7) in plan 9*.
+  The pane's find bar, above its sections, shows only the cards that match words, numbers
+  and qualifiers such as `is:failed`, `peer:`, `plan:` or `since:2d`, says how many match in
+  each section with a link to it, and is kept in the address (`#tasks?q=…`) and the browser's
+  storage: see [Finding in the Tasks pane](docs/tasks-find.md).
+  **Tasks** lists its plans and tasks by status: **Needs you** (a failed or paused step, a
+  held merge, a sign-off or question for you, a plan whose start waits on an overlap),
+  **Running**, **Waiting** and **Ended**, whose work that ended before today starts
+  collapsed. Each group collapses and shows its count, and what you collapse is kept. Its
+  toolbar filters by status, kind (plans, single tasks, chat questions, or started by a
+  lead, the Inbox or a schedule), the peers and squads the work runs on, repository,
+  priority, a pull request and a held merge, and sorts within each group; the find bar
+  applies on top, and **Select failed** and **Clear finished** act on the cards shown: see
+  [Tasks by status](docs/tasks-groups.md).
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for a full-size editor with four views of
   the same plan:

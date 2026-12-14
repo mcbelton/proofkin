@@ -5,6 +5,8 @@
 //! Per run ([`RunStats`]): its time split into what it went to, largest first (the plan's
 //! waits, slot and hourly-limit waits, member waits, the model, each check by name, the pull
 //! request's CI and anything else), its premium requests by step, largest first, its totals,
+//! where its models spent their time, as its members timed each attempt ([`RunTiming`], #2470:
+//! tool calls by kind, shell commands by class, model turns, machine load and check builds),
 //! and its bottleneck flags ([`crate::run_bottlenecks`]). Per day (UTC) and per member
 //! ([`Counts`]): the tasks the runs placed then and there, those done and cancelled, their
 //! premium requests and their model's and checks' time. Each run counts only what it recorded
@@ -31,9 +33,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::llm::timing::{ShellClass, ToolKind};
 use crate::run_bottlenecks::{CheckTimes, Flag, MEDIAN_LOOKBACK_MS};
 use crate::run_ledger::{
-    EventKind, Execution, FILE, Part, RunLedger, Split, StepKind, TaskEnd, Usage,
+    EventKind, Execution, FILE, Part, RunLedger, Split, StepKind, TaskEnd, Timing, Usage,
 };
 
 /// The largest ledger it reads, and run record it reads a plan's ID from: a larger ledger is
@@ -158,9 +161,232 @@ pub struct RunStats {
     /// Where its premium requests went: each step's whose tasks reported some, largest first.
     pub premium_requests_by_step: Vec<StepPremium>,
     pub totals: RunTotals,
+    /// Where its models spent their time, as its members timed each attempt (#2470): none
+    /// when they timed none, as a member too old to time them, or a run from before, didn't.
+    pub timing: Option<RunTiming>,
     /// Its bottleneck flags, each with its evidence and the plan change it suggests (see
     /// [`crate::run_bottlenecks`]).
     pub bottlenecks: Vec<Flag>,
+}
+
+/// Where a run's models spent their time, added up over the attempts its members timed
+/// (#2470). Only kinds, classes, times, counts and load numbers: never a command, its output
+/// or a file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RunTiming {
+    /// The attempts timed, and their models' time.
+    pub attempts: u64,
+    pub model_ms: u64,
+    /// Their tool calls by kind (`shell`, `read`, `edit`, `mcp`, `other`), the longest first.
+    pub kinds: Vec<KindTime>,
+    /// Their shell commands by class (`build`, `test`, `git`, `other`), the longest first.
+    pub shell: Vec<ClassTime>,
+    /// Their model turns, where the providers reported them.
+    pub provider: Option<ProviderTotals>,
+    /// Their members' machines' load while their models ran.
+    pub load: Option<LoadTotals>,
+    /// Their checks by name, the longest first, each with its build apart from its run where
+    /// the runner said.
+    pub checks: Vec<CheckTiming>,
+}
+
+/// The tool calls of a kind: how many, and their time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KindTime {
+    pub kind: ToolKind,
+    pub calls: u64,
+    pub ms: u64,
+}
+
+/// The shell commands of a class: how many, and their time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClassTime {
+    pub class: ShellClass,
+    pub calls: u64,
+    pub ms: u64,
+}
+
+/// Model turns, added up: how many and their time, the time to their first tokens (over the
+/// turns that reported it), the providers' retries and their waits on rate limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ProviderTotals {
+    pub turns: u64,
+    pub ms: u64,
+    pub first_token_ms: u64,
+    pub retries: u64,
+    pub rate_limit_wait_ms: u64,
+}
+
+/// Machines' load while models ran, over `samples` taken every 30 seconds: processor use in
+/// percent on average and at the most, the share of samples at or above
+/// [`crate::llm::timing::BUSY_CPU`]%, available memory on average and at the least, and the
+/// other tasks running on average and at the most. Each is `null` when no sample had it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LoadTotals {
+    pub samples: u64,
+    pub cpu_avg: Option<u32>,
+    pub cpu_peak: Option<u32>,
+    pub cpu_busy_percent: Option<u32>,
+    pub memory_available_avg: Option<u64>,
+    pub memory_available_min: Option<u64>,
+    pub other_tasks_avg: Option<f64>,
+    pub other_tasks_peak: u32,
+}
+
+/// A check's runs: how many and their time, and of it their builds' and their runs' where the
+/// runner said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckTiming {
+    pub check: String,
+    pub runs: u64,
+    pub ms: u64,
+    pub build_ms: Option<u64>,
+    pub run_ms: Option<u64>,
+}
+
+/// [`RunTiming`] as it adds up attempts' timings.
+#[derive(Default)]
+struct TimingSum {
+    attempts: u64,
+    model_ms: u64,
+    kinds: BTreeMap<ToolKind, (u64, u64)>,
+    shell: BTreeMap<ShellClass, (u64, u64)>,
+    provider: Option<ProviderTotals>,
+    load: LoadSum,
+    checks: BTreeMap<String, CheckTiming>,
+}
+
+/// Load readings added up, each with the samples it is over.
+#[derive(Default)]
+struct LoadSum {
+    samples: u64,
+    cpu: (u64, u64),
+    cpu_peak: Option<u32>,
+    busy: (u64, u64),
+    memory: (u128, u64),
+    memory_min: Option<u64>,
+    tasks: (u64, u64),
+    tasks_peak: u32,
+}
+
+impl TimingSum {
+    fn add(&mut self, timing: &Timing) {
+        let add = |sum: &mut u64, n: u64| *sum = sum.saturating_add(n);
+        add(&mut self.attempts, 1);
+        add(&mut self.model_ms, timing.model_ms);
+        for (kind, total) in &timing.kinds {
+            let (calls, ms) = self.kinds.entry(*kind).or_default();
+            add(calls, u64::from(total.calls));
+            add(ms, total.ms);
+        }
+        for (class, total) in &timing.shell {
+            let (calls, ms) = self.shell.entry(*class).or_default();
+            add(calls, u64::from(total.calls));
+            add(ms, total.ms);
+        }
+        if let Some(turns) = &timing.provider {
+            let sum = self.provider.get_or_insert_with(ProviderTotals::default);
+            add(&mut sum.turns, u64::from(turns.turns));
+            add(&mut sum.ms, turns.ms);
+            add(&mut sum.first_token_ms, turns.first_token_ms);
+            add(&mut sum.retries, u64::from(turns.retries));
+            add(&mut sum.rate_limit_wait_ms, turns.rate_limit_wait_ms);
+        }
+        if let Some(load) = &timing.load {
+            let sum = &mut self.load;
+            let samples = u64::from(load.samples);
+            add(&mut sum.samples, samples);
+            let cpu_samples = u64::from(load.cpu_samples);
+            if let Some(avg) = load.cpu_avg.filter(|_| cpu_samples > 0) {
+                add(&mut sum.cpu.0, u64::from(avg.min(100)) * cpu_samples);
+                add(&mut sum.cpu.1, cpu_samples);
+            }
+            sum.cpu_peak = sum.cpu_peak.max(load.cpu_peak.map(|cpu| cpu.min(100)));
+            add(&mut sum.busy.0, u64::from(load.cpu_busy).min(cpu_samples));
+            add(&mut sum.busy.1, cpu_samples);
+            // A timing doesn't say how many samples had memory: weighed by them all.
+            if let Some(avg) = load.memory_available_avg.filter(|_| samples > 0) {
+                sum.memory.0 = sum
+                    .memory
+                    .0
+                    .saturating_add(u128::from(avg) * u128::from(samples));
+                add(&mut sum.memory.1, samples);
+            }
+            if let Some(min) = load.memory_available_min {
+                sum.memory_min = Some(sum.memory_min.map_or(min, |least| least.min(min)));
+            }
+            add(&mut sum.tasks.0, u64::from(load.other_tasks_sum));
+            add(&mut sum.tasks.1, u64::from(load.task_samples));
+            sum.tasks_peak = sum.tasks_peak.max(load.other_tasks_peak);
+        }
+        for check in &timing.checks {
+            let sum = self
+                .checks
+                .entry(check.name.clone())
+                .or_insert_with(|| CheckTiming {
+                    check: check.name.clone(),
+                    runs: 0,
+                    ms: 0,
+                    build_ms: None,
+                    run_ms: None,
+                });
+            add(&mut sum.runs, 1);
+            add(&mut sum.ms, check.ms);
+            if let Some(build) = check.build_ms {
+                add(sum.build_ms.get_or_insert(0), build);
+            }
+            if let Some(run) = check.run_ms {
+                add(sum.run_ms.get_or_insert(0), run);
+            }
+        }
+    }
+
+    fn timing(self) -> Option<RunTiming> {
+        if self.attempts == 0 {
+            return None;
+        }
+        let mut kinds: Vec<KindTime> = self
+            .kinds
+            .into_iter()
+            .map(|(kind, (calls, ms))| KindTime { kind, calls, ms })
+            .collect();
+        kinds.sort_by_key(|kind| std::cmp::Reverse(kind.ms));
+        let mut shell: Vec<ClassTime> = self
+            .shell
+            .into_iter()
+            .map(|(class, (calls, ms))| ClassTime { class, calls, ms })
+            .collect();
+        shell.sort_by_key(|class| std::cmp::Reverse(class.ms));
+        let mut checks: Vec<CheckTiming> = self.checks.into_values().collect();
+        checks.sort_by_key(|check| std::cmp::Reverse(check.ms));
+        let sum = self.load;
+        let ratio = |(total, of): (u64, u64)| {
+            (of > 0).then(|| u32::try_from(total / of).unwrap_or(u32::MAX))
+        };
+        let load = (sum.samples > 0).then(|| LoadTotals {
+            samples: sum.samples,
+            cpu_avg: ratio(sum.cpu),
+            cpu_peak: sum.cpu_peak,
+            cpu_busy_percent: ratio((sum.busy.0.saturating_mul(100), sum.busy.1)),
+            memory_available_avg: (sum.memory.1 > 0).then(|| {
+                u64::try_from(sum.memory.0 / u128::from(sum.memory.1)).unwrap_or(u64::MAX)
+            }),
+            memory_available_min: sum.memory_min,
+            // To a tenth.
+            other_tasks_avg: (sum.tasks.1 > 0)
+                .then(|| (sum.tasks.0 as f64 * 10.0 / sum.tasks.1 as f64).round() / 10.0),
+            other_tasks_peak: sum.tasks_peak,
+        });
+        Some(RunTiming {
+            attempts: self.attempts,
+            model_ms: self.model_ms,
+            kinds,
+            shell,
+            provider: self.provider,
+            load,
+            checks,
+        })
+    }
 }
 
 /// A part of a run's time.
@@ -506,6 +732,7 @@ fn of_run(
     let mut usage = Usage::default();
     let mut totals = RunTotals::default();
     let mut premium_requests_by_step = Vec::new();
+    let mut timing = TimingSum::default();
     for (id, step) in &ledger.steps {
         if let Some(split) = step.time.get(run) {
             time.plus(split);
@@ -521,6 +748,12 @@ fn of_run(
             let in_rounds: usize = execution.rounds.iter().map(|r| r.attempts.len()).sum();
             totals.attempts += (execution.attempts.len() + in_rounds) as u64;
             totals.rounds += execution.rounds.len() as u64;
+            let in_round = execution.rounds.iter().flat_map(|r| &r.attempts);
+            for attempt in execution.attempts.iter().chain(in_round) {
+                if let Some(timed) = &attempt.timing {
+                    timing.add(timed);
+                }
+            }
             if step.kind == StepKind::SignOff {
                 continue;
             }
@@ -567,6 +800,7 @@ fn of_run(
         time_by_part: time_by_part(&time),
         premium_requests_by_step,
         totals,
+        timing: timing.timing(),
         // Once the ledgers its checks' medians need are read.
         bottlenecks: Vec::new(),
     }
@@ -733,12 +967,141 @@ fn render_run(out: &mut String, run: &RunStats) {
         tasks += &format!(" · ${cost:.2}");
     }
     line(out, tasks);
+    if let Some(timing) = &run.timing {
+        render_timing(out, timing);
+    }
     if !run.bottlenecks.is_empty() {
         line(out, format!("  Bottlenecks: {}", run.bottlenecks.len()));
         for flag in &run.bottlenecks {
             line(out, format!("    - {}", flag.says));
             line(out, format!("      Fix: {}", flag.fix));
         }
+    }
+}
+
+/// Where a run's models spent their time (#2470).
+fn render_timing(out: &mut String, timing: &RunTiming) {
+    line(
+        out,
+        format!(
+            "  Inside its models ({} timed): {} of model time",
+            count(timing.attempts, "attempt", "attempts"),
+            span(timing.model_ms)
+        ),
+    );
+    if !timing.kinds.is_empty() {
+        let kinds: Vec<String> = timing
+            .kinds
+            .iter()
+            .map(|kind| {
+                let mut said = format!(
+                    "{} {} in {}",
+                    kind_word(kind.kind),
+                    span(kind.ms),
+                    count(kind.calls, "call", "calls")
+                );
+                if kind.kind == ToolKind::Shell && !timing.shell.is_empty() {
+                    let classes: Vec<String> = timing
+                        .shell
+                        .iter()
+                        .map(|class| format!("{} {}", class_word(class.class), span(class.ms)))
+                        .collect();
+                    said += &format!(" ({})", classes.join(", "));
+                }
+                said
+            })
+            .collect();
+        line(out, format!("    Tool calls: {}", kinds.join("; ")));
+    }
+    if let Some(turns) = &timing.provider {
+        let mut said = format!("    Model turns: {} for {}", turns.turns, span(turns.ms));
+        if turns.first_token_ms > 0 {
+            said += &format!(", {} to their first tokens", span(turns.first_token_ms));
+        }
+        said += &format!(", {}", count(turns.retries, "retry", "retries"));
+        said += &format!(
+            ", {} waiting on rate limits",
+            span(turns.rate_limit_wait_ms)
+        );
+        line(out, said);
+    }
+    if let Some(load) = &timing.load {
+        let mut parts = Vec::new();
+        let mut cpu = Vec::new();
+        if let Some(avg) = load.cpu_avg {
+            cpu.push(format!("{avg}% on average"));
+        }
+        if let Some(peak) = load.cpu_peak {
+            cpu.push(format!("{peak}% at the most"));
+        }
+        if let Some(busy) = load.cpu_busy_percent {
+            cpu.push(format!(
+                "{busy}% of the time at or above {}%",
+                crate::llm::timing::BUSY_CPU
+            ));
+        }
+        if !cpu.is_empty() {
+            parts.push(format!("processor {}", cpu.join(", ")));
+        }
+        let mut memory = Vec::new();
+        if let Some(avg) = load.memory_available_avg {
+            memory.push(format!("{} on average", crate::resources::gib(avg)));
+        }
+        if let Some(min) = load.memory_available_min {
+            memory.push(format!("{} at the least", crate::resources::gib(min)));
+        }
+        if !memory.is_empty() {
+            parts.push(format!("memory available {}", memory.join(", ")));
+        }
+        if let Some(avg) = load.other_tasks_avg {
+            parts.push(format!(
+                "other tasks {avg} on average, {} at the most",
+                load.other_tasks_peak
+            ));
+        }
+        line(
+            out,
+            format!(
+                "    Load ({}): {}",
+                count(load.samples, "sample", "samples"),
+                parts.join("; ")
+            ),
+        );
+    }
+    for check in &timing.checks {
+        let mut said = format!(
+            "    Check {}: {} in {}",
+            check.check,
+            span(check.ms),
+            count(check.runs, "run", "runs")
+        );
+        let split: Vec<String> = [("build", check.build_ms), ("run", check.run_ms)]
+            .into_iter()
+            .filter_map(|(what, ms)| ms.map(|ms| format!("{what} {}", span(ms))))
+            .collect();
+        if !split.is_empty() {
+            said += &format!(" ({})", split.join(", "));
+        }
+        line(out, said);
+    }
+}
+
+fn kind_word(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Shell => "shell",
+        ToolKind::Read => "reads and searches",
+        ToolKind::Edit => "edits",
+        ToolKind::Mcp => "MCP tools",
+        ToolKind::Other => "other tools",
+    }
+}
+
+fn class_word(class: ShellClass) -> &'static str {
+    match class {
+        ShellClass::Build => "build",
+        ShellClass::Test => "test",
+        ShellClass::Git => "git",
+        ShellClass::Other => "other",
     }
 }
 
@@ -1487,5 +1850,207 @@ mod tests {
         );
         assert_eq!(printed["says"], flag.says.as_str());
         assert_eq!(printed["fix"], flag.fix.as_str());
+    }
+
+    /// Issue #2470: a run's stats add up where its models spent their time over the attempts
+    /// its members timed: tool calls per kind and shell commands per class, the longest first,
+    /// the model turns with their retries and rate-limit waits, the machines' load weighed by
+    /// their samples, and each check's builds apart from its runs. `proofkin runs stats` and
+    /// its JSON say so; a run from an older ledger, whose attempts weren't timed, has no
+    /// timing, and its text is as before.
+    #[test]
+    fn a_runs_stats_total_its_attempts_time_per_tool_kind_and_shell_class() {
+        use crate::llm::timing::{CheckTime, Load, ProviderTime, Total};
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let (r1, r2) = ("20261201-100000-000aa", "20261130-100000-000zz");
+        let total = |calls, minutes: u64| Total {
+            calls,
+            ms: minutes * MIN,
+        };
+        let timed = |n, timing| Attempt {
+            n,
+            timing: Some(timing),
+            ..Attempt::default()
+        };
+        let built = Timing {
+            model_ms: 30 * MIN,
+            kinds: BTreeMap::from([
+                (ToolKind::Shell, total(5, 20)),
+                (ToolKind::Edit, total(8, 2)),
+                (ToolKind::Read, total(10, 3)),
+            ]),
+            shell: BTreeMap::from([
+                (ShellClass::Test, total(3, 12)),
+                (ShellClass::Build, total(2, 8)),
+            ]),
+            provider: Some(ProviderTime {
+                turns: 20,
+                ms: 6 * MIN,
+                first_token_ms: MIN,
+                retries: 1,
+                rate_limit_wait_ms: MIN,
+            }),
+            load: Some(Load {
+                samples: 60,
+                cpu_avg: Some(50),
+                cpu_peak: Some(95),
+                cpu_busy: 15,
+                cpu_samples: 60,
+                memory_available_avg: Some(8 * GIB),
+                memory_available_min: Some(4 * GIB),
+                other_tasks_sum: 60,
+                other_tasks_peak: 2,
+                task_samples: 60,
+            }),
+            checks: vec![CheckTime {
+                name: "test".into(),
+                ms: 10 * MIN,
+                build_ms: Some(4 * MIN),
+                run_ms: Some(6 * MIN),
+            }],
+        };
+        let checked = Timing {
+            model_ms: 10 * MIN,
+            kinds: BTreeMap::from([(ToolKind::Shell, total(2, 4)), (ToolKind::Mcp, total(1, 1))]),
+            shell: BTreeMap::from([(ShellClass::Test, total(2, 4))]),
+            provider: Some(ProviderTime {
+                turns: 5,
+                ms: 2 * MIN,
+                ..ProviderTime::default()
+            }),
+            load: Some(Load {
+                samples: 20,
+                cpu_avg: Some(90),
+                cpu_peak: Some(100),
+                cpu_busy: 5,
+                cpu_samples: 20,
+                memory_available_avg: Some(4 * GIB),
+                memory_available_min: Some(2 * GIB),
+                task_samples: 20,
+                ..Load::default()
+            }),
+            checks: vec![CheckTime {
+                name: "test".into(),
+                ms: 5 * MIN,
+                build_ms: None,
+                run_ms: None,
+            }],
+        };
+        let mut build = task(r1, "w1", DEC_1, TaskEnd::Finished);
+        // Its second attempt's member didn't time it.
+        build.attempts = vec![
+            timed(1, built),
+            Attempt {
+                n: 2,
+                ..Attempt::default()
+            },
+        ];
+        let mut check = task(r1, "w2", DEC_1 + 60 * MIN, TaskEnd::Finished);
+        check.attempts = vec![timed(1, checked)];
+        let steps = vec![
+            ("build", step(StepKind::Model, &[], vec![build])),
+            ("check", step(StepKind::Model, &[], vec![check])),
+        ];
+        keep(dir.path(), &ledger(r1, Some(7), DEC_1 + 240 * MIN, steps));
+        let mut older = task(r2, "w1", DEC_1 - DAY_MS, TaskEnd::Finished);
+        older.attempts = vec![Attempt {
+            n: 1,
+            ..Attempt::default()
+        }];
+        let steps = vec![("build", step(StepKind::Model, &[], vec![older]))];
+        keep(
+            dir.path(),
+            &ledger(r2, Some(7), DEC_1 - DAY_MS + 240 * MIN, steps),
+        );
+
+        let stats = gather(dir.path(), &Filter::default());
+        let run = |id: &str| stats.runs.iter().find(|run| run.run == id).unwrap();
+        let kind = |kind, calls, minutes: u64| KindTime {
+            kind,
+            calls,
+            ms: minutes * MIN,
+        };
+        let class = |class, calls, minutes: u64| ClassTime {
+            class,
+            calls,
+            ms: minutes * MIN,
+        };
+        let timing = RunTiming {
+            attempts: 2,
+            model_ms: 40 * MIN,
+            kinds: vec![
+                kind(ToolKind::Shell, 7, 24),
+                kind(ToolKind::Read, 10, 3),
+                kind(ToolKind::Edit, 8, 2),
+                kind(ToolKind::Mcp, 1, 1),
+            ],
+            shell: vec![
+                class(ShellClass::Test, 5, 16),
+                class(ShellClass::Build, 2, 8),
+            ],
+            provider: Some(ProviderTotals {
+                turns: 25,
+                ms: 8 * MIN,
+                first_token_ms: MIN,
+                retries: 1,
+                rate_limit_wait_ms: MIN,
+            }),
+            load: Some(LoadTotals {
+                samples: 80,
+                // (50 × 60 + 90 × 20) / 80.
+                cpu_avg: Some(60),
+                cpu_peak: Some(100),
+                // 20 of 80 samples.
+                cpu_busy_percent: Some(25),
+                // (8 GiB × 60 + 4 GiB × 20) / 80.
+                memory_available_avg: Some(7 * GIB),
+                memory_available_min: Some(2 * GIB),
+                // 60 over 80 samples, to a tenth.
+                other_tasks_avg: Some(0.8),
+                other_tasks_peak: 2,
+            }),
+            checks: vec![CheckTiming {
+                check: "test".into(),
+                runs: 2,
+                ms: 15 * MIN,
+                build_ms: Some(4 * MIN),
+                run_ms: Some(6 * MIN),
+            }],
+        };
+        assert_eq!(run(r1).timing.as_ref(), Some(&timing));
+        assert_eq!(run(r2).timing, None);
+
+        let mut text = String::new();
+        render_run(&mut text, run(r1));
+        for said in [
+            "\n  Inside its models (2 attempts timed): 40 min of model time\n",
+            "\n    Tool calls: shell 24 min in 7 calls (test 16 min, build 8 min); reads and \
+             searches 3 min in 10 calls; edits 2 min in 8 calls; MCP tools 1 min in 1 call\n",
+            "\n    Model turns: 25 for 8 min, 1 min to their first tokens, 1 retry, 1 min waiting \
+             on rate limits\n",
+            "\n    Load (80 samples): processor 60% on average, 100% at the most, 25% of the time \
+             at or above 90%; memory available 7 GiB on average, 2 GiB at the least; other \
+             tasks 0.8 on average, 2 at the most\n",
+            "\n    Check test: 15 min in 2 runs (build 4 min, run 6 min)\n",
+        ] {
+            assert!(text.contains(said), "{said}\n{text}");
+        }
+        let mut older = String::new();
+        render_run(&mut older, run(r2));
+        assert!(!older.contains("Inside its models"), "{older}");
+
+        let json = serde_json::to_value(&stats).unwrap();
+        let runs = json["runs"].as_array().unwrap();
+        let of = |id: &str| runs.iter().find(|run| run["run"] == id).unwrap();
+        assert_eq!(
+            of(r1)["timing"]["kinds"][0],
+            serde_json::json!({"kind": "shell", "calls": 7, "ms": 24 * MIN})
+        );
+        assert_eq!(
+            of(r1)["timing"]["shell"][0],
+            serde_json::json!({"class": "test", "calls": 5, "ms": 16 * MIN})
+        );
+        assert_eq!(of(r2)["timing"], serde_json::Value::Null);
     }
 }

@@ -47,7 +47,7 @@ use crate::tracker::WorkRepos;
 use crate::workiq::audit::SystemClock;
 
 /// How the plans the Inbox's handlers start say who asked for them.
-const VIA: &str = "Inbox";
+pub(super) const VIA: &str = "Inbox";
 
 /// The profile as it is now, refused if it is a digital worker's: the Inbox is its owner's.
 fn owners(s: &AppState) -> Result<Profile, ApiError> {

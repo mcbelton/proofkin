@@ -213,6 +213,16 @@ pub enum Message {
         /// whether the sender refused the task for it (#2205). Older peers don't say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quota: Option<TaskQuota>,
+        /// What each of its model attempts spent its time on: tool calls by kind and duration,
+        /// model turns, the machine's load and its checks' build and run times (#2470). Kinds,
+        /// durations, counts and load numbers only. Older peers don't say; a reading the
+        /// receiver can't parse is left out.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "readable"
+        )]
+        timing: Option<Vec<crate::llm::timing::AttemptTiming>>,
     },
     /// Where a task the receiver delegated is now (sent while it runs, when it moves on).
     TaskProgress {
@@ -2735,6 +2745,17 @@ mod tests {
                 stopped: None,
                 model: None,
                 usage: None,
+                timing: None,
+                ..
+            }
+        ));
+        // Timing the receiver can't read is left out, and the result still reads (#2470).
+        let odd = r#"{"type":"task_result","task_id":1,"ok":true,"output":"x","timing":{"a":1}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Message>(odd).unwrap(),
+            Message::TaskResult {
+                ok: true,
+                timing: None,
                 ..
             }
         ));
@@ -2756,6 +2777,7 @@ mod tests {
             round: None,
             model_refused: None,
             quota: None,
+            timing: None,
         };
         let json = serde_json::to_string(&with_model).unwrap();
         assert!(json.contains(r#""model":"claude-sonnet-5.5""#), "{json}");
@@ -2862,6 +2884,7 @@ mod tests {
             round: None,
             model_refused: None,
             quota: None,
+            timing: None,
         };
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["stopped"], output);

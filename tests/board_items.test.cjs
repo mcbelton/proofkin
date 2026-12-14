@@ -74,6 +74,8 @@ Object.assign(sandbox, {
 });
 vm.runInContext(fs.readFileSync(path.join(ui, "plan-tree.js"), "utf8"), sandbox, { filename: "plan-tree.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "menu.js"), "utf8"), sandbox, { filename: "menu.js" });
+// A plan's link shows its card in Tasks through taskGroupsReveal.
+vm.runInContext(fs.readFileSync(path.join(ui, "task-groups.js"), "utf8"), sandbox, { filename: "task-groups.js" });
 const page = vm.runInContext("({ openTrackerItems, wireTrackerItems })", sandbox);
 
 mount(index, "dialog", 'id="tracker-items-dialog"');

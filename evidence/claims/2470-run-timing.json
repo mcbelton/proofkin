@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "RUN-TIMING-1",
+      "area": "evidence",
+      "claim": "The boss keeps each attempt's timing in the run's ledger (runs/ID/metrics.json) as its totals only (#2470): its model time, its tool calls' calls and time by kind and the shell's by class, its model turns' totals, its machine's load and its checks' build and run times. It never keeps a call, a turn, a command or an output, caps each figure at the longest time the ledger says and each load count at its samples, and an attempt without timing, from an older worker or a ledger from before, reads as before, with none.",
+      "tests": [
+        "lib::run_ledger::each_attempts_timing_reaches_the_ledger_as_its_totals_only",
+        "lib::run_ledger::a_missing_older_or_malformed_ledger_fails_no_run_or_reader"
+      ]
+    },
+    {
+      "id": "RUN-TIMING-2",
+      "area": "evidence",
+      "claim": "proofkin runs stats and GET /api/runs/stats add up each run's timed attempts (#2470): its tool calls' calls and time per kind and the shell's per class, the longest first, its model turns with their time to the first token, retries and rate-limit waits, its machines' load, and each check's build apart from its run. The command prints them under the run, --json and the API give them in runs[].timing, and a run whose members timed no attempt has timing null and prints as before. The web UI's Performance view shows them in each run's card.",
+      "tests": [
+        "lib::run_stats::a_runs_stats_total_its_attempts_time_per_tool_kind_and_shell_class",
+        "ui::runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access",
+        "ui::the_performance_view_shows_where_each_runs_models_spent_their_time"
+      ]
+    },
+    {
+      "id": "RUN-TIMING-3",
+      "area": "evidence",
+      "claim": "A run's shell_tests bottleneck flag (#2470) names a step whose models ran tests in their shell for at least 25% of their model time and at least 5 minutes, with the member and model of the task that ran them longest, and suggests telling its model to run only the tests it adds or changes, leaving the suite to the pull request's CI (checks: ci).",
+      "tests": [
+        "lib::run_bottlenecks::shell_tests_flags_a_step_whose_models_ran_tests_for_much_of_their_time"
+      ]
+    },
+    {
+      "id": "RUN-TIMING-4",
+      "area": "evidence",
+      "claim": "A run's loaded_machine bottleneck flag (#2470) names a member whose processor was at or above 90% in at least 25% of at least 4 load samples taken while the run's models ran there beside other tasks (an attempt that ran alone, busy with its own builds and tests, doesn't count), with its average and peak processor use and the most other tasks running, and suggests fewer tasks at once on its machine (proofkin agent limits --machine-tasks) or another member of the squad.",
+      "tests": [
+        "lib::run_bottlenecks::loaded_machine_flags_a_member_whose_processor_was_busy_for_much_of_the_time"
+      ]
+    },
+    {
+      "id": "RUN-TIMING-5",
+      "area": "evidence",
+      "claim": "A run's rate_limits bottleneck flag (#2470) says how long its model turns waited on their providers' rate limits when that adds up to 5 minutes or more, where (each step on a member, the longest first) and how often the providers tried again, and suggests running those steps one after another or on members signed in with other accounts.",
+      "tests": [
+        "lib::run_bottlenecks::rate_limits_flags_the_runs_waits_on_its_providers_rate_limits"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "claims": [
+    {
+      "id": "ATTEMPT-TIMING-1",
+      "area": "evidence",
+      "claim": "A worker times each model attempt of a task it runs (#2470): each tool call's kind (shell, read or search, edit, MCP, other) and duration, with totals per kind and a shell command's time per class (build, test, git, other), and the model's turns between them with the provider's time to the first token, retries and rate-limit waits where it reports them. The Copilot runner records them from its session's events as they come, and the Claude and Codex bridge reports them with its reply, from the Claude Agent SDK's messages and Codex's streamed events. A tool call still running when the run ends counts until then. The task's result carries them to the boss in an optional timing field, per attempt: a result without it, from an older worker, or with timing the boss can't read, still reads.",
+      "tests": [
+        "lib::llm::timing::an_attempt_records_each_tool_kinds_time",
+        "lib::protocol::progress_load_and_origins_keep_older_peers_working",
+        "bridge::the_bridge_times_tool_calls_by_kind_and_model_turns_without_their_output"
+      ]
+    },
+    {
+      "id": "ATTEMPT-TIMING-2",
+      "area": "evidence",
+      "claim": "A shell command a model runs is classed by its first words only (#2470): past a cd, variable settings and a shell it is wrapped in (bash -c, pwsh -Command, cmd /c), cargo test, cargo nextest and npm test are tests, cargo build, check and clippy are builds, git and gh are git, and anything else is other. The attempt's timing keeps only the kind, class and time of a call: never the command's arguments, its output, a tool's arguments or a file's contents, from Copilot's events or the bridge's report alike.",
+      "tests": [
+        "lib::llm::timing::a_shell_command_is_classed_by_its_first_words_and_keeps_no_arguments_or_output",
+        "bridge::the_bridge_times_tool_calls_by_kind_and_model_turns_without_their_output"
+      ]
+    },
+    {
+      "id": "ATTEMPT-TIMING-3",
+      "area": "evidence",
+      "claim": "An attempt's timing keeps the load of the worker's machine while its model ran (#2470), sampled when the run starts and every 30 s: the average and peak processor use, how many samples were at 90% or more, the average and least available memory, and the most and average other tasks the machine's agents ran. It keeps each of the attempt's checks' time too, with a cargo build's time apart from the run that follows it where cargo's output says how long the build took.",
+      "tests": [
+        "lib::llm::timing::the_machines_load_is_sampled_while_the_model_runs",
+        "lib::llm::timing::a_checks_build_time_is_apart_from_its_run_where_cargo_says"
+      ]
+    },
+    {
+      "id": "ATTEMPT-TIMING-4",
+      "area": "evidence",
+      "claim": "An attempt's timing counts only the time the worker's machine was awake (#2470): a 30 s load tick that ends much later than asked for, as crate::awake counts it, marks the machine suspended, and that time is left out of the attempt's model time, its tool calls and rate-limit waits, and the bridge's calls and turns, which say when each started.",
+      "tests": [
+        "lib::llm::timing::time_the_machine_slept_is_left_out_of_calls_turns_and_the_model_time",
+        "bridge::the_bridge_times_tool_calls_by_kind_and_model_turns_without_their_output"
+      ]
+    }
+  ]
+}
