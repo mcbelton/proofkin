@@ -52,15 +52,16 @@ something that writes the host's Proofkin home put there. The host can be the bo
 machine. Then, for that boss:
 
 - The WSL agent is on its host's machine: the same machine ID, its resources and its task
-  budget, the one the Windows agents report (`PROOFKIN_MACHINE_TASKS` or `proofkin agent limits
-  --machine-tasks` on Windows), with the tasks and checks of both homes added up. The boss
+  budget, the lowest the Windows agents report (`PROOFKIN_MACHINE_TASKS` or `proofkin agent
+  limits --machine-tasks` on Windows; an agent without one doesn't erase it), with the tasks
+  and checks of both homes added up. The boss
   places no squad step on either while the two fill that budget and a member on another
   machine can take it; the plan check's warnings, `proofkin machine work off` and `proofkin
   machines` treat them as one machine, and `/peers` says they share a machine.
 - The capacity check reviews them as one machine, with the tasks and checks the WSL agent ran
-  counted in the machine's last hour, and proposes a machine task budget to a Windows agent,
-  which holds it. When the Windows host is the boss's own machine, it proposes none to the WSL
-  agent, whose own budget caps only its own tasks.
+  counted in the machine's last hour, and proposes a machine task budget to the Windows agents
+  that don't enforce it yet, which hold it. When the Windows host is the boss's own machine,
+  it proposes none to the WSL agent, whose own budget caps only its own tasks.
 - The WSL agent's own floors and ceiling stay its own, and so does its own task budget, which
   caps only its own tasks, on the agent itself.
 - Tasks count by Proofkin home, so every other agent of a confirmed WSL agent's home gets the

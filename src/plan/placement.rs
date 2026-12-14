@@ -1426,6 +1426,7 @@ mod tests {
                 guests: Vec::new(),
                 moved: None,
                 joined_from: None,
+                budgets: Default::default(),
             });
         }
         let step = Plan::parse("work #any:app verify=test check it")

@@ -20039,10 +20039,13 @@ fn machine_groups_show_the_hours_charts_check_costs_and_upgrade_notes() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Each machine under Peers shows the boss's capacity proposal for each of its peers (#1114):
-/// what it suggests, the evidence it saw, the limits it changes, when, and whether it was
-/// applied within the owner's ranges, sent to the owner or not sent, as text only
-/// (tests/capacity-proposal.test.cjs, run in node).
+/// Each machine under Peers shows the boss's capacity proposals for its peers (#1114): what
+/// each suggests and to which agents, one for each change (#2408), the evidence it saw, the
+/// limits it changes, when, and whether it was applied within the owner's ranges, sent to the
+/// owner or not sent, as text only; which agents enforce the machine's task budget and which
+/// run without one; and Dismiss, which says Dismissing… while the boss answers, takes the
+/// proposal off every card, leaves focus on the machine's next proposal or its heading, and
+/// shows a refusal under itself (tests/capacity-proposal.test.cjs, run in node).
 #[test]
 fn the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

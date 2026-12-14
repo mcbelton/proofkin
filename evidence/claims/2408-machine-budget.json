@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "MACHINE-BUDGET-MERGE-2408",
+      "area": "machines",
+      "claim": "A machine's task budget survives the boss's merging of its agents' reports (issue #2408). Each agent of a Proofkin home enforces its own budget against all the home's tasks, so every peer of that home gets the least budget any of its agents reports, which an agent without one doesn't erase, whichever report is busier: with office and office2 reporting a budget of 1 and reader none, each of the three gets 1 and the busiest report's work. Each peer keeps its own limits and its owner's limits and bounds, never the busier report's. The merged machine says which agents enforce a budget, with each one's, and which run without one (budgets in each peer's machine, which agents never send and a boss ignores from them); a WSL guest's agents are in neither, as its own budget caps only its own home's tasks, and a guest still counts with its host's agents against the host's budget (#2268).",
+      "tests": [
+        "lib::machine_link::a_machines_task_budget_and_each_agents_own_limits_survive_the_merge",
+        "lib::machine_link::a_wsl_agent_counts_with_its_windows_host_only_when_the_host_confirms_it",
+        "lib::plan::placement::a_wsl_member_counts_against_its_windows_hosts_task_budget"
+      ]
+    },
+    {
+      "id": "MACHINE-BUDGET-PROPOSALS-2408",
+      "area": "machines",
+      "claim": "The capacity review counts the least task budget a machine's agents enforce (issue #2408), and a change to a machine's task budget goes to each of its own agents that doesn't enforce it yet, never to the first that grants control or the first listed: a lower budget to those without one and those whose own is higher, a higher one after a move of work folders to those whose own is lower. When others enforce it, the proposal names the agents it goes to: with office and office2 enforcing a budget of 1 and reader running without one, processor use over the ceiling while 2 tasks ran at once proposes nothing, as processor use alone is no harm; with a check running past twice its usual time too, reader alone gets a budget of 1, \"for reader, which runs without one\", and the evidence says office and office2 enforce it. Were office2's own budget 3, it would get it too. The budget proposed is never higher than the least one its agents enforce: with office enforcing 1 and reader none, memory short 3 times while 4 tasks ran proposes 1 to reader, not 3.",
+      "tests": [
+        "lib::capacity::a_budget_the_machines_agents_enforce_goes_only_to_those_running_without_one",
+        "lib::capacity::an_agent_without_a_budget_gets_the_least_its_machine_enforces_not_a_higher_one",
+        "lib::capacity::a_machine_under_pressure_gets_a_lower_budget_with_its_evidence",
+        "lib::capacity::a_paused_peers_slots_dont_count_and_the_budget_is_one_less_than_ran_under_pressure",
+        "lib::capacity::a_move_that_freed_processors_gets_a_higher_budget_and_one_that_didnt_gets_none",
+        "lib::capacity::a_wsl_agent_and_its_windows_host_get_one_budget_and_one_capacity_check"
+      ]
+    }
+  ]
+}

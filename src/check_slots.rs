@@ -348,6 +348,7 @@ impl Machine {
             guests: Vec::new(),
             moved: None,
             joined_from: None,
+            budgets: Default::default(),
         };
         let entries =
             fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?;
