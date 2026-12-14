@@ -11,8 +11,9 @@ async function reloadUpdatedUi() {
   if (hasUnsavedText() && !(await confirmDialog({
     title: "Reload Proofkin?",
     body: "Reloading discards any unsaved text in this tab. Saved work on the agent stays as it is.",
-    confirm: "Reload",
+    confirm: "Reload Proofkin",
     danger: true,
+    irreversible: true,
   }))) return;
   location.reload();
 }

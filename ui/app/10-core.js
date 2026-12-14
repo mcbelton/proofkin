@@ -78,9 +78,16 @@ function applyTheme() {
 media.addEventListener("change", applyTheme);
 
 // ---------- dialogs ----------
-/// Asks before something is lost, in the page (never window.confirm). Resolves
-/// true when confirmed. `body` says what is lost and what stays.
-function confirmDialog({ title, body, confirm = "Confirm", danger = false, focusFallback }) {
+/// Asks before something is lost, in the page (never window.confirm). Resolves true when
+/// confirmed. Every caller names its own `title` (the object: "Release the hold on #1190?") and
+/// `confirm`, its action's label with the verb and the object ("Release hold on #1190"): there
+/// is no fallback, and a missing one throws. `body` says what is lost and what stays. `danger`
+/// only colors the action red. `irreversible`, for an action that merges or can't be undone,
+/// puts the first focus on Cancel (`cancel` names it); any other starts on its action.
+function confirmDialog({ title, body, confirm, cancel = "Cancel", danger = false, irreversible = false, focusFallback }) {
+  if (!title || !confirm) {
+    throw new TypeError(`confirmDialog needs its own title and action label (title: ${JSON.stringify(title)}, confirm: ${JSON.stringify(confirm)})`);
+  }
   const dialog = $("#confirm-dialog");
   const opener = document.activeElement;
   $("#confirm-h").textContent = title;
@@ -89,6 +96,8 @@ function confirmDialog({ title, body, confirm = "Confirm", danger = false, focus
   ok.textContent = confirm;
   ok.classList.toggle("danger-fill", danger);
   ok.classList.toggle("primary", !danger);
+  const no = $("#confirm-cancel");
+  no.textContent = cancel;
   dialog.returnValue = "";
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => {
@@ -97,18 +106,56 @@ function confirmDialog({ title, body, confirm = "Confirm", danger = false, focus
       else focusFallback?.()?.focus();
     }, { once: true });
     dialog.showModal();
-    (danger ? $("#confirm-cancel") : ok).focus();
+    (irreversible ? no : ok).focus();
   });
 }
 
-/// A dialog closes on a backdrop click only while nothing was typed in it, so a
-/// stray click never discards input. Escape and Cancel always close it (not every
-/// browser closes a modal dialog on Escape by itself). A dialog whose script sets
-/// `dialog.askToClose` (a function resolving whether to close, as New from an idea's
-/// does) has Escape, the browser's own close request and a backdrop click ask it first.
+/// A dialog closes on a backdrop click only while nothing was typed in it, so a stray click
+/// never discards input. Escape, and its Cancel or ✕ Close button (#<name>-cancel or
+/// #<name>-close for #<name>-dialog, or Cancel among its .dialog-actions), close it at once
+/// while nothing changed (not every browser closes a modal dialog on Escape by itself). A form
+/// dialog (one whose content is a form) whose fields changed since it opened, or since its form
+/// was last sent, or whose send failed (a .form-error says why), asks first: "Discard <what>?"
+/// (the dialog's data-discard, else "your changes"), with Keep editing, which has the focus and
+/// goes back to the field the owner left, and Discard. A dialog whose script sets
+/// `dialog.askToClose` (a function resolving whether to close, as New from an idea's does) has
+/// Escape, the browser's own close request and a backdrop click ask it instead, and its Cancel
+/// and Close buttons close it as they say.
 function guardDialog(dialog) {
+  // Changed since it opened or its form was last sent, and changed at all since it opened.
   let dirty = false;
+  let typed = false;
+  // The field last changed, and the dismissing button let through once Discard is chosen.
+  let field = null;
+  let passing = null;
   let asking = false;
+  const name = () => (dialog.id ?? "").replace(/-dialog$/, "");
+  const isField = (node) => ["input", "select", "textarea"].includes(node?.localName);
+  const isForm = () => [...dialog.children].some((c) => c.localName === "form");
+  const failed = () => typed && [...dialog.querySelectorAll(".form-error")]
+    .some((n) => !n.closest("[hidden]") && n.textContent.trim() !== "");
+  const dismisses = (button) => button.id === `${name()}-cancel` || button.id === `${name()}-close`
+    || (button.textContent.trim() === "Cancel" && Boolean(button.closest(".dialog-actions")));
+  async function askDiscard(discard, from) {
+    if (asking) return;
+    asking = true;
+    const back = isField(from) ? from : field;
+    let yes = false;
+    try {
+      yes = await confirmDialog({
+        title: `Discard ${dialog.dataset.discard || "your changes"}?`,
+        body: "What you changed here since it opened isn't saved, and is lost.",
+        confirm: "Discard",
+        cancel: "Keep editing",
+        danger: true,
+        irreversible: true,
+      });
+    } finally {
+      asking = false;
+    }
+    if (yes) discard();
+    else if (back?.isConnected) back.focus();
+  }
   const closeAsked = async () => {
     if (asking) return;
     asking = true;
@@ -118,19 +165,50 @@ function guardDialog(dialog) {
       asking = false;
     }
   };
-  dialog.addEventListener("input", () => { dirty = true; });
-  dialog.addEventListener("close", () => { dirty = false; });
+  // A dialog with its own askToClose asks that instead, and its buttons close it as they say.
+  const changed = () => !dialog.askToClose && isForm() && (dirty || failed());
+  dialog.addEventListener("input", (e) => {
+    dirty = true;
+    typed = true;
+    if (isField(e.target)) field = e.target;
+  });
+  // Sent, what was typed is no longer only here: a dialog that stays open to show the result
+  // closes at once, unless its send failed and says so in a .form-error.
+  dialog.addEventListener("submit", (e) => {
+    if (e.target?.parentNode === dialog) dirty = false;
+  });
+  dialog.addEventListener("close", () => {
+    dirty = false;
+    typed = false;
+    field = null;
+  });
+  // In the capture phase, so the button's own handler doesn't close the dialog first.
+  dialog.addEventListener("click", (e) => {
+    const button = e.target?.closest?.("button");
+    if (!button || button === passing || !dialog.contains(button) || !dismisses(button) || !changed()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    askDiscard(() => {
+      passing = button;
+      try {
+        button.click();
+      } finally {
+        passing = null;
+      }
+    });
+  }, { capture: true });
   dialog.addEventListener("click", (e) => {
     if (e.target !== dialog) return undefined;
     if (dialog.askToClose) return closeAsked();
-    if (!dirty) dialog.close();
+    if (!typed) dialog.close();
     return undefined;
   });
   dialog.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || e.defaultPrevented) return undefined;
     e.preventDefault();
     if (dialog.askToClose) return closeAsked();
-    dialog.close();
+    if (changed()) askDiscard(() => dialog.close(), e.target);
+    else dialog.close();
     return undefined;
   });
   dialog.addEventListener("cancel", (e) => {
@@ -568,7 +646,7 @@ async function confirmAsYou(send) {
     const ok = await confirmDialog({
       title: "Let another person's peer act as you?",
       body: `${sentences.join(". ")}. Its tasks act with your sign-ins, which that person's own account might not reach. Each use is audited with their account.`,
-      confirm: "Allow as me",
+      confirm: "Let it act as me",
     });
     return ok ? send(true) : null;
   }

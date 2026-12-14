@@ -87,8 +87,9 @@ assert.deepEqual(labels(card({ can_control: true, upgrade_status: "installing",
   await now().attrs.onclick();
   assert.equal(asked.length, 1);
   assert.equal(asked[0].title, "Upgrade office2 now?");
-  assert.equal(asked[0].confirm, "Upgrade now");
+  assert.equal(asked[0].confirm, "Upgrade office2 now");
   assert.equal(asked[0].danger, true);
+  assert.equal(asked[0].irreversible, true);
   assert(asked[0].body.includes("v0.53.0"), asked[0].body);
   assert.deepEqual(posted, [], "Cancel asks nothing of the peer");
 

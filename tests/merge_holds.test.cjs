@@ -131,7 +131,8 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   const [asked] = shared.asked;
   assert.equal(asked.title, "Release the hold on #7?");
   assert.equal(asked.body, "The boss merges it as soon as it's ready: CI passed and sign-offs approved.");
-  assert.equal(asked.confirm, "Release hold");
+  assert.equal(asked.confirm, "Release hold on #7");
+  assert.equal(asked.irreversible, true);
   // Confirmed, it releases that step's hold, and the button says so while it does.
   shared.confirms = true;
   answer = () => new Promise((resolve) => { finish = resolve; });

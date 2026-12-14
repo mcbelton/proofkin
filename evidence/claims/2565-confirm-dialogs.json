@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "UI-CONFIRM-DIALOG-2565",
+      "area": "ui",
+      "claim": "The web UI's confirm dialog is an alertdialog with no \"Are you sure?\" title or \"OK\" button of its own: every confirmation names its own title and an action label with the verb and its object (\"Release hold on #1190\", \"Start plan 668 now\"), and one without either throws and opens nothing. An action that leads to a merge or can't be undone (irreversible) opens with the focus on Cancel; any other, red or not, opens on its action.",
+      "tests": [
+        "ui::confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding",
+        "ui::the_held_pull_requests_list_shows_each_hold_and_releases_one_after_asking"
+      ]
+    },
+    {
+      "id": "UI-DISCARD-CHANGED-DIALOG-2565",
+      "area": "ui",
+      "claim": "A form dialog whose fields changed since it opened or since its form was last sent, or whose send failed with a .form-error, asks \"Discard <what>?\" (its data-discard, else \"your changes\") before Escape or its Cancel or Close button closes it, with Keep editing, which has the focus, keeps what was typed and goes back to the field, and Discard, which closes it. Unchanged, sent, or a dialog that isn't a form such as the plan editor, it closes at once, and a backdrop click never closes it once something was typed.",
+      "tests": [
+        "ui::confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding"
+      ]
+    }
+  ]
+}

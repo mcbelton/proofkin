@@ -175,7 +175,7 @@ const planBuilder = (() => {
       if (!planText.isTodoClaim(c.text) && !(await confirmDialog({
         title: `Remove claim ${c.id}?`,
         body: `Its statement goes${proving.length ? `, and ${proving.join(", ")} no longer ${proving.length === 1 ? "proves" : "prove"} it` : ""}.`,
-        confirm: "Remove claim", danger: true,
+        confirm: "Remove claim", danger: true, irreversible: true,
       }))) return;
       planText.removeClaim(plan, c.id);
       changed(true);
@@ -207,7 +207,7 @@ const planBuilder = (() => {
       if ((s.availability || !planText.isTodo(planText.taskOf(s))) && !(await confirmDialog({
         title: `Remove step ${s.id}?`,
         body: "What it does goes, and steps that wait for it no longer do.",
-        confirm: "Remove step", danger: true,
+        confirm: "Remove step", danger: true, irreversible: true,
       }))) return;
       planText.removeStep(plan, s.id);
       changed(true);

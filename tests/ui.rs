@@ -20894,6 +20894,16 @@ fn the_merging_card_lists_the_steps_waiting_for_the_base_branchs_rules_and_the_m
     settings_cases("rules");
 }
 
+/// Issue #2565: the confirm dialog is an alertdialog with no "Are you sure?" or "OK" of its
+/// own, and a confirmation without its own title or action label throws; an irreversible one
+/// starts on Cancel, any other on its action. A changed form dialog asks "Discard …?" before
+/// Escape or its Cancel closes it, Keep editing (focused) goes back to the field, Discard
+/// closes it; unchanged, or a dialog that isn't a form, closes at once.
+#[test]
+fn confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding() {
+    settings_cases("dialogs");
+}
+
 /// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on
 /// ui/app.js's own functions.
 fn peer_approval_ui_cases(part: &str) {

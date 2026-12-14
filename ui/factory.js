@@ -487,6 +487,7 @@ function factoryRetireForm(agent, cancel) {
       body: `Plans refuse it from now on${workers.length ? `, and its digital workers stop (${workers.join(", ")})` : ""}. It can't be made active again. Its releases and reports are kept for audit${purge.checked ? ", then deleted 90 days from now" : ""}.`,
       confirm: "Retire agent",
       danger: true,
+      irreversible: true,
     });
     if (!ok) return;
     factoryLifecycleSet(go, { state: "retired", reason: reason.value.trim(), purge: purge.checked }, `Retired ${agent.name}`, error);
@@ -1309,7 +1310,7 @@ function factoryRollbackForm(agent, earlier) {
     const ok = await confirmDialog({
       title: `Roll ${agent.name} ${way()} to ${to.value}?`,
       body: `Its deployments take release ${to.value} within seconds (those running here start again), and plans use it as agent=${agent.name}. Release ${active} stays, for audit and to go back to.`,
-      confirm: `Roll ${way()}`,
+      confirm: `Roll ${agent.name} ${way()}`,
       danger: true,
     });
     if (!ok) return;
@@ -1609,6 +1610,7 @@ async function cancelFactoryEvaluation(e, button) {
     body: "Its runs still out stop on your evaluation worker. Its report keeps the runs that ended, and the agent stays as it is.",
     confirm: "Cancel evaluation",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   button.disabled = true;

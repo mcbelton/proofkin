@@ -124,11 +124,13 @@ function waitForLine(child, pattern, ms) {
 }
 
 /**
- * Starts the test agent, and seeds its content unless `seeded` is false. Returns { link, origin,
+ * Starts the test agent, and seeds its content unless `seeded` is false. `squads` are squads it
+ * has besides the built-in #any, saved in its squads file before it starts: each a name and its
+ * members' allowlist names, a member no stand-in peer has offline. Returns { link, origin,
  * token, home, log, stop, runs }: `link` opens the page signed in (its token is in the fragment),
  * and `runs` are the ids of the earlier runs whose ledgers it has (seed.mjs, runLedgers).
  */
-export async function startAgent({ quiet = true, seeded = true } = {}) {
+export async function startAgent({ quiet = true, seeded = true, squads = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proofkin-ux-"));
   const home = path.join(dir, "home");
   const profileDir = path.join(home, "profiles", "boss");
@@ -165,6 +167,7 @@ export async function startAgent({ quiet = true, seeded = true } = {}) {
   writeJson(path.join(profileDir, "tracker.json"), {
     repo: "acme/app", host: "github.com", project: { owner: "alice", number: 4 },
   });
+  if (squads.length) writeJson(path.join(profileDir, "squads.json"), { squads });
   // The Inbox (#2192): its requests and acme/app's settings, off, so no source looks; its
   // handlers, their run and their follow (#2188).
   const inbox = inboxFiles(Math.floor(Date.now() / 1000));

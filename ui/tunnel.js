@@ -24,8 +24,9 @@ const TUNNEL_ACTIONS = {
     confirmation: ({ tunnel }) => ({
       title: "Replace the Dev Tunnel?",
       body: `This deletes the tunnel ${tunnel.id} and the web UI stops answering at ${tunnel.host}. A new private tunnel and its host replace them: open tabs there need the new address.`,
-      confirm: "Replace",
+      confirm: "Replace tunnel",
       danger: true,
+      irreversible: true,
     }),
   },
   remove: {
@@ -33,8 +34,9 @@ const TUNNEL_ACTIONS = {
     confirmation: ({ tunnel }) => ({
       title: "Remove the Dev Tunnel?",
       body: `This stops and deletes the tunnel ${tunnel.id}, and the web UI stops answering at ${tunnel.host}. Tabs there stop working. You can set up a new one later.`,
-      confirm: "Remove",
+      confirm: "Remove tunnel",
       danger: true,
+      irreversible: true,
     }),
   },
 };

@@ -56,7 +56,7 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       if (n.matches(named)) assert.ok(name(n), `no name for ${desc(n)}`);
       assert.ok(Number(n.getAttribute("tabindex")) <= 0, `${desc(n)} jumps the keyboard order`);
       if (n.localName === "dialog") {
-        assert.ok([null, "dialog"].includes(n.getAttribute("role")) && name(n), `${n.id} must be a named dialog`);
+        assert.ok([null, "dialog", "alertdialog"].includes(n.getAttribute("role")) && name(n), `${n.id} must be a named dialog`);
       }
       if (n.matches("ol, ul, [role=list]")) {
         // Safari drops implicit list semantics for lists styled without markers.

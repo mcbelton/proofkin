@@ -73,7 +73,7 @@ GitHub Enterprise host such as GHE.com, or one you marked as a work account) goe
 on company-managed machines: a worker on a personal machine, or one not known to be managed, is
 refused before anything is made, and a squad's member on one is left out and named.
 
-Nothing is made before you confirm its name, visibility and owner (**Create and start**).
+Nothing is made before you confirm its name, visibility and owner (**Create repository and start**).
 
 ## 4. Reviewers
 

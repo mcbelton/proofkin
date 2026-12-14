@@ -1,0 +1,399 @@
+// The dialog contract (issue #2565, rules 8 and 9), checked on the test agent.
+//
+// Rule 8, the confirm dialog: #confirm-dialog is an alertdialog named by its title; a confirmation
+// that can't be undone or leads to a merge opens on Cancel; none reads "Are you sure?", "OK" or
+// "Confirm"; and every action label names a verb and its object. Every confirmation in the
+// scripts the page serves is read from their text (ux/confirms.mjs), so one the test agent never
+// shows is checked too, and each is shown once through the page's own confirmDialog.
+//
+// Rule 9, closing a changed form: a form dialog nothing changed in closes at once on Escape and on
+// its Cancel; changed, either asks "Discard …?" with Keep editing focused, Keep editing goes back
+// to the field with the edit kept, and Discard closes it.
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import { test, expect } from "../ux/fixtures.mjs";
+import { describeFailures, uxFailures } from "../ux/run.mjs";
+import { confirmationsIn, confirmFailures } from "../ux/confirms.mjs";
+
+test.use({ viewport: { width: 1440, height: 900 } });
+
+const UI = fileURLToPath(new URL("../../ui/", import.meta.url));
+/** Fewer confirmations than this found means the reading broke, not that the page asks less. */
+const LEAST_CONFIRMATIONS = 60;
+/** Fewer form dialogs than this checked means the sweep broke. */
+const LEAST_FORM_DIALOGS = 10;
+/** How long a dialog has to open or close after a key or click. */
+const SETTLE = 5000;
+/** The time the form dialog sweep allows each dialog on top of the test's own timeout: a few
+ * SETTLE waits, since a dialog that fails a step waits that out. */
+const PER_FORM_DIALOG = 4 * SETTLE;
+
+/** Attaches `failures` as the summary reporter reads them, under screen `screen`, then fails the
+ * test if there are any. */
+async function report(testInfo, screen, failures) {
+  const found = failures.map((f) => ({ screen, width: 1440, theme: "light", ...f }));
+  await testInfo.attach("ux-failures", { body: JSON.stringify(found, null, 2), contentType: "application/json" });
+  expect(failures, `${screen}: ${failures.length} UX failure(s)\n${describeFailures(failures)}`).toEqual([]);
+}
+
+/** Calls the agent's API as the test, not as the page. */
+async function call(agent, method, route, body) {
+  const res = await fetch(`${agent.origin}${route}`, {
+    method,
+    headers: { Authorization: `Bearer ${agent.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`${method} ${route}: ${res.status} ${json?.error ?? ""}`);
+  return json;
+}
+
+const unix = (text) => text.replace(/\r\n/g, "\n");
+
+/** The page's scripts as files of ui/ (/app.js is ui/app/'s parts joined in their names' order,
+ * as src/ui.rs serves it), each { file, text }; and a failure for each served script that isn't
+ * those files as they are, so what is read is what the page runs. */
+async function pageScripts(page) {
+  const served = await page.evaluate(async () => Promise.all([...document.scripts].filter((s) => s.src).map(async (s) => {
+    const path = new URL(s.src).pathname;
+    const res = await fetch(s.src);
+    return { path, text: res.ok ? await res.text() : null };
+  })));
+  const scripts = [];
+  const failures = [];
+  for (const { path, text } of served) {
+    let files;
+    if (path === "/app.js") {
+      files = fs.readdirSync(`${UI}app`).filter((f) => f.endsWith(".js")).sort().map((f) => `app/${f}`);
+    } else if (/^\/[\w.-]+\.js$/.test(path) && fs.existsSync(`${UI}${path.slice(1)}`)) {
+      files = [path.slice(1)];
+    } else {
+      failures.push({ check: "confirm-dialog", element: path, measurement: "the page runs a script that isn't in ui/, so its confirmations go unread" });
+      continue;
+    }
+    const parts = files.map((f) => ({ file: `ui/${f}`, text: fs.readFileSync(`${UI}${f}`, "utf8") }));
+    if (text === null || unix(parts.map((p) => p.text).join("")) !== unix(text)) {
+      failures.push({ check: "confirm-dialog", element: path, measurement: `the agent serves other text than ${files.map((f) => `ui/${f}`).join(", ")}` });
+      continue;
+    }
+    scripts.push(...parts);
+  }
+  return { scripts, failures };
+}
+
+/** A reading of a title or label with sample words in place of what it computes as it runs. */
+const sample = (reading) => reading.replaceAll("{…}", "#1190").replaceAll("{?}", "back");
+
+/** Every confirmation in `scripts`. */
+const confirmationsOf = (scripts) => scripts.flatMap(({ file, text }) => confirmationsIn(text, file));
+
+test("rule 8 reads its failures in a page's confirmations", () => {
+  // The checks find what they are for: a vague title or button, a label with no object, and a
+  // merge that opens on its action; and pass a confirmation that keeps the contract.
+  const src = [
+    'confirmDialog({ title: "Are you sure?", confirm: "OK" });',
+    'confirmDialog({ title: `Stop ${x}?`, confirm: "Turn off", danger: true });',
+    'const label = "Confirm"; confirmDialog({ title: "Remove it?", confirm: label });',
+    'confirmDialog({ title: `Merge #${n}?`, confirm: `Merge #${n} anyway` });',
+    'confirmDialog({ title: `Release the hold on #${n}?`, confirm: `Release hold on #${n}`, irreversible: true });',
+    'function ask({ title = "x", confirm = "y" }) {}',
+  ].join("\n");
+  const found = confirmationsIn(src, "inline.js");
+  expect(found.map((c) => c.line)).toEqual([1, 2, 3, 4, 5]);
+  expect(confirmFailures(found).map((f) => `${f.element} ${f.measurement}`)).toEqual([
+    'inline.js:1 its title reads "Are you sure?"',
+    'inline.js:1 its action button reads "OK"',
+    "inline.js:1 its action label \"OK\" doesn't name a verb and its object",
+    'inline.js:2 its action label "Turn off" doesn\'t name a verb and its object',
+    'inline.js:3 its action button reads "Confirm"',
+    "inline.js:3 its action label \"Confirm\" doesn't name a verb and its object",
+    "inline.js:4 it leads to a merge, so it passes irreversible: true and opens on Cancel (irreversible: not given)",
+  ]);
+});
+
+test("rule 8: every confirmation names its object, says no OK, and opens on Cancel when it can't be undone", async ({ signedIn: page }, testInfo) => {
+  const { scripts, failures } = await pageScripts(page);
+  const all = confirmationsOf(scripts);
+  if (all.length < LEAST_CONFIRMATIONS) {
+    failures.push({ check: "confirm-dialog", element: "the page's scripts", measurement: `${all.length} confirmations found, fewer than ${LEAST_CONFIRMATIONS}: the reading missed some` });
+  }
+  failures.push(...confirmFailures(all));
+
+  // Each, shown once through the page's own confirmDialog: an alertdialog named by its title,
+  // its words as written, its first focus on Cancel exactly when it passes irreversible: true.
+  const shown = all.filter((c) => c.title?.length && c.confirm?.length).map((c) => ({
+    element: `${c.file}:${c.line}`,
+    title: sample(c.title[0]),
+    confirm: sample(c.confirm[0]),
+    cancel: sample(c.cancel?.[0] ?? "Cancel"),
+    irreversible: c.irreversible === "true" ? true : [null, "false"].includes(c.irreversible) ? false : null,
+  }));
+  failures.push(...(await page.evaluate(async (list) => {
+    const found = [];
+    const dialog = document.querySelector("#confirm-dialog");
+    const named = () => (dialog.getAttribute("aria-labelledby") ?? "").split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim();
+    for (const c of list) {
+      const fail = (measurement) => found.push({ check: "confirm-dialog", element: c.element, measurement });
+      let answer;
+      try {
+        answer = window.confirmDialog({ title: c.title, confirm: c.confirm, cancel: c.cancel, irreversible: c.irreversible === true });
+      } catch (err) {
+        fail(`confirmDialog refuses it: ${err.message}`);
+        continue;
+      }
+      if (!dialog.open) fail("#confirm-dialog doesn't open");
+      if (dialog.getAttribute("role") !== "alertdialog") fail(`#confirm-dialog's role is ${dialog.getAttribute("role")}, not alertdialog`);
+      if (named() !== c.title) fail(`#confirm-dialog is named "${named()}", not its title "${c.title}"`);
+      const ok = document.querySelector("#confirm-ok");
+      const cancel = document.querySelector("#confirm-cancel");
+      if (ok.textContent !== c.confirm) fail(`its action button reads "${ok.textContent}", not "${c.confirm}"`);
+      if (cancel.textContent !== c.cancel) fail(`its cancel button reads "${cancel.textContent}", not "${c.cancel}"`);
+      const first = document.activeElement;
+      if (c.irreversible === true && first !== cancel) fail(`it can't be undone but opens on ${first?.id || first?.localName}, not Cancel`);
+      if (c.irreversible === false && first !== ok) fail(`it opens on ${first?.id || first?.localName}, not its action`);
+      if (c.irreversible === null && first !== ok && first !== cancel) fail(`it opens on ${first?.id || first?.localName}, neither of its buttons`);
+      cancel.click();
+      // The dialog's close event comes as a task of its own: the answer, before the next opens.
+      const yes = await Promise.race([answer, new Promise((done) => setTimeout(() => done("open"), 2000))]);
+      if (yes === "open") {
+        fail("its Cancel doesn't close it");
+        dialog.close();
+        await answer;
+      } else if (yes) {
+        fail("its Cancel answers yes");
+      }
+    }
+    return found;
+  }, shown)));
+
+  // As a person meets one: the longest title, shown, passes the page's checks and axe's.
+  const longest = shown.reduce((a, b) => (b.title.length + b.confirm.length > a.title.length + a.confirm.length ? b : a), shown[0]);
+  if (longest) {
+    await page.evaluate((c) => { window.__answer = window.confirmDialog({ ...c, irreversible: c.irreversible === true }); }, longest);
+    await expect(page.getByRole("alertdialog", { name: longest.title, exact: true })).toBeVisible();
+    const { failures: measured } = await uxFailures(page, { root: "#confirm-dialog" });
+    failures.push(...measured.map((f) => ({ ...f, element: `${f.element} (${longest.element})` })));
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#confirm-dialog")).toBeHidden();
+    expect(await page.evaluate(() => window.__answer)).toBe(false);
+  }
+  await testInfo.attach("confirmations", { body: JSON.stringify(all, null, 2), contentType: "application/json" });
+  await report(testInfo, "Confirm dialog", failures);
+});
+
+test("rule 8: Release all merges opens on Cancel, and Escape keeps every merge held", async ({ page, agent }) => {
+  await call(agent, "PUT", "/api/plans/merge-freeze", { frozen: true });
+  try {
+    await page.goto(agent.link);
+    await expect(page.locator("#me-name")).toHaveText("boss");
+    await page.evaluate(() => { location.hash = "#settings/github"; });
+    const freeze = page.locator("#plan-merge-freeze");
+    await expect(freeze).toHaveAttribute("aria-checked", "true");
+    await expect(freeze).toBeEnabled();
+    await freeze.click();
+    const dialog = page.getByRole("alertdialog", { name: "Release all merges?", exact: true });
+    await expect(dialog).toBeVisible();
+    await expect(page.locator("#confirm-cancel")).toBeFocused();
+    await expect(page.locator("#confirm-ok")).toHaveText("Release all merges");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(freeze).toBeFocused();
+    await expect(freeze).toHaveAttribute("aria-checked", "true");
+    expect((await call(agent, "GET", "/api/plans/merge-freeze")).freeze).toBeTruthy();
+    // Enter on the focused Cancel keeps them held too.
+    await freeze.click();
+    await expect(page.locator("#confirm-cancel")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeHidden();
+    expect((await call(agent, "GET", "/api/plans/merge-freeze")).freeze).toBeTruthy();
+  } finally {
+    await call(agent, "PUT", "/api/plans/merge-freeze", { frozen: false }).catch(() => {});
+  }
+});
+
+/** What to type in field `type` (an input's type, or textarea) so it changes. */
+const CHANGE = { email: "ux-check@example.com", url: "https://example.com/ux-check", number: "7", tel: "5550100" };
+const EDITABLE = ["textarea", "input:not([type])", ...["text", "email", "url", "number", "tel"].map((t) => `input[type="${t}"]`)].join(", ");
+
+/** The button that dismisses dialog `id`, as guardDialog knows it: #<name>-cancel, #<name>-close,
+ * or Cancel among its .dialog-actions; the first shown and enabled. */
+async function dismissButton(dialog, id) {
+  const name = id.replace(/-dialog$/, "");
+  const buttons = dialog.locator(`#${name}-cancel, #${name}-close, .dialog-actions button`);
+  for (let i = 0; i < (await buttons.count()); i++) {
+    const b = buttons.nth(i);
+    const own = [`${name}-cancel`, `${name}-close`].includes(await b.getAttribute("id"));
+    if (!own && (await b.textContent()).trim() !== "Cancel") continue;
+    if ((await b.isVisible()) && (await b.isEnabled())) return b;
+  }
+  return null;
+}
+
+/** The first field of dialog shown and editable, and what to type in it. */
+async function editableField(dialog) {
+  const fields = dialog.locator(EDITABLE);
+  for (let i = 0; i < (await fields.count()); i++) {
+    const f = fields.nth(i);
+    if (!(await f.isVisible()) || !(await f.isEditable())) continue;
+    const type = (await f.getAttribute("type")) ?? "text";
+    const typed = CHANGE[type] ?? "Changed by the UX check";
+    if ((await f.inputValue()) === typed) continue;
+    return { field: f, typed };
+  }
+  return null;
+}
+
+/** Whether `locator` reaches `state` within SETTLE. */
+async function reaches(locator, state) {
+  try {
+    await locator.waitFor({ state, timeout: SETTLE });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Rule 9 on dialog `id`, which `open` opens: unchanged, Escape and its Cancel close it at once;
+ * changed, each asks "Discard …?" with Keep editing focused, Keep editing keeps the edit and
+ * goes back to it, and Discard closes it. The failures, or a reason it was skipped. */
+async function dirtyDismissal(page, id, open) {
+  const failures = [];
+  const fail = (measurement) => failures.push({ check: "dirty-dismissal", element: `#${id}`, measurement });
+  const dialog = page.locator(`#${id}`);
+  const confirm = page.locator("#confirm-dialog");
+  await open();
+  if (!(await reaches(dialog, "visible"))) return { skipped: "it doesn't open" };
+  const dismiss = await dismissButton(dialog, id);
+  if (!dismiss) return { skipped: "it shows no Cancel or Close" };
+  if (!(await editableField(dialog))) return { skipped: "it shows no field to type in" };
+
+  // Unchanged: Escape, then its Cancel, close it at once.
+  await dismiss.focus();
+  await page.keyboard.press("Escape");
+  if (await confirm.isVisible()) fail("unchanged, Escape asks before closing it");
+  if (!(await reaches(dialog, "hidden"))) fail("unchanged, Escape doesn't close it");
+  await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
+  await open();
+  await reaches(dialog, "visible");
+  await (await dismissButton(dialog, id))?.click();
+  if (await confirm.isVisible()) fail("unchanged, its Cancel asks before closing it");
+  if (!(await reaches(dialog, "hidden"))) fail("unchanged, its Cancel doesn't close it");
+  await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
+  if (failures.length) return { failures };
+
+  // Changed: Escape asks; Keep editing has the focus, and goes back to the field, edit kept.
+  await open();
+  await reaches(dialog, "visible");
+  const edit = await editableField(dialog);
+  if (!edit) {
+    fail("opened again, it shows no field to type in");
+    return { failures };
+  }
+  const { field, typed } = edit;
+  await field.fill(typed);
+  // What the field kept of it (a maxlength or the page's own handler may shorten or change it).
+  const kept = await field.inputValue();
+  if (await dialog.evaluate((d) => typeof d.askToClose === "function")) return keptOnClose(page, id, open, edit, kept, fail, failures);
+  await (await dismissButton(dialog, id)).focus();
+  await page.keyboard.press("Escape");
+  const asked = async (how) => {
+    if (!(await reaches(confirm, "visible"))) {
+      fail(`changed, ${how} closes it without asking`);
+      return false;
+    }
+    const title = (await page.locator("#confirm-h").textContent()).trim();
+    if (!/^Discard \S.*\?$/.test(title)) fail(`changed, ${how} asks "${title}", not "Discard …?"`);
+    const keep = page.locator("#confirm-cancel");
+    if ((await keep.textContent()).trim() !== "Keep editing") fail(`changed, ${how}'s question offers "${await keep.textContent()}", not Keep editing`);
+    if (!(await keep.evaluate((b) => b === document.activeElement))) fail(`changed, ${how}'s question doesn't open on Keep editing`);
+    if ((await page.locator("#confirm-ok").textContent()).trim() !== "Discard") fail(`changed, ${how}'s question's action isn't Discard`);
+    return true;
+  };
+  if (await asked("Escape")) {
+    await page.locator("#confirm-cancel").click();
+    await reaches(confirm, "hidden");
+    if (!(await dialog.isVisible())) fail("Keep editing closes it");
+    else {
+      if ((await field.inputValue()) !== kept) fail("Keep editing loses what was typed");
+      if (!(await field.evaluate((f) => f === document.activeElement))) fail("Keep editing doesn't go back to the changed field");
+    }
+  }
+  // Its Cancel asks too, and Discard closes it.
+  if (await dialog.isVisible()) {
+    await (await dismissButton(dialog, id))?.click();
+    if (await asked("its Cancel")) {
+      await page.locator("#confirm-ok").click();
+      await reaches(confirm, "hidden");
+      if (!(await reaches(dialog, "hidden"))) fail("Discard doesn't close it");
+    }
+  }
+  await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
+  return { failures };
+}
+
+/** Rule 9 on a changed dialog `id` whose script sets `askToClose` (New from an idea's), which
+ * keeps what was typed when it closes (principle 4): Escape asks its own question, whose Cancel
+ * keeps the dialog and the edit; its Cancel closes it as it says; and opened again, the edit
+ * `kept` is still in its field. Nothing is lost, so nothing asks "Discard …?". */
+async function keptOnClose(page, id, open, { field }, kept, fail, failures) {
+  const dialog = page.locator(`#${id}`);
+  const confirm = page.locator("#confirm-dialog");
+  await (await dismissButton(dialog, id)).focus();
+  await page.keyboard.press("Escape");
+  if (!(await reaches(confirm, "visible"))) fail("changed, Escape closes it without asking");
+  else {
+    await page.locator("#confirm-cancel").click();
+    await reaches(confirm, "hidden");
+    if (!(await dialog.isVisible())) fail("changed, Escape's question's Cancel closes it");
+    else if ((await field.inputValue()) !== kept) fail("changed, Escape's question's Cancel loses what was typed");
+  }
+  if (await dialog.isVisible()) {
+    await (await dismissButton(dialog, id))?.click();
+    if (!(await reaches(dialog, "hidden"))) fail("changed, its Cancel doesn't close it");
+  }
+  await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
+  await open();
+  if (!(await reaches(dialog, "visible"))) fail("opened again, it doesn't open");
+  else if ((await field.inputValue()) !== kept) fail("closed changed and opened again, it lost what was typed");
+  await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
+  return { failures };
+}
+
+test("rule 9: a form dialog closes at once unchanged, and asks before losing a change", async ({ signedIn: page }, testInfo) => {
+  // Every dialog whose content is a form, as guardDialog tells them, opened as it is.
+  const ids = await page.evaluate(() => [...document.querySelectorAll("dialog")]
+    .filter((d) => d.id && d.id !== "confirm-dialog" && [...d.children].some((c) => c.localName === "form"))
+    .map((d) => d.id));
+  // The sweep's length grows with the page's form dialogs; one timeout for all of them runs out.
+  testInfo.setTimeout(testInfo.timeout + ids.length * PER_FORM_DIALOG);
+  const failures = [];
+  const checked = [];
+  const skipped = {};
+  for (const id of ids) {
+    const open = () => page.evaluate((i) => {
+      document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+      document.getElementById(i).showModal();
+    }, id);
+    const result = await dirtyDismissal(page, id, open);
+    if (result.skipped) skipped[id] = result.skipped;
+    else {
+      checked.push(id);
+      failures.push(...result.failures);
+    }
+  }
+  if (checked.length < LEAST_FORM_DIALOGS) {
+    failures.push({ check: "dirty-dismissal", element: "the page's form dialogs", measurement: `${checked.length} of ${ids.length} checked, fewer than ${LEAST_FORM_DIALOGS}: the sweep missed them` });
+  }
+  await testInfo.attach("form-dialogs", { body: JSON.stringify({ checked, skipped }, null, 2), contentType: "application/json" });
+  await report(testInfo, "Form dialogs", failures);
+});
+
+test("rule 9: a handler's dialog, opened as a person does, asks before losing a change", async ({ signedIn: page }, testInfo) => {
+  await page.evaluate(() => { location.hash = "#settings/inbox"; });
+  await expect(page.locator("#inbox-handlers .inbox-handler")).toHaveCount(2);
+  const change = page.locator('#inbox-handlers [data-handler="review"] [data-handler-change]');
+  const result = await dirtyDismissal(page, "inbox-handler-dialog", () => change.click());
+  const failures = result.failures ?? [{ check: "dirty-dismissal", element: "#inbox-handler-dialog", measurement: `not checked: ${result.skipped}` }];
+  await report(testInfo, "Inbox handler dialog", failures);
+});

@@ -1411,12 +1411,14 @@ async function setPause(planId, step, { pause, busy, stop, merge = false, round 
     body: `Its peer stops the step now; what it did so far is dropped. The rest of the plan goes on, and the steps after it wait. Resume step starts it again, reusing the plan's finished steps.`,
     confirm: "Stop step",
     danger: true,
+    irreversible: true,
   }))) return;
   if (round && !(await confirmDialog({
     title: `Pause step ${step} and stop its round?`,
     body: `Its peer stops the round in progress now (${round}): its model and checks stop, and what it changed and hasn't committed is dropped. It makes no other round and doesn't merge until you resume it; Resume step goes on with a new round.`,
     confirm: "Pause and stop round",
     danger: true,
+    irreversible: true,
   }))) return;
   const refocus = () => {
     if (!keepFocus) document.querySelector(`[data-pause="${CSS.escape(key)}"]`)?.focus();
@@ -2100,8 +2102,9 @@ async function clearTasks() {
   const ok = await confirmDialog({
     title: "Clear finished tasks?",
     body: "Done and cancelled plans and tasks leave this list, with their skipped steps (a plan with the runs that resume it once the newest of them has ended). Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected. Running tasks stay, and so do evidence runs.",
-    confirm: "Clear finished",
+    confirm: "Clear finished tasks",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {

@@ -328,7 +328,7 @@ const plansView = (() => {
       title: `Start plan ${n.id} now?`,
       body: `Plan ${n.id}${n.title ? ` (${n.title})` : ""} waits for ${andList(waits)}. Start now drops ${them}: its steps that `
         + "haven't started run as soon as they can. Its steps already done or running stay as they are.",
-      confirm: "Start now",
+      confirm: `Start plan ${n.id} now`,
     };
   }
 

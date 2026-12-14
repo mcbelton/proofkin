@@ -34,6 +34,8 @@ export default defineConfig({
     { name: "streams", testMatch: /streams\.spec\.mjs/ },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
+    // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9).
+    { name: "dialogs", testMatch: /dialog-contract\.spec\.mjs/, use: { colorScheme: "light" } },
     // Set up answering here (#1847), walked with the keyboard: on agents of their own, as its
     // tests add places and topics the screens' tests would count.
     { name: "standin-setup-light", testMatch: /standin-setup\.spec\.mjs/, use: { colorScheme: "light" } },
