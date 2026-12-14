@@ -26,7 +26,9 @@
 //!   handler's limits. Approving stays the owner's: on its own only in the repositories they
 //!   opt in, while automatic approvals aren't forbidden, read again just before each approval.
 //!   By the away rule, `auto` acts only while the owner is away, unless they chose always for
-//!   the handler. Each change made goes in the agent's audit log.
+//!   the handler. By the Rule of Two (see [`rule_of_two`]), `auto` asks instead for every
+//!   change of a handler that reads untrusted text, reaches private data and acts outside
+//!   Proofkin. Each change made goes in the agent's audit log.
 //! - The actions (see [`act`]): replying in the Teams thread and to the mail, commenting on a
 //!   work item or an issue, commenting on or reviewing a pull request in its threads,
 //!   approving it, drafting and starting a plan on the owner's peers, and filing a work item
@@ -63,6 +65,7 @@ pub mod follows;
 pub mod handlers;
 pub mod policies;
 pub mod pr_review;
+pub mod rule_of_two;
 pub mod rules;
 pub mod runs;
 #[cfg(test)]
@@ -79,6 +82,7 @@ pub use handlers::{
     Policy, Refused, Saved, Until, Where,
 };
 pub use policies::{Edit, Grading, Refusal, Tally};
+pub use rule_of_two::RuleOfTwo;
 pub use runs::{Acted, Ended, Graded, On, Outcome, Proposal, Run, Runs, SignedOff, Status};
 
 use crate::profile::Profile;

@@ -165,7 +165,8 @@ fn ok(home: &Path, profile: &str, args: &[&str]) -> String {
 /// its state, what triage said, where it was last asked and what it is about, never a control
 /// character; `show` adds each place with its https link (never a script link), the triage's
 /// why and the owner's grade, and the messages. `ignore` hides a request from the list but not
-/// from `--all`, and `retriage` has it triaged again. `digest` shows the digest as it would go
+/// from `--all`, `unignore` puts it back as its triage left it and refuses one not ignored
+/// (#2669), and `retriage` has it triaged again. `digest` shows the digest as it would go
 /// now, and turns it off. `repo set` changes a connected repository's Inbox settings, which
 /// `repo list` shows, and refuses one not connected. A digital worker has no Inbox: each
 /// command refuses it.
@@ -259,6 +260,11 @@ fn the_inbox_commands_list_show_ignore_retriage_the_digest_and_repository_settin
     .unwrap();
     assert_eq!(only["requests"].as_array().unwrap().len(), 1, "{only}");
     assert_eq!(only["requests"][0]["state"], "ignored");
+    let unignored = ok(home, "alice", &["unignore", &seeded.waiting]);
+    let line = format!("request {} is no longer ignored: waiting", seeded.waiting);
+    assert_eq!(unignored.trim(), line);
+    let (refused, _, err) = inbox(home, "alice", &["unignore", &seeded.waiting]);
+    assert!(!refused && err.contains("isn't ignored"), "{err}");
     ok(home, "alice", &["retriage", &seeded.waiting]);
     let requests = Requests::load(&profile).unwrap();
     let request = requests.get(&seeded.waiting).unwrap();
@@ -1322,7 +1328,8 @@ async fn call(port: u16, token: Option<&str>, method: &str, path: &str, body: Va
 /// counts in how often triage was right per kind, and can't grade one not triaged yet; a wrong
 /// kind's grade names the right kind, one the list offers, and a right kind's or an unknown one
 /// is refused (#2564); the list says why requests wait for triage when its last look failed;
-/// she ignores a request and has it triaged again; she changes a connected repository's Inbox
+/// she ignores a request, stops ignoring it, which is refused for one not ignored (#2669), and
+/// has it triaged again; she changes a connected repository's Inbox
 /// settings, refused for one not connected; and she turns the daily digest off.
 #[tokio::test]
 async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox() {
@@ -1340,6 +1347,7 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
         ("GET", "/api/inbox".to_owned(), Value::Null),
         ("GET", one.clone(), Value::Null),
         ("POST", format!("{one}/ignore"), Value::Null),
+        ("POST", format!("{one}/unignore"), Value::Null),
         ("POST", format!("{one}/retriage"), Value::Null),
         (
             "POST",
@@ -1500,6 +1508,26 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
     let ignored = call(port, owner, "POST", &format!("{one}/ignore"), Value::Null).await;
     assert_eq!(ignored.status, 200, "{}", ignored.body);
     assert_eq!(ignored.body["request"]["state"], "ignored");
+    // Stop ignoring puts it back where its triage put it, with nothing saying it came back;
+    // a request that isn't ignored is refused (#2669).
+    let unignore = format!("{one}/unignore");
+    let back = call(port, owner, "POST", &unignore, Value::Null).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(back.body["request"]["state"], "waiting");
+    assert_eq!(back.body["request"]["back"], Value::Null);
+    assert!(back.body["tallies"].is_object(), "{}", back.body);
+    let refused = call(port, owner, "POST", &unignore, Value::Null).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let error = refused.body["error"].as_str().unwrap();
+    assert!(error.contains("isn't ignored"), "{error}");
+    let missing = call(
+        port,
+        owner,
+        "POST",
+        "/api/inbox/requests/0000aaaa/unignore",
+        Value::Null,
+    );
+    assert_eq!(missing.await.status, 404);
     let again = call(port, owner, "POST", &format!("{one}/retriage"), Value::Null).await;
     assert_eq!(again.body["request"]["state"], "new");
     assert_eq!(again.body["request"]["triage"], Value::Null);
@@ -1890,6 +1918,76 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
         assert!(error.contains("is a digital worker of 'alice'"), "{error}");
     }
     worker.shutdown().await;
+}
+
+/// The Rule of Two (#2668) through the web UI's API: the preview takes a handler as adding one
+/// does and answers its legs without adding it. Taking requests in Teams, with Work IQ and
+/// replying at auto, it has all three, so auto acts as ask, and it says how to drop each leg;
+/// with replying in practice and only its plan at auto, it acts outside Proofkin no more. A
+/// field a handler doesn't take is refused, and only the owner's session gets an answer. Each
+/// handler the API answers carries its legs.
+#[tokio::test]
+async fn the_rule_of_two_api_previews_a_handlers_legs_and_each_handler_carries_them() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let path = "/api/inbox/actions/rule-of-two";
+    let three = json!({
+        "kind": "questions",
+        "places": ["one-on-one", "github"],
+        "mcp": { "workiq": ["ask_work_iq"] },
+        "actions": { "reply": "auto" },
+    });
+    let denied = call(port, None, "POST", path, three.clone()).await;
+    assert_eq!(denied.status, 401, "{}", denied.body);
+
+    let previewed = call(port, owner, "POST", path, three).await;
+    assert_eq!(previewed.status, 200, "{}", previewed.body);
+    assert_eq!(
+        previewed.body,
+        json!({
+            "untrusted": true, "private": true, "outside": true, "acts_as_ask": true,
+            "drop": ["untick Teams", "remove Work IQ", "Reply → Practice"],
+        })
+    );
+    assert!(
+        !Handlers::path(&profile).exists(),
+        "the preview adds nothing"
+    );
+    let inside = json!({
+        "places": ["one-on-one"],
+        "mcp": { "workiq": ["ask_work_iq"] },
+        "actions": { "reply": "practice", "plan": "auto" },
+    });
+    let previewed = call(port, owner, "POST", path, inside).await;
+    assert_eq!(previewed.status, 200, "{}", previewed.body);
+    assert_eq!(
+        previewed.body,
+        json!({
+            "untrusted": true, "private": true, "outside": false, "acts_as_ask": false,
+            "drop": ["untick Teams", "remove Work IQ"],
+        })
+    );
+    let unknown = call(port, owner, "POST", path, json!({ "colour": "red" })).await;
+    assert_eq!(unknown.status, 400, "{}", unknown.body);
+
+    let review = json!({
+        "kind": "review",
+        "about": "Pull requests someone asks me to review.",
+        "places": ["github"],
+        "actions": { "review": "auto" },
+    });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let legs = json!({
+        "untrusted": false, "private": false, "outside": true, "acts_as_ask": false,
+        "drop": ["Review → Practice"],
+    });
+    assert_eq!(added.body["handler"]["rule_of_two"], legs);
+    let listed = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+    assert_eq!(listed.body["handlers"][0]["rule_of_two"], legs);
+    agent.shutdown().await;
 }
 
 /// #2189's settings through the web UI's API: the built-ins' list gives what a pr-review

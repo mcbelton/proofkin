@@ -12,6 +12,11 @@
 //! with later (see [`crate::inbox::Arrived::account`]), and each call is in the agent's audit
 //! log (see [`crate::audit::InboxCallRecord`]). The query goes to az in a file, never on its
 //! command line. The first look starts from then.
+//!
+//! A pull request newly listed asks the owner directly, as a review request, and so does a
+//! work item that wasn't assigned to them at the last look's newest change (see [`Ask`]): a
+//! second query, only when work items changed, asks which of them were assigned then (WIQL's
+//! `ASOF`, see [`assigned_at`]). Other changes to work items assigned to them are chatter.
 
 use std::collections::BTreeMap;
 
@@ -21,7 +26,7 @@ use serde_json::Value;
 use super::{Look, Meter, OnRepo, Stop, Tools, millis, secs, text_of};
 use crate::audit::InboxCallOutcome;
 use crate::azure_repos::{AzFiles, az_json};
-use crate::inbox::{Arrived, Ref, Sender, Source, WorkItems};
+use crate::inbox::{Arrived, Ask, Ref, Sender, Source, WorkItems};
 use crate::repo_account::{AzureRepo, Connected, RepoAccount, RepoHost, RepoRef, percent_encode};
 
 /// The most projects one look queries.
@@ -195,7 +200,8 @@ async fn token(tools: &Tools<'_>, repo: &RepoRef, account: &RepoAccount) -> Resu
 }
 
 /// The work items assigned to the owner in `project` that changed after `since`
-/// (milliseconds since the Unix epoch), and the newest change read.
+/// (milliseconds since the Unix epoch), and the newest change read. One that wasn't assigned
+/// to them at `since` asks them directly (see [`assigned_at`]).
 async fn work_items(
     tools: &Tools<'_>,
     meter: &mut Meter<'_>,
@@ -203,57 +209,24 @@ async fn work_items(
     since: i64,
 ) -> Result<(Vec<Arrived>, i64), Stop> {
     let token = token(tools, project.repo, project.account).await?;
-    let files = AzFiles::new().map_err(|e| Stop::failed(format!("{e:#}")))?;
-    let query = wiql(&project.project, project.areas.as_deref(), since);
-    let path = files
-        .write("query.wiql", &query)
-        .map_err(|e| Stop::failed(format!("{e:#}")))?;
     let azure = AzureRepo {
         organization: project.organization.clone(),
         project: project.project.clone(),
         repository: project.project.clone(),
     };
-    let args = [
-        "boards".to_owned(),
-        "query".to_owned(),
-        format!("--wiql=@{}", path.display()),
-        format!("--organization={}", azure.organization_url()),
-        format!("--project={}", project.project),
-        "--output".to_owned(),
-        "json".to_owned(),
-    ];
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    meter.take()?;
     let target = format!("{}/{}", project.organization, project.project);
-    let described = project.account.describe(project.repo);
-    let answer = match az_json(tools.az, project.account, &token, &args).await {
-        Ok(answer) => answer,
-        Err(e) => {
-            tools.record(
-                Source::AzureBoards,
-                QUERY,
-                &target,
-                &described,
-                InboxCallOutcome::Failed,
-                0,
-            );
-            return Err(Stop::failed(format!("{e:#}")));
-        }
-    };
+    let query = wiql(&project.project, project.areas.as_deref(), since);
+    let answer = boards_query(tools, meter, project, &token, &query).await?;
     let me = match project.account {
         RepoAccount::AzLogin { user } => Some(user.as_str()),
         _ => None,
     };
     let mut items = Vec::new();
+    let mut ids = Vec::new();
     let mut newest = since;
     for item in answer.as_array().into_iter().flatten() {
         let fields = item.get("fields").unwrap_or(&Value::Null);
-        let id = item
-            .get("id")
-            .or_else(|| fields.get("System.Id"))
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0);
-        let Some(id) = id else {
+        let Some(id) = work_item_id(item) else {
             continue;
         };
         let Some(changed) = millis(fields.get("System.ChangedDate")) else {
@@ -272,6 +245,7 @@ async fn work_items(
         let kind = Some(text_of(fields, "System.WorkItemType"))
             .filter(|kind| !kind.is_empty())
             .unwrap_or("Work item");
+        ids.push(id);
         items.push(Arrived {
             id: format!("{}/{id}@{rev}", project.organization.to_ascii_lowercase()),
             at: secs(changed),
@@ -298,8 +272,10 @@ async fn work_items(
             }),
             cc_only: false,
             answered: false,
+            ask: None,
         });
     }
+    let described = project.account.describe(project.repo);
     tools.record(
         Source::AzureBoards,
         QUERY,
@@ -308,7 +284,104 @@ async fn work_items(
         InboxCallOutcome::Ok,
         items.len(),
     );
+    if !ids.is_empty() {
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        let query = assigned_at(&project.project, &unique, since);
+        let answer = boards_query(tools, meter, project, &token, &query).await?;
+        let before: Vec<u64> = answer
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(work_item_id)
+            .collect();
+        let mut assigned = 0;
+        for (item, id) in items.iter_mut().zip(&ids) {
+            if !before.contains(id) {
+                item.ask = Some(Ask::Assignment);
+                assigned += 1;
+            }
+        }
+        tools.record(
+            Source::AzureBoards,
+            QUERY,
+            &target,
+            &described,
+            InboxCallOutcome::Ok,
+            assigned,
+        );
+    }
     Ok((items, newest))
+}
+
+/// A work item's ID, as `az boards query` lists it.
+fn work_item_id(item: &Value) -> Option<u64> {
+    item.get("id")
+        .or_else(|| item.pointer("/fields/System.Id"))
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)
+}
+
+/// The WIQL query of which of the work items `ids` of `project` were assigned to the account
+/// at `since` (milliseconds since the Unix epoch): those that weren't were assigned to them
+/// since (#2669).
+pub fn assigned_at(project: &str, ids: &[u64], since: i64) -> String {
+    let at = chrono::DateTime::from_timestamp_millis(since)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ");
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    format!(
+        "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = {} AND [System.Id] IN \
+         ({}) AND [System.AssignedTo] = @Me ASOF '{at}'",
+        quoted(project),
+        ids.join(", ")
+    )
+}
+
+/// Runs the WIQL `query` in `project` with `token`, taken from `meter`: az reads it from a
+/// file. A failed call is in the audit log.
+async fn boards_query(
+    tools: &Tools<'_>,
+    meter: &mut Meter<'_>,
+    project: &Project<'_>,
+    token: &str,
+    query: &str,
+) -> Result<Value, Stop> {
+    let files = AzFiles::new().map_err(|e| Stop::failed(format!("{e:#}")))?;
+    let path = files
+        .write("query.wiql", query)
+        .map_err(|e| Stop::failed(format!("{e:#}")))?;
+    let azure = AzureRepo {
+        organization: project.organization.clone(),
+        project: project.project.clone(),
+        repository: project.project.clone(),
+    };
+    let args = [
+        "boards".to_owned(),
+        "query".to_owned(),
+        format!("--wiql=@{}", path.display()),
+        format!("--organization={}", azure.organization_url()),
+        format!("--project={}", project.project),
+        "--output".to_owned(),
+        "json".to_owned(),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    meter.take()?;
+    match az_json(tools.az, project.account, token, &args).await {
+        Ok(answer) => Ok(answer),
+        Err(e) => {
+            tools.record(
+                Source::AzureBoards,
+                QUERY,
+                &format!("{}/{}", project.organization, project.project),
+                &project.account.describe(project.repo),
+                InboxCallOutcome::Failed,
+                0,
+            );
+            Err(Stop::failed(format!("{e:#}")))
+        }
+    }
 }
 
 /// A person as Azure DevOps gives one: their name and unique name, from an identity or from
@@ -420,6 +493,7 @@ async fn pull_requests(
             }),
             cc_only: false,
             answered: false,
+            ask: Some(Ask::ReviewRequest),
         });
     }
     tools.record(

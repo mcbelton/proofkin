@@ -44,9 +44,17 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Ignore a request. A later message about it doesn't bring it back; `proofkin inbox
-    /// retriage` does.
+    /// Ignore a request. Chatter about it doesn't bring it back, but a new direct ask does: an
+    /// @mention, a review request, a message to you alone or an assignment. `proofkin inbox
+    /// unignore` brings it back too.
     Ignore {
+        id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Stop ignoring a request: it goes back to where its triage put it, or is triaged again
+    /// when it changed since.
+    Unignore {
         id: String,
         #[command(flatten)]
         profile: ProfileArg,
@@ -801,11 +809,23 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
             let profile = owners_profile(&profile.name)?;
             Requests::update(&profile, |requests| requests.ignore(id.trim()))?;
             println!(
-                "request {} is ignored; have it triaged again with: proofkin inbox retriage {} --profile {}",
+                "request {} is ignored until someone asks you directly again; stop ignoring it \
+                 with: proofkin inbox unignore {} --profile {}",
                 id.trim(),
                 id.trim(),
                 profile.name
             );
+        }
+        InboxCommand::Unignore { id, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let requests = Requests::update(&profile, |requests| {
+                requests.unignore(id.trim())?;
+                Ok(requests.clone())
+            })?;
+            let state = requests
+                .get(id.trim())
+                .map_or("gone", |request| view::state_name(request.state));
+            println!("request {} is no longer ignored: {state}", id.trim());
         }
         InboxCommand::Retriage { id, profile } => {
             let profile = owners_profile(&profile.name)?;

@@ -307,6 +307,62 @@ async fn a_pull_request_follow_looks_every_few_minutes_and_is_done_once_approved
     assert_eq!(model.prompts().len(), 2);
 }
 
+/// The Rule of Two (#2668) holds for what a follow runs too: a pull request follow of a handler
+/// that takes requests everywhere, Teams and mail among them, uses Alice's skill and reviews at
+/// `auto` runs it again once a push moved the pull request, and that run's review asks instead
+/// of being made, as the review of the run on its triage did, the run saying why by the rule.
+#[tokio::test]
+async fn a_follows_run_asks_by_the_rule_of_two_as_the_run_on_its_triage_does() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    alice.connect(APP, ada());
+    alice.azure(json!({ "user": "ada@contoso.com", "prs": [azure_pr(&head(7, false), &[])] }));
+    let bounds = bounded(Until::PullRequestApproved, 10, 48, 5);
+    let review = Handler {
+        skills: vec!["release-notes".into()],
+        ..following("review", ActionKind::Review, Policy::Auto, bounds)
+    };
+    handlers::add(&alice.profile, review, &[]).unwrap();
+    let asked = azure_pull(7, "ben@contoso.com", NOW);
+    let id = alice.ask(asked, Verdict::Act, Some("review"), Some(APP));
+    let model = Model::new(vec![
+        proposing(json!([propose("review", "T1", None, "It needs a test.")])),
+        proposing(json!([propose(
+            "review",
+            "T1",
+            None,
+            "The test covers it."
+        )])),
+    ]);
+    let looked = acts.look(&model).await;
+    assert_eq!((looked.runs, looked.followed), (1, 1), "{looked:?}");
+    let mut listener = listener();
+    alice.at(NOW + 2 * MINUTE);
+    follow(&acts, &model, &mut listener).await;
+
+    let mut state = acts.az_state();
+    state["prs"] = json!([azure_pr(&head(7, true), &[])]);
+    alice.azure(state);
+    alice.at(NOW + 12 * MINUTE);
+    let watched = follow(&acts, &model, &mut listener).await;
+    assert_eq!((watched.looks, watched.ran), (1, 1), "{watched:?}");
+    let asking = Tally {
+        asking: 1,
+        ..Tally::default()
+    };
+    assert_eq!(watched.acted, asking, "{watched:?}");
+    let runs = alice.runs();
+    let on = runs.of_request(&id);
+    assert!(on[0].follow.is_some() && on[1].follow.is_none(), "{on:?}");
+    for run in on {
+        let acted = did(run, 1);
+        assert_eq!((acted.status, acted.policy), (Status::Asking, Policy::Ask));
+        assert!(acted.why.starts_with("the Rule of Two: "), "{}", acted.why);
+        let drop = "untick Teams and Mail; or remove the skill release-notes; or Review → Practice";
+        assert!(acted.why.ends_with(drop), "{}", acted.why);
+    }
+}
+
 /// A Teams thread follow until a condition of Alice's: the model checks it on the first look
 /// and on each change, with what Proofkin read of the thread through Work IQ in envelopes, as
 /// data; a new message from Ada is a change the handler runs on, its reply made under its

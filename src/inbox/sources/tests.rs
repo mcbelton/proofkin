@@ -13,7 +13,7 @@ use serde_json::json;
 use super::*;
 use crate::audit::AuditRecord;
 use crate::inbox::triage::tests::{FakeModel, says};
-use crate::inbox::{ChannelRef, Ref, RepoChange, Request, Verdict, repos, triage};
+use crate::inbox::{Ask, ChannelRef, Ref, RepoChange, Request, Verdict, repos, triage};
 use crate::repo_account::{Connected, RepoRef};
 use crate::standin::channels;
 use crate::standin::chats::tests::{FakeWorkIq, NoWait, OWNER, TENANT, list, message, ok, user};
@@ -361,7 +361,8 @@ fn changes(messages: Vec<Value>, token: &str) -> Value {
 /// group chat, any message in a chat she listed for the stand-in, and the new messages and
 /// replies of the channel of a repository on for the Inbox become items; her own messages,
 /// a bot's, a guest's from another tenant, a group message that doesn't mention her and what
-/// came before her first look don't. The checkpoint keeps her ID, each chat's newest message
+/// came before her first look don't. Only the 1:1 message and the @mention ask her directly
+/// (#2669). The checkpoint keeps her ID, each chat's newest message
 /// and the channel's delta link; with nothing new, a look is the chat list and the channel's
 /// delta link, and the calls are on the stand-in's budget, as the Inbox's.
 #[tokio::test]
@@ -472,6 +473,22 @@ async fn teams_mentions_one_on_one_chats_and_listed_places_from_the_organization
     ]
     .map(|(name, text)| (name.to_owned(), text.to_owned()));
     assert_eq!(said(&requests), expected);
+    // Her 1:1 chat and an @mention of her ask her directly; the rest is chatter (#2669).
+    let mut asks: Vec<(String, Option<Ask>)> = requests
+        .iter()
+        .flat_map(|request| &request.items)
+        .map(|item| (item.text.clone(), item.ask))
+        .collect();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    let expected = [
+        ("Alice can you approve the release?", Some(Ask::Mention)),
+        ("Alice does", None),
+        ("Can you review the cache change?", Some(Ask::DirectMessage)),
+        ("The design needs a sign-off", None),
+        ("Who owns widgets?", None),
+    ]
+    .map(|(text, ask)| (text.to_owned(), ask));
+    assert_eq!(asks, expected);
     let in_channel = requests
         .iter()
         .filter(|request| request.items[0].place == CHANNEL)
@@ -546,7 +563,8 @@ fn notification_mail(id: &str, at: &str, pull: &str) -> Value {
 
 /// Mail: new mail since the checkpoint from Alice's organization (her domain and its
 /// subdomains) and GitHub's notification mail become items, read page by page; mail from
-/// outside it doesn't, and mail with her on its Cc line only is marked so. The checkpoint is
+/// outside it doesn't, and mail with her on its Cc line only is marked so. An Outlook @mention
+/// of her and mail to her alone ask her directly (#2669). The checkpoint is
 /// the newest mail read, and with nothing new a look is one call.
 #[tokio::test]
 async fn mail_from_the_organization_and_notification_mail_since_the_checkpoint_become_items() {
@@ -565,7 +583,7 @@ async fn mail_from_the_organization_and_notification_mail_since_the_checkpoint_b
         "ada@contoso.com",
         "Ada",
         "2026-12-15 09:05",
-        "<p>Look?</p>",
+        "<p><a id=\"OWAAM8A1\" href=\"mailto:alice@contoso.com\">@Alice Smith</a> Look?</p>",
     );
     to_and_cc["toRecipients"] = alice_address.clone();
     to_and_cc["ccRecipients"] = alice_address.clone();
@@ -576,7 +594,7 @@ async fn mail_from_the_organization_and_notification_mail_since_the_checkpoint_b
         "2026-12-15 09:08",
         "<p>Status?</p>",
     );
-    cc_only["ccRecipients"] = alice_address;
+    cc_only["ccRecipients"] = alice_address.clone();
     let page = vec![
         to_and_cc,
         mail(
@@ -592,14 +610,15 @@ async fn mail_from_the_organization_and_notification_mail_since_the_checkpoint_b
     let next = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skip=25";
     alice.work_iq.serve(&first, list(page, Some(next)));
     let second = "/me/mailFolders/inbox/messages?$skip=25";
-    let page = vec![mail(
+    let mut alone = mail(
         "m5",
         "ada@contoso.com",
         "Ada",
         "2026-12-15 09:09",
         "<p>Ping</p>",
-    )];
-    alice.work_iq.serve(second, list(page, None));
+    );
+    alone["toRecipients"] = alice_address;
+    alice.work_iq.serve(second, list(vec![alone], None));
     alice.at("2026-12-15 09:15").await;
 
     let requests = alice.requests();
@@ -622,6 +641,15 @@ async fn mail_from_the_organization_and_notification_mail_since_the_checkpoint_b
         .map(|item| item.cc_only)
         .collect();
     assert_eq!(cc_only, [false, false, true, false]);
+    // An Outlook @mention of Alice and mail to her alone ask her directly; mail to others too,
+    // and notification mail, don't (#2669).
+    let asks: Vec<Option<Ask>> = requests
+        .iter()
+        .flat_map(|request| &request.items)
+        .map(|item| item.ask)
+        .collect();
+    let expected = [Some(Ask::Mention), None, None, Some(Ask::DirectMessage)];
+    assert_eq!(asks, expected);
     let notified = alice.about(&pull(WIDGETS, 12));
     assert_eq!(notified.items[0].place, mail::PLACE);
     let link = notified.items[0].link.as_deref();
@@ -842,6 +870,90 @@ async fn github_notifications_are_read_once_per_account_each_with_its_own_checkp
     assert!(!audit.contains("Change 12"), "{audit}");
 }
 
+/// An ignored request comes back on a new direct ask from GitHub, and not on chatter (#2669):
+/// a notification whose latest change is a comment, or a mention, leaves it ignored; a new
+/// review request makes it wait for Alice, to be triaged again, saying it came back.
+#[tokio::test]
+async fn a_new_github_review_request_brings_an_ignored_request_back_and_a_comment_doesnt() {
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let serve = |alice: &Alice, last: &str, threads: &[Value]| {
+        alice.github(json!({ "github.com": { "gh-octo-token": {
+            "lastModified": last, "pollInterval": 60, "threads": threads,
+        }}}));
+    };
+    let asked = thread(
+        "10",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 08:55",
+    );
+    serve(&alice, "Tue, 15 Dec 2026 08:55:00 GMT", &[asked]);
+    alice.at("2026-12-15 09:00").await;
+    let id = alice.about(&pull(WIDGETS, 12)).id;
+    let ask = alice.about(&pull(WIDGETS, 12)).items[0].ask;
+    assert_eq!(ask, Some(Ask::ReviewRequest));
+    Requests::update(&alice.profile, |requests| requests.ignore(&id)).unwrap();
+
+    let mut commented = thread(
+        "10",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 09:02",
+    );
+    let comment = "https://api.github.com/repos/contoso-labs/widgets/issues/comments/99";
+    commented["subject"]["latest_comment_url"] = json!(comment);
+    let mentioned = thread(
+        "20",
+        "mention",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 09:03",
+    );
+    serve(
+        &alice,
+        "Tue, 15 Dec 2026 09:03:00 GMT",
+        &[mentioned, commented],
+    );
+    alice.at("2026-12-15 09:05").await;
+    let request = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(request.items.len(), 3, "{request:#?}");
+    assert_eq!(request.state, crate::inbox::State::Ignored);
+    assert_eq!(request.back, None);
+    assert!(!request.needs_triage());
+
+    let mut again = thread(
+        "10",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 09:08",
+    );
+    let url = again["subject"]["url"].clone();
+    again["subject"]["latest_comment_url"] = url;
+    serve(&alice, "Tue, 15 Dec 2026 09:08:00 GMT", &[again]);
+    alice.at("2026-12-15 09:10").await;
+    let request = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(request.id, id);
+    assert_eq!(request.items.len(), 4);
+    assert_eq!(request.state, crate::inbox::State::Waiting);
+    assert!(request.needs_triage());
+    let back = request.back.unwrap();
+    assert_eq!(
+        (back.by.as_str(), back.kind),
+        ("GitHub", Ask::ReviewRequest)
+    );
+    assert_eq!(back.at, u64::try_from(utc("2026-12-15 09:08")).unwrap());
+}
+
 /// A work item of the fake az's Azure Boards, assigned to `assigned`, changed at `changed` by
 /// `by`.
 fn work_item(id: u64, assigned: &str, changed: &str, by: &str) -> Value {
@@ -855,7 +967,9 @@ fn work_item(id: u64, assigned: &str, changed: &str, by: &str) -> Value {
 /// Azure Boards: with the repository's az login account, the active pull requests with Alice
 /// as a reviewer become items once each, and a WIQL query, given to az in a file, gives the
 /// work items assigned to her that changed since the last look in the repository's project;
-/// her own changes aren't items. Each keeps its repository's account, and each call is in the
+/// her own changes aren't items. A second query, as of the last look, tells which of them were
+/// assigned to her since: those ask her directly, as each pull request newly listed does
+/// (#2669). Each keeps its repository's account, and each call is in the
 /// audit log.
 #[tokio::test]
 async fn azure_boards_work_items_and_pull_requests_to_review_become_items_once() {
@@ -877,6 +991,8 @@ async fn azure_boards_work_items_and_pull_requests_to_review_become_items_once()
     let ada_mail = "ada@contoso.com";
     let ben_mail = "ben@contoso.com";
     let old = work_item(5, ada_mail, "2026-12-15 08:00", ben_mail);
+    let mut newly = work_item(12, ada_mail, "2026-12-15 09:04", ben_mail);
+    newly["assignedAt"] = json!(iso("2026-12-15 09:04"));
     let items = [old.clone()];
     alice.azure(json!({ "user": ada_mail, "prs": prs, "boards": { "items": items } }));
     alice.at("2026-12-15 09:00").await;
@@ -895,14 +1011,24 @@ async fn azure_boards_work_items_and_pull_requests_to_review_become_items_once()
         work_item(9, ada_mail, "2026-12-15 09:05", ben_mail),
         work_item(10, ada_mail, "2026-12-15 09:06", ada_mail),
         work_item(11, ben_mail, "2026-12-15 09:06", ben_mail),
+        newly,
     ];
     alice.azure(json!({ "user": ada_mail, "prs": prs, "boards": { "items": items } }));
     alice.at("2026-12-15 09:10").await;
-    assert_eq!(alice.requests().len(), 2);
+    assert_eq!(alice.requests().len(), 3);
     let task = alice.about(&Ref::WorkItem {
         organization: Some("acme".into()),
         id: 9,
     });
+    // A change to a work item already hers is chatter; one assigned to her since asks her
+    // directly, as a pull request newly listed for her review does (#2669).
+    assert_eq!(task.items[0].ask, None);
+    let assigned = alice.about(&Ref::WorkItem {
+        organization: Some("acme".into()),
+        id: 12,
+    });
+    assert_eq!(assigned.items[0].ask, Some(Ask::Assignment));
+    assert_eq!(review.items[0].ask, Some(Ask::ReviewRequest));
     assert_eq!(task.items[0].subject, "Task 9");
     let link = task.items[0].link.as_deref();
     assert_eq!(
@@ -941,11 +1067,16 @@ async fn azure_boards_work_items_and_pull_requests_to_review_become_items_once()
     let expected = [
         ("az boards query", 0),
         ("az repos pr list", 1),
+        ("az boards query", 2),
         ("az boards query", 1),
         ("az repos pr list", 0),
     ]
     .map(|(call, items)| (call.to_owned(), items));
     assert_eq!(audited, expected);
+    let asked_as_of = calls.iter().filter(|(args, _)| args[0] == "boards").nth(2);
+    let asked_as_of = &asked_as_of.unwrap().0[2];
+    let wanted = "[System.Id] IN (9, 12) AND [System.AssignedTo] = @Me ASOF '2026-12-15T09:00:00";
+    assert!(asked_as_of.contains(wanted), "{asked_as_of}");
 }
 
 /// A GitHub notification and GitHub's notification mail about the same pull request make one

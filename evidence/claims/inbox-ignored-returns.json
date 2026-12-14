@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-IGNORED-RETURNS-ON-A-DIRECT-ASK",
+      "area": "inbox",
+      "claim": "An ignored request comes back when someone asks the owner directly again (#2669): a new item that is a direct ask (an @mention, a review request, a one-on-one message or an assignment) puts it back to waiting, has it triaged again, and records who asked, how and when, which the requests JSON shows as back and proofkin inbox show describes. Ordinary chatter that joins it leaves it ignored. Ignoring it again clears back.",
+      "tests": [
+        "lib::inbox::requests::a_new_direct_ask_brings_an_ignored_request_back_to_be_triaged_again",
+        "lib::inbox::requests::chatter_leaves_an_ignored_request_ignored",
+        "lib::inbox::sources::a_new_github_review_request_brings_an_ignored_request_back_and_a_comment_doesnt"
+      ]
+    },
+    {
+      "id": "INBOX-DIRECT-ASKS-PER-SOURCE",
+      "area": "inbox",
+      "claim": "Each Inbox source marks which items are direct asks (#2669): Teams a message that @mentions the owner or one in a one-on-one chat; mail an Outlook @mention of the owner or a message sent to the owner alone; GitHub a notification for an assignment or review request whose newest change isn't a comment; Azure DevOps a pull request listed for the owner's review and a work item assigned to the owner since the last look, found with an ASOF query. Other items carry no ask.",
+      "tests": [
+        "lib::inbox::sources::teams_mentions_one_on_one_chats_and_listed_places_from_the_organization_become_items",
+        "lib::inbox::sources::mail_from_the_organization_and_notification_mail_since_the_checkpoint_become_items",
+        "lib::inbox::sources::a_new_github_review_request_brings_an_ignored_request_back_and_a_comment_doesnt",
+        "lib::inbox::sources::azure_boards_work_items_and_pull_requests_to_review_become_items_once"
+      ]
+    },
+    {
+      "id": "INBOX-STOP-IGNORING",
+      "area": "inbox",
+      "claim": "The owner can stop ignoring a request (#2669) with POST /api/inbox/requests/{id}/unignore or proofkin inbox unignore: it goes back where its triage left it (waiting for a current act triage or a hand-over, triaged for another current triage, new otherwise) and is refused, with 400 or a failing command, for a request that isn't ignored; a missing request answers 404, and only the owner's session may call it.",
+      "tests": [
+        "lib::inbox::requests::stop_ignoring_puts_a_request_back_where_its_triage_put_it",
+        "inbox::the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox",
+        "inbox::the_inbox_commands_list_show_ignore_retriage_the_digest_and_repository_settings"
+      ]
+    }
+  ]
+}
