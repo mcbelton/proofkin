@@ -29,6 +29,7 @@ mod check_run;
 mod ci_start;
 mod connections;
 mod delegation;
+mod devbox_wakes;
 mod housekeeping;
 mod knowledge_shares;
 mod lead;
@@ -59,6 +60,9 @@ pub use catalogs::Published;
 pub use chat::PrivateChat;
 use connections::{accept_loop, dial, dial_with, refused_task};
 pub use delegation::Delegation;
+pub use devbox_wakes::DevboxWake;
+#[cfg(test)]
+pub(crate) use devbox_wakes::testing as devbox_testing;
 pub use knowledge_shares::{
     KnowledgeAnswer, KnowledgeAsk, OWNER as KNOWLEDGE_OWNER, ReceivedKnowledge, ReceivedPart,
 };
@@ -292,6 +296,9 @@ pub struct AgentConfig {
     /// that get its machine's readings. Its Work IQ goes to its peers' tasks only while it says
     /// the machine is managed. Default: unknown, and no Dev Box.
     pub device: crate::device::Facts,
+    /// Wakes its members' Microsoft Dev Boxes when work waits for them, for the members whose
+    /// waking its owner turned on (#886, see [`DevboxWake`]). None: it wakes none.
+    pub devbox_waker: Option<Arc<crate::devbox_wake::Waker>>,
     /// Warn its owner when a requester delegates unusually (see [`crate::unusual`]).
     pub watch_delegation: bool,
     /// Gives other people's peers its linked repositories' folders only as far as their
@@ -373,6 +380,7 @@ impl AgentConfig {
             key_successors: Vec::new(),
             recovery: None,
             device: crate::device::Facts::default(),
+            devbox_waker: None,
             watch_delegation: false,
             repo_access: None,
             commit_author: None,
@@ -936,6 +944,9 @@ struct Outages {
     count: u32,
     /// The awake time its peer was away in all, over those times.
     away: Duration,
+    /// The awake time its peer was away while its Dev Box was being woken, which counts toward
+    /// its grace only if the start fails (#886, see [`devbox_wakes`]).
+    held: Duration,
     /// The connection its peer came back on with it, while its peer hasn't dropped since: once
     /// its peer stays back the whole grace, the grace is whole again.
     back_on: Option<u64>,
@@ -1306,6 +1317,8 @@ struct Inner {
     recovery: Option<EndpointId>,
     /// See [`AgentConfig::device`].
     device: crate::device::Facts,
+    /// Its wakes of its members' Dev Boxes (see [`AgentConfig::devbox_waker`]).
+    wakes: devbox_wakes::Wakes,
     /// Limits the key requests ([`crate::keys::ALPN`]) each key may send.
     key_rate: crate::keys::RateLimit,
     /// What each requester usually delegates, if its owner is warned of the unusual.
@@ -1555,6 +1568,7 @@ impl Agent {
             successors_presented: Mutex::new(HashSet::new()),
             recovery: config.recovery,
             device: config.device,
+            wakes: devbox_wakes::Wakes::new(config.devbox_waker),
             key_rate: crate::keys::RateLimit::default(),
             delegation_watch: config
                 .watch_delegation

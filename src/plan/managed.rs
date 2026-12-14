@@ -129,6 +129,31 @@ pub(super) struct KeptOff {
     pub why: String,
 }
 
+/// Why `step` wouldn't go to the allowlisted member `id`, which isn't connected, if it wouldn't
+/// (#886): its machine isn't company-managed, as its last hello told, and the step carries
+/// Microsoft 365 content or the results of a step in a work repository's folder (`carries`), or
+/// its folder is a work repository's on a connected member among `peers` that shares it, as
+/// `recipients` tell. Its Dev Box isn't woken for such work.
+pub(super) fn offline_refusal(
+    step: &Step,
+    id: &EndpointId,
+    peers: &[PeerInfo],
+    recipients: &Recipients,
+    carries: &Carries,
+) -> Option<String> {
+    let machine = not_managed(recipients.trust.management_by_id(id))?;
+    if carries.m365 {
+        return Some(format!("{machine}; {M365_STAYS}"));
+    }
+    let work = carries.work.is_some()
+        || step.share.as_deref().is_some_and(|folder| {
+            peers
+                .iter()
+                .any(|peer| work_folder(peer, folder, recipients).is_some())
+        });
+    work.then(|| format!("{machine}; {WORK_REPOS_STAY}"))
+}
+
 /// The connected peers among `peers` that `step` would go to but doesn't, by [`refusal`] for
 /// what it carries (`carries`): the peer it is pinned to, or the online members of its squad.
 pub(super) fn kept_off(

@@ -630,7 +630,9 @@ pub(crate) fn check_resume_members(
 /// can take it (#1943). A pull request step follows `branch`, where a member counts its rounds
 /// once (#2205). Work in a work repository's folder, or carrying Microsoft 365 content or the
 /// results of a step in such a folder (`carries`), goes only to a company-managed machine
-/// (#2311, see [`super::managed`]).
+/// (#2311, see [`super::managed`]). While every member that could take a squad step is full, the
+/// Dev Box of another member that could is woken, the step's card saying so, whether its work is
+/// queued on a member or waits here for one (#886, see [`super::devbox_waits`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_peer(
     agent: &Agent,
@@ -718,9 +720,9 @@ pub(super) fn pick_peer(
     );
     // Never on a member whose machine isn't company-managed, for work that stays on managed
     // machines (#2311).
-    let kept_off =
-        super::managed::kept_off(step, &peers, squads, &fresh_recipients(agent, ctx), carries);
-    super::managed::around(step, &peers, squads, &kept_off, |peers| {
+    let recipients = fresh_recipients(agent, ctx);
+    let kept_off = super::managed::kept_off(step, &peers, squads, &recipients, carries);
+    let chosen = super::managed::around(step, &peers, squads, &kept_off, |peers| {
         super::absences::around(peers, &leaving, |peers| {
             choose_peer_with(
                 step,
@@ -739,6 +741,22 @@ pub(super) fn pick_peer(
                 &route_refusal,
             )
         })
+    });
+    // Every member that could take it is full: another member's Dev Box is woken, while its
+    // work waits for a member, not for a step that fails now (#886).
+    super::devbox_waits::with_squad_wake(chosen, || {
+        super::devbox_waits::squad_wake(
+            agent,
+            step,
+            squads,
+            &peers,
+            &kept_off,
+            folders.as_ref(),
+            route.map(|route| &route.tried),
+            &recipients,
+            carries,
+            &route_refusal,
+        )
     })
 }
 

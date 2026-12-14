@@ -15316,6 +15316,206 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
     );
 }
 
+/// Issue #886: the MCP server form offers the built-in Microsoft Dev Box server, with its version
+/// (0.0.3-alpha.4 unless another is given), what tasks may do with it (read, and start, stop or
+/// restart a dev box) and that they never create, delete or repair one; its tool and argument
+/// rule fields can't add those, and the form shows the agent's refusal, as it shows a version
+/// npm can't install (tests/mcp_form.test.cjs, on the page's own scripts against an agent of its
+/// own whose npm is the fake one). Nothing refused is saved or installed. Offered, the server is
+/// installed once, pinned, in the agent's Proofkin home and checked, and saved with its rules
+/// and the narrower one typed in the form. The API refuses a Dev Box server with another
+/// built-in server, a cluster or a command, and a version for a server that isn't built in.
+#[tokio::test]
+async fn ui_mcp_form_offers_devbox_preset() {
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    profile.save().unwrap();
+    let mut shares = profile.shares().unwrap();
+    shares.add("app", app.path(), Access::Full).unwrap();
+    shares.save(&profile.shares_path()).unwrap();
+    // The fake npm (tests/fixtures/fake_npm.cjs), which installs the fake Dev Box server, but has
+    // no version 0.0.5.
+    let npm = home.path().join("fake-npm");
+    std::fs::create_dir_all(&npm).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for file in ["fake_npm.cjs", "devbox_mcp.mjs", "fake_mcp.mjs"] {
+        std::fs::copy(fixtures.join(file), npm.join(file)).unwrap();
+    }
+    std::fs::write(npm.join("registry.json"), r#"{"0.0.5": {"missing": true}}"#).unwrap();
+    let script = npm.join("fake_npm.cjs");
+    let script = script.display();
+    let (launcher, text) = if cfg!(windows) {
+        ("npm.cmd", format!("@echo off\r\nnode \"{script}\" %*\r\n"))
+    } else {
+        ("npm", format!("#!/bin/sh\nexec node '{script}' \"$@\"\n"))
+    };
+    let launcher = npm.join(launcher);
+    std::fs::write(&launcher, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut agent = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args([
+            "--name",
+            "boss",
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .args(["--ui", "--no-open"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .env("PROOFKIN_NPM", &launcher)
+        // Not a sign-in service's agent, even when the tests run under one.
+        .env_remove(proofkin::service::SERVICE_ENV)
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // What the agent prints, for when a case fails.
+    let said = Arc::new(Mutex::new(String::new()));
+    let mut errors = BufReader::new(agent.stderr.take().unwrap()).lines();
+    let kept = said.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = errors.next_line().await {
+            kept.lock().unwrap().push_str(&format!("{line}\n"));
+        }
+    });
+    let mut printed = BufReader::new(agent.stdout.take().unwrap()).lines();
+    web_ui_ready(&mut printed).await;
+    let kept = said.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = printed.next_line().await {
+            kept.lock().unwrap().push_str(&format!("{line}\n"));
+        }
+    });
+    let link = std::fs::read_to_string(profile.ui_link_path()).unwrap();
+    let (port, token) = link
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .split_once("/#t=")
+        .unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+
+    for (body, error) in [
+        (
+            json!({"share": "app", "name": "devbox", "devbox": true, "azure_data_explorer": true}),
+            "Pick one built-in server: Work IQ, Azure Data Explorer or Microsoft Dev Box",
+        ),
+        (
+            json!({"share": "app", "name": "devbox", "devbox": true,
+                   "cluster_uri": "https://help.kusto.windows.net"}),
+            "A cluster URI is only for the built-in Azure Data Explorer server",
+        ),
+        (
+            json!({"share": "app", "name": "devbox", "devbox": true,
+                   "command_line": "npx -y @microsoft/devbox-mcp"}),
+            "The Microsoft Dev Box server starts with its own command",
+        ),
+        (
+            json!({"share": "app", "name": "box", "command_line": "node box.js",
+                   "version": "0.0.3-alpha.4"}),
+            "A version is only for the built-in Azure Data Explorer and Microsoft Dev Box servers",
+        ),
+    ] {
+        let body = body.to_string();
+        let refused = request(port, "POST", "/api/mcp", &host, Some(token), Some(&body)).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains(error), "{}", refused.body);
+    }
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_form.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(token)
+        .output()
+        .await
+        .expect("node must be installed to run the MCP server form tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let agent_said = said.lock().unwrap().clone();
+    assert!(
+        out.status.success(),
+        "{stdout}{stderr}\nthe agent said:\n{agent_said}"
+    );
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+
+    // npm ran for 0.0.5, which it doesn't have, then once for 0.0.3-alpha.4: exactly that
+    // version, into a folder beside the install, which took its place once checked.
+    let runs: Vec<Vec<String>> = std::fs::read_to_string(npm.join("calls.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let run: Value = serde_json::from_str(line).unwrap();
+            serde_json::from_value(run["args"].clone()).unwrap()
+        })
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(
+        runs[0].last().map(String::as_str),
+        Some("@microsoft/devbox-mcp@0.0.5")
+    );
+    assert_eq!(runs[1][..2], ["install", "--prefix"]);
+    assert_eq!(
+        runs[1].last().map(String::as_str),
+        Some("@microsoft/devbox-mcp@0.0.3-alpha.4")
+    );
+    let installs = home.path().join("mcp").join("devbox");
+    let mut installed: Vec<String> = std::fs::read_dir(&installs)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".lock-"))
+        .collect();
+    installed.sort();
+    assert_eq!(installed, ["0.0.3-alpha.4"]);
+
+    // Saved with its preset, run with node on that install, with its rules and the narrower one.
+    let saved = profile.shares().unwrap().get("app").unwrap().mcp["devbox"].clone();
+    assert_eq!(
+        saved.preset,
+        Some(proofkin::mcp_preset::McpPreset::devbox(None).unwrap())
+    );
+    assert_eq!(saved.command.as_deref(), Some("node"));
+    let server = installs
+        .join("0.0.3-alpha.4")
+        .join("node_modules")
+        .join("@microsoft")
+        .join("devbox-mcp")
+        .join("dist")
+        .join("devbox-mcp-server.mjs");
+    assert_eq!(saved.args.len(), 1);
+    assert_eq!(
+        std::path::absolute(&saved.args[0]).unwrap(),
+        std::path::absolute(&server).unwrap()
+    );
+    assert!(server.is_file());
+    let rules: Vec<String> = saved.arg_rules.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        rules,
+        [
+            "--allow-arg devbox_resource:operation=read",
+            "--allow-arg project_resource:operation=read",
+            "--allow-arg pool_resource:operation=read",
+            "--allow-arg schedule_resource:action=listAll",
+            "--allow-arg devbox_action:action=start,stop,restart",
+            "--allow-arg devbox_action:action=start",
+        ]
+    );
+    agent.kill().await.unwrap();
+}
+
 #[tokio::test]
 async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     let home = tempfile::tempdir().unwrap();
