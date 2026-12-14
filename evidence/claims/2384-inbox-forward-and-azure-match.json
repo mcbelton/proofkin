@@ -3,7 +3,7 @@
     {
       "id": "FWD-1",
       "area": "inbox",
-      "claim": "The follows of one github.com repository's pull requests share one gh webhook forward, which GitHub may allow only one of per repository (src/inbox/actions/follows/listen.rs, #2384): two follows subscribe through one forward that counts them both, and an event it prints wakes only the follow it is about. Once one stops, the other listens on through the same forward, with no new one; once the last stops, the forward ends.",
+      "claim": "The follows of one github.com repository's pull requests share one gh webhook forward, which GitHub may allow only one of per repository (src/inbox/actions/follows/listen.rs, #2384): two follows subscribe through one forward that counts them both, and an event it prints wakes only the follow it is about. Once one stops, the other listens on through the same forward, with no new one; once the last stops, the forward ends, and so does the webhook extension gh runs for it.",
       "tests": [
         "lib::inbox::actions::following::two_follows_on_one_repository_share_one_webhook_forward_until_the_last_stops"
       ]

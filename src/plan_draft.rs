@@ -1286,14 +1286,17 @@ fn inbox_section(inbox: &FromInbox) -> String {
 /// Plan `plan`, drafted for a request in the owner's Inbox, with a part at the end of its
 /// description (`about:`) that says so (#2384), in Proofkin's own words; with an `about:` line
 /// after its first comment lines (a draft's header) that says only that when it has none. A plan
-/// whose description says so already is left as it is.
+/// whose description says so already is left as it is. The lines it adds keep the indentation
+/// of the plan's own, so the parser reads them as the description.
 fn from_the_inbox(plan: &str) -> String {
     let lines: Vec<&str> = plan.lines().collect();
-    let about = lines.iter().position(|line| line.starts_with("about:"));
+    let indent_of = |line: &str| line[..line.len() - line.trim_start().len()].to_owned();
+    let about = tidy::blocks(&lines)
+        .into_iter()
+        .find(|&(at, _)| lines[at].trim_start().starts_with("about:"));
     let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
     match about {
-        Some(at) => {
-            let (_, next) = crate::plan::continuation_after(&lines, at);
+        Some((at, next)) => {
             let mut end = next;
             while end > at + 1 && lines[end - 1].trim().is_empty() {
                 end -= 1;
@@ -1304,7 +1307,7 @@ fn from_the_inbox(plan: &str) -> String {
             let indent = lines[at + 1..end]
                 .iter()
                 .find(|l| !l.trim().is_empty())
-                .map_or("  ", |l| &l[..l.len() - l.trim_start().len()]);
+                .map_or_else(|| format!("{}  ", indent_of(lines[at])), |l| indent_of(l));
             let part = [
                 String::new(),
                 format!("{indent}{FROM_INBOX}"),
@@ -1317,10 +1320,14 @@ fn from_the_inbox(plan: &str) -> String {
                 .iter()
                 .take_while(|l| l.trim_start().starts_with("//"))
                 .count();
+            let indent = lines[at..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .map_or_else(String::new, |l| indent_of(l));
             let part = [
-                "about: A plan from the owner's Inbox".to_owned(),
-                format!("  {FROM_INBOX}"),
-                format!("  {FROM_INBOX_TEXT}"),
+                format!("{indent}about: A plan from the owner's Inbox"),
+                format!("{indent}  {FROM_INBOX}"),
+                format!("{indent}  {FROM_INBOX_TEXT}"),
             ];
             out.splice(at..at, part);
         }
@@ -1616,6 +1623,12 @@ pub(crate) async fn write(
                 ),
             };
         }
+        // A plan for the Inbox is checked, and goes back, with the part that says so, which can
+        // take its description over the longest one.
+        let plan = match request.inbox {
+            Some(_) => from_the_inbox(&plan),
+            None => plan,
+        };
         let problems = with_offers(
             available.check(&plan),
             &plan,
@@ -1683,10 +1696,6 @@ pub(crate) async fn write(
     };
     let plan = tidy::options_in_backticks(&written.plan);
     let (plan, left) = tidy::without_placeholders(&plan);
-    let plan = match request.inbox {
-        Some(_) => from_the_inbox(&plan),
-        None => plan,
-    };
     let questions = questions::merged(written.questions, left);
     let plan = format!(
         "{}\n{plan}\n",
@@ -4189,5 +4198,70 @@ mod tests {
         // The owner's own plan says nothing of the Inbox.
         let plan = draft(&described, goal("Fix the parser")).await;
         assert!(!plan.contains(FROM_INBOX), "{plan}");
+    }
+
+    /// The part that says a plan is from the Inbox is in the plan the drafter checks: an
+    /// indented description gets it under its own indentation, not a second `about:`, and a
+    /// description it takes over the longest goes back to the model with that error.
+    #[tokio::test]
+    async fn a_plan_for_the_inbox_is_checked_with_the_part_that_says_so() {
+        let f = fixture();
+        let said = format!("{FROM_INBOX}\n{FROM_INBOX_TEXT}");
+        let about = |plan: &str| Plan::parse(plan).unwrap().about;
+        for (indented, expected) in [
+            (
+                format!("kind: bug\n  about: Empty lines go missing\n{GOOD}"),
+                format!("Empty lines go missing\n\n{said}"),
+            ),
+            (
+                format!(
+                    "kind: bug\n  about: Empty lines go missing\n      The parser drops \
+                     them.\n{GOOD}"
+                ),
+                format!("Empty lines go missing\nThe parser drops them.\n\n{said}"),
+            ),
+        ] {
+            let model = Scripted::new(&[fenced(&indented)]);
+            let drafted = write(
+                &model,
+                default_model(),
+                &from_inbox("Fix the parser."),
+                &f.available,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+            assert_eq!(model.asked().len(), 1);
+            assert_eq!(about(&drafted.plan), Some(expected), "{}", drafted.plan);
+        }
+
+        let words = "Empty lines go missing. ".repeat(crate::plan::MAX_ABOUT / 20);
+        let long: String = words.chars().take(crate::plan::MAX_ABOUT - 20).collect();
+        let long = format!("about: {}\n{GOOD}", long.trim_end());
+        assert!(Plan::parse(&long).is_ok(), "it fits without the part");
+        let short = format!("about: Empty lines go missing\n{GOOD}");
+        let model = Scripted::new(&[fenced(&long), fenced(&short)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &from_inbox("Fix the parser."),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        let asked = model.asked();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked[1].0.prompt.contains("at most 6,000 characters"),
+            "{}",
+            asked[1].0.prompt
+        );
+        assert_eq!(
+            about(&drafted.plan),
+            Some(format!("Empty lines go missing\n\n{said}"))
+        );
     }
 }

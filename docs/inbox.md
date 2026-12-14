@@ -755,11 +755,11 @@ it started: a follow setting you change counts for the follows it starts next.
   conflict) wakes the follow, which reads the pull request again. What an event says is never
   kept nor given to a model.
   - A repository has one forward, which all its follows share: GitHub may allow only one at a
-    time. It counts the follows that use it, and stops when the last of them ends or is
-    stopped. An event wakes only the follows it is about.
-  - The subscription is renewed every 24 hours. When it ends, it connects again a minute
-    later, and if it ends again soon, five minutes later. After each connect, its follows
-    read their pull requests again, for what they missed.
+    time. It counts the follows that use it, and stops, with the extension gh runs for it, when
+    the last of them ends or is stopped. An event wakes only the follows it is about.
+  - The subscription is renewed every 24 hours, once the forward it replaces has stopped. When
+    it ends, it connects again a minute later, and if it ends again soon, five minutes later.
+    After each connect, its follows read their pull requests again, for what they missed.
   - While it doesn't run, its follows look every so often instead, as on GHE.com and Azure
     Repos. A follow's card, `proofkin inbox action follows list` and the API (`looks_instead`)
     say so and why: *It looks every 10 minutes instead of listening to its pull request's

@@ -11,29 +11,34 @@
 //!
 //! A repository has one subscription, which all its follows share (#2384): GitHub may let a
 //! repository have only one forward at a time. It counts the follows that use it, and ends
-//! once the last of them stops listening. Each event it prints wakes each of those follows it is
-//! about.
+//! once the last of them stops listening: gh and the extension it runs end together (see
+//! [`tree`]). Each event it prints wakes each of those follows it is about.
 //!
-//! A subscription is renewed every 24 hours ([`RENEW_SECS`]), and one that ends is connected
-//! again, after a minute and then five; after each connect, its follows read their pull
-//! requests again, for what they may have missed meanwhile. While it doesn't run, its follows
-//! look every so often instead, as on GHE.com and Azure Repos, and say why (see
+//! A subscription is renewed every 24 hours ([`RENEW_SECS`]), once the forward it replaces
+//! ended, and one that ends is connected again, after a minute and then five; after each
+//! connect, its follows read their pull requests again, for what they may have missed
+//! meanwhile. While it doesn't run, its follows look every so often instead, as on GHE.com and
+//! Azure Repos, and say why (see
 //! [`super::Followed::looks_instead`]). One that can't connect ([`MAX_TRIES`] times in a row:
 //! gh isn't installed or has no webhook extension, the account may not manage the repository's
 //! webhooks) tries again a day later.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Child;
 use tokio::sync::{Notify, mpsc};
 
 use super::{Followed, Listening, Seen, Thing};
 use crate::inbox::actions::act::Repository;
 use crate::profile::Profile;
 use crate::repo_account::{Cli, CredentialStore};
+
+mod tree;
+
+use tree::Tree;
 
 /// The host whose pull requests a follow listens to.
 pub const HOST: &str = "github.com";
@@ -46,6 +51,8 @@ pub const RENEW_SECS: u64 = 24 * 60 * 60;
 pub const MAX_TRIES: u32 = 3;
 /// How long a connection lasts before its end counts as a drop, not a failed connect.
 const LASTED_SECS: u64 = 10 * 60;
+/// How long a renewal waits for the forward it replaces to end, once killed.
+const END_WAIT: Duration = Duration::from_secs(10);
 /// The most of one event read, in bytes: a bigger one is skipped.
 const MAX_EVENT_BYTES: usize = 1 << 20;
 /// The most of gh's last words kept, in characters.
@@ -69,8 +76,8 @@ pub struct Listener {
 struct Sub {
     /// The follows that use it, by ID: it ends once there are none.
     follows: BTreeSet<String>,
-    /// The `gh webhook forward` that runs it: killed when dropped.
-    child: Option<Child>,
+    /// The `gh webhook forward` that runs it, with what it started: killed when dropped.
+    child: Option<Tree>,
     heard: mpsc::UnboundedReceiver<Heard>,
     /// Whether it runs.
     open: bool,
@@ -333,6 +340,11 @@ impl Listener {
             };
             let mut old = self.subs.remove(&key).expect("it has a subscription");
             old.child = None;
+            // A renewal starts the new forward once the old one ended, as GitHub may let the
+            // repository have only one.
+            if old.open {
+                ended(&mut old.heard).await;
+            }
             if why != RECONNECTED {
                 old.tries = 0;
             }
@@ -381,11 +393,12 @@ impl Listener {
             Err(why) => Err(why),
         };
         match spawned {
-            Ok(mut child) => {
+            Ok(mut tree) => {
+                let child = tree.child();
                 let stdout = child.stdout.take();
                 let stderr = child.stderr.take();
                 tokio::spawn(hear(stdout, stderr, tx, self.wake.clone()));
-                sub.child = Some(child);
+                sub.child = Some(tree);
                 sub.open = true;
                 sub.connects += 1;
             }
@@ -400,8 +413,8 @@ impl Listener {
 }
 
 /// `gh webhook forward` for the events of `repository`'s pull requests, with its account,
-/// printing them.
-fn spawn(gh: &Cli, repository: &Repository) -> std::io::Result<Child> {
+/// printing them, in a [`Tree`] with the extension it runs.
+fn spawn(gh: &Cli, repository: &Repository) -> std::io::Result<Tree> {
     let repo = format!("--repo={}", repository.repo().slug);
     let events = format!("--events={EVENTS}");
     let mut cmd = gh.command(&["webhook", "forward", &repo, &events]);
@@ -411,7 +424,20 @@ fn spawn(gh: &Cli, repository: &Repository) -> std::io::Result<Child> {
         ("GH_ENTERPRISE_TOKEN", token),
         ("GH_HOST", HOST),
     ]);
-    cmd.spawn()
+    Tree::spawn(&mut cmd)
+}
+
+/// Waits for a killed subscription's reader to say it ended, [`END_WAIT`] at most; what it
+/// heard meanwhile is let go, as a renewal reads every follow's pull request again.
+async fn ended(heard: &mut mpsc::UnboundedReceiver<Heard>) {
+    let _ = tokio::time::timeout(END_WAIT, async {
+        while let Some(said) = heard.recv().await {
+            if matches!(said, Heard::Ended(_)) {
+                return;
+            }
+        }
+    })
+    .await;
 }
 
 /// Reads the events a subscription prints on `stdout`, each a JSON value on one line or more,

@@ -788,7 +788,10 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
             "repos": { "contoso-labs/widgets": { "private": true } },
             "pulls": pr(false, &json!([])),
             "webhooks": { "contoso-labs/widgets": [
-                { "after": "reviewed", "events": [submitted(99), submitted(12)], "stay": true },
+                {
+                    "after": "reviewed", "events": [submitted(99), submitted(12)], "stay": true,
+                    "extension": true,
+                },
                 { "events": [] },
                 { "after": "merged", "events": [closed], "stay": true },
             ]},
@@ -858,11 +861,17 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
     let prompt = &model.prompts()[1];
     assert!(prompt.contains("reviews: 0 → 1"), "{prompt}");
 
-    // A day after it subscribed, it renews its subscription, and reads the pull request again.
+    // A day after it subscribed, it renews its subscription, once the forward it replaces and
+    // the extension that forward ran ended, and reads the pull request again.
     alice.at(NOW + 2 * MINUTE + DAY);
     let watched = follow(&acts, &model, &mut listener).await;
     assert_eq!((watched.looks, watched.ran), (1, 0), "{watched:?}");
     assert_eq!(forwards(), [subscribed.clone(), subscribed.clone()]);
+    let extension = extensions(alice)[0];
+    assert!(
+        ended(extension).await,
+        "the old forward's extension {extension} runs on"
+    );
     assert_eq!(reads(alice, pull), 3);
     let renewed = the_follow(&alice.profile).listening.unwrap();
     let on = (renewed.on, renewed.since, renewed.connects);
@@ -963,11 +972,38 @@ fn forwards(alice: &Alice) -> usize {
         .count()
 }
 
+/// The process IDs of the extensions the fake gh's forwards ran, as gh runs its webhook
+/// extension: a process of its own, which shares gh's output.
+fn extensions(alice: &Alice) -> Vec<u32> {
+    let file = format!("{}.extensions.json", alice.gh_log.display());
+    serde_json::from_str(&std::fs::read_to_string(file).unwrap_or_default()).unwrap_or_default()
+}
+
+/// Whether process `pid` ended, within 5 seconds.
+async fn ended(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    for _ in 0..100 {
+        let mut system = System::new().unwrap();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        let process = system.process(pid);
+        if process.is_none_or(|process| process.status() == ProcessStatus::Zombie) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
 /// FWD-1 (#2384): GitHub may let a repository have only one webhook forward, so the follows of
 /// one repository's pull requests share one `gh webhook forward`, which counts them: both
 /// subscribe through it and read their pull requests, and an event it prints wakes only the
 /// follow it is about. Once one stops, the other listens on through it, with no new forward;
-/// once the last stops, it ends.
+/// once the last stops, it ends, with the extension it ran.
 #[tokio::test]
 async fn two_follows_on_one_repository_share_one_webhook_forward_until_the_last_stops() {
     let acts = Acts::new();
@@ -977,7 +1013,9 @@ async fn two_follows_on_one_repository_share_one_webhook_forward_until_the_last_
         "review": { "state": "commented", "user": { "login": "ben" } },
         "pull_request": { "number": 13 },
     });
-    let webhooks = json!([{ "after": "reviewed", "events": [submitted], "stay": true }]);
+    let webhooks = json!([{
+        "after": "reviewed", "events": [submitted], "stay": true, "extension": true,
+    }]);
     let followed = widgets_followed(&acts, &[12, 13], webhooks).await;
     let (first, second) = (followed[0].id.clone(), followed[1].id.clone());
     let pulls = || {
@@ -1026,13 +1064,15 @@ async fn two_follows_on_one_repository_share_one_webhook_forward_until_the_last_
     assert!(listener.listening(&second));
     assert_eq!(shared(&second), (true, 1, 1));
 
-    // The last stops: the forward ends with it.
+    // The last stops: the forward ends with it, and so does the extension it ran.
     follows::stop(&alice.profile, &second, NOW + 4 * MINUTE).unwrap();
     alice.at(NOW + 4 * MINUTE);
     let watched = follow(&acts, &model, &mut listener).await;
     assert_eq!(watched, Watched::default());
     assert!(listener.state(&second).is_none());
     assert_eq!(forwards(alice), 1);
+    let extension = extensions(alice)[0];
+    assert!(ended(extension).await, "the extension {extension} runs on");
     assert!(model.prompts().is_empty());
 }
 
