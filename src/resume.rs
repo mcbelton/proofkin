@@ -3028,6 +3028,7 @@ review after impl @w:app apply=impl check it";
                 patch: Some(patch.into()),
                 model: None,
                 note: None,
+                pull: None,
                 built_on: Some(from),
             }
         };

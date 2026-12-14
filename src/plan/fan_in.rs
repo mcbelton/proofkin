@@ -413,6 +413,7 @@ mod tests {
                     verified,
                     model,
                     note,
+                    pull,
                     built_on,
                     ..
                 } => StepState::Done {
@@ -423,6 +424,7 @@ mod tests {
                     patch: Some(patch.into()),
                     model,
                     note,
+                    pull,
                     built_on,
                 },
                 other => panic!("not done: {other:?}"),
