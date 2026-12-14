@@ -46,6 +46,10 @@ impl Boss for Hands {
         Ok(drafted.plan)
     }
 
+    /// Starts plan `text` as Run plan does, saying it came via Fix main first
+    /// ([`fix_main::VIA`]): its steps' cards say so, and its run's progress and record, so the
+    /// plans it starts don't make this agent count as one that runs plans for its owner (#2435,
+    /// see [`fix_main::on`]).
     async fn start(&self, text: String) -> Result<(u64, String)> {
         let started = start_plan(&self.s, text, Some(fix_main::VIA))
             .await
@@ -177,4 +181,168 @@ pub(super) fn start(s: &AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AgentConfig;
+
+    /// Peer `name` of the owner on the allowlist, which may delegate to this agent, as a
+    /// worker's boss may, or not.
+    fn peer(name: &str, can_delegate: bool) -> TrustedPeer {
+        TrustedPeer {
+            name: name.to_owned(),
+            id: iroh::SecretKey::generate().public(),
+            addrs: Default::default(),
+            can_delegate,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 60,
+            access: Access::ReadOnly,
+            shares: Vec::new(),
+            m365: None,
+            own: true,
+            github: None,
+            agents: Vec::new(),
+        }
+    }
+
+    /// What `found` gives once it gives something, or fails the test after a minute.
+    async fn until<T>(what: &str, found: impl Fn() -> Option<T>) -> T {
+        for _ in 0..1200 {
+            if let Some(found) = found() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    /// Plan `plan`'s run, as kept for a restart once it is.
+    async fn kept(s: &AppState, plan: u64) -> PlanProgress {
+        let path = PlanProgress::path(&s.info.profile.runs_in_progress_dir(), plan);
+        until("the run is kept for a restart", || {
+            serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+        })
+        .await
+    }
+
+    /// Stops plan `plan` once its sign-off step ok waits for the owner: its run's record, once
+    /// saved and no longer kept for a restart.
+    async fn stopped(s: &AppState, plan: u64) -> RunRecord {
+        let ok = until("the sign-off waits", || {
+            let tasks = s.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .find(|t| t.plan == Some(plan) && t.step.as_deref() == Some("ok"))
+                .filter(|t| matches!(t.approval_wait, Some(ApprovalWait::Answer { .. })))
+                .map(|t| t.id)
+        })
+        .await;
+        let Json(cancelled) =
+            crate::ui::cancel_task(State(s.clone()), Path(ok), Default::default())
+                .await
+                .unwrap();
+        let run = cancelled["run"].as_str().unwrap().to_owned();
+        let runs = s.info.profile.runs_dir();
+        let path = PlanProgress::path(&s.info.profile.runs_in_progress_dir(), plan);
+        until("the run is saved", || {
+            if path.is_file() {
+                return None;
+            }
+            RunRecord::load(&runs, &run).ok()
+        })
+        .await
+    }
+
+    /// Issue #2435: a worker, whose allowlist lets its boss delegate to it, isn't a boss for
+    /// another of the owner's agents on it that may not delegate to it, nor for the plans Fix
+    /// main first starts on it: their run says it came via Fix main first while it is kept for a
+    /// restart and in its record, and neither counts. Nor do runs saved before they said so: the
+    /// run of a plan `fix-main.json` keeps, and a run that resumes it. Fix main first stays off
+    /// by default; a plan the owner starts there makes it a boss.
+    #[tokio::test]
+    async fn a_worker_with_a_fix_main_first_run_and_a_peer_that_may_not_delegate_is_off_by_default()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "worker").unwrap();
+        profile
+            .update_trust(|trust| {
+                trust.allow(peer("boss", true));
+                trust.allow(peer("office", false));
+                Ok(())
+            })
+            .unwrap();
+        assert!(!fix_main::on(&profile), "office doesn't make it a boss");
+        let mut config = AgentConfig::new("worker", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = crate::ui::start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let hands = Hands {
+            s: s.clone(),
+            asks: Asks::default(),
+        };
+        let text = "retro: off\nok approve @me Is main fixed?";
+
+        let (plan, run) = hands.start(text.to_owned()).await.unwrap();
+        let going = kept(&s, plan).await;
+        assert_eq!(going.run_id, run);
+        assert_eq!(going.via.as_deref(), Some(fix_main::VIA));
+        assert!(!fix_main::on(&profile), "while Fix main first's plan runs");
+        let saved = stopped(&s, plan).await;
+        assert_eq!(saved.via.as_deref(), Some(fix_main::VIA));
+        assert!(!fix_main::on(&profile), "once its run is saved");
+
+        let old = "20261201-120000-000aa";
+        let issue = json!({
+            "title": "CI is failing on main",
+            "url": "https://github.com/acme/app/issues/7",
+            "taken_ms": 1,
+            "source": { "by": "workflow", "run": 100 },
+            "plan": { "plan": 3, "run": old, "priority": "urgent" },
+        });
+        let state = json!({ "repos": { "acme/app": { "issues": { "7": issue } } } });
+        std::fs::write(fix_main::State::path(&profile), state.to_string()).unwrap();
+        let written = Plan::parse(text).unwrap();
+        for (id, resumes) in [(old, None), ("20261201-130000-000bb", Some(old))] {
+            let mut saved = RunRecord::new("worker", "id", text, &written, &Default::default(), 1);
+            saved.id = id.to_owned();
+            saved.plan = Some(3);
+            saved.resumes = resumes.map(str::to_owned);
+            saved.save(&profile.runs_dir()).unwrap();
+        }
+        assert!(
+            !fix_main::on(&profile),
+            "nor runs saved before they said so"
+        );
+
+        let own = start_plan(&s, text.to_owned(), None).await.unwrap();
+        assert_eq!(kept(&s, own.plan).await.via, None);
+        assert!(fix_main::on(&profile), "a plan of its own makes it a boss");
+        stopped(&s, own.plan).await;
+        assert!(fix_main::on(&profile));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
 }

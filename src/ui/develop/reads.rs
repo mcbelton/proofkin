@@ -1085,6 +1085,7 @@ mod tests {
                     StepState::Cancelled {
                         peer: None,
                         by: "you".to_owned(),
+                        why: None,
                     },
                 ),
             ],

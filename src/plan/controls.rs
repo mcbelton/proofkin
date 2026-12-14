@@ -19,7 +19,29 @@ use crate::profile::validate_name;
 
 /// Stops a plan without dropping its runner, so the caller still gets its final states.
 #[derive(Debug, Clone)]
-pub struct RunCancellation(pub(super) tokio::sync::watch::Sender<Option<String>>);
+pub struct RunCancellation(pub(super) tokio::sync::watch::Sender<Option<Cancellation>>);
+
+#[derive(Debug, Clone)]
+pub(super) struct Cancellation {
+    pub by: String,
+    pub why: Option<String>,
+}
+
+/// A reason for moving a step or cancelling work, as kept in its record.
+pub fn control_reason(why: Option<&str>) -> Result<Option<String>, String> {
+    let why = why.map(crate::runs::one_line).filter(|s| !s.is_empty());
+    if why.as_ref().is_some_and(|s| s.chars().count() > 300) {
+        return Err("say why in at most 300 characters".into());
+    }
+    Ok(why)
+}
+
+pub(crate) fn cancellation_text(by: &str, why: Option<&str>) -> String {
+    match why {
+        Some(why) => format!("Cancelled by {by}: {why}"),
+        None => format!("Cancelled by {by}."),
+    }
+}
 
 impl Default for RunCancellation {
     fn default() -> Self {
@@ -30,11 +52,18 @@ impl Default for RunCancellation {
 impl RunCancellation {
     /// Requests cancellation by `by`. The first request wins.
     pub fn request(&self, by: &str) -> bool {
+        self.request_with_reason(by, None)
+    }
+
+    pub fn request_with_reason(&self, by: &str, why: Option<&str>) -> bool {
         self.0.send_if_modified(|asked| {
             if asked.is_some() {
                 return false;
             }
-            *asked = Some(by.to_owned());
+            *asked = Some(Cancellation {
+                by: by.to_owned(),
+                why: why.map(str::to_owned),
+            });
             true
         })
     }

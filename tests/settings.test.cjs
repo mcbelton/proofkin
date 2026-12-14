@@ -63,7 +63,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main", "lessons"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main", "cancel-plan", "lessons"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -104,7 +104,7 @@ mount(index, "header", 'class="topbar"');
 mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page"');
 const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog",
-  "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog"];
+  "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "cancel-plan-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
@@ -370,7 +370,7 @@ run(statement("const repoSettings ="), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
   "plan-work-off", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
-  "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
+  "share-tasks-", "workiq-budget-", "confirm-cancel", "cancel-plan-"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
@@ -1468,6 +1468,51 @@ async function mergingCases() {
 }
 
 // ---------- held ----------
+async function cancelPlanCases() {
+  const steps = [
+    { plan: 7, id: 8, step: "build", target: "builder:app", status: "running" },
+    { plan: 7, id: 9, step: "review", target: "reader", status: "running", pull_request: true,
+      pull: { number: 12, url: "https://github.com/acme/app/pull/12" }, card: { pull: { state: "open" } } },
+    { plan: 8, id: 10, step: "unrelated", target: "other", status: "running" },
+    { plan: 7, id: 11, step: "merged", status: "done", pull: { number: 11 }, card: { pull: { state: "merged" } } },
+    { plan: 7, id: 13, step: "docs", target: "writer:app", status: "waiting" },
+    { plan: 7, id: 14, step: "ship", target: "shipper:app", status: "waiting", pull_request: true,
+      pull: { number: 15, url: "https://github.com/acme/app/pull/15" }, card: { pull: { state: "open" } } },
+  ];
+  sandbox.state.tasks = steps;
+  const opener = document.createElement("button");
+  const open = () => sandbox.cancelTask(steps[0], opener);
+  const dialog = $("#cancel-plan-dialog");
+  await open();
+  assert.ok(dialog.open);
+  assert.match(words(dialog), /build.*builder:app/);
+  assert.match(words(dialog), /review.*reader/);
+  assert.match(words(dialog), /#12/);
+  assert.doesNotMatch(words(dialog), /unrelated|#11\b/);
+  // The waiting steps that won't run, each with its pull request (#2424).
+  assert.equal(words($("#cancel-plan-waiting")),
+    "These waiting steps won't run: docs on writer:app, ship on shipper:app (pull request #15).");
+  assert.match(words($("#cancel-plan-pulls")), /#15 \(ship\)/);
+  $("#cancel-plan-why").value = "not sure";
+  await fire(dialog, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  assert.ok(!requests.some((r) => r.method === "DELETE"));
+  await open();
+  assert.equal($("#cancel-plan-why").value, "");
+  const why = "replaced by plan 1942";
+  $("#cancel-plan-why").value = why;
+  const path = "/api/tasks/8";
+  answer(`DELETE ${path}`, () => { throw new Error("could not save the run"); });
+  await fire($("#cancel-plan-form"), "submit");
+  assert.ok(dialog.open);
+  assert.equal($("#cancel-plan-why").value, why);
+  assert.equal(words($("#cancel-plan-error")), "could not save the run");
+  answer(`DELETE ${path}`, {});
+  assert.deepEqual(await writes(() => fire($("#cancel-plan-form"), "submit")),
+    [{ method: "DELETE", path, body: { why } }]);
+  assert.ok(!dialog.open);
+}
+
 async function heldCases() {
   sandbox.renderTasks = () => sandbox.renderMergeCard();
   S.initSettings(win);
@@ -1686,16 +1731,17 @@ async function fixMainCases() {
   S.initSettings(win);
   await loadAll();
   go("#settings/github");
-  // In GitHub and the tracker, after Cancel CI on conflicts: on by default for an agent that runs
-  // plans, off for a worker, and it says what it does, that a revert asks first, and how to
-  // change the revert's limit.
+  // In GitHub and the tracker, after Cancel CI on conflicts: on by default for a boss, off for a
+  // worker, with the rule Fix main first applies (#2435), and it says what it does, that a
+  // revert asks first, and how to change the revert's limit.
   const box = $('[data-setting="fix-main-first"]');
   assert.ok($("#settings-github").contains(box));
   assert.equal(box.previousElementSibling, $('[data-setting="cancel-ci"]'), "after Cancel CI on conflicts");
   assert.equal(words($("#setting-fix-main-first-h")), "Fix main first");
   const button = $("#plan-fix-main-first");
   const hint = words($("#plan-fix-main-first-hint"));
-  assert.ok(hint.startsWith("On by default for an agent that runs plans (it has squads, workers or plan runs of its own), off for a worker."), hint);
+  assert.ok(hint.startsWith("On by default for a boss, off for a worker. The agent counts as a boss when it has squads, when it has peers on its allowlist and none of them can delegate to it, or when it has plan runs of its own; runs that Fix main first started don't count."), hint);
+  assert.ok(!hint.includes("workers or plan runs of its own"), hint);
   assert.ok(hint.includes("you can still choose Merge anyway on a held pull request's card"), hint);
   assert.ok(hint.includes("it asks you before reverting the pull request that broke main"), hint);
   assert.ok(hint.includes("proofkin plans fix-main-first on --revert-after MINUTES --profile"), hint);
@@ -1849,7 +1895,8 @@ async function lessonsCases() {
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
-  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, lessons: lessonsCases,
+  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
+  lessons: lessonsCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

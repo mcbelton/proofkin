@@ -10206,7 +10206,10 @@ async fn the_cli_saves_a_cancelled_plan_and_resumes_only_its_cancelled_step() {
         .unwrap();
     let second = line_starting_with(&mut lines, prefix).await;
     assert_ne!(second.split_once(' ').unwrap().0, first);
-    stdin.write_all(b"/cancel 1\n").await.unwrap();
+    stdin
+        .write_all(b"/cancel 1 replaced by plan 1942\n")
+        .await
+        .unwrap();
     line_starting_with(&mut lines, "=== plan two.plan (2 steps) cancelled (task 1)").await;
     stop_join_agent(&mut boss).await;
 
@@ -10228,7 +10231,10 @@ async fn the_cli_saves_a_cancelled_plan_and_resumes_only_its_cancelled_step() {
     ));
     let report = std::fs::read_to_string(runs.join(&run.id).join("report.md")).unwrap();
     assert!(report.contains("Verdict: CANCELLED"), "{report}");
-    assert!(report.contains("Cancelled by boss."), "{report}");
+    assert!(
+        report.contains("Cancelled by boss: replaced by plan 1942"),
+        "{report}"
+    );
     let checks = run.verify(Some(&runs.join(&run.id)));
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0].0, "first");

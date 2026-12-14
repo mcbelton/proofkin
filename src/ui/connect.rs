@@ -1540,7 +1540,7 @@ async fn cancel_job(shared: &Shared, job: &Job, by: &str) -> Result<bool, String
         Work::Rejected(_) | Work::StandIn(_) => Vec::new(),
     };
     for id in ids {
-        if cancel_running(shared, id, by).await? {
+        if cancel_running(shared, id, by, None).await? {
             return Ok(true);
         }
     }

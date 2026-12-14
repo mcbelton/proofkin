@@ -1,10 +1,12 @@
 //! The merge hold of Fix main first (#1879): while a real `P0` issue is open in a repository the
-//! boss links, it merges no other pull request there ([`State::holds`]). A pull request whose
-//! Closes names one of those issues fixes main, and merges; one its owner released with Merge
-//! anyway merges too (kept with its plan run, see [`crate::plan::RunPauses::merge_anyway`]). The
-//! held ones keep their place in their merge queue, and go on in their order once the issue
-//! closes. A flaky issue holds nothing: the triage removed its `P0`. Nor does an urgent one, a
-//! person's that names no failed run on the default branch.
+//! boss links, it merges no other pull request there ([`State::holds`]). That is one it took, or
+//! one it left to another agent of the owner once that agent found it real (#2435, see
+//! [`super::takers`]). A pull request whose Closes names one of those issues fixes main, and
+//! merges; one its owner released with Merge anyway merges too (kept with its plan run, see
+//! [`crate::plan::RunPauses::merge_anyway`]). The held ones keep their place in their merge
+//! queue, and go on in their order once the issue closes. A flaky issue holds nothing: the
+//! triage removed its `P0`. Nor does an urgent one, a person's that names no failed run on the
+//! default branch.
 //!
 //! What the Health card and a plan's card show of it comes from here too ([`health`],
 //! [`issue_of_plan`]).
@@ -31,14 +33,24 @@ fn names(reference: &str, slug: &str, number: u64) -> bool {
 impl State {
     /// The open real issue of `slug` that holds the merge of a pull request whose Closes lines
     /// name `closes` (`owner/repo#N`): the first, by number. None when main isn't really failing
-    /// there, or when the pull request closes one of its open real issues: it fixes main.
+    /// there, or when the pull request closes one of its open real issues: it fixes main. An
+    /// open issue left to another agent counts once that agent found it real.
     pub fn holds(&self, slug: &str, closes: &[String]) -> Option<u64> {
-        let real: Vec<u64> = self
+        let left = self
+            .repos
+            .get(&key(slug))
+            .into_iter()
+            .flat_map(|issues| issues.others.iter())
+            .filter(|(_, other)| other.verdict == Some(Verdict::Real))
+            .map(|(number, _)| *number);
+        let mut real: Vec<u64> = self
             .open_issues(slug)
             .into_iter()
             .filter(|(_, taken)| taken.verdict == Some(Verdict::Real))
             .map(|(number, _)| number)
+            .chain(left)
             .collect();
+        real.sort_unstable();
         let first = *real.first()?;
         let fixes = real
             .iter()
@@ -49,8 +61,8 @@ impl State {
 
 /// [`State::holds`] for `profile`'s boss: none while Fix main first is turned off. An agent on
 /// which it is off by default, a worker, holds none either: its looks stop watching the issues
-/// it took (see [`super::look`]). An unreadable `fix-main.json` holds nothing: the boss's looks,
-/// which read it too, say why.
+/// it took, and forget what the agents it left issues to found (see [`super::look`]). An
+/// unreadable `fix-main.json` holds nothing: the boss's looks, which read it too, say why.
 pub fn holding(profile: &Profile, slug: &str, closes: &[String]) -> Option<u64> {
     if profile.config.fix_main_first_off {
         return None;
@@ -72,29 +84,44 @@ pub struct Health {
     /// For a real break: how many pull requests it holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<usize>,
-    /// "main is failing (#7): plan 41, 2 pull requests held", or "flaky: #8".
+    /// "main is failing (#7): plan 41, 2 pull requests held", "main is failing (#7): another
+    /// agent took it, 2 pull requests held", or "flaky: #8".
     pub text: String,
 }
 
 /// What the Health card says of the mains of the repositories the boss took `P0` issues of: for
 /// each repository whose main is really failing, the issue that holds its merges, the plan that
-/// fixes it and how many pull requests `held(repo, issue)` counts; then each flaky issue whose
-/// plan hasn't started yet, or waits or runs (its run among `live`).
+/// fixes it (that of another agent, for an issue left to it) and how many pull requests
+/// `held(repo, issue)` counts; then each flaky issue whose plan hasn't started yet, or waits or
+/// runs (its run among `live`).
 pub fn health(state: &State, live: &[String], held: impl Fn(&str, u64) -> usize) -> Vec<Health> {
     let mut lines = Vec::new();
     for (repo, issues) in &state.repos {
         let Some(issue) = state.holds(repo, &[]) else {
             continue;
         };
-        let taken = &issues.issues[&issue];
-        let joined = taken.joined.and_then(|other| issues.issues.get(&other));
-        let plan = taken
-            .plan
-            .as_ref()
-            .or_else(|| joined.and_then(|t| t.plan.as_ref()))
-            .map(|p| p.plan);
+        let (url, plan, planned) = match issues.issues.get(&issue) {
+            Some(taken) => {
+                let joined = taken.joined.and_then(|other| issues.issues.get(&other));
+                let plan = taken
+                    .plan
+                    .as_ref()
+                    .or_else(|| joined.and_then(|t| t.plan.as_ref()))
+                    .map(|p| p.plan);
+                let planned =
+                    plan.map_or_else(|| "no plan yet".to_owned(), |p| format!("plan {p}"));
+                (taken.url.clone(), plan, planned)
+            }
+            None => {
+                let url = issues.others.get(&issue).map(|other| other.url.clone());
+                (
+                    url.unwrap_or_default(),
+                    None,
+                    "another agent took it".to_owned(),
+                )
+            }
+        };
         let count = held(repo, issue);
-        let planned = plan.map_or_else(|| "no plan yet".to_owned(), |p| format!("plan {p}"));
         let pulls = if count == 1 {
             "pull request"
         } else {
@@ -103,7 +130,7 @@ pub fn health(state: &State, live: &[String], held: impl Fn(&str, u64) -> usize)
         lines.push(Health {
             repo: repo.clone(),
             issue,
-            url: taken.url.clone(),
+            url,
             verdict: Verdict::Real,
             plan,
             held: Some(count),

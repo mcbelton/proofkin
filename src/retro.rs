@@ -602,7 +602,7 @@ fn facts(run: &RunRecord, plan: &Plan, trace: &Trace) -> (Value, Option<Vec<Stri
                     trace.and_then(|t| t.unsent_failure.clone()),
                 ),
                 StepState::Skipped { reason } => ("skipped", None, None, Some(clean(reason))),
-                StepState::Cancelled { peer, by } => (
+                StepState::Cancelled { peer, by, .. } => (
                     "cancelled",
                     peer.as_ref(),
                     None,

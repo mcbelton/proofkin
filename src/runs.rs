@@ -148,6 +148,13 @@ pub struct RunRecord {
     /// [`crate::plan::RunHolds::audited`]) and a team run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds: Option<crate::plan::RunHolds>,
+    /// Where the run was started, when not by its owner in the web UI (#2435): over MCP or A2A,
+    /// by a chat, a lead session or the inbox, or by Fix main first ([`crate::fix_main::VIA`]),
+    /// whose runs don't make the agent one that runs plans for its owner (see
+    /// [`crate::fix_main::runs_plans`]). A run that resumes it carries it too. Local only, as
+    /// [`RunRecord::plan`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// How far (seconds) evidence timestamps may lie outside the run, for clock skew.
@@ -429,6 +436,7 @@ impl RunRecord {
             resumes_plan: None,
             by_watch: false,
             holds: None,
+            via: None,
             steps: plan
                 .steps
                 .iter()
@@ -1170,8 +1178,8 @@ impl RunRecord {
                 md += &format!("- Skipped: {reason}\n");
                 (None, false, None)
             }
-            StepState::Cancelled { by, .. } => {
-                md += &format!("- Cancelled by {by}.\n");
+            StepState::Cancelled { by, why, .. } => {
+                md += &format!("- {}\n", crate::plan::cancellation_text(by, why.as_deref()));
                 (None, false, None)
             }
             _ => (None, false, None),

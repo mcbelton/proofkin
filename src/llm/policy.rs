@@ -930,6 +930,40 @@ pub fn change_refusal(path: &str) -> Option<String> {
     }
 }
 
+/// Whether no task may change `path`, a path from the top of a repository as a plan step's text
+/// names it, for its name or the name of a folder on its way: a credential file or tool
+/// configuration that could run code, whose name needs no extension (`.env`, `id_ed25519`,
+/// `.git/hooks/pre-commit`), as [`change_refusal`] refuses it. Not for an extension alone
+/// (`*.pem`), which a word in code has too (`event.key`), nor for leaving the repository. A bare
+/// name counts only when it is a credential file's (`.env`, `.env.local` but a template,
+/// `id_ed25519`) or a protected file's (`.gitmodules`), and a protected folder only with a path
+/// past it (`.git/hooks/x`, but not `.git`, `.cursor` nor `.vscode/`): a step names those to say
+/// what a rule or a scan covers. The plan check counts such a word as a file its step names
+/// ([`crate::plan::waits::files_named`], #2443).
+pub fn off_limits_name(path: &str) -> bool {
+    let Some(rel) = repository_path(path) else {
+        return false;
+    };
+    let names: Vec<String> = Path::new(&rel)
+        .components()
+        .map(|c| lower(c.as_os_str()))
+        .collect();
+    let Some((file, folders)) = names.split_last() else {
+        return false;
+    };
+    if folders.is_empty() {
+        let template = ENV_TEMPLATES.iter().any(|suffix| file.ends_with(suffix));
+        return SENSITIVE_FILES.contains(&file.as_str())
+            || PROTECTED_FILES.contains(&file.as_str())
+            || (file.starts_with(ENV_PREFIX) && !template)
+            || SSH_KEYS.iter().any(|key| file.starts_with(key));
+    }
+    let protected = folders.iter().any(|n| PROTECTED_DIRS.contains(&n.as_str()))
+        || PROTECTED_FILES.contains(&file.as_str())
+        || folders.starts_with(&HOOKS_DIR.map(str::to_owned));
+    sensitive_name(Path::new(&rel)) || protected
+}
+
 /// The paths no task may touch wherever it runs, as a Markdown list taken from the rules
 /// [`change_refusal`] applies, an item for each of its reasons: credential files
 /// ([`is_sensitive`]), tool configuration that could run code ([`is_protected`]), and what is
@@ -1330,6 +1364,16 @@ fn lower(name: &OsStr) -> String {
 }
 
 fn is_sensitive(rel: &Path) -> bool {
+    sensitive_name(rel)
+        || rel
+            .extension()
+            .is_some_and(|ext| SENSITIVE_EXTENSIONS.contains(&lower(ext).as_str()))
+}
+
+/// Whether `rel` is a credential file for its name, or the name of a folder on its way, whatever
+/// its extension: in a folder of [`SENSITIVE_DIRS`], one of [`SENSITIVE_FILES`], an environment
+/// file but a template, or an SSH key.
+fn sensitive_name(rel: &Path) -> bool {
     let names: Vec<String> = rel.components().map(|c| lower(c.as_os_str())).collect();
     if names
         .iter()
@@ -1341,15 +1385,9 @@ fn is_sensitive(rel: &Path) -> bool {
         return false;
     };
     let template = ENV_TEMPLATES.iter().any(|suffix| file.ends_with(suffix));
-    if SENSITIVE_FILES.contains(&file.as_str())
+    SENSITIVE_FILES.contains(&file.as_str())
         || (file.starts_with(ENV_PREFIX) && !template)
         || SSH_KEYS.iter().any(|key| file.starts_with(key))
-    {
-        return true;
-    }
-    Path::new(file)
-        .extension()
-        .is_some_and(|ext| SENSITIVE_EXTENSIONS.contains(&lower(ext).as_str()))
 }
 
 fn is_protected(rel: &Path) -> bool {

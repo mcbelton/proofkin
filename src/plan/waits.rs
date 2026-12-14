@@ -588,10 +588,19 @@ const FILE_EXTENSIONS: &[&str] = &[
 ];
 
 /// The file paths `text` names, as written (`src/plan.rs`, `ui/app.js`, `README.md`): words
-/// with a file extension, and a folder or a known extension. Links and addresses are not.
+/// with a file extension, and a folder or a known extension. Also, with or without an
+/// extension, a word that names a file no task may change for its name, as the policy names
+/// them (`.env`, `.git/hooks/pre-commit`: [`crate::llm::policy::off_limits_name`], #2443): a
+/// bare name only when it is a credential file's, an SSH key's or a protected file's
+/// (`.gitmodules`), and a protected folder only with a path past it, not `.cursor` nor `.git`
+/// alone; but not a word of letters alone (`credentials`) nor a name a call's parenthesis
+/// follows (`.env("HOME", home)`). Links and addresses are not.
 pub fn files_named(text: &str) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
-    for word in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')')) {
+    let ends = |c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')');
+    for piece in text.split_inclusive(ends) {
+        let call = piece.ends_with('(');
+        let word = piece.trim_end_matches(ends);
         if word.contains("://") || word.contains('@') {
             continue;
         }
@@ -613,25 +622,28 @@ pub fn files_named(text: &str) -> BTreeSet<String> {
         };
         let path = word.replace('\\', "/");
         let path = path.trim_start_matches("./");
-        let name = path.rsplit('/').next().unwrap_or_default();
-        let Some((stem, extension)) = name.rsplit_once('.') else {
-            continue;
-        };
-        let extension_like = !extension.is_empty()
-            && extension.len() <= 8
-            && extension.starts_with(|c: char| c.is_ascii_alphabetic())
-            && extension.chars().all(|c| c.is_ascii_alphanumeric());
-        let in_folder = path.contains('/') && !path.starts_with('/') && !path.contains("//");
-        if stem.is_empty()
-            || !extension_like
-            || !(in_folder || FILE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
-            || !path
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+        if !path
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
         {
             continue;
         }
-        files.insert(path.to_owned());
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let with_extension = name.rsplit_once('.').is_some_and(|(stem, extension)| {
+            let extension_like = !extension.is_empty()
+                && extension.len() <= 8
+                && extension.starts_with(|c: char| c.is_ascii_alphabetic())
+                && extension.chars().all(|c| c.is_ascii_alphanumeric());
+            let in_folder = path.contains('/') && !path.starts_with('/') && !path.contains("//");
+            let known = FILE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str());
+            !stem.is_empty() && extension_like && (in_folder || known)
+        });
+        let off_limits = !call
+            && !path.chars().all(char::is_alphabetic)
+            && crate::llm::policy::off_limits_name(path);
+        if with_extension || off_limits {
+            files.insert(path.to_owned());
+        }
     }
     files
 }
@@ -668,6 +680,7 @@ const CHANGE_WORDS: &[&str] = &[
     "revert",
     "rewrite",
     "rework",
+    "save",
     "set",
     "show",
     "simplify",
@@ -702,8 +715,28 @@ const VERB_WORDS: &[&str] = &[
 /// Verbs that name the path before them as what reads, runs or uses something (#2346):
 /// `scripts/evidence.py reads`, `src/mcp.rs builds`.
 const SUBJECT_VERBS: &[&str] = &[
-    "builds", "calls", "checks", "did", "does", "follows", "imports", "includes", "invokes",
-    "loads", "opens", "parses", "reads", "runs", "sends", "serves", "starts", "uses",
+    "asks",
+    "builds",
+    "calls",
+    "checks",
+    "describes",
+    "did",
+    "does",
+    "follows",
+    "imports",
+    "includes",
+    "invokes",
+    "loads",
+    "opens",
+    "parses",
+    "reads",
+    "requires",
+    "runs",
+    "says",
+    "sends",
+    "serves",
+    "starts",
+    "uses",
 ];
 
 /// Words that, right after a change word, start what it changes as a clause: `Change how
@@ -754,9 +787,82 @@ fn item_mark(word: &str) -> bool {
             && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `word` (bare) says "not": `not`, `never`, `no`, `don't`.
+/// Whether `word` (bare) says "not": `not`, `never`, `no`, `don't`, `avoid` (#2443).
 fn negative(word: &str) -> bool {
-    matches!(word, "cannot" | "never" | "no" | "nor" | "not" | "without") || word.ends_with("n't")
+    matches!(
+        word,
+        "avoid" | "avoiding" | "cannot" | "neither" | "never" | "no" | "nor" | "not" | "without"
+    ) || word.ends_with("n't")
+}
+
+/// Whether `words[i]`, "leave" or "keep", starts what the step says it leaves as it is, to
+/// the next change word (#2443): `leave X as it is`, `keep X unchanged`, `leave X alone`.
+fn leaves_as_is(words: &[&str], i: usize) -> bool {
+    if !matches!(
+        bare_word(words[i]).as_str(),
+        "keep" | "keeps" | "leave" | "leaves"
+    ) {
+        return false;
+    }
+    let rest: Vec<String> = words[i + 1..]
+        .iter()
+        .map(|word| bare_word(word))
+        .take_while(|word| !CHANGE_WORDS.contains(&word.as_str()))
+        .collect();
+    rest.iter().enumerate().any(|(n, word)| {
+        let is = |w: &String| matches!(w.as_str(), "are" | "is" | "was" | "were");
+        matches!(
+            word.as_str(),
+            "alone" | "as-is" | "intact" | "unchanged" | "untouched"
+        ) || (word == "as" && rest[n + 1..].iter().take(2).any(is))
+    })
+}
+
+/// Whether `words[i]` is an "as" that starts a clause on what the step follows or does
+/// likewise (#2443): `as X asks`, `as X does`, `as described in X`; not `as well as X`, `such
+/// as X`, nor one that says how much or how (`as needed`, `as little as possible`). Nor one
+/// right after the object of change word `words[changed]`, which names what that object
+/// becomes (`Add the parser fixture as tests/x.json`), unless a participle follows it (`Add a
+/// test as described in X`): the object is the words after the change word, none of them a
+/// path, a preposition of place or the end of a phrase.
+fn starts_as(words: &[&str], i: usize, changed: Option<usize>) -> bool {
+    let bare = |at: usize| words.get(at).map(|w| bare_word(w)).unwrap_or_default();
+    let before = i.checked_sub(1).map(bare).unwrap_or_default();
+    let next = bare(i + 1);
+    let object = |word: &&str| {
+        let end = word.trim_end_matches(['"', '\'', '`', '*', '\u{201d}']);
+        files_named(word).is_empty()
+            && !end.ends_with([',', ';', ':', '.', '!', '?', ')'])
+            && !matches!(
+                bare_word(word).as_str(),
+                "at" | "from"
+                    | "in"
+                    | "inside"
+                    | "into"
+                    | "on"
+                    | "onto"
+                    | "to"
+                    | "under"
+                    | "within"
+            )
+    };
+    let after_object = changed.is_some_and(|at| at + 1 < i && words[at + 1..i].iter().all(object));
+    let participle = next.ends_with("ed") || matches!(next.as_str(), "shown" | "written");
+    bare(i) == "as"
+        && !matches!(
+            next.as_str(),
+            "few"
+                | "little"
+                | "many"
+                | "much"
+                | "necessary"
+                | "needed"
+                | "possible"
+                | "usual"
+                | "well"
+        )
+        && !matches!(before.as_str(), "such" | "well")
+        && (!after_object || participle)
 }
 
 /// Whether the change word `words[i]` is an instruction: first in its sentence, at the start
@@ -824,8 +930,9 @@ fn prescribes(word: &str) -> bool {
     matches!(stem, "must" | "should" | "will" | "wo" | "would")
 }
 
-/// Whether `words[i]` is between "as" and "does" (`as ui/plan-text.js does`): what the step
-/// does likewise, not what it changes.
+/// Whether the path in `words[i]` is what the step does likewise, with "as" up to 3 words
+/// before it and "does", "do" or "did" up to 3 words after it: `as X already does`, `as X and
+/// Y do`, also right after what a change word changes, where [`starts_as`] doesn't apply.
 fn as_does(words: &[&str], i: usize) -> bool {
     let as_before = words[i.saturating_sub(3)..i]
         .iter()
@@ -868,12 +975,15 @@ enum AsideKind {
     Read,
     /// A clause about something else: `that X reads`, `is built with … (X)`.
     Clause,
-    /// What the step doesn't change: `not X`, `don't change X`.
+    /// What the step doesn't change: `not X`, `don't change X`, `leave X as it is`.
     Not,
+    /// What the step follows or does likewise: `as X asks`, `as X does` (#2443).
+    As,
 }
 
 /// A part of a sentence that names no file the step changes, from the depth of parentheses
-/// it starts at: it ends with its parenthesis, or a change word.
+/// it starts at: it ends with its parenthesis, or a change word; one that starts with "as"
+/// also with its comma or colon.
 #[derive(Debug, Clone, Copy)]
 struct Aside {
     kind: AsideKind,
@@ -896,7 +1006,7 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
     let mut object = false;
     // The paths before a colon early in the sentence, or before the comma that ends the phrase
     // a sentence starts with where (`In src/x.rs, add …`), and whether that colon or comma
-    // came: they count once a change word follows (`src/x.rs: add …`).
+    // came: they count once a change word follows that applies to them (`src/x.rs: add …`).
     let mut label = (start == Says::Other).then(|| (Vec::new(), false));
     let located = words
         .first()
@@ -913,11 +1023,19 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
             || (bare == "following"
                 && words.get(i + 1).is_some_and(|w| !files_named(w).is_empty()));
         if CHANGE_WORDS.contains(&bare.as_str()) && instructs(words, i) && !negative(&before) {
+            // Not after words that read or leave out what the label holds, nor to make no
+            // change (#2443): `X: follow it, and add …`, `In X, make no changes`.
+            let applies = aside.is_none_or(|part| part.kind == AsideKind::Clause)
+                && !words
+                    .get(i + 1)
+                    .is_some_and(|next| negative(&bare_word(next)));
             changing = true;
             change = Some((bare, i, depth));
             aside = None;
             object = false;
-            if let Some((paths, true)) = label.take() {
+            if let Some((paths, true)) = label.take()
+                && applies
+            {
                 changed.extend(paths);
             }
         } else if OBJECT_WORDS.contains(&bare.as_str())
@@ -930,7 +1048,7 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
                 kind: AsideKind::Read,
                 depth,
             });
-        } else if negative(&bare) {
+        } else if negative(&bare) || leaves_as_is(words, i) {
             aside.get_or_insert(Aside {
                 kind: AsideKind::Not,
                 depth,
@@ -940,6 +1058,18 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
         {
             aside.get_or_insert(Aside {
                 kind: AsideKind::Clause,
+                depth,
+            });
+        } else if starts_as(
+            words,
+            i,
+            change
+                .as_ref()
+                .filter(|(_, _, at)| aside.is_none() && *at == depth)
+                .map(|(_, at, _)| *at),
+        ) {
+            aside.get_or_insert(Aside {
+                kind: AsideKind::As,
                 depth,
             });
         } else if let (Some(part), Some((verb, _, at))) = (aside, &change)
@@ -969,6 +1099,15 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
         }
         depth = depth.saturating_sub(word.matches(')').count());
         if aside.is_some_and(|part| depth < part.depth) {
+            aside = None;
+        }
+        // An "as" clause ends with its colon, or its comma but in a list of what it cites:
+        // `as X does, e.g. Y`, but `as X, Y and Z ask`.
+        let end = word.trim_end_matches(['"', '\'', '`', '*', '\u{201d}']);
+        let listed = || words.get(i + 1).is_some_and(|w| !files_named(w).is_empty());
+        if aside.is_some_and(|part| part.kind == AsideKind::As)
+            && (end.ends_with(':') || (end.ends_with(',') && !listed()))
+        {
             aside = None;
         }
     }
@@ -1029,23 +1168,31 @@ impl Open<'_> {
 ///
 /// A path counts only in a sentence that says the step changes it:
 /// - after a change word given as an instruction: `Change X`, `Add … to X`, `Edit X`,
-///   `Remove … from X`, `Create X`, `then fix X`, but not `the change in X` nor `don't
-///   change X`;
+///   `Remove … from X`, `Create X`, `then fix X`, but not `the change in X`;
 /// - before a colon that starts a sentence with one: `src/x.rs: add …`, and before the comma
-///   that ends the phrase a sentence starts with where: `In src/x.rs, add …`;
+///   that ends the phrase a sentence starts with where: `In src/x.rs, add …`, where that
+///   change word applies to it: not after words that read it or leave it out (`X: follow it,
+///   and add …`), nor to make no change (`In X, make no changes`, #2443);
 /// - in the list under a line that ends such a sentence with a colon: `Change these files:`.
 ///
-/// Not where the sentence cites it as context or cause, or names it as what reads or runs
-/// something:
-/// - in a clause such as `that X reads`, `because …`, `is built with … (X)` or `not X`, to the
-///   end of the sentence, of the parenthesis it starts in, or a change word; a clause after
-///   what a change word adds or removes ends where that goes: `Add each test that … to X`;
+/// Not where the sentence says the step doesn't change it, cites it as context or cause, or
+/// names it as what reads or runs something:
+/// - in a clause such as `that X reads`, `because …`, `is built with … (X)`, `not X`, `don't
+///   change X`, `never touch X`, `avoid changing X`, `leave X as it is` or `keep X unchanged`
+///   (#2443), to the end of the sentence, of the parenthesis it starts in, or a change word; a
+///   clause after what a change word adds or removes ends where that goes: `Add each test
+///   that … to X`;
 /// - before a verb such as `reads` or `is` (`X reads`), also after a preposition (`the server
 ///   in X is built`) unless the verb says what should be (`the line in X should …`), and
 ///   after `by` (`used by X`);
 /// - after "Read first", "Follow" or "see" in the same way, and in the list under a line such
 ///   as "Read first:" (#1171);
-/// - between "as" and "does": `as src/x.rs does`.
+/// - in a clause that starts with "as", also to its comma or colon: `as X does`, `as X asks`,
+///   `as described in X` (#2443), but not `as well as X`, `such as X`, nor an "as" right
+///   after what a change word changes, which names what it becomes: `Add the fixture as X`;
+/// - between an "as" a few words before it and a "does", "do" or "did" a few words after it,
+///   after what a change word changes too: `Add retries as X already does`, `Add tests as X
+///   and Y do`.
 ///
 /// A sentence goes on over a line break, but not into a list item or a heading, nor past a
 /// blank line.
@@ -2007,6 +2154,7 @@ mod tests {
                 StepState::Cancelled {
                     peer: None,
                     by: "you".into(),
+                    why: None,
                 },
             )],
         );
@@ -2634,6 +2782,143 @@ mod tests {
         ] {
             let found: Vec<String> = files_changed(text).into_iter().collect();
             assert_eq!(found, changed, "{text:?}");
+        }
+    }
+
+    /// The files step text `text` says the step changes, and why its task's workspace refuses
+    /// to change `.proofkin/plan-conventions.md`, if it does (#2443).
+    fn proofkin_write(text: &str) -> (Vec<String>, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let named: Vec<String> = files_changed(text).into_iter().collect();
+        let workspace = crate::llm::policy::Workspace::new(dir.path())
+            .unwrap()
+            .with_changes(&named);
+        (
+            named,
+            workspace.check_write(".proofkin/plan-conventions.md"),
+        )
+    }
+
+    /// Issue #2443: "Fix tests/net.rs. Don't change .proofkin/plan-conventions.md." names only
+    /// tests/net.rs as a file the step changes, so its task may not change the conventions. No
+    /// negated clause counts: "never touch", "leave … as it is", "keep … unchanged", "avoid
+    /// changing", nor a file named before a comma to "make no changes".
+    #[test]
+    fn a_proofkin_file_a_step_says_not_to_change_is_not_one_its_task_may_change() {
+        for text in [
+            "Fix tests/net.rs. Don't change .proofkin/plan-conventions.md.",
+            "Fix tests/net.rs and never touch .proofkin/plan-conventions.md.",
+            "Fix tests/net.rs, but leave .proofkin/plan-conventions.md as it is.",
+            "Fix tests/net.rs and keep .proofkin/plan-conventions.md unchanged.",
+            "Fix tests/net.rs and avoid changing .proofkin/plan-conventions.md.",
+            "In .proofkin/plan-conventions.md, make no changes; fix tests/net.rs.",
+        ] {
+            let (named, refused) = proofkin_write(text);
+            assert_eq!(named, ["tests/net.rs"], "{text}");
+            let why = refused.unwrap_or_default();
+            assert!(
+                why.contains("only when its step names the file"),
+                "{text}: {why}"
+            );
+        }
+    }
+
+    /// Issue #2443: "Add a test in src/parse.rs, as .proofkin/plan-conventions.md asks." names
+    /// only src/parse.rs as a file the step changes: a clause that starts with "as" cites what
+    /// the step follows, to its comma, so its task may not change the conventions. Nor does a
+    /// file named before a colon count when what follows reads it first (`X: follow it, and
+    /// add …`). One the change word applies to still counts, before such a clause or with "as
+    /// well as".
+    #[test]
+    fn a_proofkin_file_a_step_cites_as_what_it_follows_is_not_one_its_task_may_change() {
+        for text in [
+            "Add a test in src/parse.rs, as .proofkin/plan-conventions.md asks.",
+            "Add a test in src/parse.rs as described in .proofkin/plan-conventions.md.",
+            "`.proofkin/plan-conventions.md`: follow it, and add a test in src/parse.rs.",
+        ] {
+            let (named, refused) = proofkin_write(text);
+            assert_eq!(named, ["src/parse.rs"], "{text}");
+            let why = refused.unwrap_or_default();
+            assert!(
+                why.contains("only when its step names the file"),
+                "{text}: {why}"
+            );
+        }
+        for text in [
+            "Add a rule to .proofkin/plan-conventions.md, as the review asks.",
+            "Change src/parse.rs as well as .proofkin/plan-conventions.md.",
+        ] {
+            let (named, refused) = proofkin_write(text);
+            assert!(
+                named
+                    .iter()
+                    .any(|file| file == ".proofkin/plan-conventions.md"),
+                "{text}: {named:?}"
+            );
+            assert_eq!(refused, None, "{text}");
+        }
+    }
+
+    /// Issue #2443: a protected folder's bare name, which a step names to say what a rule or a
+    /// scan covers (`.cursor`, `.git`, `.vscode`), is no file the step changes; a path past
+    /// such a folder (`.git/hooks/x`) is, and so is a credential file's bare name (`.env`),
+    /// which the plan check still refuses.
+    #[test]
+    fn a_protected_folders_bare_name_is_no_file_a_step_changes() {
+        let changed = |text: &str| files_changed(text).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            changed("Change src/llm/policy.rs to also protect .cursor"),
+            ["src/llm/policy.rs"]
+        );
+        assert_eq!(
+            changed("Fix the scanner in src/scan.rs to skip .git and .vscode"),
+            ["src/scan.rs"]
+        );
+        assert_eq!(changed("Add .env to .gitignore"), [".env"]);
+        assert!(crate::llm::policy::change_refusal(".env").is_some());
+        assert_eq!(
+            changed("Update .git/hooks/x to run cargo fmt"),
+            [".git/hooks/x"]
+        );
+        assert!(crate::llm::policy::change_refusal(".git/hooks/x").is_some());
+    }
+
+    /// Issue #2443: an "as" right after what a change word changes names what it becomes, not
+    /// what the step follows, so the path after it is a file the step changes.
+    #[test]
+    fn a_path_after_as_that_names_what_a_change_makes_is_one_the_step_changes() {
+        for (text, file) in [
+            (
+                "Add the parser fixture as tests/fixtures/parse.json",
+                "tests/fixtures/parse.json",
+            ),
+            (
+                "Save the output as tests/fixtures/out.json",
+                "tests/fixtures/out.json",
+            ),
+        ] {
+            let named: Vec<String> = files_changed(text).into_iter().collect();
+            assert_eq!(named, [file], "{text}");
+        }
+        // What the step follows still isn't one it changes.
+        for text in [
+            "Add a test as .proofkin/plan-conventions.md asks.",
+            "Add a test as described in .proofkin/plan-conventions.md.",
+        ] {
+            assert!(files_changed(text).is_empty(), "{text}");
+        }
+    }
+
+    /// A path cited as what the step does likewise, with "as" before it and "does" or "do"
+    /// after it, isn't one the step changes, though the "as" comes right after what a change
+    /// word changes and an adverb or another path stands between.
+    #[test]
+    fn a_path_cited_as_doing_likewise_is_not_one_the_step_changes() {
+        for text in [
+            "Add retries as src/github.rs already does.",
+            "Add tests as src/a.rs and src/b.rs do.",
+        ] {
+            assert!(files_changed(text).is_empty(), "{text}");
         }
     }
 

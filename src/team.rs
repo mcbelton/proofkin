@@ -838,12 +838,12 @@ pub fn sub_step(step: &Step, state: &StepState) -> SubStep {
             sub.status = "skipped".into();
             sub.text = reason.clone();
         }
-        StepState::Cancelled { peer, by } => {
+        StepState::Cancelled { peer, by, why } => {
             sub.status = "cancelled".into();
             if let Some(peer) = peer {
                 sub.target = peer.clone();
             }
-            sub.text = format!("Cancelled by {by}.");
+            sub.text = crate::plan::cancellation_text(by, why.as_deref());
         }
     }
     sub

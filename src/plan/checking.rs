@@ -190,8 +190,10 @@ fn unproven_fixes(plan: &Plan, claim: &ClaimDef) -> Vec<Fix> {
 /// runs (#2300), with the policy's reason ([`crate::llm::policy::change_refusal`]): a credential
 /// file, tool configuration that could run code, or a path outside its folder. The paths are
 /// counted as the overlap warnings count a step's files ([`super::waits::files_changed`]), so
-/// one it names after "Read first:", "Follow" or "see" is only read, and a file in a
-/// repository's `.proofkin/` it names is one its task may change. Only a step whose task
+/// one it names after "Read first:", "Follow" or "see" is only read, one it says not to change
+/// isn't counted, and a file in a repository's `.proofkin/` it names is one its task may
+/// change. Those are paths with an extension and the policy's off-limits names with or
+/// without one, such as `.env` and `.git/hooks/pre-commit` (#2443). Only a step whose task
 /// changes files, one that runs a model, is checked.
 fn change_refusals(step: &Step) -> Vec<String> {
     if !step.runs_model() {
@@ -3478,5 +3480,90 @@ ship after build pr #any:app",
             let found = check(text);
             assert!(found.is_empty(), "{text}: {found:?}");
         }
+    }
+
+    /// What the plan check finds in plan `text`, whose steps run on w, which serves Copilot in
+    /// its folder app.
+    fn checked_on_w(text: &str) -> Vec<Problem> {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let peers = [any_peer("w", vec![Provider::Copilot], &["app"])];
+        let plan = Plan::parse(text).unwrap();
+        let squads = SquadStore::default();
+        preflight(&plan, &peers, &squads, &kb, &skills, &Recipients::default())
+    }
+
+    /// The plan check's error on a step that asks to change `path`, which no task may change for
+    /// the policy's reason `why`.
+    fn refused_change(path: &str, why: &str) -> String {
+        format!(
+            "it asks to change a path no task may change: {path} {why}. If it only reads or \
+             mentions the path, name it after \"Read first:\", \"Follow\" or \"see\""
+        )
+    }
+
+    /// #2443: the plan check refuses a step that asks to change `.git/hooks/pre-commit`, tool
+    /// configuration that could run code whose name has no extension, with the reason its task
+    /// would be given. A step that names the hook only to read passes.
+    #[test]
+    fn the_plan_check_refuses_a_step_that_asks_to_change_a_git_hook() {
+        let found = checked_on_w("work @w:app Update .git/hooks/pre-commit to run cargo fmt");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].error && found[0].step.as_deref() == Some("work"),
+            "{found:?}"
+        );
+        let why = "is tool configuration that could run code; edit it yourself";
+        assert_eq!(
+            found[0].message,
+            refused_change(".git/hooks/pre-commit", why)
+        );
+        let read = checked_on_w("work @w:app Fix src/main.rs. Read first: .git/hooks/pre-commit.");
+        assert!(read.is_empty(), "{read:?}");
+    }
+
+    /// #2443: the plan check refuses a step that asks to change `.env`, a credential file whose
+    /// name has no extension, with the reason its task would be given. A step passes that names
+    /// it only to read or changes a template (`.env.example`), and so does one with a word such
+    /// as `credentials`, or a call such as `.env("HOME", …)`, which name no file.
+    #[test]
+    fn the_plan_check_refuses_a_step_that_asks_to_change_a_dot_env_file() {
+        let found = checked_on_w("work @w:app Add the API token to .env");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].error && found[0].step.as_deref() == Some("work"),
+            "{found:?}"
+        );
+        assert_eq!(
+            found[0].message,
+            refused_change(".env", "may contain credentials")
+        );
+        for text in [
+            "work @w:app Fix src/main.rs (see .env) and update .env.example",
+            "work @w:app Fix the credentials prompt in src/auth.rs",
+            "work @w:app Set the home with `.env(\"HOME\", home)` in tests/ui.rs",
+        ] {
+            let found = checked_on_w(text);
+            assert!(found.is_empty(), "{text}: {found:?}");
+        }
+    }
+
+    /// The plan check refuses a step that asks to change `.gitmodules`, a protected file whose
+    /// bare name is the repository's own, with the reason its task would be given, before the
+    /// run; a step that only reads it passes.
+    #[test]
+    fn the_plan_check_refuses_a_step_that_asks_to_change_gitmodules() {
+        let found =
+            checked_on_w("work @w:app Update .gitmodules to point the submodule at the fork");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].error && found[0].step.as_deref() == Some("work"),
+            "{found:?}"
+        );
+        let why = "is tool configuration that could run code; edit it yourself";
+        assert_eq!(found[0].message, refused_change(".gitmodules", why));
+        let read = checked_on_w("work @w:app Fix src/main.rs. Read first: .gitmodules.");
+        assert!(read.is_empty(), "{read:?}");
     }
 }

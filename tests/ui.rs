@@ -10895,7 +10895,9 @@ async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
             ..
         }
     ));
-    assert!(matches!(&run.steps[1].state, StepState::Cancelled { by, .. } if by == "boss"));
+    assert!(
+        matches!(&run.steps[1].state, StepState::Cancelled { by, why: None, .. } if by == "boss")
+    );
     let checks = run.verify(Some(&runs.join(id)));
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0].0, "first");
@@ -10907,6 +10909,7 @@ async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
     assert!(tasks.iter().all(|task| task["run"] == id), "{state}");
     assert_eq!(tasks[0]["status"], "done");
     assert_eq!(tasks[1]["status"], "cancelled");
+    assert_eq!(tasks[1]["output"], "Cancelled by you.");
     let path = format!("/api/runs/{id}");
     let details = page.call("GET", &path, None).await.json();
     assert_eq!(details["resume"]["reused"], json!(["first"]), "{details}");
@@ -10937,6 +10940,60 @@ async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
     assert!(new.passed());
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_plan_keeps_why_on_its_steps_and_in_its_saved_report() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let plan = page
+        .call(
+            "POST",
+            "/api/plans",
+            Some(json!({ "text": "track: off\nretro: off\nok approve @me Ready?\nship after ok approve @me Ship?" })),
+        )
+        .await
+        .json();
+    open_signoff(&page).await;
+    let task = format!("/api/tasks/{}", plan["steps"]["ok"]);
+    let refused = page
+        .call("DELETE", &task, Some(json!({ "why": "x".repeat(301) })))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.json()["error"].as_str().unwrap().contains("300"));
+    let why = "replaced by plan 1942";
+    let stopped = page
+        .call("DELETE", &task, Some(json!({ "why": why })))
+        .await;
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    let run = profile
+        .runs_dir()
+        .join(stopped.json()["run"].as_str().unwrap());
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(run.join("run.json")).unwrap()).unwrap();
+    for step in record["steps"].as_array().unwrap() {
+        assert_eq!(step["state"]["why"], why, "{step}");
+        assert_eq!(step["state"]["by"], "boss");
+    }
+    let report = std::fs::read_to_string(run.join("report.md")).unwrap();
+    assert!(
+        report.contains("Cancelled by boss: replaced by plan 1942"),
+        "{report}"
+    );
+    let state = page.call("GET", "/api/state", None).await.json();
+    let steps = state["tasks"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    for step in steps {
+        assert_eq!(step["output"], "Cancelled by you: replaced by plan 1942");
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[test]
+fn cancelling_a_plan_asks_what_will_stop_and_sends_only_the_confirmed_reason() {
+    settings_cases("cancel-plan");
 }
 
 /// A peer can finish as Cancel is sent. Only one result wins and a late reply cannot
@@ -11038,7 +11095,7 @@ async fn a_peer_reply_racing_cancellation_only_saves_the_plan_once() {
                 if prompt == "held" {
                     assert!(matches!(
                         &run.steps[1].state,
-                        StepState::Cancelled { peer: None, by } if by == "boss"
+                        StepState::Cancelled { peer: None, by, why: None } if by == "boss"
                     ));
                 }
             }
