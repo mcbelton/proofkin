@@ -24,6 +24,9 @@ const LEAST_CONFIRMATIONS = 60;
 const LEAST_FORM_DIALOGS = 10;
 /** How long a dialog has to open or close after a key or click. */
 const SETTLE = 5000;
+/** The time the form dialog sweep allows each dialog on top of the test's own timeout: a few
+ * SETTLE waits, since a dialog that fails a step waits that out. */
+const PER_FORM_DIALOG = 4 * SETTLE;
 
 /** Attaches `failures` as the summary reporter reads them, under screen `screen`, then fails the
  * test if there are any. */
@@ -333,6 +336,8 @@ test("rule 9: a form dialog closes at once unchanged, and asks before losing a c
   const ids = await page.evaluate(() => [...document.querySelectorAll("dialog")]
     .filter((d) => d.id && d.id !== "confirm-dialog" && [...d.children].some((c) => c.localName === "form"))
     .map((d) => d.id));
+  // The sweep's length grows with the page's form dialogs; one timeout for all of them runs out.
+  testInfo.setTimeout(testInfo.timeout + ids.length * PER_FORM_DIALOG);
   const failures = [];
   const checked = [];
   const skipped = {};

@@ -30,6 +30,99 @@ export const PHONE_WIDTH = 390;
  */
 export const KNOWN = [];
 
+/** Adds to KNOWN a finding seen on several screens: `on` maps each screen to the widths it shows
+ * at there, or to null for every width. */
+function known(name, rule, check, element, on) {
+  for (const [screen, widths] of Object.entries(on)) {
+    KNOWN.push({ name, rule, screen, check, element, ...(widths ? { widths } : {}) });
+  }
+}
+/** Each of `screens` at `widths` (null: every width), for known's `on`. */
+const at = (screens, widths = null) => Object.fromEntries(screens.map((s) => [s, widths]));
+const PHONE = [PHONE_WIDTH];
+const MEMORY = [
+  "What this conversation remembers",
+  "What this conversation remembers: editing an item",
+  "What this conversation remembers: pinned and forgotten items",
+  "What this conversation remembers: an answer marked as a correction",
+  "What this conversation remembers: Keep this",
+];
+/** The screens that show the list of conversations and the message box. */
+const CONVERSATIONS = [
+  "Conversation", "Conversations", "Archived conversation", "Next steps in Microsoft 365",
+  "Next steps in Microsoft 365: editing a draft", ...MEMORY, "Lead", "Lead: About",
+];
+
+// Rules 1 and 2: targets under 24 × 24 px.
+known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8 px tall text links", 2, "target-size",
+  /^button\.btn\.link "(Pin|Rename|Archive|Delete|Restore)" in #(chat-conversations|chat-shelf-list|develop-sessions)$/, at(CONVERSATIONS));
+known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8 px tall text links", 1, "axe",
+  /^button\[data-focus="[0-9a-f]+:(pin|rename|archive|delete|restore)"\]$/, at(CONVERSATIONS));
+known("Show archived conversations is a 22.8 px tall text link", 2, "target-size",
+  'button#chat-archived.btn.link "Show archived conversations', at(["Conversation", MEMORY[2]], PHONE));
+known("Change how long conversations are kept is a 15 px tall link", 2, "target-size",
+  'a "Change how long conversations are kept" in #chat-list', at(["Conversation", "Next steps in Microsoft 365: editing a draft", ...MEMORY.slice(1)], PHONE));
+known("What it remembers: each item's actions and quoted question are 18.8 px tall text links", 2, "target-size",
+  /^button\.btn\.link "[^"]*" in #chat-memory-(items|corrections|forgotten-list)$/, { ...at([MEMORY[0], ...MEMORY.slice(2)]), [MEMORY[1]]: [390, 1024, 1440] });
+known("What it remembers: each item's actions and quoted question are 18.8 px tall text links", 1, "axe",
+  /^button\[data-focus="i\d+:(edit|keep|pin|cite-\d+)"\]$/, { ...at([MEMORY[0], MEMORY[1], MEMORY[2], MEMORY[4]], [1024, 1440]), [MEMORY[3]]: null });
+known("Show forgotten items is a text link under 24 px tall", 2, "target-size",
+  "button#chat-memory-forgotten-toggle.btn.link ", at([MEMORY[4]], PHONE));
+known("Attach to the message is under 24 × 24 px on a phone", 2, "target-size",
+  "button#composer-images-add.btn.small ", at(["Next steps in Microsoft 365", MEMORY[0], MEMORY[1]], PHONE));
+known("An answer's links and results are under 24 px tall", 2, "target-size",
+  /^(a|div\.result) "[^"]*" in #ask-turn-\d+$/, { "Next steps in Microsoft 365": PHONE, [MEMORY[0]]: [1024, 1440], ...at(MEMORY.slice(1), PHONE) });
+known("The panes' resizers are 16 px wide", 2, "target-size",
+  /^div#(peers|tasks)-pane-resizer\.pane-resizer /, at(["Conversation"], [1440, 1920]));
+known("The develop pane's About is under 24 px tall", 2, "target-size",
+  'summary "About" in #develop-about', at(["Lead: About"], [1920]));
+known("Find's section links (Tasks, Audit log) are small and close together", 2, "target-size",
+  /^a "(Tasks|Audit log) [^"]*" in #pane-find-sections$/, at(["Tasks: find"], [390, 1440]));
+known("Find's section links (Tasks, Audit log) are small and close together", 1, "axe",
+  /^a\[href\$="#(tasks|audit)-h"\]$/, at(["Tasks: find"], [390, 1440]));
+known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 2, "target-size",
+  /^input( in #|#inbox-repo-items-)/, {
+    ...at(["Inbox settings", "Inbox handler", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", "Stand-in dialog: Who and limits", "From an idea"]),
+    "Settings: This agent": [1440, 1920],
+  });
+known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 1, "axe",
+  /^(input\[|#inbox-repo-items-|#inbox-p-[0-9a-f]+-\d+-grade-)/, {
+    ...at(["Inbox settings", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens"]),
+    "Inbox: what the handlers did": [390, 1440, 1920],
+    ...at(["Inbox handler", "Stand-in dialog: Who and limits", "From an idea"], [1024, 1440, 1920]),
+  });
+known("The plan graph's issue links are small links in the drawing", 2, "target-size",
+  /^a "Issue #\d+: step [^"]*" in #graph-dialog-graph$/, at(["Plan graph"]));
+known("Board items on a phone: a sub-issue's link is under 24 px tall", 2, "target-size",
+  /^a "#\d+ [^"]*" in #tracker-tree-/, at(["Board items"], PHONE));
+
+// Rule 3: a focused control hidden whole.
+known("Skip to composer stays above the window when it has the focus", 3, "focus-obscured",
+  'a.skip-link "Skip to composer"', at(["Conversation"]));
+known("Plan table on a phone: the sticky step column covers each row's Show its task", 3, "focus-obscured",
+  /^button\.btn\.small "Show its task: step [^"]*" in #graph-dialog-graph$/, at(["Plan table"], PHONE));
+
+// Rule 15: the checks from before #2565 at 390 px.
+known("The message box's Markdown hint breaks [link](https://…) on a phone", 15, "word-break",
+  /^code "\[link\]\(https:\/\/…\)" in #(chat|develop)-input-md-hint$/, at(CONVERSATIONS, PHONE));
+known("An answer's long path spills past its list on a phone", 15, "overflow",
+  /^span\.whole-word "[^"]*" in #ask-turn-\d+$/, at(["Next steps in Microsoft 365", "Next steps in Microsoft 365: editing a draft"], PHONE));
+known("Run performance on a phone: the runs table's caption is wider than its column", 15, "overflow",
+  'caption "Premium requests: ', at(["Run performance", "Run performance: filters"], PHONE));
+known("Long words break on a phone: the tunnel's install command, stand-in, --serve and the data folder's path", 15, "word-break",
+  /^(code\.mono\.connect-value "[^"]*" in #tunnel|p\.form-section-about\.muted "[^"]*" in #inbox-handler-form|p\.muted\.small "[^"]*" in #github|span\.setting-now-value "[^"]*" in #setting-data-folder-value)$/,
+  at(["Inbox handler", "Settings: GitHub and the tracker", "Settings: Remote access", "Settings: Data and retention"], PHONE));
+known("Board items on a phone: each item's title and facts are squeezed to 16 px", 15, "overflow",
+  / in #tracker-items$/, at(["Board items"], PHONE));
+known("Settings: This agent on a phone: the ticket is cut off", 15, "overflow",
+  "code#ticket.ticket.mono ", at(["Settings: This agent"], PHONE));
+known("Documents on a phone: the review form spills past the dialog, the branch field wraps and a path breaks", 15, "overflow",
+  /^(div#docs-main\.docs-main |p#docs-review-error\.form-error$|div\.reader-right "[^"]*" in #docs-root in the frame #docs-frame$)/, at(["Documents", "Documents: a README with a table"], PHONE));
+known("Documents on a phone: the review form spills past the dialog, the branch field wraps and a path breaks", 15, "branch-row",
+  "input#docs-at ", at(["Documents"], PHONE));
+known("Documents on a phone: the review form spills past the dialog, the branch field wraps and a path breaks", 15, "word-break",
+  "p#docs-review-hint.muted.small ", at(["Documents: a README with a table"], PHONE));
+
 /** The rule `finding` is at `width` px: its own (rules 1 to 3), or 15 for a check from before
  * #2565 at the phone's width. */
 export function ruleOf(finding, width) {

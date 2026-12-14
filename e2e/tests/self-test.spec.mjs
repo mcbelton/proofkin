@@ -174,7 +174,7 @@ test.describe("focus not obscured (rule 3)", () => {
    * field at its top and one under the footer. */
   async function pane(page, css = "") {
     await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
-      <style>body { font: 16px/1.4 sans-serif; margin: 8px; } input { display: block; height: 30px; }</style></head><body><main>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; } input { display: block; box-sizing: border-box; height: 30px; }</style></head><body><main>
       <div id="pane" style="height: 200px; overflow: auto; ${css}">
         <input id="first" aria-label="First">
         <div style="height: 120px"></div>
