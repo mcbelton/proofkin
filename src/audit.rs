@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 use crate::factory::routing::Fallback;
 use crate::llm::{Access, LlmTask, Provider, Usage};
 
+pub mod search;
+
 const MAX_ERROR_CHARS: usize = 300;
 
 /// Woken whenever a record is appended to an audit log, so an audit sink

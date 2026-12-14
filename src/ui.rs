@@ -238,6 +238,10 @@ const TASK_ASK_AGAIN_JS: &str = include_str!("../ui/task-ask-again.js");
 const PANE_FILTER_JS: &str = include_str!("../ui/pane-filter.js");
 /// The Tasks pane's find bar, with its qualifiers and a count per section (#2497).
 const PANE_FIND_JS: &str = include_str!("../ui/pane-find.js");
+/// Evidence runs and the Audit log, searched and paged by the server, with Load older (#2499).
+const PANE_PAGES_JS: &str = include_str!("../ui/pane-pages.js");
+/// The toolbars of approvals, Waiting to start, the Inbox and From an idea (#2500).
+const PANE_SECTIONS_JS: &str = include_str!("../ui/pane-sections.js");
 const TASK_GROUPS_JS: &str = include_str!("../ui/task-groups.js");
 const PLAN_FAMILY_JS: &str = include_str!("../ui/plan-family.js");
 const PLAN_PRIORITY_JS: &str = include_str!("../ui/plan-priority.js");
@@ -2941,6 +2945,14 @@ async fn start_inner(
         .route(
             "/pane-find.js",
             get(|| async { asset("text/javascript; charset=utf-8", PANE_FIND_JS) }),
+        )
+        .route(
+            "/pane-pages.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PANE_PAGES_JS) }),
+        )
+        .route(
+            "/pane-sections.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PANE_SECTIONS_JS) }),
         )
         .route(
             "/task-groups.js",

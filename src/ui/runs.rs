@@ -1,8 +1,48 @@
 use super::*;
 
+/// What `GET /api/audit` takes (#2499): `q` words, `kind`, `by` and `from` lists, `since` and
+/// `until` times, as [`crate::audit::search::Filter::of_query`] reads them; `before` the `next`
+/// cursor of the page before; and `limit`, 50 entries by default, at most 1000.
 #[derive(Deserialize)]
 pub(super) struct AuditQuery {
-    limit: Option<usize>,
+    #[serde(default)]
+    limit: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    by: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    before: Option<String>,
+}
+
+/// What `GET /api/runs` takes (#2499): `q` words, `verdict` a list, `plan`, `since` and `until`,
+/// as [`crate::runs::search::Filter::of_query`] reads them; `before` the `next` cursor of the
+/// page before (a run's id); and `limit`, 20 runs by default, at most 200. Asked for none of
+/// them, it answers every run, as before them.
+#[derive(Default, Deserialize)]
+pub(super) struct RunsQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    limit: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -40,8 +80,38 @@ struct ResumingRun {
     step_outcomes: BTreeMap<String, String>,
 }
 
-/// Saved evidence runs, newest first, and the runs resuming them now.
-pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// Saved evidence runs, newest first, a page of them that a search keeps (see [`RunsQuery`]),
+/// with how many it keeps in all (`total`) and the cursor of the older page (`next`); and the
+/// runs resuming them now.
+pub(super) async fn list_runs(
+    State(s): State<AppState>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let filter = crate::runs::search::Filter::of_query(
+        query.q.as_deref(),
+        query.verdict.as_deref(),
+        query.plan.as_deref(),
+        query.since.as_deref(),
+        query.until.as_deref(),
+        chrono::Utc::now(),
+    )
+    .map_err(bad_request)?;
+    let paged = [
+        &query.q,
+        &query.verdict,
+        &query.plan,
+        &query.since,
+        &query.until,
+        &query.before,
+        &query.limit,
+    ]
+    .iter()
+    .any(|given| given.is_some());
+    let limit = if paged {
+        Some(crate::list_query::limit(query.limit.as_deref(), 20, 200).map_err(bad_request)?)
+    } else {
+        None
+    };
     let profile = &s.info.profile;
     let saved = || {
         RunRecord::list(&profile.runs_dir()).map_err(|e| {
@@ -83,11 +153,14 @@ pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, 
         .collect();
     let runs = saved()?;
     resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
+    let page = crate::runs::search::page(runs, &filter, query.before.as_deref(), limit);
     // With the links and the pending automatic resumes `GET /api/state` has, so the page
     // keeps them as runs change.
     let (links, auto_resumes) = s.run_lists(&s.profile_now());
     Ok(Json(json!({
-        "runs": runs,
+        "runs": page.runs,
+        "total": page.total,
+        "next": page.next,
         "resuming": resuming,
         "run_links": links,
         "auto_resumes": auto_resumes,
@@ -554,25 +627,52 @@ pub(super) async fn answer_approval(
     Ok(Json(json!({ "answered": id })))
 }
 
-/// The audit log of tasks peers ran on this agent, newest first.
+/// The audit log of tasks peers ran on this agent, and what else it keeps, newest first: a page
+/// of the entries a search keeps (see [`AuditQuery`]), read from the log's end, and the cursor
+/// of the older page (`next`, none when there is none).
 pub(super) async fn audit(
     State(s): State<AppState>,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let path = s.info.profile.audit_path();
     if !s.info.serving && !path.is_file() {
-        return Ok(Json(json!({ "enabled": false, "entries": [] })));
+        return Ok(Json(
+            json!({ "enabled": false, "entries": [], "next": null }),
+        ));
     }
-    let mut entries =
-        AuditLog::read_records(&path, q.limit.unwrap_or(100).min(1000)).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("reading the audit log: {e}") })),
-            )
-        })?;
-    entries.reverse();
+    let filter = crate::audit::search::Filter::of_query(
+        q.q.as_deref(),
+        q.kind.as_deref(),
+        q.by.as_deref(),
+        q.from.as_deref(),
+        q.since.as_deref(),
+        q.until.as_deref(),
+        chrono::Utc::now(),
+    )
+    .map_err(bad_request)?;
+    let limit = crate::list_query::limit(q.limit.as_deref(), 50, 1000).map_err(bad_request)?;
+    let before = match q.before.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        None => None,
+        Some(before) => Some(before.parse::<u64>().map_err(|_| {
+            bad_request(format!(
+                "before is the next cursor of the page before, a number, not {before:?}"
+            ))
+        })?),
+    };
+    let page = tokio::task::spawn_blocking(move || {
+        crate::audit::search::read_page(&path, &filter, before, limit)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("reading the audit log: {e}") })),
+        )
+    })?;
     // Who changed this agent's limits reads as the CLI's `proofkin audit` says it.
-    let entries: Vec<Value> = entries
+    let entries: Vec<Value> = page
+        .records
         .into_iter()
         .map(|record| {
             let text = match &record {
@@ -629,5 +729,7 @@ pub(super) async fn audit(
             value
         })
         .collect();
-    Ok(Json(json!({ "enabled": true, "entries": entries })))
+    Ok(Json(
+        json!({ "enabled": true, "entries": entries, "next": page.next }),
+    ))
 }

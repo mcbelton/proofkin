@@ -15,6 +15,7 @@ import { MEMORY, memoryItem, openMemory } from "./chat-memory.mjs";
 import { STANDIN_TRIAL, standinLayout } from "./standin.mjs";
 import { boardItemsFlow } from "./board-items.mjs";
 import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
+import { PAGED, servePages } from "./pages.mjs";
 
 /** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
 async function showPane(page, tab, pane) {
@@ -452,6 +453,45 @@ export const SCREENS = [
       await expect(page.locator("#tasks-filter-count")).toHaveText(/^\d+( of \d+)?$/);
       expect(await page.evaluate(() => location.hash)).toContain("kind=plan");
       expect(await page.evaluate(() => location.hash)).toContain("sort=oldest");
+    },
+  },
+  {
+    name: "Tasks: Evidence runs, Load older",
+    root: "#tasks-pane",
+    open: async (page, { plans }) => {
+      // Evidence runs, paged by the server (#2499): the newest 20 of how many, Load older pages
+      // back with the focus kept on it, and a chip of its toolbar asks the server again.
+      await servePages(page);
+      await openTasks(page, plans);
+      const older = page.locator("#runs-older");
+      await expect(page.locator("#runs-count")).toHaveText(`20 of ${PAGED.runs}`);
+      await older.click();
+      await expect(page.locator("#runs-count")).toHaveText(`40 of ${PAGED.runs}`);
+      await expect(page.locator("#runs-older-status")).toHaveText(`20 older evidence runs loaded: 40 of ${PAGED.runs} shown.`);
+      await expect(older).toBeFocused();
+      await expect(older).toHaveText("Load older");
+      await page.locator('#runs-filter [data-chip="pass"]').click();
+      await expect(page.locator("#runs-count")).toHaveText(String(Math.floor(PAGED.runs / 3)));
+      await expect(page.locator("#runs-more")).toBeHidden();
+      expect(await page.evaluate(() => location.hash)).toContain("runs-verdict=pass");
+    },
+  },
+  {
+    name: "Tasks: Audit log, Load older",
+    root: "#tasks-pane",
+    open: async (page, { plans }) => {
+      // The Audit log, paged by the server (#2499): its newest 50, then the rest, the focus
+      // moving to the first entry loaded once nothing older is left.
+      await servePages(page);
+      await openTasks(page, plans);
+      await expect(page.locator("#audit-panel")).toBeVisible();
+      await expect(page.locator("#audit-count")).toHaveText("50");
+      await page.locator("#audit-older").click();
+      await expect(page.locator("#audit-count")).toHaveText(String(PAGED.audit));
+      await expect(page.locator("#audit-more")).toBeHidden();
+      await expect(page.locator("#audit-older-status")).toHaveText(
+        `${PAGED.audit - 50} older entries loaded: all ${PAGED.audit} shown, back to the first.`);
+      await expect(page.locator("#audit-list > li").nth(50)).toBeFocused();
     },
   },
   {

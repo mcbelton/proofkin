@@ -26,6 +26,7 @@ use proofkin::plan::{
     NamedWorkItem, Plan, RunContext, SquadStore, StepState, merge_queue, run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, PlanMerge};
+use proofkin::pulls::merge_rules::MergeRules;
 use proofkin::pulls::{
     Asked, ChecksWait, CiLog, CommitStatus, CopilotReview, FailedCheck, MergedPullRequest, Opened,
     ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
@@ -291,6 +292,10 @@ impl PullRequests for FastPulls {
         base: &str,
     ) -> Result<Option<approvals::Policy>> {
         self.0.approval_policy(share, number, base).await
+    }
+
+    async fn merge_rules(&self, share: &str, base: &str) -> Result<Option<MergeRules>> {
+        self.0.merge_rules(share, base).await
     }
 
     async fn approval_reviews(&self, share: &str, number: u64) -> Result<approvals::PullReviews> {
@@ -851,7 +856,8 @@ impl World {
     }
 
     /// [`World::run_plan`] in `ctx`, as the boss's owner runs it. What step `ship` said includes
-    /// its card's note of its place in its merge queue.
+    /// its card's note of its place in its merge queue, and the links of the merge rules its card
+    /// names (#2496).
     async fn run_plan_in(
         &self,
         boss: &Agent,
@@ -899,6 +905,12 @@ impl World {
                     {
                         said.push(progress.text.clone());
                         said.extend(progress.merge_queue.clone());
+                        said.extend(
+                            progress
+                                .merge_rules
+                                .iter()
+                                .flat_map(|rule| rule.links.iter().map(|link| link.url.clone())),
+                        );
                     }
                 },
             )),
@@ -1271,11 +1283,12 @@ async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once
         "{reply}"
     );
 
-    // The step waited for the build; the boss completed the pull request once it passed, at
-    // the reviewed head, without bypassing a policy.
+    // The step waited for the build, named as Azure DevOps' build validation policy (#2496);
+    // the boss completed the pull request once it passed, at the reviewed head, without
+    // bypassing a policy.
     assert!(
         said.iter()
-            .any(|text| text.contains("Azure DevOps' branch policies to pass")),
+            .any(|text| text.contains("build validation `CI` is still running")),
         "{said:#?}"
     );
     assert!(
@@ -1316,6 +1329,95 @@ async fn on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once
     for wanted in ["repos pr policy list", "repos ref list", "devops invoke"] {
         assert!(commands.iter().any(|c| c == wanted), "{commands:?}");
     }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #2496: on Azure Repos, a blocking comment requirements policy keeps the pull request
+/// waiting while a reviewer's thread is open, and the step names it as it names GitHub's rule,
+/// with the thread's link, rather than "a rejected Azure DevOps branch policy". The boss never
+/// bypasses it: the pull request completes only once a person resolved the thread and merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_the_comment_requirements_policy_keeps_the_pull_request_waiting_and_is_named()
+ {
+    let _az = FAKE_AZ.lock().await;
+    let comments = json!({
+        "isBlocking": true,
+        "isEnabled": true,
+        "isDeleted": false,
+        "type": {
+            "id": "c6a1889d-b943-4856-b76f-9e46bb6b0df2",
+            "displayName": "Comment requirements",
+        },
+        "settings": { "scope": [{ "refName": "refs/heads/main" }] },
+    });
+    let world = World::new(json!({
+        "prs": [],
+        // A reviewer's thread the step's rounds don't act on: a person resolves it.
+        "threads": { "7": [{
+            "id": 1,
+            "status": "active",
+            "isDeleted": false,
+            "threadContext": { "filePath": "/README.md", "rightFileStart": { "line": 1 } },
+            "comments": [{
+                "id": 1,
+                "parentCommentId": 0,
+                "commentType": "text",
+                "content": "Is this the right wording?",
+                "author": { "uniqueName": REVIEWER },
+            }],
+        }]},
+        "policies": [
+            ci_build("approved", json!({ "buildId": 101, "isExpired": false })),
+            { "configuration": comments, "status": "rejected" },
+        ],
+        "branchPolicies": [comments],
+    }))
+    .await;
+    // It runs no model: it serves its folder for the pull request step.
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    // Once the step polled the pull request a few times, a person resolves the thread, so the
+    // policy approves it, and completes it.
+    let polls = |state: &Value| state["policyLists"].as_u64().unwrap_or(0);
+    let person = world.change_once(
+        |state| state["prs"].as_array().is_some_and(|prs| !prs.is_empty()) && polls(state) >= 4,
+        |state| {
+            state["threads"]["7"][0]["status"] = json!("fixed");
+            state["policies"][1]["status"] = json!("approved");
+            state["prs"][0]["status"] = json!("completed");
+            state["prs"][0]["closedBy"] = json!({ "uniqueName": REVIEWER });
+        },
+    );
+    let ((states, said), ()) =
+        tokio::join!(world.run(&boss, "reviewers=none update=off ci=off"), person);
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(output.starts_with("Pull request #7 was merged"), "{output}");
+    // The step named the open conversation, with its link, not as a rejected policy. (Once the
+    // person resolves it between the step's two reads, the step may name the policy's
+    // "comments to be resolved" for that one poll.)
+    assert!(
+        said.iter()
+            .any(|text| text.contains("1 unresolved conversation")),
+        "{said:#?}"
+    );
+    assert!(
+        said.iter()
+            .any(|text| text
+                == "https://dev.azure.com/acme/app/_git/app/pullrequest/7?discussionId=1"),
+        "{said:#?}"
+    );
+    assert!(
+        !said
+            .iter()
+            .any(|text| text.contains("a rejected Azure DevOps branch policy")),
+        "{said:#?}"
+    );
+    // Nothing completed it but the person.
+    assert!(lines(&world.az.join("merges.jsonl")).is_empty());
     boss.shutdown().await;
     worker.shutdown().await;
 }
@@ -2938,13 +3040,15 @@ async fn on_azure_repos_without_a_required_build_validation_the_merge_queue_goes
     );
     assert!(lines(&world.az.join("merge-commits.jsonl")).is_empty());
     assert!(lines(&world.az.join("queued-builds.jsonl")).is_empty());
-    // The boss read main's policies once, with the account's own sign-in.
+    // The boss read main's policies once for the queue, with the account's own sign-in, and
+    // again as it completed the pull request, for the merge types they allow (#2496); the step
+    // reads them at most once more, for its card.
     let commands = world.commands();
     let read = commands
         .iter()
         .filter(|command| *command == "repos policy list")
         .count();
-    assert_eq!(read, 1, "{commands:?}");
+    assert!((2..=3).contains(&read), "{read}: {commands:?}");
     boss.shutdown().await;
     worker.shutdown().await;
 }

@@ -294,6 +294,29 @@ function heldReviewsNode(held) {
   }, "Review comments for you to act on: ", ...line);
 }
 
+/** The base branch's merge rules a pull request step's pull request doesn't meet yet (#2496):
+ * "Merge rules: 2 unresolved conversations (README.md:1, src/lib.rs:4) · required check
+ * `test` hasn't started", each conversation a link to it on GitHub or Azure DevOps. */
+function mergeRulesNode(rules) {
+  const line = rules.flatMap((rule, i) => {
+    const links = (rule.links ?? []).flatMap((link, j) => [j ? ", " : "",
+      externalLink(link.url, link.label, `${link.label} on ${linkHost(link.url)}`)]);
+    return [i ? " · " : "", rule.text, ...(links.length ? [" (", ...links, ")"] : [])];
+  });
+  return el("p", { class: "task-progress merge-rules" }, "Merge rules: ", ...line);
+}
+
+/** The host a link goes to, for its label: "github.com", "dev.azure.com". */
+function linkHost(url) {
+  return /^https?:\/\/([^/?#]+)/i.exec(url ?? "")?.[1] ?? "its host";
+}
+
+/** How the boss merges a pull request step's pull request under the base branch's rules
+ * (#2496): "Merge method: squash", "Merge method: GitHub's merge queue". */
+function mergeMethodNode(method) {
+  return el("p", { class: "task-progress merge-method" }, `Merge method: ${method}`);
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -768,6 +791,13 @@ function taskNode(t, planGoing = false) {
   // What its pull request still needs approved, and by whom (#1126).
   if (t.status === "running" && t.pull_request && t.progress?.approvals) {
     node.append(approvalsNode(t.progress.approvals));
+  }
+  // The base branch's rules its merge waits for (#2496).
+  if (t.status === "running" && t.pull_request && t.progress?.merge_rules?.length) {
+    node.append(mergeRulesNode(t.progress.merge_rules));
+  }
+  if (t.status === "running" && t.pull_request && t.progress?.merge_method) {
+    node.append(mergeMethodNode(t.progress.merge_method));
   }
   // The peers reviewing its pull request for this boss, and how each review stands (#1127).
   if (t.status === "running" && t.pull_request && t.progress?.peer_reviews?.length) {

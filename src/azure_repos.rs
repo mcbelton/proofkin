@@ -60,8 +60,9 @@ use crate::github::{
     PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::plan::NamedWorkItem;
-use crate::protocol::ReadyPullRequest;
+use crate::protocol::{MergeRule, ReadyPullRequest};
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
+use crate::pulls::merge_rules::{AzureMerge, MergeRules, UnmetPolicy};
 use crate::pulls::retry::PullRef;
 use crate::pulls::reviews::{
     DECLINED_STATUS, DeclineAnswer, DeclineDecision, HostComment, HostThread,
@@ -120,6 +121,58 @@ const BUILD_POLICY: &str = "0609b952-1397-4640-95ec-e00a01b2c241";
 
 /// The type of Azure DevOps' work item linking policy (Check for linked work items).
 const WORK_ITEM_LINKING_POLICY: &str = "40e92b44-2fe1-4dd6-b3d8-74a9c21d0c6e";
+
+/// The type of Azure DevOps' minimum number of reviewers policy.
+const MINIMUM_REVIEWERS_POLICY: &str = "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
+
+/// The type of Azure DevOps' required reviewers policy.
+const REQUIRED_REVIEWERS_POLICY: &str = "fd2167ab-b0be-447a-8ec8-39368250530e";
+
+/// The type of Azure DevOps' comment requirements policy (Check for comment resolution).
+const COMMENTS_POLICY: &str = "c6a1889d-b943-4856-b76f-9e46bb6b0df2";
+
+/// The type of Azure DevOps' status policy, which another service's status check meets.
+const STATUS_POLICY: &str = "cbdc66da-9728-4af8-aada-9a5a32e4a226";
+
+/// The type of Azure DevOps' merge strategy policy (Limit merge types).
+const MERGE_STRATEGY_POLICY: &str = "fa4e907d-c16b-4a4c-9dfa-4916e5d171ab";
+
+/// The kinds of Azure DevOps branch policy the boss tells apart (#2496).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyKind {
+    Build,
+    MinimumReviewers,
+    RequiredReviewers,
+    Comments,
+    WorkItems,
+    Status,
+    MergeStrategy,
+    Other,
+}
+
+/// The kind of a branch policy's configuration, by its type's ID or name.
+pub(crate) fn policy_kind(config: &Value) -> PolicyKind {
+    let id = config["type"]["id"].as_str().unwrap_or_default();
+    let name = config["type"]["displayName"].as_str().unwrap_or_default();
+    let is = |kind: &str, named: &str| id.eq_ignore_ascii_case(kind) || name == named;
+    if is_build_policy(config) {
+        PolicyKind::Build
+    } else if is(MINIMUM_REVIEWERS_POLICY, "Minimum number of reviewers") {
+        PolicyKind::MinimumReviewers
+    } else if is(REQUIRED_REVIEWERS_POLICY, "Required reviewers") {
+        PolicyKind::RequiredReviewers
+    } else if is(COMMENTS_POLICY, "Comment requirements") {
+        PolicyKind::Comments
+    } else if is(WORK_ITEM_LINKING_POLICY, "Work item linking") {
+        PolicyKind::WorkItems
+    } else if is(STATUS_POLICY, "Status") {
+        PolicyKind::Status
+    } else if is(MERGE_STRATEGY_POLICY, "Require a merge strategy") {
+        PolicyKind::MergeStrategy
+    } else {
+        PolicyKind::Other
+    }
+}
 
 /// The commit Azure DevOps' refs API names for a branch that isn't there: updated from it, a
 /// branch is made, and updated to it, deleted.
@@ -494,9 +547,11 @@ impl AzureRepos {
     /// State and mergeability of pull request `number`. Its blocking build validations are its
     /// checks: CI started once each has a build on the head, and they pass once each passed.
     /// An active pull request Azure DevOps could merge waits while its blocking branch
-    /// policies, build validations among them, haven't all passed.
+    /// policies, build validations among them, haven't all passed, and its status names what
+    /// each of those still needs (#2496, see [`Status::policies_unmet`]).
     pub async fn status(&self, number: u64) -> Result<Status> {
-        let status = status_of(&self.show(number).await?, number);
+        let pr = self.show(number).await?;
+        let status = status_of(&pr, number);
         if status.state != "OPEN" {
             return Ok(status);
         }
@@ -507,7 +562,11 @@ impl AzureRepos {
         if status.merge_state.as_deref() != Some("CLEAN") {
             return Ok(status);
         }
-        Ok(held_by(status, &policies_of(&evaluations)?, &builds))
+        let mut status = held_by(status, &policies_of(&evaluations)?, &builds);
+        if status.merge_state.as_deref() != Some("CLEAN") {
+            status.policies_unmet = unmet_policies(&evaluations, &pr);
+        }
+        Ok(status)
     }
 
     /// The policy evaluations of pull request `number` (`az repos pr policy list`).
@@ -524,6 +583,51 @@ impl AzureRepos {
             "json",
         ])
         .await
+    }
+
+    /// The merge rules of branch `branch`: its blocking branch policies (#2496, see
+    /// [`crate::pulls::merge_rules::azure`]), or why they couldn't be read.
+    pub async fn merge_rules(&self, branch: &str) -> MergeRules {
+        let configs = policies_of_branch(
+            &self.cli,
+            &self.azure,
+            &self.account,
+            &self.token,
+            Some(branch),
+        )
+        .await
+        .map(|(_, configs)| configs);
+        crate::pulls::merge_rules::azure(branch, configs)
+    }
+
+    /// The messages of pull request `number`'s commits, oldest first, each whole: Azure DevOps
+    /// cuts a long one in its list, so that one is read on its own.
+    async fn commit_messages(&self, number: u64) -> Result<Vec<String>> {
+        let route = [("pullRequestId", number.to_string())];
+        let reply = self
+            .git_query("pullRequestCommits", &route, vec!["$top=1000".to_owned()])
+            .await?;
+        let commits = reply["value"]
+            .as_array()
+            .context("Azure DevOps didn't list the pull request's commits")?;
+        let mut messages = Vec::new();
+        // Azure DevOps lists them newest first.
+        for commit in commits.iter().rev() {
+            let message = if commit["commentTruncated"].as_bool() == Some(true) {
+                let id = commit["commitId"]
+                    .as_str()
+                    .filter(|id| id.bytes().all(|c| c.is_ascii_hexdigit()) && !id.is_empty())
+                    .context("Azure DevOps didn't identify a commit of the pull request")?;
+                let whole = self
+                    .invoke("commits", &[("commitId", id.to_owned())], "GET", None)
+                    .await?;
+                whole["comment"].as_str().map(str::to_owned)
+            } else {
+                commit["comment"].as_str().map(str::to_owned)
+            };
+            messages.push(message.context("Azure DevOps didn't give a commit's message")?);
+        }
+        Ok(messages)
     }
 
     /// A blocking build validation that failed on pull request `number`: the check a CI round
@@ -1025,6 +1129,10 @@ impl AzureRepos {
                 path,
                 line,
                 comments,
+                url: Some(format!(
+                    "{}?discussionId={id}",
+                    self.azure.pull_request_url(number)
+                )),
             });
         }
         let viewer = self.account.login();
@@ -1828,18 +1936,71 @@ impl MergeHost for AzureRepos {
         Ok(Some(by_boss))
     }
 
-    /// Completes the pull request at its ready head, with a merge commit: Azure DevOps
-    /// refuses when its head moved. A refusal, or no completion in [`MERGE_WAIT`], is a
+    /// Completes the pull request at its ready head, with the first merge type its target
+    /// branch's merge strategy policy allows (#2496, see [`MergeRules::azure_merge`]), a
+    /// merge commit without one, and never bypassing a policy: Azure DevOps refuses when its
+    /// head moved, or while a blocking policy hasn't passed. A squash keeps every trailer of
+    /// the pull request's commits (see [`crate::pulls::merge_rules::squash_message`]). A
+    /// refusal, a policy that allows no merge type, or no completion in [`MERGE_WAIT`], is a
     /// [`MergeRefusal`].
-    async fn merge(&self, _slug: &str, _id: &str, ready: &ReadyPullRequest) -> Result<()> {
+    async fn merge(
+        &self,
+        _slug: &str,
+        _id: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::MergeStart> {
+        let pr = self.show(ready.number).await?;
+        let merge = match branch_of(&pr["targetRefName"]) {
+            Some(base) => {
+                let rules = self.merge_rules(base).await;
+                if let Some(error) = &rules.policies_error {
+                    // Azure DevOps itself refuses a merge type a policy doesn't allow.
+                    eprintln!(
+                        "{}",
+                        crate::redact::redact(&format!(
+                            "pull request #{}: couldn't read the {base} branch's policies, so \
+                             it completes with a merge commit: {error}",
+                            ready.number
+                        ))
+                        .0
+                    );
+                }
+                let Some(merge) = rules.azure_merge() else {
+                    return Err(MergeRefusal::new(format!(
+                        "the {base} branch's merge strategy policy allows no merge type the \
+                         boss completes a pull request with"
+                    ))
+                    .into());
+                };
+                merge
+            }
+            None => AzureMerge::NoFastForward,
+        };
+        let message = match merge {
+            AzureMerge::Squash => {
+                let messages = self
+                    .commit_messages(ready.number)
+                    .await
+                    .context("couldn't read the pull request's commits for its squash commit")?;
+                let title = pr["title"].as_str().unwrap_or_default();
+                let (subject, body) =
+                    crate::pulls::merge_rules::squash_message(title, ready.number, &messages);
+                if body.is_empty() {
+                    subject
+                } else {
+                    format!("{subject}\n\n{body}")
+                }
+            }
+            _ => format!("Merge pull request {}", ready.number),
+        };
         let body = json!({
             "status": "completed",
             "lastMergeSourceCommit": { "commitId": ready.head },
             "completionOptions": {
-                "mergeStrategy": "noFastForward",
+                "mergeStrategy": merge.strategy(),
                 "deleteSourceBranch": false,
                 "transitionWorkItems": false,
-                "mergeCommitMessage": format!("Merge pull request {}", ready.number),
+                "mergeCommitMessage": message,
             },
         });
         let route = [("pullRequestId", ready.number.to_string())];
@@ -1854,7 +2015,7 @@ impl MergeHost for AzureRepos {
             let pr = self.show(ready.number).await?;
             match (state_of(&pr), pr["mergeStatus"].as_str()) {
                 (Some("MERGED"), _) if source_commit(&pr) == Some(ready.head.as_str()) => {
-                    return Ok(());
+                    return Ok(crate::github::MergeStart::Merged);
                 }
                 (Some("MERGED"), _) => {
                     bail!("Azure DevOps completed the pull request at another head")
@@ -2887,6 +3048,8 @@ fn status_of(pr: &Value, number: u64) -> Status {
         own_status: None,
         ci_started: false,
         work_item_linking_unapproved: false,
+        head_checks: None,
+        policies_unmet: Vec::new(),
     }
 }
 
@@ -2970,64 +3133,246 @@ fn builds_of(evaluations: &Value) -> Result<Vec<Build>> {
         .context("Azure DevOps didn't list the pull request's policy evaluations")?;
     Ok(evaluations
         .iter()
-        .filter(|evaluation| {
-            let config = &evaluation["configuration"];
-            blocking(config)
-                && is_build_policy(config)
-                && evaluation["status"].as_str() != Some("notApplicable")
-        })
-        .map(|evaluation| {
-            let config = &evaluation["configuration"];
-            let context = &evaluation["context"];
-            let state = match evaluation["status"].as_str() {
-                Some("broken") => BuildState::NotStarted {
-                    why: "Azure DevOps couldn't queue its build",
-                    now: true,
-                },
-                _ if context["isExpired"].as_bool() == Some(true) => BuildState::NotStarted {
-                    why: "its last build's result expired",
-                    now: true,
-                },
-                _ if context["buildIsNotCurrent"].as_bool() == Some(true) => {
-                    BuildState::NotStarted {
-                        why: "its last build ran on an earlier merge of the pull request",
-                        now: false,
-                    }
-                }
-                Some("approved") => BuildState::Passed,
-                Some("rejected") => BuildState::Failed,
-                Some("running") => BuildState::Running,
-                _ if !context["buildId"].is_null() => BuildState::Running,
-                _ if config["settings"]["manualQueueOnly"].as_bool() == Some(true) => {
-                    BuildState::NotStarted {
-                        why: "it is queued only by hand",
-                        now: true,
-                    }
-                }
-                _ => BuildState::NotStarted {
-                    why: "no build of it was queued",
-                    now: false,
-                },
-            };
-            let current = context["buildIsNotCurrent"].as_bool() != Some(true);
-            let merged_result = match (evaluation["status"].as_str(), &state) {
-                (Some("approved"), _) if current => "SUCCESS",
-                (Some("rejected"), _) if current => "FAILURE",
-                (_, BuildState::Running) => "IN_PROGRESS",
-                _ => "EXPECTED",
-            };
-            Build {
-                name: policy_name(config).replace('`', "'"),
-                evaluation: evaluation["evaluationId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && !id.starts_with('-'))
-                    .map(str::to_owned),
-                build: context["buildId"].as_u64().and_then(NonZeroU64::new),
-                state,
-                merged_result,
-            }
-        })
+        .filter(|evaluation| counts_as_build(evaluation))
+        .map(build_of)
         .collect())
+}
+
+/// Whether a policy evaluation is of a blocking build validation that applies to its pull
+/// request.
+fn counts_as_build(evaluation: &Value) -> bool {
+    let config = &evaluation["configuration"];
+    blocking(config)
+        && is_build_policy(config)
+        && evaluation["status"].as_str() != Some("notApplicable")
+}
+
+/// The build validation a policy evaluation is of, as it stands (see [`builds_of`]).
+fn build_of(evaluation: &Value) -> Build {
+    let config = &evaluation["configuration"];
+    let context = &evaluation["context"];
+    let state = match evaluation["status"].as_str() {
+        Some("broken") => BuildState::NotStarted {
+            why: "Azure DevOps couldn't queue its build",
+            now: true,
+        },
+        _ if context["isExpired"].as_bool() == Some(true) => BuildState::NotStarted {
+            why: "its last build's result expired",
+            now: true,
+        },
+        _ if context["buildIsNotCurrent"].as_bool() == Some(true) => BuildState::NotStarted {
+            why: "its last build ran on an earlier merge of the pull request",
+            now: false,
+        },
+        Some("approved") => BuildState::Passed,
+        Some("rejected") => BuildState::Failed,
+        Some("running") => BuildState::Running,
+        _ if !context["buildId"].is_null() => BuildState::Running,
+        _ if config["settings"]["manualQueueOnly"].as_bool() == Some(true) => {
+            BuildState::NotStarted {
+                why: "it is queued only by hand",
+                now: true,
+            }
+        }
+        _ => BuildState::NotStarted {
+            why: "no build of it was queued",
+            now: false,
+        },
+    };
+    let current = context["buildIsNotCurrent"].as_bool() != Some(true);
+    let merged_result = match (evaluation["status"].as_str(), &state) {
+        (Some("approved"), _) if current => "SUCCESS",
+        (Some("rejected"), _) if current => "FAILURE",
+        (_, BuildState::Running) => "IN_PROGRESS",
+        _ => "EXPECTED",
+    };
+    Build {
+        name: policy_name(config).replace('`', "'"),
+        evaluation: evaluation["evaluationId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && !id.starts_with('-'))
+            .map(str::to_owned),
+        build: context["buildId"].as_u64().and_then(NonZeroU64::new),
+        state,
+        merged_result,
+    }
+}
+
+/// What each blocking branch policy that hasn't passed still needs of pull request `pr` (as
+/// `az repos pr show` shows it), in its policy `evaluations` (#2496): a build validation by
+/// how its build stands, the approvals the minimum number of reviewers still needs, the
+/// required reviewers who haven't approved, the comments to resolve, a linked work item, a
+/// status check; any other policy by its name.
+fn unmet_policies(evaluations: &Value, pr: &Value) -> Vec<UnmetPolicy> {
+    let mut unmet = Vec::new();
+    for evaluation in evaluations.as_array().into_iter().flatten() {
+        let config = &evaluation["configuration"];
+        if !blocking(config) {
+            continue;
+        }
+        let kind = policy_kind(config);
+        let mut comments = false;
+        let (text, person) = if kind == PolicyKind::Build {
+            if !counts_as_build(evaluation) {
+                continue;
+            }
+            let label = settings_name(config);
+            match build_of(evaluation).state {
+                BuildState::Passed => continue,
+                BuildState::Failed => (format!("build validation `{label}` failed"), true),
+                BuildState::Running => (
+                    format!("build validation `{label}` is still running"),
+                    false,
+                ),
+                BuildState::NotStarted { why, .. } => (
+                    format!("build validation `{label}` hasn't started: {why}"),
+                    false,
+                ),
+            }
+        } else {
+            let expired = evaluation["context"]["isExpired"].as_bool() == Some(true);
+            let status = evaluation["status"].as_str();
+            if matches!(status, Some("approved" | "notApplicable")) && !expired {
+                continue;
+            }
+            let rejected = matches!(status, Some("rejected" | "broken"));
+            match kind {
+                PolicyKind::MinimumReviewers => (reviewers_needed(config, pr), true),
+                PolicyKind::RequiredReviewers => (required_reviewers(pr), true),
+                PolicyKind::Comments => {
+                    comments = true;
+                    ("comments to be resolved".to_owned(), true)
+                }
+                PolicyKind::WorkItems => {
+                    ("a work item linked to the pull request".to_owned(), true)
+                }
+                PolicyKind::Status => {
+                    let settings = &config["settings"];
+                    let label = match (
+                        settings["statusGenre"].as_str().filter(|g| !g.is_empty()),
+                        settings["statusName"].as_str().filter(|n| !n.is_empty()),
+                    ) {
+                        (Some(genre), Some(name)) => format!("{genre}/{name}"),
+                        (None, Some(name)) => name.to_owned(),
+                        _ => policy_name(config),
+                    };
+                    let label = crate::pulls::merge_rules::plain(&label).replace('`', "'");
+                    let text = if rejected {
+                        format!("status check `{label}` to succeed: it failed")
+                    } else {
+                        format!("status check `{label}` to succeed")
+                    };
+                    (text, rejected)
+                }
+                _ => {
+                    let name = policy_name(config).replace('`', "'");
+                    if rejected {
+                        (
+                            format!("branch policy `{name}` to pass: it rejected the pull request"),
+                            true,
+                        )
+                    } else {
+                        (format!("branch policy `{name}` to pass"), false)
+                    }
+                }
+            }
+        };
+        unmet.push(UnmetPolicy {
+            rule: MergeRule {
+                text,
+                links: Vec::new(),
+            },
+            person,
+            comments,
+        });
+    }
+    unmet
+}
+
+/// A branch policy's own name, as its configuration gives it ("CI"), else [`policy_name`];
+/// without backticks, for the step's words.
+fn settings_name(config: &Value) -> String {
+    let name = match config["settings"]["displayName"].as_str() {
+        Some(name) if !name.trim().is_empty() => crate::pulls::merge_rules::plain(name),
+        _ => policy_name(config),
+    };
+    name.replace('`', "'")
+}
+
+/// The reviewers of pull request `pr` (as `az repos pr show` shows them) whose vote is
+/// `wanted`, by their names, for the step's words.
+fn reviewers_voting(pr: &Value, wanted: impl Fn(&Value) -> bool) -> Vec<String> {
+    pr["reviewers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|reviewer| wanted(reviewer))
+        .filter_map(|reviewer| {
+            reviewer["displayName"]
+                .as_str()
+                .or(reviewer["uniqueName"].as_str())
+                .filter(|name| !name.trim().is_empty())
+        })
+        .map(|name| {
+            format!(
+                "`{}`",
+                crate::pulls::merge_rules::plain(name).replace('`', "'")
+            )
+        })
+        .collect()
+}
+
+/// What a minimum number of reviewers policy (its configuration `config`) still needs of pull
+/// request `pr`: the approving votes it lacks, those of its author counting only when the
+/// policy lets them; else the reviewers who rejected it or wait for its author.
+fn reviewers_needed(config: &Value, pr: &Value) -> String {
+    let settings = &config["settings"];
+    let required = settings["minimumApproverCount"]
+        .as_u64()
+        .unwrap_or(1)
+        .max(1);
+    let author = pr["createdBy"]["id"].as_str();
+    let author_counts = settings["creatorVoteCounts"].as_bool() == Some(true);
+    let approved = pr["reviewers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|reviewer| {
+            reviewer["vote"].as_i64().unwrap_or_default() >= 5
+                && (author_counts || author.is_none() || reviewer["id"].as_str() != author)
+        })
+        .count() as u64;
+    if approved < required {
+        return format!(
+            "{} of {required} approving reviews still needed",
+            required - approved
+        );
+    }
+    let rejected = reviewers_voting(pr, |r| r["vote"].as_i64() == Some(-10));
+    if !rejected.is_empty() {
+        return format!("the reviewers who rejected it ({})", rejected.join(", "));
+    }
+    let waiting = reviewers_voting(pr, |r| r["vote"].as_i64() == Some(-5));
+    if !waiting.is_empty() {
+        return format!(
+            "the reviewers who wait for the author ({})",
+            waiting.join(", ")
+        );
+    }
+    "the minimum number of reviewers policy to pass".to_owned()
+}
+
+/// What a required reviewers policy still needs of pull request `pr`: the required reviewers
+/// who haven't approved it.
+fn required_reviewers(pr: &Value) -> String {
+    let missing = reviewers_voting(pr, |r| {
+        r["isRequired"].as_bool() == Some(true) && r["vote"].as_i64().unwrap_or_default() < 5
+    });
+    match missing.len() {
+        0 => "the required reviewers to approve".to_owned(),
+        1 => format!("required reviewer {} to approve", missing[0]),
+        _ => format!("required reviewers {} to approve", missing.join(", ")),
+    }
 }
 
 /// `status` with `builds` as its checks: CI started once each has a build on the head, and
@@ -3442,6 +3787,179 @@ mod tests {
             azure.merged("acme/app/app", &ready).await.unwrap(),
             Some(true)
         );
+    }
+
+    /// Issue #2496: Azure DevOps' comment requirements policy keeps a pull request waiting
+    /// while a conversation is open, and the step names it, with its link, as it names
+    /// GitHub's rule; each other blocking policy that hasn't passed is named by what it
+    /// still needs. The boss doesn't merge, and never bypasses the policies.
+    #[tokio::test]
+    async fn azures_comment_requirements_policy_keeps_the_pull_request_waiting_and_is_named() {
+        let head = "a".repeat(40);
+        let mut pr = active_pull_request(&head);
+        pr["createdBy"] = json!({ "id": "author-id", "uniqueName": USER });
+        pr["reviewers"] = json!([
+            { "id": "author-id", "uniqueName": USER, "vote": 10 },
+            { "id": "r-id", "uniqueName": REVIEWER, "displayName": "Rae", "vote": 10 },
+            { "id": "q-id", "uniqueName": "q@example.com", "displayName": "Quinn", "vote": 0,
+              "isRequired": true },
+        ]);
+        let mut reviewers = policy("Minimum number of reviewers", None, true, "rejected");
+        reviewers["configuration"]["settings"] = json!({ "minimumApproverCount": 2 });
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [pr],
+            "policies": [
+                policy("Comment requirements", None, true, "rejected"),
+                reviewers,
+                policy("Required reviewers", None, true, "running"),
+                policy("Build", Some("CI"), true, "running"),
+                policy("Work item linking", None, true, "rejected"),
+                policy("Build", Some("lint"), false, "rejected"),
+            ],
+            "branchPolicies": [{
+                "isBlocking": true,
+                "isEnabled": true,
+                "type": { "displayName": "Comment requirements" },
+                "settings": { "scope": [{ "refName": "refs/heads/main" }] },
+            }],
+            "threads": { "7": [thread(4, "src/lib.rs", 12, REVIEWER, "Say why.")] },
+        }));
+        let azure = fake.repos();
+
+        let status = azure.status(7).await.unwrap();
+        assert_eq!(
+            status.merge_wait().as_deref(),
+            Some(crate::pulls::POLICY_REJECTED_WAIT)
+        );
+        let named: Vec<(&str, bool, bool)> = status
+            .policies_unmet
+            .iter()
+            .map(|unmet| (unmet.rule.text.as_str(), unmet.person, unmet.comments))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("comments to be resolved", true, true),
+                // The author's own approval doesn't count.
+                ("1 of 2 approving reviews still needed", true, false),
+                ("required reviewer `Quinn` to approve", true, false),
+                ("build validation `CI` is still running", false, false),
+                ("a work item linked to the pull request", true, false),
+            ]
+        );
+
+        // The branch's rules require every conversation resolved, and the open thread is named
+        // as one, with its link.
+        let rules = azure.merge_rules("main").await;
+        assert!(rules.conversations(), "{rules:?}");
+        assert_eq!(rules.policies_error, None);
+        let threads = azure.review_threads(7, false).await.unwrap();
+        let unmet = rules.conversations_unmet(&threads.open);
+        assert_eq!(unmet.len(), 1, "{unmet:?}");
+        assert_eq!(unmet[0].text, "1 unresolved conversation");
+        assert_eq!(
+            threads.open[0].url.as_deref(),
+            Some(format!("{}?discussionId=4", azure.azure.pull_request_url(7)).as_str())
+        );
+        assert_eq!(threads.open[0].location, "src/lib.rs:12");
+
+        let ready = ReadyPullRequest {
+            url: azure.azure.pull_request_url(7),
+            number: 7,
+            head: head.clone(),
+            without_ci: None,
+        };
+        assert!(
+            check(&azure, &ready, Duration::from_millis(300))
+                .await
+                .is_err(),
+            "the boss merges while a conversation is open"
+        );
+        assert!(fake.lines("merges.jsonl").is_empty());
+    }
+
+    /// Issue #2496: the boss completes an Azure Repos pull request with a merge type its
+    /// target branch's merge strategy policy allows, a squash that keeps every commit's
+    /// trailers here, without bypassing it; a policy that allows none it completes with is a
+    /// refusal, not a bypass.
+    #[tokio::test]
+    async fn an_azure_pull_request_completes_with_the_merge_type_its_branch_policy_allows() {
+        let head = "a".repeat(40);
+        let mut pr = active_pull_request(&head);
+        pr["title"] = json!("Read the rules");
+        let long = format!(
+            "Fix the parser\n\n{}\n\nCo-authored-by: Copilot <c@example.com>\nRefs: acme/app#12",
+            "It reads every rule. ".repeat(8)
+        );
+        pr["commits"] = json!([
+            {
+                "commitId": "c".repeat(40),
+                "comment": "Add the parser\n\nCo-authored-by: Copilot <c@example.com>\nAI-Model: gpt-5",
+            },
+            { "commitId": "d".repeat(40), "comment": long },
+        ]);
+        let strategy = |squash: bool| {
+            json!([{
+                "isBlocking": true,
+                "isEnabled": true,
+                "type": {
+                    "id": "fa4e907d-c16b-4a4c-9dfa-4916e5d171ab",
+                    "displayName": "Require a merge strategy",
+                },
+                "settings": {
+                    "allowNoFastForward": false,
+                    "allowSquash": squash,
+                    "allowRebase": false,
+                    "allowRebaseMerge": false,
+                    "scope": [{ "refName": "refs/heads/main" }],
+                },
+            }])
+        };
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [pr],
+            "policies": [],
+            "branchPolicies": strategy(false),
+        }));
+        let azure = fake.repos();
+        let ready = ReadyPullRequest {
+            url: azure.azure.pull_request_url(7),
+            number: 7,
+            head: head.clone(),
+            without_ci: None,
+        };
+
+        // A policy that allows no merge type is a refusal: nothing is completed.
+        let error = azure
+            .merge("acme/app/app", "7", &ready)
+            .await
+            .expect_err("the boss completes a pull request its policy allows no merge type for");
+        assert!(error.downcast_ref::<MergeRefusal>().is_some(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("merge strategy policy allows no merge type"),
+            "{error:#}"
+        );
+        assert!(fake.lines("merges.jsonl").is_empty());
+
+        // A squash-only policy: a squash, which keeps each trailer once.
+        fake.change(|state| state["branchPolicies"] = strategy(true));
+        azure.merge("acme/app/app", "7", &ready).await.unwrap();
+        let merges = fake.lines("merges.jsonl");
+        assert_eq!(merges.len(), 1, "{merges:?}");
+        let options = &merges[0]["completionOptions"];
+        assert_eq!(options["mergeStrategy"], "squash", "{}", merges[0]);
+        assert!(merges[0]["bypassPolicy"].is_null(), "{}", merges[0]);
+        let message = options["mergeCommitMessage"].as_str().unwrap();
+        assert!(message.starts_with("Read the rules (#7)\n\n"), "{message}");
+        // The long message Azure DevOps cut in its list was read whole, for its trailer.
+        assert!(
+            message.ends_with(
+                "\n\nCo-authored-by: Copilot <c@example.com>\nAI-Model: gpt-5\nRefs: acme/app#12"
+            ),
+            "{message}"
+        );
+        assert_eq!(message.matches("Co-authored-by:").count(), 1, "{message}");
     }
 
     /// Issue #1396: a review round on Azure Repos reads the pull request's active comment

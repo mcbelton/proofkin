@@ -18,8 +18,8 @@ use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::check_history::CheckHistory;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
-    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, PlanMergeCheck, Repeat, UnattendedPull,
-    UnattendedSeen, rate_limit, retry_transient,
+    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, MergeStart, PlanMergeCheck, QueueState,
+    Repeat, UnattendedPull, UnattendedSeen, rate_limit, retry_transient,
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{PlanMerge, PlanMergeQueue, Profile};
@@ -122,7 +122,29 @@ struct Pull {
     /// While its ready pull request is held because its repository's main is failing (#1879):
     /// the open `P0` issue that says so.
     main_failing: Option<u64>,
+    /// While its ready pull request is in GitHub's merge queue, which its base branch's rules
+    /// require (#2496): its card's words, and since when; set by the merge that added it.
+    github_queue: GithubQueue,
+    /// What its card last showed of it.
+    github_shown: Option<(String, u64)>,
 }
+
+/// A pull request's place in GitHub's merge queue, as its merge sees it (see
+/// [`Pull::github_queue`]).
+type GithubQueue = std::sync::Arc<std::sync::Mutex<Option<(String, u64)>>>;
+
+/// What a pull request's card says while it is in GitHub's merge queue (#2496).
+const IN_GITHUB_QUEUE: &str = "in GitHub's merge queue";
+
+/// How often the boss looks at a pull request it added to GitHub's merge queue.
+const GITHUB_QUEUE_POLL: Duration = Duration::from_secs(30);
+
+/// How long the boss follows a pull request in GitHub's merge queue before it leaves it there
+/// to its owner.
+const GITHUB_QUEUE_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// How many reads of GitHub's merge queue may fail in a row before the boss stops following.
+const GITHUB_QUEUE_READS: u32 = 10;
 
 #[derive(Default)]
 struct Queued {
@@ -468,6 +490,8 @@ impl Merges {
                     labeled_note: None,
                     cleared: None,
                     main_failing: None,
+                    github_queue: GithubQueue::default(),
+                    github_shown: None,
                 },
             );
         }
@@ -561,7 +585,19 @@ impl Merges {
     /// be released, or for its repository's main to pass, or a step ended while a batch merged
     /// its pull request.
     pub(super) fn polls(&self) -> bool {
-        self.frozen_waiting || self.main_waiting || self.queued() || self.recording()
+        self.frozen_waiting
+            || self.main_waiting
+            || self.queued()
+            || self.recording()
+            || self.in_github_queue()
+    }
+
+    /// Whether a ready pull request of this plan is in GitHub's merge queue, or its card still
+    /// says so (#2496): its card follows it.
+    fn in_github_queue(&self) -> bool {
+        self.pulls
+            .values()
+            .any(|pull| pull.github_shown.is_some() || pull.github_queue.lock().unwrap().is_some())
     }
 
     /// Whether a step ended while a batch merged its pull request, and the batch is yet to say
@@ -1027,6 +1063,7 @@ impl Merges {
             };
             pull.checking = true;
             let sent = pull.sent.clone();
+            let github_queue = pull.github_queue.clone();
             self.jobs.spawn(async move {
                 let result = try_merge(
                     &agent,
@@ -1043,6 +1080,7 @@ impl Merges {
                     stopped,
                     cancelled,
                     &mut reserve,
+                    github_queue,
                 )
                 .await;
                 let (kind, note) = match result {
@@ -1090,6 +1128,12 @@ impl Merges {
             });
         }
         for (id, pull) in &mut self.pulls {
+            // In GitHub's merge queue (#2496): its card follows what the merge saw.
+            let github = pull.github_queue.lock().unwrap().clone();
+            if pull.github_shown != github {
+                pull.github_shown = github;
+                changed.push(id.clone());
+            }
             let Some(queued) = &pull.queued else {
                 continue;
             };
@@ -1137,15 +1181,21 @@ impl Merges {
         // is failing, that it is held (#1879).
         let landing = pull.landing.clone().filter(|_| ready(progress).is_some());
         let failing = pull.main_failing.filter(|_| ready(progress).is_some());
+        let github = pull
+            .github_shown
+            .clone()
+            .filter(|_| ready(progress).is_some());
         progress.main_failing = failing.map(Box::new);
+        // In GitHub's merge queue, its place in the boss's own queue no longer says where it is.
         progress.merge_queue = failing
             .map(crate::fix_main::hold::held_words)
+            .or_else(|| github.as_ref().map(|(words, _)| words.clone()))
             .or_else(|| pull.queued.as_ref().and_then(|q| q.shown.clone()))
             .or(landing);
-        progress.merge_queue_since_ms = pull
-            .queued
+        progress.merge_queue_since_ms = github
             .as_ref()
-            .and_then(|q| q.shown_since)
+            .map(|(_, since)| *since)
+            .or_else(|| pull.queued.as_ref().and_then(|q| q.shown_since))
             .map(Box::new);
         let merge_note = ready(progress)
             .filter(|_| !pull.checking)
@@ -2017,6 +2067,7 @@ async fn try_merge(
     stopped: RunCancellation,
     cancelled: RunCancellation,
     reserve: &mut Reserve,
+    github_queue: GithubQueue,
 ) -> Result<MergeOutcome> {
     let profile = profile?;
     let started = SystemTime::now();
@@ -2089,6 +2140,7 @@ async fn try_merge(
         stopped: Some(&stopped),
         started,
         released,
+        github_queue: Some(github_queue),
     };
     let recheck = Recheck::Ready {
         host: &host,
@@ -2340,6 +2392,8 @@ struct MergeFor<'a> {
     started: SystemTime,
     /// The issue of a failing main whose hold its owner released it from (Merge anyway).
     released: Option<u64>,
+    /// Where its card says it is in GitHub's merge queue, if it has a card (#2496).
+    github_queue: Option<GithubQueue>,
 }
 
 impl MergeFor<'_> {
@@ -2359,7 +2413,7 @@ impl MergeFor<'_> {
         line: &RepoLine,
         seen: u64,
     ) -> Result<MergeDone> {
-        let (_turn, moved) = tokio::select! {
+        let (turn, moved) = tokio::select! {
             biased;
             why = self.until_stopped() => bail!("{why}"),
             turn = line.turn(seen) => turn,
@@ -2392,10 +2446,16 @@ impl MergeFor<'_> {
             self.confirm()?;
             tries += 1;
             let error = match self.creds.merge(self.slug, &id, self.ready).await {
-                Ok(()) => {
+                Ok(MergeStart::Merged) => {
                     line.merged();
                     self.record(&id, without_ci).await;
                     return Ok(MergeDone::ByBoss);
+                }
+                Ok(MergeStart::Queued) => {
+                    // GitHub's queue merges in its own order: the next pull request's turn
+                    // needn't wait for this one's (#2496).
+                    drop(turn);
+                    return self.follow_queue(&id, without_ci, line).await;
                 }
                 Err(error) => error,
             };
@@ -2438,6 +2498,67 @@ impl MergeFor<'_> {
                 at.format("%H:%M"),
                 refusal.said
             );
+        }
+    }
+
+    /// Follows the pull request the boss added to GitHub's merge queue, which its base
+    /// branch's rules require (#2496), until the queue merges it or removes it. Its card says
+    /// it is in GitHub's merge queue meanwhile. A merge the queue made is recorded once, even
+    /// if the step ends meanwhile; the boss doesn't merge it any other way.
+    async fn follow_queue(&self, id: &str, without_ci: bool, line: &RepoLine) -> Result<MergeDone> {
+        let shown = self.github_queue.clone().unwrap_or_default();
+        *shown.lock().unwrap() = Some((IN_GITHUB_QUEUE.to_owned(), merge_queue::now_ms()));
+        let result = self.follow_queue_until_done(id, without_ci, line).await;
+        *shown.lock().unwrap() = None;
+        result
+    }
+
+    async fn follow_queue_until_done(
+        &self,
+        id: &str,
+        without_ci: bool,
+        line: &RepoLine,
+    ) -> Result<MergeDone> {
+        let host = self.creds.host_name();
+        let started = std::time::Instant::now();
+        let mut failed = 0;
+        let mut stopped = None;
+        loop {
+            match self.creds.merge_queue_state(self.slug, self.ready).await {
+                Ok(QueueState::Merged { by_boss: true }) => {
+                    line.merged();
+                    self.record(id, without_ci).await;
+                    return Ok(MergeDone::ByBoss);
+                }
+                Ok(QueueState::Merged { by_boss: false }) => return Ok(MergeDone::ByOther),
+                Ok(QueueState::Removed(why)) => {
+                    bail!("{host}'s merge queue removed the pull request: {why}")
+                }
+                Ok(QueueState::Queued) => failed = 0,
+                Err(error) => {
+                    failed += 1;
+                    if failed >= GITHUB_QUEUE_READS {
+                        return Err(error.context(format!(
+                            "{host}'s merge queue couldn't be read {failed} times in a row"
+                        )));
+                    }
+                }
+            }
+            if let Some(why) = stopped {
+                bail!("{why}; it is still in {host}'s merge queue");
+            }
+            if started.elapsed() >= GITHUB_QUEUE_LIMIT {
+                bail!(
+                    "{host}'s merge queue hadn't merged it in {}; it is left there to its owner",
+                    crate::pulls::duration_words(GITHUB_QUEUE_LIMIT)
+                );
+            }
+            // Stopped meanwhile, it looks once more: a merge the queue made is still recorded.
+            tokio::select! {
+                biased;
+                why = self.until_stopped() => stopped = Some(why),
+                () = tokio::time::sleep(merge_retry_wait(GITHUB_QUEUE_POLL)) => {}
+            }
         }
     }
 
@@ -2684,6 +2805,7 @@ async fn record_batch_merge(
         stopped: None,
         started: SystemTime::now(),
         released: None,
+        github_queue: None,
     };
     merge.record(&outcome.id, false).await;
 }
@@ -2970,7 +3092,17 @@ impl BatchLead {
         loop {
             tries += 1;
             let error = match creds.merge(slug, id, &ready).await {
-                Ok(()) => return Some(Done::Merged),
+                Ok(MergeStart::Merged) => return Some(Done::Merged),
+                // Its rules require GitHub's merge queue (#2496): the member goes alone,
+                // and its own merge follows it in the queue.
+                Ok(MergeStart::Queued) => {
+                    eprintln!(
+                        "{} added #{} of {slug} to its merge queue; it is followed alone",
+                        creds.host_name(),
+                        member.number
+                    );
+                    return None;
+                }
                 Err(error) => error,
             };
             // A lost answer may hide a merge.
@@ -3248,6 +3380,7 @@ pub(super) async fn watch_without_peer(
                         stopped: None,
                         started,
                         released: ctx.pauses.merged_anyway(&step.id),
+                        github_queue: None,
                     };
                     let recheck = Recheck::Unattended {
                         host,

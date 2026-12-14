@@ -835,75 +835,81 @@ function renderApprovals() {
   const approvals = state.approvals ?? [];
   $("#approvals-panel").hidden = !approvals.length;
   $("#approvals-count").textContent = approvals.length;
-  list.replaceChildren(...approvals.map((a) => {
-    // A plan step's approval to share your knowledge beyond its scope (#1551) has its own answers.
-    if (a.knowledge) return knowledgeApprovalItem(a);
-    // A peer's request to approve its pull request (#1128): Approve or Decline, a note optional.
-    const pull = Boolean(a.pull_request);
-    const note = el("textarea", {
-      rows: "2", class: "approval-note", maxlength: "500", "aria-label": `Note for request ${a.id}`,
-      placeholder: pull ? "Note (optional, sent with a decline)"
-        : a.changes ? "Note (required to ask for changes or reject)" : "Note (required to reject)",
-    });
-    // Its note is Markdown: Write / Preview shows it as it will look.
-    const noteBox = mdPreview.attach(note, { name: `the note for request ${a.id}`, shown: "note" }).box;
-    const error = el("p", { class: "form-error", role: "alert" });
-    // approve: true, "changes" or false (reject).
-    const answer = async (how, button) => {
-      if (how !== true && !pull && !note.value.trim()) {
-        error.textContent = how === "changes" ? "Say what to change." : "Say why you reject it.";
-        note.focus();
-        return;
-      }
-      button.disabled = true;
-      try {
-        await api(`/api/approvals/${a.id}`, {
-          method: "POST",
-          body: JSON.stringify({ approved: how === true, changes: how === "changes", note: note.value }),
-        });
-        toast(pull
-          ? how === true ? "Approved: it posts an approving review with its GitHub account" : "Declined: the boss asks someone else"
-          : how === true ? "Approved" : how === "changes" ? "Asked for changes: the work is done again, then you're asked again" : "Rejected");
-      } catch (err) {
-        button.disabled = false;
-        // Refused while the agent restarts in a moment (#1800): a notice, the note kept.
-        showRequestError(error, err);
-      }
-    };
-    const details = el("details", { open: pull }, el("summary", { text: "What you're approving" }),
-      el("div", { class: "result", tabindex: "0" }, renderMarkdown(a.text)));
-    if (a.plan_signoff) details.append(approvalChanges(a.id, details));
-    return el("li", { class: `task approval${pull ? " pull-approval" : ""}` },
-      el("div", { class: "task-top" },
-        el("span", { class: "task-title", text: `${a.title} · from ${a.from}` }),
-        el("span", { class: "status waiting", text: "Needs you" })),
-      pull ? el("p", { class: "task-meta" }, externalLink(a.pull_request, "Pull request", `The pull request ${a.from} asks you to approve`)) : null,
-      el("p", {
-        id: `approval-review-error-${a.id}`, class: "warn-text small",
-        hidden: !a.delegation_error, text: delegationErrorText(a.delegation_error),
-      }),
-      details,
-      a.preview ? el("div", { class: "task-actions" },
-        el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ approval: a.id }, e.currentTarget) }, previewText(a.preview)),
-        el("span", {
-          class: "task-meta",
-          text: a.preview === "review pack"
-            ? "Read the decks and design documents, and click through the prototype, before you answer"
-            : "Click through the UX prototype before you answer",
-        })) : null,
-      noteBox,
-      error,
-      el("div", { class: "approval-actions" },
-        el("button", { "data-icon": "approve", type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
-        a.changes
-          ? el("button", {
-            type: "button", class: "btn small",
-            title: "The work is done again with your note, then you're asked again",
-            onclick: (e) => answer("changes", e.currentTarget),
-          }, "Ask for changes")
-          : null,
-        el("button", { "data-icon": "reject", type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, pull ? "Decline" : "Reject")));
-  }));
+  // Its toolbar (ui/pane-sections.js) sorts them; each card carries what the find bar reads.
+  const shown = typeof paneSectionShow === "function" ? paneSectionShow("approvals", approvals, renderApprovals) : approvals;
+  const found = (node, a) => (typeof paneFindTag === "function" ? paneFindTag(node, paneFindApprovalRecord(a)) : node);
+  list.replaceChildren(...shown.map((a) => found(approvalItem(a), a)));
+}
+
+/** Approval request `a`'s card in Waiting for your approval. */
+function approvalItem(a) {
+  // A plan step's approval to share your knowledge beyond its scope (#1551) has its own answers.
+  if (a.knowledge) return knowledgeApprovalItem(a);
+  // A peer's request to approve its pull request (#1128): Approve or Decline, a note optional.
+  const pull = Boolean(a.pull_request);
+  const note = el("textarea", {
+    rows: "2", class: "approval-note", maxlength: "500", "aria-label": `Note for request ${a.id}`,
+    placeholder: pull ? "Note (optional, sent with a decline)"
+      : a.changes ? "Note (required to ask for changes or reject)" : "Note (required to reject)",
+  });
+  // Its note is Markdown: Write / Preview shows it as it will look.
+  const noteBox = mdPreview.attach(note, { name: `the note for request ${a.id}`, shown: "note" }).box;
+  const error = el("p", { class: "form-error", role: "alert" });
+  // approve: true, "changes" or false (reject).
+  const answer = async (how, button) => {
+    if (how !== true && !pull && !note.value.trim()) {
+      error.textContent = how === "changes" ? "Say what to change." : "Say why you reject it.";
+      note.focus();
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api(`/api/approvals/${a.id}`, {
+        method: "POST",
+        body: JSON.stringify({ approved: how === true, changes: how === "changes", note: note.value }),
+      });
+      toast(pull
+        ? how === true ? "Approved: it posts an approving review with its GitHub account" : "Declined: the boss asks someone else"
+        : how === true ? "Approved" : how === "changes" ? "Asked for changes: the work is done again, then you're asked again" : "Rejected");
+    } catch (err) {
+      button.disabled = false;
+      // Refused while the agent restarts in a moment (#1800): a notice, the note kept.
+      showRequestError(error, err);
+    }
+  };
+  const details = el("details", { open: pull }, el("summary", { text: "What you're approving" }),
+    el("div", { class: "result", tabindex: "0" }, renderMarkdown(a.text)));
+  if (a.plan_signoff) details.append(approvalChanges(a.id, details));
+  return el("li", { class: `task approval${pull ? " pull-approval" : ""}` },
+    el("div", { class: "task-top" },
+      el("span", { class: "task-title", text: `${a.title} · from ${a.from}` }),
+      el("span", { class: "status waiting", text: "Needs you" })),
+    pull ? el("p", { class: "task-meta" }, externalLink(a.pull_request, "Pull request", `The pull request ${a.from} asks you to approve`)) : null,
+    el("p", {
+      id: `approval-review-error-${a.id}`, class: "warn-text small",
+      hidden: !a.delegation_error, text: delegationErrorText(a.delegation_error),
+    }),
+    details,
+    a.preview ? el("div", { class: "task-actions" },
+      el("button", { type: "button", class: "btn small", onclick: (e) => openPreview({ approval: a.id }, e.currentTarget) }, previewText(a.preview)),
+      el("span", {
+        class: "task-meta",
+        text: a.preview === "review pack"
+          ? "Read the decks and design documents, and click through the prototype, before you answer"
+          : "Click through the UX prototype before you answer",
+      })) : null,
+    noteBox,
+    error,
+    el("div", { class: "approval-actions" },
+      el("button", { "data-icon": "approve", type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),
+      a.changes
+        ? el("button", {
+          type: "button", class: "btn small",
+          title: "The work is done again with your note, then you're asked again",
+          onclick: (e) => answer("changes", e.currentTarget),
+        }, "Ask for changes")
+        : null,
+      el("button", { "data-icon": "reject", type: "button", class: "btn small danger", onclick: (e) => answer(false, e.currentTarget) }, pull ? "Decline" : "Reject")));
 }
 
 // ---------- evidence runs ----------
@@ -922,28 +928,36 @@ async function loadRuns() {
     !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? []]);
   Object.assign(state, { runs, runLinks: links, autoResumes: pending });
   if (changed) renderTasks();
+  // The section asks for its own page of runs, as its toolbar and the find ask (#2499).
+  const pages = typeof panePagesSection === "function" ? panePagesSection("runs") : null;
+  if (pages) return pages.reload();
   $("#runs-count").textContent = res.runs.length;
   list.replaceChildren();
   if (!res.runs.length) {
     list.append(el("li", { class: "empty" }, "No runs yet. Run a ", el("strong", { text: "Plan" }),
       " with claim: lines and verify= checks to collect evidence."));
   }
-  for (const r of res.runs.slice(0, 20)) {
-    const verdict = r.pull_request_checks_passed ? "PR checks passed"
-      : r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
-    const status = r.passed || r.pull_request_checks_passed ? "done" : r.claims ? "failed" : "skipped";
-    const links = [];
-    if (r.resumes) links.push(" · Resumes run ", resumeRunLink(r.resumes));
-    if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
-    const card = el("li", { class: "run-item", id: `run-${r.id}` },
-      el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
-        // What it was about is prose: its id only when it has no title.
-        el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
-        el("span", { class: `status ${status}`, text: verdict })),
-      el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links));
-    // What the pane's find bar (ui/pane-find.js) reads of it.
-    list.append(typeof paneFindTag === "function" ? paneFindTag(card, paneFindRunRecord(r, status)) : card);
-  }
+  for (const r of res.runs.slice(0, 20)) list.append(runCard(r));
+}
+
+/** Evidence run `r`'s card (GET /api/runs), tagged with what the pane's find bar reads of it. */
+function runCard(r) {
+  const verdict = r.pull_request_checks_passed ? "PR checks passed"
+    : r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
+  const status = r.passed || r.pull_request_checks_passed ? "done" : r.claims ? "failed" : "skipped";
+  const links = [];
+  if (r.resumes) links.push(" · Resumes run ", resumeRunLink(r.resumes));
+  if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
+  const card = el("li", { class: "run-item", id: `run-${r.id}` },
+    // Named by what it shows, its title and verdict (WCAG 2.5.3); its id is in its title.
+    el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), title: `Evidence run ${r.id}` },
+      // What it was about is prose: its id only when it has no title.
+      el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
+      " ",
+      el("span", { class: `status ${status}`, text: verdict })),
+    el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links));
+  // What the pane's find bar (ui/pane-find.js) reads of it.
+  return typeof paneFindTag === "function" ? paneFindTag(card, paneFindRunRecord(r, status)) : card;
 }
 
 // ---------- run performance ----------

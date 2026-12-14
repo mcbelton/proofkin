@@ -313,9 +313,11 @@ function pane(win, storage, { profile = "work" } = {}) {
   body.replaceChildren();
   mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
   $("#task-list").replaceChildren(...TASK_CARDS());
-  $("#runs-list").replaceChildren(
-    card("r1", "Evidence run of carol's plan", { is: ["done"], peer: ["carol"], at: [NOW] }),
-    card("r2", "Evidence run 7", { is: ["failed"], at: [NOW] }));
+  // Evidence runs and the Audit log are found by the server (ui/pane-pages.js): their cards are
+  // tests/pane_pages.test.cjs's.
+  $("#ideas-list").replaceChildren(
+    card("i1", "Idea of carol's plan", { is: ["done"], peer: ["carol"], at: [NOW] }),
+    card("i2", "Idea 7", { is: ["failed"], at: [NOW] }));
   $("#schedule-list").replaceChildren(card("s1", "nightly", { is: ["active"] }));
   // Placeholders and cards a section hides itself.
   $("#kb-list").replaceChildren(el("li", { class: "empty" }, "Nothing yet."));
@@ -364,9 +366,9 @@ async function barCases() {
   // storage and the address; the focus stays in the field.
   input().focus();
   await type("peer:carol");
-  assert.deepEqual(missing(), ["t1", "s1", "r2"]);
+  assert.deepEqual(missing(), ["i2", "t1", "s1"]);
   assert.equal($("#pane-find-sections").hidden, false);
-  assert.deepEqual(shownEntries(), ["Tasks 2 of 3", "Schedules 0 of 1", "Evidence runs 1 of 2"],
+  assert.deepEqual(shownEntries(), ["From an idea 1 of 2", "Tasks 2 of 3", "Schedules 0 of 1"],
     "a hidden section, an empty one and a card its section hides count for nothing");
   assert.equal(entry("tasks").querySelector("a").getAttribute("href"), "#tasks-h");
   assert.equal(entry("schedules").querySelector("a"), null, "a section without a match isn't linked");
@@ -379,17 +381,17 @@ async function barCases() {
   assert.equal(input().getAttribute("aria-invalid"), null);
 
   // A section's link moves the focus to its heading, focusable for it.
-  assert.equal($("#runs-h").getAttribute("tabindex"), null);
-  const go = await fire(entry("runs").querySelector("a"), "click");
+  assert.equal($("#ideas-h").getAttribute("tabindex"), null);
+  const go = await fire(entry("ideas").querySelector("a"), "click");
   assert.equal(go.defaultPrevented, true, "the address keeps the query");
-  assert.equal($("#runs-h").getAttribute("tabindex"), "-1");
-  assert.equal(document.activeElement, $("#runs-h"));
+  assert.equal($("#ideas-h").getAttribute("tabindex"), "-1");
+  assert.equal(document.activeElement, $("#ideas-h"));
 
   // Live updates keep the query: a section drawn again is found again, and the status speaks
   // only once what it says changed.
   $("#task-list").replaceChildren(...TASK_CARDS(), card("t4", "New · carol", { peer: ["carol"] }));
   find.refresh();
-  assert.deepEqual(missing(), ["t1", "s1", "r2"]);
+  assert.deepEqual(missing(), ["i2", "t1", "s1"]);
   assert.equal(entry("tasks").textContent, "Tasks 3 of 4");
   win.flush();
   assert.equal(statusText(), "4 matches in 2 sections");
@@ -401,7 +403,7 @@ async function barCases() {
   // Words, numbers and qualifiers together; a wrong value is an inline error, said once the
   // typing settles, with aria-invalid, and keeps what was typed.
   await type("plan:14 is:running since:1h");
-  assert.deepEqual(missing(), ["t1", "t2", "t4", "s1", "r1", "r2"]);
+  assert.deepEqual(missing(), ["i1", "i2", "t1", "t2", "t4", "s1"]);
   await type("plan:14 since:later");
   assert.equal($("#pane-find-error").textContent, "");
   win.flush();
@@ -409,13 +411,13 @@ async function barCases() {
     "since: needs a day (2025-01-31), a time ago (30m, 3h, 2d, 1w), today or yesterday, not “later”.");
   assert.equal(input().getAttribute("aria-invalid"), "true");
   assert.equal(input().value, "plan:14 since:later");
-  assert.deepEqual(missing(), ["t1", "t2", "t4", "s1", "r1", "r2"], "the rest of the query still finds");
+  assert.deepEqual(missing(), ["i1", "i2", "t1", "t2", "t4", "s1"], "the rest of the query still finds");
   await type("zzz");
   win.flush();
   assert.equal($("#pane-find-error").textContent, "");
   assert.equal(input().getAttribute("aria-invalid"), null);
   assert.equal(statusText(), "Nothing in this pane matches “zzz”. Escape clears the find.");
-  assert.deepEqual(shownEntries(), ["Tasks 0 of 4", "Schedules 0 of 1", "Evidence runs 0 of 2"]);
+  assert.deepEqual(shownEntries(), ["From an idea 0 of 2", "Tasks 0 of 4", "Schedules 0 of 1"]);
 
   // Escape clears it: every card back (one its section hides stays hidden), the links gone,
   // the address and storage cleared, and the toolbar's parameters kept.
@@ -449,11 +451,11 @@ async function barCases() {
   win = fakeWindow("#tasks?q=is%3Afailed");
   find = pane(win, storage);
   assert.equal(input().value, "is:failed");
-  assert.deepEqual(missing(), ["t2", "t3", "s1", "r1"]);
+  assert.deepEqual(missing(), ["i1", "t2", "t3", "s1"]);
   assert.equal(storage.map.get("proofkin-pane-find:work"), "is:failed");
   win.go("#tasks?q=nightly");
   assert.equal(input().value, "nightly");
-  assert.deepEqual(missing(), ["t1", "t2", "t3", "r1", "r2"]);
+  assert.deepEqual(missing(), ["i1", "i2", "t1", "t2", "t3"]);
   win.flush();
   assert.equal(statusText(), "1 match in 1 section");
   win.go("#settings/agent");
@@ -464,7 +466,7 @@ async function barCases() {
   win = fakeWindow("");
   find = pane(win, fakeStorage(true));
   await type("readme");
-  assert.deepEqual(missing(), ["t2", "t3", "s1", "r1", "r2"]);
+  assert.deepEqual(missing(), ["i1", "i2", "t2", "t3", "s1"]);
   assert.equal(win.location.hash, "#tasks?q=readme");
 
   // The page loads it after the toolbar it shares the address with.
@@ -518,7 +520,7 @@ async function shortcutChipsMarksFoldCases() {
   assert.equal(win.location.hash, "#tasks?q=fix+is%3Afailed");
   assert.equal(document.activeElement, input());
   assert.deepEqual(chipTexts(), ["is:failed"]);
-  assert.deepEqual(missing(), ["t2", "t3", "s1", "r1", "r2"]);
+  assert.deepEqual(missing(), ["i1", "i2", "t2", "t3", "s1"]);
 
   // The words found are marked in the cards that match, and only there; the card's text stays
   // the same, a redraw marks once, and the marks go with the find.

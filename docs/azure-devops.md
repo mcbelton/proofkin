@@ -222,12 +222,16 @@ another pull request waits for a person to link a work item.
 A step follows its pull request (see
 [pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)):
 
-- While a required policy still evaluates it, the step's card says it is **waiting for Azure
-  DevOps' branch policies to pass**, and asks again on its next poll. It doesn't report the
-  pull request ready to merge.
-- Once one rejected it, the step's card says it is **waiting for a rejected Azure DevOps
-  branch policy to pass**: a person fixes what it rejected (a failed build) or changes their
-  vote.
+- While a required policy still evaluates it, or once one rejected it, the step's card names
+  what each still needs (#2496), as it names a GitHub base branch's rules
+  ([merge rules](merge-rules.md#azure-repos-branch-policies)): *build validation `CI` is still
+  running*, *1 of 2 approving reviews still needed*, *required reviewer `Ada` to approve*,
+  *1 unresolved conversation* with a link to it, *a work item linked to the pull request*,
+  *status check `ci/lint` to succeed*, or *branch policy `X` to pass*. It asks again on its next
+  poll, and doesn't report the pull request ready to merge. A person fixes what a policy
+  rejected (a failed build), changes their vote, or resolves the conversation. A policy it
+  can't name keeps the older words: **waiting for Azure DevOps' branch policies to pass**, or
+  **waiting for a rejected Azure DevOps branch policy to pass**.
 - Of a run tracked in Azure Boards, the step links its pull request to its Task once it is open,
   and again if the link goes missing. While it can't, its card says why.
 - When Azure DevOps reports conflicts, the step merges the base in, as on GitHub. A draft is
@@ -245,9 +249,14 @@ without an open review thread, and that every required policy passed:
 - While one still evaluates it, the boss asks again, as long as it waits for checks on GitHub.
   If they don't pass in that time, it names them and leaves the pull request to its owner.
 - Once one rejected it, it names it and leaves the pull request to its owner.
-- Once they all pass, it completes the pull request at that head, with a merge commit. Azure
-  DevOps refuses when the head moved meanwhile, and the boss never bypasses a policy. Its
-  merge record, and its comment on the pull request, name the Azure DevOps account.
+- Once they all pass, it completes the pull request at that head, with the first merge type
+  the target branch's **Limit merge types** policy allows of a merge (no fast-forward), a
+  squash, a rebase and a semi-linear merge (#2496); with a merge commit without such a policy.
+  A squash commit is titled "<pull request title> (#N)" and keeps every commit's trailers once,
+  as on GitHub. When the policy allows none of them, the boss leaves the pull request to its
+  owner and says why. Azure DevOps refuses when the head moved meanwhile, and the boss never
+  bypasses a policy (it never sets `bypassPolicy`). Its merge record, and its comment on the
+  pull request, name the Azure DevOps account.
 
 The boss never completes on its own a pull request that changes `.proofkin/` (#2300; see
 [changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)). Before it
@@ -286,8 +295,9 @@ with the repository's account, once, as it opens the pull request (issue #1894).
   required: …).*
 - Review rounds act on the threads of the users its `reviewers=` names, as on GitHub, beside
   those the folder's owner names with `proofkin share pull-requests <folder> --review-from`.
-- Proofkin doesn't read reviewers' votes: a merge waits for the branch policies that require
-  reviewers ([Branch policies](#branch-policies)).
+- Proofkin doesn't vote: a merge waits for the branch policies that require reviewers
+  ([Branch policies](#branch-policies)), and the step's card names the approvals they still
+  need.
 - When the step's folder's repository is on GitHub, the plan check warns that Azure DevOps users
   aren't asked there (*reviewers= names the Azure DevOps user ada@example.com, but shop's
   repository is on GitHub: only GitHub logins are asked to review its pull requests*), and the
@@ -879,7 +889,7 @@ follows the pull request, does it in one of two ways, by the repository's host:
   the link went missing, saying so on the step's card (*pull request #7: linked it to Azure
   Boards work item 413 again: the link was missing*). A branch policy that checks for linked
   work items, **Check for linked work items**, then passes, rather than the step waiting for a
-  rejected Azure DevOps branch policy.
+  work item linked to the pull request.
 - **On GitHub**, it opens the pull request with a line in its description that names the work
   item in the `AB#N` syntax of the
   [Azure Boards app for GitHub](https://learn.microsoft.com/azure/devops/boards/github/):

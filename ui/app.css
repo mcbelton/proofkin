@@ -1873,7 +1873,15 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 }
 .pane-find-chip button:hover { color: var(--text); background: var(--surface-3); }
 mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radius: 2px; box-shadow: 0 0 0 1px var(--warn); }
-.pane-find-folded > :not(.panel-head):not(.pane-find-keep) { display: none !important; }
+.pane-find-folded > :not(.panel-head):not(.pane-find-keep):not(summary) { display: none !important; }
+#monitor-list:empty { display: none; }
+/* Evidence runs and the Audit log (ui/pane-pages.js, #2499): their own errors inline, and Load
+   older under the list. */
+.pane-pages-error:empty { display: none; }
+.pane-pages-error { margin: 0 0 8px; }
+.pane-pages-more { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0 0; }
+.pane-pages-more[hidden] { display: none; }
+.pane-pages-more .form-error { flex-basis: 100%; margin: 0; }
 .task-reveal { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 13px; }
 .task-reveal[hidden] { display: none; }
 @media (forced-colors: active) {

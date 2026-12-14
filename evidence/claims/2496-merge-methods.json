@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-METHOD-2496",
+      "area": "pull-requests",
+      "claim": "The boss merges a plan's pull request with a method the repository's merge settings and the base branch's rulesets allow: the repository's default when allowed, else the first allowed of a merge commit, a squash and a rebase, and never a merge commit when the rules require a linear history. Its merge stays pinned to the ready head. A squash commit is titled with the pull request's title and number, lists the commits' subjects, and keeps every commit's trailers once as its last paragraph.",
+      "tests": [
+        "lib::pulls::merge_rules::the_merge_method_is_the_default_the_rules_allow_else_the_first_they_allow",
+        "lib::pulls::merge_rules::a_squash_keeps_every_commits_trailers_once_as_its_last_paragraph",
+        "pull_reviews::a_squash_only_repository_merges_with_squash_and_keeps_the_trailers"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-2496",
+      "area": "pull-requests",
+      "claim": "When the base branch's rules require GitHub's merge queue, the boss adds the pull request to the queue at its ready head instead of merging it, the step's card says it is in GitHub's merge queue, and the boss follows it until the queue merges it, recording that merge once.",
+      "tests": [
+        "pull_reviews::a_merge_queue_ruleset_queues_the_pull_request_then_records_its_merge_once"
+      ]
+    },
+    {
+      "id": "PR-MERGE-NO-BYPASS-2496",
+      "area": "pull-requests",
+      "claim": "The boss never bypasses the base branch's rules: it never merges with --admin, and while the rules still require an approval, resolved conversations or a passing required check, it doesn't merge, even when GitHub calls the pull request clean for its account. It merges once they are met.",
+      "tests": [
+        "pull_reviews::a_boss_that_could_bypass_the_rules_still_waits_for_them"
+      ]
+    }
+  ]
+}

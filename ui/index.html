@@ -29,6 +29,8 @@
   <script src="/task-ask-again.js?v={{version}}" defer></script>
   <script src="/pane-filter.js?v={{version}}" defer></script>
   <script src="/pane-find.js?v={{version}}" defer></script>
+  <script src="/pane-pages.js?v={{version}}" defer></script>
+  <script src="/pane-sections.js?v={{version}}" defer></script>
   <script src="/task-groups.js?v={{version}}" defer></script>
   <script src="/plan-family.js?v={{version}}" defer></script>
   <script src="/plan-priority.js?v={{version}}" defer></script>
@@ -648,6 +650,7 @@
           <span class="count" id="approvals-count"></span>
         </div>
         <p class="muted small">Your answer is signed with this agent's key and becomes evidence in the requester's run.</p>
+        <div class="task-filter-host" id="approvals-filter-host" hidden></div>
         <ol class="task-list" id="approvals-list"></ol>
       </section>
       <section id="develop-after" class="develop-after-panel" aria-labelledby="develop-after-h" hidden>
@@ -656,6 +659,7 @@
           <span class="count" id="develop-after-count"></span>
         </div>
         <p class="muted small">Plans a lead session kept to run once an issue closes as completed or a pull request merges. If the issue closes as not planned or the pull request closes unmerged, the plan doesn't start and the lead hears so.</p>
+        <div class="task-filter-host" id="develop-after-filter-host" hidden></div>
         <ol class="task-list" id="develop-after-list"></ol>
       </section>
       <section id="inbox-panel" class="inbox-panel" aria-labelledby="inbox-h" hidden>
@@ -667,6 +671,7 @@
         <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
         <p class="form-error" id="inbox-error" role="alert"></p>
         <p class="muted small" id="inbox-empty" hidden>Nothing asked of you yet. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.</p>
+        <div class="task-filter-host" id="inbox-filter-host" hidden></div>
         <ol class="task-list" id="inbox-list"></ol>
         <details class="inbox-ignored" id="inbox-ignored" hidden>
           <summary id="inbox-ignored-summary">Ignored</summary>
@@ -687,6 +692,7 @@
           </span>
         </div>
         <p class="muted small">A guided flow from your idea to a spec and a runnable prototype, an architecture and design, then readiness and the implementation. Each stage runs as plans and waits for your approval before the next.</p>
+        <div class="task-filter-host" id="ideas-filter-host" hidden></div>
         <ol class="task-list" id="ideas-list"></ol>
       </section>
       <section aria-labelledby="tasks-h">
@@ -724,6 +730,9 @@
           </span>
         </div>
         <div id="health"></div>
+        <div class="task-filter-host" id="health-filter-host" hidden></div>
+        <ul class="monitor-list" id="monitor-list"></ul>
+        <div id="health-more"></div>
       </section>
       <section class="runs-panel" aria-labelledby="kb-h">
         <div class="card-head panel-head">
@@ -741,10 +750,12 @@
           <p class="form-error" id="kb-received-error" role="alert"></p>
           <ul class="kb-received-list" id="kb-received-list"></ul>
         </section>
+        <div class="task-filter-host" id="knowledge-filter-host" hidden></div>
         <ul class="kb-list" id="kb-list"></ul>
-        <details class="skills-box">
+        <details class="skills-box" id="skills-box">
           <summary id="skills-summary">Skills</summary>
           <p class="muted small">Instructions agents follow in plan steps (<span class="mono">skill=name</span>). Add your own or import them in <a href="#settings/tools">Plugins &amp; tools</a>.</p>
+          <div class="task-filter-host" id="skills-filter-host" hidden></div>
           <ul class="kb-list" id="skill-list"></ul>
         </details>
       </section>
@@ -754,6 +765,7 @@
           <span class="count" id="schedules-count"></span>
         </div>
         <p class="muted small">Plans this agent runs on its own at set times, while it runs. Each run is an evidence run; a run never overlaps the previous one. How plans resume after failures and who answers their sign-offs: <a href="#settings/agent">plan settings</a>.</p>
+        <div class="task-filter-host" id="schedules-filter-host" hidden></div>
         <ol class="task-list" id="schedule-list"></ol>
       </section>
       <section class="runs-panel" aria-labelledby="runs-h">
@@ -765,7 +777,14 @@
           </span>
         </div>
         <p class="muted small">Every plan run is saved with a verdict per claim, and so is every task that asked for checks or committed work. A claim is proven only by checks the peers' runtimes ran (or a sign-off), signed with their keys.</p>
+        <div class="task-filter-host" id="runs-filter-host" hidden></div>
+        <p class="form-error pane-pages-error pane-find-keep" id="runs-error" role="alert"></p>
         <ol class="task-list" id="runs-list"></ol>
+        <div class="pane-pages-more" id="runs-more" hidden>
+          <button type="button" class="btn small" id="runs-older">Load older</button>
+          <p class="form-error pane-pages-error" id="runs-older-error" role="alert"></p>
+        </div>
+        <p class="visually-hidden" id="runs-older-status" role="status"></p>
       </section>
       <section id="audit-panel" class="audit-panel" aria-labelledby="audit-h" hidden>
         <div class="card-head panel-head">
@@ -773,7 +792,14 @@
           <span class="count" id="audit-count"></span>
         </div>
         <p class="muted small">Peer tasks, delegated sign-offs, automatic merges and the knowledge your plan steps shared. The log keeps fingerprints of prompts and knowledge, not their text.</p>
+        <div class="task-filter-host" id="audit-filter-host" hidden></div>
+        <p class="form-error pane-pages-error pane-find-keep" id="audit-error" role="alert"></p>
         <ol class="task-list" id="audit-list"></ol>
+        <div class="pane-pages-more" id="audit-more" hidden>
+          <button type="button" class="btn small" id="audit-older">Load older</button>
+          <p class="form-error pane-pages-error" id="audit-older-error" role="alert"></p>
+        </div>
+        <p class="visually-hidden" id="audit-older-status" role="status"></p>
       </section>
     </section>
   </div>
@@ -1192,6 +1218,9 @@
             <h4 class="merge-holds-h" id="plan-merge-holds-h" tabindex="-1">Held pull requests</h4>
             <ul class="merge-holds" id="plan-merge-holds" aria-labelledby="plan-merge-holds-h"></ul>
             <p class="form-error" id="plan-merge-holds-error" role="alert"></p>
+            <h4 class="merge-holds-h" id="plan-merge-rules-h">Waiting for the base branch's rules</h4>
+            <p class="muted small" id="plan-merge-rules-hint">Your plans' pull requests whose merge waits for their base branch's rules, approvals or GitHub's merge queue, and how the boss merges each. The boss never bypasses the rules: to merge one anyway, bypass them on GitHub or Azure DevOps yourself.</p>
+            <ul class="merge-holds" id="plan-merge-rules" aria-labelledby="plan-merge-rules-h" aria-describedby="plan-merge-rules-hint"></ul>
             <h4 class="merge-holds-h" id="lessons-pulls-h" tabindex="-1">Lessons pull requests</h4>
             <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. Who merges it is set in its repository's Lessons, on the GitHub card.</p>
             <ul class="merge-holds" id="lessons-pulls" aria-labelledby="lessons-pulls-h" aria-describedby="lessons-pulls-hint"></ul>

@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-RULES-READ-2496",
+      "area": "pull-requests",
+      "claim": "A pull request step reads its base branch's effective merge rules: the rules of its rulesets (GitHub's rules/branches answer, which includes the organization's), its classic branch protection, and the repository's merge settings. Required conversation resolution, required checks with their source, signed commits, linear history, required deployments, a merge queue and the rulesets' allowed merge methods are read with the approval policy, through the same reading that doctor's and Connect's report of the rules uses; a branch without protection isn't an error, what can't be read is noted, and a later reading that couldn't read a part the last one could doesn't replace it.",
+      "tests": [
+        "lib::pulls::merge_rules::rulesets_and_protection_read_into_the_effective_merge_rules",
+        "lib::pulls::merge_rules::a_reading_github_answered_only_in_part_keeps_the_last_full_one",
+        "lib::repo_fit::github_rulesets_and_branch_protection_read_into_merge_rules_and_required_checks"
+      ]
+    },
+    {
+      "id": "PR-MERGE-RULES-NAMED-2496",
+      "area": "pull-requests",
+      "claim": "When the base branch requires conversations resolved and GitHub blocks the merge, the step's progress and its card name the unresolved conversations with links to them, rather than GitHub's required reviews or checks. A required check is named by how it stands on the head: still running, failed, or never started, with the workflow it comes from and the label that starts it when a pull request's label does.",
+      "tests": [
+        "lib::pulls::merge_rules::unresolved_conversations_are_named_with_links_and_declined_ones_wait_for_their_authors",
+        "lib::pulls::merge_rules::required_checks_are_named_by_how_they_stand_and_how_one_that_never_started_starts",
+        "pull_reviews::required_conversations_are_named_with_links_and_the_round_resolves_only_its_fixed_one"
+      ]
+    },
+    {
+      "id": "PR-MERGE-RULES-CONVERSATIONS-2496",
+      "area": "pull-requests",
+      "claim": "A pull request step's review round resolves only the review threads it fixed, never one it didn't address. A thread it declines gets its reply and stays open, and the merge then waits for that thread's author: the step says \"<name> to resolve N conversations\" until they resolve it.",
+      "tests": [
+        "pull_reviews::required_conversations_are_named_with_links_and_the_round_resolves_only_its_fixed_one",
+        "pull_reviews::a_declined_thread_leaves_the_merge_waiting_for_its_author_to_resolve_it"
+      ]
+    }
+  ]
+}

@@ -48,6 +48,15 @@ pub(crate) struct Call {
 /// (`uses: ./<path>`): each one by the name GitHub gives their check runs before ` / ` (the
 /// job's `name:`, else its ID), with the path of the workflow it calls.
 pub(super) fn calls_in(text: &str) -> Vec<(String, String)> {
+    workflow_jobs(text)
+        .into_iter()
+        .filter_map(|(job, uses)| Some((job, uses?.strip_prefix("./")?.to_owned())))
+        .collect()
+}
+
+/// The jobs of workflow `text`, each by the name GitHub gives its check runs (the job's
+/// `name:`, else its ID), with what it `uses:`, if anything.
+pub(super) fn workflow_jobs(text: &str) -> Vec<(String, Option<String>)> {
     let lines = yaml_lines(text);
     let Some(start) = lines.iter().position(|(indent, line)| {
         *indent == 0 && yaml_key(line).is_some_and(|(key, _)| key == "jobs")
@@ -71,10 +80,11 @@ pub(super) fn calls_in(text: &str) -> Vec<(String, String)> {
                 .find_map(|(_, line)| yaml_key(line).filter(|(key, _)| *key == name))
                 .map(|(_, value)| yaml_unquote(value))
         };
-        if let Some(called) = field("uses").and_then(|uses| uses.strip_prefix("./")) {
-            let name = field("name").filter(|name| !name.is_empty());
-            found.push((name.unwrap_or(id).to_owned(), called.to_owned()));
-        }
+        let name = field("name").filter(|name| !name.is_empty());
+        found.push((
+            name.unwrap_or(id).to_owned(),
+            field("uses").map(str::to_owned),
+        ));
     }
     found
 }

@@ -321,6 +321,12 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   A section with many kinds of chips gives them in labelled groups (`spec.groups`), the
   rarer ones under a **More filters** disclosure that says how many are on; a group whose
   chips are values its items have (peers, repositories) finds them each time it draws.
+  A section that only sorts says so: its toolbar is named "Sort …", not "Filter and sort …".
+  A section that may hold only a few items draws its toolbar into a hidden host and shows it
+  only while `paneFilterWanted()` says so (more than five items, or filters or a sort that
+  aren't the defaults) or while it has the focus, so a short list shows only the find bar
+  (`paneSectionShow()` in `ui/pane-sections.js`). When the filters hide every item, the list
+  says so in a placeholder, not an empty list.
 - **Groups in a list** (`taskGroupsDraw()` in `ui/task-groups.js`): a list grouped by status,
   as Tasks is, gives each group a heading whose button (`aria-expanded`, `aria-controls`)
   collapses it and shows its count, "N of M" while filters or the find hide some. What is
@@ -336,6 +342,15 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   is found again each time it draws its list. Under the field, a link per section with its
   count ("Tasks 3 of 41") moves focus to the section's heading; a polite status line says the
   total. The query is kept like the section filters, as `q` in the same address.
+- **Lists the server pages** (`panePages()` in `ui/pane-pages.js`): a section that can hold
+  more than the page loads, as Evidence runs and the Audit log do, asks the server for what its
+  toolbar (`server: true`) and the find ask, rather than hiding cards, and holds the newest
+  page. Its count says how many it holds of how many match ("20 of 57"). A **Load older**
+  button under the list adds the page before: disabled and saying "Loading…" while it loads,
+  its error in a `.form-error` (`role="alert"`) under it with the list kept, what it loaded
+  said in a polite status line. The focus stays on the button, or moves to the first card
+  added once nothing older is left. A live update asks again for as many as the list holds,
+  and an answer to an older request is dropped.
 - **Toasts:** confirmation of something that happened ("Imported plugin x"). They
   never carry the only copy of an error that belongs to a form, and never cover the
   composer: they show at the bottom left on wide screens and at the top on phones.

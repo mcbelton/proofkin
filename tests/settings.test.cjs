@@ -63,7 +63,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main", "cancel-plan", "lessons"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -1592,6 +1592,93 @@ async function heldCases() {
   assert.equal(rows().length, 1);
 }
 
+// ---------- the base branch's rules in the Merging card (#2496) ----------
+async function rulesCases() {
+  sandbox.renderTasks = () => sandbox.renderMergeCard();
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  const list = $("#plan-merge-rules");
+  assert.ok($('[data-setting="merge"]').contains(list), "the list is on the Merging card");
+  assert.equal(list.getAttribute("aria-labelledby"), "plan-merge-rules-h");
+  assert.equal(words($("#plan-merge-rules-h")), "Waiting for the base branch's rules");
+  assert.equal(list.getAttribute("aria-describedby"), "plan-merge-rules-hint");
+  assert.match(words($("#plan-merge-rules-hint")), /The boss never bypasses the rules: to merge one anyway, bypass them on GitHub or Azure DevOps yourself\.$/);
+  assert.equal($('[data-setting="merge"]').querySelectorAll("button").filter((b) => /bypass/i.test(words(b))).length, 0,
+    "no bypass button: the boss never bypasses");
+
+  // None waiting.
+  sandbox.state.tasks = [pullStep({ id: 1, plan: 3, step: "ship", pull: 1190 })];
+  sandbox.renderTasks();
+  assert.equal(words(list), "None waiting.");
+
+  // Each waiting step: its pull request, plan and step, the rules it doesn't meet (conversations
+  // linked), the approvals and code owners still needed, GitHub's merge queue, and the method.
+  const at = Date.UTC(2026, 11, 6, 8, 58, 7);
+  const conversation = (path) => ({ url: `https://github.com/ada/app/pull/1190#${path}`, label: path });
+  sandbox.state.tasks = [
+    pullStep({ id: 1, plan: 3, step: "ship", pull: 1190, ready: false }),
+    pullStep({ id: 2, plan: 4, step: "docs", pull: 1191, ready: false }),
+    pullStep({ id: 3, plan: 5, step: "api", pull: 1192 }),
+    pullStep({ id: 4, plan: 6, step: "azure", ready: false }),
+    pullStep({ id: 5, plan: 7, step: "old", pull: 1180, status: "done", finished_ms: 9 }),
+    pullStep({ id: 6, plan: 8, step: "theirs", pull: 1170, for_peer: "alice" }),
+  ];
+  const [ship, docs, api, azure, old, theirs] = sandbox.state.tasks;
+  Object.assign(ship.progress, {
+    merge_rules: [
+      { text: "2 unresolved conversations", links: [conversation("README.md:1"), conversation("src/lib.rs:4")] },
+      { text: "writer to resolve 1 conversation", links: [conversation("src/a.rs:9")] },
+      { text: "required check `test-windows` hasn't started: `.github/workflows/windows.yml` runs it when the pull request has the `windows` label (add it to the folder's `pr_labels:`)" },
+      { text: "needs signed commits" },
+    ],
+    merge_method: "squash",
+  });
+  docs.progress.approvals = {
+    required: 2, approved: ["carol"], decision: "REVIEW_REQUIRED", ready: false,
+    paths: [{ pattern: "src/", owners: ["alice", "acme/web"] }],
+  };
+  Object.assign(api.progress, {
+    merge_queue: "in GitHub's merge queue", merge_queue_since_ms: at, merge_method: "GitHub's merge queue",
+    approvals: { required: 1, approved: ["carol"], ready: true },
+  });
+  azure.progress.merge_rules = [{ text: "build validation `CI` is still running" }];
+  azure.progress.merge_method = "semi-linear merge";
+  for (const t of [old, theirs]) t.progress.merge_rules = [{ text: "needs signed commits" }];
+  sandbox.renderTasks();
+  const rows = () => list.querySelectorAll("li.merge-hold");
+  assert.deepEqual(rows().map(words), [
+    "#1190 · plan 3, step ship Merge rules: 2 unresolved conversations ( README.md:1 , src/lib.rs:4 ) · " +
+      "writer to resolve 1 conversation ( src/a.rs:9 ) · required check `test-windows` hasn't started: " +
+      "`.github/workflows/windows.yml` runs it when the pull request has the `windows` label (add it to " +
+      "the folder's `pr_labels:`) · needs signed commits Merge method: squash",
+    "#1191 · plan 4, step docs Approvals: 1 of 2 · src/: needs @alice or @acme/web",
+    `#1192 · plan 5, step api in GitHub's merge queue since ${iso(at)} Merge method: GitHub's merge queue`,
+    "Task #4's pull request · plan 6, step azure Merge rules: build validation `CI` is still running Merge method: semi-linear merge",
+  ]);
+  const links = rows()[0].querySelectorAll(".merge-rules a");
+  assert.deepEqual(links.map((a) => a.getAttribute("href")), [
+    "https://github.com/ada/app/pull/1190#README.md:1",
+    "https://github.com/ada/app/pull/1190#src/lib.rs:4",
+    "https://github.com/ada/app/pull/1190#src/a.rs:9",
+  ]);
+  assert.equal(links[0].getAttribute("target"), "_blank");
+  assert.equal(links[0].getAttribute("aria-label"), "README.md:1 on github.com (opens a new tab)");
+
+  // An Azure Repos conversation's link names its host, not GitHub.
+  azure.progress.merge_rules = [{ text: "1 unresolved conversation", links: [
+    { url: "https://dev.azure.com/acme/app/_git/app/pullrequest/7?discussionId=3", label: "README.md:1" }] }];
+  sandbox.renderTasks();
+  assert.equal(rows()[3].querySelector(".merge-rules a").getAttribute("aria-label"),
+    "README.md:1 on dev.azure.com (opens a new tab)");
+
+  // Once its rules are met, its row goes.
+  ship.progress.merge_rules = [];
+  docs.progress.approvals.ready = true;
+  sandbox.renderTasks();
+  assert.deepEqual(rows().map((r) => words(r.querySelector("p"))), ["#1192 · plan 5, step api", "Task #4's pull request · plan 6, step azure"]);
+}
+
 // ---------- delegated knowledge approvals ----------
 async function knowledgeCases() {
   S.initSettings(win);
@@ -1895,7 +1982,7 @@ async function lessonsCases() {
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
-  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
+  held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
   lessons: lessonsCases,
 };
 cases[part]().then(

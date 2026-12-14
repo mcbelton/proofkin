@@ -824,6 +824,15 @@ impl Inner {
         let mut approvals_sent: Option<crate::pulls::approvals::Approvals> = None;
         // The review threads its card last listed for a person (#1213).
         let mut held_sent: Vec<crate::protocol::HeldReview> = Vec::new();
+        // The base branch's merge rules (#2496): read once the pull request is open, and again
+        // while GitHub says its merge is blocked; what of them couldn't be read, as last
+        // logged; and the unmet ones its card was last sent.
+        let mut base_rules: Option<crate::pulls::merge_rules::MergeRules> = None;
+        let mut rules_read = false;
+        let mut rules_unreadable: Vec<String> = Vec::new();
+        let mut rules_sent: Vec<crate::protocol::MergeRule> = Vec::new();
+        // The merge method its card was last sent.
+        let mut method_sent: Option<Box<str>> = None;
         let plan_reviewers: Vec<String> = crate::pulls::reviewers_to_ask(ask)
             .0
             .iter()
@@ -1525,16 +1534,90 @@ impl Inner {
                 last_wait.clear();
             }
 
-            match snapshot.as_ref().map(|snapshot| snapshot.unresolved) {
-                Some(0) => (),
-                Some(1) => waiting.push(("1 unresolved review thread".to_owned(), Waiting::Person)),
-                Some(n) => {
-                    waiting.push((format!("{n} unresolved review threads"), Waiting::Person))
+            if let Some(base) = now.base.as_deref()
+                && (!rules_read
+                    || matches!(
+                        now.merge_state.as_deref(),
+                        Some(
+                            "BLOCKED"
+                                | crate::azure_repos::POLICIES_PENDING
+                                | crate::azure_repos::POLICY_REJECTED
+                        )
+                    ))
+            {
+                match pulls.merge_rules(&share.name, base).await {
+                    Ok(read) => {
+                        rules_read = true;
+                        let unreadable = read
+                            .as_ref()
+                            .map(crate::pulls::merge_rules::MergeRules::unreadable)
+                            .unwrap_or_default();
+                        if !unreadable.is_empty() && unreadable != rules_unreadable {
+                            eprintln!(
+                                "{}",
+                                crate::redact::redact(&format!(
+                                    "pull request #{}: couldn't read the base branch's merge \
+                                     rules: {}",
+                                    opened.number,
+                                    unreadable.join("; ")
+                                ))
+                                .0
+                            );
+                        }
+                        rules_unreadable = unreadable;
+                        base_rules = read;
+                    }
+                    // The last reading stays until GitHub answers again.
+                    Err(error) => eprintln!(
+                        "{}",
+                        crate::redact::redact(&format!(
+                            "pull request #{}: couldn't read the base branch's merge rules: \
+                             {error:#}",
+                            opened.number
+                        ))
+                        .0
+                    ),
                 }
-                None => waiting.push((
-                    "GitHub to confirm which review threads are unresolved".to_owned(),
-                    Waiting::Github,
-                )),
+            }
+            // The unmet rules the step names (#2496), for its card.
+            let mut rule_items: Vec<crate::protocol::MergeRule> = Vec::new();
+            // How the boss merges it under the rules, when the boss merges it.
+            let method: Option<Box<str>> = merger
+                .and(base_rules.as_ref())
+                .map(|rules| rules.method_words().into());
+            // Whether it names the pull request's open review threads, which stand for Azure
+            // DevOps' comment requirements policy.
+            let mut threads_named = false;
+            let conversations = base_rules
+                .as_ref()
+                .filter(|rules| rules.conversations())
+                .zip(snapshot.as_ref());
+            if let Some((rules, reviews)) = conversations {
+                // The base branch requires every conversation resolved, whoever started it.
+                let unmet = rules.conversations_unmet(&reviews.open);
+                threads_named = !unmet.is_empty();
+                waiting.extend(
+                    unmet
+                        .iter()
+                        .map(|rule| (rule.text.clone(), Waiting::Person)),
+                );
+                rule_items.extend(unmet);
+            } else {
+                match snapshot.as_ref().map(|snapshot| snapshot.unresolved) {
+                    Some(0) => (),
+                    Some(1) => {
+                        threads_named = true;
+                        waiting.push(("1 unresolved review thread".to_owned(), Waiting::Person))
+                    }
+                    Some(n) => {
+                        threads_named = true;
+                        waiting.push((format!("{n} unresolved review threads"), Waiting::Person))
+                    }
+                    None => waiting.push((
+                        "GitHub to confirm which review threads are unresolved".to_owned(),
+                        Waiting::Github,
+                    )),
+                }
             }
             if let Some(why) = copilot_wait {
                 waiting.push((why, Waiting::Github));
@@ -1578,6 +1661,64 @@ impl Inner {
                 waiting.extend(missing.into_iter().map(|why| (why, Waiting::Person)));
             }
             let mut merge_wait = now.merge_wait();
+            // Blocked only by the merge queue the base branch's rules require (#2496).
+            let mut queue_only = false;
+            // GitHub says only that the merge is blocked: the base branch's rules say by what
+            // (#2496), and the wait names them instead.
+            if merge_wait.as_deref() == Some(crate::pulls::BLOCKED_WAIT)
+                && let Some(rules) = &base_rules
+            {
+                let checks = rules.checks_unmet(now.head_checks.as_deref());
+                waiting.extend(
+                    checks
+                        .iter()
+                        .map(|rule| (rule.text.clone(), Waiting::Github)),
+                );
+                rule_items.extend(checks);
+                let approvals_named = approvals
+                    .as_ref()
+                    .is_some_and(|approvals| !approvals.missing().is_empty());
+                // A merge queue blocks a direct merge: the boss adds the pull request to the
+                // queue, which merges it, so nothing else blocked it.
+                let queues = rules.rules.merge_queue;
+                if rule_items.is_empty() && !approvals_named && queues {
+                    merge_wait = None;
+                    queue_only = true;
+                } else if rule_items.is_empty() && !approvals_named {
+                    let others = rules.others();
+                    waiting.extend(
+                        others
+                            .iter()
+                            .map(|rule| (rule.text.clone(), Waiting::Person)),
+                    );
+                    rule_items.extend(others);
+                }
+                if !rule_items.is_empty() || approvals_named {
+                    merge_wait = None;
+                }
+            }
+            // Azure DevOps says only that a blocking branch policy holds the merge: the wait
+            // names what each still needs instead (#2496), the review threads named above
+            // standing for its comment requirements.
+            if matches!(
+                merge_wait.as_deref(),
+                Some(crate::pulls::POLICIES_PENDING_WAIT | crate::pulls::POLICY_REJECTED_WAIT)
+            ) && !now.policies_unmet.is_empty()
+            {
+                for unmet in &now.policies_unmet {
+                    if unmet.comments && threads_named {
+                        continue;
+                    }
+                    let kind = if unmet.person {
+                        Waiting::Person
+                    } else {
+                        Waiting::Github
+                    };
+                    waiting.push((unmet.rule.text.clone(), kind));
+                    rule_items.push(unmet.rule.clone());
+                }
+                merge_wait = None;
+            }
             // A cancelled check run that no other run of its job replaced: the step re-runs its
             // job once, and again on a person's Retry, and what it says of the check is what
             // the merge waits for (#1717).
@@ -1748,10 +1889,13 @@ impl Inner {
                                 current.can_mark_ready()
                             } else {
                                 let wait = current.merge_wait();
-                                // Never ready while GitHub shows its own status failing.
+                                // Never ready while GitHub shows its own status failing. A
+                                // merge queue alone blocking it doesn't keep it from ready.
                                 (wait.is_none()
                                     || without_ci.is_some()
-                                        && wait.as_deref() == Some(crate::pulls::CHECKS_TO_START))
+                                        && wait.as_deref() == Some(crate::pulls::CHECKS_TO_START)
+                                    || queue_only
+                                        && wait.as_deref() == Some(crate::pulls::BLOCKED_WAIT))
                                     && current.own_status_passed()
                             }
                     })
@@ -1871,6 +2015,8 @@ impl Inner {
                     || approvals != approvals_sent
                     || held != held_sent
                     || address != address_sent
+                    || rule_items != rules_sent
+                    || method != method_sent
                 {
                     let mut progress = pull_request_wait(opened, &note, kind);
                     progress.retry = can_retry || cancelled_retry;
@@ -1881,6 +2027,10 @@ impl Inner {
                     approvals_sent.clone_from(&approvals);
                     progress.held_reviews.clone_from(&held);
                     held_sent = held;
+                    progress.merge_rules.clone_from(&rule_items);
+                    rules_sent = rule_items;
+                    progress.merge_method.clone_from(&method);
+                    method_sent = method;
                     if kind == Waiting::Person
                         && !ask.comments_off
                         && let Some(reviews) = &snapshot
@@ -1934,9 +2084,14 @@ impl Inner {
                 Some(why) => format!("{note}; {why}"),
                 None => note,
             };
-            if last_wait != note || ready_head != tip.commit || approvals != approvals_sent {
+            if last_wait != note
+                || ready_head != tip.commit
+                || approvals != approvals_sent
+                || method != method_sent
+            {
                 ready_head.clone_from(&tip.commit);
                 approvals_sent.clone_from(&approvals);
+                method_sent.clone_from(&method);
                 self.send_progress(
                     id,
                     task_id,
@@ -1948,6 +2103,7 @@ impl Inner {
                             without_ci: without_ci.cloned().map(Box::new),
                         }),
                         approvals: approvals.clone().map(Box::new),
+                        merge_method: method,
                         ..pull_request_wait(opened, &note, Waiting::Merge)
                     },
                 );

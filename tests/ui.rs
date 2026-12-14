@@ -4289,6 +4289,235 @@ async fn the_page_and_its_assets_match_the_agents_version() {
     agent.shutdown().await;
 }
 
+/// #2499: `GET /api/runs` searches the saved runs by words, verdict, plan and start time, and
+/// pages back through every one of them past a `next` cursor with the `total` it keeps; a
+/// value it can't read is refused in words, and asked for none it answers every run.
+#[tokio::test]
+async fn the_runs_api_searches_filters_and_pages_back_through_every_run() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    let base = 1_700_000_000u64;
+    for i in 0..25u64 {
+        let text = if i % 2 == 0 {
+            format!("a @x Fix login {i}")
+        } else {
+            format!("a @x Docs {i}")
+        };
+        let plan = proofkin::plan::Plan::parse(&text).unwrap();
+        let mut run = proofkin::runs::RunRecord::new(
+            "solo",
+            "id",
+            &text,
+            &plan,
+            &Default::default(),
+            base + i,
+        );
+        run.id = format!("run-{i:02}");
+        run.plan = Some(i % 3);
+        run.save(&profile.runs_dir()).unwrap();
+    }
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let get = |query: String| {
+        let (host, token) = (host.clone(), token.clone());
+        async move {
+            let path = format!("/api/runs{query}");
+            let answer = request(port, "GET", &path, &host, Some(&token), None).await;
+            (answer.status, answer.json())
+        }
+    };
+    let ids = |body: &Value| -> Vec<String> {
+        body["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["id"].as_str().unwrap()[4..].to_owned())
+            .collect()
+    };
+    let numbers = |range: std::ops::RangeInclusive<u64>| -> Vec<String> {
+        range.rev().map(|i| format!("{i:02}")).collect()
+    };
+
+    // As before: every run, newest first.
+    let (status, all) = get(String::new()).await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(ids(&all), numbers(0..=24));
+    assert_eq!(
+        (all["total"].clone(), all["next"].clone()),
+        (json!(25), Value::Null)
+    );
+    for kept in ["resuming", "run_links", "auto_resumes"] {
+        assert!(all.get(kept).is_some(), "{kept}: {all}");
+    }
+
+    // Pages of 10 back to the oldest, the total on each.
+    let (_, first) = get("?limit=10".into()).await;
+    assert_eq!(ids(&first), numbers(15..=24));
+    assert_eq!(
+        (first["total"].clone(), first["next"].clone()),
+        (json!(25), json!("run-15"))
+    );
+    let (_, second) = get("?limit=10&before=run-15".into()).await;
+    assert_eq!(ids(&second), numbers(5..=14));
+    assert_eq!(second["next"], "run-05");
+    let (_, last) = get("?limit=10&before=run-05".into()).await;
+    assert_eq!(ids(&last), numbers(0..=4));
+    assert_eq!(
+        (last["total"].clone(), last["next"].clone()),
+        (json!(25), Value::Null)
+    );
+    // A search alone pages by 20.
+    let (_, verdict) = get("?verdict=none".into()).await;
+    assert_eq!(ids(&verdict), numbers(5..=24));
+    assert_eq!(
+        (verdict["total"].clone(), verdict["next"].clone()),
+        (json!(25), json!("run-05"))
+    );
+
+    // Each filter.
+    let (_, login) = get("?q=LOGIN&limit=200".into()).await;
+    assert_eq!(login["total"], 13);
+    assert!(
+        ids(&login)
+            .iter()
+            .all(|i| i.parse::<u64>().unwrap() % 2 == 0),
+        "{login}"
+    );
+    let (_, passed) = get("?verdict=pass,pr".into()).await;
+    assert_eq!(
+        (passed["total"].clone(), ids(&passed)),
+        (json!(0), Vec::<String>::new())
+    );
+    let (_, plan) = get("?plan=2".into()).await;
+    assert_eq!(ids(&plan), ["23", "20", "17", "14", "11", "08", "05", "02"]);
+    let since = (base + 20) * 1000;
+    let until = (base + 23) * 1000;
+    let (_, time) = get(format!("?since={since}&until={until}")).await;
+    assert_eq!(ids(&time), ["22", "21", "20"]);
+    let (_, together) = get(format!("?q=docs&plan=0&since={since}")).await;
+    assert_eq!(ids(&together), ["21"]);
+
+    for (query, error) in [
+        (
+            "?verdict=passed",
+            "verdict is one of pass, fail, none, pr, not \"passed\"",
+        ),
+        ("?plan=twelve", "plan is a plan's ID"),
+        ("?limit=0", "limit is a whole number from 1 to 200"),
+        ("?since=someday", "since: "),
+    ] {
+        let (status, body) = get(query.into()).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        let said = body["error"].as_str().unwrap();
+        assert!(said.starts_with(error), "{query}: {said}");
+    }
+    agent.shutdown().await;
+}
+
+/// #2499: `GET /api/audit` searches the log by words, kind, who, where from and time, and pages
+/// back through every entry from the log's end past a `next` cursor, 50 at a time by default;
+/// a value it can't read is refused in words.
+#[tokio::test]
+async fn the_audit_api_searches_filters_and_pages_back_through_every_entry() {
+    use proofkin::audit::{AuditLog, MergeHoldEvent, MergeHoldFrom, MergeHoldRecord};
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    let log = AuditLog::new(profile.audit_path());
+    for i in 0..120u64 {
+        log.record_merge_hold(&MergeHoldRecord {
+            ts_ms: 1_000 + i,
+            merge_hold: MergeHoldEvent::Hold,
+            by: "you".into(),
+            from: Some(if i % 2 == 0 {
+                MergeHoldFrom::WebUi
+            } else {
+                MergeHoldFrom::CommandLine
+            }),
+            run: Some("run-1".into()),
+            step: Some(format!("ship-{i}")),
+            pull: None,
+            carried: None,
+        });
+    }
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let get = |query: String| {
+        let (host, token) = (host.clone(), token.clone());
+        async move {
+            let path = format!("/api/audit{query}");
+            let answer = request(port, "GET", &path, &host, Some(&token), None).await;
+            (answer.status, answer.json())
+        }
+    };
+    let times = |body: &Value| -> Vec<u64> {
+        body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["ts_ms"].as_u64().unwrap())
+            .collect()
+    };
+
+    // 50 by default, newest first, then older pages to the first entry.
+    let (status, first) = get(String::new()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["enabled"], true);
+    assert_eq!(times(&first), (1_070..1_120).rev().collect::<Vec<_>>());
+    let (mut seen, mut next) = (times(&first), first["next"].clone());
+    let mut pages = 1;
+    while let Some(before) = next.as_u64() {
+        let (status, page) = get(format!("?before={before}")).await;
+        assert_eq!(status, 200, "{page}");
+        seen.extend(times(&page));
+        next = page["next"].clone();
+        pages += 1;
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen, (1_000..1_120).rev().collect::<Vec<_>>());
+    let (_, small) = get("?limit=3".into()).await;
+    assert_eq!(times(&small), [1_119, 1_118, 1_117]);
+    assert!(small["next"].is_u64());
+
+    // Each filter.
+    let (_, words) = get("?q=SHIP-7".into()).await;
+    assert_eq!(
+        times(&words),
+        [
+            1_079, 1_078, 1_077, 1_076, 1_075, 1_074, 1_073, 1_072, 1_071, 1_070, 1_007
+        ]
+    );
+    let (_, cli) = get("?kind=merge_hold&by=you&from=cli&limit=1000".into()).await;
+    assert_eq!(
+        times(&cli),
+        (1_000..1_120)
+            .rev()
+            .filter(|t| t % 2 == 1)
+            .collect::<Vec<_>>()
+    );
+    assert!(cli["next"].is_null());
+    let (_, tasks) = get("?kind=task".into()).await;
+    assert_eq!(times(&tasks), Vec::<u64>::new());
+    let (_, peers) = get("?by=peer,lead".into()).await;
+    assert_eq!(times(&peers), Vec::<u64>::new());
+    let (_, time) = get("?since=1100&until=1103".into()).await;
+    assert_eq!(times(&time), [1_102, 1_101, 1_100]);
+
+    for (query, error) in [
+        ("?kind=holds", "kind is one of task, merge,"),
+        ("?by=someone", "by is one of you, lead, boss, peer"),
+        ("?from=mail", "from is one of web_ui, cli, lead, schedule"),
+        ("?before=yesterday", "before is the next cursor"),
+        ("?limit=none", "limit is a whole number from 1 to 1000"),
+        ("?until=later", "until: "),
+    ] {
+        let (status, body) = get(query.into()).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        let said = body["error"].as_str().unwrap();
+        assert!(said.starts_with(error), "{query}: {said}");
+    }
+    agent.shutdown().await;
+}
+
 /// Starts the web UI of profile `solo` in `home`, running its tasks with [`Echo`]:
 /// its agent, port and access token.
 async fn solo_ui(home: &std::path::Path) -> (Agent, u16, String) {
@@ -7901,6 +8130,26 @@ fn the_plan_card_shows_the_place_in_the_merge_queue() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the merge queue card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2496: a pull request step's card names the base branch's unmet merge rules, GitHub's
+/// and Azure Repos', instead of GitHub's required reviews or checks, each conversation a link
+/// named with its host; the approvals and code owners still needed; GitHub's merge queue; and
+/// the merge method the boss uses, with no bypass button (tests/merge_rules_card.test.cjs).
+#[test]
+fn the_step_card_names_the_unmet_merge_rules_and_the_merge_method() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_rules_card.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge rules card tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -16286,6 +16535,8 @@ async fn the_page_follows_the_ux_guidelines() {
         "/task-ask-again.js",
         "/pane-filter.js",
         "/pane-find.js",
+        "/pane-pages.js",
+        "/pane-sections.js",
         "/task-groups.js",
         "/plan-family.js",
         "/plan-priority.js",
@@ -16468,6 +16719,49 @@ fn the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_addre
         .arg(&cases)
         .output()
         .expect("node must be installed to run the pane find tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Tasks pane's Evidence runs and Audit log search on the server (ui/pane-pages.js, #2499):
+/// their toolbar's chips and the find bar's words and qualifiers become GET /api/runs' and GET
+/// /api/audit's parameters (what a section can't have asks nothing and says why); each holds the
+/// newest page, its count says how many of how many match, and Load older pages back (busy and
+/// saying "Loading…" while it loads, its error inline, its status said, the focus kept or moved
+/// to the first card it loaded); a live update keeps what was loaded, a stale answer is dropped,
+/// and the find hides none of their cards (tests/pane_pages.test.cjs, run in node).
+#[test]
+fn the_runs_and_audit_sections_search_on_the_server_and_load_older_pages() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pane_pages.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the pane pages tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The toolbars of the Tasks pane's sections that filter and sort what the page has
+/// (ui/pane-sections.js, #2500): the Inbox filters by source, state (Ignored listed with the
+/// rest), kind and triage grade and sorts by triage, newest or oldest; Waiting for your approval,
+/// Waiting to start and From an idea sort oldest or newest; Health filters its monitors by
+/// state, SLO and folder, Knowledge its topics by kind, sharing and TSG status, Skills by source,
+/// sharing and plugin, and Schedules by state and last run, each with its own sorts; a section
+/// with only a few items shows only the find bar; each section keeps its filters in the address;
+/// and the find bar's words and qualifiers match each section's cards, Skills folding apart from
+/// Knowledge and opening from its link (tests/pane_sections.test.cjs, run in node).
+#[test]
+fn tasks_pane_sections_filter_sort_and_show_find_matches() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pane_sections.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the pane sections tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -20548,6 +20842,15 @@ fn the_merging_card_switches_show_their_state_and_set_it() {
 #[test]
 fn the_held_pull_requests_list_shows_each_hold_and_releases_one_after_asking() {
     settings_cases("held");
+}
+
+/// Issue #2496: the Merging card lists your plans' running pull request steps whose merge waits
+/// for the base branch's rules: the unmet rules (conversations linked to their host), the
+/// approvals and code owners still needed, GitHub's merge queue since when, and the merge
+/// method; it says the boss never bypasses them and offers no bypass button.
+#[test]
+fn the_merging_card_lists_the_steps_waiting_for_the_base_branchs_rules_and_the_merge_method() {
+    settings_cases("rules");
 }
 
 /// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on

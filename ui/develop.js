@@ -2500,7 +2500,10 @@ function renderDevelopAfter() {
   const waiting = developState.waiting;
   $("#develop-after").hidden = !waiting.length;
   $("#develop-after-count").textContent = waiting.length || "";
-  $("#develop-after-list").replaceChildren(...waiting.map(developWaitingNode));
+  // Its toolbar (ui/pane-sections.js) sorts them; each card carries what the find bar reads.
+  const shown = typeof paneSectionShow === "function" ? paneSectionShow("develop-after", waiting, renderDevelopAfter) : waiting;
+  const found = (w) => (typeof paneFindTag === "function" ? paneFindTag(developWaitingNode(w), paneFindWaitingRecord(w)) : developWaitingNode(w));
+  $("#develop-after-list").replaceChildren(...shown.map(found));
   // An approved run_plan_after card's Show in Tasks follows its plan (developKeptAt).
   if (developState.open) renderDevelopFeed();
 }

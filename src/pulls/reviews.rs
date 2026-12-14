@@ -43,6 +43,9 @@ pub struct ReviewThreads {
     reruns: Vec<super::reruns::Saved>,
     /// The GitHub account the threads were read with: the step's own.
     viewer: String,
+    /// Every unresolved thread, whoever wrote it, as a conversation the base branch's rules
+    /// may require resolved (#2496).
+    pub(crate) open: Vec<super::merge_rules::Conversation>,
 }
 
 impl ReviewThreads {
@@ -242,7 +245,7 @@ impl Author {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReviewComment {
     id: String,
@@ -252,7 +255,23 @@ pub(crate) struct ReviewComment {
     /// The commit GitHub says the comment was made on, when it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original_commit: Option<CommitId>,
+    /// Its link on GitHub, when read (#2496). Not part of what it is: a round kept before
+    /// links were read still matches it.
+    #[serde(default, skip_serializing)]
+    url: Option<String>,
 }
+
+impl PartialEq for ReviewComment {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.author == other.author
+            && self.body == other.body
+            && self.diff_hunk == other.diff_hunk
+            && self.original_commit == other.original_commit
+    }
+}
+
+impl Eq for ReviewComment {}
 
 impl ReviewComment {
     /// The id of the commit the comment was made on, as GitHub reported it.
@@ -318,7 +337,7 @@ const THREADS: &str = "query ReviewThreads($id: ID!, $after: String) {
             nodes { id isResolved isOutdated path line
                 comments(first: 20) {
                     pageInfo { hasNextPage endCursor }
-                    nodes { id author { login __typename } body diffHunk originalCommit { oid } }
+                    nodes { id author { login __typename } body diffHunk originalCommit { oid } url }
                 }
             }
         }
@@ -329,7 +348,7 @@ const THREAD_COMMENTS: &str = "query ReviewThreadComments($id: ID!, $after: Stri
     node(id: $id) { ... on PullRequestReviewThread {
         comments(first: 100, after: $after) {
             pageInfo { hasNextPage endCursor }
-            nodes { id author { login __typename } body diffHunk originalCommit { oid } }
+            nodes { id author { login __typename } body diffHunk originalCommit { oid } url }
         }
     } }
 }";
@@ -416,21 +435,43 @@ pub(crate) async fn read(
         let threads: Page<ThreadNode> =
             page(&api, id, cursor.as_deref(), THREADS, "reviewThreads").await?;
         for thread in threads.nodes.into_iter().filter(|t| !t.is_resolved) {
+            let location = match thread.line {
+                Some(line) => format!("{}:{line}", thread.path),
+                None => thread.path.clone(),
+            };
+            let conversation = |comments: &[ReviewComment], declined: bool| {
+                let first = comments.first();
+                super::merge_rules::Conversation {
+                    url: first.and_then(|c| c.url.clone()),
+                    location: location.clone(),
+                    author: first
+                        .and_then(|c| c.author.as_ref())
+                        .map_or_else(|| "ghost".to_owned(), |a| a.login.clone()),
+                    declined,
+                }
+            };
             let Some(first) = thread
                 .comments
                 .nodes
                 .first()
                 .and_then(|c| c.author.as_ref())
             else {
+                reviews
+                    .open
+                    .push(conversation(&thread.comments.nodes, false));
                 reviews.ignored += 1;
                 continue;
             };
             if !first.counts(slug, creds, &mut checked).await? {
+                reviews
+                    .open
+                    .push(conversation(&thread.comments.nodes, false));
                 reviews.ignored += 1;
                 continue;
             }
             reviews.unresolved += 1;
             let copilot = first.copilot();
+            let person = first.kind == "User";
             let mut comments = thread.comments.nodes;
             let mut after = thread.comments.page_info.next(None)?;
             while let Some(previous) = after.as_deref() {
@@ -445,6 +486,17 @@ pub(crate) async fn read(
                 comments.extend(more.nodes);
                 after = more.page_info.next(Some(previous))?;
             }
+            // A person's thread the step declined waits for its author to resolve it.
+            let declined = comments.len() >= 2
+                && person
+                && comments.last().is_some_and(|last| {
+                    last.author
+                        .as_ref()
+                        .is_some_and(|a| a.login.eq_ignore_ascii_case(&creds.user))
+                        && last.body.starts_with("Not changed: ")
+                        && last.body.trim_end().ends_with(REPLY_MARKER)
+                });
+            reviews.open.push(conversation(&comments, declined));
             if let Some(last) = comments.last()
                 && let Some(author) = &last.author
                 && author.counts(slug, creds, &mut checked).await?
@@ -519,6 +571,8 @@ pub(crate) struct HostThread {
     pub path: String,
     pub line: Option<u64>,
     pub comments: Vec<HostComment>,
+    /// Its link on the host's pull request page, for the conversations rule (#2496).
+    pub url: Option<String>,
 }
 
 /// A comment of a [`HostThread`], or of the pull request, and its author's login.
@@ -531,8 +585,9 @@ pub(crate) struct HostComment {
 impl ReviewThreads {
     /// The review threads of a pull request on a host other than GitHub, read as `viewer`,
     /// the step's own account: its `open` threads, which people wrote (the host lets only
-    /// those who may read the repository comment), and with `history` the comments the
-    /// viewer wrote on it, for the records of its rounds.
+    /// those who may read the repository comment), each also an unresolved conversation
+    /// (#2496), and with `history` the comments the viewer wrote on it, for the records of its
+    /// rounds.
     pub(crate) fn from_host(
         viewer: &str,
         open: Vec<HostThread>,
@@ -548,6 +603,31 @@ impl ReviewThreads {
                 continue;
             }
             reviews.unresolved += 1;
+            let location = match thread.line {
+                Some(line) if !thread.path.is_empty() => format!("{}:{line}", thread.path),
+                _ if !thread.path.is_empty() => thread.path.clone(),
+                _ => "the pull request".to_owned(),
+            };
+            let author = thread.comments[0]
+                .author
+                .clone()
+                .unwrap_or_else(|| "someone".to_owned());
+            // A thread the step declined waits for its author to resolve it.
+            let declined = thread.comments.len() >= 2
+                && !author.eq_ignore_ascii_case(viewer)
+                && thread.comments.last().is_some_and(|last| {
+                    last.author
+                        .as_deref()
+                        .is_some_and(|by| by.eq_ignore_ascii_case(viewer))
+                        && last.body.starts_with("Not changed: ")
+                        && last.body.trim_end().ends_with(REPLY_MARKER)
+                });
+            reviews.open.push(super::merge_rules::Conversation {
+                url: thread.url.clone(),
+                location,
+                author,
+                declined,
+            });
             let comments: Vec<ReviewComment> = thread
                 .comments
                 .into_iter()
@@ -560,6 +640,7 @@ impl ReviewThreads {
                     body: comment.body,
                     diff_hunk: String::new(),
                     original_commit: None,
+                    url: None,
                 })
                 .collect();
             let last = comments.last().expect("a thread with comments");
@@ -1175,6 +1256,7 @@ mod tests {
             body: body.to_owned(),
             diff_hunk: "@@ -1 +1 @@".to_owned(),
             original_commit: None,
+            url: None,
         }
     }
 

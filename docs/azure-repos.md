@@ -71,10 +71,18 @@ policies count, as when Azure DevOps completes a pull request; optional, disable
 applicable ones hold nothing.
 
 - While a blocking policy still evaluates the pull request (a build queued or running, a build
-  whose result expired, a reviewer yet to approve), the step waits for Azure DevOps' branch
-  policies to pass, and doesn't report it ready to merge.
+  whose result expired, a reviewer yet to approve), the step names what it still needs, such
+  as *build validation `CI` is still running* or *1 of 2 approving reviews still needed*, and
+  doesn't report it ready to merge. A policy it can't name keeps the words "waiting for Azure
+  DevOps' branch policies to pass".
 - Once one rejected it (a failed build, a reviewer who rejected it), the step waits for a
   person, who fixes what it rejected or changes their vote.
+- A **Check for comment resolution** policy keeps the pull request waiting while a thread is
+  active, and the step names its threads with links. A thread the boss declined waits for its
+  author to resolve it.
+
+[Merge rules](merge-rules.md#azure-repos-branch-policies) lists how each policy is named.
+The boss never bypasses a policy, and you can still bypass one in Azure DevOps yourself.
 
 ## Azure Pipelines
 
@@ -122,8 +130,10 @@ policy passed, each build validation on a build of the head. It asks again while
 evaluates it, as long as it waits for checks on GitHub, and leaves the pull request to its owner
 once one rejected it, or when they didn't pass in time. In the merge queue, the pull request is
 behind when its base branch moved on from the commit its builds merged it with (without CI: the
-one the folder's checks ran on). It then completes the pull request at that head with a merge
-commit, which Azure DevOps refuses if the head moved; it never bypasses a policy. Its merge
+one the folder's checks ran on). It then completes the pull request at that head with the
+first merge type the branch's **Limit merge types** policy allows (a merge commit without such
+a policy; when it allows none, the boss leaves the merge to its owner and says why), which
+Azure DevOps refuses if the head moved; it never bypasses a policy. Its merge
 record, and its comment on the pull request, name the Azure DevOps account. It never completes
 on its own a pull request that changes `.proofkin/`: it reads the files the ready head changes
 first, and leaves such a pull request to its owner
