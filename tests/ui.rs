@@ -7909,6 +7909,26 @@ fn the_plan_card_shows_the_place_in_the_merge_queue() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2496: a pull request step's card names the base branch's unmet merge rules, GitHub's
+/// and Azure Repos', instead of GitHub's required reviews or checks, each conversation a link
+/// named with its host; the approvals and code owners still needed; GitHub's merge queue; and
+/// the merge method the boss uses, with no bypass button (tests/merge_rules_card.test.cjs).
+#[test]
+fn the_step_card_names_the_unmet_merge_rules_and_the_merge_method() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/merge_rules_card.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge rules card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1094: a waiting plan's card says what it waits for (and, when it failed, that the
 /// plan waits for its owner and why) with Start without waiting; the running plans and open
 /// pull requests that change the same files are listed with Run after it, which adds the
@@ -20456,6 +20476,15 @@ fn the_merging_card_switches_show_their_state_and_set_it() {
 #[test]
 fn the_held_pull_requests_list_shows_each_hold_and_releases_one_after_asking() {
     settings_cases("held");
+}
+
+/// Issue #2496: the Merging card lists your plans' running pull request steps whose merge waits
+/// for the base branch's rules: the unmet rules (conversations linked to their host), the
+/// approvals and code owners still needed, GitHub's merge queue since when, and the merge
+/// method; it says the boss never bypasses them and offers no bypass button.
+#[test]
+fn the_merging_card_lists_the_steps_waiting_for_the_base_branchs_rules_and_the_merge_method() {
+    settings_cases("rules");
 }
 
 /// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on

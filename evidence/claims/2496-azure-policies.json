@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PR-AZURE-POLICIES-NAMED-2496",
+      "area": "pull-requests",
+      "claim": "On Azure Repos, a pull request step names what each blocking branch policy that hasn't passed still needs, as it names a GitHub base branch's rules: a comment requirements policy keeps the pull request waiting and is named as its unresolved conversations, each with its link, once; the minimum number of reviewers by the approving votes it lacks, the author's not counting; the required reviewers who haven't approved; a build validation by how its build stands; a linked work item. Optional policies name nothing, and the boss doesn't merge while one is unmet.",
+      "tests": [
+        "lib::azure_repos::azures_comment_requirements_policy_keeps_the_pull_request_waiting_and_is_named",
+        "lib::pulls::merge_rules::azure_branch_policies_read_as_merge_rules_and_a_merge_strategy_limits_the_merge_type",
+        "azure_repos::on_azure_repos_the_comment_requirements_policy_keeps_the_pull_request_waiting_and_is_named",
+        "azure_repos::on_azure_repos_a_review_round_answers_a_thread_and_the_boss_merges_once_the_policies_pass"
+      ]
+    },
+    {
+      "id": "PR-AZURE-MERGE-TYPE-2496",
+      "area": "pull-requests",
+      "claim": "The boss completes an Azure Repos pull request with the first merge type its target branch's merge strategy policy allows of a merge, a squash, a rebase and a semi-linear merge, never setting bypassPolicy; a squash keeps every commit's trailers once, reading a commit whose message Azure DevOps cut in its list whole. When the policy allows none of them, the boss refuses the merge and completes nothing.",
+      "tests": [
+        "lib::azure_repos::an_azure_pull_request_completes_with_the_merge_type_its_branch_policy_allows",
+        "lib::pulls::merge_rules::azure_branch_policies_read_as_merge_rules_and_a_merge_strategy_limits_the_merge_type"
+      ]
+    }
+  ]
+}

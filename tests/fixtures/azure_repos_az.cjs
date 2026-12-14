@@ -30,7 +30,11 @@
 // files az would read for `=@<file>` read as az reads them); each pull request opened, one to
 // created.jsonl; each REST call through `az devops invoke`, one to invoked.jsonl (with the
 // body az read from its `--in-file`, and its `--query-parameters`); each pull request
-// completed, one to merges.jsonl.
+// completed, one to merges.jsonl. Completing one with a merge strategy that a blocking `Require a
+// merge strategy` policy of its target branch (in `branchPolicies`) doesn't allow fails, as Azure
+// DevOps refuses it. A pull request's commits (`commits` of it in `prs`, each a `commitId` and
+// `comment`, oldest first) are listed newest first with long messages cut, and a commit's whole
+// message is read from Git's commits API by its ID.
 //
 // The boss's fallbacks (#1894) go through `az devops invoke` too. Git's merges API (a preview)
 // merges two commits of the local repository into a merge commit of no branch with git's own
@@ -567,6 +571,23 @@ function evaluateLinks(pr) {
   }
 }
 
+// Whether the merge strategy policies of `pr`'s target branch (`branchPolicies` of type Require
+// a merge strategy, scoped to it) allow completing it with `strategy`, as Azure DevOps checks.
+function mergeTypeAllowed(pr, strategy) {
+  const flags = { noFastForward: "allowNoFastForward", squash: "allowSquash", rebase: "allowRebase", rebaseMerge: "allowRebaseMerge" };
+  return (state.branchPolicies || [])
+    .filter(
+      (p) =>
+        p.isEnabled !== false &&
+        p.isBlocking !== false &&
+        !p.isDeleted &&
+        ((p.type || {}).id === "fa4e907d-c16b-4a4c-9dfa-4916e5d171ab" ||
+          (p.type || {}).displayName === "Require a merge strategy") &&
+        ((p.settings || {}).scope || [{}]).some((s) => !s.refName || s.refName === pr.targetRefName),
+    )
+    .every((p) => p.settings[flags[strategy]] === true);
+}
+
 function threadsOf(pr) {
   state.threads = state.threads || {};
   const key = String(pr.pullRequestId);
@@ -925,6 +946,14 @@ function invoke() {
   if (resource === "fileDiffs" && method === "POST") return invokeFileDiffs(body);
   if (resource === "items" && method === "GET") return invokeItems(query);
   if (resource === "statuses") return invokeStatuses(method, route, body);
+  if (resource === "commits" && method === "GET" && route.commitId) {
+    // A commit of a pull request's `commits`, with its whole message.
+    const found = (state.prs || [])
+      .flatMap((p) => p.commits || [])
+      .find((c) => c.commitId === route.commitId);
+    if (!found) fail(`TF401175: The commit ${route.commitId} was not found.`);
+    return { commitId: found.commitId, comment: found.comment };
+  }
   const pr = pullRequest(route.pullRequestId);
   const threads = threadsOf(pr);
   const thread = () => {
@@ -935,6 +964,16 @@ function invoke() {
   const author = { uniqueName: state.user };
   if (resource === "pullRequestThreads" && method === "GET" && !route.threadId) {
     return { count: threads.length, value: threads };
+  }
+  if (resource === "pullRequestCommits" && method === "GET") {
+    // Its `commits`, newest first, each message cut at 100 characters, as Azure DevOps cuts a
+    // long one.
+    const value = [...(pr.commits || [])].reverse().map((c) =>
+      c.comment.length > 100
+        ? { commitId: c.commitId, comment: c.comment.slice(0, 100), commentTruncated: true }
+        : { commitId: c.commitId, comment: c.comment },
+    );
+    return { count: value.length, value };
   }
   if (resource === "pullRequestThreads" && method === "POST") {
     const created = {
@@ -999,6 +1038,10 @@ function invoke() {
     }
     evaluateLinks(pr);
     if (!body.bypassPolicy && !policiesPass()) fail("TF401027: The pull request's policies aren't met.");
+    const strategy = body.completionOptions?.mergeStrategy || "noFastForward";
+    if (!mergeTypeAllowed(pr, strategy)) {
+      fail(`TF401404: The merge strategy '${strategy}' isn't allowed by the target branch's policy.`);
+    }
     if (state.realMerges) {
       mergeInto(pr, body.completionOptions?.mergeCommitMessage || `Merged PR ${pr.pullRequestId}`);
     }

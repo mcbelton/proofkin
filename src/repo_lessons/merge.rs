@@ -969,10 +969,16 @@ impl Follow<'_> {
         why: &str,
     ) -> Result<Followed> {
         let (repo, pull) = (self.repo, self.pull);
-        self.github
+        let merged = self
+            .github
             .merge(repo, pull, id, head)
             .await
             .with_context(|| format!("merging {}", pull.url))?;
+        if !merged {
+            // The base branch's rules require GitHub's merge queue, which merges it (#2496).
+            self.ready_waiting("in GitHub's merge queue")?;
+            return Ok(Followed::default());
+        }
         let after = file_at(&repo.path, head, &pull.file)
             .await
             .unwrap_or_default();

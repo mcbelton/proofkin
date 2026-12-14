@@ -369,6 +369,11 @@ Who merges it is each repository's merge setting:
 - `ask` (the default): the boss asks you to approve the merge of the ready head.
 - `off`: you merge it, as before.
 
+When the boss merges it, it does so only as the base branch's rules allow, as a plan's pull
+request ([merge rules](merge-rules.md)): where they require GitHub's merge queue, it adds the
+pull request to the queue, and it waits there as *in GitHub's merge queue* until the queue
+merges it.
+
 Set it for each linked repository with `proofkin repo lessons merge auto|ask|off --repo R`, or
 in the web UI (below). A change is audited, and an approval or a ready time kept under the
 setting before counts no more: the boss asks again, or the hour starts again.

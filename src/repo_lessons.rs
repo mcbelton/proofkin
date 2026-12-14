@@ -727,8 +727,10 @@ pub(crate) trait Github: Send + Sync {
     async fn fetch_branch(&self, repo: &Repo, branch: &str) -> Result<String>;
     /// Pushes `commit`, made on `head`, to `repo`'s branch `branch` while it is at `head`.
     async fn push_on(&self, repo: &Repo, branch: &str, head: &str, commit: &str) -> Result<()>;
-    /// Merges `repo`'s lessons pull request `pull`, whose node ID is `id`, at head `head`.
-    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<()>;
+    /// Merges `repo`'s lessons pull request `pull`, whose node ID is `id`, at head `head`, as
+    /// its base branch's rules allow: true once merged, false when their merge queue has it
+    /// (#2496).
+    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<bool>;
     /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it.
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
 }
@@ -836,14 +838,15 @@ impl Github for Account {
             .await
     }
 
-    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<()> {
+    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<bool> {
         let ready = crate::protocol::ReadyPullRequest {
             url: pull.url.clone(),
             number: pull.number,
             head: head.to_owned(),
             without_ci: None,
         };
-        self.creds.merge_plan_pull(&repo.slug, id, &ready).await
+        let start = self.creds.merge_plan_pull(&repo.slug, id, &ready).await?;
+        Ok(start == crate::github::MergeStart::Merged)
     }
 
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
@@ -2046,7 +2049,7 @@ mod tests {
             pull: &LessonsPull,
             id: &str,
             head: &str,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             assert_eq!(id, format!("PR_{}", pull.number));
             anyhow::ensure!(
                 self.branch(&pull.branch).as_deref() == Some(head),
@@ -2058,7 +2061,7 @@ mod tests {
                 .push(format!("merged #{}", pull.number));
             // It merges as its head: the skill there is the skill as it merged.
             self.set(pull.number, "MERGED", head);
-            Ok(())
+            Ok(true)
         }
 
         async fn close(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
