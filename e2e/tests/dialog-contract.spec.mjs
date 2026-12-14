@@ -294,6 +294,7 @@ async function dirtyDismissal(page, id, open) {
   await field.fill(typed);
   // What the field kept of it (a maxlength or the page's own handler may shorten or change it).
   const kept = await field.inputValue();
+  if (await dialog.evaluate((d) => typeof d.askToClose === "function")) return keptOnClose(page, id, open, edit, kept, fail, failures);
   await (await dismissButton(dialog, id)).focus();
   await page.keyboard.press("Escape");
   const asked = async (how) => {
@@ -327,6 +328,34 @@ async function dirtyDismissal(page, id, open) {
       if (!(await reaches(dialog, "hidden"))) fail("Discard doesn't close it");
     }
   }
+  await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
+  return { failures };
+}
+
+/** Rule 9 on a changed dialog `id` whose script sets `askToClose` (New from an idea's), which
+ * keeps what was typed when it closes (principle 4): Escape asks its own question, whose Cancel
+ * keeps the dialog and the edit; its Cancel closes it as it says; and opened again, the edit
+ * `kept` is still in its field. Nothing is lost, so nothing asks "Discard …?". */
+async function keptOnClose(page, id, open, { field }, kept, fail, failures) {
+  const dialog = page.locator(`#${id}`);
+  const confirm = page.locator("#confirm-dialog");
+  await (await dismissButton(dialog, id)).focus();
+  await page.keyboard.press("Escape");
+  if (!(await reaches(confirm, "visible"))) fail("changed, Escape closes it without asking");
+  else {
+    await page.locator("#confirm-cancel").click();
+    await reaches(confirm, "hidden");
+    if (!(await dialog.isVisible())) fail("changed, Escape's question's Cancel closes it");
+    else if ((await field.inputValue()) !== kept) fail("changed, Escape's question's Cancel loses what was typed");
+  }
+  if (await dialog.isVisible()) {
+    await (await dismissButton(dialog, id))?.click();
+    if (!(await reaches(dialog, "hidden"))) fail("changed, its Cancel doesn't close it");
+  }
+  await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
+  await open();
+  if (!(await reaches(dialog, "visible"))) fail("opened again, it doesn't open");
+  else if ((await field.inputValue()) !== kept) fail("closed changed and opened again, it lost what was typed");
   await page.evaluate(() => document.querySelectorAll("dialog[open]").forEach((d) => d.close()));
   return { failures };
 }

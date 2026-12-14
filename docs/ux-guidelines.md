@@ -748,7 +748,9 @@ risk is a queue that hides what matters or looks emptier than it is.
 - **A form dialog never discards edits silently.** Escape or Cancel on a dialog whose form
   has **changed** asks "Discard …?" ("Discard this schedule?") with **Keep editing**
   focused, and **Discard** beside it. A dialog with **no changes** closes at once, with no
-  question. `guardDialog()` does this for every dialog, so no dialog writes its own. A
+  question. `guardDialog()` does this for every dialog, so no dialog writes its own, except a
+  long form that keeps what was typed when it closes (New from an idea's `askToClose`, see
+  principle 4), which loses nothing. A
   backdrop click closes a dialog with no changes only, and never throws away typing. What
   counts as a change is what the owner typed or chose, not what the page filled in. Why: an
   Escape meant for a menu must not throw away a paragraph. *To

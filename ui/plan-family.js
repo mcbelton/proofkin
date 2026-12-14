@@ -125,7 +125,7 @@ function planContinuedConfirm(plan, runId) {
   return confirmDialog({
     title: `Plan ${plan} already builds on this run's work`,
     body: `Plan ${plan} is running from run ${runId}'s work. Resuming this run does that work again in another run.`,
-    confirm: "Resume anyway",
+    confirm: "Resume this run",
   });
 }
 

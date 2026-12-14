@@ -9,6 +9,7 @@
 // servers, on this machine) and the file Sources adds.
 import { expect } from "@playwright/test";
 import { uxFailures } from "./run.mjs";
+import { classify, describeNotFailing, ruleOf } from "./rules.mjs";
 
 /** The flow's dialog. */
 export const SETUP = "#standin-setup-dialog";
@@ -175,12 +176,18 @@ export async function expectStep(page, n, name) {
 }
 
 /** Holds what shows under `root` to the UX check (run.mjs) as `screen`: keeps a screenshot and
- * axe's issues, and adds what it finds to `found`, as screens.spec.mjs names them. */
+ * axe's issues, and adds what fails to `found`, as screens.spec.mjs names them, and the known and
+ * report-only findings (rules.mjs) to `found.known` and `found.reported`, printed as they show. */
 export async function holdToTheCheck(page, testInfo, found, screen, { root = SETUP, measure = null } = {}) {
   const theme = testInfo.project.use.colorScheme;
   const width = page.viewportSize().width;
   const { failures, violations } = await uxFailures(page, { root, measure });
   await testInfo.attach(`${screen} at ${width} px, ${theme}`, { body: await page.screenshot(), contentType: "image/png" });
   await testInfo.attach("accessibility", { body: JSON.stringify(violations, null, 2), contentType: "application/json" });
-  found.push(...failures.map((f) => ({ screen, width, theme, ...f })));
+  const sorted = classify(failures.map((f) => ({ screen, width, theme, ...f, rule: ruleOf(f, width) })), { screen, width, theme });
+  found.push(...sorted.failing);
+  (found.known ??= []).push(...sorted.known);
+  (found.reported ??= []).push(...sorted.reported);
+  const notFailing = describeNotFailing(sorted, `${screen} at ${width} px, ${theme}`);
+  if (notFailing) console.log(notFailing);
 }

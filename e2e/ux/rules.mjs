@@ -80,16 +80,25 @@ known("Find's section links (Tasks, Audit log) are small and close together", 2,
   /^a "(Tasks|Audit log) [^"]*" in #pane-find-sections$/, at(["Tasks: find"], [390, 1440]));
 known("Find's section links (Tasks, Audit log) are small and close together", 1, "axe",
   /^a\[href\$="#(tasks|audit)-h"\]$/, at(["Tasks: find"], [390, 1440]));
+/** The steps of Set up answering here (e2e/tests/standin-setup.spec.mjs) whose radios and
+ * checkboxes show, and the Stand-in dialog's Where it listens with a set-up left at a step. */
+const SETUP_RADIOS = [
+  "Set up answering: Sources", "Set up answering: Sources, reopened", "Set up answering: Practice, then go live",
+];
+const LEFT_AT_A_STEP = "Stand-in dialog: Where it listens, a set-up left at Sources";
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 2, "target-size",
-  /^input( in #|#inbox-repo-items-)/, {
+  /^input(\.standin-place-topic)?( in #|#inbox-repo-items-)/, {
     ...at(["Inbox settings", "Inbox handler", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", "Stand-in dialog: Who and limits", "From an idea"]),
     "Settings: This agent": [1440, 1920],
+    "New from an idea: the idea, filled": null,
+    ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
   });
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 1, "axe",
-  /^(input\[|#inbox-repo-items-|#inbox-p-[0-9a-f]+-\d+-grade-)/, {
+  /^(input\[|#inbox-repo-items-|#inbox-p-[0-9a-f]+-\d+-grade-|\.standin-place\.standin-entry\[.*\[type="checkbox"\]$)/, {
     ...at(["Inbox settings", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens"]),
     "Inbox: what the handlers did": [390, 1440, 1920],
     ...at(["Inbox handler", "Stand-in dialog: Who and limits", "From an idea"], [1024, 1440, 1920]),
+    ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
   });
 known("The plan graph's issue links are small links in the drawing", 2, "target-size",
   /^a "Issue #\d+: step [^"]*" in #graph-dialog-graph$/, at(["Plan graph"]));

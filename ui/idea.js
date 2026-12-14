@@ -164,7 +164,7 @@ function ideaAskClose() {
   return confirmDialog({
     title: "Close New from an idea?",
     body: "What you typed stays in it while this tab is open, and shows again when you open New from an idea. Reloading or closing the tab loses it. Nothing has started.",
-    confirm: "Close",
+    confirm: "Close New from an idea",
     focusFallback: () => $("#idea-new-submit"),
   });
 }
