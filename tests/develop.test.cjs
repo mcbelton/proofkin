@@ -83,6 +83,8 @@ Object.assign(sandbox, {
   submitComposer: (press) => submits.push(press.key),
 });
 vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
+// A plan's link shows its card in Tasks through taskGroupsReveal.
+vm.runInContext(fs.readFileSync(path.join(ui, "task-groups.js"), "utf8"), sandbox, { filename: "task-groups.js" });
 const D = vm.runInContext(`({ developState, developFolders, developProviders, developLead, developTargets, developResult,
   developMade, developPlanStatus, developBlocked, developKeys, developComposer, developShow, developSend, developRunEdited,
   developOpen, onDevelopEvent, loadDevelop, initDevelop })`, sandbox);

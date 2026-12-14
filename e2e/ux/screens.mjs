@@ -383,6 +383,78 @@ export const SCREENS = [
     },
   },
   {
+    name: "Tasks: find",
+    root: "#tasks-pane",
+    open: async (page, { plans }) => {
+      // The pane's find bar (#2497): plan:N shows that plan's card alone, each section says how
+      // many of its cards match, the query is kept in the address, and a section's link moves
+      // the focus to it.
+      await openTasks(page, plans);
+      await page.locator("#pane-find-input").fill(`plan:${plans.oneRow}`);
+      await expect(page.locator(`#plan-${plans.running}`)).toBeHidden();
+      await expect(page.locator(`#plan-${plans.oneRow}`)).toBeVisible();
+      const tasks = page.locator('#pane-find-sections [data-section="tasks"]');
+      await expect(tasks).toHaveText(/^Tasks 1 of \d+$/);
+      await expect(page.locator("#pane-find-status")).toHaveText(/^\d+ match(es)? in \d+ sections?$/);
+      expect(await page.evaluate(() => location.hash)).toContain(`q=plan%3A${plans.oneRow}`);
+      await tasks.getByRole("link").click();
+      await expect(page.locator("#tasks-h")).toBeFocused();
+    },
+  },
+  {
+    name: "Tasks: find, a wrong value",
+    root: "#tasks-pane",
+    open: async (page, { plans }) => {
+      // A value a qualifier can't read is said under the field, which is marked invalid, and
+      // keeps what was typed.
+      await openTasks(page, plans);
+      const input = page.locator("#pane-find-input");
+      await input.fill("peer:review-bot-3 since:later");
+      await expect(page.locator("#pane-find-error")).toHaveText(/^since: needs a day/);
+      await expect(input).toHaveAttribute("aria-invalid", "true");
+      await expect(input).toHaveValue("peer:review-bot-3 since:later");
+      await expect(page.locator(`#plan-${plans.oneRow}`)).toBeVisible();
+    },
+  },
+  {
+    name: "Tasks: groups",
+    root: "#tasks-pane",
+    open: async (page, { plans }) => {
+      // Tasks by status (#2498): each group a heading whose button collapses it, with its count;
+      // collapsing hides its cards and expanding shows them again.
+      await openTasks(page, plans);
+      const group = page.locator("li.task-group", { has: page.locator(`#plan-${plans.oneRow}`) }).first();
+      const toggle = group.locator("[data-group-toggle]").first();
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await expect(toggle.locator(".count")).toHaveText(/^\d+$/);
+      await toggle.click();
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await expect(page.locator(`#plan-${plans.oneRow}`)).toBeHidden();
+      await toggle.click();
+      await expect(page.locator(`#plan-${plans.oneRow}`)).toBeVisible();
+      await expect(toggle).toBeFocused();
+    },
+  },
+  {
+    name: "Tasks: filters",
+    root: "#tasks-pane",
+    open: async (page, { plans }) => {
+      // The section's toolbar (#2498): More filters opens the kind, peer, repository, priority
+      // and pull request chips; a pressed chip and a sort are kept in the address.
+      await openTasks(page, plans);
+      await page.locator("#tasks-filter-more-summary").click();
+      const plansChip = page.locator('#tasks-filter [data-param="kind"][data-chip="plan"]');
+      await plansChip.click();
+      await expect(plansChip).toHaveAttribute("aria-pressed", "true");
+      await expect(page.locator("#tasks-filter-more-summary")).toHaveText("More filters (1 on)");
+      await page.locator("#tasks-filter-sort").selectOption("oldest");
+      await expect(page.locator(`#plan-${plans.running}`)).toBeVisible();
+      await expect(page.locator("#tasks-filter-count")).toHaveText(/^\d+( of \d+)?$/);
+      expect(await page.evaluate(() => location.hash)).toContain("kind=plan");
+      expect(await page.evaluate(() => location.hash)).toContain("sort=oldest");
+    },
+  },
+  {
     name: "Run performance",
     root: "#run-stats-dialog",
     open: async (page, { plans, runs }) => {

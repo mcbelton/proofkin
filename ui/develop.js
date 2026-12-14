@@ -1305,13 +1305,7 @@ async function developIssueState(repo, number) {
 }
 
 function developShowPlan(plan) {
-  const card = document.getElementById(`plan-${plan}`);
-  if (!card) {
-    toast(`Plan ${plan} isn't in Tasks any more`, "error");
-    return;
-  }
-  card.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-  card.focus();
+  taskGroupsReveal(`plan:${plan}`);
 }
 
 /** The running turn: what the lead does now (polite, said once per change), since when, its

@@ -10083,6 +10083,19 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   evidence run keeps (`plan` in `run.json`, shown by `proofkin runs list` and `runs show`).
   A plan ID is never given to another plan or task, even after **Clear finished** and a
   restart. Starting a resume names both plans: *Resuming run 1716… (plan 7) in plan 9*.
+  The pane's find bar, above its sections, shows only the cards that match words, numbers
+  and qualifiers such as `is:failed`, `peer:`, `plan:` or `since:2d`, says how many match in
+  each section with a link to it, and is kept in the address (`#tasks?q=…`) and the browser's
+  storage: see [Finding in the Tasks pane](docs/tasks-find.md).
+  **Tasks** lists its plans and tasks by status: **Needs you** (a failed or paused step, a
+  held merge, a sign-off or question for you, a plan whose start waits on an overlap),
+  **Running**, **Waiting** and **Ended**, whose work that ended before today starts
+  collapsed. Each group collapses and shows its count, and what you collapse is kept. Its
+  toolbar filters by status, kind (plans, single tasks, chat questions, or started by a
+  lead, the Inbox or a schedule), the peers and squads the work runs on, repository,
+  priority, a pull request and a held merge, and sorts within each group; the find bar
+  applies on top, and **Select failed** and **Clear finished** act on the cards shown: see
+  [Tasks by status](docs/tasks-groups.md).
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for a full-size editor with four views of
   the same plan:

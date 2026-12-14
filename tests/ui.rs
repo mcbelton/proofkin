@@ -16157,6 +16157,9 @@ async fn the_page_follows_the_ux_guidelines() {
         "/resume.js",
         "/task-clear.js",
         "/task-ask-again.js",
+        "/pane-filter.js",
+        "/pane-find.js",
+        "/task-groups.js",
         "/plan-family.js",
         "/plan-priority.js",
         "/plans-graph.js",
@@ -16293,6 +16296,74 @@ fn finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the task clearing tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The filter-and-sort toolbar a pane's sections share (ui/pane-filter.js, #2497): toggle chips
+/// (aria-pressed; one parameter's chips match any, different parameters' all), a labelled sort,
+/// the "N of M" count, Clear and a debounced polite status ("2 of 4 shown"). Its state is kept
+/// per profile in the browser's storage and in the address (#tasks?is=failed&sort=oldest),
+/// keeping the find bar's and other sections' parameters, so a reload or a shared link restores
+/// it; an in-page link's address (#plan-41) is the main page's, so the state still reaches it;
+/// Clear resets both; live redraws keep the filters and the focus
+/// (tests/pane_filter.test.cjs, run in node).
+#[test]
+fn sections_share_a_filter_and_sort_toolbar_kept_in_storage_and_the_address() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pane_filter.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the pane filter tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Tasks pane's one find bar (ui/pane-find.js, #2497): words and numbers (words match a
+/// card's peers, repositories and models too), and the qualifiers is: (with needs-me and held),
+/// peer:, repo:, plan:, pr:, issue:, model:, priority: and since: (one kind's values match any,
+/// different kinds all; a wrong value is an inline error, aria-invalid), matched against what
+/// each section's cards carry, each qualifier a chip whose × removes it. It hides the cards that
+/// don't match, marks the words found, folds a section without a match to its heading, says
+/// per section how many match with a link that moves focus to the section, and says the total
+/// in a debounced polite status. The query is kept per profile in the browser's storage and in
+/// the address (#tasks?q=…), keeping the toolbar's parameters; a link wins over storage; live
+/// redraws keep it; Escape clears it, and / focuses it except from a text field
+/// (tests/pane_find.test.cjs, run in node).
+#[test]
+fn the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_address() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pane_find.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the pane find tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Tasks grouped by status (ui/task-groups.js, #2498): each status goes to its group (Needs
+/// you, Running, Waiting, Ended, with Ended before today collapsed by default), a plan family
+/// stays one card in its newest run's group, and a live update moves a card between groups.
+/// The toolbar filters by status, kind (plans, single tasks, chat questions, or started by a
+/// lead, the Inbox or a schedule), the peers and squads work runs on, repository, priority, a
+/// pull request and a held merge, and sorts within each group; each group's count says what
+/// its filters and the find hide, and its collapsed state is kept in the browser. Select failed
+/// and Clear finished act on the cards shown and say how many are hidden. A link to a card
+/// expands the groups that hold it, and keeps them so; one the filters or the find hide gets a
+/// note with Clear instead (tests/task_groups.test.cjs, run in node).
+#[test]
+fn tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/task_groups.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the task groups tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

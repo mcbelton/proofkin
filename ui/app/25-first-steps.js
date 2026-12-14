@@ -354,9 +354,9 @@ function stepRetryNode(t, choice) {
     const link = el("a", {
       href: plan == null ? `#run-${choice.run}` : `#plan-${plan}`,
       onclick: (event) => {
-        if (plan != null && document.getElementById(`plan-${plan}`)) return;
         event.preventDefault();
-        openRun(choice.run);
+        if (plan == null) openRun(choice.run);
+        else taskGroupsReveal(`plan:${plan}`, () => openRun(choice.run));
       },
     }, plan == null ? `run ${choice.run}` : `plan ${plan}`);
     return el("p", { class: "task-meta", role: "status" }, "Resumed in ", link,
@@ -634,10 +634,12 @@ function taskNode(t, planGoing = false) {
     ? `${t.step ? `Step ${t.step}` : `#${t.id}`} · ${workiqWho(t.target)}`
     : `${head}${peerTargetText(t.target)}${tail}`;
   const titleParts = t.workiq ? wholeWords(title) : peerTargetParts(t.target, head, tail);
-  // Started by another agent (over MCP or A2A) or a lead session, not in this UI; or a
-  // step of a team run this agent leads for a peer.
+  // Started by another agent (over MCP or A2A), a lead session, the Inbox or a schedule, not
+  // in this UI; or a step of a team run this agent leads for a peer.
   const via = t.via === "Develop" ? " · asked by a lead session"
-    : t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
+    : t.via === "Inbox" ? " · started by the Inbox"
+      : t.via === "Schedule" ? " · started by a schedule"
+        : t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
   // A task the agent stopped in the middle (it restarted since) has no end time.
   // A step that waits (see shownStatus) has been under way that long, not running.
   const status = shownStatus(t);
@@ -925,14 +927,11 @@ function openResultView(t, heading, title, opener) {
   $("#result-body").focus();
 }
 
-/** The step of a plan, shown: its plan's steps open, and it in view and focused. */
+/** The step of a plan, or a task, shown in Tasks (ui/task-groups.js): its group expanded, its
+ * plan's steps open, and it in view and focused; a note says so when the filters or the find
+ * hide it. */
 function showStep(id) {
-  const card = document.querySelector(`[data-task="${id}"]`);
-  if (!card) return;
-  const details = card.closest("details");
-  if (details) details.open = true;
-  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  card.focus({ preventScroll: true });
+  taskGroupsReveal(`task:${id}`);
 }
 
 /** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,
@@ -1734,32 +1733,46 @@ function renderTasks() {
   // The Merging card in Settings says which pull requests wait and which are held (#1198).
   if (typeof renderMergeCard === "function") renderMergeCard();
   const list = $("#task-list");
-  // Its checkbox keeps focus when the list is drawn again (it is, on every update).
+  // Its checkbox keeps focus when the list is drawn again (it is, on every update), and so
+  // does a group's toggle.
   const focusedPick = taskClearFocused(list);
+  const focusedGroup = typeof taskGroupsFocused === "function" ? taskGroupsFocused(list) : null;
   list.replaceChildren();
   $("#task-count").textContent = state.tasks.length;
   if (typeof layoutCounts === "function") layoutCounts();
-  renderTaskClearHead(state.tasks);
   if (!state.tasks.length) {
     list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
   }
-  // Newest first; a plan's steps together, and the runs that resume it inside its card, where
-  // the family's newest step is (ui/plan-family.js).
+  // A plan's steps together, and the runs that resume it inside its card, where the family's
+  // newest step is (ui/plan-family.js).
   const plans = planFamilies(state.tasks, state.runLinks ?? []);
-  const shown = new Set();
-  for (const t of [...state.tasks].reverse()) {
-    if (t.plan == null) list.append(taskNode(t));
-    else {
-      const root = plans.get(t.plan).root;
-      if (shown.has(root)) continue;
-      shown.add(root);
-      list.append(planNode(root, plans.get(root).steps, plans));
+  // Each card carries what the pane's find bar (ui/pane-find.js) reads of it.
+  const found = (node, record) => (typeof paneFindTag === "function" ? paneFindTag(node, record()) : node);
+  const taskCard = (t) => found(taskNode(t), () => paneFindTaskRecord(t));
+  const planCard = (root) => found(planNode(root, plans.get(root).steps, plans), () => paneFindPlanRecord(plans, root));
+  // By status, through the section's filters, sort and the find (ui/task-groups.js).
+  const grouped = typeof taskGroupsDraw === "function"
+    ? taskGroupsDraw(list, state.tasks, state.runLinks ?? [], (item) => (item.kind === "task" ? taskCard(item.task) : planCard(item.id)), focusedGroup)
+    : null;
+  if (!grouped) {
+    // Newest first.
+    const shown = new Set();
+    for (const t of [...state.tasks].reverse()) {
+      if (t.plan == null) list.append(taskCard(t));
+      else {
+        const root = plans.get(t.plan).root;
+        if (shown.has(root)) continue;
+        shown.add(root);
+        list.append(planCard(root));
+      }
     }
   }
+  // Select failed and Clear finished act on the cards shown.
+  renderTaskClearHead(state.tasks, grouped?.shown ?? null);
   // Finished plans and tasks can be picked to clear (ui/task-clear.js).
   taskClearPrune(taskClearPicked, state.tasks);
-  taskClearMark(list, state.tasks, focusedPick);
+  taskClearMark(grouped?.cards ?? list, state.tasks, focusedPick);
   renderTaskClearBar();
   for (const p of state.peers) {
     document.getElementById(`peer-load-${p.id}`)?.replaceWith(loadBadge(p));
@@ -1997,6 +2010,9 @@ function closedPlansDialog() {
 }
 
 async function clearTasks() {
+  // While filters or the find hide some cards, only the finished ones shown (ui/task-clear.js).
+  const shown = typeof taskGroupsShown === "function" ? taskGroupsShown() : null;
+  if (shown) return taskClearShownFinished(shown);
   const ok = await confirmDialog({
     title: "Clear finished tasks?",
     body: "Done and cancelled plans and tasks leave this list, with their skipped steps (a plan with the runs that resume it once the newest of them has ended). Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected. Running tasks stay, and so do evidence runs.",

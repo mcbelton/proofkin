@@ -862,12 +862,14 @@ async function loadRuns() {
     const links = [];
     if (r.resumes) links.push(" · Resumes run ", resumeRunLink(r.resumes));
     if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
-    list.append(el("li", { class: "run-item", id: `run-${r.id}` },
+    const card = el("li", { class: "run-item", id: `run-${r.id}` },
       el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), "aria-label": `Open evidence run ${r.id}: ${r.title}`, title: `Evidence run ${r.id}` },
         // What it was about is prose: its id only when it has no title.
         el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
         el("span", { class: `status ${status}`, text: verdict })),
-      el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links)));
+      el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links));
+    // What the pane's find bar (ui/pane-find.js) reads of it.
+    list.append(typeof paneFindTag === "function" ? paneFindTag(card, paneFindRunRecord(r, status)) : card);
   }
 }
 
