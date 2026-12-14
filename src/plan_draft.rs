@@ -984,6 +984,18 @@ const STEP_FILES: &str = "## The files a step changes and reads\n\n\
     one it cites as context or cause (\"the file that src/x.rs reads\", \"built with ... \
     (src/x.rs)\"), nor those after \"Read first\", \"Follow\" or \"see\", nor `as ui/x.js does`.";
 
+/// What the drafter is told of what a step's task can reach (#2460): its sandbox has no
+/// network, so it gets what it needs from the plan, and the plan check warns about a step that
+/// tells it to run a command that needs the network.
+const STEP_REACH: &str = "## What a step's task can reach\n\n\
+    A step's task runs in a sandbox without the network, where the GitHub CLI can't sign in: \
+    never tell a step to run `gh`, `curl`, `git fetch` or any other command that needs the \
+    network, to read an issue, a pull request or anything else. The plan check warns about a \
+    step that does. A step's task gets what it needs from the plan: the text and the comments \
+    people wrote of the issue it works on (`issue=#N`), and of each issue of the plan its text \
+    names (#N), the results of the steps it runs after, and its `context=` topics. Tell a step \
+    to use what it is given, and say in its text whatever else it needs.";
+
 /// What the prompt's part on the files a step changes and reads says of the paths no task may
 /// touch, as the policy's own rules list them ([`crate::llm::policy::off_limits`]), and of a
 /// repository's `.proofkin/` (#2300): the plan check refuses a step that asks to change one.
@@ -1051,8 +1063,9 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         text += &format!(
             "## The issue it is for\n\nThe plan works on issue {reference}{where_}. Name it one way, not both:\n\
              - For a plan that does this issue's work directly, put `issue={reference}` on the \
-             step that does the work. The step gets the issue's text, and its pull request \
-             closes the issue when merged. If the issue has a parent, use `track:` for the parent; \
+             step that does the work. The step gets the issue's text and the comments people \
+             wrote on it, and so does each other step whose text names {reference}; its pull \
+             request closes the issue when merged. If the issue has a parent, use `track:` for the parent; \
              if no parent is known, leave `track:` out for a new run issue.\n\
              - Use `track: {reference}` only when the issue's work is split into sub-issues. \
              The steps work on its sub-issues, and {reference} stays open when the run passes.\n\n\
@@ -1164,6 +1177,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     text += STEP_FILES;
     text += "\n\n";
     text += &off_limits_part();
+    text += "\n\n";
+    text += STEP_REACH;
     text += "\n\n## What you may use\n\n";
     text += &wrap("what this agent may use", &available.text());
     if available.squads.is_any(ANY_SQUAD) {
@@ -2315,6 +2330,8 @@ mod tests {
         let f = fixture();
         let prompt = prompt(&Request::default(), &f.available);
         assert!(prompt.contains(STEP_FILES), "{prompt}");
+        // #2460: and never to tell a step to read anything over the network.
+        assert!(prompt.contains(STEP_REACH), "{prompt}");
         // The step text it asks for counts only the file the step changes.
         let step = "Change ui/app.css: no outline on text. Read first: docs/ux-guidelines.md.";
         assert!(prompt.contains("(\"Change ui/app.css: ...\")"));
@@ -2378,7 +2395,11 @@ mod tests {
                 "For a plan that does this issue's work directly, put `issue=#12` on the ",
                 "step that does the work.",
             ),
-            "The step gets the issue's text, and its pull request closes the issue when merged.",
+            concat!(
+                "The step gets the issue's text and the comments people wrote on it, and so ",
+                "does each other step whose text names #12; its pull request closes the issue ",
+                "when merged.",
+            ),
             "If the issue has a parent, use `track:` for the parent;",
             "if no parent is known, leave `track:` out for a new run issue.",
             "Use `track: #12` only when the issue's work is split into sub-issues.",
@@ -3064,6 +3085,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let infra_merged = BTreeMap::from([("ship-infra".to_owned(), merged)]);

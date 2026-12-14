@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-WORK-ISSUE-TEXTS-STAY-MANAGED-2460",
+      "area": "evidence",
+      "claim": "A step given the text of a work repository's issue (one it works on or only names), such as one on a GitHub Enterprise host, stays on company-managed machines as a step in a work repository's folder does: a squad step without a folder skips a member whose machine is personal, its card saying why, and a sign-off given it fails for a personal approver, saying why. A step given the text of a personal repository's issue still goes to any member (issues #2311 and #2460).",
+      "tests": [
+        "agents::work_issue_text_not_sent_to_personal_member"
+      ]
+    }
+  ]
+}

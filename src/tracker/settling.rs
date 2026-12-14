@@ -39,10 +39,9 @@ impl Tracker {
             }
             let (completed, total) = issue.summary;
             if total > 0 && completed == total {
-                ops.push(op(
-                    "addComment",
-                    "AddCommentInput",
-                    json!({ "subjectId": issue.id, "body": "All of this run's sub-issues are closed, so it is done." }),
+                ops.push(tracking_comment(
+                    &issue.id,
+                    "All of this run's sub-issues are closed, so it is done.",
                 ));
                 ops.push(op(
                     "closeIssue",

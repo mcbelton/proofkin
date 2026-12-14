@@ -46,10 +46,11 @@ pub struct Tracking {
     /// The issue references each step's task carries (see [`crate::plan::RunContext`]), as
     /// they are now: the step issues made after the run started are in them from then on.
     pub refs: IssueRefs,
-    /// The text of the issue each step that names one (`issue=#N`) works on, by step:
-    /// its title and body, redacted and cut, for its task (see
+    /// The text of the plan's issues each step gets, by step: the issue it works on
+    /// (`issue=#N`), then each other issue of the plan its own words name, each with its
+    /// title, body and people's comments, redacted and cut (see [`texts::step_texts`] and
     /// [`crate::plan::RunContext::issue_texts`]).
-    pub texts: HashMap<String, String>,
+    pub texts: HashMap<String, Vec<crate::plan::IssueText>>,
     /// The issues, as set up when the run started.
     pub tracked: TrackedRun,
     /// The issues as they are now, and what keeps them for a restart.
@@ -516,7 +517,8 @@ pub(super) async fn take_up_with(
 ) -> Result<Tracking> {
     let mut run = taken_up(api, config, plan, run_id, agent, open_runs, tracked, info).await?;
     // The problems the stopped run had tracking it were its own, and so is its record.
-    run.problems.clear();
+    run.problems
+        .drain(..tracked.problems.len().min(run.problems.len()));
     run.record.comment = None;
     run.post_record(Wait::Paced).await;
     let mut ops = Vec::new();
@@ -537,11 +539,7 @@ pub(super) async fn take_up_with(
     if let Some(record) = &run.record.comment {
         body += &format!(" Its plan record: {}", record.url);
     }
-    ops.push(op(
-        "addComment",
-        "AddCommentInput",
-        json!({ "subjectId": run.issue.id, "body": body }),
-    ));
+    ops.push(tracking_comment(&run.issue.id, &body));
     if let Some(item) = run.issue.item.clone() {
         ops.extend(run.tracker.status_op(&item, Status::InProgress));
         ops.extend(run.tracker.agent_op(&item, agent));
@@ -596,20 +594,14 @@ async fn taken_up(
         claim.take(issue);
         steps.insert(step.clone(), issue.clone());
     }
+    let mut problems = tracked.problems.clone();
+    let texts = texts::step_texts(&tracker, plan, &steps, &mut problems).await;
     let mut run = Run {
         issue: StepIssue::from(run_issue),
         previous: run_issue.status.clone(),
         own_issue: made_by_a_run(run_issue),
         continues: tracked.continues,
-        texts: plan
-            .steps
-            .iter()
-            .filter(|s| s.issue.is_some())
-            .filter_map(|s| {
-                let issue = steps.get(&s.id)?;
-                Some((s.id.clone(), issue_text(&issue.repo, issue)))
-            })
-            .collect(),
+        texts,
         steps: steps
             .iter()
             .map(|(id, i)| (id.clone(), StepIssue::from(i)))
@@ -617,7 +609,7 @@ async fn taken_up(
         tracker,
         run_id: run_id.to_owned(),
         agent: agent.to_owned(),
-        problems: tracked.problems.clone(),
+        problems,
         last: HashMap::new(),
         open_runs,
         claim,
@@ -753,7 +745,7 @@ mod tests {
     use super::*;
     use crate::tracker::testing::{
         CROSS_REPO_PLAN, Fake, FakeIssue, PLAN, config, cross_repository_fake, done, evidence,
-        running,
+        running, said_by_tracking,
     };
 
     /// What a run that resumes stopped run `run` (without plan IDs) knows of it.
@@ -865,6 +857,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         // A worker's memory put labeled knowledge in its task: its signed evidence says so.
@@ -1249,6 +1242,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         resumed.update("api", &work());
@@ -1275,8 +1269,9 @@ mod tests {
                  done: this issue is closed as completed."
             );
             assert!(
-                said.iter()
-                    .any(|c| c["subjectId"] == id && c["body"] == closed.as_str()),
+                said.iter().any(
+                    |c| c["subjectId"] == id && c["body"] == said_by_tracking(&closed).as_str()
+                ),
                 "{said:?}"
             );
         }
@@ -1509,6 +1504,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
                 built_on: None,
             };
             resumed.update("api", &work);
@@ -1535,9 +1531,9 @@ mod tests {
             );
             let comments = fake.calls("addComment");
             assert!(
-                comments
-                    .iter()
-                    .any(|c| c["subjectId"] == "I2" && c["body"] == said.as_str()),
+                comments.iter().any(
+                    |c| c["subjectId"] == "I2" && c["body"] == said_by_tracking(&said).as_str()
+                ),
                 "{run}: {comments:?}"
             );
         }
@@ -1562,6 +1558,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let held = HashSet::new();

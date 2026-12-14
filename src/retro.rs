@@ -1548,6 +1548,7 @@ mod tests {
                     patch: None,
                     model: None,
                     note: None,
+                    pull: None,
                     built_on: None,
                 },
             ),
@@ -1902,6 +1903,7 @@ mod tests {
             patch: None,
             model: model.map(str::to_owned),
             note: None,
+            pull: None,
             built_on: None,
         };
         let states = BTreeMap::from([
@@ -1989,6 +1991,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let states = BTreeMap::from([

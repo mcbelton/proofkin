@@ -1069,6 +1069,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let w = |name: &str| Target::Peer(name.into());

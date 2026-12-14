@@ -875,6 +875,7 @@ impl World {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
                 built_on: None,
             },
         );

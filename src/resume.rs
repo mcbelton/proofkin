@@ -707,6 +707,7 @@ fn signed_work(
             patch: _,
             model: _,
             note: _,
+            pull: _,
             built_on: _,
         } = states.get(&id)?
         else {
@@ -2184,6 +2185,7 @@ mod tests {
                     patch: None,
                     model: None,
                     note: None,
+                    pull: None,
                     built_on: None,
                 },
             ),
@@ -2387,6 +2389,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let stopped = StepState::failed(Some("w".into()), "w stopped".into());
@@ -2589,6 +2592,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let failed = StepState::failed(Some("w".into()), "broke".into());
@@ -2682,6 +2686,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
                 built_on: None,
             };
             // Older runs marked the model step done even though the boss had no work to send.
@@ -2763,6 +2768,7 @@ review after impl @w:app apply=impl check it";
                 patch: Some(format!("the work of {id}")),
                 model: None,
                 note: None,
+                pull: None,
                 built_on: None,
             };
             (id.to_owned(), state)
@@ -2785,6 +2791,7 @@ review after impl @w:app apply=impl check it";
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let missing = StepState::failed(None, "step docs left no patch to apply".into());
@@ -2810,6 +2817,7 @@ review after impl @w:app apply=impl check it";
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let failed = StepState::failed(Some("w3".into()), "broke".into());
@@ -2961,6 +2969,7 @@ review after impl @w:app apply=impl check it";
                 patch: patch.map(Into::into),
                 model: None,
                 note: None,
+                pull: None,
                 built_on: None,
             }
         };
@@ -3019,6 +3028,7 @@ review after impl @w:app apply=impl check it";
                 patch: Some(patch.into()),
                 model: None,
                 note: None,
+                pull: None,
                 built_on: Some(from),
             }
         };

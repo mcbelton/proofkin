@@ -652,10 +652,13 @@ impl TeamRunner {
         // Work IQ and the retrospective stay local: the record goes to the requester.
         record.workiq.clear();
         record.lessons = None;
-        // So does what each step's work was made on (#2480): a requester on an older release
-        // would drop it, and so not check the signature of the evidence it goes in.
-        for step in &mut record.steps {
-            if let StepState::Done { built_on, .. } = &mut step.state {
+        // So do the pull requests its steps ended with (#2468): a requester that doesn't know
+        // them would drop them and find the signed record changed. So does what each step's
+        // work was made on (#2480): a requester on an older release would drop it, and so not
+        // check the signature of the evidence it goes in.
+        for s in &mut record.steps {
+            if let StepState::Done { pull, built_on, .. } = &mut s.state {
+                *pull = None;
                 *built_on = None;
             }
         }

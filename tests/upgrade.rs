@@ -2249,6 +2249,7 @@ fn reviewed(boss: &Agent, key: &SecretKey, kept: bool) -> StepState {
         patch: kept.then(|| KEPT_WORK.to_owned()),
         model: None,
         note: None,
+        pull: None,
         built_on: None,
     }
 }

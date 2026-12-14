@@ -19,7 +19,9 @@ use proofkin::llm::ActivityReporter;
 use proofkin::llm::bridge::Bridge;
 use proofkin::mcp::McpServer;
 use proofkin::peer_usage::{Caps, UsageBook};
-use proofkin::plan::{Plan, RunContext, SquadStore, StepState, TimedOut, run_plan, run_plan_with};
+use proofkin::plan::{
+    IssueText, Plan, RunContext, SquadStore, StepState, TimedOut, run_plan, run_plan_with,
+};
 use proofkin::protocol::{
     ActivityCheck, ActivityCheckStatus, FolderTasks, Origin, Phase, Progress,
 };
@@ -1413,11 +1415,17 @@ async fn a_step_gets_the_text_of_the_issue_it_works_on() {
         issue_texts: [
             (
                 "docs".to_owned(),
-                "acme/app#12 Document the API\n\nEvery endpoint.".to_owned(),
+                vec![IssueText::works_on(
+                    "acme/app#12",
+                    "acme/app#12 Document the API\n\nEvery endpoint.",
+                )],
             ),
             (
                 "api".to_owned(),
-                "acme/app#13 Add the orders API\n\nGET /orders.".to_owned(),
+                vec![IssueText::works_on(
+                    "acme/app#13",
+                    "acme/app#13 Add the orders API\n\nGET /orders.",
+                )],
             ),
         ]
         .into(),
@@ -2913,6 +2921,64 @@ async fn work_results_not_sent_to_personal_member() {
             "belton-devbox-ai is a personal machine; work repositories stay on managed machines"
         ),
         "{error}"
+    );
+}
+
+/// The text of a work repository's issue stays on managed machines too (#2311, #2460), here
+/// one on a GHE.com host that a step without a folder, after nothing, only names: as a squad
+/// step it skips a member whose machine is personal, its card saying why, and goes to the
+/// member on a managed machine; a sign-off given it, asked of the personal member, fails,
+/// saying why. A step given the text of a github.com issue no work account reaches still goes
+/// to the personal member, first by name.
+#[tokio::test]
+async fn work_issue_text_not_sent_to_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "github.com", "acme/app").await;
+    let issue = |host: &str| IssueText {
+        issue: "acme/app#12".into(),
+        host: host.into(),
+        works_on: false,
+        text: "acme/app#12 Keep held merges\n\nHold the merge.".into(),
+    };
+    let ctx = RunContext {
+        issue_texts: [
+            ("brief".to_owned(), vec![issue("contoso.ghe.com")]),
+            ("ok".to_owned(), vec![issue("contoso.ghe.com")]),
+            ("note".to_owned(), vec![issue("github.com")]),
+        ]
+        .into(),
+        ..RunContext::default()
+    };
+    let plan = "brief #devs Summarize what #12 asks for\n\
+                ok approve @belton-devbox-ai Does #12 ask for it?\n\
+                note #devs Summarize what #12 asks for";
+    let (states, cards) = run_with_cards(&squad.boss, &squad.squads, plan, &ctx).await;
+    assert!(
+        matches!(&states["brief"], StepState::Done { peer, .. } if peer == "devbox2"),
+        "{:?}",
+        states["brief"]
+    );
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; work repositories stay \
+               on managed machines";
+    assert!(
+        cards
+            .iter()
+            .any(|(step, text)| step == "brief" && text.contains(why)),
+        "{cards:?}"
+    );
+    let StepState::Failed { error, .. } = &states["ok"] else {
+        panic!("{:?}", states["ok"]);
+    };
+    assert!(
+        error.contains(
+            "belton-devbox-ai is a personal machine; work repositories stay on managed machines"
+        ),
+        "{error}"
+    );
+    assert!(
+        matches!(&states["note"], StepState::Done { peer, .. } if peer == "belton-devbox-ai"),
+        "{:?}",
+        states["note"]
     );
 }
 
@@ -8383,6 +8449,146 @@ async fn an_idea_on_a_squad_runs_stage_one_to_its_pull_request_and_stage_two_on_
     office.shutdown().await;
     laptop.shutdown().await;
     owner.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_locked_build_cache_is_reported_but_does_not_decide_the_tasks_result() {
+    const TEST_HOME: &str = "PROOFKIN_TEST_COLD_BUILD_HOME";
+    if std::env::var_os(TEST_HOME).is_none() {
+        // Use a private check queue so other builds on the machine cannot hold this one back.
+        let home = tempfile::tempdir().unwrap();
+        let output = timeout(
+            Duration::from_secs(120),
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "a_locked_build_cache_is_reported_but_does_not_decide_the_tasks_result",
+                ])
+                .env(TEST_HOME, home.path())
+                .env("PROOFKIN_HOME", home.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the cold build test finishes in time")
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let repo = git_repo();
+    let trees = tempfile::tempdir().unwrap();
+    let slot = trees.path().join("app/boss/.cache/1");
+    let saved = slot.join("target");
+    std::fs::create_dir_all(&saved).unwrap();
+    std::fs::write(saved.join("warm.txt"), "saved cache").unwrap();
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE
+            .open(saved.join("warm.txt"))
+            .unwrap()
+    };
+    #[cfg(unix)]
+    let lock = {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions<'a>(&'a std::path::Path, std::fs::Permissions);
+        impl Drop for RestorePermissions<'_> {
+            fn drop(&mut self) {
+                std::fs::set_permissions(self.0, self.1.clone()).unwrap();
+            }
+        }
+
+        let original = std::fs::metadata(&slot).unwrap().permissions();
+        let guard = RestorePermissions(&slot, original);
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o555)).unwrap();
+        guard
+    };
+    let probe = trees.path().join("probe");
+    #[cfg(unix)]
+    if std::fs::rename(&saved, &probe).is_ok() {
+        eprintln!("skipping: this user can rename directories from a read-only parent");
+        return;
+    }
+    #[cfg(windows)]
+    assert!(std::fs::rename(&saved, &probe).is_err());
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    // mkdir fails if the cache was restored; the second change breaks the build independently.
+    let reject_change = if cfg!(windows) {
+        "if exist other.txt exit /b 1"
+    } else {
+        "test ! -f other.txt"
+    };
+    let command = format!("mkdir target && echo cold build started && {reject_change}");
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::Full,
+            [("build".to_owned(), command)].into(),
+            true,
+        )
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker
+        .start_with(|config| config.worktrees_dir = trees.path().to_owned())
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    for (file, passed) in [("feature.txt", true), ("other.txt", false)] {
+        let task = LlmTask::new(Provider::Copilot, format!("write {file}"))
+            .in_share("app")
+            .with_checks(vec!["build".into()], Some(1));
+        let run = boss.send_task(worker.id(), task, None).unwrap();
+        let mut progress = Vec::new();
+        let result = timeout(
+            wait().min(Duration::from_secs(90)),
+            run.finish(|p| progress.push(p.text)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("building with {file} timed out: {progress:?}"))
+        .unwrap();
+        assert!(result.verified, "{result:?}");
+        assert_eq!(result.ok, passed, "{result:?}");
+        let evidence = result.evidence.unwrap();
+        assert_eq!(evidence.attempts, 1);
+        assert_eq!(evidence.git.unwrap().files, [file]);
+        let [build] = evidence.checks.as_slice() else {
+            panic!("expected the build check to run: {:?}", evidence.checks);
+        };
+        assert_eq!(build.name, "build");
+        assert!(build.output.contains("cold build started"), "{build:?}");
+        assert_eq!(build.exit_code.map(|code| code == 0), Some(passed));
+
+        let warnings: Vec<_> = progress
+            .iter()
+            .filter(|text| text.starts_with("couldn't restore the build cache target ("))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{progress:?}");
+        assert!(warnings[0].ends_with("): building from scratch"));
+        assert!(result.output.contains(warnings[0]), "{}", result.output);
+        assert_eq!(
+            std::fs::read_to_string(saved.join("warm.txt")).unwrap(),
+            "saved cache"
+        );
+    }
+    drop(lock);
+    worker.shutdown().await;
+    boss.shutdown().await;
 }
 
 #[tokio::test]
@@ -17777,6 +17983,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         }
     } else {

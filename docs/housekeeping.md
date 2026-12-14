@@ -111,7 +111,14 @@ repository, pushes nothing, and leaves branches outside `p2p/` alone.
 ### A worktree over its cap
 
 A worktree's build caches are its build trees: in its checkout while a task works in it, and
-in `.cache/<n>` between tasks. When they take more than the cap:
+in `.cache/<n>` between tasks. If a saved cache can't be moved into the next checkout (for
+example, a file is still open on Windows), Proofkin retries the move three times, 500 ms
+apart. If it still fails, the work starts without that cache. A task says `building from
+scratch` in its progress and result; a pull request round (fixing CI, a conflict or review
+comments) says it only in its agent's log. The old cache is left intact for housekeeping or
+until a later save can move it aside for cleanup and keep the new one instead.
+
+When the caches take more than the cap:
 
 - In an idle worktree, a pass removes the largest build trees from `.cache/<n>` at once.
 - In a worktree a task works in, a pass touches nothing while the task runs. It marks the

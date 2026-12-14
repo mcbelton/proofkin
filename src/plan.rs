@@ -91,6 +91,7 @@ mod m365;
 mod managed;
 pub mod merge_queue;
 mod merges;
+mod network;
 mod os_runs;
 mod parsing;
 mod peer_approvals;
@@ -134,7 +135,7 @@ pub use priority::{
     with_priority,
 };
 pub(crate) use prompts::cut_text;
-pub use prompts::{Earlier, issue_section, step_prompt, step_prompt_with};
+pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
 pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
@@ -1444,6 +1445,10 @@ pub enum StepState {
         /// that checked work on the peer that made it, as no other member could.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// For a pull request step: the pull request it ended with (#2468). None for other
+        /// steps, and in records saved before it was kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull: Option<Box<FinishedPull>>,
         /// What the work it started from was made on (#2480): each earlier step's patch it
         /// applied, by step (`base=RUN:STEP` for an earlier run's), as the SHA-256 of that
         /// patch then. A fan-in after it reads it (see `fan_in::applied_work`), across
@@ -1477,6 +1482,26 @@ pub enum StepState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
     },
+}
+
+/// The pull request a pull request step ended with, as the boss followed it (#2468): kept in
+/// its finished state and its run's record, so a run that resumes it shows that pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedPull {
+    pub number: u64,
+    pub url: String,
+    /// Merged, else closed without being merged.
+    pub merged: bool,
+}
+
+impl FinishedPull {
+    /// The pull request as its step's task links to it.
+    pub fn link(&self) -> crate::pulls::retry::PullRef {
+        crate::pulls::retry::PullRef {
+            number: self.number,
+            url: self.url.clone(),
+        }
+    }
 }
 
 impl StepState {
@@ -1529,6 +1554,39 @@ impl StepState {
         }
     }
 
+    /// The pull request a done pull request step ended with, if it was kept.
+    pub fn finished_pull(&self) -> Option<&FinishedPull> {
+        match self {
+            StepState::Done { pull, .. } => pull.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// A done pull request step's state with `followed`, the pull request the boss saw it
+    /// follow (#2468): merged unless its result says it was closed without being merged. One
+    /// whose result names another pull request keeps none, and so does any other state.
+    pub(crate) fn with_pull(mut self, followed: Option<&crate::pulls::retry::PullRef>) -> Self {
+        let Some(followed) = followed else {
+            return self;
+        };
+        let outcome = crate::runs::step_outcome(&self, true).unwrap_or_default();
+        let named = outcome
+            .strip_prefix("pull request #")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|number| number.parse::<u64>().ok());
+        if named.is_some_and(|number| number != followed.number) {
+            return self;
+        }
+        if let StepState::Done { pull, .. } = &mut self {
+            *pull = Some(Box::new(FinishedPull {
+                number: followed.number,
+                url: followed.url.clone(),
+                merged: !outcome.ends_with("closed without being merged"),
+            }));
+        }
+        self
+    }
+
     /// The state with `said` as its note (see [`StepState::note`]): only a finished step
     /// that ran on a peer has one.
     fn noted(mut self, said: Option<String>) -> Self {
@@ -1576,6 +1634,7 @@ impl StepState {
                 patch: d.patch,
                 model: d.model,
                 note: None,
+                pull: None,
                 built_on: None,
             };
         }
@@ -1652,10 +1711,12 @@ pub struct RunContext {
     /// started (see [`crate::tracker::Tracking::refs`]). For a run tracked in Azure Boards, the
     /// work item each pull request step's pull request links instead (#1891).
     pub issues: crate::tracker::IssueRefs,
-    /// The text of the issue each step that names one (`issue=#N`) works on, by step
-    /// (see [`crate::tracker::Tracking::texts`]): put in front of its task as external
-    /// content, so the plan needn't repeat it and the model needn't look it up.
-    pub issue_texts: HashMap<String, String>,
+    /// The text of the plan's issues each step gets, by step (see
+    /// [`crate::tracker::Tracking::texts`]): the issue it works on (`issue=#N`) first, then
+    /// each other issue of the plan its own words name. They are put in front of its task as
+    /// external content, so the plan needn't repeat them and the model needn't look them up:
+    /// its sandbox can't reach GitHub (#2460).
+    pub issue_texts: HashMap<String, Vec<IssueText>>,
     /// Who may receive Microsoft 365 content: each marked step is checked against it
     /// (with the allowlist as it is then) before its task is sent.
     pub recipients: Recipients,
@@ -2040,6 +2101,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let states: BTreeMap<String, StepState> = [
@@ -2487,6 +2549,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         let states: BTreeMap<String, StepState> = [
@@ -2533,6 +2596,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
                 built_on: None,
             },
         )]

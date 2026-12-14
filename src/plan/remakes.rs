@@ -230,6 +230,7 @@ mod tests {
             patch: patch.map(Into::into),
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         }
     }

@@ -606,6 +606,7 @@ mod tests {
             patch: None,
             model: None,
             note: Some(note.into()),
+            pull: None,
             built_on: None,
         };
         let broke = StepState::Failed {

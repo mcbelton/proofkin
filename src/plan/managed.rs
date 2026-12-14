@@ -1,6 +1,7 @@
 //! Work stays on company-managed machines (#2311, see [`crate::work_guard`]): a step in a work
 //! repository's folder, one given the results of such a step (directly or through others, see
-//! [`work_before`]), or one that carries Microsoft 365 content (a `workiq=` step, one given
+//! [`work_before`]) or the text of a work repository's issue (see [`work_issue`]), or one that
+//! carries Microsoft 365 content (a `workiq=` step, one given
 //! the results of a `@workiq` step, or work holding Microsoft 365 labels), never goes to a member
 //! whose machine is personal or not known to be managed, by what its hello last told (see
 //! [`crate::trust::TrustStore::management_by_id`]); nor does a sign-off that shows such results.
@@ -12,7 +13,7 @@ use anyhow::{Result, anyhow, bail};
 use iroh::EndpointId;
 
 use super::placement::{Choice, PausedSquad, pause_wait, waits_for_member};
-use super::{Plan, Recipients, SquadStore, Step, Target, ancestors};
+use super::{IssueText, Plan, Recipients, SquadStore, Step, Target, ancestors};
 use crate::agent::PeerInfo;
 use crate::device::Management;
 use crate::work_guard::{M365_STAYS, WORK_REPOS_STAY, WorkReason, not_managed};
@@ -22,14 +23,42 @@ use crate::work_guard::{M365_STAYS, WORK_REPOS_STAY, WorkReason, not_managed};
 pub(super) struct Carries {
     /// Microsoft 365 content.
     pub m365: bool,
-    /// The results of a step in a work repository's folder, in words (see [`work_before`]).
+    /// What it is given of a work repository, in words (see [`work_given`]).
     pub work: Option<String>,
+}
+
+/// What `step` is given of a work repository beside its own folder, if anything, in words: the
+/// results of a step in one's folder (see [`work_before`]), else the text of one's issue among
+/// `issues`, those its task gets (see [`work_issue`]).
+pub(super) fn work_given(
+    plan: &Plan,
+    step: &Step,
+    peers: &[PeerInfo],
+    recipients: &Recipients,
+    issues: &[IssueText],
+) -> Option<String> {
+    work_before(plan, step, peers, recipients).or_else(|| work_issue(issues, recipients))
+}
+
+/// The issue of a work repository among `issues` (the text of the plan's issues a step gets,
+/// see [`super::RunContext::issue_texts`]), if any, in words (#2460): its title, body and
+/// comments stay on managed machines, as `recipients` tell. "the text of issue acme/app#12, a
+/// work repository's (it is on GitHub Enterprise, contoso.ghe.com)".
+pub(super) fn work_issue(issues: &[IssueText], recipients: &Recipients) -> Option<String> {
+    issues.iter().find_map(|issue| {
+        let (slug, _) = issue.issue.rsplit_once('#')?;
+        let reason = recipients.work.reason(&issue.host, slug)?;
+        Some(format!(
+            "the text of issue {}, a work repository's ({reason})",
+            issue.issue
+        ))
+    })
 }
 
 /// The step in a work repository's folder whose results `step` is given, if any, in words
 /// (#2311): one it waits for, directly or through others, whose folder is a work repository's
-/// on a member among `peers` that shares it, as `recipients` tell. "step 'build' in folder
-/// 'app', a work repository's (it is on GitHub Enterprise, contoso.ghe.com)".
+/// on a member among `peers` that shares it, as `recipients` tell. "the results of step 'build'
+/// in folder 'app', a work repository's (it is on GitHub Enterprise, contoso.ghe.com)".
 pub(super) fn work_before(
     plan: &Plan,
     step: &Step,
@@ -46,7 +75,7 @@ pub(super) fn work_before(
                 .iter()
                 .find_map(|peer| work_folder(peer, folder, recipients))?;
             Some(format!(
-                "step '{}' in folder '{folder}', a work repository's ({reason})",
+                "the results of step '{}' in folder '{folder}', a work repository's ({reason})",
                 before.id
             ))
         })
@@ -63,8 +92,8 @@ fn work_folder(peer: &PeerInfo, folder: &str, recipients: &Recipients) -> Option
 }
 
 /// Why `step` doesn't go to `peer`, if it doesn't: `peer`'s machine isn't company-managed, and
-/// the step carries Microsoft 365 content or the results of a step in a work repository's
-/// folder (`carries`), or its own folder there is a work repository's, as `recipients` tell.
+/// the step carries Microsoft 365 content or what it is given of a work repository (`carries`),
+/// or its own folder there is a work repository's, as `recipients` tell.
 /// "a personal machine; work repositories stay on managed machines".
 pub(super) fn refusal(
     step: &Step,
@@ -105,7 +134,7 @@ pub(super) fn pinned_refusal(
             format!("folder '{folder}' there is a work repository ({reason}): {WORK_REPOS_STAY}")
         }
         (false, None, Some(work)) => {
-            format!("the step is given the results of {work}: {WORK_REPOS_STAY}")
+            format!("the step is given {work}: {WORK_REPOS_STAY}")
         }
         (false, None, None) => return None,
     };
@@ -180,8 +209,8 @@ pub(super) fn kept_off(
 }
 
 /// Why a sign-off fails when its approver is `name` (`id`) (#2311), if it does: what it shows
-/// carries Microsoft 365 content or the results of a step in a work repository's folder
-/// (`carries`), and `name`'s machine isn't company-managed, as `recipients` tell. "belton-devbox-ai
+/// carries Microsoft 365 content or what it is given of a work repository (`carries`), and
+/// `name`'s machine isn't company-managed, as `recipients` tell. "belton-devbox-ai
 /// is a personal machine; work repositories stay on managed machines".
 pub(super) fn sign_off_refusal(
     name: &str,

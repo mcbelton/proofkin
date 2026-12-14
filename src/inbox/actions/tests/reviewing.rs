@@ -137,6 +137,7 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         patch: None,
         model: Some("claude-opus-5.5".into()),
         note: None,
+        pull: None,
         built_on: None,
     };
     let record = RunRecord {

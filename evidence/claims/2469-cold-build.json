@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-COLD-BUILD-2469",
+      "area": "evidence",
+      "claim": "A failed build cache rename is retried at most three times, 500 ms apart, and stops as soon as it succeeds. If the cache stays locked, the worktree task runs its build from scratch, says why in its progress and signed result, and leaves the old cache intact. A real build check failure still fails the task (issue #2469).",
+      "tests": [
+        "lib::worktree::a_cache_rename_that_recovers_stops_retrying",
+        "lib::worktree::a_cache_rename_that_keeps_failing_returns_the_last_error_after_four_attempts",
+        "agents::a_locked_build_cache_is_reported_but_does_not_decide_the_tasks_result"
+      ]
+    }
+  ]
+}

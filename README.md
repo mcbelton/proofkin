@@ -4543,7 +4543,10 @@ zoom** goes back to 100%. How it is laid out is in [docs/plan-layout.md](docs/pl
   request step with the steps that lead to it, then the steps after the last one (a sign-off
   after the merge, for example). Each part has a header with its number and title (its pull
   request step's), its progress ("3/7 done · 1 running"), and its pull request and how it
-  stands (not open yet, open with how its CI stands, or merged), linked. A plan of one part
+  stands (not open yet, open with how its CI stands, or merged), linked. A pull request step
+  that a resumed run reuses links the pull request it ended with in the run it resumes, as
+  its card does; a run saved before Proofkin kept that link says how the step's pull request
+  ended, "its number not kept", and links nothing. A plan of one part
   has no headers.
 - **Folds**: a part's header folds and opens it, and **Expand all** opens every part. In a
   running plan, and in a run's report, the part the plan is in is open, and finished parts and
@@ -6403,7 +6406,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
 | `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)), or the time its member runs its checks after its model, which keep their own limits ([check time and timeouts](docs/check-time.md)). A timeout while it merges, or while it runs its checks, runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
-| `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), so the plan needn't repeat them. Its commit is titled with the issue's title. |
+| `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), then the comments people wrote on it by the time the run starts or resumes, newest first (each redacted, 10,000 characters in all, saying how many older ones were left out), so the plan needn't repeat them. The run's own tracking comments and apps' comments are left out; those a person wrote from the same account are kept. Each other step whose text names the issue (`#15`, `owner/repo#15` or its address) gets the same text, after its own issue's; one issue is never given twice, and issues the plan doesn't work on aren't given. Its commit is titled with the issue's title. |
 | `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot, its [hourly limit](#plan-hourly-limit) or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
 | `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
 
@@ -6497,7 +6500,11 @@ says; it isn't run on demand, nor by a merge round. Its output names the tests i
 
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options
 go before the task text (the plan check warns about one typed after it, but not text in
-backticks, which is taken as an example). Repeating an
+backticks, which is taken as an example). The plan check also warns, without refusing the
+plan, about a step whose text tells its task to run a command that needs the network, such
+as "Read the issue with `gh issue view 12`": a task's sandbox has no network, and the GitHub
+CLI can't sign in there. Mentioning one to say not to run it ("use the issue text you are
+given instead of `gh issue view`") is fine. Repeating an
 option that takes a list adds to it: `skill=adr skill=api-contract` is
 `skill=adr,api-contract`. `agent`, `attempts`, `apply`, `save`, `levels`, `timeout`, `issue`, `model` and `effort` are given once.
 
@@ -6561,7 +6568,10 @@ review @alice:app verify=test Check the change:
   Each takes the lowest free number. When a worktree is removed, only its untracked
   top-level cache folders, such as `target/`, `node_modules/` and `.venv/`, are moved to
   `.cache/<number>/` beside it. They move back into the next checkout at that number,
-  unless it tracks that name, in which case the saved cache is deleted. Housekeeping removes
+  unless it tracks that name, in which case the saved cache is set aside for cleanup.
+  If a cache still can't be moved after three brief retries, the worktree builds from scratch
+  for that cache. A task says why in its progress and result; a pull request round (fixing
+  CI, a conflict or review comments) says so only in its agent's log. Housekeeping removes
   them once no task used that number for 48 hours, and clears the largest once they pass
   40 GiB ([Housekeeping](docs/housekeeping.md#what-it-removes)). Different peers
   don't share caches. If a stopped agent left a worktree behind, Proofkin skips that
@@ -8306,7 +8316,10 @@ repository isn't linked.
 
 In plan text, `track:` says what the run works on, and `issue=` what a step works on.
 For a plan that does one issue's work, put `issue=#N` on the step that does the work.
-The step gets the issue's title and body, and its pull request closes the issue on merge.
+The step gets the issue's title, body and the comments people wrote on it, and its pull
+request closes the issue on merge. Each other step whose text names that issue (`#N`,
+`owner/repo#N` or its address) gets them too. Don't tell a step to run `gh issue view` or
+any other command that needs the network: its sandbox can't run them.
 Use `track:` to name its parent if it has one; otherwise leave `track:` out for a new run
 issue. `track: #N` is for an issue whose work is split into sub-issues: a run leaves the
 named issue open.

@@ -641,6 +641,39 @@ impl Api for Fake {
                 json!({ "repository": { "issue": { "comments": {
                     "pageInfo": { "hasPreviousPage": false, "startCursor": null }, "nodes": nodes } } } })
             }
+            "IssueComments" => {
+                let (_, login) = self.viewer.unwrap_or(("U1", "alice"));
+                let issues = self.issues.lock().unwrap();
+                let mut repo = serde_json::Map::new();
+                for part in query.split(": issue(number: ").skip(1) {
+                    let n: u64 = part.split(')').next().unwrap().parse().unwrap();
+                    let slug = format!(
+                        "{}/{}",
+                        variables["owner"].as_str().unwrap(),
+                        variables["name"].as_str().unwrap()
+                    );
+                    let key = self
+                        .foreign
+                        .filter(|(repo, number, _)| *repo == slug && *number == n)
+                        .map_or(n, |(_, _, stored)| stored);
+                    let found = issues.get(&key).map_or(Value::Null, |i| {
+                        // Written a minute apart, in order.
+                        let nodes: Vec<Value> = i
+                            .comments
+                            .iter()
+                            .enumerate()
+                            .map(|(at, (body, mine))| {
+                                let author = if *mine { login } else { "bob" };
+                                json!({ "body": body, "author": { "__typename": "User", "login": author },
+                                        "createdAt": format!("2026-01-01T{:02}:{:02}:00Z", at / 60, at % 60) })
+                            })
+                            .collect();
+                        json!({ "comments": { "totalCount": nodes.len(), "nodes": nodes } })
+                    });
+                    repo.insert(format!("n{n}"), found);
+                }
+                json!({ "repository": repo })
+            }
             "IssueMarks" => {
                 let issues = self.issues.lock().unwrap();
                 let i = &issues[&Fake::number(variables["id"].as_str().unwrap())];
@@ -838,6 +871,11 @@ pub(super) fn config() -> TrackerConfig {
     }
 }
 
+/// `body` as a run's tracking comments it, marked as its own (see [`tracking_comment`]).
+pub(super) fn said_by_tracking(body: &str) -> String {
+    format!("{body}\n\n{TRACKING_COMMENT}")
+}
+
 pub(super) const CROSS_REPO_PLAN: &str =
     "track: acme/app#10\ndocs @worker:app issue=acme/docs#10 Document it";
 
@@ -914,6 +952,7 @@ pub(super) fn done(peer: &str, evidence: Option<Evidence>) -> StepState {
         patch: None,
         model: Some("claude-sonnet-5.5".into()),
         note: None,
+        pull: None,
         built_on: None,
     }
 }

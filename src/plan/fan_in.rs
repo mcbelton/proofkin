@@ -209,6 +209,7 @@ mod tests {
             patch: patch.map(Into::into),
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         (id.to_owned(), state)
@@ -412,6 +413,7 @@ mod tests {
                     verified,
                     model,
                     note,
+                    pull,
                     built_on,
                     ..
                 } => StepState::Done {
@@ -422,6 +424,7 @@ mod tests {
                     patch: Some(patch.into()),
                     model,
                     note,
+                    pull,
                     built_on,
                 },
                 other => panic!("not done: {other:?}"),

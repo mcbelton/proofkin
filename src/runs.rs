@@ -838,6 +838,7 @@ impl RunRecord {
                 patch: _,
                 model: _,
                 note: _,
+                pull: _,
                 built_on: _,
             } = &s.state
             else {
@@ -1146,6 +1147,14 @@ impl RunRecord {
         }
         if let Some(note) = s.state.note() {
             md += &format!("- Note: {note}\n");
+        }
+        if let Some(pull) = s.state.finished_pull() {
+            let ended = if pull.merged {
+                "merged"
+            } else {
+                "closed without being merged"
+            };
+            md += &format!("- Pull request: #{} {ended}: {}\n", pull.number, pull.url);
         }
         if let Some((run, from)) = step.base.as_deref().and_then(|b| b.split_once(':')) {
             md += &format!("- Started from the commit of step {from} of evidence run {run}\n");
@@ -1625,6 +1634,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         }
     }
@@ -2066,6 +2076,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
             built_on: None,
         };
         states.insert("ask".to_owned(), answer);
