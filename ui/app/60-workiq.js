@@ -262,7 +262,7 @@ async function signOutWorkiq() {
     body: "Plans on this agent, and digital workers that use its account, can't use Microsoft 365 work context until you sign in again. "
       + (workiq?.connection === "hosted" ? "Its token is removed from this machine." : "The Work IQ CLI itself stays signed in.")
       + " The budgets and the audit file stay.",
-    confirm: "Sign out",
+    confirm: "Sign out of Work IQ",
     danger: true,
   });
   if (!ok) return;
@@ -398,7 +398,7 @@ async function addAllToBoard(t, button) {
   const ok = await confirmDialog({
     title: `Put ${t.repo}'s issues on the board?`,
     body: "Every issue and pull request goes on it: open issues to do, open pull requests in review, closed and merged ones done. Statuses already set stay.",
-    confirm: "Put them on the board",
+    confirm: "Put issues on the board",
   });
   if (!ok) return;
   button.disabled = true;
@@ -535,7 +535,7 @@ async function unlinkTracker(tasks) {
   const made = trackerInBoards(t)
     ? "The work items made so far stay in Azure Boards."
     : "The issues made so far stay on GitHub.";
-  const confirm = tasks ? "Stop tracking tasks" : "Stop tracking";
+  const confirm = tasks ? "Stop tracking tasks" : "Stop tracking plans";
   const ok = await confirmDialog({
     title: tasks ? "Unlink the tasks tracker?" : "Unlink the main tracker?",
     body: `${next} ${made}`,

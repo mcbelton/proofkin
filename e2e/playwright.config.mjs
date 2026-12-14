@@ -34,5 +34,7 @@ export default defineConfig({
     { name: "streams", testMatch: /streams\.spec\.mjs/ },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
+    // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9).
+    { name: "dialogs", testMatch: /dialog-contract\.spec\.mjs/, use: { colorScheme: "light" } },
   ],
 });

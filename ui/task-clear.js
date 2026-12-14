@@ -270,8 +270,9 @@ async function taskClearShownFinished(shown) {
   const ok = await confirmDialog({
     title: `Clear the ${words} shown?`,
     body: `The ${words} shown, done or cancelled, leave this list, a plan with all its steps and the runs that resume it.${rest} Failed plans and tasks stay until you clear them, and so do evidence runs.`,
-    confirm: "Clear finished",
+    confirm: `Clear ${words}`,
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -293,8 +294,9 @@ async function clearPickedTasks() {
   const ok = await confirmDialog({
     title: `Clear ${words}?`,
     body: `The ${words} you selected leave this list, a plan with all its steps and the runs that resume it. The rest of Tasks stays, and so do evidence runs.`,
-    confirm: "Clear selected",
+    confirm: `Clear ${words}`,
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   const body = taskClearBody(taskClearPicked, state.tasks);

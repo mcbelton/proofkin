@@ -611,7 +611,7 @@ async function ideaStart() {
       const ok = await confirmDialog({
         title: `Create ${made.visibility} ${made.slug}?`,
         body: `${made.summary} Then the flow starts there.`,
-        confirm: "Create and start",
+        confirm: "Create repository and start",
         focusFallback: () => $("#idea-new-submit"),
       });
       if (!ok) {

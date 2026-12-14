@@ -11196,8 +11196,8 @@ It opens these screens and dialogs:
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
   started, and its Set up more with each capability's guided steps.
 
-It opens each at 1024, 1440 and 1920 px wide, in the light and the dark theme. A test fails
-when:
+It opens each at 390 (a phone, 390 × 844), 1024, 1440 and 1920 px wide, in the light and the
+dark theme. A test fails when:
 
 - an element spills past its container or the window, or its text is cut off (content a
   scrolling container lets you scroll to is fine);
@@ -11206,7 +11206,25 @@ when:
   fails;
 - a line breaks inside a word, such as a step name at its hyphen (a run of more than 48
   characters without a space, such as a ticket or a hash, may break);
-- axe finds a serious or critical accessibility issue.
+- axe finds a serious or critical accessibility issue, under WCAG 2.1 AA, WCAG 2.2 AA or its
+  best practices;
+- a control is under 24 × 24 px and a 24 px circle on it reaches another control or another
+  small one's circle (WCAG 2.5.8; a checkbox counts with the label it sits in, and a link in
+  a sentence is left alone; `e2e/ux/target-size.mjs`);
+- a control that takes the focus, as Tab moves through the screen, is hidden whole under
+  something the page draws, such as a sticky footer (WCAG 2.4.11;
+  `e2e/ux/focus-obscured.mjs`, run after the screenshot).
+
+The checks are rules of #2565 ([e2e/ux/rules.mjs](e2e/ux/rules.mjs)): axe's WCAG 2.2 AA and
+best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, and a finding of
+the checks above at 390 px rule 15. Each finding is one of three kinds, and the test's output
+says which: a gating rule's finding fails the test; a **known finding**, one a gating rule
+raises on today's UI that no small fix clears, is listed by name in `KNOWN` in that file and
+printed on every run (`known finding, rule 2, <screen> at <width> px, <theme>: …`) without
+failing, until its issue is fixed and its entry removed (a run says when an entry is no longer
+seen); a report-only rule's finding is printed (`report only, rule N, …`) and never fails.
+`ux-report/summary.md` lists the known and the report-only findings apart from the failures,
+so each can become its own issue.
 
 A screen can add assertions of its own (`measure` in `e2e/ux/screens.mjs`). The Peers pane
 checks that each machine's numbers and each chart's range in words read whole: in a column
@@ -11246,7 +11264,7 @@ message box leaves the list of conversations and the feed beside it about 180 px
 agent's Work IQ sign-in hint keeps `--profile` whole, and an error's toast is white on the
 light theme's red and dark on the dark theme's.
 
-Each failure names the screen, width, theme, check, element and measurement. Each test
+Each failure names the screen, width, theme, rule, check, element and measurement. Each test
 keeps a screenshot of its screen. `ux-report/summary.md` lists every failure, grouped by
 screen.
 
@@ -11257,6 +11275,16 @@ in one browser context, one shown and four hidden and then all shown, each save 
 sharing and hold one live stream at most; a hidden tab closes its stream and, shown again,
 shows a change made meanwhile, in its open private chat too; and a save the agent never
 answers gives its button back with the message once the page's clock passes 15 s.
+The `dialogs` project (`e2e/tests/dialog-contract.spec.mjs`) checks the dialog contract
+(#2565). Rule 8 reads every confirmation in the scripts the page serves, and fails one whose
+title or button says "Are you sure?", "OK" or "Confirm", whose action label doesn't name a verb
+and its object ("Turn off" fails, "Stop connections" passes), or that leads to a merge without
+opening on Cancel. Each one is then shown through the page's own `confirmDialog`: an
+alertdialog named by its title, whose first focus is Cancel exactly when it can't be undone.
+**Release all merges** is opened from Settings as a person opens it, and Escape keeps every
+merge held. Rule 9 opens each form dialog: unchanged, Escape and its Cancel close it at once;
+changed, each asks "Discard …?" with **Keep editing** focused, Keep editing goes back to the
+field with the edit kept, and **Discard** closes it.
 The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
 that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
@@ -11278,6 +11306,7 @@ npx playwright install chromium     # once; on Linux add --with-deps
 npx playwright test                 # all: the self-test and every screen in both themes
 npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
+npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
 npx playwright test --project light -g "Plan table"
 npx playwright show-report ux-report/html
 node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C

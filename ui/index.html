@@ -1647,7 +1647,7 @@
     </form>
   </dialog>
 
-  <dialog id="schedule-dialog" aria-labelledby="schedule-h">
+  <dialog id="schedule-dialog" aria-labelledby="schedule-h" data-discard="this schedule">
     <form method="dialog" id="schedule-form" novalidate>
       <h2 id="schedule-h">Schedule this plan</h2>
       <p class="muted small" id="schedule-desc">This agent runs the plan on its own while it runs, in its local time. Each run is saved under Evidence runs, and a run never overlaps the previous one.</p>
@@ -1703,13 +1703,13 @@
     </form>
   </dialog>
 
-  <dialog id="confirm-dialog" aria-labelledby="confirm-h" aria-describedby="confirm-body">
+  <dialog id="confirm-dialog" role="alertdialog" aria-labelledby="confirm-h" aria-describedby="confirm-body">
     <form method="dialog" id="confirm-form">
-      <h2 id="confirm-h">Are you sure?</h2>
+      <h2 id="confirm-h"></h2>
       <p id="confirm-body" class="confirm-body"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="confirm-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="confirm-ok" value="ok">OK</button>
+        <button type="submit" class="btn primary" id="confirm-ok" value="ok"></button>
       </div>
     </form>
   </dialog>
@@ -2498,7 +2498,7 @@
     </div>
   </dialog>
 
-  <dialog id="standin-answer-dialog" aria-labelledby="standin-answer-h" aria-describedby="standin-answer-intro">
+  <dialog id="standin-answer-dialog" aria-labelledby="standin-answer-h" aria-describedby="standin-answer-intro" data-discard="your answer">
     <form id="standin-answer-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-answer-h">Answer a question</h2>
       <p class="muted small" id="standin-answer-intro">Write your answer, then send it to the asker, save it to a topic, or both. Either marks the question done.</p>
@@ -2559,7 +2559,7 @@
     </form>
   </dialog>
 
-  <dialog id="standin-gap-dialog" aria-labelledby="standin-gap-h" aria-describedby="standin-gap-intro">
+  <dialog id="standin-gap-dialog" aria-labelledby="standin-gap-h" aria-describedby="standin-gap-intro" data-discard="your answer">
     <form id="standin-gap-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-gap-h">Answer and save as FAQ</h2>
       <p class="muted small" id="standin-gap-intro">One answer for the questions of this knowledge gap that still wait for you. It is saved once to the topic as an FAQ entry, so the <span class="whole-word">stand-in</span> answers from it next time, and each question is marked done. Nothing is sent to the askers.</p>
@@ -2585,7 +2585,7 @@
     </form>
   </dialog>
 
-  <dialog id="standin-draft-dialog" aria-labelledby="standin-draft-h" aria-describedby="standin-draft-intro">
+  <dialog id="standin-draft-dialog" aria-labelledby="standin-draft-h" aria-describedby="standin-draft-intro" data-discard="your edits to the answer">
     <form id="standin-draft-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-draft-h">Edit the stand-in's answer</h2>
       <p class="muted small" id="standin-draft-intro">Change its answer, then send it, or save your edit to send later. Sending marks the question done.</p>
@@ -2607,7 +2607,7 @@
     </form>
   </dialog>
 
-  <dialog id="standin-grade-dialog" aria-labelledby="standin-grade-h" aria-describedby="standin-grade-intro">
+  <dialog id="standin-grade-dialog" aria-labelledby="standin-grade-h" aria-describedby="standin-grade-intro" data-discard="your grade">
     <form id="standin-grade-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-grade-h">Grade the stand-in's answer</h2>
       <p class="muted small" id="standin-grade-intro">It practices where this was asked, so it posted nothing. Your grade counts toward the place's score to go live, and the question becomes one of the place's eval cases. Grading marks it done.</p>
@@ -2655,7 +2655,7 @@
     </form>
   </dialog>
 
-  <dialog id="monitor-dialog" aria-labelledby="monitor-h">
+  <dialog id="monitor-dialog" aria-labelledby="monitor-h" data-discard="this monitor">
     <form method="dialog" id="monitor-form" novalidate>
       <h2 id="monitor-h">Add a monitor</h2>
       <p class="muted small">This agent runs a check of one of its folders again and again while it runs, measures availability against your objective, and opens an incident when the check keeps failing. Troubleshooting guides in Knowledge (or the debugging agent) then try to fix it.</p>
@@ -3092,7 +3092,7 @@
     </div>
   </dialog>
 
-  <dialog id="pull-dialog" aria-labelledby="pull-h">
+  <dialog id="pull-dialog" aria-labelledby="pull-h" data-discard="this pull request">
     <form method="dialog" id="pull-form" novalidate>
       <h2 id="pull-h">Open a pull request</h2>
       <p class="muted small" id="pull-intro"></p>
@@ -3711,7 +3711,7 @@
     </form>
   </dialog>
 
-  <dialog id="inbox-handler-dialog" class="wide" aria-labelledby="inbox-handler-h">
+  <dialog id="inbox-handler-dialog" class="wide" aria-labelledby="inbox-handler-h" data-discard="this handler">
     <form id="inbox-handler-form" class="tool-form inbox-handler-form" novalidate>
       <h2 id="inbox-handler-h">Add a handler</h2>
       <p class="muted small">While the agent runs, it runs every 2 minutes on the requests waiting for you that triage gives its kind, from any source: Proofkin's rules first, then your stand-in's model, which may propose only the actions you give it here. Everything it posts carries the AI label.</p>
@@ -4087,7 +4087,7 @@
     </div>
   </dialog>
 
-  <dialog id="pr-dialog" aria-labelledby="pr-h">
+  <dialog id="pr-dialog" aria-labelledby="pr-h" data-discard="this pull request">
     <form method="dialog" id="pr-form" novalidate>
       <h2 id="pr-h">Open a pull request</h2>
       <p class="muted small" id="pr-desc"></p>
@@ -4107,7 +4107,7 @@
     </form>
   </dialog>
 
-  <dialog id="idea-new-dialog" aria-labelledby="idea-new-h">
+  <dialog id="idea-new-dialog" aria-labelledby="idea-new-h" data-discard="this idea">
     <form method="dialog" id="idea-new-form" novalidate>
       <h2 id="idea-new-h">New from an idea</h2>
       <div id="idea-new-fields">

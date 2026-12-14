@@ -5,6 +5,28 @@ configure what peers may use. These guidelines keep it calm, predictable and
 accessible. Every UI change follows them, and the checklist at the end is part of
 its definition of done.
 
+Proofkin is a single-owner, local-first control room for supervising many long-running AI
+runs on remote machines: a run console, an approval queue, a notification inbox, a tool that
+drafts replies (the Stand-in) and a settings-heavy admin surface. Its actions have outside
+effects (merging, posting as the owner in GitHub or Teams), its inputs are text from other
+people, and the owner is often away. Its main UX failures are therefore not slips of
+usability but trust set wrongly, approval fatigue, stale or missing information and a draft
+taken for a sent message. The rules below, from the research in
+[#2565](https://github.com/mcbelton/proofkin/issues/2565), are written against those.
+
+Two labels mark a rule that isn't the whole story yet:
+
+- **Proposed**: the research disagrees with how Proofkin works today and the owner hasn't
+  decided. The rule is written as proposed, the rule it would replace stays in force, and
+  nothing changes until the owner decides. They are gathered under
+  [Proposed rules](#proposed-rules).
+- **To follow**: the rule needs a control or a state the UI doesn't have yet (each is a
+  follow-up issue). Build it to this rule when it lands, and until then don't describe it as
+  there.
+
+Numbers such as 7-second toasts or 44 px targets on phones come from sources and judgement,
+not from a standard; where a number is WCAG's, it says so.
+
 ## Principles
 
 1. **Clear before clever.** Say what a control does in plain words ("Offer
@@ -16,11 +38,19 @@ its definition of done.
    the most restrictive minimum access for MCP servers). Destructive actions ask
    first, in the page, naming what is lost and what stays.
 4. **Never lose work.** Typed input survives mode switches, dialog backdrop
-   clicks and failed requests. Errors leave the form filled in.
+   clicks and failed requests. Errors leave the form filled in. Closing a changed
+   form dialog asks first.
 5. **Secrets stay hidden.** Keys and tokens are typed into password fields, are
    never sent back to the page and show as `***` in listings.
 6. **Same thing, same look.** A status, an access level or a time looks the same
    everywhere (see the components below).
+7. **The owner decides what speaks for them.** Proofkin merges, approves and posts in the
+   owner's name, and reads text the owner didn't write. Show what will act, by which rule
+   and on whose words, and keep stopping it cheap (see [Agent trust and
+   autonomy](#agent-trust-and-autonomy) and [Security-sensitive UX](#security-sensitive-ux)).
+8. **Live data stays put.** The owner comes back to a page that kept changing. Nothing moves
+   under the pointer or under a decision, and what changed meanwhile is said once (see
+   [Live data](#live-data)).
 
 ## Layout
 
@@ -117,7 +147,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
 - **Buttons:** one primary button per form or dialog (the action it exists for),
   on the right; Cancel to its left. Labels are verbs with an object ("Import
   plugin", "Save changes"). `.danger` for destructive actions. While a request
-  runs, the button is disabled and says so ("Importing…").
+  runs, the button is disabled and says so ("Importing…"). (Proposed: keep focus on a busy
+  button instead; see [Proposed rules](#proposed-rules).)
 - **Icons on buttons** (#1874): a `.btn` that does a common action shows its icon before its
   label: `data-icon="name"` in `ui/index.html`, `"data-icon": "name"` in `el()`. The stylesheet
   draws it (`.btn[data-icon]::before` in `ui/app.css`) as a mask in the text's color, so it
@@ -149,11 +180,47 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   is underway but only waits, its badge and the chip's accessible name say what it waits
   for: teal for GitHub, the merge, a retry, another peer, or a free slot; amber for a
   person or a sign-off. The badge's tooltip keeps the details.
+  - **One closed vocabulary.** Keep what a part is doing (its lifecycle: Waiting, Running,
+    Paused) apart from how it ended (its outcome: Done, Failed, Skipped, Cancelled), with one
+    word, one icon and one color per state, the same on a card, the summary strip, the graph
+    and the feed. A new word is a new state, never a synonym: two words make the owner wonder
+    whether they are two states. *To follow:* Paused (it
+    resumes) and Skipped (it won't run) share a chip today; give them their own, and add
+    **Needs you**, **Timed out**, **Cancelling** and **Lost contact**. Lost contact is never
+    Failed: the work may be running still, and calling it failed invites a second run.
+  - **Roll up to the worst child, in words, most severe first.** A plan's card says "1 failed
+    · 2 need sign-off · 5 done", not "Running" because one part is. A count with no word,
+    or only a color, says nothing to a screen reader or a colorblind owner.
+  - **Failures first, recovery beside them.** A plan that finished or paused opens with its
+    failed and needs-action steps expanded and the passed ones collapsed. Each failed step
+    shows its error, one recovery button and a link to itself, so the owner can paste it to
+    someone. Why: what went wrong is what the owner came back for.
+  - **A log or step output pane** has **Pause** and **Follow**, a search scoped by what it
+    covers ("in 3 open steps") and a **Clear** that asks first. A stream never traps the
+    page's scrolling: the wheel scrolls the page once the pane is at its end. Why: a log that
+    keeps moving can't be read, and one that keeps the wheel traps the page.
+  - **Cancel, Hold and Re-run are staged.** Say what stops and what is kept, and offer the
+    gentler option first (**Hold** before **Cancel**). A stop that has to reach several
+    peers reads "Cancelling…" per part until each confirms, names those still stopping, and
+    offers **Force stop** after a stated time. Resume says what it keeps: "Resume from
+    step 4 · 3 finished steps kept". Why: a stop that says "Cancelled" while a peer still works
+    invites a second run. *To follow:* the per-part "Cancelling…" and **Force
+    stop**.
+  - **An approval gate shows its policy, its reason, its consequence and its lifecycle
+    before its buttons.** Name the buttons by their outcome ("Approve and merge"), show a
+    deadline or "no deadline", and then say "Timed out" when it
+    passes. "Auto-approved by policy (repo X)" never looks like a person's approval, and a
+    Stand-in draft never counts as the owner's. A gate is where approval fatigue starts: the
+    less a card makes the owner work out, the less they click through.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
   the item, not hidden in menus. A peer's title line is its name and what it is doing (its
   load badge); meta lines are muted, never link-colored, and a long description shows two
   lines with **More**.
+  - **Cards or a compact list.** A list of work (Tasks) can offer both: cards for reading, a
+    compact list for scanning many, the owner's choice remembered per browser. In a compact
+    list, numbers are tabular (`font-variant-numeric: tabular-nums`) and right-aligned, so
+    durations and counts line up. Why: reading one run and scanning fifty are different jobs.
 - **Names** (#1890): where people read who did something or which peer it was, show the
   name they chose. The owner is their display name (**Your name**, `state.me.display_name`)
   in the header and on their own feed lines, else the profile's name; a peer's owner is the
@@ -292,14 +359,32 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   `change`; a refused one shows in its `.form-error` (`role="alert"`) under the field,
   keeping what was typed, and what an edit did is said in a polite live region. The panel
   is drawn again only when its step changed, and keeps the focused field.
-- **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. The
-  title names the object; the body says what is lost and what stays; the confirm
-  button repeats the verb ("Delete schedule"). A release that leads to a merge asks
+- **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. It is an
+  `alertdialog`. Every caller passes its own `title` and `confirm`: there is no "Are you
+  sure?" or "OK" to fall back on, and a missing one throws. The title names the object;
+  the body says what is lost and what stays; the confirm button says the verb and its
+  object ("Delete schedule", "Release hold on #1190", "Start plan 668 now"). `danger`
+  only makes the button red. An action that leads to a merge or can't be undone passes
+  `irreversible`, so the first focus is on Cancel and a stray Enter does nothing; any
+  other confirm starts on its action. A release that leads to a merge asks
   first too, and says when the merge happens: "Release the hold on #1190? The boss
   merges it as soon as it's ready: CI passed and sign-offs approved." (#1198). Such a
   button never takes the place of another (Hold merge next to Pause step): put it with
   what it releases, so a click meant for a neighbour, or one while the card is drawn
-  again, can't land on it.
+  again, can't land on it. The UX check's `dialogs` project fails a confirmation that breaks
+  this, read from the scripts' text: a label with no object ("Turn off", "Undo it") fails.
+  Its contract (an `alertdialog`, where focus starts, no generic words) is under
+  [Dialogs](#dialogs).
+- **Leaving a changed form dialog:** `guardDialog()` guards every dialog. A dialog whose
+  content is a form, and whose fields changed since it opened or since its form was last
+  sent, or whose send failed (a `.form-error` says why), asks before Escape or its
+  Cancel or ✕ Close button (`#<name>-cancel`, `#<name>-close`) throws the changes away:
+  "Discard <what>?" (the dialog's `data-discard`, else "your changes"), with **Keep
+  editing**, which has the focus and goes back to the field, and **Discard**. Unchanged,
+  or sent and staying open to show the result, it closes at once. A backdrop click never
+  closes it once something was typed. The plan
+  editor isn't a form dialog: closing it keeps its text in the composer. The UX check's
+  `dialogs` project opens each form dialog and checks both ways.
 - **Settings switches:** an on/off setting is a `<button role="switch">` with
   `aria-checked`, named by the setting, not the action ("Merge pull requests
   automatically", not "Turn off automatic merges"). Under it, a state line (`On`, `Off`,
@@ -356,6 +441,72 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   composer: they show at the bottom left on wide screens and at the top on phones.
   They never repeat what the page already says: a tab with no session loads nothing
   and says why in the feed, and one whose session ended says so once, in its banner.
+  - **Persistence follows severity.** Errors, warnings and completions persist: a toast is
+    only the echo of the owner's own, immediate action. A plan that finishes or fails while
+    the owner is away gets its card's state and a feed or Inbox entry, never only a toast
+    that was gone before they looked.
+  - A toast stays at least 7 seconds, pauses while the pointer or focus is on it, and at most
+    4 show at once (the rest wait). A toast that carries an action (**Undo**) stays until
+    the action's time is up. Anything a person must read or act on is not a toast. Why: a toast
+    gone before it was read is a message lost.
+
+## Agent trust and autonomy
+
+Proofkin's handlers and the Stand-in act in the owner's name. The risk is not that the owner
+can't find a button but that they trust a draft too much, or too little, or click through
+approvals until none is read. These rules keep the owner's trust matched to what an output
+deserves. The policies are in [docs/inbox.md](inbox.md#policies) and the Stand-in's in
+[docs/stand-in.md](stand-in.md).
+
+- **Show autonomy as a dial, per action, defaulting to the lowest useful level.** Every Inbox
+  item and Stand-in draft carries a text chip for the policy that governs it (`off`,
+  `practice`, `ask`, `auto`), per repository and per action: "review: ask · approve: auto in
+  contoso-labs/widgets". Why: a policy the owner can't see on the thing it governs is a policy
+  they forget. A new repository or handler starts at `practice` or `ask`, and raising a level
+  is a deliberate step (see [Settings](#settings)). `practice` is a dry run: its draft says
+  "Practice: nothing is posted".
+- **Every `auto` path has a stop and a log, and the stop reaches sub-work.** *To follow:* a
+  **Stop all auto handlers** control in the Inbox's head and in Settings; Cancel and Hold
+  that reach every peer and squad step; **What your handlers did**, a list of every
+  autonomous action with **Undo** where its host allows (the audit log has them today). Why:
+  an owner who is away can only trust `auto` if they can end it from wherever they are.
+- **Preview the intent before a consequential action, with three exits:** **Proceed**,
+  **Edit** and **Handle it myself**. Say each step as a plain action: "Merge #1190 into main
+  after CI passes", not "Run merge step". Why: the owner approves what they understood, not
+  what the model called it.
+- **Explain *why* with recorded facts, next to the action.** Show the policy applied ("repo
+  X: approving = auto"), the inputs (as links) and what it declined to do, and go deeper as
+  the stakes rise. Build it from policy and evidence records, never from the model's prose,
+  and keep citations apart from the body so they can't be mistaken for it. Why: a model's own
+  account of its reasons can be wrong; the records can't.
+- **Calibrate trust on the output itself.** Say its scope, its sources and its uncertainty in
+  words: "Based on 3 sources; couldn't see the Teams thread", "Likely", "Unsure". No
+  percentages: nobody measured them, and a number reads as fact. Why: people check what
+  looks doubtful and wave through what looks fluent.
+- **When unsure, scope down.** Ask one question, offer up to 3 labelled options with the most
+  likely first, or queue it for the owner. Never guess a consequential action: a wrong guess
+  acts in the owner's name.
+- **Label AI authorship where it is read and where it is sent, and make a draft look unlike
+  a sent item.** A draft says "Draft – nothing sent" and shows its audience. A posted item
+  says "Posted by Stand-in for you, 09:41" with its AI label (the label
+  [docs/inbox.md](inbox.md) promises on everything a handler posts). Words and an icon, never
+  only color or position: the failure to prevent is a draft read as sent, or a sent message
+  read as a draft.
+- **Make correction cheap.** **Edit**, **Undo** and **Retry** sit next to generated content.
+  Acknowledge feedback and say what it changes: a grade says "Counts toward triage accuracy;
+  doesn't change triage". An error is repaired in plain words, not apologised for. Why: once
+  correcting costs more than doing it by hand, the owner stops correcting.
+- **Design review as a task, and expect over-trust.** A sign-off card inlines the diff
+  summary, the check results and the source links, and marks what it couldn't verify. Why: a
+  card that only asks "Approve?" gets approved unread. *To
+  follow:* count how often an approval is given unchanged and untouched, and treat a rate
+  near 100% as a warning, not a success.
+- **Show the speed and cost trade-off where a model or an effort is picked.** Give relative
+  speed and cost in words, a recommended default, and the run's real time afterwards, and
+  announce when a default changes. When the boss got `--providers copilot`, plan drafting
+  silently defaulted to max effort: a draft took about 1.4 minutes at high and about 7 on
+  average at max, up to 54. Why: a default that silently got five times slower looks like a
+  hang.
 
 ## States
 
@@ -386,6 +537,99 @@ hidden (a collapsed pane or card, another tab's pane on a phone, the page under 
 view not chosen): it puts its drawing off with `deferWhileHidden()` and is drawn once, with the
 latest, as it shows again, or at once (`drawPutOff(node, true)`) for a link that goes to one of
 its cards. The counts it gives elsewhere (a pane's head and rail) change all the same.
+
+## Live data
+
+Runs go on for minutes or hours on other machines, and the owner looks away. These rules keep
+what the page shows true, still while someone reads it, and honest when it can't be.
+
+- **Climb the wait ladder.** An action is acknowledged at once; past about 10 seconds, show
+  honest progress: steps of the total, the current step, elapsed time and a way out ("Step 3
+  of 7 · running 2:14 · Cancel"). Never an invented percentage or time left. A spinner is
+  only for a fetch inside one card. Why: an invented number is read as a promise.
+- **Acknowledge a click within 100 ms, and be optimistic only where it can be undone.**
+  Marking something read can show at once; **Approve**, **Merge** and **Send** stay
+  "Approving…", "Merging…" and "Sending…" until the server confirms, and carry an idempotency
+  key so a second click or a retry can't act twice. Why: a click with no answer gets clicked
+  again, and a merge shown as done before it failed has already been believed. *Proposed:*
+  mark a busy button `aria-disabled`, keeping its focus, instead of `disabled` (see
+  [Proposed rules](#proposed-rules)).
+- **Needs you is a state of its own.** *To follow:* work that waits for the owner is pinned
+  above everything else, says in itself what it is, where, why, since when and what to
+  decide, and can't be dismissed until it is resolved. Tasks groups it under **Needs you**
+  today; the follow-up makes it a lifecycle state and a strip. Why: what waits for the owner
+  is the one thing the page must not let them miss.
+- **Layer background completion, quietly.** An in-page summary first; a count in the tab's
+  title while the tab is hidden; a system notification only for **Needs you** and for work
+  that finished, with permission asked from a click, never on load. Hidden tabs close the
+  event stream (#2020), so refetch on return and say what changed ("Since you were away: 2
+  plans finished, 1 needs you"). Once seen, a notice goes quiet. Why: a notification for every
+  step teaches the owner to ignore them all.
+- **Live data never moves under the pointer or under a decision.** While the pointer or
+  focus is inside a card, or an approval dialog is open, hold the order and size of what
+  is on screen and queue the changes behind "Show 3 updates". Reserve a fixed slot for a
+  card's "now doing" line so a longer line doesn't shift the buttons. If the content of an
+  approval changes while it is open, say "Updated 12:04 · Review changes" and don't swap it
+  silently: a click on the old button must not approve the new content (the Inbox's sign-off
+  already names the change's SHA-256 and refuses another).
+- **A real pause for live updates.** *To follow:* a **Pause live updates** button
+  (`aria-pressed`) that covers the feed, Tasks and the run stats, and reads "Paused · 3
+  updates waiting" (WCAG 2.2.2: information that updates by itself for more than 5 seconds
+  needs a way to pause it).
+- **Announce transitions, not ticks.** A polite status says only that a part finished or
+  failed, that something entered or left **Needs you**, or that the connection was lost or
+  came back, and joins a burst ("4 steps finished"). A live region holds no elapsed time, no
+  percentage and no button. A newest-first feed is `role="feed"`. Why: a screen reader that
+  says every tick can't say anything else.
+- **Stale data and a lost connection are visible states.** Show how fresh a view is ("Live ·
+  updated 12:04:31"). On a lost event stream keep the cards, mark them "last seen" and show
+  one banner, "Reconnecting…", that clears itself (the header's connection pill says
+  "Reconnecting…" today). Work out elapsed time from timestamps, not from a counter that
+  stopped with the stream. Why: an old view that looks live is believed. *To follow:* the
+  "last seen" marks and the freshness stamp.
+- **Reduce motion without freezing the "alive" signal.** Under `prefers-reduced-motion`, a
+  running part shows a still icon and ticking elapsed text rather than nothing. Keep about
+  3 animations running on a screen at most. Why: a still screen reads as a stuck run.
+
+## Inbox and triage
+
+The Inbox ([docs/inbox.md](inbox.md)) is a queue of what people ask the owner for, and the
+risk is a queue that hides what matters or looks emptier than it is.
+
+- **Queue by who must act.** Sections: **Needs you**, **Handlers working**, **Snoozed**,
+  **Ignored**. Only **Needs you** drives badges and the tab title. Rank it by what it blocks:
+  sign-offs and merges, then replies, then grading. New arrivals show "3 new – show" and never
+  reorder rows under the pointer or focus. Why: a badge that counts everything stops meaning
+  anything. *To follow:* **Handlers working** and **Snoozed**;
+  today the Inbox has the requests' states (`waiting`, `new`, `triaged`, `ignored`).
+- **Every row says why it is there and what became of it.** A reason chip ("Mentions you in
+  #widgets", "Review requested") and an outcome chip ("practice draft", "auto – done
+  09:41"), both words, both filterable. Why: the owner decides faster, and checks what a
+  handler did without opening it.
+- **Snooze before Ignore, and let an ignored request return on a new direct ask.** *Proposed
+  for the second half:* a request the owner ignored comes back when someone asks them
+  directly again (a new @mention or a new review request), and says so; ordinary chatter
+  doesn't bring it back. Today an ignored request stays ignored until retriage
+  ([docs/inbox.md](inbox.md#requests)), and that stays the rule until the owner decides.
+  *To follow:* **Snooze**. Either way, **Undo** stays inline on the row that was ignored or
+  snoozed, not in a toast alone. Why: most of what the owner puts off they mean to come back
+  to, and Ignore is for good.
+- **Bulk actions act only on rows that are both selected and visible, and say how many.**
+  "Ignore 4 requests"; "4 of 12 shown selected · 3 hidden by filters". A filter that hides
+  a selected row deselects it. A list of rows with buttons in them is a list, not an ARIA
+  listbox. Why: acting on rows the owner can't see is acting without their knowing.
+- **Single-key shortcuts are scoped, or can be turned off, and are listed.** A key that
+  types a character (WCAG 2.1.4, level A) only works while focus is in the control it
+  belongs to, or can be turned off or remapped. List them in a "?" dialog and in
+  `aria-keyshortcuts`. The Tasks find's **/** works anywhere on the page but a text field or
+  a dialog, so it needs a switch that turns it off (*to follow*). Why: someone using speech
+  input or a sticky key can fire a one-key shortcut by accident.
+- **Four different empty states: loading, empty, nothing found, and a source that failed.**
+  An error is never "inbox zero". "Nothing waits for you · checked 09:42 · Teams, GitHub OK"
+  is not "Teams couldn't be read: Retry", and the second is an alert that names the source.
+  A filter that finds nothing says so and offers **Clear**. Why: an empty list after a failed
+  read says all is well when nothing was checked. *To follow:* the Inbox's four
+  states in full.
 
 ## Forms
 
@@ -449,6 +693,118 @@ its cards. The counts it gives elsewhere (a pane's head and rail) change all the
   color never carries the meaning alone; `#N` links only to the linked tracker's issues.
   What a message links never changes who gets it.
 
+### Forms: more rules
+
+- **Validate on submit first.** After a failed submit, check again as the owner types and
+  clear each error the moment its field passes. Check on blur only what is cheap and certain
+  (a missing `@`, a malformed id). Why: an error shown while someone is still typing the
+  answer is wrong at that moment.
+- **On a failed submit, say what is wrong in two places.** For a form of several fields, a
+  summary at the top ("There is a problem") whose links each focus their field and open the
+  section that holds it, and an inline message under each field that repeats the field's
+  label ("Repository: choose where this runs"). The sticky footer's note says how many. A
+  server error lands on the field it names, not on the first one (#2564). The existing
+  inline `.form-error` with `role="alert"` stays the home of a failed request's own message;
+  field messages tie to their field with `aria-describedby` and aren't live regions, so
+  several at once don't talk over each other. Why: on a long form the owner can't see which
+  field failed.
+- **Don't disable the primary action to say a form is incomplete.** *Proposed:* it stays
+  enabled, and pressing it lands on the summary; options that don't apply are
+  `aria-disabled` with a visible reason. Today a button is disabled while a request runs and
+  a field that doesn't apply says why in its description; both stay until the owner decides
+  (see [Proposed rules](#proposed-rules)). Why: a disabled button gives no hint what's
+  missing, and can't be focused to read.
+- **A preview step is "check your answers".** It lists the answers with a **Change *field***
+  link each, and its one primary button names the action ("Start plan", "Save topics"), not
+  "Next" or "Submit" (WCAG 3.3.4 for what has consequences). Why: the owner confirms what
+  they read, so let them read it all in one place.
+- **Pick the container by the work.** Sections are the default; steps only when later
+  questions depend on earlier answers; a page of its own, with its own address and way back,
+  when the work needs its own navigation. Why: steps hide what comes next, and a dialog with
+  navigation of its own breaks the browser's Back. *Proposed:* the full-size plan editor as
+  a routed page instead of a dialog. The dedicated editor dialog described under
+  [Layout](#layout) stays the rule until the owner decides.
+- **Pre-fill from context and never ask twice** (WCAG 3.3.7): the repository of the plan
+  you are in, "Same as your last plan". A reference to something deleted (a squad) shows as
+  "unavailable", never silently replaced by another. Why: typing it again is where mistakes
+  come in.
+- **On a phone** an input dialog is full-screen, in one column, with its footer pinned.
+  Identifiers (names, repositories, branches) get `autocapitalize="off"` and
+  `spellcheck="false"`; numbers get `inputmode="numeric"`. Why: a phone's keyboard
+  capitalizes and corrects a repository's name into another one.
+- **Mark the minority.** Mark the fields that are optional where most are required, and the
+  other way round. Keep help visible under the field, not behind a tooltip. A placeholder is
+  an example only, never the label or the only place a format rule is written: the rule
+  goes in the hint, because a placeholder disappears when typing starts.
+
+## Dialogs
+
+- **Every dialog is guarded** (`guardDialog()` in `app.js`) and closes with Escape and with
+  Cancel; its first focus is inside it and returns to its opener when it closes. At most
+  `100vw - 32px` wide and `100vh - 64px` tall, with the body scrolling and the actions in
+  view (see [Layout](#layout)).
+- **A form dialog never discards edits silently.** Escape or Cancel on a dialog whose form
+  has **changed** asks "Discard …?" ("Discard this schedule?") with **Keep editing**
+  focused, and **Discard** beside it. A dialog with **no changes** closes at once, with no
+  question. `guardDialog()` does this for every dialog, so no dialog writes its own. A
+  backdrop click closes a dialog with no changes only, and never throws away typing. What
+  counts as a change is what the owner typed or chose, not what the page filled in. Why: an
+  Escape meant for a menu must not throw away a paragraph. *To
+  follow:* arm the browser's `beforeunload` question only while a form is changed, so a
+  reload or a closed tab doesn't lose it either.
+- **The confirm dialog is an alert dialog, with a contract.** `#confirm-dialog` has
+  `role="alertdialog"`, named by its title and described by its body. Where focus starts
+  depends on what the action does, not how it looks: on **Cancel** when the action is
+  irreversible or leads to a merge (**Release hold…** is not red, and still lands on
+  Cancel); on the confirm button otherwise. The caller says so with a flag; red styling
+  (`danger`) decides only the color. Why: a held Enter must not merge a pull request.
+- **Every confirm names its verb and object.** The title names the object ("Release the hold
+  on #1190?"), the confirm button repeats the verb and the object ("Release hold on #1190",
+  "Delete schedule"), and the body says what is lost and what stays. Never "Are you sure?",
+  "OK" or "Confirm": `confirmDialog()` has no such fallbacks, and each caller passes its
+  own words. Why: "Are you sure?" says nothing about what happens, so it is answered without
+  being read.
+- **Escape closes what is on top**, one layer at a time: an open menu or suggestion list
+  first, then the dialog.
+
+## Settings
+
+Settings (`#settings`, see [Layout](#layout)) are the place where one change can alter what
+acts in the owner's name, so each says what it changes and how to take it back.
+
+- **One save model per card:** controls that apply at once, or one explicit **Save**, never
+  both on one card. A radio group or a select never writes on an arrow key or on focus: it
+  writes when the owner chooses. Why: a card with both leaves the owner unsure what is saved.
+- **Raising power isn't lowering it, and loss that can't be undone gets its own tier.**
+  Raising (`ask` to `auto`, a wider allowlist, remote access on) confirms by naming the
+  effect ("Reviews will approve pull requests in contoso-labs/widgets without asking you")
+  and offers **Undo**; making things safer applies at once. Shortening a retention period
+  says what it deletes ("Deletes 214 entries on Save") and offers **Export** first. Why: more
+  power is where a slip costs most, and less costs nothing to apply.
+- **Show where a value comes from.** *To follow:* wherever a value can be overridden, say
+  **Inherited** ("Default: ask") or **Modified** ("Set for this repo"), offer **Reset**,
+  and give settings search a Modified filter. Why: a value the owner didn't set and can't
+  trace is one they can't trust.
+- **State the precedence.** For a preference the most specific scope wins (a repository's
+  over the handler's); for a safety limit the most restrictive wins (a forbidden approval
+  beats a repository's `auto`: [docs/inbox.md](inbox.md#approvals)). Say what limits a
+  value: "Limited by: the away rule". Why: when two rules disagree, the owner must not have to
+  guess which one acts.
+- **Search covers every section.** The Settings find (`ui/settings.js`) labels each hit with
+  its section, opens a collapsed group to show one, finds synonyms ("delete old data" finds
+  retention) and, with no hit, says so and offers **Clear**. Why: the settings people look
+  for are the ones whose names they don't know.
+- **Each description says its consequence and reach.** Verb first, what changes, whether it
+  touches new items or existing ones too, and whether it can be undone: "Approves pull
+  requests in contoso-labs/widgets while you are away. Applies to new requests only." Why: a
+  name alone doesn't say what turning it on will do.
+- **A readable history of changes.** *To follow:* each change with who and where ("Changed by
+  you yesterday 09:00 · UI") and **Restore**. Why: "who turned this on?" is the first
+  question after a surprise.
+- **Remote access is visible and revocable.** *To follow:* a list of connected devices with
+  **Revoke**, a step-up re-authentication to turn it on, and a banner that stays while it
+  is exposed. Why: a forgotten device is an open door to everything that acts as the owner.
+
 ## Sections
 
 One pattern, in `ui/app.css`, for long dialogs, a dialog's tabs and long help (#1849): a column
@@ -502,8 +858,8 @@ The care it asks, when a screen moves onto it:
   section's `h3`, then each part's `h4`.
 - A group of radios or checkboxes is a `<fieldset>` with a `<legend>`.
 - Check it in the light and dark themes and in forced colors, where cards keep their borders
-  and color says nothing on its own. Check it at 1024, 1440 and 1920 px wide (the UX check's
-  widths, with its axe pass) and on a phone (390 px wide): two columns where there is room,
+  and color says nothing on its own. Check it on a phone (390 px wide) and at 1024, 1440 and
+  1920 px wide (the UX check's widths, with its axe pass): two columns where there is room,
   one on a phone, nothing cut off or overlapping, and no word broken across lines.
 
 The Stand-in dialog is on it, every tab ([docs/stand-in.md](stand-in.md#the-stand-in-dialog)),
@@ -534,7 +890,11 @@ Digital workers and the peers' Machine limits dialog. A follow-up moves them ont
   back to its opener when it closes. When the opener is gone (it removed its own
   row, or cleared the last item), focus goes to its panel's main action or heading,
   never back to the page.
-- Targets are at least 24 × 24 px (WCAG 2.5.8), including checkbox chips.
+- Targets are at least 24 × 24 px (WCAG 2.5.8), including checkbox chips. On a phone, aim for
+  44 px (our judgement, from Apple's guidance, not WCAG's number) for what is pressed often.
+- A sticky head or footer never hides a control Tab moves to (WCAG 2.4.11): the box that
+  scrolls under it sets `scroll-padding` at least as tall as it, as dialogs with a
+  `.dialog-footer` and tab panels with a `.form-footer` do.
 - Text and icons meet contrast (4.5:1 for text, 3:1 for large text and UI parts) in
   both themes.
 - Live regions: the activity feed is `aria-live="polite"`; form errors use
@@ -550,13 +910,50 @@ Digital workers and the peers' Machine limits dialog. A follow-up moves them ont
 - Text in an inline SVG never inherits the icons' outline: the bare `svg` rule's stroke is
   for icon lines only, and `svg text` (and the plan graph's `.pg-svg text`) has
   `stroke: none`. An SVG that isn't an icon sets the strokes it wants on its own shapes.
-- Respect `prefers-reduced-motion`; no information is conveyed by motion alone.
+- Respect `prefers-reduced-motion`; no information is conveyed by motion alone. A running part
+  keeps a still "alive" signal (see [Live data](#live-data)).
 - A change the agent makes for a button that can take long (a lead's approval, which closes an
   issue, say) isn't made in the button's request: the agent answers at once and makes it in a
   task of its own, so the page's wait never cuts it short and closing the tab doesn't stop it.
   Until it is made, its card says what is going on (*Approving…*) with its buttons disabled;
   the page reads the result as the event stream says it changed, and a failure shows on the card
   as an alert with a button that tries it again (#2349).
+
+WCAG 2.2 AA criteria this guide must name, and what each asks of Proofkin:
+
+- **1.4.10 Reflow:** at 320 CSS px wide (400% zoom on a 1280 px window) the page needs no
+  sideways scrolling, except where two dimensions are the point: the plan graph, a table, a
+  log. Those scroll in their own named region (`role="region"`, `tabindex="0"`), never the
+  page. Check at 320 px as well as 390.
+- **2.1.4 Character key shortcuts (A):** a shortcut of one printable key (**/** for find,
+  **+**, **−** and **0** on the plan graph, **Delete** on a designer step) only works while
+  focus is on the control it belongs to, or can be turned off or remapped. Keep the graph's
+  and the designer's on the focused graph or node. A shortcut that works
+  anywhere on the page needs a switch (see [Inbox and triage](#inbox-and-triage)).
+- **2.2.2 Pause, stop, hide (A):** what moves or updates by itself for more than 5 seconds
+  (the feed, a running part's animation, live stats) can be paused, stopped or hidden. The
+  pause is *to follow* (see [Live data](#live-data)); reduced motion is the floor, not the
+  answer.
+- **2.4.11 Focus not obscured (minimum):** a focused control is never entirely hidden by
+  something sticky or floating: the form footer, a toast, the sticky header of the table, an
+  open dialog. Give scrolling areas `scroll-padding` for what sticks over them, and test
+  with the keyboard on a short window.
+- **2.5.7 Dragging movements:** everything dragging does has a way without it: the resizing
+  borders are focusable separators that the arrow keys move, and dragging a plan node's
+  handle is only a shortcut for the **Runs after** boxes. A new drag brings its keyboard or
+  click path with it.
+- **3.2.6 Consistent help:** where help appears (**Documents**, the link to a setting's
+  section, a contact), it is in the same place and order on every screen.
+- **3.3.7 Redundant entry:** don't ask for what the owner already gave in the same flow:
+  pre-fill or offer it ("Same as your last plan"), unless re-entry is the point (a
+  confirmation of a secret).
+- **3.3.8 Accessible authentication (minimum):** a step that proves who the owner is
+  (signing in to the web UI, step-up before turning remote access on) never relies on
+  remembering, transcribing or solving something. Allow paste and a password manager in
+  those fields. The keys and tokens typed into Settings for other services stay
+  `autocomplete="off"` (see [Forms](#forms)): they aren't the owner's own sign-in.
+- The e2e UX check (`e2e/ux/`) checks what it can by machine. The rest is checked by hand
+  against the definition of done below.
 
 ## Security and trust in the UI
 
@@ -569,6 +966,62 @@ Digital workers and the peers' Machine limits dialog. A follow-up moves them ont
 - Show provenance next to anything a peer or a plugin provides (source, commit,
   "from plugin x"), and the access a peer's task needs.
 
+## Security-sensitive UX
+
+Proofkin's inputs are text from other people (a Teams message, an issue, a pull request) that
+a model reads and that can steer what it proposes; its outputs can merge, approve and post as
+the owner. These rules assume the text is hostile and the owner is hurried.
+
+- **Match friction to what can't be undone.** An action that is irreversible, or leads to a
+  merge, asks first, as Principle 3 and [Dialogs](#dialogs) say. *Proposed:* tier the friction
+  by recoverability: a recoverable action (ignore, snooze, hold) skips the confirm and offers
+  a timed **Undo** for as long as undoing is still possible, and only the unrecoverable keeps
+  a confirm. Principle 3's "destructive actions ask first" stays the rule until the owner
+  decides. Why: a confirm that appears for everything is clicked through for everything.
+- **The Rule of Two for `auto`.** *Proposed:* an action may run alone (`auto`) only if it
+  has at most two of these three: it reads input someone untrusted wrote, it reaches private
+  data or systems, it changes state or speaks outside Proofkin. A handler that reads a Teams
+  message, with Work IQ access, and posts in the owner's name has all three, so its `auto`
+  asks instead, saying which leg to remove. Today [docs/inbox.md](inbox.md#policies) lets
+  `auto` act alone, within the handler's limits and the away rule, where the owner opts in,
+  and that stays the rule until the owner decides. Why: with all three, one message from a
+  stranger can make Proofkin leak data or act in the owner's name.
+- **An approval is bound to what the owner saw.** The Inbox's sign-off names the change's
+  SHA-256 and is refused for another (see [docs/inbox.md](inbox.md#policies)); *to follow:*
+  the page says so where the owner signs off ("Approves exactly this text, from 09:41"), and
+  a change since then shows as changed, not as the same. Why: what is approved can change
+  between reading it and clicking.
+- **Standing approvals are scoped, shown and revocable.** *To follow:* an approval that
+  lasts ("Always allow X in repo Y") names its scope and its end, never comes pre-ticked,
+  and lists in one place where it can be taken back. Why: an approval nobody remembers giving
+  can't be taken back.
+- **Render outside text as inert.** *To follow:* text from a request or a peer shows with its
+  source ("from an outside sender"), links show where they really go, and the page loads no
+  image from it (a Content-Security-Policy `img-src` that allows none, so a tracking pixel
+  can't leak that the owner read it). A name a peer reports about itself is untrusted too:
+  show it as code, never as a link or a mention.
+- **Practice and live look different.** *To follow:* a ribbon that stays on the screen while
+  the owner is in a place that acts live ("Live – acts in your name") or one that only
+  drafts ("Practice – nothing is posted"). Why: the same screen can do either, and the
+  owner must know which before they press.
+- **Raising a level is deliberate** (see [Settings](#settings)): no default, nested toggle
+  or "apply to all" raises autonomy, and `approve=auto` for every repository stays refused.
+  Why: autonomy raised by accident acts before anyone notices.
+
+## Proposed rules
+
+The research behind [#2565](https://github.com/mcbelton/proofkin/issues/2565) disagrees with
+current design in five places. Each is written above as **proposed**, changes no behaviour,
+and leaves the rule it would replace in force until the owner decides:
+
+| Proposed | Rule that stays for now |
+| --- | --- |
+| The [Rule of Two](#security-sensitive-ux) for `auto` | [docs/inbox.md](inbox.md#policies): `auto` acts alone, within a handler's limits, where the owner opts in |
+| An [ignored request returns](#inbox-and-triage) on a new direct ask | [docs/inbox.md](inbox.md#requests): an ignored request stays ignored until retriage |
+| `aria-disabled`, with focus kept, on a busy button and an incomplete form's primary action ([Live data](#live-data), [Forms](#forms)) | [Buttons](#components): the button is disabled while a request runs and says so |
+| The full-size plan editor [as a page of its own](#forms) | [Layout](#layout): a dedicated full-size editor dialog |
+| [Friction tiered by recoverability](#security-sensitive-ux): a timed **Undo** for what can be undone | Principle 3: destructive actions ask first, and a release that leads to a merge asks too |
+
 ## Theming
 
 - Light and dark themes come from the same tokens; System follows the OS. Set
@@ -577,12 +1030,37 @@ Digital workers and the peers' Machine limits dialog. A follow-up moves them ont
 
 ## Definition of done (UI changes)
 
-- [ ] Works at 1440×900, 880×760 and 390×844 without clipped or overlapping
-      controls; the composer's text box and main button are always visible.
+- [ ] Works at 1440×900, 880×760, 390×844 and 320 px wide (WCAG 1.4.10) without clipped or
+      overlapping controls and without sideways scrolling outside a graph, table or log; the
+      composer's text box and main button are always visible.
 - [ ] Every dropdown opened at 880 px wide stays within its panel (short option labels).
 - [ ] Light and dark themes checked.
-- [ ] Keyboard only: reach, use and leave every new control and dialog.
-- [ ] Empty, loading and error states present and worded per this guide.
-- [ ] Destructive actions, and releases that lead to a merge, use the in-page confirm dialog.
+- [ ] Keyboard only: reach, use and leave every new control and dialog. A focused control is
+      never hidden by a sticky footer, toast or dialog (2.4.11), a drag has a keyboard path
+      (2.5.7), and a single-key shortcut is scoped or can be turned off (2.1.4).
+- [ ] Targets are at least 24 × 24 px (2.5.8); help is where it is on every other screen
+      (3.2.6); nothing already given is asked again (3.3.7); sign-in never needs a memory or
+      transcription test (3.3.8).
+- [ ] Empty, loading and error states present and worded per this guide; an error is never
+      shown as "nothing here".
+- [ ] Destructive actions, and releases that lead to a merge, use the in-page confirm dialog,
+      which names its verb and object (never "Are you sure?", "OK" or "Confirm") and starts
+      on Cancel when the action is irreversible or leads to a merge.
+- [ ] A form dialog asks "Discard …?" (Keep editing focused) when closed with changes, and
+      closes at once without them.
+- [ ] A failed submit keeps what was typed and shows its error where the field is, and in a
+      summary for a form of several fields.
+- [ ] What acts in the owner's name shows its policy as a chip; a draft says "Draft – nothing
+      sent", and what was posted says by whom and when, with its AI label.
+- [ ] Live data doesn't move under the pointer, focus or an open decision, and announces
+      transitions, not ticks. Anything that updates itself for more than 5 seconds can be
+      paused once the pause exists, and keeps a still signal under reduced motion.
+- [ ] Errors, warnings and completions are on the page, not only in a toast; a toast lasts at
+      least 7 seconds and pauses on hover and focus.
+- [ ] Text from a request, a message or a peer is rendered with `textContent` and shown as
+      outside text; no new reach for `auto`, and no new standing approval, without the
+      owner's explicit step.
 - [ ] Secrets never appear in the page or its responses.
 - [ ] No console errors; no `innerHTML` with peer or plugin text.
+- [ ] A rule that is **proposed** or **to follow** isn't built or described as if it were
+      decided or shipped.

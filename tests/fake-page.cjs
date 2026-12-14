@@ -243,23 +243,32 @@ class Element extends Node {
     return this.querySelectorAll(selector)[0] ?? null;
   }
   addEventListener(type, fn, options) {
-    (this.listeners[type] ??= []).push({ fn, once: options?.once });
+    const capture = options === true || Boolean(options?.capture);
+    (this.listeners[type] ??= []).push({ fn, once: options?.once, capture });
   }
   removeEventListener(type, fn) {
     this.listeners[type] = (this.listeners[type] ??= []).filter((l) => l.fn !== fn);
   }
-  // Calls the listeners as the page would (bubbling up); what they return is kept on the
-  // event, so a test can wait for an async handler to end.
+  // Calls the listeners as the page would: those added with { capture: true } from the top of
+  // the page down to the target first, then the others, bubbling up; what they return is kept
+  // on the event, so a test can wait for an async handler to end.
   dispatchEvent(event) {
     event.target ??= this;
     event.pending ??= [];
-    for (let n = this; n && !event.stopped; n = n.parentNode) {
+    const call = (n, capture) => {
       event.currentTarget = n;
-      for (const { fn, once } of n.listeners?.[event.type] ?? []) {
+      for (const { fn, once, capture: c } of n.listeners?.[event.type] ?? []) {
+        if (Boolean(c) !== capture) continue;
         if (once) n.removeEventListener(event.type, fn);
         const result = fn.call(n, event);
         if (result && typeof result.then === "function") event.pending.push(result);
       }
+    };
+    const path = [];
+    for (let n = this; n; n = n.parentNode) path.push(n);
+    for (let i = path.length - 1; i >= 0 && !event.stopped; i -= 1) call(path[i], true);
+    for (let n = this; n && !event.stopped; n = n.parentNode) {
+      call(n, false);
       if (!["click", "submit", "change", "input", "keydown", "paste", "dragover", "dragleave", "drop"].includes(event.type)) break;
     }
     return !event.defaultPrevented;

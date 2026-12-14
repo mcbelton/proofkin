@@ -2325,6 +2325,8 @@ dialog form > .dialog-footer {
   position: sticky; bottom: 0; z-index: 1; display: flex; flex-direction: column; gap: 12px;
   margin: -10px -20px -20px; padding: 10px 20px 20px; background: var(--surface);
 }
+/* A field Tab moves to scrolls above the footer, never under it (WCAG 2.4.11). */
+dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
 /* Resume…: what it reuses and what runs, side by side when they fit, each step with why it runs;
    then each failed step's choice, its place under Run it again. */
 .resume-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px 16px; }
@@ -3441,6 +3443,8 @@ details.form-section { display: block; }
 }
 /* A tab's panel scrolls with 8 px of padding under its content: the footer covers it. */
 .tab-panel .form-footer { bottom: -8px; padding-bottom: 10px; }
+/* A field Tab moves to scrolls above the footer, never under it (WCAG 2.4.11). */
+.tab-panel:has(.form-footer) { scroll-padding-bottom: 80px; }
 .form-footer > .form-error { flex: 1 1 100%; }
 .form-footer-note { flex: 1 1 auto; margin: 0; color: var(--warn); font-size: 13px; font-weight: 600; }
 .form-footer > .dialog-actions { margin-left: auto; }

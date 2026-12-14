@@ -329,7 +329,7 @@ function knowledgeApprovalItem(a) {
     const ok = await confirmDialog({
       title: `Stop step ${k.step}?`,
       body: `You refuse to share ${k.kind} ${k.name} with ${k.peer}, and step ${k.step} of run ${k.run} fails, saying so: the steps that need it don't run. Nothing of the ${k.kind} goes to ${k.peer}.`,
-      confirm: "Stop step", danger: true,
+      confirm: "Stop step", danger: true, irreversible: true,
     });
     if (ok) await send(stop, { share: false, stop: true }, "Stopping…");
   });
@@ -485,7 +485,7 @@ function receivedKnowledgeRow(r) {
       const ok = await confirmDialog({
         title: `Replace ${one ? "topic" : "topics"} ${andList.format(replaced)}?`,
         body: `Keeping what ${r.from}'s agent shared replaces your ${one ? "topic" : "topics"} of that name: ${one ? "its" : "their"} text is lost for good. Plan steps that use ${one ? "it" : "them"} get the shared text from then on.`,
-        confirm: one ? "Replace topic" : "Replace topics", danger: true,
+        confirm: one ? "Replace topic" : "Replace topics", danger: true, irreversible: true,
       });
       if (!ok) return;
     }

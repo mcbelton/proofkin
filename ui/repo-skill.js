@@ -352,7 +352,8 @@ async function draftRepoSkill() {
     body: toRepo
       ? "The new draft replaces the text in the box, and your edits to it. The repository's skill stays as it is until its pull request merges."
       : "The new draft replaces the text in the box, and your edits to it. The saved skill stays as it is until you save.",
-    confirm: "Draft again",
+    confirm: "Draft skill again",
+    irreversible: true,
   }))) return;
   repoSkill.drafting.add(r.name);
   $("#repo-skill-error").textContent = "";
@@ -487,6 +488,7 @@ async function discardRepoSkillDraft() {
       : "The draft and your edits to it are lost. No skill is saved, so the folder's tasks follow none.",
     confirm: "Discard the draft",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   await sendRepoSkill($("#repo-skill-discard"), "Discarding…", () =>
@@ -500,7 +502,7 @@ async function stopRepoSkill() {
   const ok = await confirmDialog({
     title: `Stop using the skill for ${r.name}?`,
     body: "The model tasks in this folder no longer get it. A draft that waits for review stays, and so does AGENTS.md on a branch it was committed to.",
-    confirm: "Stop using it",
+    confirm: "Stop using skill",
     danger: true,
   });
   if (!ok) return;

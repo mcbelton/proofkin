@@ -1221,7 +1221,9 @@ async function answerCases() {
   await type("#standin-answer-note", "break the draft");
   const stale = fire($("#standin-answer-draft"), "click");
   assert.ok($("#standin-answer-text").readOnly);
-  await fire($("#standin-answer-cancel"), "click");
+  await confirming($("#standin-answer-cancel"), true, "Discard your answer?");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(!$("#standin-answer-dialog").open, "Discard closes it");
   await fire(answerOf("c3c3c3c3"), "click");
   assert.equal(textOf("#standin-answer-draft"), "Draft");
   for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(!$(id).disabled, `${id} is free`);

@@ -241,10 +241,20 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   });
   assert.deepEqual(toasts.splice(0), [{ text: "Saved the assigned-work settings", kind: undefined }]);
   assert.equal(document.activeElement, $("#inbox-assigned-change"));
-  // Cancel closes it, sending nothing.
+  // Cancel, after a change, asks first (#2565): Keep editing keeps what was typed, Discard closes
+  // it, sending nothing.
   await fire($("#inbox-assigned-change"), "click");
   await type($("#inbox-assigned-me"), "github.com: someone-else");
   await fire($("#inbox-assigned-cancel"), "click");
+  assert.equal(words($("#confirm-h")), "Discard your changes?");
+  confirmWith(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(dialog.open, true);
+  assert.equal($("#inbox-assigned-me").value, "github.com: someone-else");
+  assert.equal(document.activeElement, $("#inbox-assigned-me"));
+  await fire($("#inbox-assigned-cancel"), "click");
+  confirmWith(true);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(dialog.open, false);
   assert.deepEqual(requests, []);
   assert.equal(document.activeElement, $("#inbox-assigned-change"));

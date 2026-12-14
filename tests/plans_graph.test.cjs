@@ -1584,7 +1584,7 @@ async function startCases() {
   assert.ok(confirm.open && $("#plans-dialog").open, "it asks first");
   assert.equal($("#confirm-h").textContent, "Start plan 668 now?");
   assert.equal($("#confirm-body").textContent, "Plan 668 (Plan graph) waits for #1402 to merge and #1397 to merge. Start now drops those waits: its steps that haven't started run as soon as they can. Its steps already done or running stay as they are.");
-  assert.equal($("#confirm-ok").textContent, "Start now");
+  assert.equal($("#confirm-ok").textContent, "Start plan 668 now");
   assert.deepEqual(requests, [], "nothing is sent while it asks");
   // Declined, it sends nothing, the focus back on Start now.
   await fire($("#confirm-cancel"), "click");
