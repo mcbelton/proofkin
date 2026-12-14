@@ -48,7 +48,18 @@ function previewOf(sent) {
   const plan = (playbook, runs) => ({ playbook, text: `${playbook} ${where} Do it\n`, edited: false, steps: [{ id: playbook, kind: "model", runs: where, attempts: 1 }], model_runs: runs, most_model_runs: runs });
   const check = sent.plan?.includes("@nobody")
     ? { ok: false, steps: 1, claims: 0, problems: [{ step: "sketch", error: true, message: "nobody isn't a peer of yours" }] }
-    : { ok: true, steps: 3, claims: 0, problems: [] };
+    // A Microsoft 365 topic for a member without a grant (#2562): one error, the members and
+    // commands folded under it, and Run without that content.
+    : sent.knowledge?.includes("shop")
+      ? {
+        ok: false, steps: 3, claims: 0, problems: [{
+          step: "spec", error: true, code: "m365-content",
+          message: "step 'spec' gets Microsoft 365 content (labels: General) that office may not receive: it has no Microsoft 365 grant. Run without that content, or, if you decide it may have it, grant it: the plan check lists the commands",
+          details: ["office: proofkin workiq grant office --labels General"],
+          fixes: [{ label: "Run without that content", edits: [{ do: "remove", step: "spec", option: "context=shop" }] }],
+        }],
+      }
+      : { ok: true, steps: 3, claims: 0, problems: [] };
   return {
     preview: {
       title: "People forget what they want to buy", target, folder: sent.folder ?? sent.new_repo, reviewers: sent.reviewers, lands: true,
@@ -75,15 +86,24 @@ async function api(p, options = {}) {
 function toast() {}
 
 const data = { name: "data", access: "read-only" };
-const app = { name: "app", access: "full", pull_requests: true, checks: ["test", "lint"] };
+const app = { name: "app", access: "full", pull_requests: true, checks: ["test", "lint"], repo: "github.com/octo/shop" };
 const peers = [
   { name: "office", capabilities: ["copilot"], owner: null, new_repo: true, shares: [data, app] },
   { name: "laptop", capabilities: ["copilot"], owner: null, new_repo: false, shares: [data, app] },
 ];
 const squads = [{ name: "qa", members: [{ name: "office", online: true }] }];
+// Knowledge (#2562): none is checked by default, not even a topic named like the folder or, from
+// Microsoft 365, like its repository.
+const knowledge = [
+  { name: "app", chars: 120, tsg: null, workiq: null },
+  { name: "notes", chars: 40, tsg: null, workiq: null },
+  { name: "shop", chars: 300, tsg: null, workiq: ["General"] },
+];
 const sandbox = Object.assign(loadApp({}), { document, Node, HTMLElement: Element, console, setTimeout, clearTimeout });
-Object.assign(sandbox, { api, toast, state: { peers, squads } });
+Object.assign(sandbox, { api, toast, state: { peers, squads, knowledge } });
 vm.runInContext(read("menu.js"), sandbox, { filename: "menu.js" });
+vm.runInContext(read("m365.js"), sandbox, { filename: "m365.js" });
+vm.runInContext(read("plan-text.js"), sandbox, { filename: "plan-text.js" });
 vm.runInContext(read("idea.js"), sandbox, { filename: "idea.js" });
 vm.runInContext("initIdeas()", sandbox);
 
@@ -155,12 +175,12 @@ function frame(step) {
     assert.ok(h && c.contains(h) && h.localName === "h3");
     return h.textContent;
   });
-  assert.deepEqual(named, ["The idea", "Who does the work", "Where it goes", "Reviewers and checks"]);
+  assert.deepEqual(named, ["The idea", "Who does the work", "Where it goes", "Reviewers, checks and knowledge"]);
   const holds = [
     ["#idea-problem", "#idea-users", "#idea-constraints"],
     ["#idea-peer"],
     ['input[name="idea-where"]', "#idea-folder", "#idea-repo", "#idea-repo-starter", 'input[name="idea-repo-visibility"]', "#idea-repo-owner"],
-    ["#idea-reviewers", "#idea-test", "#idea-lint"],
+    ["#idea-reviewers", "#idea-test", "#idea-lint", "#idea-knowledge"],
   ];
   holds.forEach((ids, at) => ids.forEach((id) => assert.ok(cards[at].contains($(id)), `${id} in ${named[at]}`)));
   assert.ok(cards[0].contains(vm.runInContext("ideaImages.box.node", sandbox)), "the images go with the idea");
@@ -201,12 +221,17 @@ function frame(step) {
   frame("idea");
   $("#idea-problem").value = "People forget what they want to buy";
 
-  // Next: the preview, and nothing but it asked for.
+  // Next: the preview, and nothing but it asked for. Knowledge is empty by default, even with
+  // a topic named like the folder.
+  const boxes = () => $("#idea-knowledge").querySelectorAll('input[type="checkbox"]');
+  assert.deepEqual(boxes().map((b) => [b.value, b.checked]), [["app", false], ["notes", false], ["shop", false]]);
+  assert.deepEqual($("#idea-knowledge").querySelectorAll("label").map((l) => l.textContent),
+    [" app (120 chars)", " notes (40 chars)", " shop (Microsoft 365 · General · 300 chars)"]);
   await submit();
   assert.deepEqual(requests.map((r) => r.at), ["POST /api/ideas/preview"]);
   assert.deepEqual(requests[0].body, {
     problem: "People forget what they want to buy", users: "", constraints: "", peer: "office", folder: "app",
-    new_repo: null, reviewers: "qa", test: null, lint: null, plan: null,
+    new_repo: null, reviewers: "qa", test: null, lint: null, knowledge: [], plan: null,
   });
   requests.splice(0);
   assert.equal($("#idea-new-dialog").open, true);
@@ -297,8 +322,36 @@ function frame(step) {
   assert.equal(started[0].at, "POST /api/ideas");
   assert.equal("plan" in started[0].body, false);
 
+  // A Microsoft 365 topic the owner picks for a member without a grant (#2562): one error, Run
+  // without that content first, the members and commands folded under it. Running without it
+  // unpicks that topic, keeps the owner's other pick, and previews again.
+  await fire($("#idea-new-btn"), "click");
+  assert.deepEqual(boxes().map((b) => [b.value, b.checked]), [["app", false], ["notes", false], ["shop", false]]);
+  $("#idea-problem").value = "People forget what they want to buy";
+  for (const name of ["notes", "shop"]) {
+    const box = boxes().find((b) => b.value === name);
+    box.checked = true;
+    await fire(box, "change");
+  }
+  requests.splice(0);
+  await submit();
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body.knowledge]), [["POST /api/ideas/preview", ["notes", "shop"]]]);
+  const refused = $("#idea-preview-check").querySelectorAll("li.bad");
+  assert.equal(refused.length, 1);
+  assert.deepEqual(refused[0].querySelectorAll("button").map((b) => b.textContent), ["Run without that content"]);
+  const folded = refused[0].querySelector("details.plan-check-details");
+  assert.equal(folded.querySelector("summary").textContent, "Members and commands (1)");
+  assert.deepEqual(folded.querySelectorAll("li").map((li) => li.textContent), ["office: proofkin workiq grant office --labels General"]);
+  assert.ok(refused[0].children.indexOf(refused[0].querySelector(".plan-check-fixes")) < refused[0].children.indexOf(folded),
+    "Run without that content comes before the grant");
+  await fire(refused[0].querySelector("button"), "click");
+  assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body.knowledge, r.body.plan]), [["POST /api/ideas/preview", ["notes"], null]]);
+  assert.deepEqual(boxes().map((b) => [b.value, b.checked]), [["app", false], ["notes", true], ["shop", false]]);
+  assert.equal(said(), "✓ Its check found no problems.");
+  assert.equal(document.activeElement, $("#idea-preview-plan"));
+
   assert.doesNotMatch(read("idea.js"), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.confirm|style:/);
-  console.log("ok: Next previews the stages, their plans and steps before anything runs, and Start runs the first stage's plan as edited and checked; both steps keep the header, the section cards in a body that alone scrolls, and the footer");
+  console.log("ok: Next previews the stages, their plans and steps before anything runs, and Start runs the first stage's plan as edited and checked; both steps keep the header, the section cards in a body that alone scrolls, and the footer; Knowledge is empty until the owner picks topics, and Microsoft 365 content a member may not have offers Run without that content before the grant");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

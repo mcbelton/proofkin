@@ -211,6 +211,7 @@ impl PrivacyRefusal {
             code: Some(self.code),
             error: true,
             info: false,
+            details: Vec::new(),
             message: self.message,
             fixes: self.fixes,
         }
@@ -558,6 +559,7 @@ pub(super) async fn problems_seen(
                 code: Some(UNRESOLVED),
                 error: true,
                 info: false,
+                details: Vec::new(),
                 message: unresolved(&repos.unknown, &place, readers),
                 fixes: dont_track(),
             }),

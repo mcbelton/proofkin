@@ -111,6 +111,7 @@ impl Updated {
                 code: Some(CODE),
                 error: false,
                 info: false,
+                details: Vec::new(),
                 message: kept.text(now),
                 fixes: Vec::new(),
             })

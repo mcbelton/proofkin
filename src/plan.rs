@@ -998,6 +998,11 @@ pub struct Plan {
     /// What the plan waits for before any step starts (`wait:` lines, #1094).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<Wait>,
+    /// It waits for nothing (`wait: off`, #2577), not even the overlapping work the plan
+    /// conventions of its folders make a plan wait for at its start (`wait: overlapping`):
+    /// the plan check's **Run without waiting** sets it. It has no other `wait:` line.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_off: bool,
     /// How much its work matters (`priority:`, #1839); none: normal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>,
@@ -1174,6 +1179,61 @@ impl Plan {
     }
 }
 
+/// Why a step's Microsoft 365 content may not go to a peer (see [`Recipients::m365_refusal`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M365Refusal {
+    /// The content's labels.
+    pub needed: Vec<String>,
+    pub cause: M365Cause,
+    /// The command that grants the peer those labels, unless its machine is a personal one,
+    /// where Microsoft 365 content never goes.
+    pub grant: Option<String>,
+}
+
+/// What stands between a peer and a step's Microsoft 365 content.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum M365Cause {
+    /// It has no grant.
+    NoGrant,
+    /// Its grant doesn't include these labels.
+    Outside(Vec<String>),
+}
+
+impl M365Refusal {
+    /// The refusal of step `step` for the peer `name`, in a sentence and what to do.
+    pub fn text(&self, step: &str, name: &str) -> String {
+        let fix = match &self.grant {
+            Some(command) => format!("Grant it with: {command}"),
+            None => format!(
+                "{name} is a personal machine, and {}",
+                crate::work_guard::M365_STAYS
+            ),
+        };
+        format!(
+            "step '{step}' gets Microsoft 365 content (labels: {}) that {name} may not receive: \
+             {}. {fix}",
+            self.needed.join(", "),
+            self.cause.why(false)
+        )
+    }
+}
+
+impl M365Cause {
+    /// The cause in words, of one peer ("it has no Microsoft 365 grant") or of several.
+    pub fn why(&self, several: bool) -> String {
+        match (self, several) {
+            (Self::NoGrant, false) => "it has no Microsoft 365 grant".to_owned(),
+            (Self::NoGrant, true) => "none of them has a Microsoft 365 grant".to_owned(),
+            (Self::Outside(labels), false) => {
+                format!("its grant doesn't include {}", labels.join(", "))
+            }
+            (Self::Outside(labels), true) => {
+                format!("their grants don't include {}", labels.join(", "))
+            }
+        }
+    }
+}
+
 /// Who may receive Microsoft 365 content (docs/work-iq.md, section 4): the peers the
 /// allowlist grants it to, for the labels it names, and the owner's own digital workers,
 /// who may have all of it. With the GitHub accounts it knows, it also says who a pull
@@ -1321,25 +1381,43 @@ impl Recipients {
         name: &str,
         id: &EndpointId,
     ) -> Option<String> {
+        let refused = self.m365_refusal_for_labels(step, labels, name, id)?;
+        Some(refused.text(&step.id, name))
+    }
+
+    /// [`Recipients::refusal_for_labels`] in parts, for the plan check to group by cause.
+    pub fn m365_refusal_for_labels(
+        &self,
+        step: &Step,
+        labels: &[String],
+        name: &str,
+        id: &EndpointId,
+    ) -> Option<M365Refusal> {
         if labels.is_empty() && matches!(self.audience_of(id), Some(Audience::Peer { .. })) {
             return None;
         }
         let mut marked = step.clone();
         marked.m365 = Some(labels.to_vec());
-        self.refusal(&marked, name, id)
+        self.m365_refusal(&marked, name, id)
     }
 
     /// Why `step`'s content may not go to the peer `name` (`id`), if it may not: it has no
     /// grant, or a label is outside it. Names the step, the peer, the labels and the command
-    /// that grants them.
+    /// that grants them, unless the peer's machine is a personal one, where no grant helps.
     pub fn refusal(&self, step: &Step, name: &str, id: &EndpointId) -> Option<String> {
+        let refused = self.m365_refusal(step, name, id)?;
+        Some(refused.text(&step.id, name))
+    }
+
+    /// [`Recipients::refusal`] in parts, for the plan check to group by cause.
+    pub fn m365_refusal(&self, step: &Step, name: &str, id: &EndpointId) -> Option<M365Refusal> {
         let labels = step.m365.as_ref()?;
         let needed = if labels.is_empty() {
             vec![UNLABELED.to_owned()]
         } else {
             labels.clone()
         };
-        let (granted, why) = match self.trust.audience_for(id, &self.workers) {
+        let (granted, cause) = match self.trust.audience_for(id, &self.workers) {
             Some(Audience::Local) => return None,
             Some(Audience::Peer { labels: granted }) => {
                 let outside: Vec<String> = needed
@@ -1350,20 +1428,18 @@ impl Recipients {
                 if outside.is_empty() {
                     return None;
                 }
-                (
-                    granted,
-                    format!("its grant doesn't include {}", outside.join(", ")),
-                )
+                (granted, M365Cause::Outside(outside))
             }
-            None => (Vec::new(), "it has no Microsoft 365 grant".to_owned()),
+            None => (Vec::new(), M365Cause::NoGrant),
         };
-        let command = self.grant_command(id, name, &union_labels(&granted, &needed));
-        Some(format!(
-            "step '{}' gets Microsoft 365 content (labels: {}) that {name} may not receive: {why}. \
-             Grant it with: {command}",
-            step.id,
-            needed.join(", ")
-        ))
+        let personal = self.trust.management_by_id(id) == crate::device::Management::Personal;
+        let grant =
+            (!personal).then(|| self.grant_command(id, name, &union_labels(&granted, &needed)));
+        Some(M365Refusal {
+            needed,
+            cause,
+            grant,
+        })
     }
 
     /// The command that grants the peer `name` (`id`) Microsoft 365 content with `labels`,

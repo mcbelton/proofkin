@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-MISSING-SHARED-DOCS",
+      "area": "plans",
+      "claim": "The plan drafter gives no step a shared doc its repository's branch doesn't have to change or create (#2487): it is told which of the shared docs (README.md and CHANGELOG.md without a shared: line) the branch lacks, and a draft whose step changes one, such as CHANGELOG.md in a repository that keeps none, goes back to the model with that error, so the plan it returns names none. A repository that has the file, or an owner's goal that asks for it, keeps the step as the model wrote it.",
+      "tests": [
+        "lib::plan_draft::a_draft_gives_no_docs_step_a_shared_doc_its_repository_doesnt_have"
+      ]
+    }
+  ]
+}

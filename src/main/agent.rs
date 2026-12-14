@@ -1112,6 +1112,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 .unwrap_or_default(),
                             p.message
                         );
+                        for detail in &p.details {
+                            println!("      {detail}");
+                        }
                     }
                     // Each model step's model, effort and premium requests, and the plan's
                     // (#2269).

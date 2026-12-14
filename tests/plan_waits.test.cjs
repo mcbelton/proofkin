@@ -139,6 +139,33 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   context.renderTasks();
   assert.equal(drawn.length, 0);
 
+  // #2577: an urgent plan that waits for overlapping work says so in its first line, that the
+  // plan conventions add the wait when a plan starts, with Start without waiting, which its
+  // wait lines then leave out. Without priority urgent, or a wait for an overlap, it has none.
+  vm.runInContext(fs.readFileSync(path.join(ui, "plan-priority.js"), "utf8"), context,
+    { filename: "plan-priority.js" });
+  const urgentLine = vm.runInContext("planUrgentWaitLine", context);
+  const overlapWait = { wait: "plan 1879", text: "Waiting for plan 1879 (Inbox) to merge: both change src/x.rs", files: ["src/x.rs"] };
+  const urgent = (waits) => [{ ...step({ waits }), plan_run: { priority: "urgent" } }];
+  steps = urgent([overlapWait, { wait: "#1037", text: waitText }, { ...overlapWait, wait: "plan 1880" }]);
+  const first = urgentLine(9, steps);
+  assert.equal(first.className, "task-meta plan-waits plan-urgent-wait");
+  assert.equal(byClass(first, "badge").textContent, "Urgent, waiting");
+  assert.ok(first.textContent.includes("This urgent plan waits for plan 1879 and plan 1880, which change the same files: "
+    + "the plan conventions add this wait when a plan starts (wait: overlapping), whatever its priority."), first.textContent);
+  assert.ok(button(first, "Start without waiting"));
+  context.renderTasks();
+  assert.equal(drawn.filter((p) => button(p, "Start without waiting")).length, 0, "offered once, in the first line");
+  answer = async () => ({ message: "Plan 9 starts without waiting." });
+  await button(first, "Start without waiting").on.click();
+  assert.equal(calls.at(-1).url, "/api/plans/9/waits");
+  assert.equal(calls.at(-1).options.method, "DELETE");
+  assert.equal(urgentLine(9, urgent([{ wait: "#1037", text: waitText }])), null, "a wait: line of its own");
+  steps = [step({ waits: [overlapWait] })];
+  assert.equal(urgentLine(9, steps), null, "a normal plan");
+  context.renderTasks();
+  assert.ok(button(drawn[0], "Start without waiting"));
+
   // The plan check's Run after it fix adds the wait: line once, after the other headers.
   const planText = vm.runInNewContext(`${fs.readFileSync(path.join(ui, "plan-text.js"), "utf8")}\n;planText`, {});
   const fix = [{ do: "add_header", header: "wait", value: "plan 175" }];
@@ -151,6 +178,16 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   assert.equal(planText.applyFix("a @w:app Fix ui/app.js", fix), "wait: plan 175\na @w:app Fix ui/app.js");
   // The plan builder keeps the line.
   assert.ok(planText.formatPlan(planText.parsePlan(fixed)).text.includes("wait: plan 175"));
+
+  // #2577: Run without waiting, beside Run after it, replaces the plan's wait: lines with
+  // wait: off; Run after it on a plan with wait: off replaces that line.
+  const withoutWaiting = [{ do: "set_header", header: "wait", value: null }, { do: "set_header", header: "wait", value: null },
+    { do: "add_header", header: "wait", value: "off" }];
+  const off = planText.applyFix(planText.applyFix(fixed, [{ do: "add_header", header: "wait", value: "#1082" }]), withoutWaiting);
+  assert.equal(off, "tracker: acme/app\nwait: off\nclaim: C-1 Works\na @w:app Fix ui/app.js");
+  assert.equal(planText.applyFix(off, [{ do: "set_header", header: "wait", value: null }, ...fix]),
+    "tracker: acme/app\nwait: plan 175\nclaim: C-1 Works\na @w:app Fix ui/app.js");
+  assert.ok(planText.formatPlan(planText.parsePlan(off)).text.includes("wait: off"));
 
   console.log("ok: a waiting plan's card says what it waits for; overlaps offer Run after it, which adds the wait");
 })().catch((error) => {

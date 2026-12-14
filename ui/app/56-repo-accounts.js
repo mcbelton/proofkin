@@ -407,6 +407,15 @@ function planCheckFixes(p, fix) {
   return buttons.length ? el("span", { class: "fixes plan-check-fixes" }, ...buttons) : null;
 }
 
+/** A problem's details (#2562), such as each member it is about and the command a grant would
+ * take, folded under it: null when it has none. */
+function planCheckDetails(p) {
+  if (!p.details?.length) return null;
+  return el("details", { class: "plan-check-details small" },
+    el("summary", { text: `Members and commands (${p.details.length})` }),
+    el("ul", {}, ...p.details.map((d) => el("li", { class: "mono", text: d }))));
+}
+
 /** Opens Settings › GitHub and the tracker at Repository trackers, closing the dialog `from` is
  * in (the plan editor gives its plan back to the composer as it closes). */
 function openRepoTrackers(from) {

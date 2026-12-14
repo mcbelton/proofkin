@@ -1608,6 +1608,7 @@ impl Overlap {
             code: Some("plan_overlap"),
             error: false,
             info: false,
+            details: Vec::new(),
             message: self.message.clone(),
             fixes,
         }
