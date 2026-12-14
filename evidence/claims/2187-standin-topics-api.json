@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "TOPICS-1",
+      "area": "stand-in",
+      "claim": "When a stand-in topic is added or changed through the web API (PUT /api/standin/topics/{name}), no refusal names a command line option or command: a knowledge base topic it doesn't have, what it covers left out or on more than one line, a skill that doesn't exist, an MCP server the profile doesn't have or without its tools named one by one, an MCP entry without a server, and knowledge whose sensitivity labels the stand-in doesn't allow, which says where in the dialog to allow them. The command line keeps its words: proofkin standin topic add still refuses a topic with no knowledge with --knowledge, and the others with the commands that list what it can pick. The Stand-in dialog's Topics tab shows a refusal of the knowledge picked next to the knowledge field in the web API's words, naming no command line option or command, and keeps what was picked.",
+      "tests": [
+        "lib::standin::topics::a_topics_refusals_from_the_web_ui_name_no_cli_option_while_the_cli_keeps_them",
+        "ui::the_standin_api_refuses_an_invalid_change_naming_the_field_and_keeps_the_file",
+        "ui::the_standin_api_adds_a_topic_with_no_knowledge_yet_and_then_gives_it_sources",
+        "standin::topic_add_refuses_what_the_profile_does_not_have",
+        "ui::the_standin_topics_tab_shows_a_knowledge_refusal_in_the_web_apis_words"
+      ]
+    },
+    {
+      "id": "TOPICS-2",
+      "area": "stand-in",
+      "claim": "The web API adds a stand-in topic with no knowledge base topics and no sources yet, and takes Change on it. Until it has knowledge, sources or MCP tools, it only takes messages: alone, the fixed rules take a message before any model is asked, and a question routed to it beside a topic that answers gets a message taken, lacking knowledge, without the model being asked to answer. The web API's topic list says so in only_takes_messages, and proofkin standin topic list and show load it and warn that it only takes messages. Adding a source to it through Its sources works, and it then answers from that source, which changing it again keeps. The Stand-in dialog's Topics tab adds such a topic with no knowledge ticked without leaving the dialog, its hints saying a topic can be added with no knowledge; its card says it only takes messages until it has knowledge or sources, and no longer says so once Change on it gave it a file under Its sources, nor after saving it again.",
+      "tests": [
+        "ui::the_standin_api_adds_a_topic_with_no_knowledge_yet_and_then_gives_it_sources",
+        "lib::standin::topics::a_topic_with_no_knowledge_or_sources_yet_only_takes_messages",
+        "lib::standin::responding::a_topic_with_no_knowledge_or_sources_yet_only_takes_messages",
+        "ui::the_standin_topics_tab_adds_a_topic_with_no_knowledge_then_gives_it_sources"
+      ]
+    },
+    {
+      "id": "TOPICS-3",
+      "area": "stand-in",
+      "claim": "When no knowledge base topic fits a topic in the Stand-in dialog's Topics tab (the knowledge base has none, or none is ticked, and a topic being changed has no sources), its knowledge field offers Import from Microsoft 365, which opens Knowledge › Import from Microsoft 365 with the topic's name filled in (and what it covers as what to look for, where nothing is typed there), and says how to give it sources instead: add the topic, then press Change on it and use Its sources. Ticking a knowledge base topic hides the offer. Closed without importing, focus goes back to the button; once it imported a topic, the form offers what the knowledge base has then, with the imported topic ticked, and saves nothing yet.",
+      "tests": [
+        "ui::the_standin_topics_tab_offers_an_import_named_for_the_topic_when_no_knowledge_fits",
+        "ui::the_standin_topics_tab_adds_a_topic_with_no_knowledge_then_gives_it_sources"
+      ]
+    },
+    {
+      "id": "TOPICS-4",
+      "area": "stand-in",
+      "claim": "A stand-in topic with knowledge is unchanged: added from the command line or the web UI, its stored form is the same and reads back as the same topic, nothing warns that it only takes messages, the web UI refuses what the command line refuses, a topic that answers from MCP tools alone still answers, and the web API's topic list shows only_takes_messages as null. In the Stand-in dialog's Topics tab, its card says nothing of taking messages, Change ticks its knowledge and offers nothing in its place, and saving it unchanged keeps it the same.",
+      "tests": [
+        "lib::standin::topics::a_topic_with_knowledge_is_kept_the_same_from_the_web_ui_and_the_cli",
+        "lib::standin::topics::a_topic_refuses_what_the_profile_does_not_have",
+        "lib::standin::responding::a_topic_using_only_mcp_tools_replies_without_links",
+        "ui::the_standin_api_adds_and_removes_topics_and_never_answer_subjects",
+        "ui::the_standin_topics_tab_keeps_a_topic_with_knowledge_as_it_was"
+      ]
+    }
+  ]
+}

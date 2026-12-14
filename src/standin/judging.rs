@@ -750,8 +750,9 @@ impl StandIn {
     /// 6. an allow list is set and the asker isn't on it, or the asker is outside the owner's
     ///    organization, or that isn't known, or people outside it can read a reply where the
     ///    question was asked, or may (see [`Question::outsiders`]): take-message;
-    /// 7. no topic is in answer mode, a topic whose knowledge in `kb` holds Microsoft 365
-    ///    content the labels don't allow, or can't be read, counting as take-message (see
+    /// 7. no topic is in answer mode, a topic with nothing to answer from yet (see
+    ///    [`Topic::has_nothing_to_answer_from`]), or whose knowledge in `kb` holds Microsoft
+    ///    365 content the labels don't allow, or can't be read, counting as take-message (see
     ///    [`StandIn::topics_not_allowed`]): take-message;
     /// 8. otherwise: answer-candidate, for the model to route to a topic that answers (see
     ///    [`StandIn::respond`]).
@@ -1002,8 +1003,9 @@ impl StandIn {
     }
 
     /// The names of the topics of `topics` that answer, and for each other one, why it only
-    /// takes messages: it is in take-message mode, or its knowledge in `kb` holds Microsoft
-    /// 365 content the labels don't allow, or can't be read (see [`Topic::not_allowed`]).
+    /// takes messages: it is in take-message mode, it has nothing to answer from yet (see
+    /// [`Topic::has_nothing_to_answer_from`]), or its knowledge in `kb` holds Microsoft 365
+    /// content the labels don't allow, or can't be read (see [`Topic::not_allowed`]).
     fn answering_topics<'a>(
         &self,
         topics: &[&'a Topic],
@@ -1016,6 +1018,12 @@ impl StandIn {
             match (topic.mode, topic.not_allowed(kb, &labels)) {
                 (TopicMode::TakeMessage, _) => {
                     only_messages.push(format!("'{}' is in take-message mode", topic.name));
+                }
+                (TopicMode::Answer, _) if topic.has_nothing_to_answer_from() => {
+                    only_messages.push(format!(
+                        "'{}' only takes messages: {NOTHING_YET}",
+                        topic.name
+                    ));
                 }
                 (TopicMode::Answer, Some(why)) => only_messages.push(format!(
                     "'{}' only takes messages: {}",

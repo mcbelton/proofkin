@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "SETUP-1",
+      "area": "stand-in",
+      "claim": "Setting up answering in a listed chat, team or channel (POST /api/standin/setup and /api/standin/setup/{step}) saves each step as the Stand-in dialog's tab that sets it would. Subject sets the place's brief and adds its topic to the topics it answers from there, as Where it listens saves them, picking a topic the stand-in has or making one with no knowledge and no sources yet, which only takes messages. Sources adds a file, link or Microsoft 365 search to the flow's topic as Its sources does, and starts Learn from this place on the place, giving its refusals in the same words with their field named within learn. Skills and read-only tools saves the topic's skills and MCP tools as the Topics tab does, refusing any tool its server doesn't say only reads. Rules sets the place's mode, when and off-subject setting, the escalation contact and the topic's expert. Try it judges up to five questions in one batch as the Try it tab judges each in the place, keeping nothing. Practice, then go live sets the place's status, refusing to go live as Where it listens does. A place set up in the flow is the same as one saved through the tabs with the same settings. In the web UI (ui/standin-setup.js), after Add on a chat, team or channel in Where it listens, Set up answering here in the place's row saves the tab's changes, then opens the flow's dialog for that place; each step sends what it sets to its route, Subject the brief, with the suggested subject edited into it, and the place's topic, picked or made with no knowledge and no sources, which the next step says only takes messages until it has some; Sources adds a file, link or search and stays, or starts learning from the place; Try it judges its questions in a batch and Continue goes on; each refusal shows next to its field in the server's words; Done closes it, and the tabs show what it saved.",
+      "tests": [
+        "ui::the_standin_setup_flow_saves_each_step_as_its_tab_would",
+        "lib::standin::setup::subject_and_rules_save_a_place_as_where_it_listens_would",
+        "lib::standin::setup::the_flow_starts_at_subject_and_goes_on_as_each_step_saves",
+        "ui::the_standin_setup_dialog_opens_after_add_and_saves_each_step_as_its_tab_would"
+      ]
+    },
+    {
+      "id": "SETUP-2",
+      "area": "stand-in",
+      "claim": "The flow keeps its progress with its place in standin.json: the step it is at, what became of each step and its topic. Left at a step, it resumes at that step when its place opens it again, with what the steps before saved; GET /api/standin/listening shows each place's progress on its row, and saving the places in Where it listens, or channel add, keeps it. Each place has its own flow, a finished one starts again at Subject keeping its topic,       and a place the owner hasn't listed can't be set up. In the web UI, Cancel or Escape leaves the flow's dialog at the step it is on and gives focus back to the place's row, which then says Continue set-up and where the flow was left, and reopens it at that step.",
+      "tests": [
+        "ui::the_standin_setup_flow_left_at_a_step_resumes_there_when_its_place_opens_it",
+        "lib::standin::setup::a_flow_left_at_a_step_resumes_there_when_its_place_opens_it",
+        "lib::standin::setup::the_tabs_keep_a_places_progress_when_they_save_it",
+        "ui::the_standin_setup_dialog_left_at_a_step_reopens_there_from_the_places_row"
+      ]
+    },
+    {
+      "id": "SETUP-3",
+      "area": "stand-in",
+      "claim": "Skip (POST /api/standin/setup/{step}/skip) skips a step of the flow, leaving what it sets as it is, and the flow goes on to the next step; past the last, it is finished. A step that saved before stays saved. With Subject skipped, the flow works on the place's own topic when it answers from exactly one. A step the flow doesn't have is refused, naming the field. In the web UI, Skip this step skips the step shown, the dialog saying it was skipped and going on, past the last step to finished.",
+      "tests": [
+        "ui::the_standin_setup_flow_skips_a_step_leaving_what_it_sets_and_goes_on",
+        "lib::standin::setup::skip_leaves_what_a_step_sets_and_the_flow_goes_on",
+        "ui::the_standin_setup_dialog_skips_a_step_and_goes_on"
+      ]
+    }
+  ]
+}

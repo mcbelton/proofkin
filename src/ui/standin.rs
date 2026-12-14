@@ -31,9 +31,9 @@ use crate::standin::log::{self, Entry, Mark};
 use crate::standin::polls::{self, Polls};
 use crate::standin::practice::{self, Grade, Grading};
 use crate::standin::{
-    Away, Emoji, Inactive, MAX_AWAY_MESSAGE_CHARS, MAX_STYLE_CHARS, Reactions, StandIn, Tone,
-    Topic, TopicMode, UNTIL_UNKNOWN, hosting_warning, owner_name, parse_asker, parse_cooldown,
-    parse_mcp, parse_retention,
+    Away, Emoji, Inactive, MAX_AWAY_MESSAGE_CHARS, MAX_STYLE_CHARS, NOTHING_YET, Reactions,
+    StandIn, Tone, Topic, TopicMode, UNTIL_UNKNOWN, Via, hosting_warning, owner_name, parse_asker,
+    parse_cooldown, parse_mcp_via, parse_retention,
 };
 use crate::standin::{confidence, digest, drafting, drafts, teams_html};
 
@@ -96,6 +96,9 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
                     .collect::<Vec<_>>(),
                 "confidence_shown": topic.thresholds().describe(),
                 "warning": topic.not_allowed(&kb, &labels).map(|why| why.describe()),
+                "only_takes_messages": topic.has_nothing_to_answer_from().then(|| {
+                    format!("{NOTHING_YET}: until it has some, it only takes messages")
+                }),
                 "shown": topic.describe(),
             })
         })
@@ -424,7 +427,7 @@ fn save(
 }
 
 /// A change to one of the stand-in's settings.
-enum Change {
+pub(super) enum Change {
     Enabled(bool),
     Away(Away),
     Label(String),
@@ -448,7 +451,7 @@ enum Change {
 impl Change {
     /// Makes the change to `standin`, `profile`'s stand-in, as the `proofkin standin` command
     /// that makes it does.
-    fn apply(self, profile: &Profile, standin: &mut StandIn) -> anyhow::Result<()> {
+    pub(super) fn apply(self, profile: &Profile, standin: &mut StandIn) -> anyhow::Result<()> {
         match self {
             Self::Enabled(on) => standin.enabled = on,
             Self::Away(away) => standin.away = away,
@@ -596,33 +599,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         add(field, change);
     }
     if let Some(value) = body.get("escalation") {
-        let change = if value.is_null() {
-            Change::Escalation(None)
-        } else {
-            let contact = object("escalation", value)?;
-            only("escalation", contact, &["name", "teams_user"])?;
-            let name = match contact.get("name") {
-                Some(name) => text("escalation.name", name)?,
-                None => String::new(),
-            };
-            let teams_user = match contact.get("teams_user") {
-                None | Some(Value::Null) => None,
-                Some(user) => Some(text("escalation.teams_user", user)?)
-                    .filter(|user| !user.trim().is_empty()),
-            };
-            Change::Escalation(Some((name, teams_user)))
-        };
-        // The contact's name is checked first: the field is the Teams user's only when the
-        // name passes (see [`StandIn::set_escalation`]).
-        let field = match &change {
-            Change::Escalation(Some((name, Some(_))))
-                if !name.trim().is_empty() && !name.chars().any(char::is_control) =>
-            {
-                "escalation.teams_user"
-            }
-            Change::Escalation(Some(_)) => "escalation.name",
-            _ => "escalation",
-        };
+        let (field, change) = escalation_change(value)?;
         add(field, change);
     }
     if let Some(value) = body.get("limits") {
@@ -724,6 +701,40 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
     })
 }
 
+/// The change to the escalation contact `value`, the field `escalation`, asks for, with the
+/// field a refusal of it names: null for none, or `{"name", "teams_user"}`.
+pub(super) fn escalation_change(value: &Value) -> Result<(&'static str, Change), ApiError> {
+    let change = if value.is_null() {
+        Change::Escalation(None)
+    } else {
+        let contact = object("escalation", value)?;
+        only("escalation", contact, &["name", "teams_user"])?;
+        let name = match contact.get("name") {
+            Some(name) => text("escalation.name", name)?,
+            None => String::new(),
+        };
+        let teams_user = match contact.get("teams_user") {
+            None | Some(Value::Null) => None,
+            Some(user) => {
+                Some(text("escalation.teams_user", user)?).filter(|user| !user.trim().is_empty())
+            }
+        };
+        Change::Escalation(Some((name, teams_user)))
+    };
+    // The contact's name is checked first: the field is the Teams user's only when the name
+    // passes (see [`StandIn::set_escalation`]).
+    let field = match &change {
+        Change::Escalation(Some((name, Some(_))))
+            if !name.trim().is_empty() && !name.chars().any(char::is_control) =>
+        {
+            "escalation.teams_user"
+        }
+        Change::Escalation(Some(_)) => "escalation.name",
+        _ => "escalation",
+    };
+    Ok((field, change))
+}
+
 /// The change to who the stand-in answers `value` asks for, and the field it changes:
 /// `{"everyone": true}`, `{"allow": people}` or `{"deny": people}`.
 fn audience(value: &Value) -> Result<(&'static str, Change), ApiError> {
@@ -796,7 +807,9 @@ pub(super) async fn change(
 /// or as a list of `server=tool1,tool2`, the expert a name, or null or empty for none, the
 /// thresholds (0 to 100) and the freshness (in days) numbers, or null for the defaults, and
 /// the tone of its replies (`professional`, `friendly` or `brief`, or null for the place's or
-/// the default) with a style note (null or empty for none).
+/// the default) with a style note (null or empty for none). Unlike the command line, it takes a
+/// topic with no knowledge (and no sources) yet, which only takes messages until it has some,
+/// and its refusals name no command line option or command (see [`Via::Web`]).
 pub(super) async fn put_topic(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -830,31 +843,7 @@ pub(super) async fn put_topic(
     };
     let knowledge = names("knowledge")?;
     let skills = names("skills")?;
-    let mcp: BTreeMap<String, Vec<String>> = match body.get("mcp") {
-        None | Some(Value::Null) => BTreeMap::new(),
-        Some(Value::Object(servers)) => servers
-            .iter()
-            .map(|(server, tools)| Ok((server.clone(), list(&format!("mcp.{server}"), tools)?)))
-            .collect::<Result<_, ApiError>>()?,
-        Some(specs) => {
-            // Each spec is `server=tool1,tool2`, so its commas don't separate specs.
-            let specs: Vec<String> = match specs {
-                Value::String(spec) => vec![spec.clone()],
-                Value::Array(items) => items
-                    .iter()
-                    .map(|item| text("mcp", item))
-                    .collect::<Result<_, _>>()?,
-                _ => {
-                    return Err(refused(
-                        "mcp",
-                        "mcp is an object of each server's tools, or a list of \
-                         server=tool1,tool2",
-                    ));
-                }
-            };
-            parse_mcp(&specs).map_err(|e| refused("mcp", format!("{e:#}")))?
-        }
-    };
+    let mcp = mcp_of(body.get("mcp"))?;
     let mode = match body.get("mode") {
         None | Some(Value::Null) => TopicMode::default(),
         Some(mode) => {
@@ -894,15 +883,45 @@ pub(super) async fn put_topic(
         .with_tone(tone, &style);
     let profile = s.profile_now();
     topic
-        .check_fields(&profile)
+        .check_fields_via(&profile, Via::Web)
         .map_err(|(field, e)| refused(field, format!("{e:#}")))?;
     save(&profile, |standin, field| {
         // The checks passed: what can still fail is whether the askers may get the topic's
         // knowledge (see [`StandIn::add_topic`]).
         *field = "knowledge".to_owned();
-        standin.add_topic(&profile, topic)?;
+        standin.add_topic_via(&profile, topic, Via::Web)?;
         Ok(())
     })
+}
+
+/// `value`, a topic's field `mcp`, as the MCP tools it names: an object of each server's tools,
+/// or a list of `server=tool1,tool2`; left out or null, none.
+pub(super) fn mcp_of(value: Option<&Value>) -> Result<BTreeMap<String, Vec<String>>, ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(servers)) => servers
+            .iter()
+            .map(|(server, tools)| Ok((server.clone(), list(&format!("mcp.{server}"), tools)?)))
+            .collect(),
+        Some(specs) => {
+            // Each spec is `server=tool1,tool2`, so its commas don't separate specs.
+            let specs: Vec<String> = match specs {
+                Value::String(spec) => vec![spec.clone()],
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| text("mcp", item))
+                    .collect::<Result<_, _>>()?,
+                _ => {
+                    return Err(refused(
+                        "mcp",
+                        "mcp is an object of each server's tools, or a list of \
+                         server=tool1,tool2",
+                    ));
+                }
+            };
+            parse_mcp_via(&specs, Via::Web).map_err(|e| refused("mcp", format!("{e:#}")))
+        }
+    }
 }
 
 /// `value`, the field `field`, as a confidence score threshold: a whole number from 0 to 100;
@@ -1052,7 +1071,29 @@ pub(super) async fn try_question(
             .map_err(|e| refused("place", format!("{e:#}")))?,
         None => Place::default(),
     };
-    let ours = match (standin.answerer(&profile), &s.executor) {
+    let mut answer = trial_of(&s, &profile, &standin, asker, &question, &place, &images).await?;
+    if !told.is_empty() {
+        answer["images"] = json!(told);
+    }
+    Ok(Json(answer))
+}
+
+/// What [`try_question`] answers for `question`, asked by `asker` in `place`, judged by
+/// `standin`, `profile`'s stand-in, with what answers for it (on the running agent's executor
+/// when it runs that provider, else one started for the question), keeping nothing: the trial
+/// as `proofkin standin ask --json` gives it, as it prints it (`shown`), with what the
+/// writing step did. The Try it step of setting up answering in a place judges its questions
+/// with it too.
+pub(super) async fn trial_of(
+    s: &AppState,
+    profile: &Profile,
+    standin: &StandIn,
+    asker: crate::standin::Asker,
+    question: &str,
+    place: &Place,
+    images: &[crate::images::NewImage],
+) -> Result<Value, ApiError> {
+    let ours = match (standin.answerer(profile), &s.executor) {
         (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
             Some((executor.clone(), answerer))
         }
@@ -1061,9 +1102,9 @@ pub(super) async fn try_question(
     let trial = match ours {
         Some((executor, answerer)) => {
             let mut asking = answerer.asking(executor.as_ref());
-            asking.images = &images;
+            asking.images = images;
             standin
-                .try_in(&profile, asker, &question, &place, &asking)
+                .try_in(profile, asker, question, place, &asking)
                 .await
         }
         None => {
@@ -1071,17 +1112,14 @@ pub(super) async fn try_question(
                 crate::profile::env_setting_os("BRIDGE").map(PathBuf::from),
             );
             standin
-                .ask_in_with_model(&profile, asker, &question, &place, bridge, &images)
+                .ask_in_with_model(profile, asker, question, place, bridge, images)
                 .await
         }
     };
     let mut answer = serde_json::to_value(&trial).map_err(internal)?;
     answer["shown"] = json!(trial.describe());
     with_writing(&mut answer);
-    if !told.is_empty() {
-        answer["images"] = json!(told);
-    }
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// `value`, a trial or a log entry as the API gives it, with what the writing step did in

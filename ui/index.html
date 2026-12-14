@@ -55,6 +55,7 @@
   <script src="/connect.js?v={{version}}" defer></script>
   <script src="/tunnel.js?v={{version}}" defer></script>
   <script src="/standin.js?v={{version}}" defer></script>
+  <script src="/standin-setup.js?v={{version}}" defer></script>
   <script src="/inbox.js?v={{version}}" defer></script>
   <script src="/settings.js?v={{version}}" defer></script>
   <script src="/start.js?v={{version}}" defer></script>
@@ -2024,7 +2025,11 @@
             <fieldset class="field" id="standin-topic-knowledge" aria-describedby="standin-topic-knowledge-hint standin-topic-knowledge-error">
               <legend>Knowledge it answers from</legend>
               <div class="share-checks" id="standin-topic-knowledge-list"></div>
-              <span class="muted small" id="standin-topic-knowledge-hint">Topics of your knowledge base: pick at least one.</span>
+              <span class="muted small" id="standin-topic-knowledge-hint">Topics of your knowledge base. You can add the topic with none ticked: until it has knowledge or sources, it only takes messages.</span>
+              <div class="standin-knowledge-none" id="standin-knowledge-none" hidden>
+                <p class="muted small" id="standin-knowledge-none-text"></p>
+                <button type="button" class="btn small" id="standin-knowledge-import" data-icon="download">Import from Microsoft 365…</button>
+              </div>
               <p class="form-error field-error" id="standin-topic-knowledge-error" role="alert"></p>
             </fieldset>
             <fieldset class="field" id="standin-topic-skills" aria-describedby="standin-topic-skills-hint standin-topic-skills-error">
@@ -2052,7 +2057,7 @@
               <h4 id="standin-topic-sources-h">Its sources</h4>
               <p class="form-section-about muted small">Files, links and Microsoft 365 searches it answers from, each kept as private knowledge. At most 20 a topic, each up to 64,000 characters: the rest is cut.</p>
             </div>
-            <p class="muted small" id="standin-sources-new">Add the topic first, then press Change on it to add files, links and Microsoft 365 searches.</p>
+            <p class="muted small" id="standin-sources-new">Add the topic first, even with no knowledge ticked, then press Change on it to add files, links and Microsoft 365 searches.</p>
             <div class="standin-sources-body" id="standin-sources-body" hidden>
               <ul class="standin-sources" id="standin-source-list" role="list" aria-labelledby="standin-topic-sources-h"></ul>
               <p class="form-error field-error" id="standin-source-list-error" role="alert"></p>
@@ -2496,6 +2501,25 @@
         </div>
       </section>
     </div>
+  </dialog>
+
+  <dialog id="standin-setup-dialog" class="wide" aria-labelledby="standin-setup-h" aria-describedby="standin-setup-intro">
+    <form id="standin-setup-form" class="tool-form standin-form standin-setup" novalidate aria-labelledby="standin-setup-h">
+      <h2 id="standin-setup-h">Set up answering</h2>
+      <p class="muted small" id="standin-setup-intro">Six steps, each saved as the <span class="whole-word">Stand-in</span> tab that sets it saves it. Skip this step leaves what a step sets as it is. Cancel leaves the flow at the step it is on: Continue <span class="whole-word">set-up</span>, in the place's row under Where it listens, goes on from there.</p>
+      <ol class="standin-setup-steps" id="standin-setup-steps" role="list" aria-label="Steps"></ol>
+      <p class="small" id="standin-setup-announce" role="status" aria-live="polite"></p>
+      <section class="standin-setup-step" aria-labelledby="standin-setup-step-h">
+        <h3 id="standin-setup-step-h" tabindex="-1"></h3>
+        <div class="standin-setup-body" id="standin-setup-body"></div>
+      </section>
+      <p class="form-error field-error" id="standin-setup-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn standin-setup-skip" id="standin-setup-skip">Skip this step</button>
+        <button type="button" class="btn" id="standin-setup-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="standin-setup-submit" data-icon="save">Save and continue</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="standin-answer-dialog" aria-labelledby="standin-answer-h" aria-describedby="standin-answer-intro">

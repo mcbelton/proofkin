@@ -3503,8 +3503,11 @@ details.form-section { display: block; }
 .standin-topic { gap: 6px; padding: 12px 14px; }
 .standin-topic-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .standin-topic-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
-.standin-topic-about { margin: 0; overflow-wrap: anywhere; }
+.standin-topic-about, .standin-topic-waiting { margin: 0; overflow-wrap: anywhere; }
 .standin-topic-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Its knowledge when no knowledge base topic fits: the ways to give it some. */
+.standin-knowledge-none { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.standin-knowledge-none p { margin: 0; overflow-wrap: anywhere; }
 /* Topics › Its sources: each source a row, its kind and where it comes from, its facts, why its
    last refresh failed, then its weekly refresh, Refresh and Remove; then adding one. */
 .standin-sources-body, .standin-source-add { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -3592,6 +3595,31 @@ details.form-section { display: block; }
 .standin-learn-answer { white-space: pre-wrap; }
 .standin-learn-draft .field input, .standin-learn-draft .field textarea { width: 100%; }
 .standin-learn-draft .dialog-actions { justify-content: flex-end; }
+/* Set up answering here (#1847): the steps in a row that wraps, the one it is on marked; then
+   the step, its suggestions in a box above its fields; Skip this step apart on the left of the
+   actions. Long names and questions wrap rather than widen the dialog. */
+.standin-setup { display: flex; flex-direction: column; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+.standin-setup h2, .standin-setup p { margin: 0; }
+.standin-setup-steps { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding-left: 20px; }
+.standin-setup-steps li { display: list-item; padding-right: 4px; }
+.standin-setup-steps li > span + span { margin-left: 6px; }
+.standin-setup-at .standin-setup-step-name { font-weight: 600; }
+.standin-setup-step { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.standin-setup-step h3 { margin: 0; font-size: 15px; }
+.standin-setup-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.standin-setup-body .field input[type="text"], .standin-setup-body .field textarea { width: 100%; }
+.standin-setup-suggested { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.standin-setup-suggested h4, .standin-setup-tried h4 { margin: 0; font-size: 13px; }
+.standin-setup-suggested-body { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.standin-setup-suggestion { font-weight: 600; }
+.standin-setup-new-topic, .standin-setup-kind, .standin-setup-tried { display: flex; flex-direction: column; gap: 8px; }
+.standin-setup-new-topic[hidden], .standin-setup-kind[hidden], .standin-setup-tried[hidden] { display: none; }
+.standin-setup-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.standin-setup-trials { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; }
+.standin-setup-trial { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.standin-setup-asked { font-weight: 600; }
+.standin-setup .dialog-actions .standin-setup-skip { margin-right: auto; }
+.standin-setup-progress { flex-basis: 100%; }
 /* The answer dialog quotes the question as the asker wrote it, and the log shows each answer
    the owner wrote under the question. */
 .standin-quote {

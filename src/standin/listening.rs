@@ -38,6 +38,7 @@ use super::channels::{self, Channel, same_id};
 use super::chats::ChatKind;
 use super::confidence::Thresholds;
 use super::reactions::Reactions;
+use super::setup::Setup;
 use super::writing::{Tone, ToneSet, checked_style};
 use super::{StandIn, Topic};
 
@@ -689,6 +690,10 @@ pub struct ListenedChat {
     /// chat listed before statuses came: live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<PlaceStatus>,
+    /// The progress of setting up answering there, once the owner opened it (see
+    /// [`super::setup`]); the tabs keep it when they save the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Setup>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -815,6 +820,10 @@ pub struct ListenedTeam {
     /// their own (see [`PlaceStatus`]); none, as in a team listed before statuses came: live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<PlaceStatus>,
+    /// The progress of setting up answering in the team's channels, once the owner opened it
+    /// (see [`super::setup`]); the tabs keep it when they save the team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Setup>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1478,7 +1487,8 @@ impl StandIn {
     /// Sets the group and meeting chats the owner lists, each checked (see
     /// [`ListenedChat::checked`]), with its topics among the stand-in's (see
     /// [`StandIn::check_place_topics`]), keeping the fields this version doesn't know of those
-    /// listed already, and which of the topics removed from the stand-in left them, while their
+    /// listed already, their progress in setting up answering there (see [`super::setup`]),
+    /// and which of the topics removed from the stand-in left them, while their
     /// pick doesn't name those again. A chat given without a status keeps the one it had (none,
     /// as before statuses came, is live); a chat listed anew starts in practice (see
     /// [`PlaceStatus`]). Refuses a chat listed twice; when one is refused, nothing changes.
@@ -1500,6 +1510,7 @@ impl StandIn {
             chat.removed_topics = Vec::new();
             chat.status = status_kept(chat.status, old.map(|old| old.status));
             if let Some(old) = old {
+                chat.setup = chat.setup.or_else(|| old.setup.clone());
                 chat.other = merged(&old.other, chat.other);
                 chat.removed_topics = still_removed(&old.removed_topics, chat.topics.as_ref());
             }
@@ -1511,7 +1522,8 @@ impl StandIn {
 
     /// Sets the teams the owner lists, each checked (see [`ListenedTeam::checked`]), with its
     /// topics among the stand-in's, keeping the fields this version doesn't know of those
-    /// listed already, which of the topics removed from the stand-in left them, and their
+    /// listed already, their progress in setting up answering, which of the topics removed
+    /// from the stand-in left them, and their
     /// status unless given, a team listed anew starting in practice, as
     /// [`StandIn::set_listened_chats`] does. Refuses a team listed twice; when one is refused,
     /// nothing changes.
@@ -1533,6 +1545,7 @@ impl StandIn {
             team.removed_topics = Vec::new();
             team.status = status_kept(team.status, old.map(|old| old.status));
             if let Some(old) = old {
+                team.setup = team.setup.or_else(|| old.setup.clone());
                 team.other = merged(&old.other, team.other);
                 team.removed_topics = still_removed(&old.removed_topics, team.topics.as_ref());
             }
@@ -1544,7 +1557,8 @@ impl StandIn {
 
     /// Sets the watched channels, as the web UI lists them, each checked (see
     /// [`checked_channel`]), with its topics among the stand-in's, keeping the fields this
-    /// version doesn't know of those watched already, which of the topics removed from the
+    /// version doesn't know of those watched already, their progress in setting up answering,
+    /// which of the topics removed from the
     /// stand-in left them, and their status unless given, a channel listed anew starting in
     /// practice, as [`StandIn::set_listened_chats`] does. Refuses a channel listed twice; when
     /// one is refused, nothing changes.
@@ -1563,6 +1577,7 @@ impl StandIn {
             channel.removed_topics = Vec::new();
             channel.status = status_kept(channel.status, old.map(|old| old.status));
             if let Some(old) = old {
+                channel.setup = channel.setup.or_else(|| old.setup.clone());
                 channel.other = merged(&old.other, channel.other);
                 let topics = channel.topics.as_ref();
                 channel.removed_topics = still_removed(&old.removed_topics, topics);

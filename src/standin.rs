@@ -50,7 +50,10 @@
 //! read again when the owner asks or each week (see [`sources`]). Learn from this place drafts
 //! FAQ entries from the questions people asked in a chat, team or channel the owner listed that
 //! they or people they named answered, and those the owner approves join a topic (see
-//! [`learning`]).
+//! [`learning`]). Setting up answering in a place guides the owner through a listed place's
+//! subject, sources, skills and tools, rules, Try it and going live, each step saved as its tab
+//! saves it, and keeps its progress with the place; it suggests a subject, skills and tools, and
+//! questions to try, only from the place itself (see [`setup`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -96,6 +99,7 @@ pub mod practice;
 pub mod reactions;
 mod responding;
 mod settings;
+pub mod setup;
 pub mod sources;
 pub mod status;
 pub mod teams_html;
@@ -122,8 +126,8 @@ use settings::{duration_secs, person};
 pub use text::plain_text;
 use text::{WEB_URL, cut, escape_text, invisible, one_line, plain_text_with_links, web_url};
 pub use topics::{
-    MAX_EXPERT_CHARS, NotAllowed, Topic, TopicMode, check_mcp, hosting_warning, mcp_servers_of,
-    parse_mcp, trimmed_mcp,
+    MAX_EXPERT_CHARS, NOTHING_YET, NotAllowed, Topic, TopicMode, Via, check_mcp, hosting_warning,
+    mcp_servers_of, parse_mcp, parse_mcp_via, trimmed_mcp,
 };
 use topics::{add_topic_command, describe_topic, or_none};
 pub use writing::{MAX_STYLE_CHARS, Tone, ToneSet};
@@ -1035,7 +1039,14 @@ impl StandIn {
     /// its case), keeping its place, its sources (see [`sources`]), whose knowledge base topics
     /// it still answers from while they exist, and the fields this version doesn't know.
     /// Returns whether it replaced one; when a check fails, nothing changes.
-    pub fn add_topic(&mut self, profile: &Profile, mut topic: Topic) -> Result<bool> {
+    pub fn add_topic(&mut self, profile: &Profile, topic: Topic) -> Result<bool> {
+        self.add_topic_via(profile, topic, Via::Cli)
+    }
+
+    /// [`StandIn::add_topic`] for a topic added or changed `via` the command line or the web
+    /// UI: from the web UI, no refusal names a command line option or command, and a topic
+    /// may have no knowledge and no sources yet (see [`Via::Web`]).
+    pub fn add_topic_via(&mut self, profile: &Profile, mut topic: Topic, via: Via) -> Result<bool> {
         let same = |old: &Topic| old.name.eq_ignore_ascii_case(&topic.name);
         let index = self.topics.iter().position(same);
         if let Some(index) = index {
@@ -1048,8 +1059,8 @@ impl StandIn {
                 }
             }
         }
-        topic.check(profile)?;
-        self.check_labels(profile, &topic)?;
+        topic.check_via(profile, via)?;
+        self.check_labels(profile, &topic, via)?;
         match index {
             Some(index) => {
                 let old = &mut self.topics[index];
@@ -1070,7 +1081,8 @@ impl StandIn {
     /// askers may get (see [`Topic::not_allowed`]), naming the knowledge base topic and the
     /// labels, or saying it holds content without label information, which no labels allow,
     /// or that it couldn't be read, and why, which counts as holding content they may not get.
-    fn check_labels(&self, profile: &Profile, topic: &Topic) -> Result<()> {
+    /// Added `via` the web UI, it says where on the page the labels are allowed.
+    fn check_labels(&self, profile: &Profile, topic: &Topic, via: Via) -> Result<()> {
         let allowed = self.labels();
         let Some(not_allowed) = topic.not_allowed(&profile.knowledge(), &allowed) else {
             return Ok(());
@@ -1084,6 +1096,14 @@ impl StandIn {
             }
         };
         let mut allow = union_labels(&allowed, &labels).join(",");
+        if via == Via::Web {
+            bail!(
+                "{why}: the stand-in allows {}. Give the topic other knowledge, or allow those \
+                 labels in Who and limits, under Sensitivity labels askers may get: {}",
+                or_none(&allowed),
+                allow.replace(',', ", ")
+            )
+        }
         if allow.contains(char::is_whitespace) {
             allow = format!("\"{allow}\"");
         }

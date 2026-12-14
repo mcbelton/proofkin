@@ -31,7 +31,9 @@
 // each place's eval cases (/api/standin/evals). Where it listens also learns from a place
 // (#1844, /api/standin/learn): it starts a run on a chat, team or channel listed, shows its
 // progress with Stop and why it ended, and approves, edits or rejects the FAQ entries it
-// drafted, the approved ones joining the topic picked. The digest (#1848) has a section per
+// drafted, the approved ones joining the topic picked. Each place's row also opens Set up
+// answering here (#1847, ui/standin-setup.js), the guided flow through its settings, and says
+// where that flow was left. The digest (#1848) has a section per
 // place with its status and what the stand-in decided there, and its knowledge gaps grouped by
 // subject, each with Add a source… (Set up… › Topics, on the topic's sources) and Answer and
 // save as FAQ… (/api/standin/digest/gaps/answer). It also sets your
@@ -948,6 +950,8 @@ function renderStandinTopics() {
     topic.description ? el("p", { class: "standin-topic-about" }, ...wholeWords(topic.description)) : null,
     standinTopicFacts(topic),
     topic.warning ? el("p", { class: "small warn-text" }, ...wholeWords(topic.warning)) : null,
+    topic.only_takes_messages
+      ? el("p", { class: "muted small standin-topic-waiting" }, ...wholeWords(`${standinCap(topic.only_takes_messages)}.`)) : null,
     el("div", { class: "standin-topic-actions" },
       el("button", { type: "button", class: "btn small", "aria-label": `Change ${topic.name}`, onclick: () => standinEditTopic(topic.name) }, "Change"),
       el("button", { "data-icon": "trash", type: "button", class: "btn small danger", "aria-label": `Remove ${topic.name}`, onclick: () => standinRemoveTopic(topic.name) }, "Remove")))));
@@ -1029,15 +1033,7 @@ function standinFillTopic(topic) {
   standinToneOptions($("#standin-topic-tone"), "Default", topic?.tone);
   $("#standin-topic-style").value = topic?.style ?? "";
 
-  // The knowledge its own sources keep shows under Its sources: the topic answers from it
-  // while the source is there, ticked or not.
-  const own = new Set((topic?.sources ?? []).map((s) => s.knowledge));
-  const knowledge = new Map(info.offer.knowledge.filter((k) => !own.has(k.name)).map((k) => [k.name, k.m365_labels]));
-  for (const k of topic?.knowledge ?? []) if (!knowledge.has(k) && !own.has(k)) knowledge.set(k, null);
-  $("#standin-topic-knowledge-list").replaceChildren(...(knowledge.size
-    ? [...knowledge].map(([k, labels]) => standinPick("standin-knowledge", k, topic?.knowledge.includes(k), k,
-      labels ? el("span", { class: "muted small" }, ...wholeWords(` (from Microsoft 365${labels.length ? `, labeled ${labels.join(", ")}` : ""})`)) : null))
-    : [el("p", { class: "muted small", text: "Your knowledge base has no topics yet: add some in Knowledge first." })]));
+  standinFillKnowledge(topic, topic?.knowledge ?? []);
 
   standinFillSkills(info.offer.skills, topic?.skills ?? []);
 
@@ -1065,6 +1061,76 @@ function standinFillTopic(topic) {
   renderStandinSources();
   standinState.topicFilled = standinTopicNow();
   standinShowUnsaved();
+}
+
+/// The topic form's knowledge: the knowledge base topics the profile offers and those `topic`
+/// answers from, `ticked` ticked. The knowledge its own sources keep shows under Its sources:
+/// the topic answers from it while the source is there, ticked or not.
+function standinFillKnowledge(topic, ticked) {
+  const own = new Set((topic?.sources ?? []).map((s) => s.knowledge));
+  const knowledge = new Map(standinState.info.offer.knowledge.filter((k) => !own.has(k.name)).map((k) => [k.name, k.m365_labels]));
+  for (const k of topic?.knowledge ?? []) if (!knowledge.has(k) && !own.has(k)) knowledge.set(k, null);
+  $("#standin-topic-knowledge-list").replaceChildren(...(knowledge.size
+    ? [...knowledge].map(([k, labels]) => standinPick("standin-knowledge", k, ticked.includes(k), k,
+      labels ? el("span", { class: "muted small" }, ...wholeWords(` (from Microsoft 365${labels.length ? `, labeled ${labels.join(", ")}` : ""})`)) : null))
+    : [el("p", { class: "muted small", text: "Your knowledge base has no topics yet." })]));
+  standinShowKnowledgeNone();
+}
+
+/// The knowledge base topics ticked in the topic form.
+function standinKnowledgeTicked() {
+  return [...document.querySelectorAll("#standin-topic-form input.standin-knowledge")].filter((b) => b.checked).map((b) => b.value);
+}
+
+/// When no knowledge base topic fits the topic in the form (none is offered, or none ticked),
+/// the ways to give it some: Import from Microsoft 365 under its name, or its sources, which a
+/// topic gets once it is added. A topic being changed that has sources answers from them: it
+/// isn't offered these.
+function standinShowKnowledgeNone() {
+  const topic = standinEditedTopic();
+  const none = !standinKnowledgeTicked().length && !topic?.sources?.length;
+  $("#standin-knowledge-none").hidden = !none;
+  if (!none) return;
+  standinWords($("#standin-knowledge-none-text"), topic
+    ? "No knowledge base topic fits? Import one from Microsoft 365 under this topic's name, or give it files, links and Microsoft 365 searches under Its sources below."
+    : "No knowledge base topic fits? Import one from Microsoft 365 under this topic's name, or add the topic with none ticked, then press Change on it and give it files, links and Microsoft 365 searches under Its sources.");
+}
+
+/// Knowledge › Import from Microsoft 365 for the topic in the form, as Try it's opens it: its
+/// name filled in, and what it covers as what to look for where nothing is typed there yet.
+/// Once it imported a topic, the form offers it, ticked.
+function standinImportKnowledge() {
+  if (typeof openKbImport !== "function" || !$("#kb-import-dialog")) return;
+  const button = $("#standin-knowledge-import");
+  openKbImport();
+  const name = $("#standin-topic-name").value.trim();
+  if (name) $("#kb-import-topic").value = name;
+  const query = $("#kb-import-query");
+  if (!query.value) query.value = $("#standin-topic-about").value.trim();
+  $("#kb-import-dialog").addEventListener("close", () => standinImported(button), { once: true });
+}
+
+/// After Knowledge › Import from Microsoft 365 closes: once it imported a topic, reads the
+/// stand-in again and offers it in the form, ticked, with what was ticked, and gives it focus;
+/// else focus goes back to `button`.
+async function standinImported(button) {
+  if (!$("#standin-dialog").open) return;
+  if (!kbImported) {
+    if (!$("#standin-knowledge-none").hidden) button.focus();
+    return;
+  }
+  const imported = $("#kb-import-topic").value.trim();
+  const ticked = [...standinKnowledgeTicked(), imported];
+  try {
+    standinState.info = await api("/api/standin");
+  } catch (err) {
+    $("#standin-topic-error").textContent = `Couldn't read the stand-in again: ${err.message}`;
+  }
+  renderStandin();
+  standinFillKnowledge(standinEditedTopic(), ticked);
+  standinShowUnsaved();
+  const box = [...document.querySelectorAll("#standin-topic-form input.standin-knowledge")].find((b) => b.value === imported);
+  (box ?? button).focus();
 }
 
 /// The topic the form describes, as PUT /api/standin/topics/{name} takes it.
@@ -1369,6 +1435,7 @@ async function standinSourcesChanged(answer, focus) {
   }
   renderStandin();
   renderStandinSources();
+  standinShowKnowledgeNone();
   $("#standin-source-list-error").textContent = reread;
   (document.querySelector(focus) ?? $("#standin-source-add")).focus();
 }
@@ -2068,6 +2135,8 @@ function standinListenedEntry(kind, place, index) {
   when.disabled = place.mode === "off";
   const answers = standinPlaceAnswers(kind, place, index, name);
   const status = standinPlaceStatus(kind, place, index, name);
+  // Set up answering here (ui/standin-setup.js), on a page that has it.
+  const setup = typeof standinSetupRow === "function" ? standinSetupRow(kind, place, index, name) : null;
   mode.addEventListener("change", () => {
     place.mode = mode.value;
     when.disabled = place.mode === "off";
@@ -2086,8 +2155,10 @@ function standinListenedEntry(kind, place, index) {
       el("label", { class: "field" }, el("span", { text: "Mode" }), mode),
       el("label", { class: "field" }, el("span", { text: "When it answers" }), when),
       status.control,
+      setup?.control ?? null,
       standinLearnButton(kind, place, name),
       remove),
+    setup?.note ?? null,
     status.notes,
     kind === "channels" ? standinReadersNote(place) : null,
     el("div", { class: "form-grid standin-place-answers" }, ...answers.nodes));
@@ -2776,6 +2847,7 @@ function standinAddSuggested(topic) {
   for (const box of document.querySelectorAll("#standin-topic-form input.standin-knowledge")) {
     box.checked = topic.knowledge.includes(box.value);
   }
+  standinShowKnowledgeNone();
   standinShowUnsaved();
   selectStandinTab("topics");
   $("#standin-topic-name").focus();
@@ -4333,6 +4405,9 @@ async function standinToggle() {
     $("#standin-topic-name").focus();
   });
   const skillSearch = $("#standin-skill-search");
+  // When no knowledge base topic is ticked, the form offers the ways to give the topic some.
+  $("#standin-topic-knowledge-list").addEventListener("change", standinShowKnowledgeNone);
+  $("#standin-knowledge-import").addEventListener("click", standinImportKnowledge);
   skillSearch.addEventListener("input", standinShowSkills);
   // Enter searches as typing does: it doesn't add the topic.
   skillSearch.addEventListener("keydown", (e) => {

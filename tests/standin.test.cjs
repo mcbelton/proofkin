@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -17,7 +17,9 @@ const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "try", "try-missing", "try-place", "log",
   "digest", "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
-  "practice", "going-live", "evals", "learning", "learning-stop"];
+  "practice", "going-live", "evals", "learning", "learning-stop", "a-topic-is-added-with-no-knowledge-then-given-sources",
+  "the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits", "a-knowledge-refusal-shows-the-web-apis-words",
+  "a-topic-with-knowledge-keeps-its-card-and-change"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -55,11 +57,11 @@ const sandbox = Object.assign(loadApp({}), {
 });
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-setup-dialog", "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
-for (const id of ["#standin-dialog", "#standin-answer-dialog", "#standin-gap-dialog", "#standin-draft-dialog", "#standin-grade-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
+for (const id of ["#standin-dialog", "#standin-setup-dialog", "#standin-answer-dialog", "#standin-gap-dialog", "#standin-draft-dialog", "#standin-grade-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
 for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guardDialog($(id));
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
@@ -67,6 +69,8 @@ vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
 // Knowledge › Import from Microsoft 365, which Try it's Why opens: its state.
 vm.runInContext(`${statement("let kbImported")}\n${statement("const KB_IMPORT_FIELDS")}`, sandbox, { filename: "app.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
+// Set up answering here, which each place's row in Where it listens opens.
+vm.runInContext(fs.readFileSync(path.join(ui, "standin-setup.js"), "utf8"), sandbox, { filename: "standin-setup.js" });
 const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog, renderStandinDigest, renderStandinListened, el })", sandbox);
 
 // ---------- helpers ----------
@@ -315,10 +319,6 @@ async function cardCases() {
   await type("#standin-topic-name", "payments-release");
   assert.equal(textOf("#standin-topic-unsaved"), "Unsaved changes to this topic");
   await type("#standin-topic-about", "When the payments release ships");
-  const empty = { about: "When the payments release ships", knowledge: [], skills: [], mcp: {}, mode: "answer" };
-  why = await refusal("PUT", "/api/standin/topics/payments-release", empty, "knowledge");
-  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
-  shownAt("standin-topic-knowledge", why);
 
   tick('input.standin-knowledge[value="payments-release"]');
   // release-notes isn't for answering questions: the search finds it.
@@ -2830,7 +2830,7 @@ async function sourcesCases() {
 
   // A new topic has none yet: they are added to a topic the stand-in has. Its card lists them.
   assert.ok(!$("#standin-sources-new").hidden && $("#standin-sources-body").hidden);
-  assert.equal(textOf("#standin-sources-new"), "Add the topic first, then press Change on it to add files, links and Microsoft 365 searches.");
+  assert.equal(textOf("#standin-sources-new"), "Add the topic first, even with no knowledge ticked, then press Change on it to add files, links and Microsoft 365 searches.");
   const card = () => $('button[aria-label="Change payments-release"]').closest("li");
   const cardFacts = () => Object.fromEntries(card().querySelectorAll("dl dt").map((dt) => [dt.textContent, words(dt.nextElementSibling)]));
   assert.equal(cardFacts().Sources, `${link}; "launch plan" in email`);
@@ -3714,6 +3714,193 @@ async function learningStopCases() {
   assert.equal(S.standinState.learnTimer, null, "closing the dialog stops reading it again");
 }
 
+// ---------- a topic for a new subject (#2187) ----------
+// What the knowledge field says when no knowledge base topic fits a new topic, and one being
+// changed that has no sources.
+const NONE_FITS_NEW = "No knowledge base topic fits? Import one from Microsoft 365 under this topic's name, or add the topic with none ticked, then press Change on it and give it files, links and Microsoft 365 searches under Its sources.";
+const NONE_FITS_CHANGED = "No knowledge base topic fits? Import one from Microsoft 365 under this topic's name, or give it files, links and Microsoft 365 searches under Its sources below.";
+/// The knowledge base topics the topic form offers: each one's name and whether it is ticked.
+const knowledgeBoxes = () => document.querySelectorAll("#standin-topic-form input.standin-knowledge");
+const knowledgeOffered = () => knowledgeBoxes().map((b) => [b.value, b.checked]).sort();
+/// Ticks or clears the knowledge base topic `name` in the topic form, as the browser does.
+async function tickKnowledge(name, on) {
+  const box = knowledgeBoxes().find((b) => b.value === name);
+  assert.ok(box, `the form offers ${name}`);
+  box.checked = on;
+  await fire(box, "change");
+}
+/// Opens the dialog on its Topics tab.
+async function openTopics() {
+  await S.loadStandin();
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-topics"), "click");
+  assert.ok(dialog.open && !$("#standin-panel-topics").hidden);
+}
+
+/// Add a topic adds a topic with no knowledge ticked and no sources without leaving the dialog;
+/// its card says it only takes messages until it has knowledge or sources; Change on it gives
+/// it a file under Its sources, and its card then no longer says so.
+async function aTopicIsAddedWithNoKnowledgeThenGivenSources() {
+  await openTopics();
+  assert.equal(textOf("#standin-topic-knowledge-hint"),
+    "Topics of your knowledge base. You can add the topic with none ticked: until it has knowledge or sources, it only takes messages.");
+  assert.equal(textOf("#standin-sources-new"),
+    "Add the topic first, even with no knowledge ticked, then press Change on it to add files, links and Microsoft 365 searches.");
+  await type("#standin-topic-name", "launch-plan");
+  await type("#standin-topic-about", "The launch plan: dates and owners");
+  assert.ok(knowledgeOffered().every(([, ticked]) => !ticked), "no knowledge is ticked");
+  const sent = requests.length;
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  assert.deepEqual(requests.slice(sent), [{ method: "PUT", path: "/api/standin/topics/launch-plan" }], "Add topic only saves the topic");
+  assert.deepEqual(bodies[sent].knowledge, []);
+  assert.equal(lastToast(), "Topic launch-plan added");
+  assert.equal($("#standin-topic-error").textContent, "");
+  assert.ok(dialog.open && !$("#standin-panel-topics").hidden, "it stays on the Topics tab");
+  let topic = (await saved()).topics.find((t) => t.name === "launch-plan");
+  assert.deepEqual([topic.knowledge, topic.sources, topic.mode], [[], [], "answer"]);
+  assert.equal(topic.only_takes_messages, "it has no knowledge or sources yet: until it has some, it only takes messages");
+  const card = () => $('button[aria-label="Change launch-plan"]').closest("li");
+  assert.equal(words(card()),
+    "launch-plan Answers The launch plan: dates and owners Knowledge None Skills None Tools None It has no knowledge or sources yet: until it has some, it only takes messages. Change Remove");
+
+  // Change on it: Its sources lists none yet and adds them; the knowledge field offers the
+  // ways to give it knowledge, Its sources below among them.
+  await fire($('button[aria-label="Change launch-plan"]'), "click");
+  assert.equal(textOf("#standin-topic-h"), "Change launch-plan");
+  assert.ok($("#standin-sources-new").hidden && !$("#standin-sources-body").hidden);
+  assert.equal(textOf("#standin-source-list"), "No sources yet: add a file, a link or a Microsoft 365 search below.");
+  assert.ok(!$("#standin-knowledge-none").hidden);
+  assert.equal(textOf("#standin-knowledge-none-text"), NONE_FITS_CHANGED);
+  const picked = new PickedFile("plan.md", "Launch is on 3 June, owned by Megan.");
+  $("#standin-source-file").files = [picked];
+  await fire($("#standin-source-file"), "change");
+  assert.equal(lastToast(), "Source plan.md added to launch-plan");
+  topic = (await saved()).topics.find((t) => t.name === "launch-plan");
+  assert.equal(topic.sources.length, 1);
+  assert.equal(topic.only_takes_messages, null);
+  assert.ok(!words(card()).includes("only takes messages"), words(card()));
+  assert.ok(words(card()).includes("Sources plan.md"), words(card()));
+  assert.ok($("#standin-knowledge-none").hidden, "it answers from its sources now");
+
+  // Saving it again keeps its source, and its card says nothing of taking messages.
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  assert.equal(lastToast(), "Topic launch-plan saved");
+  topic = (await saved()).topics.find((t) => t.name === "launch-plan");
+  assert.deepEqual([topic.sources.length, topic.only_takes_messages], [1, null]);
+  assert.ok(!words(card()).includes("only takes messages"), words(card()));
+}
+
+/// When no knowledge base topic fits the topic (none ticked, or none in the knowledge base),
+/// the knowledge field offers Import from Microsoft 365 with the topic's name filled in, and
+/// the way to give it sources; a topic it imported is then offered, ticked.
+async function theKnowledgeFieldOffersAnImportNamedForTheTopicWhenNoneFits() {
+  await openTopics();
+  const offer = $("#standin-knowledge-none");
+  const button = $("#standin-knowledge-import");
+  assert.deepEqual(knowledgeOffered(), [["onboarding", false], ["payments-release", false]]);
+  assert.ok(!offer.hidden && $("#standin-topic-knowledge").contains(offer), "the knowledge field offers it");
+  assert.equal(textOf("#standin-knowledge-none-text"), NONE_FITS_NEW);
+  assert.equal(button.textContent, "Import from Microsoft 365…");
+  assert.equal(button.getAttribute("type"), "button", "it doesn't add the topic");
+  await tickKnowledge("onboarding", true);
+  assert.ok(offer.hidden, "a topic ticked fits");
+  await tickKnowledge("onboarding", false);
+  assert.ok(!offer.hidden);
+
+  // It opens the import over the dialog, the topic's name and what it covers filled in.
+  await type("#standin-topic-name", "payments-release");
+  await type("#standin-topic-about", "When the payments release ships");
+  const sent = requests.length;
+  await fire(button, "click");
+  const imports = $("#kb-import-dialog");
+  assert.ok(imports.open && dialog.open);
+  assert.equal($("#kb-import-topic").value, "payments-release");
+  assert.equal($("#kb-import-query").value, "When the payments release ships");
+  assert.equal(document.activeElement, $("#kb-import-topic"));
+  assert.equal(requests.length, sent, "it saves nothing");
+  imports.close();
+  assert.equal(document.activeElement, button, "closed without importing, focus goes back");
+  assert.equal(requests.length, sent);
+  assert.equal($("#standin-topic-name").value, "payments-release", "what was typed stays");
+
+  // Once it imported the topic, the form offers what the knowledge base has then, the
+  // imported topic ticked, and nothing is saved yet.
+  await fire(button, "click");
+  assert.equal((await raw("DELETE", "/api/kb/onboarding")).status, 200);
+  vm.runInContext("kbImported = true", sandbox);
+  imports.removeAttribute("open");
+  await fire(imports, "close");
+  assert.deepEqual(knowledgeOffered(), [["payments-release", true]]);
+  assert.equal(document.activeElement, knowledgeBoxes()[0]);
+  assert.ok(offer.hidden);
+  assert.equal(textOf("#standin-topic-unsaved"), "Unsaved changes to this topic");
+  assert.deepEqual((await saved()).topics, []);
+
+  // With no topic in the knowledge base, it says so, and offers the same.
+  assert.equal((await raw("DELETE", "/api/kb/payments-release")).status, 200);
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  await openTopics();
+  assert.deepEqual(knowledgeOffered(), []);
+  assert.equal(textOf("#standin-topic-knowledge-list"), "Your knowledge base has no topics yet.");
+  assert.ok(!offer.hidden);
+  assert.equal(textOf("#standin-knowledge-none-text"), NONE_FITS_NEW);
+  await type("#standin-topic-name", "onboarding");
+  // After an import, it opens empty again (the fake page's form has no reset of its own).
+  $("#kb-import-form").reset = () => {
+    for (const id of ["#kb-import-topic", "#kb-import-query"]) $(id).value = "";
+  };
+  await fire(button, "click");
+  assert.equal($("#kb-import-topic").value, "onboarding");
+  assert.equal($("#kb-import-query").value, "", "nothing to look for yet: it covers nothing typed");
+  imports.close();
+}
+
+/// A refusal of the knowledge picked shows next to the knowledge field in the web API's words,
+/// which name no command line option or command, keeping what was picked.
+async function aKnowledgeRefusalShowsTheWebApisWords() {
+  await openTopics();
+  await type("#standin-topic-name", "onboarding-guide");
+  await type("#standin-topic-about", "How new people join the team");
+  await tickKnowledge("onboarding", true);
+  // Deleted from the knowledge base after the form offered it.
+  assert.equal((await raw("DELETE", "/api/kb/onboarding")).status, 200);
+  const body = { about: "How new people join the team", knowledge: ["onboarding"], skills: [], mcp: {}, mode: "answer" };
+  const why = await refusal("PUT", "/api/standin/topics/onboarding-guide", body, "knowledge");
+  assert.equal(why, "the knowledge base has no topic 'onboarding': pick one it has, or leave it out and give the topic sources");
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  shownAt("standin-topic-knowledge", why);
+  const shown = textOf("#standin-topic-knowledge");
+  for (const cli of ["--", "proofkin "]) assert.ok(!shown.includes(cli), `the knowledge field names no command: ${shown}`);
+  assert.deepEqual(knowledgeOffered(), [["onboarding", true], ["payments-release", false]], "what was picked stays");
+  assert.equal($("#standin-topic-name").value, "onboarding-guide");
+  assert.deepEqual((await saved()).topics, [], "it saves nothing");
+}
+
+/// A topic with knowledge, added before (tests/ui.rs adds payments-release from the
+/// payments-release knowledge base topic), keeps its card and its Change as they were: no word
+/// of taking messages, its knowledge ticked, nothing offered in its place, and saved unchanged.
+async function aTopicWithKnowledgeKeepsItsCardAndChange() {
+  await openTopics();
+  const before = (await saved()).topics;
+  assert.equal(before[0].only_takes_messages, null);
+  const card = () => $('button[aria-label="Change payments-release"]').closest("li");
+  const shown = "payments-release Answers The payments release Knowledge payments-release Skills None Tools None Change Remove";
+  assert.equal(words(card()), shown);
+  await fire($('button[aria-label="Change payments-release"]'), "click");
+  assert.equal(textOf("#standin-topic-h"), "Change payments-release");
+  assert.deepEqual(knowledgeOffered(), [["onboarding", false], ["payments-release", true]]);
+  assert.ok($("#standin-knowledge-none").hidden, "its knowledge fits");
+  assert.ok($("#standin-sources-new").hidden && !$("#standin-sources-body").hidden);
+  assert.equal(textOf("#standin-topic-unsaved"), "");
+  const sent = requests.length;
+  await submit("#standin-topic-form", "#standin-topic-submit", "Saving…");
+  assert.equal(lastToast(), "Topic payments-release saved");
+  assert.deepEqual(bodies[sent].knowledge, ["payments-release"]);
+  assert.deepEqual((await saved()).topics, before, "saved as it was");
+  assert.equal(words(card()), shown);
+}
+
 const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
@@ -3721,6 +3908,10 @@ const cases = {
   confidence: confidenceCases, thresholds: thresholdsCases, label: labelCases, drafts: draftsCases, marks: marksCases,
   sources: sourcesCases, writing: writingCases, practice: practiceCases, "going-live": goingLiveCases, evals: evalsCases,
   learning: learningCases, "learning-stop": learningStopCases,
+  "a-topic-is-added-with-no-knowledge-then-given-sources": aTopicIsAddedWithNoKnowledgeThenGivenSources,
+  "the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits": theKnowledgeFieldOffersAnImportNamedForTheTopicWhenNoneFits,
+  "a-knowledge-refusal-shows-the-web-apis-words": aKnowledgeRefusalShowsTheWebApisWords,
+  "a-topic-with-knowledge-keeps-its-card-and-change": aTopicWithKnowledgeKeepsItsCardAndChange,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),
