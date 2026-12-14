@@ -817,6 +817,23 @@ function invokeWit(route) {
       .filter(Boolean);
     return { totalCount: comments.length, count: comments.length, comments: comments.reverse() };
   }
+  if (resource === "updates") {
+    // A work item's history (#2669): its `updates`, oldest first, each `{ changed, by,
+    // assignedTo }` (`assignedTo` its new assignee, when the update changed it), paged with
+    // `$skip` and `$top`.
+    const item = workItem(route.id);
+    const query = queryParameters();
+    const skip = Number(query.$skip || 0);
+    const top = Number(query.$top || 200);
+    const updates = (item.updates || []).map((update, at) => {
+      const fields = { "System.ChangedDate": { newValue: update.changed } };
+      if (update.assignedTo) fields["System.AssignedTo"] = { newValue: { uniqueName: update.assignedTo } };
+      const by = update.by || item.changedBy;
+      return { id: at + 1, rev: at + 1, workItemId: item.id, revisedBy: { uniqueName: by }, fields };
+    });
+    const value = updates.slice(skip, skip + top);
+    return { count: value.length, value };
+  }
   fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
 }
 

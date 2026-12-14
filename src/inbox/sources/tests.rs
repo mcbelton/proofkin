@@ -1069,6 +1069,7 @@ async fn azure_boards_work_items_and_pull_requests_to_review_become_items_once()
         ("az repos pr list", 1),
         ("az boards query", 2),
         ("az boards query", 1),
+        ("az devops invoke", 0),
         ("az repos pr list", 0),
     ]
     .map(|(call, items)| (call.to_owned(), items));
@@ -1077,6 +1078,86 @@ async fn azure_boards_work_items_and_pull_requests_to_review_become_items_once()
     let asked_as_of = &asked_as_of.unwrap().0[2];
     let wanted = "[System.Id] IN (9, 12) AND [System.AssignedTo] = @Me ASOF '2026-12-15T09:00:00";
     assert!(asked_as_of.contains(wanted), "{asked_as_of}");
+}
+
+/// A work item assigned to Alice at the last look and now asks her directly when its history
+/// says it was reassigned to her since: to Ben and back between looks (#2669). One whose
+/// history has only an ordinary edit since is chatter, and so is one she reassigned to herself.
+/// Only those histories are read, each in the audit log.
+#[tokio::test]
+async fn azure_boards_work_item_reassigned_back_between_looks_asks_again() {
+    let mut alice = Alice::new(600);
+    let ada = RepoAccount::AzLogin {
+        user: "ada@contoso.com".into(),
+    };
+    alice.connect(APP, ada, RepoChange::default());
+    alice.only(&[Source::AzureBoards], 10);
+    let ada_mail = "ada@contoso.com";
+    let ben_mail = "ben@contoso.com";
+    let boards = |items: &[serde_json::Value]| json!({ "user": ada_mail, "prs": [], "boards": { "items": items } });
+    alice.azure(boards(&[]));
+    alice.at("2026-12-15 09:00").await;
+
+    let assigned = |changed: &str| json!({ "changed": iso(changed), "assignedTo": ada_mail });
+    let mut edited = work_item(9, ada_mail, "2026-12-15 09:05", ben_mail);
+    edited["updates"] = json!([
+        assigned("2026-12-14 10:00"),
+        { "changed": iso("2026-12-15 09:05") },
+    ]);
+    let mut back = work_item(13, ada_mail, "2026-12-15 09:04", ben_mail);
+    back["updates"] = json!([
+        assigned("2026-12-14 10:00"),
+        { "changed": iso("2026-12-15 09:02"), "assignedTo": ben_mail },
+        assigned("2026-12-15 09:03"),
+        { "changed": iso("2026-12-15 09:04") },
+    ]);
+    let mut herself = work_item(14, ada_mail, "2026-12-15 09:03", ben_mail);
+    herself["updates"] = json!([
+        assigned("2026-12-14 10:00"),
+        { "changed": iso("2026-12-15 09:01"), "assignedTo": ben_mail },
+        { "changed": iso("2026-12-15 09:02"), "assignedTo": ada_mail, "by": ada_mail },
+        { "changed": iso("2026-12-15 09:03") },
+    ]);
+    alice.azure(boards(&[edited, back, herself]));
+    alice.at("2026-12-15 09:10").await;
+    let ask = |id| {
+        let item = alice.about(&Ref::WorkItem {
+            organization: Some("acme".into()),
+            id,
+        });
+        item.items[0].ask
+    };
+    assert_eq!(ask(9), None);
+    assert_eq!(ask(13), Some(Ask::Assignment));
+    assert_eq!(ask(14), None);
+
+    let read: Vec<String> = alice
+        .az_calls()
+        .into_iter()
+        .filter(|(args, _)| args[..2] == ["devops", "invoke"])
+        .map(|(args, _)| args.join(" "))
+        .collect();
+    assert_eq!(read.len(), 3, "{read:?}");
+    for (call, id) in read.iter().zip([9, 13, 14]) {
+        assert!(call.contains("--resource updates"), "{call}");
+        assert!(call.contains(&format!("id={id}")), "{call}");
+    }
+    let audited: Vec<(String, usize)> = alice
+        .inbox_calls()
+        .into_iter()
+        .filter(|call| call.call != "az repos pr list")
+        .map(|call| (call.call, call.items))
+        .collect();
+    let expected = [
+        ("az boards query", 0),
+        ("az boards query", 3),
+        ("az boards query", 0),
+        ("az devops invoke", 0),
+        ("az devops invoke", 1),
+        ("az devops invoke", 0),
+    ]
+    .map(|(call, items)| (call.to_owned(), items));
+    assert_eq!(audited, expected);
 }
 
 /// A GitHub notification and GitHub's notification mail about the same pull request make one

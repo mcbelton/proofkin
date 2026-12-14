@@ -13,7 +13,7 @@
     {
       "id": "INBOX-DIRECT-ASKS-PER-SOURCE",
       "area": "inbox",
-      "claim": "Each Inbox source marks which items are direct asks (#2669): Teams a message that @mentions the owner or one in a one-on-one chat; mail an Outlook @mention of the owner or a message sent to the owner alone; GitHub a notification for an assignment or review request whose newest change isn't a comment; Azure DevOps a pull request listed for the owner's review and a work item assigned to the owner since the last look, found with an ASOF query. Other items carry no ask.",
+      "claim": "Each Inbox source marks which items are direct asks (#2669): Teams a message that @mentions the owner or one in a one-on-one chat; mail an Outlook @mention of the owner or a message sent to the owner alone; GitHub a notification for an assignment or review request whose newest change isn't a comment; Azure DevOps a pull request listed for the owner's review and a work item assigned to the owner since the last look, found with an ASOF query and, for one assigned to them then too, its history. Other items carry no ask.",
       "tests": [
         "lib::inbox::sources::teams_mentions_one_on_one_chats_and_listed_places_from_the_organization_become_items",
         "lib::inbox::sources::mail_from_the_organization_and_notification_mail_since_the_checkpoint_become_items",
