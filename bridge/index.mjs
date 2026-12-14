@@ -1241,7 +1241,8 @@ export async function runCodex(request, abortController, {
 }
 
 /** Runs Codex's turn on `thread`, timing its tool calls from its events where the SDK streams
- * them: the final response and usage as `thread.run` gives them. */
+ * them: the final response and usage as `thread.run` gives them, failing only on `turn.failed`
+ * as it does. An `error` event is a stream error Codex retries itself, counted as a retry. */
 async function codexTurn(thread, input, signal, timing) {
   if (typeof thread.runStreamed !== "function") return thread.run(input, { signal });
   const { events } = await thread.runStreamed(input, { signal });
@@ -1256,7 +1257,7 @@ async function codexTurn(thread, input, signal, timing) {
     } else if (event.type === "turn.failed") {
       throw new Error(event.error?.message ?? "Codex turn failed");
     } else if (event.type === "error") {
-      throw new Error(event.message ?? "Codex stream failed");
+      timing.retried(false);
     }
   }
   return { finalResponse, usage };

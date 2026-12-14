@@ -40,7 +40,7 @@
 //!    [`SHELL_TESTS_PERCENT`]% of their model time, and at least [`SHELL_TESTS_AT_LEAST_MS`].
 //! 10. `loaded_machine`: a member whose machine's processor was at or above
 //!     [`BUSY_CPU`]% in at least [`LOADED_PERCENT`]% of the samples taken while the run's models
-//!     ran there, of at least [`LOADED_AT_LEAST_SAMPLES`].
+//!     ran there beside other tasks, of at least [`LOADED_AT_LEAST_SAMPLES`].
 //! 11. `rate_limits`: the run's model turns waited on their providers' rate limits for at least
 //!     [`RATE_LIMIT_AT_LEAST_MS`] in all.
 
@@ -1053,8 +1053,9 @@ fn shell_tests(ledger: &RunLedger) -> Vec<Flag> {
 }
 
 /// Flag 10 (#2470): each member whose machine's processor was at or above [`BUSY_CPU`]% in at
-/// least [`LOADED_PERCENT`]% of the samples its member took while the run's models ran there,
-/// of at least [`LOADED_AT_LEAST_SAMPLES`].
+/// least [`LOADED_PERCENT`]% of the samples its member took while the run's models ran there
+/// beside other tasks, of at least [`LOADED_AT_LEAST_SAMPLES`]. An attempt that ran alone on its
+/// machine doesn't count: its own builds and tests kept it busy, and fewer tasks wouldn't help.
 fn loaded_machine(ledger: &RunLedger) -> Vec<Flag> {
     #[derive(Default)]
     struct Seen<'a> {
@@ -1071,7 +1072,7 @@ fn loaded_machine(ledger: &RunLedger) -> Vec<Flag> {
     for (id, step) in &ledger.steps {
         for execution in own(ledger, step) {
             for load in timings(execution).filter_map(|t| t.load.as_ref()) {
-                if load.cpu_samples == 0 {
+                if load.cpu_samples == 0 || load.other_tasks_peak == 0 {
                     continue;
                 }
                 let samples = u64::from(load.cpu_samples);
@@ -2349,7 +2350,8 @@ mod tests {
     /// 25% of the samples taken while the run's models ran there, of at least 4, is flagged
     /// with the steps that ran there and its readings, and its fix lowers that machine's task
     /// budget or moves the steps to a less loaded member. A member busy in under 25% of its
-    /// samples, and one with too few samples to say, aren't.
+    /// samples, one with too few samples to say, and one whose models ran with no other task
+    /// beside them, busy with their own builds and tests, aren't.
     #[test]
     fn loaded_machine_flags_a_member_whose_processor_was_busy_for_much_of_the_time() {
         let on = |member: &str, timing: Timing| {
@@ -2362,6 +2364,7 @@ mod tests {
             vec![
                 on("w1", loaded(10, 3, 80, 99, 2)),
                 on("w2", loaded(20, 4, 60, 95, 0)),
+                on("w4", loaded(24, 6, 70, 100, 0)),
             ],
         );
         let test = step(

@@ -498,6 +498,24 @@ impl Recording {
         }
     }
 
+    /// A run ended at `now`: no end event comes for a call still open once its events stop, so
+    /// it counts until then, and the retries and rate-limit wait since its last turn, which no
+    /// turn will take now, go to the provider's.
+    fn run_ended(&mut self, now: Instant) {
+        let open: Vec<String> = self.open.keys().cloned().collect();
+        for id in open {
+            if let Some((kind, class, at)) = self.open.remove(&id) {
+                let ms = self.awake_ms(at, now);
+                self.call(ToolCall { kind, class, ms });
+            }
+        }
+        self.waited(now);
+        let retries = std::mem::take(&mut self.retries);
+        let wait = std::mem::take(&mut self.rate_limit_wait_ms).min(LONGEST_MS);
+        self.provider.retries = self.provider.retries.saturating_add(retries);
+        self.provider.rate_limit_wait_ms = self.provider.rate_limit_wait_ms.saturating_add(wait);
+    }
+
     fn turn(&mut self, first_token_ms: Option<u64>, ms: u64) {
         let turn = ModelTurn {
             first_token_ms: first_token_ms.map(|n| n.min(LONGEST_MS)),
@@ -725,7 +743,7 @@ impl TimingRecorder {
     }
 
     /// What it recorded, for attempt `attempt` whose model ran `model_ms`: a call still in
-    /// progress counts until `now`.
+    /// progress counts until `now`, and so does a rate-limit wait.
     fn finish(
         &self,
         attempt: u32,
@@ -734,13 +752,7 @@ impl TimingRecorder {
         now: Instant,
     ) -> AttemptTiming {
         self.with(|r| {
-            let open: Vec<String> = r.open.keys().cloned().collect();
-            for id in open {
-                if let Some((kind, class, at)) = r.open.remove(&id) {
-                    let ms = r.awake_ms(at, now);
-                    r.call(ToolCall { kind, class, ms });
-                }
-            }
+            r.run_ended(now);
             AttemptTiming {
                 attempt,
                 model_ms,
@@ -748,7 +760,7 @@ impl TimingRecorder {
                 kinds: r.kinds.clone(),
                 shell: r.shell.clone(),
                 turns: r.turns.clone(),
-                provider: (r.provider.turns > 0).then_some(r.provider),
+                provider: (r.provider != ProviderTime::default()).then_some(r.provider),
                 load: (r.load.samples > 0).then_some(r.load),
                 checks,
             }
@@ -790,11 +802,13 @@ impl Attempts {
         self.entry(attempt).recorder.clone()
     }
 
-    /// Attempt `attempt`'s model ran from `from` to `to`: its awake time counts.
+    /// Attempt `attempt`'s model ran from `from` to `to`: its awake time counts, and what its
+    /// run left open ends at `to`.
     pub fn ran(&mut self, attempt: u32, from: Instant, to: Instant) {
         let entry = self.entry(attempt);
         let took = entry.recorder.awake_ms(from, to);
         entry.model_ms = entry.model_ms.saturating_add(took);
+        entry.recorder.with(|r| r.run_ended(to));
     }
 
     /// Attempt `attempt`'s checks, as they ran.
@@ -1152,6 +1166,44 @@ mod tests {
         assert_eq!(
             timing.turns[0].ms, 10_000,
             "a turn after the standby counts whole"
+        );
+    }
+
+    /// A Copilot run that ends with a call open and a rate-limit wait pending, as on a timeout
+    /// or a session error, counts them until it ended, not until the task finishes later.
+    #[test]
+    fn a_runs_open_calls_and_rate_limit_waits_end_with_the_run() {
+        let started = Instant::now()
+            .checked_sub(Duration::from_secs(2 * 60 * 60))
+            .unwrap();
+        let at = |secs: u64| started + Duration::from_secs(secs);
+        let recorder = TimingRecorder::default();
+        recorder.note_copilot_event(
+            "tool.execution_start",
+            &json!({"toolCallId": "t", "toolName": "powershell",
+                    "arguments": {"command": "cargo test"}}),
+            at(0),
+        );
+        recorder.note_copilot_event("model.call_failure", &json!({"statusCode": 429}), at(60));
+        recorder.note_copilot_event("model.call_failure", &json!({"statusCode": 429}), at(120));
+        let mut attempts = Attempts::default();
+        attempts.0.push(Attempt {
+            attempt: 1,
+            recorder,
+            model_ms: 0,
+            checks: Vec::new(),
+        });
+        attempts.ran(1, started, at(300));
+        let timing = attempts.finish().remove(0);
+        assert_eq!(timing.shell[&ShellClass::Test].ms, 300_000);
+        assert!(timing.turns.is_empty());
+        assert_eq!(
+            timing.provider,
+            Some(ProviderTime {
+                retries: 2,
+                rate_limit_wait_ms: 240_000,
+                ..ProviderTime::default()
+            })
         );
     }
 }

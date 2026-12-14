@@ -30,7 +30,7 @@
     {
       "id": "RUN-TIMING-4",
       "area": "evidence",
-      "claim": "A run's loaded_machine bottleneck flag (#2470) names a member whose processor was at or above 90% in at least 25% of at least 4 load samples taken while the run's models ran there, with its average and peak processor use and the most other tasks running, and suggests fewer tasks at once on its machine (proofkin agent limits --machine-tasks) or another member of the squad.",
+      "claim": "A run's loaded_machine bottleneck flag (#2470) names a member whose processor was at or above 90% in at least 25% of at least 4 load samples taken while the run's models ran there beside other tasks (an attempt that ran alone, busy with its own builds and tests, doesn't count), with its average and peak processor use and the most other tasks running, and suggests fewer tasks at once on its machine (proofkin agent limits --machine-tasks) or another member of the squad.",
       "tests": [
         "lib::run_bottlenecks::loaded_machine_flags_a_member_whose_processor_was_busy_for_much_of_the_time"
       ]

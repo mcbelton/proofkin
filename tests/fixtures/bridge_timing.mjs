@@ -86,18 +86,21 @@ const events = async function* () {
   yield { type: "item.completed", item: { id: "a1", type: "agent_message", text: "codex done" } };
   yield { type: "turn.completed", usage };
 };
-const codex = await runCodex(
+// The bridge keeps the first Codex it makes: each run below streams `codexEvents`.
+let codexEvents = events;
+const codexWith = (timing) => runCodex(
   { prompt: "fix it", cwd: process.cwd(), access: "workspace-write", model: "gpt-5.5" },
   new AbortController(),
   {
     loadSdk: async () => ({ Codex: class {
       startThread() {
-        return { runStreamed: async () => ({ events: events() }) };
+        return { runStreamed: async () => ({ events: codexEvents() }) };
       }
     } }),
-    timing: codexTiming,
+    timing,
   },
 );
+const codex = await codexWith(codexTiming);
 assert.deepEqual(codex, { text: "codex done", model: "gpt-5.5", effort: undefined, usage });
 const codexReport = codexTiming.report();
 assert.deepEqual(codexReport.calls, [
@@ -107,6 +110,25 @@ assert.deepEqual(codexReport.calls, [
 ]);
 assert.deepEqual(codexReport.turns.map((turn) => turn.ms), [2_000, 2_600, 1_100]);
 assert(!JSON.stringify(codexReport).includes("SECRET"), "no output in the timing");
+
+// A stream error Codex reconnects from is a retry, not a failed run; a failed turn still fails.
+now = 0;
+const retriedTiming = new Timing(() => now);
+codexEvents = async function* () {
+  yield { type: "thread.started", thread_id: "t" };
+  now = 1_000;
+  yield { type: "error", message: "Reconnecting... 1/5 (stream disconnected before completion)" };
+  now = 4_000;
+  yield { type: "item.completed", item: { id: "a1", type: "agent_message", text: "codex done" } };
+  yield { type: "turn.completed", usage };
+};
+const reconnected = await codexWith(retriedTiming);
+assert.equal(reconnected.text, "codex done");
+assert.deepEqual(retriedTiming.report().turns, [{ at: 0, ms: 4_000, retries: 1, rate_limit_wait_ms: 0 }]);
+codexEvents = async function* () {
+  yield { type: "turn.failed", error: { message: "the model gave up" } };
+};
+await assert.rejects(codexWith(new Timing(() => now)), /the model gave up/);
 
 // A tool call still running when the run ends counts until then.
 now = 0;
