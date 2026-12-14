@@ -107,7 +107,7 @@ function renderSchedules(schedules) {
         ? el("div", { class: "task-meta warn-text" }, "Trying again ", timeEl(s.retry_unix, fromNow(s.retry_unix)), `: ${detail}`)
         : detail ? el("div", { class: "task-meta", text: detail }) : null;
     }
-    list.append(el("li", { class: "task schedule" },
+    const card = el("li", { class: "task schedule" },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: s.name }),
         el("span", { class: `status ${status[0]}`, text: status[1] })),
@@ -139,7 +139,9 @@ function renderSchedules(schedules) {
             });
             if (ok) act(button, path, { method: "DELETE" }, `Deleted '${s.name}'`);
           },
-        }, "Delete"))));
+        }, "Delete")));
+    // What the pane's find bar (ui/pane-find.js) reads of it.
+    list.append(typeof paneFindTag === "function" ? paneFindTag(card, paneFindScheduleRecord(s)) : card);
   }
 }
 

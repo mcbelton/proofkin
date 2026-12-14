@@ -165,15 +165,8 @@ function planResumedLink(r) {
     class: "small", href: r.plan != null ? `#plan-${r.plan}` : `#run-${r.run}`,
     onclick: (event) => {
       event.preventDefault();
-      const card = r.plan != null ? document.getElementById(`plan-${r.plan}`) : null;
-      if (card) {
-        card.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-        card.focus();
-      } else if (r.run != null) {
-        openRun(r.run);
-      } else {
-        toast(`Plan ${r.plan} isn't in Tasks any more`, "error");
-      }
+      if (r.plan == null) openRun(r.run);
+      else taskGroupsReveal(`plan:${r.plan}`, r.run != null ? () => openRun(r.run) : null);
     },
   }, r.text);
 }

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PANE-FILTER-TOOLBAR",
+      "area": "web UI",
+      "claim": "A pane's sections share one filter-and-sort toolbar (ui/pane-filter.js): toggle chips with aria-pressed, where chips of one parameter show the items any of them matches and chips of different parameters must all match, a labelled sort select, the \"N of M\" count and Clear, in one named group of native buttons and a select. A polite status line says how many are shown (\"2 of 4 shown\") once the list settles, said once per change and never for the whole list as the page opens. A section's chips and sort are kept per profile in the browser's storage and in the address (#tasks?is=failed&sort=oldest), keeping the find bar's and other sections' parameters, so a reload or a shared link restores them; a link wins over storage while one that names none of the section's parameters leaves them, another page's address is left alone, and blocked storage leaves the address keeping them. Clear resets storage and the address. Live redraws keep the filters and the focus on the toolbar's control.",
+      "tests": [
+        "ui::sections_share_a_filter_and_sort_toolbar_kept_in_storage_and_the_address"
+      ]
+    }
+  ]
+}

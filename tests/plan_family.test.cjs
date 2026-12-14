@@ -42,9 +42,12 @@ const sandbox = Object.assign(loadApp({}), {
   renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
   renderMergeCard() {},
 });
-for (const file of ["resume.js", "plan-family.js", "task-clear.js"]) {
+for (const file of ["resume.js", "plan-family.js", "task-clear.js", "task-groups.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
+// A link to a card goes through task-groups.js's taskGroupsReveal; the list itself is drawn
+// newest first, without the groups (tests/task_groups.test.cjs has those).
+sandbox.taskGroupsDraw = undefined;
 const F = vm.runInContext(`({ planFamilies, planFamilyMembers, planFamilyNewest, planFamilyTitle,
   planFamilySummary, planFamilyResume, planFamilyStatus })`, sandbox);
 mount(index, "section", 'aria-labelledby="tasks-h"');

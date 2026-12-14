@@ -304,6 +304,35 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   description of what each choice does and costs, both in its `aria-describedby`. A
   switch that does nothing while another is off is disabled, and a line in its
   `aria-describedby` says why. Related switches share one card (Settings › Merging).
+- **Section filters** (`paneFilterBar()` in `ui/pane-filter.js`): a section of a pane that
+  can filter or sort its list uses this one toolbar, not its own. Its toggle chips are
+  buttons with `aria-pressed` (a pressed one shows a check mark and a thicker border, not
+  only color); chips of one kind show what any of them matches, chips of different kinds
+  must all match. Beside them, a labelled **Sort** select, the "N of M" count and
+  **Clear**, which is `aria-disabled` while there is nothing to clear, so it keeps its
+  focus. A polite status line says "3 of 41 shown" once the list settles, and only when
+  that changed. The section draws the toolbar once and its list from `bar.apply(items)`, so
+  live updates keep the filters and focus stays on the control. Each section's state is
+  kept per profile in the browser's storage and in the address (`#tasks?is=failed`, a
+  prefix keeping each section's parameters apart), so a reload or a shared link keeps it.
+  A section with many kinds of chips gives them in labelled groups (`spec.groups`), the
+  rarer ones under a **More filters** disclosure that says how many are on; a group whose
+  chips are values its items have (peers, repositories) finds them each time it draws.
+- **Groups in a list** (`taskGroupsDraw()` in `ui/task-groups.js`): a list grouped by status,
+  as Tasks is, gives each group a heading whose button (`aria-expanded`, `aria-controls`)
+  collapses it and shows its count, "N of M" while filters or the find hide some. What is
+  collapsed is kept per profile in the browser's storage, and the toggle keeps its focus
+  while the list is drawn again. Actions over the list (Select failed, Clear finished) act
+  on the cards shown and say how many more are hidden.
+- **Finding in a pane** (`paneFind()` in `ui/pane-find.js`): the Tasks pane has one find bar
+  for all its sections, not one per section. A label above the field, the qualifiers in a
+  hint below it, a wrong value in a `.form-error` (`role="alert"`) with `aria-invalid`, said
+  once the typing settles. It hides the cards that don't match with the class
+  `pane-find-miss`, never `hidden`, so a card a section hides itself stays hidden; a section
+  gives its cards what qualifiers read with `paneFindTag(node, record)` as it draws them, and
+  is found again each time it draws its list. Under the field, a link per section with its
+  count ("Tasks 3 of 41") moves focus to the section's heading; a polite status line says the
+  total. The query is kept like the section filters, as `q` in the same address.
 - **Toasts:** confirmation of something that happened ("Imported plugin x"). They
   never carry the only copy of an error that belongs to a form, and never cover the
   composer: they show at the bottom left on wide screens and at the top on phones.
