@@ -97,8 +97,10 @@ not from a standard; where a number is WCAG's, it says so.
   explainer keeps its height (`flex: none`; past its maximum it scrolls in itself): a
   box that scrolls in itself is the first a flex column shrinks, so a short window
   would otherwise squeeze it to a sliver.
-- Large editing (plans) gets a dedicated full-size editor dialog with the tools for
-  the job beside it, instead of a cramped text box.
+- Large editing (plans) gets a routed page of its own (`#plan/edit`), with its own
+  address, a header that says what it edits, a **Back** and the browser's Back and
+  Forward, and the tools for the job beside it, instead of a cramped text box or a
+  full-size dialog. See [Forms](#forms), "Pick the container by the work".
 - Dialogs are at most `100vw - 32px` wide and `100vh - 64px` tall; their body
   scrolls (`overscroll-behavior: contain`), their title and actions stay visible, pinned
   above and below it, even in a dialog with many fields (a handler's form, a repository's
@@ -742,9 +744,11 @@ risk is a queue that hides what matters or looks emptier than it is.
 - **Pick the container by the work.** Sections are the default; steps only when later
   questions depend on earlier answers; a page of its own, with its own address and way back,
   when the work needs its own navigation. Why: steps hide what comes next, and a dialog with
-  navigation of its own breaks the browser's Back. *Proposed:* the full-size plan editor as
-  a routed page instead of a dialog. The dedicated editor dialog described under
-  [Layout](#layout) stays the rule until the owner decides.
+  navigation of its own breaks the browser's Back. The full-size plan editor (Builder, Text,
+  Describe and Graph) is such work: it is a routed page, `#plan/edit`, not a dialog (see
+  [Layout](#layout)). Its address names the editor and its view, never the plan's text, and
+  the text, the view and Describe's fields survive a reload, Back and Forward and a second
+  tab. Leaving with unsaved changes asks first.
 - **Pre-fill from context and never ask twice** (WCAG 3.3.7): the repository of the plan
   you are in, "Same as your last plan". A reference to something deleted (a squad) shows as
   "unavailable", never silently replaced by another. Why: typing it again is where mistakes
@@ -772,9 +776,10 @@ risk is a queue that hides what matters or looks emptier than it is.
   principle 4), which loses nothing. A
   backdrop click closes a dialog with no changes only, and never throws away typing. What
   counts as a change is what the owner typed or chose, not what the page filled in. Why: an
-  Escape meant for a menu must not throw away a paragraph. *To
-  follow:* arm the browser's `beforeunload` question only while a form is changed, so a
-  reload or a closed tab doesn't lose it either.
+  Escape meant for a menu must not throw away a paragraph. The browser's `beforeunload`
+  question is armed only while a form is changed, so a reload or a closed tab doesn't lose
+  it either: the plan editor does so (`ui/app/47-plan-keep.js`), and keeps what it holds in
+  the browser besides. *To follow:* the other forms.
 - **The confirm dialog is an alert dialog, with a contract.** `#confirm-dialog` has
   `role="alertdialog"`, named by its title and described by its body. Where focus starts
   depends on what the action does, not how it looks: on **Cancel** when the action is
@@ -1049,15 +1054,15 @@ the owner. These rules assume the text is hostile and the owner is hurried.
 ## Proposed rules
 
 The research behind [#2565](https://github.com/mcbelton/proofkin/issues/2565) disagrees with
-current design in five places. Each is written above as **proposed**, changes no behaviour,
-and leaves the rule it would replace in force until the owner decides:
+current design in four places the owner hasn't decided yet. Each is written above as
+**proposed**, changes no behaviour, and leaves the rule it would replace in force until the
+owner decides:
 
 | Proposed | Rule that stays for now |
 | --- | --- |
 | The [Rule of Two](#security-sensitive-ux) for `auto` | [docs/inbox.md](inbox.md#policies): `auto` acts alone, within a handler's limits, where the owner opts in |
 | An [ignored request returns](#inbox-and-triage) on a new direct ask | [docs/inbox.md](inbox.md#requests): an ignored request stays ignored until retriage |
 | `aria-disabled`, with focus kept, on a busy button and an incomplete form's primary action ([Live data](#live-data), [Forms](#forms)) | [Buttons](#components): the button is disabled while a request runs and says so |
-| The full-size plan editor [as a page of its own](#forms) | [Layout](#layout): a dedicated full-size editor dialog |
 | [Friction tiered by recoverability](#security-sensitive-ux): a timed **Undo** for what can be undone | Principle 3: destructive actions ask first, and a release that leads to a merge asks too |
 
 ## Theming

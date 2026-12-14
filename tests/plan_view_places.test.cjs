@@ -4,7 +4,8 @@
 // page of tests/fake-page.cjs, in the parts of ui/index.html they draw in. Each prints
 // "ok: <section>".
 // - `editor`: the plan editor's Graph tab draws the plan view from the plan's text, again as the
-//   text changes, with no status; its keys work as before;
+//   text changes, with no status; its keys work as before; choosing it gives the editor's page
+//   the view's own address (#plan/edit/graph) in the browser's history;
 // - `dialog`: a plan card's View graph opens the running plan's view, with its summary strip
 //   and its Graph, Timeline and Table tabs, in a dialog that uses the window (up to about
 //   1400 px wide and as tall as a dialog may be, the box of the view shown filling it and
@@ -96,7 +97,9 @@ const scripts = ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-time
   "models.js", "resume.js", "plan-family.js", "task-clear.js"];
 for (const file of scripts) vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 mount(index, "section", 'aria-labelledby="tasks-h"');
-for (const id of ["graph-dialog", "plan-editor", "playbook-dialog", "run-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["graph-dialog", "playbook-dialog", "run-dialog"]) mount(index, "dialog", `id="${id}"`);
+// The plan editor's page, in place of the main page while it shows.
+mount(index, "section", 'class="plan-editor-page" id="plan-editor-page"');
 /// How wide the graph dialog's graph is in a window wider than the dialog: 1400 px less its
 /// body's padding and its border.
 const DIALOG_WIDTH = 1400 - 2 * 20 - 2;
@@ -109,7 +112,7 @@ for (const wiring of ['$("#graph-close").addEventListener("click"', '$("#graph-d
   assert.ok(line, `app.js has ${wiring}`);
   vm.runInContext(line, sandbox);
 }
-for (const id of ["graph-dialog", "plan-editor", "playbook-dialog", "run-dialog"]) {
+for (const id of ["graph-dialog", "playbook-dialog", "run-dialog"]) {
   assert.match(app, new RegExp(`"#${id}"[^\\]]*\\]\\) guardDialog\\(\\$\\(id\\)\\)`), `app.js guards #${id}`);
   sandbox.guardDialog($(`#${id}`));
 }
@@ -847,11 +850,28 @@ async function editorCases() {
     return { ok: true, problems: [], steps: 4, claims: 0 };
   };
   $("#plan-editor-text").value = PLAN;
-  $("#plan-editor").showModal();
+  $("#plan-editor-page").hidden = false;
+  // The window's address and history, as the editor's page keeps them.
+  const pushed = [];
+  sandbox.window = {
+    location: { hash: "#plan/edit/text", pathname: "/", search: "" },
+    history: {
+      state: { planEditor: 1 },
+      pushState(state, _, hash) {
+        pushed.push([hash, state]);
+        Object.assign(this, { state });
+        sandbox.window.location.hash = hash;
+      },
+      replaceState: () => assert.fail("the address is replaced"),
+    },
+  };
   const tab = $("#plan-view").querySelectorAll('[role="radio"]').find((b) => b.textContent === "Graph");
   await fire(tab, "click");
   await settle();
   assert.equal($("#plan-editor-body").getAttribute("data-view"), "graph");
+  // The view has its own address, after the one it came from in the history.
+  assert.deepEqual(JSON.parse(JSON.stringify(pushed)), [["#plan/edit/graph", { planEditor: 2 }]]);
+  delete sandbox.window;
   assert.deepEqual(checked, [PLAN]);
   const box = $("#plan-editor-graph");
 
@@ -900,7 +920,7 @@ async function editorCases() {
   assert.ok(panel.contains(document.activeElement));
   await press("Escape");
   assert.equal(focusedStep(), "impl");
-  assert.ok($("#plan-editor").open, "Escape in the panel doesn't close the editor");
+  assert.ok(!$("#plan-editor-page").hidden, "Escape in the panel doesn't leave the editor");
   assert.equal(viewOf(box).cards.get("impl").el.getAttribute("aria-current"), "true", "the step edited stays chosen");
 
   // Drawn again as the text changes, still with no status.
@@ -912,7 +932,7 @@ async function editorCases() {
   assert.deepEqual([...again.cards.keys()], ["design", "impl", "ship", "docs", "review"]);
   assert.deepEqual(again.cards.get("review").lines, { name: "review", title: "Review the docs.", kind: "Squad step · #qa:app" });
   assert.ok([...again.cards.values()].every((c) => c.status === null && !c.icon));
-  $("#plan-editor").close();
+  $("#plan-editor-page").hidden = true;
 }
 
 async function dialogCases() {
@@ -1474,7 +1494,7 @@ async function fanInCases() {
     return { ok: true, problems: [], steps: 5, claims: 0 };
   };
   $("#plan-editor-text").value = FAN_IN;
-  $("#plan-editor").showModal();
+  $("#plan-editor-page").hidden = false;
   const tab = (name) => $("#plan-view").querySelectorAll('[role="radio"]').find((b) => b.textContent === name);
   await fire(tab("Graph"), "click");
   await settle();
@@ -1558,7 +1578,7 @@ async function fanInCases() {
   assert.deepEqual(joined.legend.slice(0, 2), ["Solid arrow: builds on the work of the step it comes from (apply)", "Dotted arrow: runs after the step it comes from"]);
   assert.ok(!joined.legend.includes(FAN_IN_LEGEND) && !key().includes(FAN_IN_KEY));
   assert.ok(!intro().includes("fan-in"), intro());
-  $("#plan-editor").close();
+  $("#plan-editor-page").hidden = true;
 
   // A plan card's View graph, as the plan runs: core done, docs running, join waiting for it.
   // Each step's task gives the steps whose work it applies (its shape's apply: a list for the

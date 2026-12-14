@@ -208,6 +208,8 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/35-plan-settings.js"),
     include_str!("../ui/app/40-schedules.js"),
     include_str!("../ui/app/45-playbooks.js"),
+    include_str!("../ui/app/46-plan-editor-page.js"),
+    include_str!("../ui/app/47-plan-keep.js"),
     include_str!("../ui/app/50-health.js"),
     include_str!("../ui/app/52-sharing.js"),
     include_str!("../ui/app/55-github.js"),

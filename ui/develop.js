@@ -1840,7 +1840,7 @@ function developApprovalNode(approval, session) {
   }, approval.approving ? "Approving…" : again ? "Try again" : "Approve");
   const reject = el("button", { type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${head}-reject` }, "Reject…");
   const edit = approval.tool === "run_plan"
-    ? el("button", { "data-icon": "edit", type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
+    ? el("button", { "data-icon": "edit", type: "button", class: "btn small" }, "Edit plan") : null;
   const note = el("textarea", { id: `${head}-note`, rows: "2", "aria-describedby": `${head}-note-hint` });
   const cancelReject = el("button", { type: "button", class: "btn small" }, "Cancel");
   const sendReject = el("button", { "data-icon": "reject", type: "button", class: "btn small primary" }, "Reject");
@@ -2053,7 +2053,7 @@ function developEdit(approval, opener) {
   const composer = $("#composer-input");
   developState.editing = { id: approval.id, session: developState.open?.id, saved: composer.value, opener };
   composer.value = approval.arguments?.plan ?? "";
-  openPlanEditor();
+  openPlanEditor(undefined, { kind: "lead", opener });
   $("#plan-editor-develop").hidden = false;
   $("#plan-editor-develop-error").textContent = "";
   $("#plan-editor-run").textContent = "Approve and run plan";
@@ -2076,7 +2076,8 @@ async function developRunEdited() {
       method: "POST", body: JSON.stringify({ text: $("#plan-editor-text").value, develop_approval: editing.id }),
     });
     editing.done = true;
-    $("#plan-editor").close();
+    if (typeof planDraftDone === "function") planDraftDone($("#plan-editor-text").value);
+    planEditorLeave(false);
     const n = Object.keys(res.steps ?? {}).length;
     toast(`Plan ${res.plan} started: ${n} step${n === 1 ? "" : "s"}. The lead's request is approved.`);
     if (res.develop) await developOpen(res.develop);
@@ -2680,5 +2681,5 @@ function initDevelop() {
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) {
     radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));
   }
-  $("#plan-editor").addEventListener("close", developEditorClosed);
+  $("#plan-editor-page").addEventListener("close", developEditorClosed);
 }

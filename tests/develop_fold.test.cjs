@@ -94,8 +94,8 @@ mount(index, "section", 'id="develop-pane"');
 mount(index, "div", 'class="develop-view" id="develop-view"');
 mount(index, "label", 'for="develop-input"');
 mount(index, "textarea", 'id="develop-input"');
-const editor = new Element("dialog");
-editor.id = "plan-editor";
+const editor = new Element("section");
+editor.id = "plan-editor-page";
 document.body.append(editor);
 D.initDevelop();
 

@@ -841,17 +841,22 @@ let syncPlanKind = () => {};
 let syncEditorKind = () => {};
 
 // ---------- plan editor ----------
-/// Opens the plan in a large editor: as forms (the builder) or as text with what can go
-/// into it beside it, whichever was used last.
-function openPlanEditor() {
+/// Opens the message box's plan in the plan editor's page (ui/app/46-plan-editor-page.js), on
+/// view `view`, or by default the one its unsaved work was kept on, else the one used last (as
+/// forms, the builder, or as text with what can go into it beside it), its heading focused.
+/// `how` says what it edits and who opened it (planEditorShow).
+function openPlanEditor(view = null, how = {}) {
   const editor = $("#plan-editor-text");
+  // What it kept unsaved, from before a reload or another tab, comes back (ui/app/47-plan-keep.js).
+  const keptView = planDraftResume();
+  const shown = view ?? keptView ?? planBuilder.view();
   // A draft's questions are about the plan the editor held: another plan in the composer drops them.
   if (editor.value !== $("#composer-input").value) showPlanDraftQuestions([]);
   editor.value = $("#composer-input").value;
   $("#plan-editor-error").textContent = "";
   planBuilder.reset();
-  $("#plan-editor").showModal();
-  planBuilder.setView(planBuilder.view());
+  planEditorShow(shown, how);
+  planBuilder.setView(shown, { focus: false });
   // Colored in the Text view (the layer hides with the text box in the other views).
   planLayer()?.on(editor, true);
   planSuggestions()?.on(editor, true, PLAN_SUGGEST_SOURCES);
@@ -859,13 +864,15 @@ function openPlanEditor() {
   editorTrack.sync();
   syncEditorModels();
   syncEditorKind();
+  $("#plan-editor-h").focus();
+  planDraftOpened();
 }
 
 /// Run plan in the plan editor: runs its plan whatever mode the message box is in (#2459:
 /// after a page reload it is in Chat, whose Send would leave the plan in the box). It puts the
-/// box in Plan, then sends it there. When the plan can't run now, the editor stays open and
-/// says why. A lead's plan opened from its approval card: running it approves the request.
-/// What sending it does, to wait for.
+/// box in Plan, then sends it there (startEditorPlan). When the plan can't run now, the page
+/// stays and says why. A lead's plan opened from its approval card: running it approves the
+/// request. What sending it does, to wait for.
 function runPlanEditor() {
   if (!planBuilder.ready() || !editorTrack.ready()) return null;
   if (developState.editing) return developRunEdited();
@@ -874,8 +881,40 @@ function runPlanEditor() {
   if (why) return null;
   $("#composer-input").value = $("#plan-editor-text").value;
   if (state.mode !== "plan") setComposerMode("plan");
-  $("#plan-editor").close();
-  return submitComposer();
+  return startEditorPlan();
+}
+
+/// Sends the plan editor's plan, from the message box, its Run plan saying so meanwhile.
+/// Started, the page closes and Tasks shows the new plan's card; not started, the page stays
+/// and says so, under the message that says why. The plan started, or null.
+async function startEditorPlan() {
+  const error = $("#plan-editor-error");
+  const run = $("#plan-editor-run");
+  const label = run.textContent;
+  run.disabled = true;
+  run.textContent = "Starting…";
+  let started = null;
+  planDraftPass();
+  try {
+    started = await submitComposer();
+  } finally {
+    run.disabled = false;
+    run.textContent = label;
+  }
+  if (started?.plan == null) {
+    planDraftState().passing = false;
+    if (planEditorShown()) {
+      error.textContent = "The plan didn't start: the message that showed says why.";
+      run.focus();
+    }
+    return null;
+  }
+  // It left the message box as it started: the editor's copy goes too, and so do a draft's
+  // questions about it.
+  $("#plan-editor-text").value = "";
+  showPlanDraftQuestions([]);
+  planEditorToTasks(started.plan);
+  return started;
 }
 
 /// Why the plan editor's plan can't run now, in words; "" when it can.
@@ -903,10 +942,10 @@ function renderPlanDraftModels() {
   if (hint.textContent !== message) hint.textContent = message;
 }
 
-/// Opens the plan editor on Describe, where the profile's own model drafts the plan.
-function openPlanDraft() {
-  openPlanEditor();
-  planBuilder.setView("describe");
+/// Opens the plan editor on Describe, where the profile's own model drafts the plan; `opener`
+/// gets the focus back when it closes.
+function openPlanDraft(opener = null) {
+  openPlanEditor("describe", { opener });
 }
 
 /// Fills in the Describe view: the providers the profile is signed in to; the tracker's

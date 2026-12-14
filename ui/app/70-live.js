@@ -487,7 +487,7 @@ function init() {
     if (planBuilder.active()) planBuilder.load(editor.value);
     editor.dispatchEvent(new Event("input", { bubbles: true }));
   };
-  const editingPlan = () => $("#plan-editor").open;
+  const editingPlan = () => planEditorShown();
   planTrack = trackChoice($("#plan-track"), composer, composerChanged, inPlanMode);
   editorTrack = trackChoice($("#plan-editor-track"), editor, editorChanged, editingPlan);
   syncPlanModels = planModelChoice("plan-", composer, composerChanged, inPlanMode);
@@ -667,8 +667,8 @@ function init() {
   $("#confirm-cancel").addEventListener("click", () => $("#confirm-dialog").close(""));
   $("#cancel-plan-back").addEventListener("click", () => $("#cancel-plan-dialog").close());
   $("#tools-open").addEventListener("click", () => openTools());
-  $("#plan-expand").addEventListener("click", openPlanEditor);
-  $("#plan-draft-open").addEventListener("click", openPlanDraft);
+  $("#plan-expand").addEventListener("click", (e) => openPlanEditor(undefined, { opener: e.currentTarget }));
+  $("#plan-draft-open").addEventListener("click", (e) => openPlanDraft(e.currentTarget));
   $("#plan-from-issue").addEventListener("click", openTrackerItems);
   $("#plan-describe").addEventListener("submit", submitPlanDraft);
   $("#plan-draft-cancel").addEventListener("click", () => planBuilder.setView(planBuilder.view()));
@@ -677,7 +677,6 @@ function init() {
     e.target.removeAttribute("aria-invalid");
     showPlanDraftIssueHint();
   });
-  $("#plan-editor-close").addEventListener("click", () => $("#plan-editor").close());
   $("#plan-editor-text").addEventListener("input", onPlanEditorInput);
   $("#plan-editor-text").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -685,23 +684,23 @@ function init() {
       $("#plan-editor-run").click();
     }
   });
-  const editorToComposer = () => { $("#composer-input").value = $("#plan-editor-text").value; };
-  // However the editor closes, the plan goes back to the composer.
-  $("#plan-editor").addEventListener("close", () => {
-    editorToComposer();
+  // However the editor's page closes, the plan goes back to the composer.
+  $("#plan-editor-page").addEventListener("close", () => {
+    $("#composer-input").value = $("#plan-editor-text").value;
     if (!$("#composer-input").value.trim()) state.playbook = null;
     renderPlanExplain();
     schedulePlanCheck();
   });
   $("#plan-editor-run").addEventListener("click", runPlanEditor);
+  // Schedule… leaves the page, the plan going back to the composer, for the schedule's dialog.
   $("#plan-editor-schedule").addEventListener("click", () => {
     if (!planBuilder.ready() || !editorTrack.ready()) return;
-    editorToComposer();
-    $("#plan-editor").close();
+    planDraftPass();
+    planEditorLeave();
     openScheduleDialog();
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#run-stats-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#pr-dialog", "#plan-editor", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#pr-dialog", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
@@ -710,6 +709,8 @@ function init() {
     "#standin-answer-dialog", "#standin-gap-dialog", "#standin-draft-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog"]) guardDialog($(id));
   initDevelop();
+  initPlanEditorPage();
+  initPlanDraftKeep();
   initChatList();
   initChatMemory();
   docsView.init();
