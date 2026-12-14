@@ -109,7 +109,7 @@ const plan = {
   await where("new");
   assert.equal($("#idea-repo-field").hidden, false);
   assert.equal($("#idea-folder-field").hidden, true);
-  assert.equal(note(), laptopWhy);
+  assert.equal(note(), `Error: ${laptopWhy}`);
   await pickPeer("office");
   assert.equal(note(), "");
   await pickPeer("laptop");
@@ -137,7 +137,7 @@ const plan = {
   assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body]), [
     ["POST /api/new-repo", { ...fields, peer: "office", confirm: false }],
   ]);
-  assert.equal($("#idea-new-error").textContent, refusal);
+  assert.equal($("#idea-new-error").textContent, `Error: ${refusal}`);
   assert.equal($("#idea-repo").value, "wishlist");
   assert.equal($("#idea-new-submit").disabled, false);
   assert.equal($("#idea-new-submit").textContent, "Start");

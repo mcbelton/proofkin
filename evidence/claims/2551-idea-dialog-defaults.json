@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-DEFAULTS-FROM-CONVENTIONS",
+      "area": "from an idea",
+      "claim": "New from an idea takes its defaults from the picked folder's plan conventions (#2551): the squad they name (squad:) does the work unless the owner picked the peer or squad by hand, Test and Lint get their verify: checks, and the hint says where those came from and, with checks: ci, that tests are left to the pull request's CI. Another folder replaces only the defaults the owner didn't change. Test and Lint offer the folder's own checks, then the built-in ones such as changed.",
+      "tests": [
+        "ui::an_ideas_impossible_choice_is_flagged_before_start"
+      ]
+    },
+    {
+      "id": "IDEA-CHECKS-WARN-ONLY-NAMED",
+      "area": "from an idea",
+      "claim": "New from an idea warns about a check only when the owner named it, never about a default they didn't choose. A named check the folder doesn't have is said with the folder's checks to pick instead, or, for a folder with none of its own, how to add one; a built-in check is never missing.",
+      "tests": [
+        "ui::an_ideas_impossible_choice_is_flagged_before_start",
+        "ui::the_idea_dialog_is_accessible_and_asks_before_closing_with_typed_text"
+      ]
+    },
+    {
+      "id": "IDEA-LAST-PICK-PER-PROFILE",
+      "area": "from an idea",
+      "claim": "New from an idea picks again the peer or squad, folder and reviewers the owner last picked, kept by the browser for the page's profile so they last a reload; another profile keeps its own.",
+      "tests": [
+        "ui::an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work"
+      ]
+    },
+    {
+      "id": "IDEA-REVIEWERS-SHORT-LABELS",
+      "area": "from an idea",
+      "claim": "New from an idea's Reviewers labels each squad by how many members it has and how many are connected (#devboxes (2 members, 2 connected)), however many there are, with their names in the option's title and, for the one picked, in the field's hint.",
+      "tests": [
+        "ui::an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work"
+      ]
+    }
+  ]
+}

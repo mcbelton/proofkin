@@ -2,6 +2,8 @@
 // stages, each stage's plans and their steps, where each step runs and its checks, its model
 // runs and, where recent runs show it, about how long it takes, before anything runs. The first
 // stage's plan is edited there and checked like any other plan, and Start runs it as edited.
+// Both steps keep one frame (#2551): a header with the title, the intro and where you are, a body
+// of section cards that alone scrolls, and a footer with Cancel, Back and the primary button.
 // The dialog loads from ui/index.html on the small fake page of tests/fake-page.cjs, with
 // app.js's own functions (tests/app-loader.cjs) and an API that records each request and answers
 // as the agent would.
@@ -109,10 +111,94 @@ async function editPlan(text) {
   await fire($("#idea-preview-plan"), "change");
 }
 
+/// The bodies of app.css's rules for `selector` (one of a rule's selectors), joined.
+function rulesFor(selector) {
+  const css = read("app.css").replace(/\/\*[\s\S]*?\*\//g, "");
+  return [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, sels]) => sels.split(",").map((s) => s.trim()).includes(selector))
+    .map(([, , body]) => body.replace(/\s+/g, " ").trim()).join(" ");
+}
+
+/// The dialog's frame in `step` ("idea" or "preview"), #2551: a header with the title, the
+/// one-line intro and where you are; a body that holds the step's pane; and a footer with the
+/// error, Cancel, Back (on the preview) and the one primary button. On the idea's step the body
+/// is section cards, each named by its heading, holding its fields.
+function frame(step) {
+  const form = $("#idea-new-form");
+  assert.deepEqual(form.children.map((c) => c.id), ["idea-new-head", "idea-new-body", "idea-new-foot"]);
+  const head = $("#idea-new-head");
+  assert.deepEqual(head.children.map((c) => c.id), ["idea-new-h", "idea-new-intro", "idea-new-steps"]);
+  assert.equal($("#idea-new-dialog").getAttribute("aria-labelledby"), "idea-new-h");
+  assert.equal($("#idea-new-h").textContent, "New from an idea");
+  const steps = $("#idea-new-steps").querySelectorAll("li");
+  assert.deepEqual(steps.map((li) => li.textContent), ["1. The idea", "2. Preview the stages"]);
+  assert.deepEqual(steps.filter((li) => li.getAttribute("aria-current") === "step").map((li) => li.id), [`idea-new-step-${step}`]);
+  const body = $("#idea-new-body");
+  assert.deepEqual(body.children.map((c) => c.id), ["idea-new-fields", "idea-preview"]);
+  assert.equal($("#idea-new-fields").hidden, step !== "idea");
+  assert.equal($("#idea-preview").hidden, step !== "preview");
+  const foot = $("#idea-new-foot");
+  assert.ok(foot.className.split(" ").includes("form-footer"));
+  assert.ok(foot.contains($("#idea-new-error")));
+  assert.deepEqual(foot.querySelectorAll("button").filter((b) => !b.hidden).map((b) => b.id),
+    step === "idea" ? ["idea-new-cancel", "idea-new-submit"] : ["idea-new-cancel", "idea-new-back", "idea-new-submit"]);
+  assert.deepEqual($("#idea-new-dialog").querySelectorAll("button.primary").map((b) => b.id), ["idea-new-submit"]);
+
+  // The idea's step: a section card for each group, named by its heading, Reviewers and checks
+  // folded; short fields in the field grid.
+  const cards = $("#idea-new-fields").children;
+  assert.deepEqual(cards.map((c) => [c.localName, c.className]), [
+    ["section", "form-section"], ["section", "form-section"], ["section", "form-section"], ["details", "form-section"],
+  ]);
+  const named = cards.map((c) => {
+    const h = c.localName === "details" ? c.querySelector("summary h3") : $(`#${c.getAttribute("aria-labelledby")}`);
+    assert.ok(h && c.contains(h) && h.localName === "h3");
+    return h.textContent;
+  });
+  assert.deepEqual(named, ["The idea", "Who does the work", "Where it goes", "Reviewers and checks"]);
+  const holds = [
+    ["#idea-problem", "#idea-users", "#idea-constraints"],
+    ["#idea-peer"],
+    ['input[name="idea-where"]', "#idea-folder", "#idea-repo", "#idea-repo-starter", 'input[name="idea-repo-visibility"]', "#idea-repo-owner"],
+    ["#idea-reviewers", "#idea-test", "#idea-lint"],
+  ];
+  holds.forEach((ids, at) => ids.forEach((id) => assert.ok(cards[at].contains($(id)), `${id} in ${named[at]}`)));
+  assert.ok(cards[0].contains(vm.runInContext("ideaImages.box.node", sandbox)), "the images go with the idea");
+  assert.equal(cards[3], $("#idea-more"));
+  for (const id of ["#idea-folder", "#idea-repo-starter", "#idea-repo-owner", "#idea-test", "#idea-lint"]) {
+    const grid = $(id).closest(".form-grid");
+    assert.ok(grid, `${id} in a field grid`);
+    assert.ok(!$(id).closest(".field").className.split(" ").includes("form-grid-full"), `${id} is a short field`);
+  }
+  assert.ok($("#idea-preview").className.split(" ").includes("form-section"));
+}
+
+// ui/app.css: the dialog fits the window, its header and footer keep their height, and only its
+// body scrolls, keeping its scroll to itself.
+{
+  const has = (selector, ...decls) => {
+    const rules = rulesFor(selector);
+    for (const decl of decls) assert.ok(rules.includes(decl), `${selector} { ${decl} }: ${rules}`);
+    return rules;
+  };
+  assert.match(rulesFor("dialog"), /max-height: calc\(100vh - 64px\)/);
+  has("#idea-new-dialog", "width: min(760px, calc(100vw - 32px))", "overflow: hidden");
+  assert.doesNotMatch(rulesFor("#idea-new-dialog"), /max-height/, "the dialog keeps every dialog's height limit");
+  has("#idea-new-dialog[open]", "display: flex", "flex-direction: column");
+  has("#idea-new-form", "flex: 1 1 auto", "min-height: 0", "padding: 0");
+  has(".idea-new-head", "flex: none");
+  has("#idea-new-form > .idea-new-foot", "flex: none", "position: static");
+  has(".idea-new-body", "flex: 1 1 auto", "min-height: 0", "overflow: auto", "overscroll-behavior: contain");
+  for (const selector of ["#idea-new-form", ".idea-new-head", "#idea-new-form > .idea-new-foot", ".idea-new-sections"]) {
+    assert.doesNotMatch(rulesFor(selector), /overflow/, `${selector} doesn't scroll`);
+  }
+}
+
 (async () => {
   assert.equal($("#idea-new-submit").textContent, "Next: preview the stages");
   await fire($("#idea-new-btn"), "click");
   assert.deepEqual(panes(), { fields: true, preview: false, back: false, submit: "Next: preview the stages" });
+  frame("idea");
   $("#idea-problem").value = "People forget what they want to buy";
 
   // Next: the preview, and nothing but it asked for.
@@ -125,6 +211,7 @@ async function editPlan(text) {
   requests.splice(0);
   assert.equal($("#idea-new-dialog").open, true);
   assert.deepEqual(panes(), { fields: false, preview: true, back: true, submit: "Start" });
+  frame("preview");
   assert.equal(document.activeElement, $("#idea-preview-h"));
   assert.equal($("#idea-preview-intro").textContent, "Work in folder app on @office, reviewed by #qa. Each stage's work lands by a pull request. Nothing has started: no run, repository or issue is made until Start.");
 
@@ -159,7 +246,7 @@ async function editPlan(text) {
   assert.equal(said(), "Can't run yet:Error (step sketch): nobody isn't a peer of yours");
   await submit();
   assert.deepEqual(requests, [], "nothing started");
-  assert.equal($("#idea-new-error").textContent, "The first stage's plan can't run as it is: its check, under it, says why.");
+  assert.equal($("#idea-new-error").textContent, "Error: The first stage's plan can't run as it is: its check, under it, says why.");
   assert.equal(document.activeElement, $("#idea-preview-plan"));
   assert.equal(panes().submit, "Start");
 
@@ -174,6 +261,7 @@ async function editPlan(text) {
   // Back keeps the edit while the choices give the same plan.
   await fire($("#idea-new-back"), "click");
   assert.deepEqual(panes(), { fields: true, preview: false, back: false, submit: "Next: preview the stages" });
+  frame("idea");
   await submit();
   assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body.plan]), [["POST /api/ideas/preview", null], ["POST /api/ideas/preview", edited]]);
   assert.equal($("#idea-preview-plan").value, edited);
@@ -203,14 +291,14 @@ async function editPlan(text) {
   await submit();
   assert.deepEqual(requests.splice(0).map((r) => [r.at, r.body.peer, r.body.plan]), [["POST /api/ideas/preview", "laptop", null]]);
   assert.equal($("#idea-preview-plan").value, previewOf({ peer: "laptop", folder: "app" }).preview.playbook_first);
-  assert.equal($("#idea-preview-plan-note").textContent, "Your choices changed, so the first stage's plan was built again from its playbook, without your edit.");
+  assert.equal($("#idea-preview-plan-note").textContent, "Warning: Your choices changed, so the first stage's plan was built again from its playbook, without your edit.");
   await submit();
   const started = requests.splice(0);
   assert.equal(started[0].at, "POST /api/ideas");
   assert.equal("plan" in started[0].body, false);
 
   assert.doesNotMatch(read("idea.js"), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.confirm|style:/);
-  console.log("ok: Next previews the stages, their plans and steps before anything runs, and Start runs the first stage's plan as edited and checked");
+  console.log("ok: Next previews the stages, their plans and steps before anything runs, and Start runs the first stage's plan as edited and checked; both steps keep the header, the section cards in a body that alone scrolls, and the footer");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

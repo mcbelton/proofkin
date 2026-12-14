@@ -1,5 +1,6 @@
 // The UX check (issue #1395): every screen and dialog of the web UI, on the test agent, at
-// 1024, 1440 and 1920 px wide, in the light and dark themes (the projects). Each test opens its
+// 1024, 1440 and 1920 px wide (or the window sizes a screen names), in the light and dark themes
+// (the projects). Each test opens its
 // screen as a person does, keeps a screenshot of it, and fails on what the checks find (overflow,
 // misaligned rows, text under 12 px, words broken across lines, serious accessibility issues,
 // and the screen's own assertions), naming the screen, width, theme, check, element and
@@ -17,7 +18,7 @@ const SIZES = [
 
 for (const screen of SCREENS) {
   test.describe(screen.name, () => {
-    for (const size of SIZES) {
+    for (const size of screen.sizes ?? SIZES) {
       test.describe(`${size.width} px`, () => {
         test.use({ viewport: size });
 

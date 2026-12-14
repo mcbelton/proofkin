@@ -56,6 +56,7 @@ mod develop;
 mod documents;
 mod factory;
 mod fix_main;
+mod folder_defaults;
 mod github;
 mod github_sign_in;
 pub mod hosts;
@@ -1022,6 +1023,9 @@ impl Shared {
         // The names the owner shows peers by, and those their owners are read by (#1890).
         let names = self.shown_names();
         let display_names = self.agent.peer_display_names();
+        // The plan conventions of the linked repositories, as the plan check reads them: each
+        // folder of theirs gets its defaults from them (#2551).
+        let conventions = crate::plan::conventions::Linked::of(&self.info.profile);
         let mut peers_json: Vec<Value> = peers
             .iter()
             .map(|p| {
@@ -1132,7 +1136,8 @@ impl Shared {
                     "role": p.role,
                     // For a deployed factory agent: the release it runs (name@version).
                     "agent": p.agent,
-                    "shares": p.shares,
+                    // Its folders, each with its repository's plan conventions' defaults.
+                    "shares": folder_defaults::peer_shares_json(&p.shares, &conventions),
                     "reviews": reviews,
                     "toolchain_warnings": toolchain_warnings,
                     "github_warnings": github_warnings,
@@ -1473,12 +1478,16 @@ impl Shared {
                 if let Ok(repo) = linked.get(&share.name) {
                     v["no_ci"] = json!(!crate::add_ci::has_workflows(&repo.path));
                     // Whether its repository keeps plan conventions, for Get started's Set up
-                    // more and the folder's line in Settings; a file left out says why.
-                    v["plan_conventions"] =
-                        match crate::plan::conventions::Conventions::read(&repo.path) {
-                            Ok(found) => json!({ "kept": found.is_some() }),
-                            Err(e) => json!({ "kept": false, "error": format!("{e:#}") }),
-                        };
+                    // more and the folder's line in Settings; a file left out says why. Those
+                    // it keeps give the folder's defaults (#2551).
+                    let read = crate::plan::conventions::Conventions::read(&repo.path);
+                    if let Ok(Some(conventions)) = &read {
+                        v["conventions"] = folder_defaults::conventions_json(conventions);
+                    }
+                    v["plan_conventions"] = match read {
+                        Ok(found) => json!({ "kept": found.is_some() }),
+                        Err(e) => json!({ "kept": false, "error": format!("{e:#}") }),
+                    };
                 }
                 // The owner's UI shows MCP servers without their secret values.
                 v["mcp"] = json!(

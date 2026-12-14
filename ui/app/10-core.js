@@ -103,19 +103,40 @@ function confirmDialog({ title, body, confirm = "Confirm", danger = false, focus
 
 /// A dialog closes on a backdrop click only while nothing was typed in it, so a
 /// stray click never discards input. Escape and Cancel always close it (not every
-/// browser closes a modal dialog on Escape by itself).
+/// browser closes a modal dialog on Escape by itself). A dialog whose script sets
+/// `dialog.askToClose` (a function resolving whether to close, as New from an idea's
+/// does) has Escape, the browser's own close request and a backdrop click ask it first.
 function guardDialog(dialog) {
   let dirty = false;
+  let asking = false;
+  const closeAsked = async () => {
+    if (asking) return;
+    asking = true;
+    try {
+      if ((await dialog.askToClose()) && dialog.open) dialog.close();
+    } finally {
+      asking = false;
+    }
+  };
   dialog.addEventListener("input", () => { dirty = true; });
   dialog.addEventListener("close", () => { dirty = false; });
   dialog.addEventListener("click", (e) => {
-    if (e.target === dialog && !dirty) dialog.close();
+    if (e.target !== dialog) return undefined;
+    if (dialog.askToClose) return closeAsked();
+    if (!dirty) dialog.close();
+    return undefined;
   });
   dialog.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !e.defaultPrevented) {
-      e.preventDefault();
-      dialog.close();
-    }
+    if (e.key !== "Escape" || e.defaultPrevented) return undefined;
+    e.preventDefault();
+    if (dialog.askToClose) return closeAsked();
+    dialog.close();
+    return undefined;
+  });
+  dialog.addEventListener("cancel", (e) => {
+    if (!dialog.askToClose) return undefined;
+    e.preventDefault();
+    return closeAsked();
   });
 }
 

@@ -11,9 +11,10 @@ export const FAILING_IMPACTS = ["serious", "critical"];
 /**
  * The failures on `page` under `root` (and in the frame `frame` names, if any, and by the
  * screen's `measure` and `frameMeasure`), each { check, element, measurement }, and every
- * issue axe found (for the report).
+ * issue axe found (for the report). With `axe: "all"`, every issue axe finds fails, not only
+ * the serious and critical ones.
  */
-export async function uxFailures(page, { root, frame = null, measure = null, frameMeasure = null }) {
+export async function uxFailures(page, { root, frame = null, measure = null, frameMeasure = null, axe: strict = null }) {
   await page.evaluate(() => document.fonts.ready.then(() => true));
   const failures = await page.evaluate(runChecks, { root });
   if (frame) {
@@ -29,7 +30,7 @@ export async function uxFailures(page, { root, frame = null, measure = null, fra
   }
   if (measure) failures.push(...(await page.evaluate(measure, { root })));
   const axe = await new AxeBuilder({ page }).include(root).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
-  for (const v of axe.violations.filter((v) => FAILING_IMPACTS.includes(v.impact))) {
+  for (const v of axe.violations.filter((v) => strict === "all" || FAILING_IMPACTS.includes(v.impact))) {
     for (const node of v.nodes) {
       failures.push({
         check: "axe", element: node.target.join(" "),
