@@ -115,6 +115,7 @@ pub(super) fn machine_with(
         guests: Vec::new(),
         moved: None,
         joined_from: None,
+        budgets: Default::default(),
     }
 }
 

@@ -409,6 +409,7 @@ mod tests {
             guests: Vec::new(),
             moved: None,
             joined_from: None,
+            budgets: Default::default(),
         });
         assert_eq!(
             learned(&step, &mixed, &squads, &history, &busy),

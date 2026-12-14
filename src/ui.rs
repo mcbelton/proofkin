@@ -1685,6 +1685,7 @@ async fn start_inner(
     );
     let auth = sessions::Auth::new(&info.profile);
     let ideas = crate::idea::Ideas::new(info.profile.dir.join("ideas"));
+    let reviews = capacity::Reviews::load(info.profile.dir.join(capacity::DISMISSALS_FILE));
     let peer_names = Mutex::new(info.profile.reload().map_or_else(
         |_| info.profile.config.peer_names.clone(),
         |p| p.config.peer_names,
@@ -1738,7 +1739,7 @@ async fn start_inner(
         chat_recall: chat_recall::Sessions::default(),
         tunnel: tunnel::Tunnel::new(),
         ideas,
-        capacity: capacity::Reviews::default(),
+        capacity: reviews,
         kept_clones: crate::github::clones::Notices::default(),
     });
     let history = shared.agent.upgrade_activity();
@@ -2217,6 +2218,11 @@ async fn start_inner(
         .route(
             "/api/limits/proposals/dismiss",
             post(dismiss_limit_proposal),
+        )
+        // The boss's capacity proposals on its machines' cards (#2408).
+        .route(
+            "/api/capacity/proposals/{id}/dismiss",
+            post(capacity::dismiss),
         )
         .route("/api/pause", put(change_pause))
         .route("/api/plans", post(create_plan_route).layer(message_limit()))

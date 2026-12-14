@@ -269,10 +269,10 @@ check looks at it once, while the machine stays within its limits
   measured, its share of the machine's processors at that budget), and at least one
   processor, it suggests a budget higher by as many, at most double, with the evidence: *the
   machine of w1 and w2: since its work folders moved, antivirus keeps 5.2 fewer processors
-  busy at its task budget of 4; suggest a machine task budget of 6*. The boss shows it in its
-  feed and on the machine's card, and, as with the capacity check's other proposals, applies it
-  only with automatic limits on and within the owner's ranges; otherwise it sends it to the peer
-  for its owner to apply.
+  busy at its task budget of 4; suggest a machine task budget of 6*, for each of the machine's
+  agents whose own budget is lower. The boss shows it in its feed and on the machine's card,
+  and, as with the capacity check's other proposals, applies it only with automatic limits on
+  and within the owner's ranges; otherwise it sends it to the peer for its owner to apply.
 - It suggests nothing when the move freed less than a task's processors, for a machine without
   a task budget (its agents' slots limit it, and the hourly review proposes a slot more when
   tasks keep waiting), or when the budget changed since to less, or to what it would suggest

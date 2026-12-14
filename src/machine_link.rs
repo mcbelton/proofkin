@@ -15,14 +15,14 @@
 //! - A boss counts a guest with its host's agents only when both agree ([`merge`]): the guest
 //!   names the host, and the host's report names the guest's endpoint ID, which only something
 //!   that writes the host's Proofkin home put there. The guest then reports the host's machine
-//!   (its ID, task budget and resources) with the tasks and checks of every home on it added
-//!   up: one machine, one task budget and one capacity check ([`join_history`]). Tasks count
-//!   by home, so every other agent of that guest's home gets the same machine, though the host
-//!   doesn't name it (an owner's digital worker whose start couldn't read the host, say): its
-//!   report adds nothing to the count. A link the host doesn't confirm, one to a machine the
-//!   boss doesn't see, or to one that is itself a guest, changes nothing; nor does a guest's
-//!   own task budget: what an agent reports can't join its home to another machine, nor take
-//!   from that machine's budget.
+//!   (its ID, its task budget, the least the host's agents enforce (#2408), and its resources)
+//!   with the tasks and checks of every home on it added up: one machine, one task budget and
+//!   one capacity check ([`join_history`]). Tasks count by home, so every other agent of that
+//!   guest's home gets the same machine, though the host doesn't name it (an owner's digital
+//!   worker whose start couldn't read the host, say): its report adds nothing to the count. A
+//!   link the host doesn't confirm, one to a machine the boss doesn't see, or to one that is
+//!   itself a guest, changes nothing; nor does a guest's own task budget: what an agent
+//!   reports can't join its home to another machine, nor take from that machine's budget.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime};
 use iroh::EndpointId;
 
 use crate::agent::PeerInfo;
-use crate::protocol::{MachineInfo, MachineSample};
+use crate::protocol::{MachineBudgets, MachineInfo, MachineSample};
 use crate::setup::ToolError;
 use crate::work_folders::{Os, OsFacts};
 
@@ -196,11 +196,17 @@ pub(crate) fn guests(home: &Path) -> Vec<String> {
 /// The machine of each of `peers` as a boss counts it, with its own machine's report `own`:
 ///
 /// - Reports from one Proofkin home can arrive at different times: its peers get the busier
-///   one until they agree, never their sum, so they get the same machine load.
+///   one's work until they agree, never their sum, so they get the same machine load.
+/// - Each agent of a home enforces its own task budget against all the home's tasks, and an
+///   agent without one starts tasks whatever the others' (#2408): its peers get the least
+///   budget any of its agents reports, which one without a budget doesn't erase, and say which
+///   agents enforce one and which run without one ([`MachineInfo::budgets`]).
+/// - Each peer keeps its own limits and its owner's limits and bounds, never those of the
+///   report that was busier.
 /// - A guest in WSL that its host confirms (#2268, see the module's doc) gets its host's
-///   machine, with the tasks and checks of the host's home and of its guests' homes added up,
-///   and keeps its own limits; the host's agents get the same machine, and so does every other
-///   agent of a confirmed guest's home, whose report adds nothing to the count.
+///   machine, with the tasks and checks of the host's home and of its guests' homes added up;
+///   the host's agents get the same machine, and so does every other agent of a confirmed
+///   guest's home, whose report adds nothing to the count.
 pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
     // The guests each machine confirms: those any of its reports names. A guest's report
     // confirms none.
@@ -230,18 +236,34 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
                 .then(|| host.clone())
         })
         .collect();
-    // Each home's busier report; a guest's home's by its guests' own reports alone.
+    // Each home's busier report, and the task budget each of its agents enforces; a guest's
+    // home's by its guests' own reports alone.
     let mut homes: HashMap<String, MachineInfo> = HashMap::new();
+    let mut budgets: HashMap<String, MachineBudgets> = HashMap::new();
     let mut guest_homes: HashMap<String, HashMap<String, MachineInfo>> = HashMap::new();
     for (peer, host) in peers.iter().zip(&joins) {
         let Some(report) = &peer.machine else {
             continue;
         };
         keep_busier(homes.entry(report.id.clone()), report);
+        let agents = budgets.entry(report.id.clone()).or_default();
+        match report.task_budget {
+            Some(budget) => {
+                agents.enforced.insert(peer.name.clone(), budget);
+            }
+            None => agents.without.push(peer.name.clone()),
+        }
         if let Some(host) = host {
             let home = guest_homes.entry(host.clone()).or_default();
             keep_busier(home.entry(report.id.clone()), report);
         }
+    }
+    // Each home's task budget: the least its agents enforce, whichever report was busier.
+    for (id, machine) in &mut homes {
+        let mut agents = budgets.remove(id).unwrap_or_default();
+        agents.without.sort_unstable();
+        machine.task_budget = agents.enforced.values().min().copied();
+        machine.budgets = agents;
     }
     // Each host's machine, with its guests' homes counted.
     let mut joined: HashMap<String, MachineInfo> = HashMap::new();
@@ -286,21 +308,21 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
                 .get(report.id.as_str())
                 .map(|host| (*host).to_owned())
         });
-        if let Some(machine) = host.and_then(|host| joined.get(&host)) {
-            // A guest: its host's machine, with its own limits.
-            let (limits, owner) = (report.limits, report.owner.take());
-            let home = std::mem::take(&mut report.id);
-            *report = MachineInfo {
-                limits,
-                owner,
-                joined_from: Some(home),
-                ..machine.clone()
-            };
-        } else if let Some(machine) = joined.get(&report.id) {
-            *report = machine.clone();
-        } else if let Some(machine) = homes.get(&report.id) {
-            *report = machine.clone();
-        }
+        let (machine, joined_from) = match host.and_then(|host| joined.get(&host)) {
+            // A guest: its host's machine.
+            Some(machine) => (machine, Some(report.id.clone())),
+            None => match joined.get(&report.id).or_else(|| homes.get(&report.id)) {
+                Some(machine) => (machine, None),
+                None => continue,
+            },
+        };
+        let (limits, owner) = (report.limits, report.owner.take());
+        *report = MachineInfo {
+            limits,
+            owner,
+            joined_from,
+            ..machine.clone()
+        };
     }
 }
 
@@ -510,6 +532,7 @@ mod tests {
             guests: Vec::new(),
             moved: None,
             joined_from: None,
+            budgets: Default::default(),
         }
     }
 
@@ -595,10 +618,13 @@ mod tests {
         ];
         merge(&mut peers, None);
 
+        // The host's own agent enforces its budget; the guest's home's agents are in neither
+        // list, as their budget caps only their own home's tasks.
         let joined = MachineInfo {
             tasks_running: 3,
             checks_running: 2,
             check_slots: Some(4),
+            budgets: agents(&[("win", 4)], &[]),
             ..host.clone()
         };
         assert_eq!(*machine(&peers, "win"), joined);
@@ -610,7 +636,13 @@ mod tests {
                 ..joined.clone()
             }
         );
-        assert_eq!(*machine(&peers, "stray"), stray_report);
+        assert_eq!(
+            *machine(&peers, "stray"),
+            MachineInfo {
+                budgets: agents(&[], &["stray"]),
+                ..stray_report
+            }
+        );
         for (name, limits) in [("copy", copied.limits), ("worker", unlinked.limits)] {
             assert_eq!(
                 *machine(&peers, name),
@@ -622,8 +654,20 @@ mod tests {
                 "{name}: another agent of the guest's home, adding nothing to the count"
             );
         }
-        assert_eq!(*machine(&peers, "nested"), nested_report);
-        assert_eq!(*machine(&peers, "other"), report(OTHER, 1, Some(2)));
+        assert_eq!(
+            *machine(&peers, "nested"),
+            MachineInfo {
+                budgets: agents(&[], &["nested"]),
+                ..nested_report
+            }
+        );
+        assert_eq!(
+            *machine(&peers, "other"),
+            MachineInfo {
+                budgets: agents(&[("other", 2)], &[]),
+                ..report(OTHER, 1, Some(2))
+            }
+        );
 
         let mut alone = vec![peer("wsl", wsl, guest.clone())];
         merge(&mut alone, Some(&host));
@@ -637,7 +681,89 @@ mod tests {
         );
         let mut unseen = vec![peer("wsl", wsl, guest.clone())];
         merge(&mut unseen, None);
-        assert_eq!(*machine(&unseen, "wsl"), guest);
+        assert_eq!(
+            *machine(&unseen, "wsl"),
+            MachineInfo {
+                budgets: agents(&[("wsl", 1)], &[]),
+                ..guest
+            }
+        );
+    }
+
+    /// The agents of a machine that enforce a task budget, `enforced`, and those `without`
+    /// one, as [`MachineInfo::budgets`] names them.
+    fn agents(enforced: &[(&str, u32)], without: &[&str]) -> MachineBudgets {
+        MachineBudgets {
+            enforced: enforced
+                .iter()
+                .map(|&(name, budget)| (name.to_owned(), budget))
+                .collect(),
+            without: without.iter().map(|&name| name.to_owned()).collect(),
+        }
+    }
+
+    /// #2408: on a machine whose agents office and office2 enforce a task budget of 1 and
+    /// reader runs without one, each one's report the busiest in turn, every peer's merged
+    /// machine keeps the budget of 1, which reader's report doesn't erase, and the busiest
+    /// report's work. Each keeps its own limits and its owner's limits and bounds, never the
+    /// busiest report's, and the machine says which agents enforce a budget and which don't.
+    #[test]
+    fn a_machines_task_budget_and_each_agents_own_limits_survive_the_merge() {
+        use crate::protocol::{Bounds, LimitRanges, OwnerLimits, ResourceLimits};
+        let agents_of = [("office", Some(1)), ("office2", Some(1)), ("reader", None)];
+        for (busiest, _) in agents_of {
+            let mut peers: Vec<PeerInfo> = agents_of
+                .iter()
+                .zip(1u32..)
+                .map(|(&(name, budget), n)| {
+                    let mut report = report(HOST, if name == busiest { 3 } else { 1 }, budget);
+                    report.limits.cpu_ceiling = Some(80 + n);
+                    let owners = ResourceLimits {
+                        tasks: Some(n),
+                        ..ResourceLimits::default()
+                    };
+                    let ranges = LimitRanges {
+                        tasks_max: Some(n + 2),
+                        ..LimitRanges::default()
+                    };
+                    report.owner = Some(OwnerLimits {
+                        limits: owners,
+                        bounds: Bounds::new(&owners, &ranges, None, budget),
+                        set_by: (n == 2).then(|| "boss".to_owned()),
+                    });
+                    peer(name, endpoint(), report)
+                })
+                .collect();
+            let own: Vec<_> = peers
+                .iter()
+                .map(|peer| {
+                    let report = peer.machine.as_ref().unwrap();
+                    (report.limits, report.owner.clone())
+                })
+                .collect();
+            merge(&mut peers, None);
+
+            for (peer, (limits, owner)) in peers.iter().zip(own) {
+                let merged = peer.machine.as_ref().unwrap();
+                let name = &peer.name;
+                assert_eq!(
+                    (merged.task_budget, merged.tasks_running),
+                    (Some(1), 3),
+                    "{name}, with {busiest}'s report the busiest"
+                );
+                assert_eq!(
+                    (merged.limits, &merged.owner),
+                    (limits, &owner),
+                    "{name} keeps its own, with {busiest}'s report the busiest"
+                );
+                assert_eq!(
+                    merged.budgets,
+                    agents(&[("office", 1), ("office2", 1)], &["reader"])
+                );
+                assert_eq!(merged.budget_of("reader"), None);
+                assert_eq!(merged.budget_of("office2"), Some(1));
+            }
+        }
     }
 
     /// #2268: a joined machine's last hour counts the tasks and checks its guest ran at the

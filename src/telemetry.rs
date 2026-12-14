@@ -624,6 +624,7 @@ mod tests {
             guests: Vec::new(),
             moved: None,
             joined_from: None,
+            budgets: Default::default(),
         }
     }
 
