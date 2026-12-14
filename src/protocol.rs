@@ -745,6 +745,34 @@ pub struct MachineInfo {
     /// the guest reported, its own Proofkin home's, while `id` is its host's. Never sent.
     #[serde(skip)]
     pub joined_from: Option<String>,
+    /// In a boss's list of its peers (#2408): which of the machine's agents enforce a task
+    /// budget, each with its own, and which run without one, as the boss merged their reports
+    /// (see [`crate::machine_link::merge`]); `task_budget` is then the least of them. Agents
+    /// don't send it, and a boss ignores one sent; its web UI gets it.
+    #[serde(skip_deserializing, skip_serializing_if = "MachineBudgets::is_empty")]
+    pub budgets: MachineBudgets,
+}
+
+/// Which agents of a machine enforce a task budget, each with its own, and which run without
+/// one, by a boss's names for them (#2408). Each agent enforces its own budget
+/// (`PROOFKIN_MACHINE_TASKS` or `proofkin agent limits --machine-tasks`) against all the tasks
+/// of its Proofkin home, so a budget holds the machine only where each of its agents enforces
+/// it. A WSL guest's agents are in neither: a guest's own budget caps only its own home's tasks
+/// (#2268).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MachineBudgets {
+    /// The agents that enforce a task budget, with each one's.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub enforced: std::collections::BTreeMap<String, u32>,
+    /// The agents that run without one, sorted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
+}
+
+impl MachineBudgets {
+    pub fn is_empty(&self) -> bool {
+        self.enforced.is_empty() && self.without.is_empty()
+    }
 }
 
 /// What moving a profile's work folders changed of what antivirus uses of a machine's
@@ -1301,6 +1329,19 @@ impl MachineInfo {
     /// Running checks may already be part of running tasks. Only the wait adds load.
     pub(crate) fn load(&self) -> u64 {
         u64::from(self.tasks_running) + u64::from(self.checks_waiting)
+    }
+
+    /// The task budget the machine's agent `name` enforces itself (#2408): as `budgets` says,
+    /// once a boss merged the machine's reports; for an agent it doesn't name (a report not
+    /// merged), the report's own.
+    pub(crate) fn budget_of(&self, name: &str) -> Option<u32> {
+        if let Some(budget) = self.budgets.enforced.get(name) {
+            return Some(*budget);
+        }
+        if self.budgets.without.iter().any(|agent| agent == name) {
+            return None;
+        }
+        self.task_budget
     }
 
     pub fn summary(&self) -> String {
@@ -2372,6 +2413,7 @@ mod tests {
             guests: Vec::new(),
             moved: None,
             joined_from: None,
+            budgets: Default::default(),
         };
         let json = serde_json::to_value(&machine).unwrap();
         assert_eq!(
@@ -2605,6 +2647,7 @@ mod tests {
             guests: Vec::new(),
             moved: None,
             joined_from: None,
+            budgets: Default::default(),
         };
         assert_eq!(machine.under_floor(), None);
         // The worktrees' volume, 30% free, is scarcer than memory (37.5%) or processors (65%).

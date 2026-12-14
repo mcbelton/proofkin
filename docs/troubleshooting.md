@@ -1189,10 +1189,12 @@ memory shows there as its peak memory.
 - So two workers on one machine don't double its builds: a squad picks the least loaded
   machine, and `checks_waiting` shows checks held back.
 - A machine's task budget (`PROOFKIN_MACHINE_TASKS` or `--machine-tasks`) caps the tasks of
-  all its agents together. By the last report of any member on a machine, the boss places no
-  squad step on an agent of a machine with no free slot while a member on another machine
-  can take it, and moves none there, nor a pull request step's round
-  ([more](../README.md#squads-and-plans)).
+  all its agents together, but each agent enforces its own: an agent without one starts tasks
+  whatever the others run. The boss counts the lowest budget the machine's agents report, and
+  an agent without one doesn't erase it ([what the card says](#a-machines-task-budget-and-the-bosss-proposals)).
+  By the last report of any member on a machine, the boss places no squad step on an agent of
+  a machine with no free slot while a member on another machine can take it, and moves none
+  there, nor a pull request step's round ([more](../README.md#squads-and-plans)).
 - An agent in WSL counts with its Windows host's agents, against the budget they report, once
   they confirm it. One that says as it starts that bosses count it as a machine of its own
   says why: see [When it can't](wsl-host.md#when-it-cant).
@@ -1210,6 +1212,21 @@ What usually makes a pull request slow:
 - Waits for people: review threads, sign-offs, or a merge with automatic merges off.
 - A round stopped for the machine or by GitHub's connection, tried again after 10 and then
   30 minutes.
+
+### A machine's task budget and the boss's proposals
+
+The boss reviews its peers' machines every minute and may propose a lower machine task budget
+for one under pressure ([capacity](../README.md#capacity)). Its card under **Connected peers**
+shows what it proposed and what you can do about it.
+
+| You see | What it means, and what to do |
+| --- | --- |
+| *office and office2 enforce its task budget of 1; reader runs without one and starts tasks regardless* | Each agent enforces its own budget, and the machine counts the lowest any of them reports. Set the same `--machine-tasks` on reader (`proofkin agent limits --machine-tasks 1 --profile P`) so it holds the machine too. |
+| *Without a task budget, its agents run up to 8 tasks* | None of the machine's agents enforces a budget, so its agents' slots add up. |
+| *Capacity proposal for reader* | A proposal goes only to the agents that don't enforce its budget yet: those without one, and those whose own is higher. When others enforce it already, it says who gets it and who runs without one. |
+| No proposal for a machine whose processors stay busy | Processor use over the ceiling alone proposes nothing: a build machine keeps its processors busy. It counts only with harm besides in the same hour: memory or disk ran short, a check ran past twice its usual time, or a task or check waited for the ceiling. |
+| A proposal you saw is gone | It leaves the card once it no longer applies: its change is in effect at the agent; for a lower budget, the machine stayed under its floors and ceiling for an hour since; or a day passed without the boss proposing it again. |
+| **Dismiss** on a proposal | It takes the proposal off every card it is on. The boss doesn't propose that change for that machine again for a day, even after a restart, unless new evidence comes: memory or disk ran short 3 times since, or a check went past twice its usual time since. If **Dismiss** fails, the reason shows under the button and the proposal stays. |
 
 ## Moving a step to another peer
 
