@@ -15,8 +15,10 @@
 // the peers, repositories and models of its record; what a qualifier reads is the record its
 // section gave it with paneFindTag(node, record) as it drew it, { text, numbers, is, peer,
 // repo, plan, pr, issue, model, priority, at } (all lists, `at` in ms): a card without one
-// matches no qualifier. As the Settings page's "Find a setting" (ui/settings.js) does, the
-// query, the matching, the address and the storage are pure functions, tested in node
+// matches no qualifier. Evidence runs and the Audit log hold more than the page has, so the
+// server finds in them instead (ui/pane-pages.js, #2499): their lists hold what it found, and
+// the find hides none of their cards. As the Settings page's "Find a setting" (ui/settings.js)
+// does, the query, the matching, the address and the storage are pure functions, tested in node
 // (tests/pane_find.test.cjs).
 "use strict";
 
@@ -33,17 +35,23 @@ const PANE_FIND_QUALIFIERS = {
 const PANE_FIND_PRIORITIES = ["urgent", "high", "normal", "low"];
 
 /** The pane's sections the find looks in, in the pane's order: each its heading, the lists
- * whose cards it finds, and what its link says. */
+ * whose cards it finds, and what its link says. A `server` section's list holds what the server
+ * found for the find (ui/pane-pages.js, #2499): its cards aren't hidden here, and its link
+ * says how many it holds, of how many match when its list says (data-total). A section folds
+ * the <section> its heading is in, or the element `fold` names (Skills, a <details> inside
+ * Knowledge). */
 const PANE_FIND_SECTIONS = [
   { id: "approvals", heading: "approvals-h", lists: ["approvals-list"], label: "Waiting for your approval" },
   { id: "develop-after", heading: "develop-after-h", lists: ["develop-after-list"], label: "Waiting to start" },
   { id: "inbox", heading: "inbox-h", lists: ["inbox-list"], label: "Inbox" },
   { id: "ideas", heading: "ideas-h", lists: ["ideas-list"], label: "From an idea" },
   { id: "tasks", heading: "tasks-h", lists: ["task-list"], label: "Tasks" },
+  { id: "health", heading: "health-h", lists: ["monitor-list"], label: "Health" },
   { id: "knowledge", heading: "kb-h", lists: ["kb-received-list", "kb-list"], label: "Knowledge" },
+  { id: "skills", heading: "skills-summary", lists: ["skill-list"], label: "Skills", fold: "skills-box" },
   { id: "schedules", heading: "schedules-h", lists: ["schedule-list"], label: "Schedules" },
-  { id: "runs", heading: "runs-h", lists: ["runs-list"], label: "Evidence runs" },
-  { id: "audit", heading: "audit-h", lists: ["audit-list"], label: "Audit log" },
+  { id: "runs", heading: "runs-h", lists: ["runs-list"], label: "Evidence runs", server: true },
+  { id: "audit", heading: "audit-h", lists: ["audit-list"], label: "Audit log", server: true },
 ];
 
 /** `value` as a since: time, in ms by `now`'s clock: a day (2025-01-31, from its local
@@ -274,6 +282,34 @@ function paneFindScheduleRecord(s) {
   };
 }
 
+/** Monitor `m`'s record (GET /api/ops' monitors), with `look` its line's state (up, failing,
+ * incident, unknown, misconfigured): missed while it misses its SLO, checked at its last check. */
+function paneFindMonitorRecord(m, look) {
+  return {
+    text: [m.name, m.share, m.check, m.problem],
+    is: [look, m.meets_slo === false ? "missed" : null],
+    at: [m.last_ts != null ? m.last_ts * 1000 : null],
+  };
+}
+
+/** Knowledge topic `k`'s record (GET /api/ops' knowledge): a TSG is tsg and its status (active,
+ * draft); a topic the import cut is cut; changed when it was last written. */
+function paneFindKnowledgeRecord(k) {
+  return {
+    text: [k.name],
+    is: [k.tsg ? "tsg" : null, k.tsg?.status, k.cut ? "cut" : null],
+    at: [k.modified_unix != null ? k.modified_unix * 1000 : null],
+  };
+}
+
+/** Skill `s`'s record (GET /api/skills): its source (built-in, profile, plugin) and its plugin. */
+function paneFindSkillRecord(s) {
+  return {
+    text: [s.name, s.description, s.plugin],
+    is: [s.source],
+  };
+}
+
 /** Inbox request `r`'s record (GET /api/inbox). */
 function paneFindInboxRecord(r) {
   return {
@@ -282,6 +318,33 @@ function paneFindInboxRecord(r) {
     repo: [r.triage?.repo],
     model: [r.triage?.model],
     at: [r.asked_ms, ...(r.places ?? []).map((p) => p.at_ms)],
+  };
+}
+
+/** Approval request `a`'s record (GET /api/state's approvals): it waits for you, from its
+ * requester, and a pull request's repository and number. It says no time it was asked. */
+function paneFindApprovalRecord(a) {
+  const pull = /\/pull(?:requests?)?\/(\d+)/.exec(a.pull_request ?? "");
+  return {
+    is: ["waiting"],
+    peer: [a.from],
+    repo: [paneFindRepoOf(a.pull_request)],
+    pr: [pull ? Number(pull[1]) : null],
+  };
+}
+
+/** Waiting to start's plan `w`'s record (GET /api/develop/waiting). */
+function paneFindWaitingRecord(w) {
+  return { is: ["waiting"], at: [w.created_ms] };
+}
+
+/** From an idea's flow `f`'s record (GET /api/ideas), with `status` its card's (running,
+ * waiting, failed, done). */
+function paneFindIdeaRecord(f, status) {
+  return {
+    is: [status, f.status === "paused" ? "paused" : null],
+    peer: [f.peer],
+    at: [f.created_unix != null ? f.created_unix * 1000 : null],
   };
 }
 
@@ -395,7 +458,11 @@ function paneFind(options = {}) {
       e.preventDefault();
       const heading = doc.getElementById(s.heading);
       if (!heading) return;
-      if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+      // A heading that is a closed <details>' summary (Skills) opens it, to show what matched;
+      // a summary takes the focus as it is.
+      const box = heading.localName === "summary" ? heading.parentNode : null;
+      if (box && !box.open) box.open = true;
+      if (!box && !heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
       heading.scrollIntoView?.({ block: "start" });
       heading.focus();
     });
@@ -499,16 +566,21 @@ function paneFind(options = {}) {
     const active = paneFindActive(parsed);
     let matches = 0;
     let sections = 0;
+    /** What each section folds, and whether it has a match. */
+    const folds = [];
     for (const e of entries) {
       let shown = 0;
       let total = 0;
+      let matching = null;
       for (const id of e.s.lists) {
         const list = doc.getElementById(id);
         if (list) unmark(list);
+        const said = e.s.server ? list?.getAttribute("data-total") : null;
+        if (said !== null && said !== undefined && said !== "") matching = (matching ?? 0) + Number(said);
         for (const card of cards(id)) {
           // A placeholder ("No tasks yet") is no card; one its section hides stays hidden.
           const empty = (card.getAttribute("class") ?? "").split(/\s+/).includes("empty");
-          const miss = active && !empty && !paneFindMatch(parsed, card.textContent, card.paneFind ?? null);
+          const miss = active && !empty && !e.s.server && !paneFindMatch(parsed, card.textContent, card.paneFind ?? null);
           card.classList.toggle("pane-find-miss", miss);
           if (empty || card.hidden) continue;
           total += 1;
@@ -517,20 +589,27 @@ function paneFind(options = {}) {
           if (active && parsed.words.length) mark(card, parsed.words);
         }
       }
-      // A section without a match folds to its heading while the find is on.
       const heading = doc.getElementById(e.s.heading);
-      heading?.closest("section")?.classList.toggle("pane-find-folded", active && !shown);
+      const fold = e.s.fold ? doc.getElementById(e.s.fold) : heading?.closest("section");
+      if (fold) folds.push([fold, shown > 0]);
       const visible = active && total > 0 && sectionShown(heading);
       e.item.hidden = !visible;
       if (!visible) continue;
       matches += shown;
       if (shown) sections += 1;
-      const text = paneFindCount(shown, total);
+      const text = !e.s.server ? paneFindCount(shown, total)
+        : matching !== null && shown < matching ? paneFindCount(shown, matching) : String(shown);
       if (e.count.textContent !== text) e.count.textContent = text;
       // A section without a match is named, not linked: there is nothing there to go to.
       const want = shown ? e.link : e.plain;
       if (!shown && e.plain.textContent !== `${e.s.label} ${text}`) e.plain.textContent = `${e.s.label} ${text}`;
       if (e.item.firstElementChild !== want) e.item.replaceChildren(want);
+    }
+    // A section without a match folds to its heading while the find is on, unless a part of it
+    // the find counts apart has one (Skills, in Knowledge).
+    for (const [node, found] of folds) {
+      const inside = folds.some(([other, hit]) => hit && other !== node && node.contains(other));
+      node.classList.toggle("pane-find-folded", active && !found && !inside);
     }
     if (nav) nav.hidden = !active;
     last = { active, matches, sections, errors: parsed.errors };
@@ -638,7 +717,13 @@ function paneFindClear() {
 if (typeof document === "object" && typeof window === "object" && document.addEventListener) {
   document.addEventListener("DOMContentLoaded", () => {
     // Tasks groups its cards by what the find matches too: they are drawn again as it changes.
-    // (Tasks is first drawn once the agent's state comes, after this.)
-    paneFindOnPage = paneFind({ onChange: () => (typeof renderTasks === "function" ? renderTasks() : undefined) });
+    // (Tasks is first drawn once the agent's state comes, after this.) The sections the server
+    // searches (ui/pane-pages.js) ask it again once the typing settles.
+    paneFindOnPage = paneFind({
+      onChange: () => {
+        if (typeof renderTasks === "function") renderTasks();
+        if (typeof panePagesFindChanged === "function") panePagesFindChanged();
+      },
+    });
   }, { once: true });
 }

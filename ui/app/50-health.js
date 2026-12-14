@@ -14,28 +14,10 @@ async function loadOps() {
     health.append(el("p", { class: "muted small" }, "No monitors yet. ", el("strong", { text: "Add monitor" }),
       " runs a check of one of this agent's folders again and again, measures its availability and heals incidents with troubleshooting guides."));
   }
-  const list = el("ul", { class: "monitor-list" });
-  for (const m of ops.monitors) {
-    const look = m.problem ? "misconfigured" : m.open_incident ? "incident" : m.last_ok === false ? "failing" : m.last_ok ? "up" : "unknown";
-    const [cls, label] = {
-      up: ["done", "Up"], failing: ["failed", "Failing"], incident: ["failed", "Incident"],
-      unknown: ["skipped", "Unknown"], misconfigured: ["cancelled", "Can't run"],
-    }[look];
-    const what = m.check ? `${m.share}:${m.check} ${everyText(m.every_secs)}` : null;
-    const numbers = m.problem ? "not checked"
-      : `${m.availability == null ? "no data yet" : `${m.availability.toFixed(2)}%`} · SLO ${m.slo}%${m.meets_slo === false ? " missed" : ""}${m.p95_ms != null ? ` · p95 ${m.p95_ms} ms` : ""}`;
-    list.append(el("li", { class: `monitor ${look}` },
-      el("span", { class: "dot", "aria-hidden": "true" }),
-      el("span", { class: "name", text: m.name }),
-      el("span", { class: "muted small", text: [what, numbers].filter(Boolean).join(" · ") }),
-      el("span", { class: `status ${cls}`, text: label }),
-      el("button", {
-        type: "button", class: "icon-btn", title: `Remove monitor ${m.name}`, "aria-label": `Remove monitor ${m.name}`,
-        onclick: () => removeMonitor(m.name),
-      }, icon(ICONS.trash)),
-      m.problem ? el("span", { class: "problem", text: `${m.problem[0].toUpperCase()}${m.problem.slice(1)}. Give the folder its check back, or remove the monitor.` }) : null));
-  }
-  health.append(list);
+  renderMonitors();
+  // What the monitors' list is followed by: the last day's numbers, and what happened.
+  const more = $("#health-more");
+  more.replaceChildren();
   const t = ops.tasks;
   const r = ops.runs;
   const tasks = t.total
@@ -44,10 +26,10 @@ async function loadOps() {
   const runs = r.total
     ? `evidence runs: ${counts([[r.passed, "passed"], [r.failed, "failed"], [r.unclaimed, "without claims"]])}`
     : "no evidence runs";
-  health.append(el("p", { class: "task-meta", text: `Last 24 h: ${tasks} · ${runs}` }));
+  more.append(el("p", { class: "task-meta", text: `Last 24 h: ${tasks} · ${runs}` }));
   // Other people whose peers acted with your accounts, by person (#1210).
   if (ops.people?.length) {
-    health.append(el("details", {},
+    more.append(el("details", {},
       el("summary", { text: `Other people's peers that acted as you (${ops.people.length})` }),
       el("ul", { class: "task-meta" }, ...ops.people.map((p) => el("li", {},
         el("strong", { text: p.account }),
@@ -56,25 +38,71 @@ async function loadOps() {
   // Peers that delegate well above their usual, before their tasks-per-hour limit stops them (#1211).
   const unusual = ops.unusual_delegation ?? [];
   if (unusual.length) {
-    health.append(el("div", { class: "unusual-delegation" },
+    more.append(el("div", { class: "unusual-delegation" },
       el("strong", { text: `Unusual delegation (${unusual.length})` }),
       el("ul", {}, ...unusual.map((w) => el("li", {},
         el("span", { class: "muted", text: `${stamp(w.ts_ms)} ` }), w.text)))));
   }
   if (ops.incidents.length) {
-    health.append(el("details", {}, el("summary", { text: `Incident log (${ops.incidents.length})` }),
+    more.append(el("details", {}, el("summary", { text: `Incident log (${ops.incidents.length})` }),
       el("ol", { class: "incident-log" }, ...ops.incidents.map((e) => el("li", { class: `incident ${e.kind}` },
         el("strong", { text: `${stamp(e.ts * 1000)} ${e.monitor} · ${INCIDENT_TEXT[e.kind] ?? e.kind}: ` }),
         e.text.split("\n")[0])))));
   }
-  const kb = $("#kb-list");
   state.knowledge = ops.knowledge;
-  $("#kb-count").textContent = ops.knowledge.length;
-  kb.replaceChildren(...(ops.knowledge.length ? ops.knowledge.map((k, i) => {
+  renderKnowledge();
+  // What other people's agents shared with their tasks here, waiting for you (#1551).
+  await loadReceivedKnowledge();
+}
+
+/** How monitor `m` is doing, as its line says it: misconfigured (it can't run), incident,
+ * failing, up or unknown (not checked yet). */
+function monitorLook(m) {
+  return m.problem ? "misconfigured" : m.open_incident ? "incident" : m.last_ok === false ? "failing" : m.last_ok ? "up" : "unknown";
+}
+
+/** Health's monitors (state.ops), as its toolbar (ui/pane-sections.js) filters and sorts them,
+ * each carrying what the pane's find bar (ui/pane-find.js) reads. */
+function renderMonitors() {
+  const monitors = state.ops?.monitors ?? [];
+  const shown = typeof paneSectionShow === "function" ? paneSectionShow("health", monitors, renderMonitors) : monitors;
+  const list = $("#monitor-list");
+  list.replaceChildren(...shown.map((m) => {
+    const look = monitorLook(m);
+    const [cls, label] = {
+      up: ["done", "Up"], failing: ["failed", "Failing"], incident: ["failed", "Incident"],
+      unknown: ["skipped", "Unknown"], misconfigured: ["cancelled", "Can't run"],
+    }[look];
+    const what = m.check ? `${m.share}:${m.check} ${everyText(m.every_secs)}` : null;
+    const numbers = m.problem ? "not checked"
+      : `${m.availability == null ? "no data yet" : `${m.availability.toFixed(2)}%`} · SLO ${m.slo}%${m.meets_slo === false ? " missed" : ""}${m.p95_ms != null ? ` · p95 ${m.p95_ms} ms` : ""}`;
+    const line = el("li", { class: `monitor ${look}`, "data-monitor": m.name },
+      el("span", { class: "dot", "aria-hidden": "true" }),
+      el("span", { class: "name", text: m.name }),
+      el("span", { class: "muted small", text: [what, numbers].filter(Boolean).join(" · ") }),
+      el("span", { class: `status ${cls}`, text: label }),
+      el("button", {
+        type: "button", class: "icon-btn", title: `Remove monitor ${m.name}`, "aria-label": `Remove monitor ${m.name}`,
+        onclick: () => removeMonitor(m.name),
+      }, icon(ICONS.trash)),
+      m.problem ? el("span", { class: "problem", text: `${m.problem[0].toUpperCase()}${m.problem.slice(1)}. Give the folder its check back, or remove the monitor.` }) : null);
+    return typeof paneFindTag === "function" ? paneFindTag(line, paneFindMonitorRecord(m, look)) : line;
+  }));
+  if (monitors.length && !shown.length) list.append(paneSectionNone());
+}
+
+/** Knowledge's topics (state.knowledge), as its toolbar (ui/pane-sections.js) filters and sorts
+ * them, each carrying what the pane's find bar (ui/pane-find.js) reads. */
+function renderKnowledge() {
+  const topics = state.knowledge ?? [];
+  $("#kb-count").textContent = topics.length;
+  const shown = typeof paneSectionShow === "function" ? paneSectionShow("knowledge", topics, renderKnowledge) : topics;
+  const kb = $("#kb-list");
+  kb.replaceChildren(...(topics.length ? shown.map((k, i) => {
     // Imported from Microsoft 365: its labels decide which peers it may go to.
     const origin = knowledgeOrigin(k.workiq);
     const cut = k.cut && !k.tsg;
-    return el("li", {},
+    const line = el("li", { "data-topic": k.name },
       listOpener(`kb-about-${i}`, () => openTopic(k.name),
         `Open knowledge topic${origin ? ` (${origin.text})` : ""}, ${sharingSummary(k.sharing)}${cut ? ", cut to fit the size kept" : ""}`,
       el("span", { class: "task-title", text: k.name }),
@@ -85,10 +113,10 @@ async function loadOps() {
         k.tsg ? el("span", { class: `badge ${k.tsg.status === "active" ? "ok" : "neutral"}`, text: `TSG · ${k.tsg.status}` })
           : el("span", { class: "muted small", text: `${k.chars} chars` }),
         cut ? el("span", { class: "badge cut", title: "Cut at import to stay within the size kept: the topic ends with a line saying where and about how much wasn't kept.", text: "cut" }) : null)));
+    return typeof paneFindTag === "function" ? paneFindTag(line, paneFindKnowledgeRecord(k)) : line;
   }) :
     [el("li", { class: "empty" }, "Nothing yet. Try the ", el("strong", { text: "discover" }), " playbook on an existing project.")]));
-  // What other people's agents shared with their tasks here, waiting for you (#1551).
-  await loadReceivedKnowledge();
+  if (topics.length && !shown.length) kb.append(paneSectionNone());
 }
 
 /** A Knowledge or Skills line's button, opening its topic or skill with `onclick`, and its
@@ -363,16 +391,29 @@ async function loadSkills() {
   const res = await api("/api/skills");
   state.skills = res.skills;
   state.agents = res.agents ?? [];
-  $("#skills-summary").textContent = `Skills (${res.skills.length})`;
+  renderSkills();
+}
+
+/** The Skills list (state.skills), as its toolbar (ui/pane-sections.js) filters and sorts it,
+ * each skill carrying what the pane's find bar (ui/pane-find.js) reads. */
+function renderSkills() {
+  const skills = state.skills ?? [];
+  $("#skills-summary").textContent = `Skills (${skills.length})`;
+  const shown = typeof paneSectionShow === "function" ? paneSectionShow("skills", skills, renderSkills) : skills;
   // Your own skills show who plan steps may give them to (#1551); others go wherever named.
-  $("#skill-list").replaceChildren(...res.skills.map((s, i) => el("li", {},
-    listOpener(`skill-about-${i}`, () => openSkill(s.name),
-      `Open skill${s.source === "profile" ? `, ${sharingSummary(s.sharing)}` : ""}`,
-    el("span", { class: "task-title", text: s.name }),
-    el("span", { class: "kb-facts" },
-      el("span", { class: `badge ${s.source === "profile" ? "ok" : "neutral"}`, text: s.source }),
-      s.source === "profile" ? sharingBadge(s.sharing, "skill") : null)),
-    el("div", { class: "muted small", text: s.description }))));
+  const list = $("#skill-list");
+  list.replaceChildren(...shown.map((s, i) => {
+    const line = el("li", { "data-skill": s.name },
+      listOpener(`skill-about-${i}`, () => openSkill(s.name),
+        `Open skill${s.source === "profile" ? `, ${sharingSummary(s.sharing)}` : ""}`,
+      el("span", { class: "task-title", text: s.name }),
+      el("span", { class: "kb-facts" },
+        el("span", { class: `badge ${s.source === "profile" ? "ok" : "neutral"}`, text: s.source }),
+        s.source === "profile" ? sharingBadge(s.sharing, "skill") : null)),
+      el("div", { class: "muted small", text: s.description }));
+    return typeof paneFindTag === "function" ? paneFindTag(line, paneFindSkillRecord(s)) : line;
+  }));
+  if (skills.length && !shown.length) list.append(paneSectionNone());
 }
 
 /** The run dialog showing other content (a skill or a topic): nothing of a run stays. */

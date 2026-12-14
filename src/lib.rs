@@ -52,6 +52,7 @@ pub mod join;
 pub mod keep_awake;
 pub mod keys;
 pub mod knowledge;
+pub mod list_query;
 pub mod llm;
 pub mod machine_link;
 pub mod mcp;

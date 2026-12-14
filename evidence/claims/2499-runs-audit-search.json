@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-API-SEARCH-PAGES",
+      "area": "web ui",
+      "claim": "GET /api/runs keeps the saved runs whose id, title, plan or the run they resume have each word of q, whose verdict is one of verdict (pass, fail, none, pr), of one plan, and that started from since and before until, and pages back through every one of them newest first: limit runs (20 if not given, at most 200) older than the run id before, with the total the search keeps on every page and the next page's cursor, none on the last. A value it can't read is refused with 400 and why; asked for none of them, it still answers every run.",
+      "tests": [
+        "lib::runs::search::the_runs_search_keeps_runs_by_words_verdict_plan_and_time",
+        "lib::runs::search::runs_pages_go_back_through_every_run_with_the_total_on_each",
+        "lib::list_query::times_lists_and_limits_are_read_as_the_lists_take_them_and_refused_with_why",
+        "ui::the_runs_api_searches_filters_and_pages_back_through_every_run"
+      ]
+    },
+    {
+      "id": "AUDIT-API-SEARCH-PAGES",
+      "area": "web ui",
+      "claim": "GET /api/audit keeps the audit log's entries with each word of q in their text, step, pull request, plan or peer, of the kinds proofkin audit names, by you, a lead, the boss or a peer, from the web UI, the CLI, a lead or a schedule, and written from since and before until. It pages back through every entry newest first, limit at a time (50 if not given, at most 1000), past a next cursor: where the page's oldest entry starts in the log, so entries out of time order are neither skipped nor repeated. It reads the log from its end a chunk at a time, without loading the whole file, skipping lines it can't read, and refuses a value it can't read with 400 and why.",
+      "tests": [
+        "lib::audit::search::the_audit_search_keeps_entries_by_words_kind_who_where_and_time",
+        "lib::audit::search::audit_pages_go_back_through_the_whole_log_from_its_end_without_gaps_or_repeats",
+        "lib::list_query::times_lists_and_limits_are_read_as_the_lists_take_them_and_refused_with_why",
+        "ui::the_audit_api_searches_filters_and_pages_back_through_every_entry"
+      ]
+    },
+    {
+      "id": "AUDIT-CLI-SEARCH-PAGES",
+      "area": "cli",
+      "claim": "proofkin audit takes, as flags, the search, filters and paging GET /api/audit takes: --search words, --kind, --by and --from lists, --since and --until times, --limit (20 if not given) and --before, the cursor a page ends with, so it pages back through the whole log with the filters kept, each page oldest first. With none of them it still shows the newest 20 entries. A value it can't read is refused, naming the flag and what it takes, and the search flags don't go with --export.",
+      "tests": [
+        "bin::audit::the_audit_flags_search_filter_and_page_back_through_the_log",
+        "bin::audit::the_audit_flags_refuse_values_they_cant_read_and_dont_go_with_export"
+      ]
+    },
+    {
+      "id": "RUNS-AUDIT-UI-SEARCH-PAGES",
+      "area": "web ui",
+      "claim": "The Tasks pane's Evidence runs and Audit log each have the shared filter toolbar (verdicts; who, where and kind), and they and the pane's find bar are searched on the server: the chips on and the find's words, is:, plan:, peer:, repo:, model:, pr:, issue: and since: become GET /api/runs' and GET /api/audit's parameters, and what a section can't have asks nothing and says why. Each holds the newest page, its count says how many it holds of how many match (\"20 of 45\"), and Load older pages back to the first: disabled and saying Loading… while it loads, its error inline under it with the list kept, what it loaded said in a status line, the focus kept on it or, once nothing older is left, moved to the first card it loaded. A live update asks again for as many as the list holds, an answer to an older request is dropped, and the find hides none of their cards, its link saying how many of how many match.",
+      "tests": [
+        "ui::the_runs_and_audit_sections_search_on_the_server_and_load_older_pages",
+        "ui::the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_address",
+        "ui::sections_share_a_filter_and_sort_toolbar_kept_in_storage_and_the_address"
+      ]
+    }
+  ]
+}

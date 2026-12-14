@@ -232,7 +232,9 @@ mod tests {
             .count();
         assert_eq!(going, 0, "the links come from the saved run");
         assert_eq!(lists().await, (links.clone(), json!([])), "saved");
-        let Json(runs) = list_runs(State(s.clone())).await.unwrap();
+        let Json(runs) = list_runs(State(s.clone()), Query(Default::default()))
+            .await
+            .unwrap();
         assert_eq!(runs["run_links"], links);
         assert_eq!(runs["auto_resumes"], json!([]));
         assert_eq!(reads(), before + 3);

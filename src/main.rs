@@ -440,10 +440,15 @@ examples:
         #[arg(long = "check", value_name = "NAME=COMMAND", requires = "repo")]
         checks: Vec<String>,
     },
-    /// Show the tasks peers ran on a profile's agents (who, provider, access, outcome).
-    /// Prompts are not stored, only their SHA-256 and length. With --export, send its audit
-    /// records to a file share, syslog or an HTTPS endpoint as they're written.
+    /// Show the tasks peers ran on a profile's agents (who, provider, access, outcome), and
+    /// what else its audit log keeps, newest at the bottom. Prompts are not stored, only their
+    /// SHA-256 and length. Search, filter and page back through the whole log with the flags
+    /// below. With --export, send its audit records to a file share, syslog or an HTTPS
+    /// endpoint as they're written.
     #[command(after_help = "examples:
+  proofkin audit --kind task --by peer --since 7d --profile alice
+  proofkin audit --search \"plan 12\" --limit 50 --profile alice
+  proofkin audit --kind merge_hold --before 81234 --profile alice    (the page older than one that ended with that cursor)
   proofkin audit --export https://logs.example.com/ingest --header \"Authorization=Bearer KEY\" --profile alice
   proofkin audit --export syslog://logs.example.com:514 --profile alice
   proofkin audit --export \\\\fileserver\\audit\\ --profile alice    (a file per agent in that folder)
@@ -451,9 +456,8 @@ examples:
     Audit {
         #[command(flatten)]
         profile: ProfileArg,
-        /// How many of the most recent entries to show.
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
+        #[command(flatten)]
+        search: audit::AuditSearch,
         /// Print the raw JSON lines.
         #[arg(long)]
         json: bool,
@@ -1074,13 +1078,13 @@ async fn main() -> Result<ExitCode> {
         }
         Some(Command::Audit {
             profile,
-            limit,
+            search,
             json,
             export,
             header,
         }) => run_audit(
             &profile.name,
-            limit,
+            &search,
             json,
             export.as_deref(),
             header.as_deref(),

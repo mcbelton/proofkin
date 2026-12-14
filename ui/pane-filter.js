@@ -27,10 +27,19 @@
 // paneFilterBar(spec, { onChange }) makes the toolbar: put its node in the section once, and
 // draw the section's list from bar.apply(items) each time, live updates too, so they keep the
 // filters and the focus stays on the toolbar's control while the list is drawn again.
+// A section the server searches and pages (`server: true`, ui/pane-pages.js, #2499) asks the
+// server for what its chips are on: its chips need no `test`, apply keeps the items as the
+// server sent them, and apply(items, { total }) says how many of the matches the list holds
+// ("20 of 57").
+// A section with only a few items shows only the find bar (#2500): paneFilterWanted says when
+// its toolbar shows. A spec with sorts but no chips is a sort-only toolbar.
 "use strict";
 
 /** How long the list must settle before the status line says how much it shows. */
 const PANE_FILTER_SAY_MS = 400;
+
+/** The most items a section holds with no toolbar: the find bar alone is enough. */
+const PANE_FILTER_FEW = 5;
 
 /** The most values of an open parameter kept, and the longest. */
 const PANE_FILTER_OPEN_MAX = 50;
@@ -88,6 +97,13 @@ function paneFilterActive(state) {
 /** Whether `state` is `spec`'s defaults: nothing for Clear to reset. */
 function paneFilterIsDefault(spec, state) {
   return !paneFilterActive(state) && state.sort === paneFilterDefaults(spec).sort;
+}
+
+/** Whether a section of `count` items shows its toolbar in `state`: once it holds more than a
+ * few, or while its filters or sort aren't the defaults, so what hides its items can be seen and
+ * cleared. */
+function paneFilterWanted(spec, state, count) {
+  return count > PANE_FILTER_FEW || !paneFilterIsDefault(spec, state);
 }
 
 /** Where `hash` goes: { pane, params } for an address `#pane` or `#pane?a=1&b=2`, else null
@@ -224,6 +240,20 @@ function paneFilterStatus(shown, total, active, sortLabel = null) {
   return sortLabel && total ? `${words}, ${sortLabel.toLowerCase()}` : words;
 }
 
+/** The count by a server section's toolbar: "20 of 57" while the list holds only some of the
+ * `total` matches, else how many it holds (`total` null: the server doesn't say). */
+function paneFilterServerCount(held, total) {
+  return total !== null && held < total ? `${held} of ${total}` : String(held);
+}
+
+/** What a server section's status line says: "20 of 57 shown", "All 57 shown", "20 shown"
+ * (the server doesn't say how many match), or that nothing matches the filters. */
+function paneFilterServerStatus(held, total, active) {
+  if (!held) return active ? "Nothing matches these filters. Clear shows them all." : "Nothing to show";
+  if (total === null) return `${held} shown`;
+  return held < total ? `${held} of ${total} shown` : `All ${total} shown`;
+}
+
 /** The toolbar for `spec`'s section: { node, state, apply(items), clear() }. `options`: win
  * (the window, or a stand-in in tests), storage (else win.localStorage), profile (else the
  * page's), and onChange(state), called after a person changes a chip, the sort, Clear or the
@@ -289,7 +319,8 @@ function paneFilterBar(spec, options = {}) {
     chipNodes = [el("span", { class: "pane-filter-chips", role: "group", "aria-labelledby": `${id}-show` },
       el("span", { class: "muted small", id: `${id}-show`, text: "Show only" }), chips)];
   }
-  const node = el("div", { class: "pane-filter", id, role: "group", "aria-label": `Filter and sort ${spec.label}` },
+  const filters = Boolean(spec.chips?.length || spec.groups?.length);
+  const node = el("div", { class: "pane-filter", id, role: "group", "aria-label": `${filters ? "Filter and sort" : "Sort"} ${spec.label}` },
     chipNodes,
     sort ? el("span", { class: "pane-filter-sort" },
       el("label", { class: "small", for: `${id}-sort`, text: "Sort" }), sort) : null,
@@ -338,7 +369,8 @@ function paneFilterBar(spec, options = {}) {
     // aria-disabled, not disabled: Clear keeps the focus it had once it has nothing to reset.
     clear.setAttribute("aria-disabled", String(paneFilterIsDefault(spec, state)));
     if (last) {
-      const text = paneFilterCount(last.shown, last.total, paneFilterActive(state));
+      const text = spec.server ? paneFilterServerCount(last.shown, last.total)
+        : paneFilterCount(last.shown, last.total, paneFilterActive(state));
       if (count.textContent !== text) count.textContent = text;
     }
   }
@@ -349,7 +381,8 @@ function paneFilterBar(spec, options = {}) {
     const active = paneFilterActive(state);
     const order = state.sort === paneFilterDefaults(spec).sort ? null
       : spec.sorts.find((s) => s.value === state.sort)?.label;
-    const text = paneFilterStatus(last.shown, last.total, active, order);
+    const text = spec.server ? paneFilterServerStatus(last.shown, last.total, active)
+      : paneFilterStatus(last.shown, last.total, active, order);
     // A live update is said only while it filters, and only once what it shows changed.
     if (!force && (!active || text === said)) return;
     force = false;
@@ -401,10 +434,11 @@ function paneFilterBar(spec, options = {}) {
       return state;
     },
     /** The items the section shows of `items`, in order; updates the count and, once the
-     * list settles, the status line. */
-    apply(items) {
-      const shown = paneFilterApply(spec, state, items);
-      last = { shown: shown.length, total: items.length };
+     * list settles, the status line. A server section's are as the server sent them, and
+     * `options.total` is how many match in all (null or left out: the server doesn't say). */
+    apply(items, options = {}) {
+      const shown = spec.server ? items.slice() : paneFilterApply(spec, state, items);
+      last = { shown: shown.length, total: spec.server ? options.total ?? null : items.length };
       openChips(items);
       draw();
       schedule();

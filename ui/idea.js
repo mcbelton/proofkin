@@ -73,7 +73,14 @@ function ideaStatus(table, status) {
 function renderIdeas() {
   const flows = ideaState.flows;
   $("#ideas-count").textContent = flows.length || "";
-  $("#ideas-list").replaceChildren(...flows.map(ideaNode));
+  // Its toolbar (ui/pane-sections.js) sorts them; each card carries what the find bar reads.
+  const shown = typeof paneSectionShow === "function" ? paneSectionShow("ideas", flows, renderIdeas) : flows;
+  const found = (f) => {
+    const node = ideaNode(f);
+    const [cls] = ideaStatus(IDEA_FLOW_STATUS, f.status);
+    return typeof paneFindTag === "function" ? paneFindTag(node, paneFindIdeaRecord(f, cls)) : node;
+  };
+  $("#ideas-list").replaceChildren(...shown.map(found));
 }
 
 /** A flow in Tasks: its title, where it is, and Open. */

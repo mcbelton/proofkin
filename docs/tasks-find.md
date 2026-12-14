@@ -3,7 +3,7 @@
 The Tasks pane has one find bar, above its sections (issue
 [#2497](https://github.com/mcbelton/proofkin/issues/2497)). It shows only the cards that match
 what you type, in every section at once: Waiting for your approval, Waiting to start, Inbox,
-From an idea, Tasks, Knowledge, Schedules, Evidence runs and the Audit log. It is in
+From an idea, Tasks, Health, Knowledge, Skills, Schedules, Evidence runs and the Audit log. It is in
 [ui/pane-find.js](../ui/pane-find.js); the node tests in
 [tests/pane_find.test.cjs](../tests/pane_find.test.cjs), run by `tests/ui.rs`, cover it.
 
@@ -18,7 +18,7 @@ From an idea, Tasks, Knowledge, Schedules, Evidence runs and the Audit log. It i
 
   | Qualifier | Matches | Example |
   |---|---|---|
-  | `is:` | its state: `running`, `waiting`, `failed`, `done`, `cancelled`, `skipped`, `paused`; `needs-me`, what [Tasks' Needs you](tasks-groups.md) holds; `held`, a merge held while its work goes on; a run's `passed`; a schedule's `active`; a request's `new`, `triaged` or `waiting` | `is:failed`, `is:needs-me` |
+  | `is:` | its state: `running`, `waiting`, `failed`, `done`, `cancelled`, `skipped`, `paused`; `needs-me`, what [Tasks' Needs you](tasks-groups.md) holds; `held`, a merge held while its work goes on; a run's `passed`; a schedule's `active`, or its last run's `passed`, `failed`, `missed`, `not-run`, `no-claims` or `cancelled`; a request's `new`, `triaged` or `waiting`; a monitor's `up`, `failing`, `incident`, `unknown` or `misconfigured` (can't run), and `missed` while it misses its SLO; a topic's `tsg`, `active`, `draft` or `cut`; a skill's `profile` (yours), `plugin` or `built-in` | `is:failed`, `is:needs-me` |
   | `peer:` | the peer (its real or shown-as name), squad, or who asked, in part | `peer:builder` |
   | `repo:` | the repository its step works in, or its pull request's or issue's, in part | `repo:acme/app` |
   | `plan:` | its plan's number | `plan:41` |
@@ -35,8 +35,24 @@ From an idea, Tasks, Knowledge, Schedules, Evidence runs and the Audit log. It i
 
 A plan's card matches by all its runs' steps (a resume's too), and its state is its newest
 run's: a plan whose failed step a later run resumed isn't `is:failed`. Qualifiers read what
-Tasks, Evidence runs, Schedules and the Inbox give their cards; the other sections' cards
-match only by their words, so a qualifier leaves none of them.
+Tasks, Schedules, the Inbox, Waiting for your approval, Waiting to start, From an idea, Health,
+Knowledge and Skills give their cards ([#2500](https://github.com/mcbelton/proofkin/issues/2500)):
+an approval is `is:waiting`, with `peer:` who asked and, for a pull request, its `repo:` and
+`pr:`; a plan waiting to start is `is:waiting` since it was kept; an idea's flow has its state
+(`running`, `waiting`, `paused`, `failed` or `done`), its `peer:` and `since:` it started. A
+monitor has its state and `since:` its last check, and its folder and check are words; a topic
+has `since:` it last changed; a skill's description and plugin are words though the list shows
+only its name. An approval and a skill say no time, so `since:` leaves none of them. The other
+sections' cards match only by their words, so a qualifier leaves none of them.
+
+Evidence runs and the Audit log hold more than the page has, so the server finds in them
+instead ([#2499](https://github.com/mcbelton/proofkin/issues/2499),
+[Searching evidence runs and the audit log](runs-and-audit-search.md#in-the-web-ui)). Words and
+numbers are its `q`, and `since:` its `since`. For Evidence runs, `plan:` is its plan and `is:`
+its verdict (`done`, `passed`, `failed` or `skipped`); the Audit log looks for the values of
+`peer:`, `repo:`, `model:`, `plan:`, `pr:` and `issue:` among an entry's words. A qualifier a
+section can't have, such as `peer:` for an evidence run, matches nothing there, and the section
+says why.
 
 A value a qualifier can't read (`pr:abc`, `priority:soon`, `since:later`) is said under the
 field, which is marked invalid; the rest of what you typed still finds. **Escape** clears the
@@ -50,14 +66,21 @@ out of the find, and the focus goes back to the field.
 
 - The cards that don't match are hidden; a section's placeholder ("No tasks yet") and the cards
   a section hides itself stay as they are. The words found are marked in the cards shown.
+  Evidence runs and the Audit log hide none: they hold what the server found.
 - A section without a match folds to its heading while the find is on, and opens again once
-  it has one.
-- Under the field, each section shown with cards says how many match: *Tasks 3 of 41*. Each one
+  it has one. Skills, inside Knowledge, folds to its own heading: Knowledge stays open while
+  Skills has a match, and Skills' link opens its list.
+- Under the field, each section shown with cards says how many match: *Tasks 3 of 41*. Evidence
+  runs and the Audit log say how many they hold, and of how many match when the server says:
+  *Evidence runs 20 of 57*. Each one
   with a match is a link that moves the focus to the section's heading. A polite status line
   says the total once the typing settles: *4 matches in 2 sections*, or that nothing matches.
 - Live updates keep the find: a section drawn again is found again.
 - In Tasks, the find applies on top of the section's filters, and each status group's count
-  says how many of its cards both show: see [Tasks by status](tasks-groups.md).
+  says how many of its cards both show: see [Tasks by status](tasks-groups.md). It does the
+  same on top of the toolbars of Waiting for your approval, Waiting to start, the Inbox, From
+  an idea, Health, Knowledge, Skills and Schedules: see
+  [Sorting and filtering the Tasks pane's sections](tasks-section-filters.md).
 
 ## Where it is kept
 

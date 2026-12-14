@@ -2392,7 +2392,11 @@ usage by peer and provider, as providers reported it:
   boss           copilot      1 task   41,210 tokens in (36,864 cached), 512 tokens out, 1 premium request
 ```
 
-`--limit N` shows more entries and `--json` prints the raw lines.
+`--limit N` shows more entries and `--json` prints the raw lines. `--search`, `--kind`, `--by`,
+`--from`, `--since` and `--until` search and filter the log, and `--before` pages back through
+it, as the web UI's `GET /api/audit` does; `GET /api/runs` searches and pages the evidence runs,
+and the Tasks pane's Evidence runs and Audit log use both, with a **Load older** button
+([Searching evidence runs and the audit log](docs/runs-and-audit-search.md)).
 
 The boss also writes a line in the profile's `audit.jsonl` for each knowledge topic or skill of
 yours that a plan step's prompt takes to a peer, once the step's task is sent (#1551): within
@@ -10139,6 +10143,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   and qualifiers such as `is:failed`, `peer:`, `plan:` or `since:2d`, says how many match in
   each section with a link to it, and is kept in the address (`#tasks?q=…`) and the browser's
   storage: see [Finding in the Tasks pane](docs/tasks-find.md).
+  **Evidence runs** and the **Audit log** are searched on the server: their filter chips and
+  the find bar ask `GET /api/runs` and `GET /api/audit`, each holds the newest page with a
+  count of how many match (*20 of 57*), and **Load older** pages back to the first (see
+  [Searching evidence runs and the audit log](docs/runs-and-audit-search.md#in-the-web-ui)).
   **Tasks** lists its plans and tasks by status: **Needs you** (a failed or paused step, a
   held merge, a sign-off or question for you, a plan whose start waits on an overlap),
   **Running**, **Waiting** and **Ended**, whose work that ended before today starts
@@ -10148,6 +10156,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   priority, a pull request and a held merge, and sorts within each group; the find bar
   applies on top, and **Select failed** and **Clear finished** act on the cards shown: see
   [Tasks by status](docs/tasks-groups.md).
+  **Waiting for your approval**, **Waiting to start** and **From an idea** sort oldest or
+  newest first, and the **Inbox** filters by source, state (**Ignored** lists the ignored
+  requests with the rest), kind and triage grade and sorts by triage, newest or oldest.
+  **Health** filters its monitors by state, SLO and folder and sorts by name, problems or
+  availability; **Knowledge** its topics by kind, sharing and TSG status, by name, last
+  changed or size; **Skills** by source, the sharing of yours and plugin, by name or yours
+  first; and **Schedules** by state and last run, in the order added, by next run, name or
+  last run. Each toolbar shows once its section holds more than five items, and the find
+  bar's qualifiers match these sections' cards too (`is:incident`, `is:tsg`, `is:plugin`):
+  see [Sorting and filtering the Tasks pane's sections](docs/tasks-section-filters.md).
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for a full-size editor with four views of
   the same plan:

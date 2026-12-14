@@ -1,0 +1,116 @@
+# Searching evidence runs and the audit log
+
+`GET /api/runs` and `GET /api/audit` search the saved runs and the agent's audit log
+on the server. They page back from the newest, so a client can reach every run and every
+entry, not only the newest 20 runs or 50 entries (#2499). Both answer at the web UI's address,
+with its token as a bearer ([Troubleshooting](troubleshooting.md#where-to-look-first)).
+
+A value either one can't read gets `400` and `{"error": "..."}`, which says what it takes,
+such as `verdict is one of pass, fail, none, pr, not "passed"`.
+
+## Times
+
+`since` and `until` take any of these:
+
+- a span back from now: `7d`, `24h` or `30m`;
+- an RFC 3339 time, such as `2026-12-01T09:00:00Z`;
+- a date, `2026-12-01`;
+- Unix milliseconds.
+
+`since` includes its time and `until` doesn't. A date as `until` includes that whole day.
+
+## Words
+
+`q` keeps what has each of its words, in any case, anywhere in what it searches. A `limit` that
+isn't a whole number from 1 up gets `400`; one above the most is taken as the most.
+
+## `GET /api/runs`
+
+| Parameter | What it keeps |
+| --- | --- |
+| `q` | Runs with each word in their id, title, plan (`plan 12`) or the run they resume. |
+| `verdict` | One or more, comma-separated: `pass`, `fail`, `none` (no claims) or `pr` (passed on its pull requests' checks). |
+| `plan` | The runs of one plan, by its ID, a number such as `12`. |
+| `since`, `until` | Runs that started in that time. |
+| `before` | Runs older than this run id, the `next` of the page before. |
+| `limit` | At most this many runs: 20 if not given, at most 200. |
+
+The answer has `runs` (newest first), `total` (how many runs the search keeps, on every page),
+and `next`, the cursor of the older page (`null` on the last one). It also has `resuming`,
+`run_links` and `auto_resumes`, as before.
+
+A request without any of these parameters still answers every run, with `total` and a `null`
+`next`, as it did before them. Any of them, `limit` included, makes it a page.
+
+```powershell
+$h = @{ Authorization = "Bearer $token" }
+$page = Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d" -Headers $h
+Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d&before=$($page.next)" -Headers $h
+```
+
+## `GET /api/audit`
+
+| Parameter | What it keeps |
+| --- | --- |
+| `q` | Entries with each word in their text, step, pull request, plan, run or peer. |
+| `kind` | One or more, comma-separated, of the kinds `proofkin audit` shows: `task`, `merge` (an automatic merge), `pause`, `control`, `stand_in`, `merge_hold`, `limits`, `peer_review`, `peer_approval`, `peer_account`, `knowledge_share`, `conversation`, `chat_memory`, `chat_action`, `chat_tool_action`, `plan_priority`, `peer_name`, `fix_main`, `inbox_call`, `inbox_run`, `inbox_act`. |
+| `by` | Who did it, one or more of `you`, `lead` (a lead session), `boss` (the agent on its own, such as an automatic merge or a schedule) and `peer` (a peer's task or request). |
+| `from` | Where it was asked, one or more of `web_ui`, `cli`, `lead` and `schedule`. An entry that doesn't say where it came from matches none of them. |
+| `since`, `until` | Entries written with a time in that span. |
+| `before` | Entries written before this cursor, the `next` of the page before. |
+| `limit` | At most this many entries: 50 if not given, at most 1000. |
+
+The answer has `entries` (newest first, in the order the log has them), `enabled`, and `next`,
+the cursor of the older page (`null` on the last one). `before` is a number, as `next` is; any
+other value gets `400`. An agent that isn't serving and has no audit log yet answers
+`enabled: false`, with no entries and a `null` `next`.
+
+The log is read from its end, a piece at a time, until the page is full. It isn't loaded whole,
+however long it grows.
+
+`next` is where the page's oldest entry starts in `audit.jsonl`, not a time. Entries aren't
+written in time order: a task's entry has the time its request came, but is written when the
+task ends. A time cursor would skip some entries or show them twice. Proofkin only appends to
+the log, so the cursor stays valid as entries are added.
+
+## In the web UI
+
+The Tasks pane's **Evidence runs** and **Audit log** ask these for what they show
+([ui/pane-pages.js](../ui/pane-pages.js)). Each has the pane's filter toolbar: Evidence runs by
+verdict (Pass, Fail, No claims, PR checks passed); the Audit log by who did it (Done by), and,
+under More filters, where it was asked (From) and its kind. The chips that are on, and what the
+pane's [find bar](tasks-find.md) asks, are the request's parameters, sent again once the typing
+settles. What a section can't have, such as `peer:` for an evidence run, asks nothing and says
+why in the section.
+
+Each section holds the newest page (20 runs, 50 entries). Its count says how many it holds, and
+of how many match when the server says: *20 of 57* (the audit log doesn't say). **Load older**
+under the list adds the page before, until the first. While it loads it is disabled and says
+*Loading…*. If it fails, why shows under it and the list stays as it was. What it loaded is
+said in a status line, and once nothing older is left the focus goes to the first card it
+added. A live update asks again for as many as the section holds, so what Load older loaded
+stays; an older page that comes after a live update redrew the list is dropped, and Load older
+then asks past the list's new end.
+
+## `proofkin audit`
+
+`proofkin audit` takes the same search, filters and paging as flags:
+
+| Flag | Parameter |
+| --- | --- |
+| `--search WORDS` | `q` |
+| `--kind`, `--by`, `--from` | `kind`, `by`, `from` |
+| `--since`, `--until` | `since`, `until` |
+| `--before CURSOR` | `before` |
+| `--limit N` | `limit`: 20 if not given, with no upper limit |
+
+Each page prints oldest first, newest at the bottom, as `proofkin audit` always has. When older
+entries match, it ends with `older entries: add --before CURSOR`; run it again with the same
+flags and that `--before` for the page before. With `--json` that line goes to stderr, so
+stdout stays one JSON record a line. A value it can't read is refused, naming the flag, such as
+`--kind is one of task, merge, ...`. The search flags don't go with `--export`.
+
+```powershell
+proofkin audit --kind task --by peer --since 7d --profile alice
+proofkin audit --kind task --by peer --since 7d --before 81234 --profile alice
+```

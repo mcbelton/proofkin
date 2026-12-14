@@ -1217,6 +1217,9 @@ function auditNote(e) {
 }
 
 async function loadAudit() {
+  // The section asks for its own page of the log, as its toolbar and the find ask (#2499).
+  const pages = typeof panePagesSection === "function" ? panePagesSection("audit") : null;
+  if (pages) return pages.reload();
   const res = await api("/api/audit?limit=50");
   const panel = $("#audit-panel");
   panel.hidden = !res.enabled;
@@ -1227,171 +1230,158 @@ async function loadAudit() {
   if (!res.entries.length) {
     list.append(el("li", { class: "empty", text: "No peer has run a task on this agent yet." }));
   }
-  for (const e of res.entries) {
-    // The stand-in decided a question: the audit log notes only the kind of decision.
-    if (e.standin) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: `Stand-in decision: ${e.standin}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: its owner held or released a pull request's merge, or every merge (#1125).
-    if (e.merge_hold) {
-      // Where it came from (#1198).
-      const from = { web_ui: " from the web UI", command_line: " from the command line", api: " from the API", lead: " from the lead tools" }[e.from] ?? "";
-      const by = `${e.by}${from}`;
-      const text = {
-        hold: `Merge held by ${by}`,
-        release: `Merge hold released by ${by}`,
-        freeze: `All merges held by ${by}`,
-        thaw: `All merges released by ${by}; pull requests held one by one stay held`,
-        step_hold: `Step held by ${by}`,
-      }[e.merge_hold] ?? `Merge ${e.merge_hold} by ${by}`;
-      // A hold a resumed run carried over names the run it came from, and its plan (#2454).
-      const carried = e.carried
-        ? `, carried over from ${e.carried.plan != null ? `plan ${e.carried.plan}'s run` : "run"} ${e.carried.run}`
-        : "";
-      const where = e.step ? ` · step ${e.step}${e.run ? ` of run ${e.run}` : ""}` : "";
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: `${text}${carried}` }),
-        el("div", { class: "task-meta" }, `${stamp(e.ts_ms)}${where}`,
-          e.pull ? " · " : null, e.pull ? externalLink(e.pull, "pull request", "Its pull request on GitHub") : null)));
-      continue;
-    }
-    if (e.limits_by) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.limits_text ?? `${e.limits_by} set this agent's limits` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: this agent reviewed a peer's pull request with its GitHub account (#1127).
-    if (e.peer_review) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.peer_review_text ?? `Reviewed a pull request for ${e.requester}` }),
-        el("div", { class: "task-meta" }, stamp(e.ts_ms),
-          e.review_url ? " · " : null,
-          e.review_url ? externalLink(e.review_url, "review", "The review on GitHub") : null)));
-      continue;
-    }
-    // Not a task: this agent approved, or declined approving, a peer's pull request (#1128),
-    // or commented, its owner having it post automatic decisions as comments (#1209).
-    if (e.peer_approval) {
-      const problem = e.peer_approval !== "approved" && !e.commented;
-      const posted = e.commented ? "comment" : "approval";
-      list.append(el("li", { class: `audit-item peer-approval-entry${problem ? " declined" : ""}` },
-        el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : e.commented ? "Commented on" : "Approved"} a pull request for ${e.requester}` }),
-        el("div", { class: "task-meta" }, stamp(e.ts_ms),
-          e.url ? " · " : null,
-          e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approval on GitHub, an approving review") : null)));
-      continue;
-    }
-    // Not a task: a peer proved its GitHub account, or was paused until it proves it again (#1204).
-    if (e.peer_account) {
-      const paused = e.peer_account === "paused";
-      list.append(el("li", { class: `audit-item${paused ? " peer-account-paused" : ""}` },
-        el("span", { class: "task-title", text: e.peer_account_text ?? `${e.peer}: GitHub account ${e.peer_account}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: a plan step took a topic or skill of yours to a peer (#1551), named by its
-    // name, size and hash, never its text, with who approved it beyond its scope.
-    if (e.knowledge_share) {
-      list.append(el("li", { class: "audit-item knowledge-share-entry" },
-        el("span", { class: "task-title", text: e.knowledge_share_text ?? `Shared ${e.knowledge_share} ${e.name} with ${e.peer}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: a change the owner made from an answer's card in Chat (#1745), by its kind,
-    // tool and path and how it ended, never its words. Its conversation's id is no conversation
-    // record's: it comes first.
-    if (e.chat_action) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.chat_action_text ?? `Chat action ${e.action} (${e.kind}): ${e.tool} ${e.path}, ${e.chat_action}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: one of the owner's chat conversations was archived, deleted or removed for
-    // good (#1744), named by its id only.
-    if (e.conversation) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.conversation_text ?? `Chat conversation ${e.id} ${e.conversation}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: its owner changed a plan's priority (#1839).
-    if (e.plan_priority) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.plan_priority_text ?? `Plan ${e.plan}'s priority set to ${e.plan_priority}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: the boss took a P0 issue, triaged it or started its plan (#1879).
-    if (e.fix_main) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.fix_main_text ?? `Fix main first: ${e.repo}#${e.issue} ${e.fix_main}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: the Inbox looked at GitHub or Azure DevOps with the owner's account (#2192),
-    // never saying what it read.
-    if (e.inbox_call) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.inbox_call_text ?? `Inbox: ${e.call} on ${e.target}: ${e.outcome}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: one of the owner's Inbox handlers ran on a request (#2188), never saying what
-    // the request or its proposals say.
-    if (e.inbox_run) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.inbox_run_text ?? `Inbox: the handler ${e.inbox_run} ran on request ${e.request}: ${e.outcome}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: one of the owner's Inbox handlers made a change, signed off or on its own
-    // (#2188), never saying what it says.
-    if (e.inbox_act) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: e.inbox_act_text ?? `Inbox: the handler ${e.inbox_act}'s ${e.action} on ${e.target}: ${e.status}` }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    if (e.requested_by || e.event) {
-      const status = e.status;
-      const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
-        : status.state === "applied" ? `${e.requested_by} set this agent to ${e.state}`
-        : status.state === "waiting" ? `${e.requested_by} asked to go offline when idle`
-        : status.state === "timed_out" ? `${e.requested_by} asked to go offline: not idle within 6 hours`
-        : `${e.requested_by} asked to go ${e.state}: ${status.reason}`;
-      const why = e.origin ? ` (asked by plan run ${e.origin.run} step ${e.origin.step})` : "";
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: text + why }),
-        el("div", { class: "task-meta", text: stamp(e.ts_ms) })));
-      continue;
-    }
-    // Not a task: the boss merged a plan's pull request (older entries say so only in words).
-    // The words are the boss's: its pull request, run and head link or shorten as in the feed.
-    if (e.automatic_merge || e.origin?.startsWith("The boss automatically merged ")) {
-      list.append(el("li", { class: "audit-item" },
-        el("span", { class: "task-title", text: "Automatic merge" }),
-        el("div", { class: "task-meta" }, `${stamp(e.ts_ms)} · `, ...feedParts(e.origin))));
-      continue;
-    }
-    const access = e.access ? ACCESS_SHORT[e.access] ?? e.access : "no access";
-    // A plan the profile's model drafted (Plan › Draft with a model…) is no peer's task.
-    const draft = e.origin === "a plan draft";
-    const origin = e.approval_note ? e.origin : draft
-      ? `A plan draft ${e.peer} asked for, in ${e.attempts ?? 1} ${e.attempts === 1 ? "try" : "tries"}`
-      : `Part of ${e.origin} on ${e.peer}`;
-    list.append(el("li", { class: "audit-item" },
-      el("div", { class: "task-top" },
-        el("span", { class: "task-title", text: `${e.peer} · ${draft ? "Plan draft" : `#${e.task_id}`} · ${e.team ? "Team step" : providerLabel(e.provider)}${e.model ? ` · ${e.model}` : ""}` }),
-        el("span", { class: `status ${OUTCOME_CLASS[e.outcome] ?? ""}`, text: OUTCOME_TEXT[e.outcome] ?? e.outcome })),
-      el("div", { class: "task-meta", text: `${stamp(e.ts_ms)} · ${access} · ${duration(e.duration_ms)} · ${e.prompt_chars} chars, sha256 ${e.prompt_sha256.slice(0, 10)}` }),
-      e.usage ? el("div", { class: "task-meta", title: "As its provider reported it", text: `Used ${usageText(e.usage)}` }) : null,
-      e.origin ? el("div", { class: "task-meta", text: origin }) : null,
-      e.approval_note ? auditNote(e) : null,
-      e.error ? el("div", { class: e.outcome === "cancelled" ? "audit-note" : "audit-error", text: e.error }) : null));
+  for (const e of res.entries) list.append(auditItem(e));
+}
+
+/** Audit log entry `e`'s card (GET /api/audit's entries). */
+function auditItem(e) {
+  // The stand-in decided a question: the audit log notes only the kind of decision.
+  if (e.standin) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: `Stand-in decision: ${e.standin}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
+  // Not a task: its owner held or released a pull request's merge, or every merge (#1125).
+  if (e.merge_hold) {
+    // Where it came from (#1198).
+    const from = { web_ui: " from the web UI", command_line: " from the command line", api: " from the API", lead: " from the lead tools" }[e.from] ?? "";
+    const by = `${e.by}${from}`;
+    const text = {
+      hold: `Merge held by ${by}`,
+      release: `Merge hold released by ${by}`,
+      freeze: `All merges held by ${by}`,
+      thaw: `All merges released by ${by}; pull requests held one by one stay held`,
+      step_hold: `Step held by ${by}`,
+    }[e.merge_hold] ?? `Merge ${e.merge_hold} by ${by}`;
+    // A hold a resumed run carried over names the run it came from, and its plan (#2454).
+    const carried = e.carried
+      ? `, carried over from ${e.carried.plan != null ? `plan ${e.carried.plan}'s run` : "run"} ${e.carried.run}`
+      : "";
+    const where = e.step ? ` · step ${e.step}${e.run ? ` of run ${e.run}` : ""}` : "";
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: `${text}${carried}` }),
+      el("div", { class: "task-meta" }, `${stamp(e.ts_ms)}${where}`,
+        e.pull ? " · " : null, e.pull ? externalLink(e.pull, "pull request", "Its pull request on GitHub") : null));
+  }
+  if (e.limits_by) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.limits_text ?? `${e.limits_by} set this agent's limits` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: this agent reviewed a peer's pull request with its GitHub account (#1127).
+  if (e.peer_review) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.peer_review_text ?? `Reviewed a pull request for ${e.requester}` }),
+      el("div", { class: "task-meta" }, stamp(e.ts_ms),
+        e.review_url ? " · " : null,
+        e.review_url ? externalLink(e.review_url, "review", "The review on GitHub") : null));
+  }
+  // Not a task: this agent approved, or declined approving, a peer's pull request (#1128),
+  // or commented, its owner having it post automatic decisions as comments (#1209).
+  if (e.peer_approval) {
+    const problem = e.peer_approval !== "approved" && !e.commented;
+    const posted = e.commented ? "comment" : "approval";
+    return el("li", { class: `audit-item peer-approval-entry${problem ? " declined" : ""}` },
+      el("span", { class: "task-title", text: e.peer_approval_text ?? `${problem ? "Didn't approve" : e.commented ? "Commented on" : "Approved"} a pull request for ${e.requester}` }),
+      el("div", { class: "task-meta" }, stamp(e.ts_ms),
+        e.url ? " · " : null,
+        e.url ? externalLink(e.url, posted, e.commented ? "The comment on GitHub" : "The approval on GitHub, an approving review") : null));
+  }
+  // Not a task: a peer proved its GitHub account, or was paused until it proves it again (#1204).
+  if (e.peer_account) {
+    const paused = e.peer_account === "paused";
+    return el("li", { class: `audit-item${paused ? " peer-account-paused" : ""}` },
+      el("span", { class: "task-title", text: e.peer_account_text ?? `${e.peer}: GitHub account ${e.peer_account}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: a plan step took a topic or skill of yours to a peer (#1551), named by its
+  // name, size and hash, never its text, with who approved it beyond its scope.
+  if (e.knowledge_share) {
+    return el("li", { class: "audit-item knowledge-share-entry" },
+      el("span", { class: "task-title", text: e.knowledge_share_text ?? `Shared ${e.knowledge_share} ${e.name} with ${e.peer}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: a change the owner made from an answer's card in Chat (#1745), by its kind,
+  // tool and path and how it ended, never its words. Its conversation's id is no conversation
+  // record's: it comes first.
+  if (e.chat_action) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.chat_action_text ?? `Chat action ${e.action} (${e.kind}): ${e.tool} ${e.path}, ${e.chat_action}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: one of the owner's chat conversations was archived, deleted or removed for
+  // good (#1744), named by its id only.
+  if (e.conversation) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.conversation_text ?? `Chat conversation ${e.id} ${e.conversation}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: its owner changed a plan's priority (#1839).
+  if (e.plan_priority) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.plan_priority_text ?? `Plan ${e.plan}'s priority set to ${e.plan_priority}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: the boss took a P0 issue, triaged it or started its plan (#1879).
+  if (e.fix_main) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.fix_main_text ?? `Fix main first: ${e.repo}#${e.issue} ${e.fix_main}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: the Inbox looked at GitHub or Azure DevOps with the owner's account (#2192),
+  // never saying what it read.
+  if (e.inbox_call) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.inbox_call_text ?? `Inbox: ${e.call} on ${e.target}: ${e.outcome}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: one of the owner's Inbox handlers ran on a request (#2188), never saying what
+  // the request or its proposals say.
+  if (e.inbox_run) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.inbox_run_text ?? `Inbox: the handler ${e.inbox_run} ran on request ${e.request}: ${e.outcome}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: one of the owner's Inbox handlers made a change, signed off or on its own
+  // (#2188), never saying what it says.
+  if (e.inbox_act) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.inbox_act_text ?? `Inbox: the handler ${e.inbox_act}'s ${e.action} on ${e.target}: ${e.status}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  if (e.requested_by || e.event) {
+    const status = e.status;
+    const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")
+      : status.state === "applied" ? `${e.requested_by} set this agent to ${e.state}`
+      : status.state === "waiting" ? `${e.requested_by} asked to go offline when idle`
+      : status.state === "timed_out" ? `${e.requested_by} asked to go offline: not idle within 6 hours`
+      : `${e.requested_by} asked to go ${e.state}: ${status.reason}`;
+    const why = e.origin ? ` (asked by plan run ${e.origin.run} step ${e.origin.step})` : "";
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: text + why }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
+  // Not a task: the boss merged a plan's pull request (older entries say so only in words).
+  // The words are the boss's: its pull request, run and head link or shorten as in the feed.
+  if (e.automatic_merge || e.origin?.startsWith("The boss automatically merged ")) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: "Automatic merge" }),
+      el("div", { class: "task-meta" }, `${stamp(e.ts_ms)} · `, ...feedParts(e.origin)));
+  }
+  const access = e.access ? ACCESS_SHORT[e.access] ?? e.access : "no access";
+  // A plan the profile's model drafted (Plan › Draft with a model…) is no peer's task.
+  const draft = e.origin === "a plan draft";
+  const origin = e.approval_note ? e.origin : draft
+    ? `A plan draft ${e.peer} asked for, in ${e.attempts ?? 1} ${e.attempts === 1 ? "try" : "tries"}`
+    : `Part of ${e.origin} on ${e.peer}`;
+  return el("li", { class: "audit-item" },
+    el("div", { class: "task-top" },
+      el("span", { class: "task-title", text: `${e.peer} · ${draft ? "Plan draft" : `#${e.task_id}`} · ${e.team ? "Team step" : providerLabel(e.provider)}${e.model ? ` · ${e.model}` : ""}` }),
+      el("span", { class: `status ${OUTCOME_CLASS[e.outcome] ?? ""}`, text: OUTCOME_TEXT[e.outcome] ?? e.outcome })),
+    el("div", { class: "task-meta", text: `${stamp(e.ts_ms)} · ${access} · ${duration(e.duration_ms)} · ${e.prompt_chars} chars, sha256 ${e.prompt_sha256.slice(0, 10)}` }),
+    e.usage ? el("div", { class: "task-meta", title: "As its provider reported it", text: `Used ${usageText(e.usage)}` }) : null,
+    e.origin ? el("div", { class: "task-meta", text: origin }) : null,
+    e.approval_note ? auditNote(e) : null,
+    e.error ? el("div", { class: e.outcome === "cancelled" ? "audit-note" : "audit-error", text: e.error }) : null);
 }
 
