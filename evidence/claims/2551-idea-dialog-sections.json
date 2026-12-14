@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-NEW-DIALOG-SECTIONED",
+      "area": "from an idea",
+      "claim": "New from an idea keeps one frame in both its steps (#2551): a header with its title, a one-line intro and where you are (the idea, then the preview); a body that alone scrolls, keeping its scroll to itself, within the window less 32 px wide and 64 px tall; and a footer with its error, Cancel, Back on the preview, and its one primary button. The idea's step is section cards, each named by its heading: The idea, Who does the work, Where it goes, and Reviewers and checks folded, with short fields in the field grid.",
+      "tests": [
+        "ui::an_ideas_stages_and_plans_are_previewed_before_anything_runs"
+      ]
+    }
+  ]
+}

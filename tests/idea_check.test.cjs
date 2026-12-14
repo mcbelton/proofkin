@@ -49,11 +49,13 @@ async function api(p, options = {}) {
 function toast() {}
 
 // office shares app, where it runs test and lint, and docs, which you may only read; laptop
-// shares app too.
+// shares app too, without full access. Both share svc, whose repository keeps plan conventions
+// (squad: devboxes, verify: fmt, clippy, checks: ci).
 const data = { name: "data", access: "read-only" };
+const conventions = { squad: "devboxes", verify: ["fmt", "clippy"], checks: "ci" };
 const peers = [
-  { name: "office", capabilities: ["copilot"], owner: null, new_repo: true, shares: [data, { name: "app", access: "full", pull_requests: true, checks: ["test", "lint"] }, { name: "docs", access: "read-only" }] },
-  { name: "laptop", capabilities: ["copilot"], owner: null, new_repo: false, shares: [data, { name: "app", access: "workspace-write", pull_requests: true }] },
+  { name: "office", capabilities: ["copilot"], owner: null, new_repo: true, shares: [data, { name: "app", access: "full", pull_requests: true, checks: ["test", "lint"] }, { name: "docs", access: "read-only" }, { name: "svc", access: "full", pull_requests: true, checks: ["fmt", "clippy", "test"], conventions }] },
+  { name: "laptop", capabilities: ["copilot"], owner: null, new_repo: false, shares: [data, { name: "app", access: "workspace-write", pull_requests: true, checks: ["test", "lint"] }, { name: "svc", access: "full", pull_requests: true, checks: ["fmt", "clippy", "unit"], conventions }] },
 ];
 const member = (name) => ({ name, online: true });
 const squads = [
@@ -61,8 +63,10 @@ const squads = [
   { name: "devboxes", members: [member("office"), member("laptop")] },
   { name: "qa", members: [member("office")] },
 ];
+// The built-in checks, as GET /api/state lists them and the page keeps them (loadState).
+const builtinChecks = [{ name: "deps" }, { name: "changed" }, { name: "spec:api" }];
 const sandbox = Object.assign(loadApp({}), { document, Node, HTMLElement: Element, console, setTimeout, clearTimeout });
-Object.assign(sandbox, { api, toast, state: { peers, squads } });
+Object.assign(sandbox, { api, toast, state: { peers, squads, builtinChecks } });
 vm.runInContext(read("menu.js"), sandbox, { filename: "menu.js" });
 vm.runInContext(read("idea.js"), sandbox, { filename: "idea.js" });
 vm.runInContext("initIdeas()", sandbox);
@@ -89,6 +93,9 @@ const shown = () => ({
   checks: $("#idea-checks-note").textContent,
 });
 const none = { peer: "", folder: "", repo: "", reviewers: "", checks: "" };
+// Errors and warnings say what they are in words, not only by their color (#2551).
+const error = (text) => `Error: ${text}`;
+const warning = (text) => `Warning: ${text}`;
 async function start() {
   $("#idea-problem").value = "People forget what they want to buy";
   await fire($("#idea-new-form"), "submit");
@@ -119,7 +126,7 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   // A folder you may only read: said as soon as it's picked, before Start.
   await pick("#idea-folder", "docs");
   assert.deepEqual(checks.splice(0).map((c) => c.folder), ["docs"]);
-  assert.deepEqual(shown(), { ...none, folder: readOnly });
+  assert.deepEqual(shown(), { ...none, folder: error(readOnly) });
   assert.deepEqual(requests, [], "nothing but the check was asked");
 
   // Next runs the same check as Start and stops on it: inline, at the field, nothing previewed
@@ -127,7 +134,7 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   await start();
   assert.equal(checks.splice(0).length, 1);
   assert.deepEqual(requests, []);
-  assert.equal($("#idea-new-error").textContent, readOnly);
+  assert.equal($("#idea-new-error").textContent, error(readOnly));
   assert.equal(document.activeElement, $("#idea-folder"));
   assert.equal($("#idea-new-submit").disabled, false);
   assert.equal($("#idea-new-submit").textContent, "Next: preview the stages");
@@ -139,17 +146,17 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   // A squad with no connected member that can do the work.
   problemsFor = (c) => (c.peer === "#devboxes" ? { peer: offline } : {});
   await pick("#idea-peer", "#devboxes");
-  assert.deepEqual(shown(), { ...none, peer: offline });
+  assert.deepEqual(shown(), { ...none, peer: error(offline) });
   await start();
   assert.deepEqual(requests, []);
-  assert.equal($("#idea-new-error").textContent, offline);
+  assert.equal($("#idea-new-error").textContent, error(offline));
   assert.equal(document.activeElement, $("#idea-peer"));
 
   // A reviewers squad that no longer exists: said under Reviewers and checks, opened.
   $("#idea-more").open = false;
   problemsFor = () => ({ reviewers: gone });
   await pick("#idea-peer", "office");
-  assert.deepEqual(shown(), { ...none, reviewers: gone });
+  assert.deepEqual(shown(), { ...none, reviewers: error(gone) });
   assert.equal($("#idea-more").open, true);
   await start();
   assert.deepEqual(requests, []);
@@ -161,7 +168,7 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   assert.deepEqual(shown(), none);
   await where("new");
   assert.deepEqual(checks.at(-1), { peer: "laptop", folder: null, new_repo: "", starter: "static", private: true, owner: null, reviewers: "qa", test: null, lint: null });
-  assert.deepEqual(shown(), { ...none, repo: laptopWhy });
+  assert.deepEqual(shown(), { ...none, repo: error(laptopWhy) });
   // Its name is checked once typed; Start checks without it, as the next step checks it.
   await pick("#idea-repo", "wishlist");
   assert.equal(checks.at(-1).new_repo, "wishlist");
@@ -169,7 +176,7 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   await start();
   assert.deepEqual(checks.map((c) => c.new_repo), [""]);
   assert.deepEqual(requests, [], "no repository is planned or made");
-  assert.equal($("#idea-new-error").textContent, laptopWhy);
+  assert.equal($("#idea-new-error").textContent, error(laptopWhy));
   assert.equal(document.activeElement, $("#idea-repo"));
 
   // An answer that comes after a later one is dropped.
@@ -187,12 +194,17 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   await late;
   assert.deepEqual(shown(), none);
 
-  // Checks the place doesn't offer are said, but don't stop Next or Start: they can be added
-  // first.
+  // Checks: a default the owner didn't choose is never warned about, even where the agent's
+  // check finds a problem with it. A check they named that the folder has, but runs without
+  // the access it needs, is said in the agent's words. Neither stops Next or Start: they can be
+  // fixed first.
   await where("folder");
   problemsFor = (c) => (c.peer === "laptop" && c.folder === "app" ? { checks: noChecks } : {});
   await pick("#idea-peer", "laptop");
-  assert.deepEqual(shown(), { ...none, checks: noChecks });
+  assert.deepEqual(shown(), none);
+  await pick("#idea-test", "test");
+  assert.equal(checks.at(-1).test, "test");
+  assert.deepEqual(shown(), { ...none, checks: warning(noChecks) });
   checks.splice(0);
   await start();
   assert.deepEqual(requests.splice(0).map((r) => r.at), ["POST /api/ideas/preview"]);
@@ -201,7 +213,7 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   problemsFor = () => ({ peer: offline });
   await start();
   assert.deepEqual(requests, []);
-  assert.equal($("#idea-new-error").textContent, offline);
+  assert.equal($("#idea-new-error").textContent, error(offline));
   assert.equal($("#idea-new-fields").hidden, false);
   assert.equal(document.activeElement, $("#idea-peer"));
   problemsFor = (c) => (c.peer === "laptop" && c.folder === "app" ? { checks: noChecks } : {});
@@ -214,7 +226,50 @@ const laptopWhy = "laptop doesn't let you control it, so it doesn't link a new r
   assert.equal(requests[1].body.folder, "app");
   assert.equal($("#idea-new-dialog").open, false);
 
-  console.log("ok: New from an idea says why a choice can't work next to its field as soon as it is made, and Start stops on the same check before asking for anything");
+  // A folder whose repository keeps plan conventions: picking it moves the work to the squad
+  // they name and fills Test and Lint with their verify checks, which aren't warned about even
+  // where the agent's check finds a problem with them. The hint says where they came from and
+  // that tests are left to the pull request's CI.
+  problemsFor = (c) => (c.folder === "svc" ? { checks: "the access a default needs" } : {});
+  await fire($("#idea-new-btn"), "click");
+  assert.equal($("#idea-peer").value, "laptop", "the last peer picked");
+  assert.equal($("#idea-folder").value, "app", "the last folder picked");
+  await pick("#idea-folder", "svc");
+  assert.equal($("#idea-peer").value, "#devboxes");
+  assert.equal($("#idea-folder").value, "svc");
+  assert.deepEqual([$("#idea-test").value, $("#idea-lint").value], ["fmt", "clippy"]);
+  assert.deepEqual(checks.at(-1), { peer: "#devboxes", folder: "svc", new_repo: null, reviewers: "qa", test: "fmt", lint: "clippy" });
+  assert.deepEqual(shown(), none);
+  assert.equal($("#idea-checks-hint").textContent, "The checks the implementation runs: the folder's own, or a built-in one such as changed. Empty: test and lint. These come from the folder's conventions (verify: fmt, clippy). Tests are left to the pull request's CI (checks: ci): the worker doesn't run the checks CI runs.");
+  // The list under them offers the folder's own checks, on every member, then the built-in ones.
+  assert.deepEqual($("#idea-checks-list").querySelectorAll("option").map((o) => [o.getAttribute("value"), o.getAttribute("label")]), [
+    ["fmt", "the folder's check"], ["clippy", "the folder's check"], ["test", "the folder's check"], ["unit", "the folder's check"],
+    ["deps", "built-in check"], ["changed", "built-in check"], ["spec:api", "built-in check"],
+  ]);
+  // A check the owner names that the folder doesn't have is warned about, naming what to pick
+  // instead; a built-in one isn't.
+  await pick("#idea-test", "e2e");
+  assert.deepEqual(shown(), { ...none, checks: warning("Folder 'svc' has no check e2e: pick one of its checks instead (fmt, clippy, test, unit), or a built-in one such as changed.") });
+  await pick("#idea-test", "changed");
+  assert.deepEqual(shown(), none);
+  // A folder without conventions takes back the defaults the owner didn't change, and keeps the
+  // one they typed.
+  await pick("#idea-folder", "app");
+  assert.deepEqual([$("#idea-test").value, $("#idea-lint").value], ["changed", ""]);
+  assert.equal($("#idea-checks-hint").textContent, "The checks the implementation runs: the folder's own, or a built-in one such as changed. Empty: test and lint.");
+  // A peer picked by hand stays as it is when a folder with conventions is picked.
+  await pick("#idea-peer", "office");
+  await pick("#idea-folder", "svc");
+  assert.equal($("#idea-peer").value, "office");
+  assert.deepEqual([$("#idea-test").value, $("#idea-lint").value], ["changed", "clippy"]);
+  // A folder with no checks of its own says how to add one.
+  sandbox.state.peers[0].shares.push({ name: "bare", access: "full", pull_requests: true });
+  await pick("#idea-peer", "office");
+  await pick("#idea-folder", "bare");
+  await pick("#idea-lint", "style");
+  assert.deepEqual(shown(), { ...none, checks: warning("Folder 'bare' has no checks of its own, so no check style: pick a built-in one such as changed instead, or ask its owner to add it with share add --check NAME=COMMAND.") });
+
+  console.log("ok: New from an idea says why a choice can't work next to its field as soon as it is made, and Start stops on the same check before asking for anything; it takes its squad and checks from the folder's conventions and warns only about checks the owner named, saying what to pick instead");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

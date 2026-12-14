@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-NEW-DIALOG-ACCESSIBLE",
+      "area": "from an idea",
+      "claim": "New from an idea meets WCAG 2.2 AA (#2551): it is named by its heading and opens on its first field; Next with a problem moves the focus to the first field in the dialog's order that has one, marked aria-invalid and described by the error that says why; its scrolling body keeps a focused field clear of the footer; errors and warnings start with Error: or Warning: in words, and the warning and error colors read at 4.5:1 or more on the dialog in the light and dark themes; and Escape, the browser's close request or a click on the backdrop ask before closing it while it holds typed text, attachments or an edited plan, keeping the dialog and the text on Cancel.",
+      "tests": [
+        "ui::the_idea_dialog_is_accessible_and_asks_before_closing_with_typed_text"
+      ]
+    }
+  ]
+}

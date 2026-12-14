@@ -34673,8 +34673,10 @@ fn an_ideas_new_repository_can_go_to_a_connected_worker_that_links_it() {
 /// squads with such a member, marking paused and offline ones and never picking one of them by
 /// default; it leaves out Microsoft 365 workers (m365-reader, ux-m365), peers that run no tasks
 /// or share nothing they may edit, and squads of only those. Reviewers come only from the
-/// existing squads that can review (qa only when it exists), and with none, the field says how
-/// to make one and Start refuses inline (tests/idea_peers.test.cjs, run in node).
+/// existing squads that can review (qa only when it exists), each labeled by how many members
+/// it has and how many are connected, with their names in its title and the hint; with none,
+/// the field says how to make one and Start refuses inline. The last peer, folder and reviewers
+/// picked are kept by the browser for each profile (tests/idea_peers.test.cjs, run in node).
 #[test]
 fn an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_peers.test.cjs");
@@ -34691,10 +34693,12 @@ fn an_ideas_peers_and_reviewers_are_ones_that_can_do_the_work() {
 /// #1688: New from an idea says why a choice can't work next to its field as soon as it is
 /// made, in the agent's words (`POST /api/ideas/check`): a folder you may only read, a squad
 /// with no connected member that can do the work, a reviewers squad that no longer exists, a
-/// worker that can't have the new repository, and checks the place doesn't offer. Start runs
+/// worker that can't have the new repository, and checks the owner named that the folder
+/// doesn't have, naming those to pick instead (defaults are never warned about). Start runs
 /// the same check and stops on what blocks before asking for anything; checks don't block. A
-/// check's answer that comes after a later one is dropped (tests/idea_check.test.cjs, run in
-/// node).
+/// folder's plan conventions pick its squad and fill Test and Lint with their verify checks,
+/// offered with the folder's own and the built-in checks. A check's answer that comes after a
+/// later one is dropped (tests/idea_check.test.cjs, run in node).
 #[test]
 fn an_ideas_impossible_choice_is_flagged_before_start() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_check.test.cjs");
@@ -34713,11 +34717,31 @@ fn an_ideas_impossible_choice_is_flagged_before_start() {
 /// long it takes where recent runs show it (`POST /api/ideas/preview` only: no flow, run or
 /// repository is asked for). The first stage's plan is edited there and checked like any other
 /// plan; Start stops on its errors, sends it as edited, and Back keeps the edit while the
-/// choices give the same plan (tests/idea_preview.test.cjs, run in node).
+/// choices give the same plan. Both steps keep the header, the section cards in a body that
+/// alone scrolls, and the footer (#2551) (tests/idea_preview.test.cjs, run in node).
 #[test]
 fn an_ideas_stages_and_plans_are_previewed_before_anything_runs() {
     let cases =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_preview.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the From an idea tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #2551: New from an idea meets WCAG 2.2 AA. It is named by its heading and opens on its first
+/// field; Next with a problem focuses the first field that has one, marked invalid and described by
+/// the error; its body keeps a focused field clear of the footer; errors and warnings say what
+/// they are in words, in colors that read at 4.5:1 in both themes; and Escape, the browser's close
+/// request or a backdrop click ask before the dialog goes with what was typed
+/// (tests/idea_a11y.test.cjs, run in node).
+#[test]
+fn the_idea_dialog_is_accessible_and_asks_before_closing_with_typed_text() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/idea_a11y.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()
@@ -35418,10 +35442,17 @@ async fn a_linked_folders_state_says_whether_its_repository_keeps_plan_conventio
         folder(&page, "app").await["plan_conventions"],
         json!({ "kept": true })
     );
+    // The conventions it keeps give the folder's defaults (#2551).
+    assert_eq!(
+        folder(&page, "app").await["conventions"],
+        json!({ "squad": null, "verify": ["test", "lint"], "checks": null })
+    );
+    assert!(folder(&page, "notes").await.get("conventions").is_none());
 
     std::fs::write(&file, "---\ncolour: blue\n---\n").unwrap();
     let left_out = folder(&page, "app").await["plan_conventions"].clone();
     assert_eq!(left_out["kept"], false, "{left_out}");
+    assert!(folder(&page, "app").await.get("conventions").is_none());
     assert!(
         left_out["error"]
             .as_str()

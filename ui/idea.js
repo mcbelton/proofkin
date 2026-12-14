@@ -14,8 +14,17 @@ const ideaState = {
   /// What the owner typed in a stage's note boxes, kept across redraws.
   notes: new Map(),
   creating: false,
-  /// The peer or squad, and the reviewers, the owner picked in New from an idea, by field.
-  picked: new Map(),
+  /// The field New from an idea's error is about: marked invalid, described by it.
+  flagged: null,
+  /// The owner's last picks in New from an idea, by key, while the browser refuses its storage
+  /// (see ideaLastPick).
+  unsaved: new Map(),
+  /// Whether the owner picked the peer or squad by hand since opening New from an idea: the
+  /// folder's conventions then don't move it to their squad.
+  peerByHand: false,
+  /// What New from an idea filled in Test and Lint for the folder: a value other than these is
+  /// one the owner named.
+  checkDefaults: { test: "", lint: "" },
   /// The last check of New from an idea's choices: only its answer is shown.
   checkSeq: 0,
   /// The preview Next built: the first stage's plan as its playbook gives it (`original`) and
@@ -105,6 +114,61 @@ function ideaNode(f) {
 
 const IDEA_SQUAD_HOW = "make one with New squad under Settings › Peers and allowlist, or run proofkin squad create NAME --member PEER, with a peer that runs coding tasks and shares a folder you may edit.";
 
+/** Puts `text` in `node` after what it is in words ("Warning: ", "Error: "), so its color never
+ * says it alone; empty `text` empties it. */
+function ideaWord(node, kind, text) {
+  node.replaceChildren(...(text ? [el("strong", { text: `${kind}: ` }), ...wholeWords(text)] : []));
+}
+
+/** Says `text` in the dialog's error and marks `field`, the one it is about, invalid, its
+ * aria-describedby naming the error, so a screen reader says why as the field gets the focus
+ * (`own`: the field's own error, which it names already, says the same). The field marked
+ * before is unmarked; empty `text` only clears. */
+function ideaSay(text, field = null, own = false) {
+  ideaWord($("#idea-new-error"), "Error", text);
+  const before = ideaState.flagged;
+  if (before) {
+    // A field whose own error still says why stays invalid.
+    if (!$(`#${before.id}-error`)?.textContent) before.removeAttribute("aria-invalid");
+    ideaDescribedBy(before, false);
+  }
+  ideaState.flagged = text && field ? field : null;
+  if (!ideaState.flagged) return;
+  field.setAttribute("aria-invalid", "true");
+  if (!own) ideaDescribedBy(field, true);
+}
+
+/** Adds the dialog's error to `field`'s aria-describedby (`on`), or takes it off. */
+function ideaDescribedBy(field, on) {
+  const ids = (field.getAttribute("aria-describedby") ?? "").split(" ").filter((id) => id && id !== "idea-new-error");
+  if (on) ids.push("idea-new-error");
+  if (ids.length) field.setAttribute("aria-describedby", ids.join(" "));
+  else field.removeAttribute("aria-describedby");
+}
+
+/** Whether the dialog holds what the owner typed or attached: a field's text, images or
+ * documents with the problem, or the first stage's plan as they edited it. */
+function ideaTyped() {
+  const fields = ["#idea-problem", "#idea-users", "#idea-constraints", "#idea-repo", "#idea-repo-owner"];
+  if (fields.some((id) => $(id).value.trim()) || ideaNamedChecks().length) return true;
+  const images = ideaImages();
+  if (images && (images.count() || images.attachments())) return true;
+  const p = ideaState.preview;
+  return Boolean(p) && $("#idea-preview-plan").value !== p.original;
+}
+
+/** Escape, the browser's own close request or a click on the backdrop (guardDialog): whether to
+ * close. With something typed it asks first, so it never goes out of sight without a word. */
+function ideaAskClose() {
+  if (!ideaTyped()) return true;
+  return confirmDialog({
+    title: "Close New from an idea?",
+    body: "What you typed stays in it while this tab is open, and shows again when you open New from an idea. Reloading or closing the tab loses it. Nothing has started.",
+    confirm: "Close",
+    focusFallback: () => $("#idea-new-submit"),
+  });
+}
+
 /** The folders of a peer's that its model may edit, besides its data folder. */
 function ideaEditable(peer) {
   return (peer.shares ?? []).filter((s) => s.name !== "data" && s.access !== "read-only");
@@ -163,18 +227,58 @@ function ideaChoice(value) {
 
 /** An option of a choice, its name marked when it takes no work now. */
 function ideaOption(c, label = c.name) {
-  return el("option", { value: c.value, text: c.away ? `${label} (${c.away})` : label });
+  return el("option", { value: c.value, title: c.title ?? null, text: c.away ? `${label} (${c.away})` : label });
 }
 
-/** Fills `select` with `groups` ([label, choices]), keeping the owner's pick unless it is away
- * now, else picking `preferred` or the first that isn't. It never picks one that is away: with
- * none to pick, `none` says so in an empty first option. */
+/** Where the browser keeps New from an idea's last picks: null when it refuses. */
+function ideaStorage() {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The key of the owner's last pick of `field` ("peer", "folder", "reviewers"), for the page's
+ * profile: each profile keeps its own. */
+function ideaPickKey(field) {
+  const profile = document.querySelector('meta[name="proofkin-profile"]')?.getAttribute("content") ?? "";
+  return `proofkin-idea-pick:${profile}:${field}`;
+}
+
+/** The owner's last pick of `field` in New from an idea, kept by the browser for the profile
+ * (for the page's life when it refuses its storage); null when none. */
+function ideaLastPick(field) {
+  const key = ideaPickKey(field);
+  const storage = ideaStorage();
+  if (storage) {
+    try {
+      return storage.getItem(key) || null;
+    } catch {
+      // Refused now: what this page kept, below.
+    }
+  }
+  return ideaState.unsaved.get(key) ?? null;
+}
+
+/** Keeps `value` as the owner's last pick of `field` (see ideaLastPick). */
+function ideaRememberPick(field, value) {
+  const key = ideaPickKey(field);
+  ideaState.unsaved.set(key, value);
+  try {
+    ideaStorage()?.setItem(key, value);
+  } catch {
+    // Refused: the page keeps it while it is open.
+  }
+}
+
+/** Fills `select` with `groups` ([label, choices]), picking the first of `preferred` that isn't
+ * away now, else the first that isn't. It never picks one that is away: with none to pick,
+ * `none` says so in an empty first option. */
 function ideaFillSelect(select, groups, none, preferred = []) {
-  const before = ideaState.picked.get(select.id);
   const all = groups.flatMap(([, choices]) => choices);
   const ready = all.filter((c) => !c.away);
-  const pick = ready.find((c) => c.value === before)
-    ?? preferred.map((value) => ready.find((c) => c.value === value)).find(Boolean)
+  const pick = preferred.map((value) => ready.find((c) => c.value === value)).find(Boolean)
     ?? ready[0];
   select.replaceChildren(
     ...(pick ? [] : [el("option", { value: "", text: none })]),
@@ -184,37 +288,59 @@ function ideaFillSelect(select, groups, none, preferred = []) {
   return all;
 }
 
+/** Peer or squad: the owner's last pick, then the folder's conventions' squad (see
+ * ideaFollowConventions). */
 function ideaFillPeers() {
   const { peers, squads } = ideaChoices();
   const all = ideaFillSelect($("#idea-peer"), [["Peers", peers], ["Squads", squads]],
-    peers.length || squads.length ? "Pick a peer or squad" : "No peer or squad can do the work");
-  $("#idea-peer-note").textContent = !all.length
+    peers.length || squads.length ? "Pick a peer or squad" : "No peer or squad can do the work",
+    [ideaLastPick("peer")]);
+  ideaWord($("#idea-peer-note"), "Warning", !all.length
     ? "None of your connected peers can do the work: connect a peer that runs Copilot, Claude or Codex and shares a folder you may edit, or make a squad with one. Microsoft 365 workers don't run coding steps."
     : all.every((c) => c.away)
       ? "Every peer and squad that can do the work is paused or offline: pick one, and the work waits for it."
-      : "";
+      : "");
   ideaFillReviewers();
   ideaFillFolders();
 }
 
-/** The reviewers: the squads with a member that can do the work, `qa` first when it can. */
+const IDEA_REVIEWERS_HINT = "The squad whose member reviews the implementation: one of yours with a connected member that can do the work.";
+
+/** The reviewers: the squads with a member that can do the work, the owner's last pick first,
+ * then `qa` when it can. Each says how many members it has and how many are connected; their
+ * names are in its title and, for the one picked, in the field's hint. */
 function ideaFillReviewers() {
-  const squads = ideaChoices().squads.map((c) => ({
-    ...c,
-    value: c.squad.name,
-    label: c.squad.built_in
-      ? `${c.name} (every peer on your allowlist)`
-      : `${c.name} (${c.squad.members.map((m) => m.name).join(", ")})`,
-  }));
+  const squads = ideaChoices().squads.map((c) => {
+    const members = c.squad.members;
+    const connected = members.filter((m) => m.online).length;
+    return {
+      ...c,
+      value: c.squad.name,
+      label: c.squad.built_in
+        ? `${c.name} (every peer on your allowlist)`
+        : `${c.name} (${nOf(members.length, "member")}, ${connected} connected)`,
+      title: members.map((m) => m.name).join(", "),
+    };
+  });
   const all = ideaFillSelect($("#idea-reviewers"), [["Squads", squads]],
     squads.length ? "Pick a squad" : "No squad can review",
-    ["qa", ...squads.filter((c) => !c.squad.built_in).map((c) => c.value)]);
-  $("#idea-reviewers-note").textContent = all.length ? "" : `No squad of yours has a connected member that can review the work: ${IDEA_SQUAD_HOW}`;
+    [ideaLastPick("reviewers"), "qa", ...squads.filter((c) => !c.squad.built_in).map((c) => c.value)]);
+  ideaWord($("#idea-reviewers-note"), "Warning", all.length ? "" : `No squad of yours has a connected member that can review the work: ${IDEA_SQUAD_HOW}`);
+  ideaReviewersHint();
+}
+
+/** The reviewers' hint, naming the members of the squad picked. */
+function ideaReviewersHint() {
+  const picked = (state.squads ?? []).find((q) => q.name === $("#idea-reviewers").value);
+  const members = picked && !picked.built_in && picked.members.length
+    ? ` Members of #${picked.name}: ${picked.members.map((m) => m.name).join(", ")}.`
+    : "";
+  $("#idea-reviewers-hint").textContent = `${IDEA_REVIEWERS_HINT}${members}`;
 }
 
 function ideaFillFolders() {
   const select = $("#idea-folder");
-  const before = select.value;
+  const before = select.value || ideaLastPick("folder");
   const choice = ideaChoice($("#idea-peer").value);
   // A squad's: the folders its members share, taking pull request steps when each one's does.
   const byName = new Map();
@@ -231,13 +357,116 @@ function ideaFillFolders() {
   })));
   if (folders.some((s) => s.name === before)) select.value = before;
   const share = folders.find((s) => s.name === select.value);
-  $("#idea-folder-note").textContent = !choice
+  ideaWord($("#idea-folder-note"), "Warning", !choice
     ? ""
     : !folders.length
       ? "This peer shares no folder with you besides its data folder: pick another peer, or make a new repository."
       : share && !share.pull_requests
         ? "This folder doesn't take pull request steps: each stage's work stays on its plan's branches."
-        : "";
+        : "");
+  ideaFillChecks();
+}
+
+/** The picked folder as each member of the picked peer or squad shares it: none for a new
+ * repository. */
+function ideaFolderShares() {
+  if (ideaWhere() === "new") return [];
+  const folder = $("#idea-folder").value;
+  if (!folder) return [];
+  return (ideaChoice($("#idea-peer").value)?.members ?? [])
+    .map((p) => (p.shares ?? []).find((s) => s.name === folder))
+    .filter(Boolean);
+}
+
+/** The plan conventions of the picked folder's repository ({squad, verify, checks}), null when
+ * it keeps none. */
+function ideaConventions() {
+  return ideaFolderShares().find((s) => s.conventions)?.conventions ?? null;
+}
+
+/** The picked folder's own checks: those any member that shares it runs. */
+function ideaFolderChecks() {
+  return [...new Set(ideaFolderShares().flatMap((s) => s.checks ?? []))];
+}
+
+/** The built-in checks, which Test and Lint take in any folder (changed among them). */
+function ideaBuiltInChecks() {
+  return (state.builtinChecks ?? []).map((c) => c.name);
+}
+
+/** Moves the work to the squad the picked folder's conventions name (`squad:`), unless the
+ * owner picked the peer or squad by hand since opening, or that squad can't take the work in
+ * the folder now. */
+function ideaFollowConventions() {
+  const squad = ideaConventions()?.squad?.replace(/^#/, "");
+  if (!squad || ideaState.peerByHand) return;
+  const value = `#${squad}`;
+  const folder = $("#idea-folder").value;
+  const choice = ideaChoice(value);
+  if (!choice || choice.away || $("#idea-peer").value === value) return;
+  if (!choice.members.some((p) => ideaEditable(p).some((s) => s.name === folder))) return;
+  $("#idea-peer").value = value;
+  ideaFillFolders();
+}
+
+const IDEA_CHECK_FIELDS = ["test", "lint"];
+
+/** Test and Lint: the picked folder's conventions' `verify:` checks (the first in Test, the
+ * second in Lint), else empty (test and lint), each field the owner changed kept as it is. The
+ * list under them offers the folder's own checks, then the built-in ones; the hint says where
+ * the defaults came from, and that tests are left to CI when the conventions say `checks: ci`. */
+function ideaFillChecks() {
+  const conventions = ideaConventions();
+  const verify = conventions?.verify ?? [];
+  const next = { test: verify[0] ?? "", lint: verify[1] ?? "" };
+  for (const key of IDEA_CHECK_FIELDS) {
+    const input = $(`#idea-${key}`);
+    if (input.value.trim() === ideaState.checkDefaults[key]) input.value = next[key];
+  }
+  ideaState.checkDefaults = next;
+  const own = ideaFolderChecks();
+  const builtIn = ideaBuiltInChecks().filter((name) => !own.includes(name));
+  $("#idea-checks-list").replaceChildren(
+    ...own.map((name) => el("option", { value: name, label: "the folder's check" })),
+    ...builtIn.map((name) => el("option", { value: name, label: "built-in check" })));
+  const from = verify.length ? ` These come from the folder's conventions (verify: ${verify.join(", ")}).` : "";
+  const ci = conventions?.checks === "ci"
+    ? " Tests are left to the pull request's CI (checks: ci): the worker doesn't run the checks CI runs."
+    : "";
+  $("#idea-checks-hint").textContent = `The checks the implementation runs: the folder's own, or a built-in one such as changed. Empty: test and lint.${from}${ci}`;
+}
+
+/** The checks the owner named in Test and Lint: those they typed, not the defaults filled in. */
+function ideaNamedChecks() {
+  const named = [];
+  for (const key of IDEA_CHECK_FIELDS) {
+    const value = $(`#idea-${key}`).value.trim();
+    if (value && value !== ideaState.checkDefaults[key] && !named.includes(value)) named.push(value);
+  }
+  return named;
+}
+
+/** The warning under the checks: only when a check the owner named is missing, naming the
+ * checks to pick instead. A default they didn't choose is never warned about. With every check
+ * there, it is the agent's word on the access they need; for a new repository, on its starter. */
+function ideaChecksWarning(problems) {
+  const builtIn = new Set(ideaBuiltInChecks());
+  const named = ideaNamedChecks().filter((c) => !builtIn.has(c));
+  if (!named.length) return "";
+  if (ideaWhere() === "new") return problems.checks ?? "";
+  const folder = $("#idea-folder").value;
+  if (!folder) return "";
+  const own = ideaFolderChecks();
+  const missing = named.filter((c) => !own.includes(c));
+  const changed = builtIn.has("changed") ? " such as changed" : "";
+  if (!missing.length) {
+    const runs = IDEA_CHECK_FIELDS.map((key) => $(`#idea-${key}`).value.trim() || key);
+    return runs.every((c) => builtIn.has(c) || own.includes(c)) ? problems.checks ?? "" : "";
+  }
+  const which = missing.join(" or ");
+  return own.length
+    ? `Folder '${folder}' has no check ${which}: pick one of its checks instead (${own.join(", ")}), or a built-in one${changed}.`
+    : `Folder '${folder}' has no checks of its own, so no check ${which}: pick a built-in one${changed} instead, or ask its owner to add ${missing.length === 1 ? "it" : "them"} with share add --check NAME=COMMAND.`;
 }
 
 function ideaWhere() {
@@ -250,6 +479,7 @@ function ideaSyncWhere() {
   for (const id of ["#idea-repo-field", "#idea-repo-starter-field", "#idea-repo-visibility-field", "#idea-repo-owner-field"]) {
     $(id).hidden = !fresh;
   }
+  ideaFillChecks();
 }
 
 /** The fields the agent's check flags a choice of, in the order Start goes to them. */
@@ -271,10 +501,15 @@ function ideaPicked(named = true) {
   };
 }
 
-/** Says next to each field why its choice can't work, in the agent's words. */
+/** Says next to each field why its choice can't work, in the agent's words, marking it invalid
+ * while it can't (the field the dialog's error is about stays marked). */
 function ideaShowProblems(problems) {
-  for (const [key, id] of IDEA_PROBLEM_FIELDS) $(`${id}-error`).textContent = problems[key] ?? "";
-  $("#idea-checks-note").textContent = problems.checks ?? "";
+  for (const [key, id] of IDEA_PROBLEM_FIELDS) {
+    ideaWord($(`${id}-error`), "Error", problems[key] ?? "");
+    if (problems[key]) $(id).setAttribute("aria-invalid", "true");
+    else if ($(id) !== ideaState.flagged) $(id).removeAttribute("aria-invalid");
+  }
+  ideaWord($("#idea-checks-note"), "Warning", ideaChecksWarning(problems));
   if (problems.reviewers) $("#idea-more").open = true;
 }
 
@@ -293,7 +528,7 @@ async function ideaCheck(named = true) {
     if (seq === ideaState.checkSeq) ideaShowProblems(problems);
     return problems;
   } catch (err) {
-    if (seq === ideaState.checkSeq && !authLost) $("#idea-new-error").textContent = err.message;
+    if (seq === ideaState.checkSeq && !authLost) ideaSay(err.message);
     return null;
   }
 }
@@ -311,9 +546,11 @@ function ideaNewRepo(name) {
 }
 
 function openIdeaNew() {
-  $("#idea-new-error").textContent = "";
+  ideaSay("");
+  ideaState.peerByHand = false;
   ideaFillPeers();
   ideaSyncWhere();
+  ideaFollowConventions();
   ideaImages();
   ideaShowPane(false);
   $("#idea-new-dialog").showModal();
@@ -340,12 +577,19 @@ function ideaImages() {
 
 const IDEA_NEXT = "Next: preview the stages";
 
-/** Shows the dialog's fields, or (`preview`) the preview of what Start runs, with Back. */
+/** Shows the dialog's fields, or (`preview`) the preview of what Start runs, with Back. The
+ * header says where you are, and the body starts at its top when the pane changes. */
 function ideaShowPane(preview) {
+  const changed = $("#idea-preview").hidden === preview;
   $("#idea-new-fields").hidden = preview;
   $("#idea-preview").hidden = !preview;
   $("#idea-new-back").hidden = !preview;
   $("#idea-new-submit").textContent = preview ? "Start" : IDEA_NEXT;
+  for (const [id, current] of [["#idea-new-step-idea", !preview], ["#idea-new-step-preview", preview]]) {
+    if (current) $(id).setAttribute("aria-current", "step");
+    else $(id).removeAttribute("aria-current");
+  }
+  if (changed) $("#idea-new-body").scrollTop = 0;
 }
 
 function ideaPreviewing() {
@@ -358,12 +602,12 @@ function submitIdeaNew(e) {
   return ideaPreviewing() ? ideaStart() : ideaNext();
 }
 
-/** Says what is missing before Next or Start can go on, at its field: false when something is. */
+/** Says what is missing before Next or Start can go on, at the first field in the dialog's order
+ * that needs something: false when one does. */
 function ideaReady() {
-  const error = $("#idea-new-error");
   const stop = (text, field) => {
     ideaShowPane(false);
-    error.textContent = text;
+    ideaSay(text, $(field));
     $(field).focus();
     return false;
   };
@@ -373,15 +617,15 @@ function ideaReady() {
       ? "Pick the peer or squad that does the work."
       : "No peer or squad can do the work: connect a peer that runs coding tasks, or make a squad with one.", "#idea-peer");
   }
+  const fresh = ideaWhere() === "new";
+  if (!fresh && !$("#idea-folder").value) return stop("Pick a folder the peer shares, or make a new repository.", "#idea-folder");
+  if (fresh && !$("#idea-repo").value.trim()) return stop("Name the new repository.", "#idea-repo");
   if (!$("#idea-reviewers").value) {
     $("#idea-more").open = true;
     return stop($("#idea-reviewers").querySelector("optgroup")
       ? "Pick the squad that reviews the implementation, under Reviewers and checks."
       : `No squad can review the implementation: ${IDEA_SQUAD_HOW}`, "#idea-reviewers");
   }
-  const fresh = ideaWhere() === "new";
-  if (!fresh && !$("#idea-folder").value) return stop("Pick a folder the peer shares, or make a new repository.", "#idea-folder");
-  if (fresh && !$("#idea-repo").value.trim()) return stop("Name the new repository.", "#idea-repo");
   return true;
 }
 
@@ -392,7 +636,7 @@ function ideaBlocked(problems) {
   if (!blocked) return false;
   const [key, id] = blocked;
   ideaShowPane(false);
-  $("#idea-new-error").textContent = problems[key];
+  ideaSay(problems[key], $(id), true);
   if (key === "reviewers") $("#idea-more").open = true;
   $(id).focus();
   return true;
@@ -434,7 +678,7 @@ async function ideaBusy(work) {
       ideaShowPane(false);
       images.point();
     } else {
-      $("#idea-new-error").textContent = err.message;
+      ideaSay(err.message);
     }
   } finally {
     ideaState.creating = false;
@@ -454,7 +698,7 @@ function ideaAskPreview(plan) {
  * and steps. It starts nothing. An edit of the first stage's plan made before going Back stays
  * while the choices still give the same plan. */
 async function ideaNext() {
-  $("#idea-new-error").textContent = "";
+  ideaSay("");
   if (!ideaReady()) return;
   await ideaBusy(async (submit) => {
     submit.textContent = "Checking…";
@@ -468,9 +712,9 @@ async function ideaNext() {
     const keep = edit?.original === original;
     ideaState.preview = { original, text: original, checked: original, ok: answer.check?.ok !== false };
     $("#idea-preview-plan").value = keep ? edit.text : original;
-    $("#idea-preview-plan-note").textContent = edit && !keep
+    ideaWord($("#idea-preview-plan-note"), "Warning", edit && !keep
       ? "Your choices changed, so the first stage's plan was built again from its playbook, without your edit."
-      : "";
+      : "");
     ideaRenderPreview(answer);
     ideaShowPane(true);
     $("#idea-preview-h").focus();
@@ -518,13 +762,14 @@ function ideaRenderPreview({ preview, check }) {
     ? "Each stage's work lands by a pull request."
     : "The folder doesn't take pull request steps: each stage's work stays on its plans' branches.";
   const made = fresh ? " Start makes the repository first, once you confirm it." : "";
-  $("#idea-preview-intro").textContent = `Work in ${place} on ${preview.target}, reviewed by #${preview.reviewers}. ${lands} Nothing has started: no run, repository or issue is made until Start.${made}`;
+  $("#idea-preview-intro").replaceChildren(...wholeWords(`Work in ${place} on ${preview.target}, reviewed by #${preview.reviewers}. ${lands} Nothing has started: no run, repository or issue is made until Start.${made}`));
   $("#idea-preview-stages").replaceChildren(...preview.stages.map(ideaPreviewStage));
   ideaShowPlanCheck(check ?? { problems: [] });
 }
 
 /** A stage of the preview: what it does, its model runs and about how long it takes, and its
- * plans with their steps. */
+ * plans with their steps. Names with a hyphen (tech-review, builder-one) stay whole on their
+ * lines (wholeWords). */
 function ideaPreviewStage(s, at) {
   const head = `idea-preview-stage-${at}`;
   const tries = s.most_model_runs > s.model_runs ? `, up to ${s.most_model_runs} if checks fail and steps try again` : "";
@@ -532,11 +777,11 @@ function ideaPreviewStage(s, at) {
     ? `about ${ideaAbout(s.took.secs)}, going by ${nOf(s.took.runs, "recent run")}`
     : "no recent runs show how long it takes";
   return el("li", { class: "idea-stage", "aria-labelledby": `${head}-h` },
-    el("h4", { id: `${head}-h`, text: `${at + 1}. ${s.title}` }),
-    el("p", { class: "task-meta", text: s.about }),
-    el("p", { class: "small", id: `${head}-runs`, text: `${nOf(s.model_runs, "model run")}${tries} · ${took}` }),
+    el("h4", { id: `${head}-h` }, ...wholeWords(`${at + 1}. ${s.title}`)),
+    el("p", { class: "task-meta" }, ...wholeWords(s.about)),
+    el("p", { class: "small", id: `${head}-runs` }, ...wholeWords(`${nOf(s.model_runs, "model run")}${tries} · ${took}`)),
     ...s.plans.map((p) => el("div", { class: "idea-preview-plan" },
-      el("p", { class: "small", text: `Plan ${p.playbook}${p.edited ? ", as you edited it" : ""}: ${nOf(p.steps.length, "step")}` }),
+      el("p", { class: "small" }, ...wholeWords(`Plan ${p.playbook}${p.edited ? ", as you edited it" : ""}: ${nOf(p.steps.length, "step")}`)),
       el("ul", { class: "idea-preview-steps", "aria-label": `Steps of plan ${p.playbook}` }, ...p.steps.map(ideaPreviewStep)))));
 }
 
@@ -546,7 +791,7 @@ function ideaPreviewStep(s) {
   if (s.checks?.length) parts.push(`checks ${s.checks.join(", ")}`);
   if (s.attempts > 1) parts.push(`up to ${s.attempts} tries`);
   if (s.after?.length) parts.push(`after ${s.after.join(", ")}`);
-  return el("li", {}, el("span", { class: "mono", text: s.id }), `: ${parts.join(" · ")}`);
+  return el("li", {}, el("span", { class: "mono whole-word", text: s.id }), ...wholeWords(`: ${parts.join(" · ")}`));
 }
 
 /** The check of the first stage's plan, as the plan editor shows a plan's. */
@@ -567,7 +812,7 @@ function ideaShowPlanCheck(check) {
         ? el("p", { class: check.ok ? "warn" : "bad", text: check.ok ? "Ready to run, with warnings:" : "Can't run yet:" })
         : el("p", { class: "ok", text: "✓ Its check found no problems." }),
       el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
-        el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message)),
+        el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), ...wholeWords(p.message))),
       ...notes.map(planCheckInfo)),
       ...estimate);
   }
@@ -576,7 +821,7 @@ function ideaShowPlanCheck(check) {
 /** Start: the choices checked again, the first stage's plan as edited checked like any other
  * plan, the new repository confirmed, then the flow. */
 async function ideaStart() {
-  $("#idea-new-error").textContent = "";
+  ideaSay("");
   if (!ideaReady()) return;
   const sent = ideaImages()?.payload() ?? [];
   const attachments = ideaImages()?.attachments() ?? null;
@@ -594,7 +839,7 @@ async function ideaStart() {
       if (p.checked !== plan) await ideaCheckPlan();
       if (!p.ok) {
         ideaShowPane(true);
-        $("#idea-new-error").textContent = "The first stage's plan can't run as it is: its check, under it, says why.";
+        ideaSay("The first stage's plan can't run as it is: its check, under it, says why.", $("#idea-preview-plan"));
         $("#idea-preview-plan").focus();
         return;
       }
@@ -633,6 +878,7 @@ async function ideaStart() {
       }),
     });
     $("#idea-new-form").reset();
+    ideaState.checkDefaults = { test: "", lint: "" };
     images?.sent();
     ideaState.preview = null;
     ideaShowPane(false);
@@ -904,11 +1150,13 @@ function ideaFlowGraph(f) {
 
 function initIdeas() {
   $("#idea-new-btn").addEventListener("click", openIdeaNew);
+  // Escape and the backdrop ask first while something typed would go out of sight (guardDialog).
+  $("#idea-new-dialog").askToClose = ideaAskClose;
   $("#idea-new-cancel").addEventListener("click", () => $("#idea-new-dialog").close());
   $("#idea-new-dialog").addEventListener("close", () => $("#idea-new-btn").focus());
   $("#idea-new-form").addEventListener("submit", submitIdeaNew);
   $("#idea-new-back").addEventListener("click", () => {
-    $("#idea-new-error").textContent = "";
+    ideaSay("");
     ideaShowPane(false);
     $("#idea-new-submit").focus();
   });
@@ -918,15 +1166,20 @@ function initIdeas() {
     ideaState.planTimer = setTimeout(() => ideaCheckPlan(), 900);
   });
   $("#idea-preview-plan").addEventListener("change", () => ideaCheckPlan());
-  $("#idea-peer").addEventListener("change", () => {
+  $("#idea-peer").addEventListener("change", (e) => {
+    ideaState.peerByHand = true;
+    ideaRememberPick("peer", e.currentTarget.value);
     ideaFillFolders();
     return ideaCheck();
   });
-  for (const id of ["#idea-peer", "#idea-reviewers"]) {
-    $(id).addEventListener("change", (e) => ideaState.picked.set(e.currentTarget.id, e.currentTarget.value));
-  }
-  $("#idea-folder").addEventListener("change", () => {
+  $("#idea-reviewers").addEventListener("change", (e) => {
+    ideaRememberPick("reviewers", e.currentTarget.value);
+    ideaReviewersHint();
+  });
+  $("#idea-folder").addEventListener("change", (e) => {
+    ideaRememberPick("folder", e.currentTarget.value);
     ideaFillFolders();
+    ideaFollowConventions();
     return ideaCheck();
   });
   for (const radio of document.querySelectorAll('input[name="idea-where"]')) {

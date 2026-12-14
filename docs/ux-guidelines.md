@@ -16,7 +16,9 @@ its definition of done.
    the most restrictive minimum access for MCP servers). Destructive actions ask
    first, in the page, naming what is lost and what stays.
 4. **Never lose work.** Typed input survives mode switches, dialog backdrop
-   clicks and failed requests. Errors leave the form filled in.
+   clicks and failed requests. Errors leave the form filled in. A long form whose
+   script sets `dialog.askToClose` (New from an idea's) has `guardDialog` ask before
+   Escape, the browser's close request or a backdrop click closes it with input in it.
 5. **Secrets stay hidden.** Keys and tokens are typed into password fields, are
    never sent back to the page and show as `***` in listings.
 6. **Same thing, same look.** A status, an access level or a time looks the same
@@ -507,8 +509,11 @@ The care it asks, when a screen moves onto it:
   one on a phone, nothing cut off or overlapping, and no word broken across lines.
 
 The Stand-in dialog is on it, every tab ([docs/stand-in.md](stand-in.md#the-stand-in-dialog)),
-and so is the Lead pane's **About**. Not yet on it: Settings' sections, Plugins & tools,
-Digital workers and the peers' Machine limits dialog. A follow-up moves them onto it.
+and so is the Lead pane's **About**. So is **New from an idea**
+([docs/from-an-idea.md](from-an-idea.md)), whose title, intro and step stay at the top and whose
+buttons stay at the bottom while only its section cards scroll. Not yet on it: Settings'
+sections, Plugins & tools, Digital workers and the peers' Machine limits dialog. A follow-up
+moves them onto it.
 
 ## Microcopy
 
@@ -537,6 +542,11 @@ Digital workers and the peers' Machine limits dialog. A follow-up moves them ont
 - Targets are at least 24 × 24 px (WCAG 2.5.8), including checkbox chips.
 - Text and icons meet contrast (4.5:1 for text, 3:1 for large text and UI parts) in
   both themes.
+- Errors and warnings say what they are in words ("Error: ", "Warning: " in a `strong`),
+  never by their color alone. A submit that stops on a problem moves focus to the first
+  field that has one, marked `aria-invalid`, its `aria-describedby` naming the error; a body
+  that scrolls under a footer has a `scroll-padding-bottom` so the focused field stays clear
+  of it.
 - Live regions: the activity feed is `aria-live="polite"`; form errors use
   `role="alert"`; check results use `role="status"`.
 - Icons are `aria-hidden`, with visible text or an `aria-label` on their button.

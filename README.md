@@ -8831,6 +8831,11 @@ playbooks as plans, and waits for your approval before the next one starts:
 [docs/from-an-idea.md](docs/from-an-idea.md) walks through it in order, from the problem to
 the last stage's approval.
 
+The dialog opens on the problem's field. Next or Start stopping on a problem moves the focus to
+the first field that has one, which says why to a screen reader; errors and warnings start with
+**Error:** or **Warning:**. Escape or a click outside it asks before closing it with what you
+typed, attached or edited in it.
+
 You write the idea (the problem it solves, its users and its constraints; its first sentence
 names the flow), with any [images and attachments](#attachments-in-a-message) of the
 problem (kept with the flow,
@@ -8884,8 +8889,18 @@ and says why not next to its field, in the agent's words:
   it doesn't let you control it, it isn't signed in to GitHub, or the name is taken (the
   name is checked once you've typed it);
 - a reviewers squad that no longer exists;
-- the implementation's checks the folder or starter doesn't offer, or that need more access
-  than you have there. These don't stop Start: add them before the implementation runs.
+- checks you named for the implementation that the folder or starter doesn't offer (naming
+  the folder's checks to pick instead), or that need more access than you have there. A
+  check filled in for you is never warned about. These don't stop Start: add them before
+  the implementation runs.
+
+The dialog picks again the peer or squad, folder and reviewers you picked last time (your
+browser keeps them for each profile). When the folder's repository keeps
+[plan conventions](docs/plan-conventions.md), its `squad:` does the work unless you picked
+one yourself, and its `verify:` checks fill Test and Lint, which offer the folder's own
+checks and the built-in ones as you type; with `checks: ci`, the hint says tests are left to
+the pull request's CI. Each reviewers squad shows how many members it has and how many are
+connected, with their names in its tooltip.
 
 **Start** runs the same check first, and stops at the first field that can't work, saying
 why; `POST /api/ideas` (and so `proofkin idea new`) refuses for the same reasons before it
@@ -11194,9 +11209,13 @@ It opens these screens and dialogs:
   a route of the check's own gives ([e2e/ux/standin.mjs](e2e/ux/standin.mjs)), as the test
   agent has no model to judge one;
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
-  started, and its Set up more with each capability's guided steps.
+  started, and its Set up more with each capability's guided steps;
+- New from an idea, filled with long text, at its idea step (a Lint check the folder doesn't
+  offer, warned about) and at its preview, with a reviewers squad of eight members that a
+  route of the check's own adds to the page ([e2e/ux/idea.mjs](e2e/ux/idea.mjs)).
 
-It opens each at 1024, 1440 and 1920 px wide, in the light and the dark theme. A test fails
+It opens each at 1024, 1440 and 1920 px wide, in the light and the dark theme; a screen can
+name sizes of its own (`sizes`), as New from an idea does: 1280×720 and 390×844. A test fails
 when:
 
 - an element spills past its container or the window, or its text is cut off (content a
@@ -11206,7 +11225,8 @@ when:
   fails;
 - a line breaks inside a word, such as a step name at its hyphen (a run of more than 48
   characters without a space, such as a ticket or a hash, may break);
-- axe finds a serious or critical accessibility issue.
+- axe finds a serious or critical accessibility issue (any issue, on a screen with
+  `axe: "all"`, such as New from an idea).
 
 A screen can add assertions of its own (`measure` in `e2e/ux/screens.mjs`). The Peers pane
 checks that each machine's numbers and each chart's range in words read whole: in a column
@@ -11229,7 +11249,10 @@ Links cell, its button and its links stay inside the row, on one line
 the plan runs, and the check waits for a row's link before it measures. Each tab of the
 Stand-in dialog checks that its form's Save changes stays in view as the tab scrolls, that each
 listed place's mode, when it answers and Remove sit beside its name, and that Try it's question
-and result are side by side (`e2e/ux/standin.mjs`).
+and result are side by side (`e2e/ux/standin.mjs`). New from an idea checks that its title,
+its steps and its buttons stay in view while only its body scrolls, at the body's top, middle
+and end; that nothing in it scrolls sideways; and that each select, the Reviewers list
+included, fits its field, its longest option within the dialog (`e2e/ux/idea.mjs`).
 
 For the general checks, the page draws no text under 12 px, keeps step and peer names whole
 in Tasks' plan cards (their chips never cut a name off), in the conversation's notices and in
