@@ -37,10 +37,13 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   in the same plan and pull request (for example #2187 with #1847). Each step names the issue
   it does (`issue=#N`), so they share one docs step, one review and one CI run. Leave
   unrelated issues out.
-- Run steps in parallel where nothing ties them: independent parts that can go in separate
-  pull requests run as separate chains side by side, each with its own pull request. Within
-  one pull request the steps stay a chain, since `apply=` takes one step, until #2309 lets a
-  step apply several.
+- Run steps in parallel where nothing ties them. Independent parts that can go in separate
+  pull requests run as separate chains side by side, each with its own pull request. Parts of
+  one pull request that don't need each other's work (code in one area, the web UI, the docs)
+  get a step each with no `after` between them, then a fan-in step on a light model
+  (`after a,b,c apply=a,b,c model=claude-haiku-5.5 effort=low`) joins their work in one
+  branch (#2309). The review applies the fan-in, and the pull request step follows the review.
+  Steps that build on each other's work stay in order (`after`, with `apply=`).
 - An overlap only in shared files (`shared:`: README.md, the docs in `docs/`, and
   `tests/settings.test.cjs`, whose dialog list every web UI change adds to) holds no plan: updating
   a pull request's branch resolves conflicts there, so plans don't wait hours for each other's docs.
