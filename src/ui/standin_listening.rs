@@ -49,7 +49,7 @@ fn ids_of<T: ValueEnum>() -> String {
 }
 
 /// `value`, the field `field`, as one of `T`'s values, by its ID whatever its case.
-fn choice<T: ValueEnum>(field: &str, value: &Value) -> Result<T, ApiError> {
+pub(super) fn choice<T: ValueEnum>(field: &str, value: &Value) -> Result<T, ApiError> {
     let given = text(field, value)?;
     let ids = ids_of::<T>();
     T::from_str(given.trim(), true)
@@ -253,8 +253,9 @@ pub(super) fn go_live_of(bar: &GoLive) -> Value {
 /// chats not listed, the mention names and the owner's display name, each listed chat, team
 /// and channel with its mode and when (and a channel whether it was looked up), what it
 /// answers from there (see [`answers_of`]), its status and how it did in practice (see
-/// [`practice_of`]), each in words (`shown`), the bar to go live (`go_live`, see
-/// [`go_live_of`]), whether Teams replies are on, which going live needs too
+/// [`practice_of`]), its progress in setting up answering there (`setup`, see
+/// [`super::standin_setup::progress_of`]), each in words (`shown`), the bar to go live
+/// (`go_live`, see [`go_live_of`]), whether Teams replies are on, which going live needs too
 /// (`teams_replies`: `on`, and in words, `shown`), and the values each setting takes
 /// (`options`, with the stand-in's topics and the longest brief). When the eval cases can't
 /// be read, the scores count none, and `cases_problem` says why.
@@ -274,6 +275,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 "mode": chat.mode,
                 "when": chat.when,
                 "status": chat.status(),
+                "setup": super::standin_setup::progress_of(chat.setup.as_ref()),
                 "shown": chat.describe(),
             });
             let answers = answers_of(
@@ -300,6 +302,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 "mode": team.mode,
                 "when": team.when,
                 "status": team.status(),
+                "setup": super::standin_setup::progress_of(team.setup.as_ref()),
                 "shown": team.describe(),
             });
             let answers = answers_of(
@@ -329,6 +332,7 @@ pub(super) fn view(profile: &Profile, standin: &StandIn) -> Value {
                 "when": channel.when,
                 "status": channel.status(),
                 "looked_up": channel.resolved(),
+                "setup": super::standin_setup::progress_of(channel.setup.as_ref()),
                 "shown": channel.describe(&profile.name),
             });
             let answers = answers_of(

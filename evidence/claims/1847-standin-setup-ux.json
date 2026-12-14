@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "SETUP-7",
+      "area": "stand-in",
+      "claim": "Set up answering here (#1847) passes the UX check (e2e/tests/standin-setup.spec.mjs, the standin-setup-light and standin-setup-dark projects, on test agents of their own) at 1024, 1440 and 1920 px wide, in the light and the dark theme, walked in a real browser with the keyboard alone: the Stand-in dialog opened from Settings › Stand-in, Where it listens reached with the arrow keys, a group chat found and added with Add, Set up answering here in its row, then each step from Subject to Practice, then go live and the flow's end, with Skip on Skills and read-only tools, each control reached with Tab and showing its focus. Subject's save with no topic named is refused next to the new topic's name, marked invalid, which takes the focus; Use in the brief puts the suggested subject in the brief; Sources adds a file chosen through Choose a file…; Try it tries the suggested questions and shows how each went; each new step's heading takes the focus, the list of steps marks it aria-current, and the status line says what became of the step left and where the flow is. Done, Escape and Cancel give the focus back to the place's row, which says where the flow was left (Continue set-up) or that it finished, and Continue set-up reopens a flow left at Sources there, Subject saved; the agent keeps what each step saved. Each step, the refusal, the finished flow, the reopened step and Where it listens with the flow left in a row are held to the check's measurements (overflow, rows, text under 12 px, words broken across lines, the Stand-in dialog's own layout) and to axe's serious and critical issues, each with its screenshot. Nothing reaches Microsoft 365 or a model: the chat a search finds, the suggested subject and questions, and Try it's judged batch come from routes of the check's own (e2e/ux/standin-setup.mjs), in the shape the agent's API gives.",
+      "live": [
+        {
+          "check": "e2e/tests/standin-setup.spec.mjs Set up answering here*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

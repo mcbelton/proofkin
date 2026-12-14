@@ -34,5 +34,9 @@ export default defineConfig({
     { name: "streams", testMatch: /streams\.spec\.mjs/ },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
+    // Set up answering here (#1847), walked with the keyboard: on agents of their own, as its
+    // tests add places and topics the screens' tests would count.
+    { name: "standin-setup-light", testMatch: /standin-setup\.spec\.mjs/, use: { colorScheme: "light" } },
+    { name: "standin-setup-dark", testMatch: /standin-setup\.spec\.mjs/, use: { colorScheme: "dark" } },
   ],
 });

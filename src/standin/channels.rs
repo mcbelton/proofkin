@@ -592,6 +592,10 @@ pub struct Channel {
     /// team's; none, as in a channel watched before statuses came: live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<PlaceStatus>,
+    /// The progress of setting up answering there, once the owner opened it (see
+    /// [`super::setup`]); the tabs and `channel add` keep it when they save the channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<super::setup::Setup>,
     /// Fields this version doesn't know, kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -716,7 +720,8 @@ impl StandIn {
     /// Watches `channel`, or replaces the channel with its IDs or its names (whatever their
     /// case), keeping its place, the fields this version doesn't know, how the stand-in
     /// listens there (when the owner is mentioned, if it was off), how it writes its replies
-    /// and reacts there, its status, and, unless `channel` gives its own, its topics, what it
+    /// and reacts there, its status, its progress in setting up answering there, and, unless
+    /// `channel` gives its own, its topics, what it
     /// does off them and its brief, with which of the topics removed from the stand-in left
     /// it. A channel watched anew starts in practice, unless `channel` gives its status (see
     /// [`PlaceStatus`]). Returns whether it replaced one.
@@ -756,6 +761,7 @@ impl StandIn {
         }
         channel.reactions = channel.reactions.or(old.reactions);
         channel.status = status_kept(channel.status, Some(old.status));
+        channel.setup = channel.setup.take().or_else(|| old.setup.take());
         channel.removed_topics = still_removed(&old.removed_topics, channel.topics.as_ref());
         *old = channel;
         true

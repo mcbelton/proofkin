@@ -141,8 +141,9 @@ describes:
 9. When the owner is back, the digest, built from the log without the model, lists every
    question, what it answered and from which sources, and what's waiting.
 10. The stand-in's Work IQ calls stay within its own daily budget (600 calls by default), and
-    Learn from this place keeps half of it for answering. When it is spent, polling pauses
-    until midnight in the owner's time zone, and `show` and the digest say so.
+    Learn from this place and the suggestions of setting up answering in a place keep half of
+    it for answering. When it is spent, polling pauses until midnight in the owner's time
+    zone, and `show` and the digest say so.
 
 ## How it works
 
@@ -902,6 +903,7 @@ placeholders until those commands' work items settle them.
 | `…[].removed_topics` | Kept by Proofkin, not set: the topics removed from the stand-in that left the place's pick, until its pick names them again, or it no longer has a pick. | None |
 | `…[].post_at`, `…[].draft_at` | A listed chat's, team's or channel's own thresholds, as a topic's: where the topic sets one too, the higher applies (see [The thresholds](#the-thresholds)). A channel without its own takes its team's ([#2036](https://github.com/mcbelton/proofkin/issues/2036)). | None: the topic's, or the defaults |
 | `…[].status` | Whether the stand-in practices (`practice`), is live (`live`) or is paused (`paused`) in a listed chat, team or channel (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)). Left out, as in a place listed before statuses came: live. A channel has its own, never its team's ([#1845](https://github.com/mcbelton/proofkin/issues/1845)). | `practice` for a place listed from now on |
+| `…[].setup` | Kept by Proofkin, not set: the progress of setting up answering in a listed chat, team or channel, once it was opened there ([#1847](https://github.com/mcbelton/proofkin/issues/1847)): the `step` it is at (`subject`, `sources`, `skills`, `rules`, `try-it` or `go-live`), whether it is `finished`, what became of each step (`done`: `saved` or `skipped`), its `topic` and when it last changed (`updated`). The tabs keep it when they save the place, and removing the place forgets it. | None |
 | `unlisted_chats` | What it does in the chats not in `chats[]`: `one-on-one-and-mentions` (1:1 chats answered, group and meeting chats on @mentions), `one-on-one` (1:1 chats only) or `off`. | `one-on-one-and-mentions` |
 | `mention_names` | Names besides the owner's display name that count as mentioning them, like `Belton` or `BA`: each one line of 2 to 64 characters, kept once whatever its case, at most 20. | None |
 | `status_message` | Whether to set the Teams status message while away. | Off |
@@ -1453,12 +1455,15 @@ and its fields, two to a row where the dialog is wide:
   covers, its knowledge, skills and tools and who knows it, and its own thresholds and
   freshness when it has them, with **Change** and **Remove**; then the form that adds or
   changes one, in sections: **The topic** (Name, What it covers), **What it answers from** (its
-  knowledge, skills and MCP tools), **Its sources** (its files, links and Microsoft 365
-  searches; see [The Topics tab's sources](#the-topics-tabs-sources)), **How it answers**
-  (what it does with a question, Who knows it) and **Confidence** (Post at, Draft at, Fresh
-  for; see [The Topics tab's thresholds](#the-topics-tabs-thresholds)).
+  knowledge, skills and MCP tools; see
+  [A topic for a new subject](#the-topics-tab-a-topic-for-a-new-subject)), **Its sources** (its
+  files, links and Microsoft 365 searches; see
+  [The Topics tab's sources](#the-topics-tabs-sources)), **How it answers** (what it does with a
+  question, Who knows it) and **Confidence** (Post at, Draft at, Fresh for; see
+  [The Topics tab's thresholds](#the-topics-tabs-thresholds)).
 - **Where it listens**: **Chats you haven't listed**, **Mention names** (as chips), **Places**
-  (each a compact row, with its **Status** and score) and **Add a chat, team or channel**, a
+  (each a compact row, with its **Status** and score, and **Set up answering here**; see
+  [Set up answering here](#set-up-answering-here)) and **Add a chat, team or channel**, a
   section of its own that folds (see [The Where it listens tab](#the-where-it-listens-tab));
   then **Learn from this place** (see [Learn from this place](#learn-from-this-place)) and
   **Last poll**.
@@ -1492,6 +1497,39 @@ for what they offer, which `GET /api/standin/choices` lists:
 A model or agent already set that the lists don't offer stays shown and chosen ("*name* (not
 offered)"), before and after the lists come, so saving the tab keeps it. **Save changes**
 sends only the settings that changed, with `PUT /api/standin`.
+
+#### The Topics tab: a topic for a new subject
+
+A topic for a subject the knowledge base has nothing on yet is added in the dialog, without
+leaving it ([#2187](https://github.com/mcbelton/proofkin/issues/2187); the claims TOPICS-1 to
+TOPICS-4 in `evidence/claims/2187-standin-topics-api.json` name its tests, see
+[Unit tests](#unit-tests-with-a-fake-model-and-a-fake-work-iq)):
+
+- **Add a topic** needs only a name and what it covers. With no knowledge ticked and no
+  sources, the topic is added and the dialog stays open. The hint under **What it answers
+  from** says so: until the topic has knowledge or sources, it only takes messages.
+- Its card says so too: "It has no knowledge or sources yet: until it has some, it only
+  takes messages." (`only_takes_messages` in `GET /api/standin`, `null` for a topic that has
+  something to answer from). The card says no more of it once the topic has knowledge,
+  sources or MCP tools. A question routed to such a topic gets the take-a-message reply, as
+  rule 7 gives when the stand-in has no topic to answer from.
+- **Change** on the new topic opens its form, where **Its sources** now works: add files,
+  links and Microsoft 365 searches there (see [The Topics tab's sources](#the-topics-tabs-sources)),
+  without any knowledge ticked.
+- When no knowledge base topic fits (none is offered, or none ticked, and the topic has no
+  sources), the knowledge field offers **Import from Microsoft 365…**, which opens
+  **Knowledge › Import from Microsoft 365** with the topic's name filled in, and what the topic
+  covers as what to look for when nothing is typed there. Next to it, the field shows the way
+  to add sources: add the topic with none ticked, then press **Change** on it and give it
+  files, links and Microsoft 365 searches under **Its sources**. Once the import has made a
+  knowledge base topic, the list offers it, ticked.
+- A refusal shows next to the field it is about, in the web UI's own words, which name no
+  command line option or command, keeping what was typed and saving nothing: for example,
+  under the knowledge field, "the knowledge base has no topic 'onboarding': pick one it has,
+  or leave it out and give the topic sources". The command line keeps its own wording, such
+  as `--knowledge`.
+
+A topic that has knowledge, sources or MCP tools is added, shown and changed as it was.
 
 #### The Topics tab's skill picker
 
@@ -1534,7 +1572,8 @@ topic's sources ([#1843](https://github.com/mcbelton/proofkin/issues/1843); the 
 [A topic's sources](#a-topics-sources)). Its line says they are kept as private knowledge, at
 most 20 a topic, each up to 64,000 characters, the rest cut. A source goes to a topic the
 stand-in has, so while the form adds a new topic the section only says to add the topic first,
-then press **Change** on it.
+even with no knowledge ticked, then press **Change** on it to add files, links and Microsoft
+365 searches.
 
 Each source in the list shows:
 
@@ -1611,7 +1650,9 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
   mention names, only Teams @mentions count. Each is one line of 2 to 64 characters, at most
   20.
 - **Places**: each group chat, meeting chat, team and channel listed, as a compact row: its
-  name and what it is beside two pickers and **Remove**:
+  name and what it is beside two pickers, **Set up answering here** (**Continue set-up** once
+  its flow was left at a step; see [Set up answering here](#set-up-answering-here)) and
+  **Remove**:
   - **Mode**: *Off*; *When I'm mentioned* (a Teams @mention of the owner, or a message naming
     them); or *Any question to the group (labeled AI)*: also a question that @mentions no one
     else, a message with a question mark or one that starts like a question ("how", "can",
@@ -1664,7 +1705,9 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
   narrowed by part of a name (empty lists them all, the first pages of them). **Add** puts one
   in the list, listening *When I'm mentioned*, *While I'm away*, from all topics (a channel,
   its team's), with the default off-subject setting, no brief and no thresholds of its own,
-  in Practice, until **Save changes**; one already there says *Listed*. Each channel **Show channels** lists
+  in Practice, until **Save changes**; one already there says *Listed*. Once the place is in
+  the list, its row has **Set up answering here**
+  (see [Set up answering here](#set-up-answering-here)). Each channel **Show channels** lists
   is checked as the stand-in checks it before answering there (see
   [Who can read the reply](#who-can-read-the-reply)), on
   the same budget, all of the team's channels together: their kinds in one batched fetch, then
@@ -1720,6 +1763,83 @@ commands write the same settings:
   Neither changes the other listening settings.
 - The tab adds a channel already looked up, by the IDs Work IQ gave. A channel written by hand
   with names only shows as not looked up yet, and is read once `channel add` looks it up.
+
+#### Set up answering here
+
+Setting up answering in a place used to mean visiting four tabs in order: Topics (after making
+knowledge base topics elsewhere), Where it listens, Who and limits, and Try it. **Set up
+answering here** ([#1847](https://github.com/mcbelton/proofkin/issues/1847); the claims SETUP-1
+to SETUP-7 and SETUP-9 in `evidence/claims/1847-standin-setup-*.json` name its tests and its
+UX check, see [Unit tests](#unit-tests-with-a-fake-model-and-a-fake-work-iq)) guides the owner through what
+those tabs set, for a group chat, meeting chat, team or channel, in a dialog over the Stand-in
+dialog.
+
+**Opening it.** After **Add** puts a chat, team or channel in the list under **Add a chat, team
+or channel**, its row in **Places** has **Set up answering here**. The flow sets up a place as
+saved, so when the tab has changes that weren't saved (the place just added among them), the
+button saves them first, as **Save changes** does ("Saving…"); a refusal shows in the tab, in
+the server's words, and the flow doesn't open. A channel not looked up yet has no button until
+`channel add` looks it up.
+
+**The steps**, in order, as the flow's list shows them, each marked *Saved* or *Skipped* once
+it was gone through and *Now* while it is the one shown. Each step's main button saves what it
+sets through the same code as the tab that sets it, so a place set up in the flow is the same
+as one set up in the tabs, and a refusal shows next to its field, in the server's words,
+keeping what was typed:
+
+1. **Subject**: a **Suggested subject**, from the place's name and what its questions of the
+   last 30 days ask about most, with **Use in the brief**, which puts it in the **Brief** for
+   the owner to edit there (as Where it listens sets the brief). Then **The place's topic**:
+   one the stand-in has, or **A new topic**, with its name and what it covers, made with no
+   knowledge and no sources, as the Topics tab does (see
+   [A topic for a new subject](#the-topics-tab-a-topic-for-a-new-subject)): until it has some,
+   it only takes messages, and the next step gives it sources.
+2. **Sources**: **A file**, **A link**, **A Microsoft 365 search** or **Learn from this place**,
+   as the topic's **Its sources** and [Learn from this place](#learn-from-this-place) add them.
+3. **Skills and read-only tools**: the profile's **Skills** and the **Tools that only read** of
+   its MCP servers, suggested for the subject and ticked, as the Topics tab's skills and MCP
+   tools set them. A tool that can change anything is never suggested, and is refused if it is
+   ticked.
+4. **Rules**: the **Mode**, **When it answers**, **Off-subject questions**, **Who to contact
+   for urgent issues** with **Their Teams user ID**, and **Who knows** the topic, as Where it
+   listens, Who and limits and the topic's expert set them.
+5. **Try it**: five questions suggested from the place's recent ones, which **Try questions**
+   judges in a batch, as [The Try it tab](#the-try-it-tab) does. The step stays to show how
+   each went; **Continue** goes on.
+6. **Practice, then go live**: the place's **Status**: *Practice*, *Go live* or *Paused* (see
+   [Practicing in a place before going live](#practicing-in-a-place-before-going-live)), saved
+   with **Save and finish**; then **Done**. The place starts in Practice; saving *Go live* is
+   refused next to the status, saying what is missing, until the place's score meets the bar
+   and Teams replies are on, as in Where it listens.
+
+**Leaving it, resuming it and Skip.** **Skip this step** leaves what a step sets as it is, and
+the flow goes on; the step is marked *Skipped*. **Cancel** and Escape leave the flow at the step
+it is on. The place's row then says "Continue set-up" in place of **Set up answering here**,
+with where the flow was ("Set-up at Sources (Subject saved)."), and reopens it at that step. The
+flow keeps its progress with the place, as `setup` in `standin.json` (see
+[Fields](#fields)); the tabs keep it when they save the place, and **Remove** forgets it. Where
+focus goes is kept for the keyboard: each new step's heading takes it, a status line says what
+became of the step left, and leaving the flow gives it back to the place's row.
+
+**Suggestions come only from the place the flow was opened from**, never from another place:
+the web UI sends the place with each request, and drops an answer that names another place or
+comes for an earlier opening. Suggesting changes nothing: the owner edits what is suggested,
+and each step keeps only what is saved in it. **Suggest again** reads again.
+
+**Work IQ reads, on the budget, with nothing kept.** The Subject and Try it steps read the
+place's recent questions through Work IQ (a chat's messages, or those of a channel's threads, or
+of a team's channels the owner didn't list on their own; and who the owner is, to leave their own
+messages out). Each read is a call on the stand-in's own daily Work IQ budget (see
+[Polling and the Work IQ budget](#polling-and-the-work-iq-budget)), made, as Learn from this
+place does, only while the stand-in keeps the half of that budget it keeps for answering. What
+is read is held in memory only while the suggestions are made, then dropped: the stand-in, its
+topics, the knowledge base and its logs keep none of it. Only the Work IQ audit log records the
+calls.
+
+The flow reads and saves with `POST /api/standin/setup` (opens or resumes it),
+`POST /api/standin/setup/{step}` (saves a step), `POST /api/standin/setup/{step}/skip` and
+`POST /api/standin/setup/{step}/suggest`, each with the `place`; the step is `subject`,
+`sources`, `skills`, `rules`, `try-it` or `go-live`.
 
 #### Learn from this place
 
@@ -2944,6 +3064,10 @@ leave the stand-in fewer. The Inbox's handlers' Work IQ calls
 ([#2188](https://github.com/mcbelton/proofkin/issues/2188)) count the same way, each handler
 within a daily budget of its own (see
 [the Inbox's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+Setting up answering in a place reads the place's recent questions for its suggestions
+([#1847](https://github.com/mcbelton/proofkin/issues/1847)) on the stand-in's budget too, with
+purpose `stand-in`: at most 3 fetches of its messages a suggestion, and one of a team's
+channels. As Learn from this place does, it keeps half of the budget for answering.
 
 ### Posting and the tenant's Work IQ policy
 
@@ -3161,9 +3285,11 @@ thread, in the agent's memory only, while it is decided; see
 the owner something (except their checkpoint), and anything from `proofkin standin ask`,
 `proofkin standin calibrate` or the try-it box (except the eval runs that go through it, as
 above), including the [images](../README.md#attachments-in-a-message) attached to a try-it
-question, which go to the stand-in's model only, and the messages Learn from this place reads,
-which the agent holds in memory during the run only, and the model's drafts of the owner's
-answers from the queue (only the call and what it used are logged).
+question, which go to the stand-in's model only, the messages Learn from this place reads,
+which the agent holds in memory during the run only, the recent questions setting up answering
+in a place reads for its suggestions, which it holds in memory only while it suggests
+([#1847](https://github.com/mcbelton/proofkin/issues/1847)), and the model's drafts of the
+owner's answers from the queue (only the call and what it used are logged).
 
 Nothing leaves the owner's machine except:
 

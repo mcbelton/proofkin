@@ -529,9 +529,10 @@ fn place_name(standin: &StandIn, listed: &Listed) -> Result<String> {
     }
 }
 
-/// What a run reads: a chat, or a channel of a team, by their IDs.
+/// What a run reads: a chat, or a channel of a team, by their IDs. Setting up answering in a
+/// place reads its recent questions in them too (see [`super::setup::suggestions`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
+pub(super) enum Target {
     Chat(String),
     Channel { team: String, channel: String },
 }
@@ -981,7 +982,7 @@ struct Read {
 
 /// Whether `message`, which Work IQ gave for `target`, is from there: not from another chat
 /// or channel, as its `chatId` or `channelIdentity` says.
-fn from_here(message: &Value, target: &Target) -> bool {
+pub(super) fn from_here(message: &Value, target: &Target) -> bool {
     let chat = str_of(message, "chatId").filter(|chat| !chat.is_empty());
     let identity = message.get("channelIdentity").filter(|v| !v.is_null());
     match target {

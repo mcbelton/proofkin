@@ -94,6 +94,15 @@ pub(super) async fn start(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("learn", &body)?;
+    Ok(Json(start_with(&s, body).await?))
+}
+
+/// What [`start`] does with the request `body`, and answers: the Sources step of setting up
+/// answering in a place starts learning from the place with it too.
+pub(super) async fn start_with(
+    s: &AppState,
+    body: &serde_json::Map<String, Value>,
+) -> Result<Value, ApiError> {
     only("learn", body, &["place", "days", "experts"])?;
     let place = match body.get("place") {
         None | Some(Value::Null) => {
@@ -140,7 +149,7 @@ pub(super) async fn start(
     tokio::spawn(async move {
         learning::learn_with_model(&learner, prepared, &client, running, bridge, now).await;
     });
-    Ok(Json(view(&profile)?))
+    view(&profile)
 }
 
 /// Stops the run going, as `proofkin standin learn stop` does: it stops before its next fetch

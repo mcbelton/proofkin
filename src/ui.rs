@@ -99,6 +99,7 @@ mod standin;
 mod standin_choices;
 mod standin_learning;
 mod standin_listening;
+mod standin_setup;
 mod standin_sources;
 mod start;
 mod tasks;
@@ -256,6 +257,8 @@ const PLAN_BUILDER_JS: &str = include_str!("../ui/plan-builder.js");
 const WORKERS_JS: &str = include_str!("../ui/workers.js");
 const CONNECT_JS: &str = include_str!("../ui/connect.js");
 const STANDIN_JS: &str = include_str!("../ui/standin.js");
+/// Set up answering here: the Stand-in's guided flow for a place it listens in (#1847).
+const STANDIN_SETUP_JS: &str = include_str!("../ui/standin-setup.js");
 /// The Inbox's panel and each connected repository's Inbox settings (#2192).
 const INBOX_JS: &str = include_str!("../ui/inbox.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
@@ -2647,6 +2650,16 @@ async fn start_inner(
             get(standin_listening::get).put(standin_listening::put),
         )
         .route("/api/standin/chats", get(standin_listening::chats))
+        .route("/api/standin/setup", post(standin_setup::open))
+        .route(
+            "/api/standin/setup/{step}",
+            post(standin_setup::save).layer(attached_limit()),
+        )
+        .route("/api/standin/setup/{step}/skip", post(standin_setup::skip))
+        .route(
+            "/api/standin/setup/{step}/suggest",
+            post(standin_setup::suggest),
+        )
         .route("/api/standin/evals", get(standin_listening::evals))
         .route("/api/standin/teams", get(standin_listening::teams))
         .route(
@@ -3015,6 +3028,10 @@ async fn start_inner(
         .route(
             "/standin.js",
             get(|| async { asset("text/javascript; charset=utf-8", STANDIN_JS) }),
+        )
+        .route(
+            "/standin-setup.js",
+            get(|| async { asset("text/javascript; charset=utf-8", STANDIN_SETUP_JS) }),
         )
         .route(
             "/inbox.js",

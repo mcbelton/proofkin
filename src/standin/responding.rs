@@ -129,6 +129,15 @@ impl StandIn {
             let why = format!("the topic '{}' is in take-message mode", topic.name);
             return self.taking_message(owner, judged, why);
         }
+        if topic.has_nothing_to_answer_from() {
+            let why = format!(
+                "the topic '{}' only takes messages: {NOTHING_YET}",
+                topic.name
+            );
+            let mut judged = self.taking_message(owner, judged, why);
+            judged.lacking = Some(Lacking::Knowledge);
+            return judged;
+        }
         if let Some(why) = topic.not_allowed(&profile.knowledge(), &self.labels()) {
             let why = format!(
                 "the topic '{}' only takes messages: {}",
@@ -3419,6 +3428,43 @@ mod tests {
         let cooldown = "the chat is in its cooldown: the stand-in waits 10m between two \
                         replies in a chat";
         assert_judged(&held, Decision::Skip, 4, cooldown);
+    }
+
+    /// A topic with no knowledge and no sources yet, as the web UI adds one before its
+    /// sources, only takes messages: on its own, the fixed rules take a message before any
+    /// model is asked; beside a topic that answers, a question routed to it gets a message
+    /// taken, lacking knowledge, and the model isn't asked to answer.
+    #[tokio::test]
+    async fn a_topic_with_no_knowledge_or_sources_yet_only_takes_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let guides = Topic {
+            knowledge: Vec::new(),
+            ..topic("tsg-guides")
+        };
+        assert!(guides.has_nothing_to_answer_from());
+        let question = "How do I fix the sign-in loop?";
+        let alone = StandIn {
+            topics: vec![guides.clone()],
+            ..answering()
+        };
+        let judged = alone.judge(&alice(), &asked(question), &[], &profile.knowledge());
+        let why = "no topic is in answer mode: 'tsg-guides' only takes messages: it has no \
+                   knowledge or sources yet";
+        assert_judged(&judged, Decision::TakeMessage, 7, why);
+        assert_eq!(text_of(&judged), TAKEN);
+
+        let standin = StandIn {
+            topics: vec![topic("payments-release"), guides],
+            ..answering()
+        };
+        let model = FakeModel::new(vec![routes_to("tsg-guides")]);
+        let judged = ask_model(&standin, &profile, &model, question).await;
+        let why = "the topic 'tsg-guides' only takes messages: it has no knowledge or sources yet";
+        assert_judged(&judged, Decision::TakeMessage, 8, why);
+        assert_eq!(text_of(&judged), TAKEN);
+        assert_eq!(judged.lacking, Some(Lacking::Knowledge));
+        assert_eq!(model.asked().len(), 1, "the model isn't asked to answer");
     }
 
     /// Text in a question that tries to give instructions changes nothing, even when the

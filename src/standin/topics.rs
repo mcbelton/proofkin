@@ -63,6 +63,23 @@ pub struct Topic {
 /// The most characters a topic's expert's name has.
 pub const MAX_EXPERT_CHARS: usize = 100;
 
+/// Why a topic with no knowledge and no sources only takes messages (see
+/// [`Topic::has_nothing_to_answer_from`]).
+pub const NOTHING_YET: &str = "it has no knowledge or sources yet";
+
+/// Where a topic is added or changed from, which decides how its checks word a refusal and
+/// whether it may have no knowledge yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// The command line: refusals name its options and commands, like `--knowledge`, and a
+    /// topic names the knowledge base topics it answers from.
+    Cli,
+    /// The web UI's Topics tab: refusals name no option or command, and a topic may have no
+    /// knowledge and no sources yet, so that it can be added before its sources (see
+    /// [`Topic::has_nothing_to_answer_from`]).
+    Web,
+}
+
 /// Whether a topic answers or only takes messages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -198,7 +215,12 @@ impl Topic {
     /// named one by one, each one the server lets tasks call; and its expert, if it has one,
     /// is a name on one line of at most [`MAX_EXPERT_CHARS`] characters.
     pub fn check(&self, profile: &Profile) -> Result<()> {
-        self.check_fields(profile).map_err(|(_, e)| e)
+        self.check_via(profile, Via::Cli)
+    }
+
+    /// [`Topic::check`] for a topic added or changed `via` the command line or the web UI.
+    pub fn check_via(&self, profile: &Profile, via: Via) -> Result<()> {
+        self.check_fields_via(profile, via).map_err(|(_, e)| e)
     }
 
     /// [`Topic::check`], saying which of the topic's fields fails with the error: `name`,
@@ -208,18 +230,51 @@ impl Topic {
         &self,
         profile: &Profile,
     ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
+        self.check_fields_via(profile, Via::Cli)
+    }
+
+    /// [`Topic::check_fields`] for a topic added or changed `via` the command line or the web
+    /// UI: from the web UI, no refusal names a command line option or command, and a topic
+    /// with no knowledge passes (see [`Via::Web`]).
+    pub fn check_fields_via(
+        &self,
+        profile: &Profile,
+        via: Via,
+    ) -> std::result::Result<(), (&'static str, anyhow::Error)> {
         self.check_name().map_err(|e| ("name", e))?;
-        self.check_about().map_err(|e| ("about", e))?;
-        self.check_knowledge(profile)
+        self.check_about(via).map_err(|e| ("about", e))?;
+        self.check_knowledge(profile, via)
             .map_err(|e| ("knowledge", e))?;
-        let skills = profile.skills();
-        for skill in &self.skills {
-            skills.text(skill).map_err(|e| ("skills", e))?;
-        }
-        self.check_mcp(profile).map_err(|e| ("mcp", e))?;
+        self.check_skills(profile, via).map_err(|e| ("skills", e))?;
+        check_mcp_via(profile, &self.mcp, "topic", via).map_err(|e| ("mcp", e))?;
         self.check_expert().map_err(|e| ("expert", e))?;
         self.check_confidence()?;
         self.check_style().map_err(|e| ("style", e))
+    }
+
+    /// Whether the topic has nothing to answer from yet: no knowledge, no sources and no MCP
+    /// tools, as a topic added from the web UI before its sources has. It only takes messages
+    /// until it has some. A topic with MCP tools alone answers from what they return.
+    pub fn has_nothing_to_answer_from(&self) -> bool {
+        self.knowledge.is_empty() && self.sources.is_empty() && self.mcp.is_empty()
+    }
+
+    /// Fails unless each of the topic's skills exists: a built-in, profile or plugin skill.
+    fn check_skills(&self, profile: &Profile, via: Via) -> Result<()> {
+        let skills = profile.skills();
+        for skill in &self.skills {
+            match via {
+                Via::Cli => {
+                    skills.text(skill)?;
+                }
+                Via::Web => ensure!(
+                    skills.has(skill)?,
+                    "there is no skill '{skill}': no built-in, profile or plugin skill has that \
+                     name"
+                ),
+            }
+        }
+        Ok(())
     }
 
     /// Fails unless the topic's style note, if it has one, is one line of at most
@@ -297,24 +352,32 @@ impl Topic {
     }
 
     /// Fails unless the topic says what it covers, in one line.
-    fn check_about(&self) -> Result<()> {
-        ensure!(
-            !self.description.is_empty(),
-            "say what the topic covers with --about: topic routing reads it"
-        );
+    fn check_about(&self, via: Via) -> Result<()> {
+        let (say, one_line) = match via {
+            Via::Cli => (
+                "say what the topic covers with --about: topic routing reads it",
+                "what a topic covers (--about) is one line of text",
+            ),
+            Via::Web => (
+                "say what the topic covers: topic routing reads it",
+                "what a topic covers is one line of text",
+            ),
+        };
+        ensure!(!self.description.is_empty(), "{say}");
         ensure!(
             !self.description.chars().any(char::is_control),
-            "what a topic covers (--about) is one line of text"
+            "{one_line}"
         );
         Ok(())
     }
 
     /// Fails unless the topic answers from topics of `profile`'s knowledge base, named one by
     /// one (`all` would give it every topic, also those added later). A topic that exists but
-    /// can't be read passes here, so that the label check refuses it, saying why.
-    fn check_knowledge(&self, profile: &Profile) -> Result<()> {
+    /// can't be read passes here, so that the label check refuses it, saying why. Added `via`
+    /// the web UI, a topic may have no knowledge yet.
+    fn check_knowledge(&self, profile: &Profile, via: Via) -> Result<()> {
         ensure!(
-            !self.knowledge.is_empty(),
+            !self.knowledge.is_empty() || via == Via::Web,
             "name the knowledge base topics it answers from with --knowledge (see proofkin kb \
              list --profile {})",
             profile.name
@@ -326,19 +389,21 @@ impl Topic {
                 "name the knowledge base topics it answers from one by one: 'all' would give it \
                  every topic"
             );
-            ensure!(
-                known.contains(topic),
-                "the knowledge base has no topic '{topic}' (see proofkin kb list --profile {})",
-                profile.name
-            );
+            if known.contains(topic) {
+                continue;
+            }
+            match via {
+                Via::Cli => bail!(
+                    "the knowledge base has no topic '{topic}' (see proofkin kb list --profile {})",
+                    profile.name
+                ),
+                Via::Web => bail!(
+                    "the knowledge base has no topic '{topic}': pick one it has, or leave it out \
+                     and give the topic sources"
+                ),
+            }
         }
         Ok(())
-    }
-
-    /// Fails unless each of the topic's MCP servers is one `profile` configured, but not
-    /// `workiq`, with the tools named one by one, each one the server lets tasks call.
-    fn check_mcp(&self, profile: &Profile) -> Result<()> {
-        check_mcp(profile, &self.mcp, "topic")
     }
 
     /// The MCP servers the topic offers, as `shares` configure them: each server it names,
@@ -414,15 +479,28 @@ impl Topic {
 /// and each one once. A server given twice gets the tools of both; one given without tools
 /// gets none, which [`Topic::check`] refuses.
 pub fn parse_mcp(specs: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
+    parse_mcp_via(specs, Via::Cli)
+}
+
+/// [`parse_mcp`] for MCP tools given `via` the command line or the web UI, whose refusal
+/// names no command line option.
+pub fn parse_mcp_via(specs: &[String], via: Via) -> Result<BTreeMap<String, Vec<String>>> {
     let mut mcp: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for spec in specs {
         let (server, tools) = spec.split_once('=').unwrap_or((spec.as_str(), ""));
         let server = server.trim();
-        ensure!(
-            !server.is_empty(),
-            "--mcp takes an MCP server and the tools the topic may use from it, like \
-             team-wiki=search_pages,get_page, not {spec:?}"
-        );
+        if server.is_empty() {
+            match via {
+                Via::Cli => bail!(
+                    "--mcp takes an MCP server and the tools the topic may use from it, like \
+                     team-wiki=search_pages,get_page, not {spec:?}"
+                ),
+                Via::Web => bail!(
+                    "name an MCP server and the tools the topic may use from it, like \
+                     team-wiki=search_pages,get_page, not {spec:?}"
+                ),
+            }
+        }
         let named = mcp.entry(server.to_owned()).or_default();
         for tool in tools.split(',').map(str::trim) {
             if !tool.is_empty() && !named.iter().any(|known| known == tool) {
@@ -438,6 +516,17 @@ pub fn parse_mcp(specs: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
 /// tasks call; `who` names what uses them ("topic", or an Inbox "handler", which picks its
 /// tools as a topic does).
 pub fn check_mcp(profile: &Profile, mcp: &BTreeMap<String, Vec<String>>, who: &str) -> Result<()> {
+    check_mcp_via(profile, mcp, who, Via::Cli)
+}
+
+/// [`check_mcp`] for MCP tools picked `via` the command line or the web UI, whose refusals
+/// name no command line option or command.
+fn check_mcp_via(
+    profile: &Profile,
+    mcp: &BTreeMap<String, Vec<String>>,
+    who: &str,
+    via: Via,
+) -> Result<()> {
     if mcp.is_empty() {
         return Ok(());
     }
@@ -450,17 +539,27 @@ pub fn check_mcp(profile: &Profile, mcp: &BTreeMap<String, Vec<String>>, who: &s
              Microsoft 365, and what you can read isn't what askers may"
         );
         let Some(definition) = definition else {
-            bail!(
-                "the profile has no MCP server '{server}' (see proofkin mcp list --profile {})",
-                profile.name
-            );
+            match via {
+                Via::Cli => bail!(
+                    "the profile has no MCP server '{server}' (see proofkin mcp list --profile {})",
+                    profile.name
+                ),
+                Via::Web => bail!("the profile has no MCP server '{server}'"),
+            }
         };
         let all = |tool: &String| tool == "*" || tool.eq_ignore_ascii_case("all");
-        ensure!(
-            !tools.is_empty() && !tools.iter().any(all),
-            "name the tools the {who} may use from the MCP server '{server}' one by one, like \
-             --mcp {server}=search_pages,get_page, and pick ones that only read"
-        );
+        if tools.is_empty() || tools.iter().any(all) {
+            match via {
+                Via::Cli => bail!(
+                    "name the tools the {who} may use from the MCP server '{server}' one by one, \
+                     like --mcp {server}=search_pages,get_page, and pick ones that only read"
+                ),
+                Via::Web => bail!(
+                    "name the tools the {who} may use from the MCP server '{server}' one by one, \
+                     and pick ones that only read"
+                ),
+            }
+        }
         for tool in tools {
             ensure!(
                 valid_tool(tool),
@@ -677,12 +776,18 @@ pub(super) fn mark_not_allowed(
 }
 
 /// `topic` as `topic list` and `show` print it (see [`Topic::describe`]), with a warning when
-/// its knowledge in `kb` holds Microsoft 365 content without label information or with labels
+/// it has nothing to answer from yet (see [`Topic::has_nothing_to_answer_from`]), or when its
+/// knowledge in `kb` holds Microsoft 365 content without label information or with labels
 /// other than `labels`, or can't be read: it only takes messages.
 pub(super) fn describe_topic(topic: &Topic, kb: &KnowledgeBase, labels: &[String]) -> String {
     let mut text = topic.describe();
-    if let Some(why) = topic.not_allowed(kb, labels) {
-        let (field, why) = ("warning", why.describe());
+    let why = if topic.has_nothing_to_answer_from() {
+        Some(NOTHING_YET.to_owned())
+    } else {
+        topic.not_allowed(kb, labels).map(|why| why.describe())
+    };
+    if let Some(why) = why {
+        let field = "warning";
         text.push_str(&format!("  {field:<10} it only takes messages: {why}\n"));
     }
     text
@@ -805,6 +910,210 @@ mod tests {
             "what a topic covers (--about) is one line of text"
         );
         assert_eq!(standin.topics, [topic("questions")]);
+    }
+
+    /// A topic with no knowledge and no sources yet, as the web UI adds one before its
+    /// sources, only takes messages until it has some: `topic list` and `show` say so. Its
+    /// stored form says it has no knowledge, and loading it again gives the same topic.
+    #[test]
+    fn a_topic_with_no_knowledge_or_sources_yet_only_takes_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let guides = Topic::of(
+            "tsg-guides",
+            "Troubleshooting guides",
+            &[],
+            &[],
+            BTreeMap::new(),
+            TopicMode::Answer,
+        );
+        let mut standin = StandIn::default();
+        assert!(!standin.add_topic_via(&profile, guides, Via::Web).unwrap());
+        let added = &standin.topics[0];
+        assert!(added.has_nothing_to_answer_from());
+        let warning = "  warning    it only takes messages: it has no knowledge or sources yet\n";
+        let listed = standin.describe_topics(&profile);
+        assert!(listed.ends_with(warning), "{listed}");
+        assert!(listed.contains("  knowledge  none\n"), "{listed}");
+        let shown = standin.describe(&profile);
+        assert!(shown.contains(&format!("    {warning}")), "{shown}");
+        let json = serde_json::to_value(added).unwrap();
+        assert_eq!(json["knowledge"], json!([]));
+        assert_eq!(json.get("sources"), None);
+        assert_eq!(&serde_json::from_value::<Topic>(json).unwrap(), added);
+        assert!(!topic("payments").has_nothing_to_answer_from());
+        let tools = Topic {
+            knowledge: Vec::new(),
+            mcp: mcp(&["tickets=get_ticket"]),
+            ..topic("tickets")
+        };
+        assert!(!tools.has_nothing_to_answer_from());
+    }
+
+    /// From the web UI, a topic's refusals name no command line option or command, and a
+    /// topic may have no knowledge yet; from the command line, the same topics are refused in
+    /// the command line's words, and a topic with no knowledge is refused with `--knowledge`.
+    #[test]
+    fn a_topics_refusals_from_the_web_ui_name_no_cli_option_while_the_cli_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        marked(&profile, "launch", &["Confidential"]);
+        let with = |field: &str, value: &str| -> Topic {
+            let mut wrong = topic("questions");
+            match field {
+                "about" => wrong.description = value.to_owned(),
+                "knowledge" => wrong.knowledge = names(&strings(&[value])),
+                "skills" => wrong.skills = strings(&[value]),
+                _ => wrong.mcp = mcp(&[value]),
+            }
+            wrong
+        };
+        let refusal = |topic: &Topic, via: Via| -> (&'static str, String) {
+            let (field, error) = topic.check_fields_via(&profile, via).unwrap_err();
+            (field, error.to_string())
+        };
+        let cases = [
+            (
+                "knowledge",
+                "payroll",
+                "the knowledge base has no topic 'payroll': pick one it has, or leave it out and \
+                 give the topic sources",
+                "the knowledge base has no topic 'payroll' (see proofkin kb list --profile alice)",
+            ),
+            (
+                "about",
+                "",
+                "say what the topic covers: topic routing reads it",
+                "say what the topic covers with --about: topic routing reads it",
+            ),
+            (
+                "about",
+                "two\nlines",
+                "what a topic covers is one line of text",
+                "what a topic covers (--about) is one line of text",
+            ),
+            (
+                "skills",
+                "release-notez",
+                "there is no skill 'release-notez': no built-in, profile or plugin skill has that \
+                 name",
+                "there is no skill 'release-notez': no built-in, profile or plugin skill has that \
+                 name (see proofkin skill list)",
+            ),
+            (
+                "mcp",
+                "wiki=search_pages",
+                "the profile has no MCP server 'wiki'",
+                "the profile has no MCP server 'wiki' (see proofkin mcp list --profile alice)",
+            ),
+            (
+                "mcp",
+                "team-wiki=*",
+                "name the tools the topic may use from the MCP server 'team-wiki' one by one, \
+                 and pick ones that only read",
+                "name the tools the topic may use from the MCP server 'team-wiki' one by one, \
+                 like --mcp team-wiki=search_pages,get_page, and pick ones that only read",
+            ),
+        ];
+        let no_cli = |error: &str| !error.contains("--") && !error.contains("proofkin");
+        for (field, value, web, cli) in cases {
+            let wrong = with(field, value);
+            assert_eq!(
+                refusal(&wrong, Via::Web),
+                (field, web.to_owned()),
+                "{value:?}"
+            );
+            assert!(no_cli(web), "{web}");
+            assert_eq!(
+                refusal(&wrong, Via::Cli),
+                (field, cli.to_owned()),
+                "{value:?}"
+            );
+        }
+
+        let mut standin = StandIn::default();
+        let launch = with("knowledge", "launch");
+        let web = standin
+            .add_topic_via(&profile, launch.clone(), Via::Web)
+            .unwrap_err()
+            .to_string();
+        let allow = "the knowledge base topic 'launch' holds Microsoft 365 content (labels: \
+                     Confidential) that the stand-in's askers may not get: the stand-in allows \
+                     General, Public. Give the topic other knowledge, or allow those labels in \
+                     Who and limits, under Sensitivity labels askers may get: General, Public, \
+                     Confidential";
+        assert_eq!(web, allow);
+        let cli = standin.add_topic(&profile, launch).unwrap_err().to_string();
+        assert!(
+            cli.ends_with("proofkin standin labels General,Public,Confidential --profile alice"),
+            "{cli}"
+        );
+        let spec = parse_mcp_via(&strings(&["=search_pages"]), Via::Web).unwrap_err();
+        let spec = spec.to_string();
+        assert_eq!(
+            spec,
+            "name an MCP server and the tools the topic may use from it, like \
+             team-wiki=search_pages,get_page, not \"=search_pages\""
+        );
+
+        let empty = with("knowledge", " ");
+        assert_eq!(empty.knowledge, Vec::<String>::new());
+        assert!(empty.check_via(&profile, Via::Web).is_ok());
+        let cli = empty.check(&profile).unwrap_err().to_string();
+        assert_eq!(
+            cli,
+            "name the knowledge base topics it answers from with --knowledge (see proofkin kb \
+             list --profile alice)"
+        );
+        assert!(standin.add_topic(&profile, empty).is_err());
+        assert!(standin.topics.is_empty());
+    }
+
+    /// A topic with knowledge is kept as it was, whether added from the command line or the
+    /// web UI: its stored form is the same, it reads back as the same topic, nothing warns
+    /// that it only takes messages, and the web UI refuses what the command line refuses.
+    #[test]
+    fn a_topic_with_knowledge_is_kept_the_same_from_the_web_ui_and_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let stored = json!({
+            "name": "payments",
+            "description": "The payments release",
+            "knowledge": ["payments-release", "onboarding"],
+            "skills": ["release-notes"],
+            "mcp": { "tickets": ["get_ticket"] },
+            "mode": "answer",
+            "expert": "Megan Bowen",
+            "later": "kept",
+        });
+        let old: Topic = serde_json::from_value(stored.clone()).unwrap();
+        let mut from_cli = StandIn::default();
+        from_cli.add_topic(&profile, old.clone()).unwrap();
+        let mut from_web = StandIn::default();
+        from_web
+            .add_topic_via(&profile, old.clone(), Via::Web)
+            .unwrap();
+        assert_eq!(from_web, from_cli);
+        assert_eq!(serde_json::to_value(&from_web.topics[0]).unwrap(), stored);
+        assert!(!from_web.topics[0].has_nothing_to_answer_from());
+        let listed = from_web.describe_topics(&profile);
+        assert!(!listed.contains("warning"), "{listed}");
+
+        for (field, value) in [("knowledge", "all"), ("name", "never"), ("expert", "a\nb")] {
+            let mut wrong = old.clone();
+            match field {
+                "knowledge" => wrong.knowledge = strings(&[value]),
+                "name" => wrong.name = value.to_owned(),
+                _ => wrong.expert = Some(value.to_owned()),
+            }
+            let cli = wrong.check_fields(&profile).unwrap_err();
+            let web = wrong.check_fields_via(&profile, Via::Web).unwrap_err();
+            assert_eq!(
+                (web.0, web.1.to_string()),
+                (cli.0, cli.1.to_string()),
+                "{field}"
+            );
+        }
     }
 
     /// A topic's expert is a person's name, trimmed, as askers see it: `topic list` shows it,
