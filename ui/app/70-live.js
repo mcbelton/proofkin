@@ -662,6 +662,7 @@ function init() {
   for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
   $("#when-days").addEventListener("change", previewWhen);
   $("#confirm-cancel").addEventListener("click", () => $("#confirm-dialog").close(""));
+  $("#cancel-plan-back").addEventListener("click", () => $("#cancel-plan-dialog").close());
   $("#tools-open").addEventListener("click", () => openTools());
   $("#plan-expand").addEventListener("click", openPlanEditor);
   $("#plan-draft-open").addEventListener("click", openPlanDraft);
@@ -714,7 +715,7 @@ function init() {
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
     "#standin-answer-dialog", "#standin-gap-dialog", "#standin-draft-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
-    "#image-view-dialog"]) guardDialog($(id));
+    "#image-view-dialog", "#cancel-plan-dialog"]) guardDialog($(id));
   initDevelop();
   initChatList();
   initChatMemory();

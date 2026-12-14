@@ -252,12 +252,12 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.waiting_since_ms = None;
             t.last_round = None;
         }
-        StepState::Cancelled { peer, by } => {
+        StepState::Cancelled { peer, by, why } => {
             t.status = "cancelled";
             if let Some(peer) = peer {
                 t.target = step_target(t, peer);
             }
-            t.output = Some(cancelled_by(shared, by));
+            t.output = Some(cancelled_by(shared, by, why.as_deref()));
             t.finished_ms = Some(now_ms());
             t.progress = None;
             t.waiting_since_ms = None;
@@ -577,6 +577,7 @@ fn start_plan_now_with(
             ..Default::default()
         },
         by_watch: develop::follow::started_by_watch(s, session),
+        via: via.map(str::to_owned),
         ..PlanProgress::default()
     };
     if let Some(session) = session {

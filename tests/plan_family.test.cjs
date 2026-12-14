@@ -37,7 +37,7 @@ const sandbox = Object.assign(loadApp({}), {
   stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: () => "Copilot",
   promptNode: () => null, reviewText: () => "", taskStatusText: (t) => t.status, waitingTitle: () => "",
   statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),
-  icon: () => null, ICONS: {}, openRun: () => {}, cancelTask: () => {},
+  icon: () => null, ICONS: {}, openRun: () => {},
   stepRetryRequests: new Set(), stepRetryErrors: new Map(),
   renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
   renderMergeCard() {},
@@ -48,6 +48,7 @@ for (const file of ["resume.js", "plan-family.js", "task-clear.js"]) {
 const F = vm.runInContext(`({ planFamilies, planFamilyMembers, planFamilyNewest, planFamilyTitle,
   planFamilySummary, planFamilyResume, planFamilyStatus })`, sandbox);
 mount(index, "section", 'aria-labelledby="tasks-h"');
+mount(index, "dialog", 'id="cancel-plan-dialog"');
 
 // ---------- a plan, the run that resumed it, and the run that resumed that one ----------
 const going = (status) => status === "running" || status === "waiting";
@@ -141,6 +142,17 @@ function show(fixture, more = {}) {
 }
 
 async function cardCases() {
+  const why = "Cancelled by you: replaced by plan 1942";
+  show({ tasks: [step(11, 10, "build", "cancelled", { output: why }), step(12, 1942, "new", "running")], runs: [], runLinks: [] });
+  assert.ok(card(10).children.some((n) => n.textContent === why && n.querySelector('a[href="#plan-1942"]')));
+  assert.equal($("#task-11 .task-why").textContent, why);
+  const cancel = head(1942).querySelector('button[aria-label="Cancel plan 1942"]');
+  await fire(cancel, "click");
+  assert.ok($("#cancel-plan-dialog").open);
+  assert.match($("#cancel-plan-impact").textContent, /new on local/);
+  $("#cancel-plan-dialog").close();
+  assert.equal(requests.length, 0);
+
   // One plan that stopped: its card as before, titled with its plan ID, offering Resume….
   show({ tasks: first(), runs: [{ id: "r10" }], runLinks: [] });
   assert.equal(list.children.length, 1);

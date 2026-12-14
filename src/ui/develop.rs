@@ -1546,7 +1546,7 @@ pub(in crate::ui) mod tests {
         })
         .await
         .expect("an open sign-off");
-        let cancelled = crate::ui::cancel_running(&f.shared(), step, "the owner").await;
+        let cancelled = crate::ui::cancel_running(&f.shared(), step, "the owner", None).await;
         assert_eq!(cancelled, Ok(true));
 
         let session = f.messages(&id, 4).await;
@@ -1646,6 +1646,7 @@ pub(in crate::ui) mod tests {
         let cancelled = StepState::Cancelled {
             peer: None,
             by: "the owner".to_owned(),
+            why: None,
         };
         follow::step_changed(&s, "run-2", 6, "check", &cancelled);
         let tracked = crate::tracker::TrackedRun {
@@ -1774,6 +1775,7 @@ pub(in crate::ui) mod tests {
         let cancelled = crate::plan::StepState::Cancelled {
             peer: None,
             by: "the owner".to_owned(),
+            why: None,
         };
         follow::step_changed(&s, "run-1", 5, "check", &cancelled);
         let session = f.messages(&id, 2).await;

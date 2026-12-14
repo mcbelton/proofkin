@@ -134,7 +134,8 @@ function taskWait(t) {
   const { waiting, phase } = t.progress ?? {};
   switch (waiting) {
     case "github": return { kind: "external", text: "Waiting on GitHub" };
-    case "merge": return { kind: "external", text: "Waiting to merge" };
+    case "merge": return t.paused?.merge ? { kind: "person", text: "Waiting for the merge hold to be released" }
+      : { kind: "external", text: "Waiting to merge" };
     case "retry": return { kind: "external", text: "Waiting to retry" };
     case "peer": return { kind: "external", text: "Waiting for its peer" };
     case "folder": return { kind: "external", text: "Waiting for a folder" };
@@ -807,7 +808,7 @@ function taskNode(t, planGoing = false) {
     node.append(el("p", { class: "task-meta merge-held" },
       el("span", { class: "badge paused", text: "Merge held" }),
       t.status === "running" && t.progress?.ready_pull_request
-        ? ` Ready, held by ${since}. The boss merges it once you release the hold.`
+        ? ` Ready, held by ${since}. The boss merges it once the hold is released and CI is green.`
         : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold.`,
       mergeGoing ? el("button", {
         type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
@@ -844,7 +845,7 @@ function taskNode(t, planGoing = false) {
   }
   // Why it was cancelled or skipped (by you, a failed step, or the agent stopping).
   if (t.output && ["cancelled", "skipped"].includes(t.status)) {
-    node.append(el("p", { class: "task-meta task-why", text: t.output }));
+    node.append(t.status === "cancelled" ? cancellationLine(t.output) : el("p", { class: "task-meta task-why", text: t.output }));
   }
   if (t.preview) {
     const pack = t.preview_label === "review pack";
@@ -943,6 +944,12 @@ function planTitle(planId, steps) {
   return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · started ${stamp(steps[0].started_ms)}`;
 }
 
+function cancellationLine(output) {
+  const parts = output.split(/(\bplan \d+\b)/ig).map((part, i) => i % 2
+    ? el("a", { href: `#plan-${part.slice(5)}` }, part) : part);
+  return el("p", { class: "task-meta task-why" }, ...parts);
+}
+
 /** A plan run (here, or a team run this agent leads for a peer): how far it is, its
  * steps in the order they can run, then each step. In a family (`plans`, see planFamilies)
  * the runs that resume it show inside its card, and the outer card sums up the newest run. */
@@ -1023,6 +1030,7 @@ function planNode(planId, steps, plans = null) {
           : chip;
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
+  const cancellation = !active && steps.find((s) => s.status === "cancelled" && s.output)?.output;
   // Its owner paused it (#1035): every step's card carries who and when.
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
@@ -1072,6 +1080,7 @@ function planNode(planId, steps, plans = null) {
   },
     head, priority.error ?? null,
     el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
+    cancellation ? cancellationLine(cancellation) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,

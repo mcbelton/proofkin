@@ -889,14 +889,19 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     println!("  {n}: {label}");
                 }
             }
-            "/cancel" => match rest.trim().parse::<u64>() {
-                Ok(n) => match tasks.cancel(n, agent.name()).await {
+            "/cancel" => {
+                let rest = rest.trim();
+                let (id, why) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let Ok(n) = id.parse::<u64>() else {
+                    eprintln!("usage: /cancel <n> [why] (see /tasks)");
+                    continue;
+                };
+                match tasks.cancel(n, agent.name(), why).await {
                     Ok(Some(label)) => println!("=== {label} cancelled (task {n})"),
                     Ok(None) => eprintln!("no running task {n}; see /tasks"),
                     Err(e) => eprintln!("{e}"),
-                },
-                Err(_) => eprintln!("usage: /cancel <n> (see /tasks)"),
-            },
+                }
+            }
             "/ticket" => {
                 println!(
                     "{}",
@@ -1799,14 +1804,15 @@ impl RunningTasks {
     }
 
     /// Stops task `n`, waiting for a plan's final record before returning to the prompt.
-    async fn cancel(&self, n: u64, by: &str) -> Result<Option<String>, String> {
+    async fn cancel(&self, n: u64, by: &str, why: &str) -> Result<Option<String>, String> {
+        let why = proofkin::plan::control_reason(Some(why))?;
         let Some((label, control)) = self.inner.lock().unwrap().1.remove(&n) else {
             return Ok(None);
         };
         match control {
             TaskControl::Standalone(handle) => handle.abort(),
             TaskControl::Plan(plan) => {
-                plan.cancellation.request(by);
+                plan.cancellation.request_with_reason(by, why.as_deref());
                 if !plan.saved().await? {
                     return Ok(None);
                 }

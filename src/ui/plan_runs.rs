@@ -133,7 +133,8 @@ pub(super) async fn resume_run_for(
 /// Starts the run that resumes a stopped one (`ready`, see [`resume_run`]): its reused steps
 /// show as they ended there, the others as they go. Refused if the stopped run is being
 /// resumed already. It carries the session keeping watch as its origin when the stopped run
-/// did, or when lead session `session` asked for it and keeps watch (#1814).
+/// did, or when lead session `session` asked for it and keeps watch (#1814), and where the
+/// stopped run was started (`via`, #2435).
 pub(super) fn start_resumed(
     s: &AppState,
     ready: crate::resume::ReadyResume,
@@ -182,6 +183,7 @@ pub(super) fn start_resumed(
         by_watch,
         // It holds what the run it resumes held (#2454).
         paused: pauses.now(),
+        via: resumed.earlier.via.clone(),
         ..PlanProgress::default()
     };
     for (step, state) in &resumed.finished {
@@ -335,11 +337,11 @@ pub(super) fn spawn_plan(
     let cancellation = RunCancellation::default();
     // If the agent stopped while a cancellation's record was being saved, finish that
     // cancellation rather than starting any remaining work.
-    if let Some(by) = progress.finished.values().find_map(|state| match state {
-        StepState::Cancelled { by, .. } => Some(by),
+    if let Some((by, why)) = progress.finished.values().find_map(|state| match state {
+        StepState::Cancelled { by, why, .. } => Some((by, why)),
         _ => None,
     }) {
-        cancellation.request(by);
+        cancellation.request_with_reason(by, why.as_deref());
     }
     let (saved, wait_for_save) = watch::channel(None);
     // It stays paused as it was before a restart (#1035).
@@ -980,6 +982,7 @@ async fn run_plan_here(
     );
     let step_ids = progress.steps.clone();
     let by_watch = progress.by_watch;
+    let via = progress.via.clone();
     let squads = shared.squads.lock().unwrap().clone();
     let resuming = progress.resumes.clone();
     // Tracked runs get their issues before their steps start; one that goes on after a
@@ -1459,6 +1462,7 @@ async fn run_plan_here(
     run.by_watch = by_watch;
     // The run that resumes it holds what it held (#2454); kept even when that is nothing.
     run.holds = Some(crate::plan::RunHolds::of(&pauses.now()));
+    run.via = via;
     match (&resuming, &earlier) {
         (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),
         (Some(r), None) => run.resumes = Some(r.run.clone()),
@@ -1972,6 +1976,7 @@ mod tests {
         let ended = StepState::Cancelled {
             peer: None,
             by: "you".into(),
+            why: None,
         };
         PlanProgress {
             run_id: "run-kept".into(),

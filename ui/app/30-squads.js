@@ -668,6 +668,10 @@ function upsertTask(task) {
 }
 
 async function cancelTask(t, button) {
+  if (t.plan != null) {
+    openCancelPlan(t, button);
+    return;
+  }
   button.disabled = true;
   try {
     await api(`/api/tasks/${t.id}`, { method: "DELETE" });
@@ -675,6 +679,71 @@ async function cancelTask(t, button) {
     button.disabled = false;
     toast(err.message, "error");
   }
+}
+
+function openCancelPlan(task, opener) {
+  const steps = state.tasks.filter((s) => s.plan === task.plan);
+  // A step's pull request while it may be open: open on its card, else while the step goes on.
+  const pullOf = (s) => {
+    const pr = s.pull ?? s.progress?.pull;
+    const open = s.card?.pull?.state;
+    return pr && (open ? open === "open" : ["running", "waiting"].includes(s.status)) ? pr : null;
+  };
+  const running = steps.filter((s) => s.status === "running").map((s) => `${s.step} on ${s.target}`);
+  const waiting = steps.filter((s) => s.status === "waiting").map((s) => {
+    const pr = pullOf(s);
+    return `${s.step}${s.target ? ` on ${s.target}` : ""}${pr ? ` (pull request #${pr.number})` : ""}`;
+  });
+  const pulls = steps.flatMap((s) => {
+    const pr = pullOf(s);
+    return pr ? [`#${pr.number} (${s.step})`] : [];
+  });
+  const dialog = $("#cancel-plan-dialog");
+  const form = $("#cancel-plan-form");
+  const button = $("#cancel-plan-submit");
+  const error = $("#cancel-plan-error");
+  const field = $("#cancel-plan-why");
+  $("#cancel-plan-h").textContent = `Cancel plan ${task.plan}?`;
+  $("#cancel-plan-impact").textContent = running.length
+    ? `These running steps and their model sessions stop: ${running.join(", ")}.`
+    : "No step is running now.";
+  $("#cancel-plan-waiting").textContent = waiting.length
+    ? `These waiting steps won't run: ${waiting.join(", ")}.` : "No step is waiting to run.";
+  $("#cancel-plan-pulls").textContent = pulls.length
+    ? `These pull requests stay open: ${pulls.join(", ")}.` : "No open pull requests are known.";
+  field.value = "";
+  error.textContent = "";
+  button.disabled = false;
+  button.textContent = "Cancel plan";
+  let closed = false;
+  const submit = async (event) => {
+    event.preventDefault();
+    if (button.disabled) return;
+    button.disabled = true;
+    button.textContent = "Cancelling…";
+    error.textContent = "";
+    const why = field.value.trim();
+    try {
+      await api(`/api/tasks/${task.id}`, { method: "DELETE", ...(why ? { body: JSON.stringify({ why }) } : {}) });
+      if (!closed) dialog.close();
+    } catch (err) {
+      if (closed) toast(err.message, "error");
+      else {
+        error.textContent = err.message;
+        button.textContent = "Cancel plan";
+        button.disabled = false;
+      }
+    }
+  };
+  form.addEventListener("submit", submit);
+  dialog.addEventListener("close", () => {
+    closed = true;
+    form.removeEventListener("submit", submit);
+    if (opener.isConnected) opener.focus();
+    else document.getElementById(`plan-${task.plan}`)?.focus();
+  }, { once: true });
+  dialog.showModal();
+  $("#cancel-plan-back").focus();
 }
 
 async function retryStep(t, choice) {

@@ -922,6 +922,10 @@ function waitsCases() {
       progress: { phase: "pull_request", waiting: "merge", text: "ready to merge" },
       card: { kind: "pr", peer: "w", started_ms: ago(40), waits: [{ kind: "merge", since_ms: ago(1) }], pull: { state: "open", ci: "passing" } },
     }),
+    pr(76, "held-merge", {
+      paused: { merge: { by: "you", at_ms: ago(1) } },
+      progress: { phase: "pull_request", waiting: "merge", text: "ready to merge" },
+    }),
     task(69, "carol", "waiting", {
       after: ["design"], approval: true, target: "carol", approval_wait: { kind: "answer", owner: false },
       card: { kind: "approval", who: "@carol", peer: "carol", started_ms: ago(65), waits: [{ kind: "approval", since_ms: ago(65) }] },
@@ -951,6 +955,7 @@ function waitsCases() {
     ci: "Waiting for CI for 7 min",
     person: "Waiting for a person for 25 min",
     merge: "Waiting to merge for 1 min",
+    "held-merge": "Merge held by you for 1 min: the boss merges it once the hold is released and CI is green",
     carol: "Waiting for carol's approval for 1 h 5 min",
     mine: "Waiting for your approval for 2 min",
     redo: "Waiting: it asks carol again once impl is redone (round 1 of 2)",

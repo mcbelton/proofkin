@@ -412,7 +412,9 @@ impl ContinuedPull {
             {
                 (peer, machine_stop.as_ref().unwrap_or(error).clone())
             }
-            StepState::Cancelled { peer, by } => (peer, format!("the step was cancelled by {by}")),
+            StepState::Cancelled { peer, by, .. } => {
+                (peer, format!("the step was cancelled by {by}"))
+            }
             _ => return None,
         };
         receipt.pull.repository()?;
@@ -1035,7 +1037,7 @@ fn can_retarget(step: &Step, state: Option<&StepState>) -> bool {
     step.runs_model()
         || step.team.is_some()
         // A step cancelled while waiting on pause hasn't opened a pull request.
-        || (step.pr && matches!(state, Some(StepState::Cancelled { peer: None, by: _ })))
+        || (step.pr && matches!(state, Some(StepState::Cancelled { peer: None, .. })))
 }
 
 /// Whether `state` is a done step's that committed work.
@@ -1570,12 +1572,16 @@ impl Resumed {
 /// Marks `run` as the run that resumes `earlier`: it says so, naming that run's plan, it
 /// starts when that one did (so the reused steps' evidence falls within it), and it knows the
 /// keys of the peers that did the reused steps, as that run knew them. It carries the session
-/// keeping watch as its origin when `earlier` did (#1814, see [`RunRecord::by_watch`]).
+/// keeping watch as its origin when `earlier` did (#1814, see [`RunRecord::by_watch`]), and
+/// where `earlier` was started, unless it says where it was (#2435, see [`RunRecord::via`]).
 pub fn mark(run: &mut RunRecord, earlier: &RunRecord) {
     run.resumes = Some(earlier.id.clone());
     run.resumes_plan = earlier.plan;
     run.started_unix = earlier.started_unix;
     run.by_watch |= earlier.by_watch;
+    if run.via.is_none() {
+        run.via.clone_from(&earlier.via);
+    }
     let reused: BTreeSet<&str> = earlier
         .steps
         .iter()

@@ -2983,7 +2983,7 @@ impl StoppedPull<'_> {
                 assert_eq!(bare_git(self.origin, &["rev-parse", BRANCH]), head);
             }
             _ => assert!(
-                matches!(ship, StepState::Cancelled { peer: Some(peer), by } if peer == "you" && by == "boss"),
+                matches!(ship, StepState::Cancelled { peer: Some(peer), by, why: None } if peer == "you" && by == "boss"),
                 "{ship:?}"
             ),
         }
@@ -4551,6 +4551,7 @@ async fn run_case(gh: &Path, case: Case) {
                 StepState::Cancelled {
                     peer: Some("worker".into()),
                     by: "boss".into(),
+                    why: None,
                 },
             ),
         ]

@@ -10,7 +10,12 @@
 // logged to calls.jsonl, comments also to `state.comments`: each with its id, issue, body,
 // author (`state.login`, else alice, the account the agents share) and dates, which a test may
 // set. With `state.comment_first[number]` (`{ author, body }`), another agent comments on issue
-// `number` a moment before the boss's next comment there, as when both take it at once.
+// `number` a moment before the boss's next comment there, as when both take it at once. With
+// `state.lag[number]` (`{ hide, reads }`), the next `reads` lists of issue `number`'s comments
+// miss the comments whose ids `hide` names, as GitHub's lists may lag behind a comment just
+// posted. With `state.fail["METHOD endpoint"]` (`{ status, message, done }`), the next such call
+// fails with HTTP `status` saying `message`; with `done`, GitHub carried it out first, as when a
+// gateway loses its answer.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -30,7 +35,10 @@ fs.appendFileSync(path.join(__dirname, "calls.jsonl"),
   JSON.stringify({ method, endpoint, body }) + String.fromCharCode(10));
 
 const save = () => fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+const call = `${method} ${endpoint}`;
+const failing = (state.fail ?? {})[call];
 const reply = (value) => {
+  if (failing) refuse(failing.status, failing.message);
   console.log(JSON.stringify(value));
   process.exit(0);
 };
@@ -39,6 +47,11 @@ const refuse = (status, message) => {
   fs.writeSync(2, `gh: ${message} (HTTP ${status})`);
   process.exit(1);
 };
+if (failing) {
+  delete state.fail[call];
+  save();
+  if (!failing.done) refuse(failing.status, failing.message);
+}
 const url = "https://github.com/acme/app";
 const [where, query] = endpoint.split("?");
 const params = new URLSearchParams(query ?? "");
@@ -115,8 +128,15 @@ if (rest[0] === "issues") {
   if (rest[2] === "comments" && method === "GET") {
     const perPage = Number(params.get("per_page") ?? 30);
     const page = Number(params.get("page") ?? 1);
+    const lag = (state.lag ?? {})[issue.number];
+    if (lag) {
+      lag.reads -= 1;
+      if (lag.reads <= 0) delete state.lag[issue.number];
+      save();
+    }
     reply((state.comments ?? [])
       .filter((c) => c.issue === issue.number)
+      .filter((c) => !lag || !lag.hide.includes(c.id))
       .sort((a, b) => a.id - b.id)
       .slice((page - 1) * perPage, page * perPage)
       .map(commentJson));

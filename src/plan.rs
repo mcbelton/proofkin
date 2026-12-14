@@ -112,9 +112,11 @@ pub mod waits;
 
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{admits_step, work_folders, work_repo, work_repos};
+pub(crate) use controls::cancellation_text;
 pub use controls::{
     HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunHolds, RunMoves,
-    RunPauses, StepMoved, StepStopped, freeze_merges, move_refusal, parse_move_target,
+    RunPauses, StepMoved, StepStopped, control_reason, freeze_merges, move_refusal,
+    parse_move_target,
 };
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;
@@ -1464,6 +1466,8 @@ pub enum StepState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer: Option<String>,
         by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
     },
 }
 

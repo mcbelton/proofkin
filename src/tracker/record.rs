@@ -126,10 +126,13 @@ impl Run {
                 new.ended = Some(now);
                 new.result = Some(format!("skipped: {}", safe(reason, 300)));
             }
-            StepState::Cancelled { by, .. } => {
+            StepState::Cancelled { by, why, .. } => {
                 new.status = "🚫 cancelled".into();
                 new.ended = Some(now);
-                new.result = Some(format!("cancelled by {}", safe(by, 100)));
+                new.result = Some(format!(
+                    "cancelled by {}",
+                    comments::cancellation_actor(by, why.as_deref())
+                ));
             }
         }
         if new != old {
@@ -512,6 +515,44 @@ mod tests {
     use super::*;
     use crate::tracker::testing::{Fake, FakeIssue, config, done, evidence, problems, running};
     use crate::tracker::tracking::{start_planned, take_up_with};
+
+    #[tokio::test]
+    async fn a_cancelled_plans_github_record_keeps_its_reason_redacted() {
+        let fake = Fake::with(&[]);
+        let text = "build @worker:app Build it";
+        let plan = Plan::parse(text).unwrap();
+        let repo = TrackerConfig {
+            repo: "acme/cancel-record".into(),
+            ..config()
+        };
+        let tracking = start_planned(
+            fake.clone(),
+            repo,
+            &plan,
+            "r1",
+            "boss",
+            None,
+            &PlanInfo::default(),
+        )
+        .await
+        .unwrap();
+        let state = StepState::Cancelled {
+            peer: None,
+            by: "boss".into(),
+            why: Some("replaced by plan 1942 in /home/owner/private".into()),
+        };
+        tracking.update("build", &state);
+        let states = BTreeMap::from([("build".to_owned(), state)]);
+        let run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        tracking.finish(&run).await;
+        let edits = fake.edits.lock().unwrap();
+        let body = &edits.last().unwrap().1;
+        assert!(
+            body.contains("cancelled by boss") && body.contains("replaced by plan 1942"),
+            "{body}"
+        );
+        assert!(!body.contains("/home/owner"), "{body}");
+    }
 
     /// A tracked plan's record (#1030): one comment on its run's issue, headed by its plan ID
     /// and run ID, with its kind, effort and tracker, a table with every column, its

@@ -624,9 +624,6 @@ fn step_started(t: &TaskView) -> bool {
         })
 }
 
-/// The longest reason the owner may give for moving a step (#1309), in characters.
-const MAX_MOVE_WHY: usize = 300;
-
 /// When Move to… moves a running step (#1600): now, stopping it on its peer, or once the
 /// attempt its model is on, or a pull request step's round in progress, has ended. A step's
 /// last attempt ends the step, so such a step only moves now.
@@ -933,18 +930,7 @@ fn running_plan(shared: &Shared, plan: u64) -> Result<PlanControl, ApiError> {
 
 /// The reason its owner gave for a move, on one line (#1309), or a 400 for one too long.
 fn move_why(why: Option<&str>) -> Result<Option<String>, ApiError> {
-    let why = why
-        .map(crate::runs::one_line)
-        .filter(|why| !why.trim().is_empty());
-    if why
-        .as_ref()
-        .is_some_and(|why| why.chars().count() > MAX_MOVE_WHY)
-    {
-        return Err(bad_request(format!(
-            "say why in at most {MAX_MOVE_WHY} characters"
-        )));
-    }
-    Ok(why)
+    crate::plan::control_reason(why).map_err(bad_request)
 }
 
 /// Moves step `step` of running plan `plan` (its `control`) to `to` for `ask` (who moves it,
@@ -1625,7 +1611,7 @@ mod tests {
             move_to("build", "@worker", None).await,
             (409, json!("step build already runs on worker"))
         );
-        let long = "x".repeat(MAX_MOVE_WHY + 1);
+        let long = "x".repeat(301);
         assert_eq!(
             move_to("build", "@other", Some(&long)).await.0,
             400,
@@ -2033,7 +2019,7 @@ mod tests {
                 json!("pick a peer or squad other than worker for its steps")
             )
         );
-        let long = "x".repeat(MAX_MOVE_WHY + 1);
+        let long = "x".repeat(301);
         assert_eq!(
             error(move_peer_steps(&s, "worker", "@other", Some(&long))).0,
             400
