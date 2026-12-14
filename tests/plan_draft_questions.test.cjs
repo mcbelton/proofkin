@@ -13,6 +13,9 @@
 // - `none`: a draft that asks nothing, or an agent that answers no list, leaves Describe as it
 //   was: no questions, no answers in the next request, the plan shown in the view it is edited
 //   in, and Replace the plan in the editor? asked before a draft without a note replaces it.
+// - `run`: Run plan in the editor starts the plan whatever mode the message box is in, Chat (new)
+//   as after a page reload too: it puts the box in Plan, then sends the plan. A plan it can't run
+//   now (none, or the box still sending) leaves the editor open, saying why (#2459).
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -61,7 +64,8 @@ const OPTIONS = { providers: [{ provider: "copilot", model: "planner-1" }], trac
 /// views it shows (`views`; Describe draws itself as the editor's view does).
 function describeView() {
   mount(index, "form", 'class="plan-describe" id="plan-describe"');
-  for (const [tag, id] of [["textarea", "plan-editor-text"], ["textarea", "composer-input"], ["dialog", "plan-editor"]]) {
+  for (const [tag, id] of [["textarea", "plan-editor-text"], ["textarea", "composer-input"], ["dialog", "plan-editor"],
+    ["p", "plan-editor-error"]]) {
     const node = document.createElement(tag);
     node.setAttribute("id", id);
     body.append(node);
@@ -268,7 +272,85 @@ async function noneCases() {
   assert.deepEqual(requests.at(-1).body, { goal: GOAL, provider: "copilot", model: "planner-1" });
 }
 
-const sections = { questions: questionsCases, none: noneCases };
+// ---------- Run plan, whatever mode the message box is in (#2459) ----------
+async function runCases() {
+  // The message box with its mode switch as the page has it, and the plan editor; app.js's own
+  // Run plan and Send (submitComposer), the agent's answers played by a fake api.
+  mount(index, "div", 'class="segmented" role="radiogroup" aria-label="Send as"');
+  const make = (tag, id, parent = body) => {
+    const node = document.createElement(tag);
+    node.setAttribute("id", id);
+    parent.append(node);
+    return node;
+  };
+  const composer = make("textarea", "composer-input");
+  make("button", "send-btn").append(document.createElement("span"));
+  make("div", "plan-problems");
+  const dialog = make("dialog", "plan-editor");
+  const editor = make("textarea", "plan-editor-text", dialog);
+  const error = make("p", "plan-editor-error", dialog);
+  const requests = [];
+  const toasts = [];
+  const sandbox = loadApp({
+    document, Node, HTMLElement: Element, console, setTimeout, clearTimeout,
+    state: { mode: "chat", playbook: null }, chat: { active: "new" }, composerBusy: false, authLost: false,
+    developState: { editing: null },
+  });
+  Object.assign(sandbox, {
+    api: async (url, options = {}) => {
+      requests.push({ at: `${options.method ?? "GET"} ${url}`, body: options.body ? JSON.parse(options.body) : null });
+      return { plan: 7, steps: { core: 1, docs: 2 } };
+    },
+    toast: (text, kind) => toasts.push(kind ? `${kind}: ${text}` : text),
+    checkPlan: async () => true,
+    renderTaskOptions() {}, updateComposer() {},
+    planBuilder: { ready: () => true }, editorTrack: { ready: () => true }, planTrack: { ready: () => true },
+  });
+  const modes = () => $(".segmented").querySelectorAll('[role="radio"]')
+    .map((b) => [b.dataset.mode, b.getAttribute("aria-checked")]);
+  const open = (text) => {
+    editor.value = text;
+    dialog.showModal();
+  };
+
+  // A plan it can't run now: the editor stays open and says why, nothing is sent, and the
+  // message box stays in Chat.
+  open("  ");
+  assert.equal(sandbox.runPlanEditor(), null);
+  assert.equal(error.textContent, "Write a plan first: the editor is empty.");
+  open(PLAN);
+  sandbox.composerBusy = true;
+  assert.equal(sandbox.runPlanEditor(), null);
+  assert.equal(error.textContent, "The message box is still sending: run the plan once it has sent.");
+  sandbox.composerBusy = false;
+  assert.ok(dialog.open);
+  assert.equal(editor.value, PLAN);
+  assert.deepEqual([requests, toasts, sandbox.state.mode], [[], [], "chat"]);
+
+  // In Chat (new), as after a page reload, Run plan starts the plan: the box goes to Plan first,
+  // the editor closes, and the plan is sent as Plan's Send sends it.
+  await sandbox.runPlanEditor();
+  assert.equal(sandbox.state.mode, "plan");
+  assert.deepEqual(modes(), [["chat", "false"], ["task", "false"], ["plan", "true"], ["develop", "false"]]);
+  assert.equal(dialog.open, false);
+  assert.equal(error.textContent, "");
+  assert.deepEqual(requests, [{ at: "POST /api/plans", body: { text: PLAN.trim() } }]);
+  assert.deepEqual(toasts, ["Plan started: 2 steps"]);
+  assert.equal(composer.value, "", "the plan left the message box as it started");
+
+  // From Run task too; in Plan already, it stays there.
+  for (const mode of ["task", "plan"]) {
+    sandbox.setComposerMode(mode);
+    open(REVIEWED);
+    await sandbox.runPlanEditor();
+    assert.equal(sandbox.state.mode, "plan");
+    assert.deepEqual(requests.at(-1), { at: "POST /api/plans", body: { text: REVIEWED.trim() } });
+    assert.equal(dialog.open, false);
+  }
+  assert.equal(requests.length, 3);
+}
+
+const sections = { questions: questionsCases, none: noneCases, run: runCases };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {
   for (const name of chosen) {

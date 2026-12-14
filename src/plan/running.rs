@@ -668,6 +668,23 @@ fn quota_refused(result: &Result<Delivered>) -> bool {
         .is_ok_and(|delivered| delivered.refused && delivered.quota_refused)
 }
 
+/// Whether the peer running a step in `state` is this agent or one of its owner's own: only
+/// their development facts' word that a review round's threads were written by accounts the
+/// owner trusts counts (#2462). Another person's peer judges them by whom it trusts.
+fn reported_by_own(agent: &Agent, ctx: &RunContext, state: Option<&StepState>) -> bool {
+    let Some(StepState::Running { peer, .. }) = state else {
+        return false;
+    };
+    if peer == agent.name() {
+        return true;
+    }
+    let recipients = fresh_recipients(agent, ctx);
+    let trust = &recipients.trust;
+    trust
+        .get_by_name(peer)
+        .is_some_and(|found| trust.owns(&recipients.own, &found.id))
+}
+
 /// How a step's task on `peer` ended, for the run's ledger (#2267): `taken` says whether its
 /// owner (true) or the boss (false) took it back from its peer to move it, and `approve` whether
 /// the step is a sign-off, which finishes once it is answered, whatever the answer.
@@ -3923,7 +3940,12 @@ pub(crate) async fn run_plan_reporting(
             }
             Woke::Progress(id, mut progress) => {
                 // A development fact goes to the run's lessons, never on the step's card.
-                ctx.lessons.observe(&id, &mut progress);
+                let own = progress
+                    .lesson_fact
+                    .as_ref()
+                    .is_some_and(|fact| fact.trusted)
+                    && reported_by_own(agent, ctx, states.get(&id));
+                ctx.lessons.observe(&id, &mut progress, own);
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }

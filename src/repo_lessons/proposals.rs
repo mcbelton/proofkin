@@ -2,9 +2,11 @@
 //! linked repository wait until [`PROPOSE_AT`] do, or the oldest has waited a [`WEEK`]; then
 //! one pull request on a new `proofkin/lessons-…` branch adds them to the repository's
 //! development skill, a line each with its evidence in the skill's `## Lessons` section, for
-//! its owner to review (see [`tend`]). It changes nothing else, and nothing applies it:
+//! its owner to review (see [`tend`]). It changes nothing else. No peer approves it:
 //! `.proofkin/**` is among the paths no peer approves
-//! ([`crate::pulls::peer_approve::DEFAULT_NEVER_APPROVE`]), so a person merges it. Merged
+//! ([`crate::pulls::peer_approve::DEFAULT_NEVER_APPROVE`]). The boss follows it and merges it
+//! itself once it is ready, changes only lessons and passes the lesson checks again, as the
+//! repository's merge setting says ([`merge`], #2462). Merged
 //! lessons reach every peer through git, as the repository's skills do: the boss keeps no other
 //! copy to send.
 //!
@@ -25,6 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::merge::{self, Following, MergeMode};
 use super::{
     Account, Cited, Github, Lesson, Store, development_skill, ensure_commit, git, line, same, says,
     words,
@@ -45,15 +48,15 @@ const MAX_PER_PULL: usize = 20;
 /// The most rejected lessons remembered for a repository: the oldest go past it.
 const REJECTED: usize = 1000;
 /// The development skill's section lessons go in.
-const SECTION: &str = "## Lessons";
+pub(super) const SECTION: &str = "## Lessons";
 /// What a lessons pull request's branch starts with.
-const BRANCH: &str = "proofkin/lessons-";
+pub(super) const BRANCH: &str = "proofkin/lessons-";
 /// How much of a lesson's words a line that doesn't cite its evidence must say to be its line
 /// as the owner edited it, in percent.
 const SAYS_MOST: usize = 60;
 
 /// Why a lesson is remembered as rejected.
-const REMOVED: &str = "its line was removed in review";
+pub(super) const REMOVED: &str = "its line was removed in review";
 const CLOSED: &str = "its pull request closed without merging";
 /// Why a waiting lesson is left out of a lessons pull request, and forgotten.
 const SAID: &str = "the development skill says it already";
@@ -76,6 +79,13 @@ pub struct LessonsPull {
     pub at_unix: u64,
     /// Its lessons, in the order of their lines.
     pub lessons: Vec<Lesson>,
+    /// The boss's last commit on its branch: its head must hold it to merge (#2462). One
+    /// opened before it was kept: its base.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commit: String,
+    /// How the boss follows it to its merge (#2462).
+    #[serde(default, skip_serializing_if = "Following::is_empty")]
+    pub following: Following,
 }
 
 /// A lesson its owner rejected: it is never proposed again.
@@ -134,6 +144,18 @@ pub struct OpenPull {
     pub branch: String,
     pub file: String,
     pub at_unix: u64,
+    /// Why the boss doesn't merge it yet, or leaves it to its owner (#2462).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
+    /// Who holds it: the boss doesn't merge it until they release it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// The boss asks its owner to approve its merge, and they haven't yet.
+    pub asking: bool,
+    /// The commit whose merge the boss asks its owner to approve, while it asks: their
+    /// approval names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
 }
 
 /// What the boss keeps of a linked repository's development lessons, for its owner.
@@ -143,6 +165,8 @@ pub struct Listing {
     pub repository: String,
     /// Development lessons are on for it (the default).
     pub on: bool,
+    /// Who merges its lessons pull requests (#2462): `ask` by default.
+    pub merge: MergeMode,
     /// Its clone keeps skills in `.proofkin/skills/`: lessons need its development skill.
     pub skills: bool,
     /// Its open lessons pull request, if it has one.
@@ -154,7 +178,7 @@ pub struct Listing {
 
 impl Store {
     /// Remembers `rejected` as rejected: the oldest go past [`REJECTED`].
-    fn reject(&mut self, rejected: impl IntoIterator<Item = Rejected>) {
+    pub(super) fn reject(&mut self, rejected: impl IntoIterator<Item = Rejected>) {
         self.rejected.extend(rejected);
         let over = self.rejected.len().saturating_sub(REJECTED);
         self.rejected.drain(..over);
@@ -224,13 +248,22 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
     Ok(Listing {
         repository: repo.slug.clone(),
         on: !store.off,
+        merge: store.merge,
         skills: keeps_skills(&repo.path),
-        pull_request: store.pull.as_ref().map(|pull| OpenPull {
-            number: pull.number,
-            url: pull.url.clone(),
-            branch: pull.branch.clone(),
-            file: pull.file.clone(),
-            at_unix: pull.at_unix,
+        pull_request: store.pull.as_ref().map(|pull| {
+            let following = &pull.following;
+            let asking = following.asking.is_some() && following.approved != following.asking;
+            OpenPull {
+                number: pull.number,
+                url: pull.url.clone(),
+                branch: pull.branch.clone(),
+                file: pull.file.clone(),
+                at_unix: pull.at_unix,
+                waiting: following.waiting.clone(),
+                held: following.held.clone(),
+                asking,
+                asked: following.asking.clone().filter(|_| asking),
+            }
         }),
         lessons,
     })
@@ -361,8 +394,9 @@ pub(super) async fn tend_each(
 }
 
 /// Tends linked repository `repo`'s development lessons at `now` (Unix seconds), as `by`:
-/// follows its open lessons pull request until GitHub says it merged or closed (see
-/// [`followed`]), then opens one with the lessons waiting once they are due (see
+/// follows its open lessons pull request, merging it once it is ready as the repository's
+/// merge setting lets the boss (see [`merge::follow`]), until GitHub says it merged or closed
+/// (see [`followed`]); then opens one with the lessons waiting once they are due (see
 /// [`propose`]). One lessons pull request is open at a time, and nothing happens while lessons
 /// are off for the repository. What it did, in words.
 pub(crate) async fn tend(
@@ -372,6 +406,26 @@ pub(crate) async fn tend(
     by: &By,
     now: u64,
 ) -> Result<Vec<String>> {
+    tend_as(
+        github,
+        profile,
+        repo,
+        by,
+        merge::mode_of(profile, repo)?,
+        now,
+    )
+    .await
+}
+
+/// [`tend`], merging its lessons pull request as `mode` says.
+pub(super) async fn tend_as(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    mode: MergeMode,
+    now: u64,
+) -> Result<Vec<String>> {
     let _one = TENDING.lock().await;
     let store = Store::read(&profile.dir, repo)?;
     if store.off {
@@ -379,13 +433,27 @@ pub(crate) async fn tend(
     }
     let mut said = Vec::new();
     if let Some(pull) = &store.pull {
-        let merged = match crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?
-        {
+        let mut outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
+        if outcome == PullOutcome::Open {
+            let follows = merge::follow(github, profile, repo, by, mode, now).await?;
+            said.extend(follows.said);
+            if !follows.merged {
+                // Still open, or closed or reopened by the boss: the next tending goes on.
+                return Ok(said);
+            }
+            outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
+        }
+        let merged = match outcome {
             PullOutcome::Open => return Ok(said),
             PullOutcome::Merged(commit) => Some(commit),
             PullOutcome::Closed => None,
         };
-        said.extend(followed(github, profile, repo, by, pull, merged.as_deref(), now).await?);
+        // The pull request as the boss followed it to its merge: its lessons now.
+        let pull = Store::read(&profile.dir, repo)?
+            .pull
+            .filter(|open| open.number == pull.number)
+            .unwrap_or_else(|| pull.clone());
+        said.extend(followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?);
     }
     said.extend(propose(github, profile, repo, by, now).await?);
     Ok(said)
@@ -485,7 +553,7 @@ async fn followed(
 }
 
 /// `file` as `commit` of the clone at `clone` has it: empty when it hasn't the file.
-async fn file_at(clone: &Path, commit: &str, file: &str) -> Result<String> {
+pub(super) async fn file_at(clone: &Path, commit: &str, file: &str) -> Result<String> {
     let at = format!("{commit}:{file}");
     if git(clone, &["cat-file", "-e", &at]).await.is_err() {
         return Ok(String::new());
@@ -495,9 +563,7 @@ async fn file_at(clone: &Path, commit: &str, file: &str) -> Result<String> {
 
 /// Which of `lessons`, whose lines a lessons pull request added to a development skill whose
 /// file said `before`, are in it as it merged (`after`): each whose line is a line `after` has
-/// and `before` hadn't, as it was or as the owner edited it. An edited line still cites the
-/// lesson's evidence (its pull request and round), or says most of what the lesson says
-/// ([`SAYS_MOST`]); each line is one lesson's, the likeliest's.
+/// and `before` hadn't, as it was or as the owner edited it (see [`paired`]).
 fn kept_in(lessons: &[Lesson], before: &str, after: &str) -> Vec<bool> {
     let old: HashSet<&str> = before.lines().map(str::trim).collect();
     let added: Vec<&str> = after
@@ -505,6 +571,17 @@ fn kept_in(lessons: &[Lesson], before: &str, after: &str) -> Vec<bool> {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !old.contains(line))
         .collect();
+    paired(lessons, &added)
+        .iter()
+        .map(Option::is_some)
+        .collect()
+}
+
+/// The line of `added`, lines a lessons pull request added to a development skill, that is
+/// each of `lessons`' line, as it was or as the owner edited it, if one is. An edited line
+/// still cites the lesson's evidence (its pull request and round), or says most of what the
+/// lesson says ([`SAYS_MOST`]); each line is one lesson's, the likeliest's.
+pub(super) fn paired(lessons: &[Lesson], added: &[&str]) -> Vec<Option<usize>> {
     let mut pairs = Vec::new();
     for (at, lesson) in lessons.iter().enumerate() {
         let own = line_of(lesson);
@@ -523,15 +600,15 @@ fn kept_in(lessons: &[Lesson], before: &str, after: &str) -> Vec<bool> {
         }
     }
     pairs.sort_by_key(|&(score, at, on)| (std::cmp::Reverse(score), at, on));
-    let mut kept = vec![false; lessons.len()];
+    let mut lines = vec![None; lessons.len()];
     let mut taken = vec![false; added.len()];
     for (_, at, on) in pairs {
-        if !kept[at] && !taken[on] {
-            kept[at] = true;
+        if lines[at].is_none() && !taken[on] {
+            lines[at] = Some(on);
             taken[on] = true;
         }
     }
-    kept
+    lines
 }
 
 /// How much of `lesson`'s words `line` says, in percent.
@@ -545,7 +622,7 @@ fn says_of(line: &str, lesson: &str) -> usize {
 }
 
 /// Whether `line` cites one of `lesson`'s pieces of evidence: its pull request and round.
-fn cites(line: &str, lesson: &Lesson) -> bool {
+pub(super) fn cites(line: &str, lesson: &Lesson) -> bool {
     lesson.evidence.iter().any(|cited| {
         let piece = format!("#{} {}", cited.pull_request, cited.round);
         line.match_indices(&piece).any(|(at, _)| {
@@ -628,6 +705,8 @@ async fn propose(
         base,
         at_unix: now,
         lessons: chosen,
+        commit: commit.clone(),
+        following: Following::default(),
     };
     let n = pull.lessons.len();
     Store::update(&profile.dir, repo, |store| {
@@ -709,7 +788,7 @@ fn fitted(text: &str, fresh: &[Lesson]) -> (String, Vec<Lesson>) {
 
 /// `text`, a development skill's file, with `lines` at the end of its Lessons section, which
 /// is added at its end when it has none. Its line endings stay as they are.
-fn with_lessons(text: &str, lines: &[String]) -> String {
+pub(super) fn with_lessons(text: &str, lines: &[String]) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut all: Vec<&str> = text.lines().collect();
     let found = headings(&all);
@@ -762,7 +841,7 @@ fn with_lessons(text: &str, lines: &[String]) -> String {
 
 /// The headings of a skill file's `lines`, after its front matter and outside its code
 /// blocks: each line's index and level.
-fn headings(lines: &[&str]) -> Vec<(usize, usize)> {
+pub(super) fn headings(lines: &[&str]) -> Vec<(usize, usize)> {
     let opens = |line: &str| line.trim_start_matches('\u{feff}').trim_end() == "---";
     let body = match lines.first() {
         Some(first) if opens(first) => lines
@@ -804,7 +883,7 @@ fn headings(lines: &[&str]) -> Vec<(usize, usize)> {
 /// under the folder's worktrees, as a repository skill's pull request is (see
 /// [`crate::repo_skill::open_pull_request`]): the commit. The file is written with the line
 /// endings git checked it out with, so that only its lines change.
-async fn commit_file(
+pub(super) async fn commit_file(
     profile: &Profile,
     repo: &Repo,
     base: &str,
@@ -833,14 +912,14 @@ async fn commit_file(
 }
 
 /// The number of the pull request at `url`.
-fn number_of(url: &str) -> Option<u64> {
+pub(super) fn number_of(url: &str) -> Option<u64> {
     let (_, number) = url.trim().trim_end_matches('/').rsplit_once("/pull/")?;
     number.parse().ok().filter(|number| *number > 0)
 }
 
 /// The description of the lessons pull request that adds `lessons` to `file`, the
 /// repository's development skill.
-fn description(file: &str, lessons: &[Lesson]) -> String {
+pub(super) fn description(file: &str, lessons: &[Lesson]) -> String {
     let pulls: BTreeSet<u64> = lessons
         .iter()
         .flat_map(|lesson| &lesson.evidence)
@@ -865,14 +944,14 @@ fn description(file: &str, lessons: &[Lesson]) -> String {
 }
 
 /// `n` and `one` or `many`, as `n` is 1 or not: "1 lesson is", "2 lessons are".
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// Records `origin`, what happened to `repo`'s development lessons, which `by` did, in
 /// `profile`'s audit, with the SHA-256 and length of the text it is about (a lessons pull
 /// request's skill file, a rejected lesson's line; none for a switch change), not the text.
-fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: String) {
+pub(super) fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: String) {
     let provider = crate::plan_draft::provider_for(profile, None).unwrap_or(Provider::Copilot);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1019,6 +1098,7 @@ mod tests {
             }],
             run: "run-0".into(),
             at_unix,
+            review_trusted: None,
         }
     }
 

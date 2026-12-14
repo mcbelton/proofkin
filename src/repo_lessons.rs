@@ -66,8 +66,11 @@ use crate::tracker::{Api, GhApi};
 use crate::worktree::Worktree;
 use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, TaskContext};
 
+mod merge;
 mod proposals;
 
+pub(crate) use merge::Readiness;
+pub use merge::{Following, GRACE, MergeMode, approve, hold, mode_of, set_mode};
 pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
     line_of, listing, set_on, tend_all,
@@ -163,6 +166,12 @@ pub struct Observed {
     /// For a step's check: the attempt it failed in, and the later one it passed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<(u32, u32)>,
+    /// For a review round: every comment of the threads it fixed was written by an account
+    /// the worker trusts (one its trusted peers proved, or GitHub's Copilot code review), as
+    /// the worker found them (#2462). Only that is kept, not who wrote them. Absent, as from
+    /// an older worker: not trusted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
 }
 
 /// A review thread a round fixed: where it is, and its comments' text without who wrote them.
@@ -206,6 +215,7 @@ impl Observed {
             files: listed(files),
             threads: Vec::new(),
             attempts: None,
+            trusted: false,
         }
     }
 
@@ -220,7 +230,13 @@ impl Observed {
             files: listed(files),
             threads: threads.into_iter().take(MAX_THREADS).collect(),
             attempts: None,
+            trusted: false,
         }
+    }
+
+    /// The fact, saying whether accounts the worker trusts wrote all its threads.
+    pub(crate) fn trusted(self, trusted: bool) -> Self {
+        Self { trusted, ..self }
     }
 
     /// A progress that carries only this fact, saying what it is about.
@@ -260,6 +276,7 @@ impl Observed {
                 .map(Thread::cleaned)
                 .collect(),
             attempts: self.attempts,
+            trusted: self.trusted,
         }
     }
 }
@@ -503,6 +520,7 @@ impl FixedChecks {
                 files: listed(&files),
                 threads: Vec::new(),
                 attempts: Some((before.attempt, attempt)),
+                trusted: false,
             });
         }
         facts
@@ -525,7 +543,10 @@ struct Seen {
 impl Trace {
     /// Takes the development fact `progress` carries, if it carries one, off it into step
     /// `step`'s facts, and notes the pull request it names: a step's card never shows a fact.
-    pub fn observe(&self, step: &str, progress: &mut Progress) {
+    /// `own`: the peer that reported it is this agent or its owner's own. Only they judge a
+    /// review round's threads' authors by whom the owner trusts; another person's peer judges
+    /// them by whom it trusts, so its fact counts as from untrusted threads (#2462).
+    pub fn observe(&self, step: &str, progress: &mut Progress, own: bool) {
         let fact = progress.lesson_fact.take();
         if fact.is_none() && progress.pull.is_none() {
             return;
@@ -539,7 +560,9 @@ impl Trace {
             && seen.facts.len() < MAX_STEP_FACTS
         {
             let number = progress.pull.as_ref().map(|pull| pull.number);
-            seen.facts.push((number, fact.cleaned()));
+            let fact = fact.cleaned();
+            let trusted = fact.trusted && own;
+            seen.facts.push((number, Observed { trusted, ..fact }));
         }
     }
 }
@@ -697,6 +720,17 @@ pub(crate) trait Github: Send + Sync {
     async fn push(&self, repo: &Repo, commit: &str, branch: &str) -> Result<()>;
     /// Opens a pull request from `branch` into `repo`'s branch: its URL.
     async fn open(&self, repo: &Repo, branch: &str, title: &str, body: &str) -> Result<String>;
+    /// Whether lessons pull request `pull` of `repo` is ready for the boss to merge, as plan
+    /// pull requests are checked (#2462).
+    async fn readiness(&self, repo: &Repo, pull: &LessonsPull) -> Result<Readiness>;
+    /// Fetches `repo`'s branch `branch` into its clone: the commit it is at.
+    async fn fetch_branch(&self, repo: &Repo, branch: &str) -> Result<String>;
+    /// Pushes `commit`, made on `head`, to `repo`'s branch `branch` while it is at `head`.
+    async fn push_on(&self, repo: &Repo, branch: &str, head: &str, commit: &str) -> Result<()>;
+    /// Merges `repo`'s lessons pull request `pull`, whose node ID is `id`, at head `head`.
+    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<()>;
+    /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it.
+    async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
 }
 
 /// GitHub itself, with the profile's account.
@@ -733,6 +767,96 @@ impl Github for Account {
 
     async fn open(&self, repo: &Repo, branch: &str, title: &str, body: &str) -> Result<String> {
         self.creds.create_pr(repo, branch, title, body).await
+    }
+
+    async fn readiness(&self, repo: &Repo, pull: &LessonsPull) -> Result<Readiness> {
+        use crate::github::{UnattendedPull, UnattendedSeen};
+        let state = self
+            .creds
+            .pull_request_state(&repo.slug, pull.number)
+            .await?;
+        let data = crate::pulls::reviews::confirmed(state)?;
+        let pr = &data["repository"]["pullRequest"];
+        if let Some(readiness) = Readiness::before_reviews(pr, &repo.branch) {
+            return Ok(readiness);
+        }
+        if self
+            .creds
+            .changes_requested(&repo.slug, pull.number)
+            .await?
+        {
+            return Ok(Readiness::Waiting("a review asks for changes".into()));
+        }
+        // Its head must hold the boss's last commit on it, as a plan's must hold the signed
+        // work: one opened before the boss kept its commit holds its base.
+        let signed = if pull.commit.is_empty() {
+            &pull.base
+        } else {
+            &pull.commit
+        };
+        let pr = PullRef {
+            number: pull.number,
+            url: pull.url.clone(),
+        };
+        let checked = self
+            .creds
+            .check_unattended_pull(
+                &repo.host,
+                &repo.slug,
+                &pr,
+                &pull.branch,
+                signed,
+                &mut UnattendedSeen::default(),
+            )
+            .await;
+        Ok(match checked {
+            Ok(UnattendedPull::Ready { id, ready }) => Readiness::Ready {
+                id,
+                head: ready.head,
+            },
+            Ok(UnattendedPull::Waiting(why)) => Readiness::Waiting(why),
+            Ok(UnattendedPull::Merged | UnattendedPull::Closed) => {
+                Readiness::Waiting("GitHub reports it merged or closed".into())
+            }
+            // Failed checks, open threads, a head that isn't clean: not ready, in its words.
+            Err(error) => Readiness::Waiting(line(&format!("{error:#}"))),
+        })
+    }
+
+    async fn fetch_branch(&self, repo: &Repo, branch: &str) -> Result<String> {
+        self.creds
+            .fetch_pr_branch(repo, branch)
+            .await
+            .with_context(|| format!("fetching {}'s {branch}", repo.slug))
+    }
+
+    async fn push_on(&self, repo: &Repo, branch: &str, head: &str, commit: &str) -> Result<()> {
+        self.creds
+            .push_lessons_commit(repo, branch, head, commit)
+            .await
+    }
+
+    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<()> {
+        let ready = crate::protocol::ReadyPullRequest {
+            url: pull.url.clone(),
+            number: pull.number,
+            head: head.to_owned(),
+            without_ci: None,
+        };
+        self.creds.merge_plan_pull(&repo.slug, id, &ready).await
+    }
+
+    async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+        let state = self
+            .creds
+            .pull_request_state(&repo.slug, pull.number)
+            .await?;
+        let data = crate::pulls::reviews::confirmed(state)?;
+        let id = data["repository"]["pullRequest"]["id"]
+            .as_str()
+            .context("GitHub didn't identify the pull request")?;
+        self.creds.comment_on_pull_request(id, comment).await?;
+        self.creds.close_pull_request(id).await
     }
 }
 
@@ -1130,6 +1254,27 @@ pub struct Lesson {
     /// The run whose pull request taught it, and when it was kept.
     pub run: String,
     pub at_unix: u64,
+    /// For a lesson learned from rounds that include a review round, cited or not: whether
+    /// accounts the worker trusts wrote all those rounds' threads, which the model read as it
+    /// proposed it (#2462). Not who wrote them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_trusted: Option<bool>,
+}
+
+impl Lesson {
+    /// Whether a review thread that someone other than the owner or one of their trusted
+    /// peers may have written was among what the model read as it proposed it, cited or not:
+    /// the boss asks its owner before merging its line (#2462). One kept before it was
+    /// recorded counts as such when its evidence includes a review round.
+    pub fn from_untrusted_review(&self) -> bool {
+        match self.review_trusted {
+            Some(trusted) => !trusted,
+            None => self
+                .evidence
+                .iter()
+                .any(|cited| cited.round.starts_with("review-")),
+        }
+    }
 }
 
 /// A lesson the model proposed, as it gave it.
@@ -1198,6 +1343,15 @@ fn judge(
         .flat_map(|thread| &thread.comments)
         .map(String::as_str)
         .collect();
+    // The model read every round in `used`, whichever its lessons cite: a review thread
+    // someone untrusted wrote could have steered any of them.
+    let reviews: Vec<&Round> = used
+        .iter()
+        .copied()
+        .filter(|round| round.fact.kind == Kind::Review)
+        .collect();
+    let review_trusted =
+        (!reviews.is_empty()).then(|| reviews.iter().all(|round| round.fact.trusted));
     let mut known: Vec<String> = store.known().map(|lesson| lesson.text.clone()).collect();
     let number = pull.pull.number;
     let mut judged = Judged::default();
@@ -1222,6 +1376,8 @@ fn judge(
             Some(UNCITED)
         } else if repeats_thread(&text, &threads) {
             Some(REPEATS)
+        } else if let Some(why) = merge::unsafe_instruction(&text) {
+            Some(why)
         } else if says(&skill.body, &text) {
             Some(IN_SKILL)
         } else if store
@@ -1239,12 +1395,14 @@ fn judge(
             Some(why) => judged.refused.push((id, why)),
             None => {
                 known.push(text.clone());
+                let evidence = evidence.unwrap_or_default();
                 judged.kept.push(Lesson {
                     id,
                     text,
-                    evidence: evidence.unwrap_or_default(),
+                    evidence,
                     run: run.id.clone(),
                     at_unix: crate::runs::unix_now(),
+                    review_trusted,
                 });
             }
         }
@@ -1586,6 +1744,9 @@ struct Store {
     /// Its owner turned development lessons off for it (they are on by default).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     off: bool,
+    /// Who merges its lessons pull requests (#2462): `ask` unless its owner chose otherwise.
+    #[serde(skip_serializing_if = "MergeMode::is_ask")]
+    merge: MergeMode,
     /// The lessons waiting for a lessons pull request, oldest first.
     lessons: Vec<Lesson>,
     gathered: Vec<u64>,
@@ -1694,6 +1855,13 @@ mod tests {
         /// What it was asked, in order.
         calls: Mutex<Vec<String>>,
         opened: Mutex<Vec<Opened>>,
+        /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
+        readiness: Mutex<BTreeMap<u64, &'static str>>,
+        /// It refuses pushes on a pull request's branch.
+        refuses_updates: Mutex<bool>,
+        /// What happens, once, while it reads a pull request's readiness: what its owner does
+        /// while the boss follows it.
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     /// A pull request [`FakeGithub`] opened, with the commit its branch was pushed at.
@@ -1738,6 +1906,35 @@ mod tests {
 
         pub(super) fn opened(&self) -> Vec<Opened> {
             self.opened.lock().unwrap().clone()
+        }
+
+        /// Pull request `number` is `state`: `ready` to merge at its branch's head,
+        /// `outdated` (behind or in conflict with its base), else waiting for its checks.
+        pub(super) fn ready(&self, number: u64, state: &'static str) {
+            self.readiness.lock().unwrap().insert(number, state);
+        }
+
+        /// The commit branch `branch` is at.
+        pub(super) fn branch(&self, branch: &str) -> Option<String> {
+            self.pushed.lock().unwrap().get(branch).cloned()
+        }
+
+        /// Someone else pushed `commit` to branch `branch`.
+        pub(super) fn pushed_by_other(&self, branch: &str, commit: &str) {
+            self.pushed
+                .lock()
+                .unwrap()
+                .insert(branch.to_owned(), commit.to_owned());
+        }
+
+        /// It refuses every push on a pull request's branch from now on.
+        pub(super) fn refuse_updates(&self) {
+            *self.refuses_updates.lock().unwrap() = true;
+        }
+
+        /// `act` happens as it next reads a pull request's readiness.
+        pub(super) fn meanwhile(&self, act: impl FnOnce() + Send + 'static) {
+            *self.meanwhile.lock().unwrap() = Some(Box::new(act));
         }
     }
 
@@ -1800,6 +1997,77 @@ mod tests {
             });
             self.set(number, "OPEN", "");
             Ok(url)
+        }
+
+        async fn readiness(&self, _repo: &Repo, pull: &LessonsPull) -> Result<Readiness> {
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            if let Some(act) = meanwhile {
+                act();
+            }
+            let state = self.readiness.lock().unwrap().get(&pull.number).copied();
+            Ok(match state {
+                Some("ready") => Readiness::Ready {
+                    id: format!("PR_{}", pull.number),
+                    head: self.branch(&pull.branch).unwrap_or_default(),
+                },
+                Some("outdated") => Readiness::Outdated,
+                _ => Readiness::Waiting("waiting for GitHub checks to finish".into()),
+            })
+        }
+
+        async fn fetch_branch(&self, _repo: &Repo, branch: &str) -> Result<String> {
+            self.calls.lock().unwrap().push(format!("fetched {branch}"));
+            self.branch(branch)
+                .with_context(|| format!("no branch {branch}"))
+        }
+
+        async fn push_on(
+            &self,
+            _repo: &Repo,
+            branch: &str,
+            head: &str,
+            commit: &str,
+        ) -> Result<()> {
+            if *self.refuses_updates.lock().unwrap() {
+                anyhow::bail!("GitHub refused the push to {branch}");
+            }
+            anyhow::ensure!(self.branch(branch).as_deref() == Some(head), "stale info");
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("pushed on {branch}"));
+            self.pushed_by_other(branch, commit);
+            Ok(())
+        }
+
+        async fn merge(
+            &self,
+            _repo: &Repo,
+            pull: &LessonsPull,
+            id: &str,
+            head: &str,
+        ) -> Result<()> {
+            assert_eq!(id, format!("PR_{}", pull.number));
+            anyhow::ensure!(
+                self.branch(&pull.branch).as_deref() == Some(head),
+                "the head moved"
+            );
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("merged #{}", pull.number));
+            // It merges as its head: the skill there is the skill as it merged.
+            self.set(pull.number, "MERGED", head);
+            Ok(())
+        }
+
+        async fn close(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("closed #{}: {comment}", pull.number));
+            self.set(pull.number, "CLOSED", "");
+            Ok(())
         }
     }
 
@@ -1925,15 +2193,21 @@ mod tests {
         run
     }
 
-    /// The boss is told `fact` with step `step`'s progress, which names pull request `pull`.
+    /// The boss is told `fact` with step `step`'s progress, which names pull request `pull`, by
+    /// one of its owner's own peers.
     pub(super) fn told(trace: &Trace, step: &str, pull: Option<u64>, fact: Observed) {
+        told_by(trace, step, pull, fact, true);
+    }
+
+    /// [`told`], by one of its owner's own peers (`own`) or another person's.
+    fn told_by(trace: &Trace, step: &str, pull: Option<u64>, fact: Observed, own: bool) {
         let mut progress = Progress::new(Phase::PullRequest, "a round ended");
         progress.pull = pull.map(|number| PullRef {
             number,
             url: format!("https://github.com/acme/app/pull/{number}"),
         });
         progress.lesson_fact = Some(Box::new(fact));
-        trace.observe(step, &mut progress);
+        trace.observe(step, &mut progress, own);
         assert!(
             progress.lesson_fact.is_none(),
             "a step's card never shows a fact"
@@ -2149,6 +2423,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_review_rounds_threads_count_as_trusted_only_as_the_owners_own_peer_reports_them() {
+        let text = "A report's format and its fixture in tests/fixtures change together: the \
+                    snapshot tests compare them byte for byte.";
+        for (own, trusted, review_trusted) in [
+            (true, true, Some(true)),
+            (true, false, Some(false)),
+            (false, true, Some(false)),
+        ] {
+            let g = gathering().await;
+            let thread = Thread::new("src/report.rs:40", ["The fixture is stale."]);
+            let fixed = ["tests/fixtures/report.txt".to_owned()];
+            let fact = Observed::review(vec![thread], &g.fix, &fixed).trusted(trusted);
+            told_by(&g.trace, "ship", Some(12), fact, own);
+            let run = merged_run(&g.plan, &"b".repeat(40));
+            let cites = json!([{ "pull_request": 12, "round": "review-1", "commit": &g.fix[..8] }]);
+            let model = Scripted::new(&[answer(json!([{ "text": text, "evidence": cites }]))]);
+            g.gather(&model, "MERGED", &run).await;
+            let kept = lessons(&g.profile, &g.repo).unwrap();
+            let [lesson] = kept.as_slice() else {
+                panic!("one lesson: {kept:?}")
+            };
+            assert_eq!(
+                lesson.review_trusted, review_trusted,
+                "own {own}, {trusted}"
+            );
+            assert_eq!(lesson.from_untrusted_review(), review_trusted != Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lesson_citing_only_a_ci_round_counts_as_from_an_untrusted_review_the_model_read() {
+        let g = gathering().await;
+        let fixed = ["src/lib.rs".to_owned()];
+        told(
+            &g.trace,
+            "ship",
+            Some(12),
+            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+        );
+        let thread = Thread::new("src/report.rs:40", ["The fixture is stale."]);
+        let review = Observed::review(vec![thread], &g.fix, &fixed).trusted(false);
+        told(&g.trace, "ship", Some(12), review);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let text = "Sum totals in integer cents: floats round, and tests::totals_add_up compares \
+                    exact amounts.";
+        let cites = json!([{ "pull_request": 12, "round": "ci-1", "commit": &g.fix[..7] }]);
+        let model = Scripted::new(&[answer(json!([{ "text": text, "evidence": cites }]))]);
+        g.gather(&model, "MERGED", &run).await;
+        let prompt = &model.asked()[0].0.prompt;
+        assert!(prompt.contains("The fixture is stale."), "{prompt}");
+        let kept = lessons(&g.profile, &g.repo).unwrap();
+        let [lesson] = kept.as_slice() else {
+            panic!("one lesson: {kept:?}")
+        };
+        assert_eq!(lesson.evidence[0].round, "ci-1");
+        assert_eq!(lesson.review_trusted, Some(false));
+        assert!(lesson.from_untrusted_review());
+    }
+
+    #[tokio::test]
     async fn secrets_in_an_error_line_are_redacted_and_it_is_cut_to_300_characters_first() {
         let g = gathering().await;
         let token = format!("ghp_{}", "a1B2".repeat(9));
@@ -2172,6 +2506,7 @@ mod tests {
             files: vec!["src/lib.rs".into()],
             threads: Vec::new(),
             attempts: Some((1, 2)),
+            trusted: false,
         };
         told(&g.trace, "build", None, raw);
         let work = "b".repeat(40);
@@ -2470,6 +2805,7 @@ mod tests {
             files: vec!["src/lib.rs".into()],
             threads: Vec::new(),
             attempts: Some((1, 2)),
+            trusted: false,
         };
         for (steps, facts) in [
             ("build @bob:app Build it", 1),
@@ -2494,7 +2830,7 @@ mod tests {
                 number: 12,
                 url: "https://github.com/acme/app/pull/12".into(),
             });
-            trace.observe("ship", &mut opened);
+            trace.observe("ship", &mut opened, true);
             told(&trace, "build", None, fixed.clone());
             let run = merged_run(&plan, &"b".repeat(40));
             let rounds: usize = merged_pulls(&plan, &run, &trace)

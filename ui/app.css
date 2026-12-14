@@ -3339,6 +3339,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .merge-hold { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .merge-hold p { margin: 0; }
 .merge-hold .btn { margin-left: auto; }
+.merge-hold .row-actions { margin-left: auto; }
+.merge-hold .row-actions .btn { margin-left: 0; }
 .merge-held .btn { margin-left: 8px; }
 /* A pull request held while main is failing (#1879): Merge anyway… on its held line. */
 .merge-queue .btn, .merge-queue .merge-anyway-done { margin-left: 8px; }
