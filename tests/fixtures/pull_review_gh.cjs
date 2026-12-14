@@ -855,9 +855,15 @@ switch (op) {
     data({ repository: state.mergeSettings ?? { mergeCommitAllowed: true, squashMergeAllowed: true,
       rebaseMergeAllowed: true, viewerDefaultMergeMethod: "MERGE" } });
     break;
-  // The title and commits of pull request #7 the boss merges (#2496): `state.commitMessages`.
+  // The title and commits of pull request #7 the boss merges (#2496): `state.commitMessages`;
+  // or of another ready pull request a batch merges with it (#1174).
   case "PlanPullMerge":
     assert.ok(boss);
+    if (other(variables.number)) {
+      data({ repository: { pullRequest: { title: `Pull request #${variables.number}`,
+        baseRefName: "main", commits: { nodes: [{ commit: { message: "Other work" } }] } } } });
+      break;
+    }
     assert.equal(variables.number, 7);
     data({ repository: { pullRequest: { title: state.title ?? "Plan step", baseRefName: "main",
       commits: { nodes: (state.commitMessages ?? ["Signed work"]).map((message) =>
