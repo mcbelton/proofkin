@@ -20131,10 +20131,13 @@ fn machine_groups_show_the_hours_charts_check_costs_and_upgrade_notes() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Each machine under Peers shows the boss's capacity proposal for each of its peers (#1114):
-/// what it suggests, the evidence it saw, the limits it changes, when, and whether it was
-/// applied within the owner's ranges, sent to the owner or not sent, as text only
-/// (tests/capacity-proposal.test.cjs, run in node).
+/// Each machine under Peers shows the boss's capacity proposals for its peers (#1114): what
+/// each suggests and to which agents, one for each change (#2408), the evidence it saw, the
+/// limits it changes, when, and whether it was applied within the owner's ranges, sent to the
+/// owner or not sent, as text only; which agents enforce the machine's task budget and which
+/// run without one; and Dismiss, which says Dismissing… while the boss answers, takes the
+/// proposal off every card, leaves focus on the machine's next proposal or its heading, and
+/// shows a refusal under itself (tests/capacity-proposal.test.cjs, run in node).
 #[test]
 fn the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -34287,6 +34290,32 @@ fn inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and
 fn inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs() {
     let cases =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_assigned_work.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2563: the Inbox's setup controls work on the whole page. ui/index.html loads with
+/// every script its head names, in that order, each as the agent serves it, and the page wires
+/// itself up once they have all run (DOMContentLoaded), so app.js finds inbox.js's initInbox and
+/// every other function and value of a later script it looks for (inbox.js, standin.js,
+/// settings.js, start.js…), and its first read runs each loader it guards. The Ignored fold stays
+/// open, or closed, when the Inbox is drawn again. Clicked as a browser clicks them, Settings ›
+/// Inbox's Add a handler… and a handler's Change… open the handler dialog, whose built-in picker,
+/// Follow, Until and skill search work and whose Save sends the handler once (POST, or PUT to
+/// change one) and closes it; Assigned work › Change… opens its dialog, whose Save sends PUT
+/// /api/inbox/assigned-work once; a repository's Inbox settings in Settings › GitHub opens its
+/// dialog, whose Add a channel adds a row and whose Save sends PUT /api/inbox/repos once; Cancel
+/// sends nothing; until inbox.js wires them the dialogs' Saves are disabled; no form leaves the
+/// page, and the page shows no error (tests/inbox-page.test.cjs, run in node).
+#[test]
+fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox-page.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()

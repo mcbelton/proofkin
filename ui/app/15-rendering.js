@@ -1043,37 +1043,142 @@ function machineGroup(id, peers, samples = [], nowMs = 0) {
   if (m.checks_waiting) stats.push(`${m.checks_waiting} waiting for a check slot`);
   const warnings = [...new Set(reports.flatMap(machineWarnings))];
   return {
-    id, title: `Machine ${id.slice(0, 8)}`, stats, warnings, charts: machineCharts(samples, nowMs),
-    costs: machineCosts(peers), notes: machineNotes(peers), proposals: machineProposals(peers), peers,
+    id, title: `Machine ${id.slice(0, 8)}`, stats, budget: machineBudgetWords(reports, peers), warnings,
+    charts: machineCharts(samples, nowMs), costs: machineCosts(peers), notes: machineNotes(peers),
+    proposals: machineProposals(peers), peers,
   };
 }
 
-/** The boss's latest capacity proposal for each of `peers` (#1114), as its review left it:
- * what it suggests, its evidence, the limits it changes and what became of it. */
+/** `names` in words: "a", "a and b", "a, b and c". */
+function namesInWords(names) {
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0] ?? "";
+}
+
+/** Which of a machine's agents enforce its task budget, with each one's, and which run without
+ * one (#2408), as the boss merged their `reports` (`budgets`): "office and office2 enforce its
+ * task budget of 1; reader runs without one and starts tasks regardless". Without any budget,
+ * the most tasks its `peers` run by their slots. Null when the reports don't say (an agent's
+ * own report, or an older boss). */
+function machineBudgetWords(reports, peers) {
+  const enforced = new Map();
+  const without = new Set();
+  for (const report of reports) {
+    for (const [name, budget] of Object.entries(report?.budgets?.enforced ?? {})) enforced.set(name, budget);
+    for (const name of report?.budgets?.without ?? []) without.add(name);
+  }
+  if (!enforced.size && !without.size) return null;
+  if (!enforced.size) {
+    const slots = peers.reduce((sum, p) => sum + (p.load?.slots ?? 2), 0);
+    return `Without a task budget, its agents run up to ${slots} tasks`;
+  }
+  const byBudget = new Map();
+  for (const [name, budget] of [...enforced].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (!byBudget.has(budget)) byBudget.set(budget, []);
+    byBudget.get(budget).push(peerShown(name));
+  }
+  const enforcing = [...byBudget].sort((a, b) => a[0] - b[0]).map(([budget, names], i) => (i
+    ? `${namesInWords(names)} one of ${budget}`
+    : `${namesInWords(names)} ${names.length === 1 ? "enforces" : "enforce"} its task budget of ${budget}`));
+  const off = [...without].filter((name) => !enforced.has(name)).sort().map(peerShown);
+  const one = off.length === 1;
+  return off.length
+    ? `${enforcing.join(", ")}; ${namesInWords(off)} ${one ? "runs" : "run"} without one and ${one ? "starts" : "start"} tasks regardless`
+    : enforcing.join(", ");
+}
+
+/** The capacity proposals being dismissed (#2408), by id, and why each that failed did. */
+const capacityDismissing = new Set();
+const capacityDismissErrors = new Map();
+
+/** The boss's latest capacity proposals for `peers` (#1114), as its review left them: one for
+ * each change (its id, the same on each agent's card, #2408), the agents it goes to, what it
+ * suggests, its evidence, the limits it changes and what became of it at each agent. */
 function machineProposals(peers) {
-  return peers.filter((p) => p.capacity_proposal).map((p) => {
+  const shown = new Map();
+  for (const p of peers.filter((peer) => peer.capacity_proposal)) {
     const proposal = p.capacity_proposal;
     const owner = peerOwnerWords(p);
-    const status = {
+    const said = {
       applied: `Applied within ${owner}'s ranges`,
       offered: `Sent to ${owner} to apply on its own page: ${proposal.why}`,
       kept: `Not sent: ${proposal.why}`,
     }[proposal.status] ?? proposal.why ?? "";
-    return {
-      peer: peerShown(p.name), text: proposal.text, evidence: proposal.evidence ?? [], changed: proposal.changed ?? [],
-      at_ms: proposal.at_ms, status: proposal.status, said: status,
-    };
-  });
+    const id = typeof proposal.id === "string" && proposal.id ? proposal.id : null;
+    const key = id ?? `peer:${p.name}`;
+    const known = shown.get(key);
+    if (known) {
+      if (!known.outcomes.some((o) => o.said === said)) known.outcomes.push({ status: proposal.status, said });
+      continue;
+    }
+    const agents = Array.isArray(proposal.agents) && proposal.agents.length ? proposal.agents : [p.name];
+    shown.set(key, {
+      id, peer: peerShown(p.name), agents: agents.map(peerShown), text: proposal.text,
+      evidence: proposal.evidence ?? [], changed: proposal.changed ?? [], at_ms: proposal.at_ms,
+      outcomes: [{ status: proposal.status, said }],
+      dismissing: !!id && capacityDismissing.has(id), error: (id && capacityDismissErrors.get(id)) || null,
+    });
+  }
+  return [...shown.values()];
 }
 
-/** A capacity proposal on its machine's card: what the boss proposes for which peer, the
- * evidence it saw, the limits it changes, when, and what became of it. */
+/** A capacity proposal on its machine's card: what the boss proposes for which agents, the
+ * evidence it saw, the limits it changes, when, what became of it, and Dismiss (#2408). */
 function machineProposal(proposal) {
-  return el("div", { class: "machine-proposal", role: "group", "aria-label": `Capacity proposal for ${proposal.peer}` },
-    el("span", { class: "small", text: `Capacity proposal for ${proposal.peer}: ${proposal.text}` }),
+  const agents = namesInWords(proposal.agents);
+  return el("div", { class: "machine-proposal", role: "group", "aria-label": `Capacity proposal for ${agents}` },
+    el("span", { class: "small", text: `Capacity proposal for ${agents}: ${proposal.text}` }),
     el("ul", { class: "small limit-evidence", "aria-label": "Evidence" }, proposal.evidence.map((text) => el("li", { text }))),
     el("span", { class: "muted small", text: `Changes ${proposal.changed.join(", ")} · ${stamp(proposal.at_ms)}` }),
-    el("span", { class: proposal.status === "applied" ? "badge ok" : "badge warn", text: proposal.said }));
+    proposal.outcomes.map((o) => el("span", { class: o.status === "applied" ? "badge ok" : "badge warn", text: o.said })),
+    proposal.id ? el("button", {
+      type: "button", class: "btn small", "data-dismiss-proposal": proposal.id, disabled: proposal.dismissing,
+      title: "Take it off the card. The boss doesn't propose this change for this machine again for a day, unless new evidence comes",
+      onclick: () => dismissCapacityProposal(proposal.id),
+    }, proposal.dismissing ? "Dismissing…" : "Dismiss") : null,
+    proposal.error ? el("span", { class: "form-error", role: "alert", text: proposal.error }) : null);
+}
+
+/** The Dismiss button of capacity proposal `id` as the page shows it now, if it does. */
+function capacityDismissButton(id) {
+  return [...document.querySelectorAll("[data-dismiss-proposal]")]
+    .find((button) => button.getAttribute("data-dismiss-proposal") === id) ?? null;
+}
+
+/** Dismisses capacity proposal `id` (#2408): the boss takes it off each of its agents' cards
+ * and keeps the dismissal. Focus goes to the next proposal's Dismiss on the same machine, else
+ * the one before, else the machine's heading; a refusal shows in the boss's words under the
+ * button, which keeps focus. */
+async function dismissCapacityProposal(id) {
+  if (capacityDismissing.has(id)) return;
+  const card = capacityDismissButton(id)?.closest(".machine-group") ?? null;
+  const ids = card ? [...card.querySelectorAll("[data-dismiss-proposal]")]
+    .map((button) => button.getAttribute("data-dismiss-proposal")) : [];
+  const at = ids.indexOf(id);
+  const neighbour = at >= 0 ? ids[at + 1] ?? ids[at - 1] ?? null : null;
+  const machine = card?.getAttribute("data-machine") ?? null;
+  capacityDismissing.add(id);
+  capacityDismissErrors.delete(id);
+  renderPeers();
+  let dismissed = false;
+  try {
+    await api(`/api/capacity/proposals/${encodeURIComponent(id)}/dismiss`, { method: "POST" });
+    dismissed = true;
+    for (const p of state.peers) if (p.capacity_proposal?.id === id) p.capacity_proposal = null;
+  } catch (err) {
+    capacityDismissErrors.set(id, err.message);
+  } finally {
+    capacityDismissing.delete(id);
+    renderPeers();
+  }
+  if (!dismissed) {
+    capacityDismissButton(id)?.focus();
+    return;
+  }
+  const heading = machine === null ? null : [...document.querySelectorAll(".machine-group[data-machine]")]
+    .find((group) => group.getAttribute("data-machine") === machine)?.querySelector(".machine-name");
+  const next = neighbour ? capacityDismissButton(neighbour) : null;
+  if (next) next.focus();
+  else heading?.focus();
 }
 
 /** A machine's last hour before `nowMs` as small charts of processor use, memory in use and
@@ -1188,15 +1293,19 @@ function machineWarnings(m) {
 }
 
 /** A machine's row in the connected peers list: its heading with its mark (#1816), that this
- * agent is on it too (`same`), its numbers, warnings, charts, check costs, notes and proposals. */
+ * agent is on it too (`same`), its numbers, which agents enforce its task budget (#2408),
+ * warnings, charts, check costs, notes and proposals. Its heading takes focus once its last
+ * proposal is dismissed. */
 function machineGroupRow(group, same) {
   const costs = group.costs ?? [];
   const notes = group.notes ?? [];
-  return el("li", { class: "machine-group" },
-    el("h3", { class: "machine-name", text: group.title, title: group.id ? `Machine ${group.id}` : null },
-      machineMark(group.id)),
+  return el("li", { class: "machine-group", "data-machine": group.id ?? "" },
+    el("h3", {
+      class: "machine-name", text: group.title, title: group.id ? `Machine ${group.id}` : null, tabindex: "-1",
+    }, machineMark(group.id)),
     same ? el("span", { class: "machine-same" }, ...wholeWords(same)) : null,
     group.stats.length ? el("span", { class: "machine-stats", text: group.stats.join(" · ") }) : null,
+    group.budget ? el("span", { class: "machine-stats machine-budget", text: group.budget }) : null,
     group.warnings.length ? el("span", { class: "machine-warnings" },
       group.warnings.map((text) => el("span", { class: "badge warn", text }))) : null,
     group.charts?.length ? el("div", { class: "machine-charts" }, group.charts.map(machineChart)) : null,

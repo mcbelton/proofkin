@@ -803,7 +803,10 @@ pub struct PeerInfo {
     pub control_scope: crate::protocol::ControlScope,
     /// What it reports to controllers (as opposed to its normal peer load).
     pub availability: crate::protocol::PeerAvailability,
-    /// The machine it shares with other profiles in its Proofkin home, if it says.
+    /// The machine it shares with other profiles in its Proofkin home, if it says: in
+    /// [`Agent::peers`], as this agent counts that machine (see
+    /// [`crate::machine_link::merge`]): the busier report's work, the least task budget any of
+    /// its agents enforces (#2408), and its own limits.
     pub machine: Option<MachineInfo>,
     /// Its providers' default models and the ones tasks may ask for (empty: it didn't
     /// say, as older peers don't, or any model).
@@ -1862,7 +1865,8 @@ impl Agent {
                 load.quota = self.inner.quota_stand(&peer.id);
             }
         }
-        // One machine's reports, its homes' and its WSL guests' (#2268), as one machine.
+        // One machine's reports, its homes' and its WSL guests' (#2268), as one machine, with the
+        // least task budget its agents enforce and each peer's own limits (#2408).
         let own = self.inner.slots.lock().unwrap().machine.clone();
         crate::machine_link::merge(&mut peers, own.as_ref());
         peers.sort_by(|a, b| a.name.cmp(&b.name));

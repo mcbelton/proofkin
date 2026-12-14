@@ -4,10 +4,13 @@
 //! squad, folder and check names: never paths, machine IDs or host names.
 //!
 //! The boss also reviews its peers' machines with it (see [`review`]): hourly, and when a
-//! machine stays under pressure (repeated waits for memory, disk or processors, or checks
-//! taking twice their usual time), it proposes changes to their limits with the evidence; and
-//! once more after a machine's work folders moved (see [`after_moves`]). A WSL agent its
-//! Windows host confirms is on the host's machine (see [`crate::machine_link`]).
+//! machine stays under pressure (repeated waits for memory or disk, checks taking twice their
+//! usual time, or processor use over its ceiling with harm besides), it proposes changes to
+//! their limits with the evidence; and once more after a machine's work folders moved (see
+//! [`after_moves`]). A WSL agent its Windows host confirms is on the host's machine (see
+//! [`crate::machine_link`]). Each agent enforces its own task budget, so a change to a
+//! machine's budget goes to each of its agents that doesn't enforce it yet (#2408). A change
+//! the owner dismissed isn't proposed again for a day without new evidence (see [`Dismissal`]).
 //! It applies one itself only within the owner's ranges and with automatic limits on (see
 //! [`act`]); otherwise the peer's owner gets it, to apply on the peer's own page.
 
@@ -303,22 +306,51 @@ pub struct LongCheck {
     pub usual_ms: u64,
 }
 
+/// Work of `peer` held for its machine's processor ceiling: a task or check whose progress
+/// said, last at `at_ms`, that it waited for the processors (#2408).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub peer: String,
+    pub at_ms: u64,
+}
+
+/// How long the boss doesn't propose a change again for a machine whose owner dismissed it,
+/// unless new evidence comes (see [`Dismissal`]).
+pub const DISMISSED_MS: u64 = 24 * HISTORY_MS;
+
+/// The owner dismissed the change to `limits` proposed for the machine `machine` (its ID) at
+/// `at_ms` (#2408): for [`DISMISSED_MS`] the boss doesn't propose it again for that machine,
+/// unless new evidence comes since: memory or disk went short [`PRESSURE_WAITS`] times, or a
+/// check went past twice its usual time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dismissal {
+    pub machine: String,
+    pub limits: ResourceLimits,
+    pub at_ms: u64,
+}
+
 /// What the boss saw of its peers' machines.
 pub struct Observed<'a> {
     pub peers: &'a [PeerInfo],
     pub history: &'a BTreeMap<String, Vec<MachineSample>>,
     pub looks: &'a BTreeMap<String, Looks>,
     pub long_checks: &'a [LongCheck],
+    /// The work held for the processor ceiling lately, each peer's latest.
+    pub held: &'a [Held],
+    /// The changes the owner dismissed.
+    pub dismissed: &'a [Dismissal],
     pub now_ms: u64,
 }
 
-/// The boss's review of each machine. A machine under pressure (work waited for memory,
-/// disk or processors [`PRESSURE_WAITS`] times in the hour, or [`LONG_CHECKS`] of its
-/// checks run past twice their usual time) gets a task budget one less than the most tasks
-/// that ran at once under that pressure, when that is lower than the budget it works within,
-/// and never a slot more. With `hourly`, a peer whose tasks waited in at least half of
-/// [`FEWEST_LOOKS`] or more looks while its machine stayed within its limits gets a slot
-/// more.
+/// The boss's review of each machine. A machine under pressure (work waited for memory or
+/// disk [`PRESSURE_WAITS`] times in the hour, or [`LONG_CHECKS`] of its checks run past twice
+/// their usual time, or processor use went over its ceiling [`PRESSURE_WAITS`] times with
+/// harm besides, see [`pressure`]) gets a task budget one less than the most tasks that ran
+/// at once under that pressure, when that is lower than the budget it works within, for each
+/// of its agents that doesn't enforce it yet, and never a slot more. With `hourly`, a peer
+/// whose tasks waited in at least half of [`FEWEST_LOOKS`] or more looks while its machine
+/// stayed within its limits gets a slot more. A change the owner dismissed for the machine
+/// isn't proposed again for a day, without new evidence (see [`Dismissal`]).
 pub fn review(observed: &Observed, hourly: bool) -> Vec<LimitProposal> {
     let mut machines: BTreeMap<&str, Vec<&PeerInfo>> = BTreeMap::new();
     for peer in observed.peers {
@@ -336,21 +368,128 @@ pub fn review(observed: &Observed, hourly: bool) -> Vec<LimitProposal> {
             .iter()
             .filter(|check| peers.iter().any(|peer| peer.name == check.peer))
             .collect();
+        let since = observed.now_ms.saturating_sub(HISTORY_MS);
+        let held: Vec<&Held> = observed
+            .held
+            .iter()
+            .filter(|held| held.at_ms >= since && peers.iter().any(|peer| peer.name == held.peer))
+            .collect();
         // A machine under pressure gets no slot more, even without a lower budget to propose.
-        if let Some(proposal) = pressure(&peers, info, samples, &hour, &long, observed.now_ms) {
-            proposals.push(proposal);
+        let lower = pressure(&peers, info, samples, &hour, &long, &held, observed.now_ms);
+        let mut found = Vec::new();
+        if !lower.is_empty() {
+            found = lower;
         } else if hourly
             && hour.memory_waits + hour.disk_waits + hour.cpu_waits == 0
             && long.len() < LONG_CHECKS
         {
-            proposals.extend(
+            found.extend(
                 peers
                     .iter()
                     .filter_map(|peer| more_slots(peer, observed, &hour)),
             );
         }
+        found.retain(|proposal| {
+            !observed.dismissed.iter().any(|dismissal| {
+                dismissal.machine == id
+                    && dismissal.limits == proposal.limits
+                    && observed.now_ms.saturating_sub(dismissal.at_ms) < DISMISSED_MS
+                    && !new_evidence(
+                        dismissal.at_ms,
+                        samples,
+                        &info.limits,
+                        &long,
+                        observed.now_ms,
+                    )
+            })
+        });
+        proposals.extend(found);
     }
     proposals
+}
+
+/// Whether more evidence came since `since_ms` than a proposal dismissed then had (#2408):
+/// memory or disk went short [`PRESSURE_WAITS`] times since in `samples` (by the agent's
+/// `limits`), or one of the checks running `long` now went past twice its usual time since.
+fn new_evidence(
+    since_ms: u64,
+    samples: &[MachineSample],
+    limits: &ResourceLimits,
+    long: &[&LongCheck],
+    now_ms: u64,
+) -> bool {
+    let mut was = samples
+        .iter()
+        .rev()
+        .find(|sample| sample.at_ms <= since_ms)
+        .map_or_else(
+            || crossed(&MachineSample::default(), limits),
+            |sample| crossed(sample, limits),
+        );
+    let (mut memory, mut disk) = (0, 0);
+    for sample in samples.iter().filter(|sample| sample.at_ms > since_ms) {
+        let now = crossed(sample, limits);
+        memory += u32::from(now.memory && !was.memory);
+        disk += u32::from(now.disk && !was.disk);
+        was = now;
+    }
+    let went_long = long.iter().any(|check| {
+        let started = now_ms.saturating_sub(check.elapsed_ms);
+        started.saturating_add(check.usual_ms.saturating_mul(2)) > since_ms
+    });
+    memory >= PRESSURE_WAITS || disk >= PRESSURE_WAITS || went_long
+}
+
+/// Whether `limits` proposed to `peer` are in effect there (#2408): its own task budget is the
+/// one proposed or past it the way the proposal went (lower, when it `lowers` the budget), and
+/// it has at least the slots proposed. None of them proposed: no.
+pub fn in_effect(limits: &ResourceLimits, lowers: bool, peer: &PeerInfo) -> bool {
+    let budget = limits.machine_tasks.map(|proposed| {
+        let own = peer
+            .machine
+            .as_ref()
+            .and_then(|machine| machine.budget_of(&peer.name));
+        own.is_some_and(|own| {
+            if lowers {
+                own <= proposed
+            } else {
+                own >= proposed
+            }
+        })
+    });
+    let slots = limits
+        .tasks
+        .map(|proposed| peer.load.is_some_and(|load| load.slots >= proposed));
+    match (budget, slots) {
+        (None, None) => false,
+        (budget, slots) => budget.unwrap_or(true) && slots.unwrap_or(true),
+    }
+}
+
+/// Whether `limits` lowers `peer`'s own task budget: it runs without one, or a higher one.
+pub fn lowers(limits: &ResourceLimits, peer: &PeerInfo) -> bool {
+    limits.machine_tasks.is_some_and(|proposed| {
+        peer.machine
+            .as_ref()
+            .and_then(|machine| machine.budget_of(&peer.name))
+            .is_none_or(|own| own > proposed)
+    })
+}
+
+/// Whether a machine stayed under its floors and ceiling (by its agent's `limits`) in all of
+/// its `samples` of the hour before `now_ms`, with one at least: a proposal made for it an
+/// hour ago or more no longer applies (#2408).
+pub fn calm_hour(samples: &[MachineSample], limits: &ResourceLimits, now_ms: u64) -> bool {
+    let since = now_ms.saturating_sub(HISTORY_MS);
+    let mut hour = samples
+        .iter()
+        .filter(|sample| sample.at_ms >= since)
+        .peekable();
+    hour.peek().is_some()
+        && hour.all(|sample| {
+            let over = crossed(sample, limits);
+            !(over.memory || over.disk || over.cpu)
+        })
 }
 
 /// "w1's machine", "the machine of w1 and w2".
@@ -358,14 +497,23 @@ fn machine_label(peers: &[&PeerInfo]) -> String {
     let mut names: Vec<&str> = peers.iter().map(|peer| peer.name.as_str()).collect();
     names.sort_unstable();
     match names.as_slice() {
-        [one] => format!("{one}'s machine"),
-        [rest @ .., last] => format!("the machine of {} and {last}", rest.join(", ")),
         [] => "a machine".to_owned(),
+        [one] => format!("{one}'s machine"),
+        _ => format!("the machine of {}", and_list(&names)),
+    }
+}
+
+/// "w1", "w1 and w2", "w1, w2 and w3".
+fn and_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
 /// The report of the machine `peers` share (grouped by it): one of its own agents', rather
-/// than a WSL guest's (#2268, see [`crate::machine_link`]), whose limits are the guest's.
+/// than a WSL guest's (#2268, see [`crate::machine_link`]), with that agent's own limits.
 fn host_report<'a>(peers: &[&'a PeerInfo]) -> &'a MachineInfo {
     let reports = || peers.iter().filter_map(|peer| peer.machine.as_ref());
     reports()
@@ -374,76 +522,166 @@ fn host_report<'a>(peers: &[&'a PeerInfo]) -> &'a MachineInfo {
         .expect("grouped by machine")
 }
 
-/// The agent of `peers`' machine that a change to its task budget goes to: one of the
-/// machine's own agents that lets the boss change its limits, else the first of them. None
-/// when all of `peers` are WSL guests (#2268): their host is the boss's own machine, and a
-/// guest's budget counts only its own tasks.
-fn budget_holder<'a>(peers: &[&'a PeerInfo]) -> Option<&'a PeerInfo> {
-    let hosts = || {
-        peers.iter().copied().filter(|peer| {
-            peer.machine
-                .as_ref()
-                .is_some_and(|machine| machine.joined_from.is_none())
+/// The agents of `peers`' machine whose own task budget counts the machine's tasks, sorted by
+/// name, each with the budget it enforces, none for one that runs without a budget (#2408,
+/// see [`MachineInfo::budgets`]). Its own agents, never its WSL guests (#2268): a guest's
+/// budget counts only its own home's tasks, and when all of `peers` are guests, their host is
+/// the boss's own machine.
+fn budget_agents<'a>(peers: &[&'a PeerInfo]) -> Vec<(&'a PeerInfo, Option<u32>)> {
+    let mut agents: Vec<(&PeerInfo, Option<u32>)> = peers
+        .iter()
+        .filter_map(|peer| {
+            let machine = peer.machine.as_ref()?;
+            machine
+                .joined_from
+                .is_none()
+                .then(|| (*peer, machine.budget_of(&peer.name)))
         })
-    };
-    hosts()
-        .find(|peer| peer.can_control && peer.control_scope.limits)
-        .or_else(|| hosts().next())
+        .collect();
+    agents.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    agents
 }
 
-/// A lower task budget for a machine under pressure, proposed to the agent on it that holds
-/// its budget (see [`budget_holder`]): one less than the most tasks that ran at once under
-/// that pressure, so that it would have run fewer. None when at most one task ran at once (a
-/// single task's pressure is the task's, not the budget's), when that budget is no lower than
-/// the one the machine works within: its own, else its agents' slots but a paused agent's (as
-/// in `room`), else the most tasks it ran at once in the hour; and when none of `peers` holds
-/// its budget.
+/// "its task budget is 4", or, when not all of its `agents` enforce the `least` one, which do:
+/// "office and office2 enforce its task budget of 1, office3 one of 3; reader runs without
+/// one" (#2408).
+fn budget_text(agents: &[(&PeerInfo, Option<u32>)], least: u32) -> String {
+    if agents.iter().all(|(_, own)| *own == Some(least)) {
+        return format!("its task budget is {least}");
+    }
+    let mut by_budget: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    let mut without = Vec::new();
+    for (peer, own) in agents {
+        match own {
+            Some(budget) => by_budget
+                .entry(*budget)
+                .or_default()
+                .push(peer.name.as_str()),
+            None => without.push(peer.name.as_str()),
+        }
+    }
+    let mut parts = Vec::new();
+    for (budget, names) in by_budget {
+        parts.push(if budget == least {
+            let verb = if names.len() == 1 {
+                "enforces"
+            } else {
+                "enforce"
+            };
+            format!("{} {verb} its task budget of {least}", and_list(&names))
+        } else {
+            format!("{} one of {budget}", and_list(&names))
+        });
+    }
+    let mut text = parts.join(", ");
+    if !without.is_empty() {
+        let verb = if without.len() == 1 { "runs" } else { "run" };
+        text += &format!("; {} {verb} without one", and_list(&without));
+    }
+    text
+}
+
+/// `proposal` for each of `targets`, the agents of a machine's `agents` that a change to its
+/// task budget goes to, as each enforces its own (#2408): when they aren't all of them, its
+/// text names them, and says so when they all run without a budget.
+fn proposals_for(
+    proposal: LimitProposal,
+    targets: &[(&PeerInfo, Option<u32>)],
+    agents: usize,
+) -> Vec<LimitProposal> {
+    let mut text = proposal.text.clone();
+    if targets.len() < agents {
+        let names: Vec<&str> = targets.iter().map(|(peer, _)| peer.name.as_str()).collect();
+        text += &format!(" for {}", and_list(&names));
+        if targets.iter().all(|(_, own)| own.is_none()) {
+            let verb = if names.len() == 1 { "runs" } else { "run" };
+            text += &format!(", which {verb} without one");
+        }
+    }
+    targets
+        .iter()
+        .map(|(peer, _)| LimitProposal {
+            peer: peer.name.clone(),
+            text: text.clone(),
+            ..proposal.clone()
+        })
+        .collect()
+}
+
+/// A lower task budget for a machine under pressure: one less than the most tasks that ran at
+/// once under that pressure, so that it would have run fewer. Each agent enforces its own
+/// budget, so it goes to each of the machine's agents that doesn't enforce that one or a lower
+/// one yet (see [`budget_agents`]): those that run without a budget, and those whose own is
+/// higher (#2408). Processor use over the ceiling is pressure only with harm besides in the
+/// same hour: memory or disk ran short, a check runs past twice its usual time, or work was
+/// `held` for the processor ceiling. A build machine's work keeps its processors busy. None
+/// when at most one task ran at once (a single task's pressure is the task's, not the
+/// budget's), and when that budget is no lower than the one the machine works within: the
+/// least its agents enforce, else its agents' slots but a paused agent's (as in `room`), else
+/// the most tasks it ran at once in the hour. Where its agents enforce that budget or a lower
+/// one, though, those that don't get the least they enforce, as it is under pressure with harm:
+/// never a budget higher than one of its agents already enforces.
 fn pressure(
     peers: &[&PeerInfo],
     info: &MachineInfo,
     samples: &[MachineSample],
     hour: &LastHour,
     long: &[&LongCheck],
+    held: &[&Held],
     now_ms: u64,
-) -> Option<LimitProposal> {
-    let waits = [hour.memory_waits, hour.disk_waits, hour.cpu_waits];
-    if waits.iter().all(|&n| n < PRESSURE_WAITS) && long.len() < LONG_CHECKS {
-        return None;
+) -> Vec<LimitProposal> {
+    let short = hour.memory_waits >= PRESSURE_WAITS || hour.disk_waits >= PRESSURE_WAITS;
+    let harmed = short || !long.is_empty() || !held.is_empty();
+    let cpu = hour.cpu_waits >= PRESSURE_WAITS && harmed;
+    if !short && !cpu && long.len() < LONG_CHECKS {
+        return Vec::new();
     }
-    // The most tasks at once while it was past a floor or its ceiling, and, when only its
-    // checks running long put it under pressure, now.
+    // The most tasks at once while it was past a floor or its ceiling, when that counts, and,
+    // when only its checks running long put it under pressure, now.
     let since = now_ms.saturating_sub(HISTORY_MS);
     let past = samples
         .iter()
         .filter(|sample| sample.at_ms >= since)
         .filter(|sample| {
             let over = crossed(sample, &info.limits);
-            over.memory || over.disk || over.cpu
+            over.memory || over.disk || (cpu && over.cpu)
         })
         .map(|sample| sample.tasks)
         .max()
         .unwrap_or(0);
-    let now = if waits.iter().all(|&n| n < PRESSURE_WAITS) {
+    let now = if !short && !cpu {
         info.tasks_running
     } else {
         0
     };
     let tasks = past.max(now);
     if tasks <= 1 {
-        return None;
+        return Vec::new();
     }
-    let budget = tasks - 1;
+    let one_less = tasks - 1;
     let slots: u32 = peers
         .iter()
         .filter_map(|peer| peer.load.filter(|_| peer.pause().is_none()))
         .map(|load| load.slots)
         .sum();
-    let current = info
-        .task_budget
+    let agents = budget_agents(peers);
+    let enforced = agents.iter().filter_map(|(_, own)| *own).min();
+    let current = enforced
         .or((slots > 0).then_some(slots))
         .unwrap_or(hour.tasks_max);
-    if budget >= current {
-        return None;
+    // No lower than the budget its agents enforce, it only extends that budget to the agents
+    // that don't, never a higher one: under pressure, harm shows (see above).
+    if one_less >= current && enforced.is_none() {
+        return Vec::new();
+    }
+    let budget = one_less.min(current);
+    let targets: Vec<(&PeerInfo, Option<u32>)> = agents
+        .iter()
+        .copied()
+        .filter(|(_, own)| own.is_none_or(|own| own > budget))
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
     }
     let mut evidence = Vec::new();
     if hour.memory_waits >= PRESSURE_WAITS {
@@ -463,12 +701,21 @@ fn pressure(
             hour.disk_waits
         ));
     }
-    if hour.cpu_waits >= PRESSURE_WAITS {
+    if cpu {
         evidence.push(format!(
             "processor use went over {}% {} times in the last hour",
             info.limits.cpu_ceiling.unwrap_or(CPU_CEILING),
             hour.cpu_waits
         ));
+        if !held.is_empty() {
+            let mut names: Vec<&str> = held.iter().map(|held| held.peer.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            evidence.push(format!(
+                "work on {} waited for the processor ceiling in the last hour",
+                and_list(&names)
+            ));
+        }
     }
     if long.len() >= LONG_CHECKS {
         evidence.push(format!(
@@ -491,24 +738,25 @@ fn pressure(
     } else {
         ("ran", "while it was past a floor or its ceiling")
     };
-    evidence.push(format!(
-        "{tasks} tasks {ran} at once {when}: a budget of {budget} is one less"
-    ));
-    let agents = if peers.iter().any(|peer| peer.pause().is_some()) {
+    evidence.push(if budget == one_less {
+        format!("{tasks} tasks {ran} at once {when}: a budget of {budget} is one less")
+    } else {
+        format!("{tasks} tasks {ran} at once {when}")
+    });
+    let whose = if peers.iter().any(|peer| peer.pause().is_some()) {
         "its agents that aren't paused"
     } else {
         "its agents"
     };
-    evidence.push(match info.task_budget {
-        Some(_) => format!("its task budget is {current}"),
+    evidence.push(match enforced {
+        Some(least) => budget_text(&agents, least),
         None if slots == 0 => {
             format!("without a task budget, it ran up to {current} tasks at once in the last hour")
         }
-        None => format!("without a task budget, {agents} run up to {current} tasks"),
+        None => format!("without a task budget, {whose} run up to {current} tasks"),
     });
-    let target = budget_holder(peers)?;
-    Some(LimitProposal {
-        peer: target.name.clone(),
+    let proposal = LimitProposal {
+        peer: String::new(),
         limits: ResourceLimits {
             machine_tasks: Some(budget),
             ..ResourceLimits::default()
@@ -519,7 +767,8 @@ fn pressure(
             machine_label(peers)
         ),
         evidence,
-    })
+    };
+    proposals_for(proposal, &targets, agents.len())
 }
 
 /// A slot more for a peer whose tasks kept waiting while its machine had room.
@@ -562,12 +811,13 @@ fn more_slots(peer: &PeerInfo, observed: &Observed, hour: &LastHour) -> Option<L
 }
 
 /// A boss's look at a machine whose work folders moved (#2268): which machine and move, and
-/// the higher task budget it suggests, if the move freed processors for more tasks.
+/// the higher task budget it suggests, if the move freed processors for more tasks, for each
+/// of the machine's agents whose own budget is lower (#2408).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveLook {
     pub machine: String,
     pub at_ms: u64,
-    pub proposal: Option<LimitProposal>,
+    pub proposals: Vec<LimitProposal>,
 }
 
 /// The boss's look at each machine whose work folders moved (`proofkin setup work-drive`),
@@ -601,7 +851,7 @@ pub fn after_moves(observed: &Observed) -> Vec<MoveLook> {
         looks.push(MoveLook {
             machine: id.to_owned(),
             at_ms: moved.at_ms,
-            proposal: raise(&peers, info, &moved),
+            proposals: raise(&peers, info, &moved),
         });
     }
     looks
@@ -613,13 +863,18 @@ pub fn after_moves(observed: &Observed) -> Vec<MoveLook> {
 /// since, times that budget), make room for as many more tasks, each taking what a check keeps
 /// busy itself with antivirus's share since (or, where the checks' own use wasn't measured, its
 /// share of the machine's processors at that budget), at least one processor: up to double the
-/// budget. None when that is no task, for a machine without a task budget, when its budget
-/// changed since to below that one or to the one suggested or more, and when no agent of
-/// `peers` holds its budget (see [`budget_holder`]).
-fn raise(peers: &[&PeerInfo], info: &MachineInfo, moved: &WorkMove) -> Option<LimitProposal> {
-    let holder = budget_holder(peers)?;
-    let base = moved.budget?;
-    let current = info.task_budget?;
+/// budget. It goes to each of the machine's agents whose own budget is lower (see
+/// [`budget_agents`], #2408). None when that is no task, when none of its agents enforces a
+/// task budget, and when the least they enforce changed since to below that one or to the one
+/// suggested or more.
+fn raise(peers: &[&PeerInfo], info: &MachineInfo, moved: &WorkMove) -> Vec<LimitProposal> {
+    let agents = budget_agents(peers);
+    let (Some(base), Some(current)) = (
+        moved.budget,
+        agents.iter().filter_map(|(_, own)| *own).min(),
+    ) else {
+        return Vec::new();
+    };
     let (before, after) = (moved.before, moved.after);
     let each = before.antivirus.saturating_sub(after.antivirus);
     let freed = u64::from(each) * u64::from(base);
@@ -643,14 +898,14 @@ fn raise(peers: &[&PeerInfo], info: &MachineInfo, moved: &WorkMove) -> Option<Li
                 ),
             )
         }
-        (None, None) => return None,
+        (None, None) => return Vec::new(),
     };
     let more = u32::try_from(freed / per_task.max(1000))
         .unwrap_or(u32::MAX)
         .min(base);
     let budget = base.saturating_add(more);
     if more == 0 || current < base || current >= budget {
-        return None;
+        return Vec::new();
     }
     let mut evidence = vec![
         format!(
@@ -678,8 +933,13 @@ fn raise(peers: &[&PeerInfo], info: &MachineInfo, moved: &WorkMove) -> Option<Li
     if current != base {
         evidence.push(format!("its task budget is {current} now"));
     }
-    Some(LimitProposal {
-        peer: holder.name.clone(),
+    let targets: Vec<(&PeerInfo, Option<u32>)> = agents
+        .iter()
+        .copied()
+        .filter(|(_, own)| own.is_some_and(|own| own < budget))
+        .collect();
+    let proposal = LimitProposal {
+        peer: String::new(),
         limits: ResourceLimits {
             machine_tasks: Some(budget),
             ..ResourceLimits::default()
@@ -691,7 +951,8 @@ fn raise(peers: &[&PeerInfo], info: &MachineInfo, moved: &WorkMove) -> Option<Li
             thousandths(freed)
         ),
         evidence,
-    })
+    };
+    proposals_for(proposal, &targets, agents.len())
 }
 
 /// `n` thousandths of a processor, to a tenth: "2.8".
@@ -841,7 +1102,7 @@ worktree or a build cache); stagger heavy steps (long or memory-hungry checks, b
 (`about:`) why work goes where it does.";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::PeerLoad;
     use crate::protocol::{
@@ -849,10 +1110,12 @@ mod tests {
     };
 
     const GIB: u64 = 1 << 30;
-    const MACHINE: &str = "6c1d2f3a-0000-4000-8000-000000000001";
-    const NOW: u64 = 10 * HISTORY_MS;
+    pub(crate) const MACHINE: &str = "6c1d2f3a-0000-4000-8000-000000000001";
+    pub(crate) const NOW: u64 = 10 * HISTORY_MS;
 
-    fn peer(name: &str, slots: u32, running: u32, queued: u32) -> PeerInfo {
+    /// A peer `name` with `slots`, `running` and `queued` tasks, on [`MACHINE`] with a task
+    /// budget of 4.
+    pub(crate) fn peer(name: &str, slots: u32, running: u32, queued: u32) -> PeerInfo {
         PeerInfo {
             name: name.into(),
             version: None,
@@ -914,6 +1177,7 @@ mod tests {
                 guests: Vec::new(),
                 moved: None,
                 joined_from: None,
+                budgets: Default::default(),
             }),
             models: Default::default(),
             offers: Default::default(),
@@ -922,7 +1186,7 @@ mod tests {
     }
 
     /// A sample `minutes` before [`NOW`] with `memory` GiB available of 16 and `checks`.
-    fn sample(minutes: u64, memory: u64, tasks: u32, checks: u32) -> MachineSample {
+    pub(crate) fn sample(minutes: u64, memory: u64, tasks: u32, checks: u32) -> MachineSample {
         MachineSample {
             at_ms: NOW - minutes * 60_000,
             cpu_percent: Some(60),
@@ -1121,6 +1385,9 @@ mod tests {
         ]
     }
 
+    /// A machine under pressure gets a budget one less than the most tasks that ran at once
+    /// under it, with its evidence. Its agents each enforce their own budget of 4, so the lower
+    /// one goes to both (#2408).
     #[test]
     fn a_machine_under_pressure_gets_a_lower_budget_with_its_evidence() {
         let peers = [peer("w1", 2, 2, 0), peer("w2", 2, 1, 0)];
@@ -1131,12 +1398,16 @@ mod tests {
             history: &history,
             looks: &looks,
             long_checks: &[],
+            held: &[],
+            dismissed: &[],
             now_ms: NOW,
         };
         let proposals = review(&observed, false);
-        assert_eq!(proposals.len(), 1, "{proposals:?}");
+        let to: Vec<&str> = proposals.iter().map(|p| p.peer.as_str()).collect();
+        assert_eq!(to, ["w1", "w2"], "{proposals:?}");
+        assert_eq!(proposals[0].text, proposals[1].text);
+        assert_eq!(proposals[0].evidence, proposals[1].evidence);
         let proposal = &proposals[0];
-        assert_eq!(proposal.peer, "w1");
         // 3 tasks ran at once under that pressure: a budget of 2 would have run fewer.
         assert_eq!(proposal.limits.machine_tasks, Some(2));
         assert_eq!(
@@ -1165,7 +1436,7 @@ mod tests {
             },
             false,
         );
-        assert_eq!(slow.len(), 1, "{slow:?}");
+        assert_eq!(slow.len(), 2, "{slow:?}");
         // The 2 tasks running them run at once now.
         assert_eq!(
             slow[0].text,
@@ -1190,7 +1461,7 @@ mod tests {
             },
             false,
         );
-        assert_eq!(both.len(), 1, "{both:?}");
+        assert_eq!(both.len(), 2, "{both:?}");
         assert_eq!(both[0].limits.machine_tasks, Some(2));
         assert_eq!(both[0].text, proposal.text);
         // One long check alone isn't pressure, nor is a calm hour.
@@ -1207,7 +1478,9 @@ mod tests {
 
     /// Issue #1571: a paused peer's slots run nothing, so they don't count in the budget its
     /// machine works within, and the budget proposed is one less than the most tasks that ran
-    /// at once under pressure: 1 while 2 ran, not 3.
+    /// at once under pressure: 1 while 2 ran, not 3. Neither agent enforces a budget, so both
+    /// get it, the paused one too, which runs without one once it resumes (#2408). Processor
+    /// use over its ceiling is pressure here as w1's checks waited for it (#2408).
     #[test]
     fn a_paused_peers_slots_dont_count_and_the_budget_is_one_less_than_ran_under_pressure() {
         let mut peers = [
@@ -1234,15 +1507,22 @@ mod tests {
         };
         let history = busy(2);
         let looks = BTreeMap::new();
+        let held = [Held {
+            peer: "w1".into(),
+            at_ms: NOW - 20 * 60_000,
+        }];
         let observed = Observed {
             peers: &peers,
             history: &history,
             looks: &looks,
             long_checks: &[],
+            held: &held,
+            dismissed: &[],
             now_ms: NOW,
         };
         let proposals = review(&observed, false);
-        assert_eq!(proposals.len(), 1, "{proposals:?}");
+        let to: Vec<&str> = proposals.iter().map(|p| p.peer.as_str()).collect();
+        assert_eq!(to, ["w1", "w2"], "{proposals:?}");
         assert_eq!(proposals[0].limits.machine_tasks, Some(1));
         assert_eq!(
             proposals[0].text,
@@ -1253,6 +1533,7 @@ mod tests {
             proposals[0].evidence,
             [
                 "processor use went over 90% 4 times in the last hour",
+                "work on w1 waited for the processor ceiling in the last hour",
                 "2 tasks ran at once while it was past a floor or its ceiling: a budget of 1 is \
                  one less",
                 "without a task budget, its agents that aren't paused run up to 2 tasks",
@@ -1288,6 +1569,8 @@ mod tests {
             history: &calm,
             looks: &waiting,
             long_checks: &long,
+            held: &[],
+            dismissed: &[],
             now_ms: NOW,
         };
         let quiet = review(&meanwhile, true);
@@ -1322,6 +1605,8 @@ mod tests {
                 history: &history,
                 looks: &looks,
                 long_checks: &[],
+                held: &[],
+                dismissed: &[],
                 now_ms: NOW,
             },
             false,
@@ -1345,6 +1630,8 @@ mod tests {
             history: &calm,
             looks: &looks,
             long_checks: &[],
+            held: &[],
+            dismissed: &[],
             now_ms: NOW,
         };
         assert!(review(&observed, false).is_empty(), "only hourly");
@@ -1435,6 +1722,388 @@ mod tests {
         assert_eq!(prompt_text(&[]), "- none: no peer is connected\n");
     }
 
+    /// #2408: office and office2 enforce a task budget of 1 and reader runs without one, and
+    /// reader's report is the busiest: merged as the boss merges them, the machine keeps the
+    /// budget of 1. Processor use over the ceiling 4 times while 2 tasks ran at once gets no
+    /// proposal: it is no harm alone. With a check running past twice its usual time too,
+    /// reader alone gets the budget of 1, and the proposal names it; office and office2
+    /// enforce it already. Were office2's own budget 3, it would get it too.
+    #[test]
+    fn a_budget_the_machines_agents_enforce_goes_only_to_those_running_without_one() {
+        let on = |budgets: [Option<u32>; 3]| {
+            let mut peers = [
+                peer("office", 2, 1, 0),
+                peer("office2", 2, 0, 0),
+                peer("reader", 2, 1, 0),
+            ];
+            for (peer, budget) in peers.iter_mut().zip(budgets) {
+                let machine = peer.machine.as_mut().unwrap();
+                machine.task_budget = budget;
+                machine.tasks_running = 2;
+            }
+            peers[2].machine.as_mut().unwrap().checks_waiting = 2;
+            crate::machine_link::merge(&mut peers, None);
+            peers
+        };
+        let peers = on([Some(1), Some(1), None]);
+        for peer in &peers {
+            assert_eq!(peer.machine.as_ref().unwrap().task_budget, Some(1));
+        }
+        // Processor use over 90% four times, 2 tasks at once each time.
+        let mut samples = Vec::new();
+        for start in [50, 40, 30, 20] {
+            samples.push(sample(start, 6, 1, 0));
+            samples.push(MachineSample {
+                cpu_percent: Some(97),
+                ..sample(start - 2, 6, 2, 1)
+            });
+        }
+        let history = BTreeMap::from([(MACHINE.to_owned(), samples)]);
+        let looks = BTreeMap::new();
+        let observed = Observed {
+            peers: &peers,
+            history: &history,
+            looks: &looks,
+            long_checks: &[],
+            held: &[],
+            dismissed: &[],
+            now_ms: NOW,
+        };
+        let none = review(&observed, false);
+        assert!(none.is_empty(), "{none:?}");
+
+        let long = [LongCheck {
+            peer: "office".into(),
+            check: "test".into(),
+            elapsed_ms: 40 * 60_000,
+            usual_ms: 12 * 60_000,
+        }];
+        let harmed = Observed {
+            long_checks: &long,
+            ..observed
+        };
+        let proposals = review(&harmed, false);
+        assert_eq!(proposals.len(), 1, "{proposals:?}");
+        assert_eq!(proposals[0].peer, "reader");
+        assert_eq!(proposals[0].limits.machine_tasks, Some(1));
+        assert_eq!(
+            proposals[0].text,
+            "the machine of office, office2 and reader: processor use went over 90% 4 times in \
+             the last hour while 2 tasks ran at once; suggest a machine task budget of 1 for \
+             reader, which runs without one"
+        );
+        assert_eq!(
+            proposals[0].evidence,
+            [
+                "processor use went over 90% 4 times in the last hour",
+                "check test on office has run 40 min, usually 12 min",
+                "2 tasks ran at once while it was past a floor or its ceiling: a budget of 1 is \
+                 one less",
+                "office and office2 enforce its task budget of 1; reader runs without one",
+            ]
+        );
+
+        let higher = on([Some(1), Some(3), None]);
+        let proposals = review(
+            &Observed {
+                peers: &higher,
+                ..harmed
+            },
+            false,
+        );
+        let to: Vec<&str> = proposals.iter().map(|p| p.peer.as_str()).collect();
+        assert_eq!(to, ["office2", "reader"], "{proposals:?}");
+        assert!(
+            proposals[0]
+                .text
+                .ends_with("suggest a machine task budget of 1 for office2 and reader"),
+            "{proposals:?}"
+        );
+        assert_eq!(
+            proposals[0].evidence.last().unwrap(),
+            "office enforces its task budget of 1, office2 one of 3; reader runs without one"
+        );
+    }
+
+    /// #2408: office enforces a task budget of 1 and reader runs without one. Memory went short
+    /// 3 times while 4 tasks ran at once: reader gets office's budget of 1, not the 3 that is
+    /// one less, which would leave the machine running past the budget office enforces.
+    #[test]
+    fn an_agent_without_a_budget_gets_the_least_its_machine_enforces_not_a_higher_one() {
+        let mut peers = [peer("office", 2, 1, 0), peer("reader", 2, 1, 0)];
+        peers[1].machine.as_mut().unwrap().task_budget = None;
+        peers[0].machine.as_mut().unwrap().task_budget = Some(1);
+        crate::machine_link::merge(&mut peers, None);
+        let mut samples = Vec::new();
+        for minutes in [40, 30, 20] {
+            samples.push(sample(minutes, 1, 4, 1));
+            samples.push(sample(minutes - 1, 6, 1, 0));
+        }
+        let history = BTreeMap::from([(MACHINE.to_owned(), samples)]);
+        let looks = BTreeMap::new();
+        let proposals = review(
+            &Observed {
+                peers: &peers,
+                history: &history,
+                looks: &looks,
+                long_checks: &[],
+                held: &[],
+                dismissed: &[],
+                now_ms: NOW,
+            },
+            false,
+        );
+        let to: Vec<&str> = proposals.iter().map(|p| p.peer.as_str()).collect();
+        assert_eq!(to, ["reader"], "{proposals:?}");
+        assert_eq!(proposals[0].limits.machine_tasks, Some(1));
+        assert!(
+            proposals[0]
+                .text
+                .ends_with("suggest a machine task budget of 1 for reader, which runs without one"),
+            "{proposals:?}"
+        );
+        assert_eq!(
+            proposals[0].evidence[1..],
+            [
+                "4 tasks ran at once while it was past a floor or its ceiling",
+                "office enforces its task budget of 1; reader runs without one",
+            ]
+        );
+    }
+
+    /// w1 and w2, without a task budget, on a machine whose processor use went over 90% four
+    /// times while 3 tasks ran at once, and 1 GiB of memory left at each of `memory`'s minutes
+    /// ago (6 GiB a minute later): the samples, oldest first.
+    fn busy_processors(memory: &[u64]) -> ([PeerInfo; 2], BTreeMap<String, Vec<MachineSample>>) {
+        let mut peers = [peer("w1", 2, 1, 0), peer("w2", 2, 1, 0)];
+        for machine in peers.iter_mut().filter_map(|p| p.machine.as_mut()) {
+            machine.task_budget = None;
+        }
+        let mut samples = Vec::new();
+        for start in [50, 40, 30, 20] {
+            samples.push(sample(start, 6, 1, 0));
+            samples.push(MachineSample {
+                cpu_percent: Some(97),
+                ..sample(start - 2, 6, 3, 2)
+            });
+        }
+        for &minutes in memory {
+            samples.push(sample(minutes, 1, 3, 1));
+            samples.push(sample(minutes - 1, 6, 1, 1));
+        }
+        samples.sort_by_key(|sample| sample.at_ms);
+        (peers, BTreeMap::from([(MACHINE.to_owned(), samples)]))
+    }
+
+    /// #2408: processor use over the ceiling alone proposes nothing: a build machine keeps its
+    /// processors busy. It does with harm besides in the same hour: work held for the
+    /// processor ceiling, or a check running past twice its usual time; not with work held
+    /// more than an hour ago.
+    #[test]
+    fn processor_use_over_the_ceiling_alone_proposes_nothing() {
+        let (peers, history) = busy_processors(&[]);
+        let looks = BTreeMap::new();
+        let observed = Observed {
+            peers: &peers,
+            history: &history,
+            looks: &looks,
+            long_checks: &[],
+            held: &[],
+            dismissed: &[],
+            now_ms: NOW,
+        };
+        let alone = review(&observed, false);
+        assert!(alone.is_empty(), "{alone:?}");
+        let held_at = |minutes: u64| {
+            [Held {
+                peer: "w2".into(),
+                at_ms: NOW - minutes * 60_000,
+            }]
+        };
+        let long_ago = held_at(70);
+        let before = review(
+            &Observed {
+                held: &long_ago,
+                ..observed
+            },
+            false,
+        );
+        assert!(before.is_empty(), "held more than an hour ago: {before:?}");
+
+        let lately = held_at(10);
+        let held = review(
+            &Observed {
+                held: &lately,
+                ..observed
+            },
+            false,
+        );
+        let to: Vec<&str> = held.iter().map(|p| p.peer.as_str()).collect();
+        assert_eq!(to, ["w1", "w2"], "{held:?}");
+        assert_eq!(held[0].limits.machine_tasks, Some(2));
+        assert_eq!(
+            held[0].evidence[..2],
+            [
+                "processor use went over 90% 4 times in the last hour",
+                "work on w2 waited for the processor ceiling in the last hour",
+            ]
+        );
+        let long = running_long();
+        let slow = review(
+            &Observed {
+                long_checks: &long[..1],
+                ..observed
+            },
+            false,
+        );
+        assert_eq!(slow.len(), 2, "{slow:?}");
+        assert_eq!(slow[0].limits.machine_tasks, Some(2));
+    }
+
+    /// #2408: once the owner dismisses a budget proposed for a machine, the boss doesn't
+    /// propose it again for that machine within a day for the evidence it had, nor for memory
+    /// that went short before the dismissal or a check that ran long before it. It does for new
+    /// evidence since: memory going short 3 times, or a check going past twice its usual time.
+    /// Another change, or the same one for another machine, isn't held back.
+    #[test]
+    fn a_dismissed_proposal_isnt_proposed_again_within_a_day_but_is_for_new_memory_pressure() {
+        let (peers, history) = busy_processors(&[]);
+        let looks = BTreeMap::new();
+        let held = [Held {
+            peer: "w1".into(),
+            at_ms: NOW - 25 * 60_000,
+        }];
+        let observed = Observed {
+            peers: &peers,
+            history: &history,
+            looks: &looks,
+            long_checks: &[],
+            held: &held,
+            dismissed: &[],
+            now_ms: NOW,
+        };
+        let proposed = review(&observed, false);
+        assert_eq!(proposed.len(), 2, "{proposed:?}");
+        let budget = proposed[0].limits;
+        let dismissed = |machine: &str, limits| {
+            [Dismissal {
+                machine: machine.into(),
+                limits,
+                at_ms: NOW - 15 * 60_000,
+            }]
+        };
+        let same = dismissed(MACHINE, budget);
+        let after = Observed {
+            dismissed: &same,
+            ..observed
+        };
+        let again = review(&after, false);
+        assert!(again.is_empty(), "the same evidence: {again:?}");
+        // A day later, its hour of samples moved on with it, and it is proposed again.
+        let day_later: BTreeMap<String, Vec<MachineSample>> = history
+            .iter()
+            .map(|(id, samples)| {
+                let moved = samples
+                    .iter()
+                    .map(|s| MachineSample {
+                        at_ms: s.at_ms + DISMISSED_MS,
+                        ..s.clone()
+                    })
+                    .collect();
+                (id.clone(), moved)
+            })
+            .collect();
+        let held_later = [Held {
+            at_ms: held[0].at_ms + DISMISSED_MS,
+            ..held[0].clone()
+        }];
+        let later = review(
+            &Observed {
+                history: &day_later,
+                held: &held_later,
+                now_ms: NOW + DISMISSED_MS,
+                ..after
+            },
+            false,
+        );
+        assert_eq!(later.len(), 2, "a day later: {later:?}");
+
+        let other_change = dismissed(
+            MACHINE,
+            ResourceLimits {
+                machine_tasks: Some(1),
+                ..ResourceLimits::default()
+            },
+        );
+        let other_machine = dismissed(ELSEWHERE, budget);
+        for kept in [&other_change, &other_machine] {
+            let proposals = review(
+                &Observed {
+                    dismissed: kept,
+                    ..observed
+                },
+                false,
+            );
+            assert_eq!(proposals.len(), 2, "{kept:?}: {proposals:?}");
+        }
+
+        // Memory went short 3 times before the dismissal: not new.
+        let (_, earlier) = busy_processors(&[45, 35, 25]);
+        let old = review(
+            &Observed {
+                history: &earlier,
+                ..after
+            },
+            false,
+        );
+        assert!(old.is_empty(), "memory short before the dismissal: {old:?}");
+        // 3 times since: proposed again, the same budget, with the memory evidence first.
+        let (_, since) = busy_processors(&[12, 9, 6]);
+        let new = review(
+            &Observed {
+                history: &since,
+                ..after
+            },
+            false,
+        );
+        let to: Vec<&str> = new.iter().map(|p| p.peer.as_str()).collect();
+        assert_eq!(to, ["w1", "w2"], "{new:?}");
+        assert_eq!(new[0].limits, budget);
+        assert_eq!(
+            new[0].evidence[0],
+            "memory went under 2 GiB 3 times in the last hour"
+        );
+
+        // A check that went past twice its usual time before the dismissal isn't new; one
+        // that went past it since is.
+        let check = |elapsed: u64| {
+            [LongCheck {
+                peer: "w1".into(),
+                check: "test".into(),
+                elapsed_ms: elapsed * 60_000,
+                usual_ms: 12 * 60_000,
+            }]
+        };
+        let ran_long = check(40);
+        let kept = review(
+            &Observed {
+                long_checks: &ran_long,
+                ..after
+            },
+            false,
+        );
+        assert!(kept.is_empty(), "long before the dismissal: {kept:?}");
+        let runs_long = check(30);
+        let slow = review(
+            &Observed {
+                long_checks: &runs_long,
+                ..after
+            },
+            false,
+        );
+        assert_eq!(slow.len(), 2, "long since the dismissal: {slow:?}");
+    }
+
     const GUEST: &str = "6c1d2f3a-0000-4000-8000-000000000002";
     const ELSEWHERE: &str = "6c1d2f3a-0000-4000-8000-000000000003";
 
@@ -1481,6 +2150,8 @@ mod tests {
                 history: &history,
                 looks: &looks,
                 long_checks: &[],
+                held: &[],
+                dismissed: &[],
                 now_ms: NOW,
             },
             false,
@@ -1501,6 +2172,8 @@ mod tests {
                 history: &history,
                 looks: &looks,
                 long_checks: &[],
+                held: &[],
+                dismissed: &[],
                 now_ms: NOW,
             },
             true,
@@ -1512,10 +2185,11 @@ mod tests {
     /// measured it again, the boss looks at it: antivirus kept 1.5 processors busy for each
     /// check running before the move and 0.2 since, so at its budget of 4 the move freed 5.2
     /// processors, room for 2 more tasks of a check's 2.0 and antivirus's 0.2: it suggests a
-    /// budget of 6, to the machine's agent that holds it. It suggests nothing when antivirus
-    /// keeps the processors about as busy as before, without a task budget, or once the
-    /// budget changed since to less, or to 6 or more; and it doesn't look while the machine is
-    /// under pressure, nor at a machine whose work folders didn't move.
+    /// budget of 6, to each of the machine's agents, as each enforces its own budget (#2408).
+    /// It suggests nothing when antivirus keeps the processors about as busy as before,
+    /// without a task budget, or once the budget changed since to less, or to 6 or more; and
+    /// it doesn't look while the machine is under pressure, nor at a machine whose work folders
+    /// didn't move.
     #[test]
     fn a_move_that_freed_processors_gets_a_higher_budget_and_one_that_didnt_gets_none() {
         let moved = WorkMove {
@@ -1548,6 +2222,8 @@ mod tests {
                 history,
                 looks: &looks,
                 long_checks: &[],
+                held: &[],
+                dismissed: &[],
                 now_ms: NOW,
             })
         };
@@ -1557,8 +2233,11 @@ mod tests {
             (looked[0].machine.as_str(), looked[0].at_ms),
             (MACHINE, moved.at_ms)
         );
-        let proposal = looked[0].proposal.as_ref().unwrap();
-        assert_eq!(proposal.peer, "w1");
+        let proposals = &looked[0].proposals;
+        let to: Vec<&str> = proposals.iter().map(|p| p.peer.as_str()).collect();
+        assert_eq!(to, ["w1", "w2"], "each enforces its own budget of 4");
+        assert_eq!(proposals[0].text, proposals[1].text);
+        let proposal = &proposals[0];
         assert_eq!(proposal.limits.machine_tasks, Some(6));
         assert_eq!(
             proposal.text,
@@ -1586,7 +2265,7 @@ mod tests {
             ..moved
         };
         let looked = look(&on(Some(unmeasured), Some(5)), &calm);
-        let proposal = looked[0].proposal.as_ref().unwrap();
+        let proposal = &looked[0].proposals[0];
         assert_eq!(proposal.limits.machine_tasks, Some(6));
         assert_eq!(
             proposal.evidence[3..],
@@ -1606,10 +2285,10 @@ mod tests {
         };
         let nothing = look(&on(Some(same), Some(4)), &calm);
         assert_eq!(nothing.len(), 1, "{nothing:?}");
-        assert_eq!(nothing[0].proposal, None, "0.8 processors freed: no task's");
+        assert_eq!(nothing[0].proposals, [], "0.8 processors freed: no task's");
         for budget in [None, Some(3), Some(6)] {
             let looked = look(&on(Some(moved), budget), &calm);
-            assert_eq!(looked[0].proposal, None, "{budget:?}");
+            assert_eq!(looked[0].proposals, [], "{budget:?}");
         }
         assert!(look(&on(Some(moved), Some(4)), &pressured()).is_empty());
         assert!(look(&on(None, Some(4)), &calm).is_empty());

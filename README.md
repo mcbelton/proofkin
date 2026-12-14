@@ -788,11 +788,13 @@ on this machine: 3 of 3 in use**, and starts when a task ends on any of the work
 counts the budget too, by the last report of any member on the machine, since one agent's
 report can lag behind another's: it doesn't place a squad or `#any` step on any agent of a
 machine with no free slot while a member on another machine can take it, and doesn't move
-one there, nor a pull request step's round. A queued step or round that no member with room
-can take waits where it is for the first free slot, its card saying so
-([squads and plans](#squads-and-plans)). An agent in WSL counts with its Windows host's agents,
-against the budget they report, once they confirm it runs on their machine
-([WSL and its host](docs/wsl-host.md)).
+one there, nor a pull request step's round. Each worker enforces its own budget, so the boss
+counts the least that any of a machine's agents reports, which one without a budget doesn't
+erase, and its web UI gets which agents enforce one and which run without one (`budgets` in
+each peer's `machine`). A queued step or round that no member with room can take waits where
+it is for the first free slot, its card saying so ([squads and plans](#squads-and-plans)). An
+agent in WSL counts with its Windows host's agents, against the budget they report, once they
+confirm it runs on their machine ([WSL and its host](docs/wsl-host.md)).
 
 <a id="limits-per-agent"></a>**Limits per agent.** `proofkin agent limits --profile P` shows an agent's floors, processor
 ceiling, task budget, task slots and queue; options set them in its profile:
@@ -995,31 +997,51 @@ the leads are told to:
 
 The boss reviews its peers' machines every minute. It proposes a change at most once an
 hour per peer, in three cases:
-- **Pressure.** Work on a machine waited for memory, disk or the processors 3 times in the
-  last hour, or 2 of its checks are running past twice their usual time. The boss proposes
+- **Pressure.** Work on a machine waited for memory or disk 3 times in the last hour, or 2 of
+  its checks are running past twice their usual time. Processor use over the ceiling 3 times
+  counts only with harm besides in the same hour: memory or disk ran short, a check runs past
+  twice its usual time, or a task or check waited for the processor ceiling. A build machine
+  keeps its processors busy, so processor use alone proposes nothing. The boss proposes
   a machine task budget one less than the most tasks that ran at once under that pressure
   (while the machine was past a floor or its ceiling, or, when only checks running long put
   it under pressure, now), so that it would have run fewer. It proposes none when at most 1
   task ran at once (a single task's pressure is the task's, not the budget's), or when the
-  machine already works within that budget or a lower one: its task budget, or without one
-  its agents' slots, leaving out paused agents. A machine under pressure gets no slot more.
+  machine already works within that budget or a lower one: the least task budget its agents
+  enforce, or without one its agents' slots, leaving out paused agents. Where its agents
+  enforce a lower budget than that, the agents that don't get the least one enforced, never a
+  higher one. Each agent enforces its own budget, so the proposal goes to each of the
+  machine's agents that doesn't enforce it yet, and names them when others do: *… suggest a
+  machine task budget of 1 for reader, which runs without one*. A machine under pressure gets
+  no slot more.
 - **The hourly review.** A peer's tasks waited for its slots in at least half of 10 or more
   looks while its machine stayed within its limits. The boss proposes one slot more.
 - **After a move of work folders.** Once 3 checks ran where `proofkin setup work-drive` moved
   a profile's work folders, the boss looks once at what the move freed, while the machine
   stays within its limits. Where antivirus keeps enough fewer processors busy for each check
-  that more tasks fit at the machine's task budget, it proposes a higher one, at most double.
-  It proposes none for a machine without a task budget, or when the move freed less than a
-  task's processors ([after the move](docs/work-drive.md#after-the-move)). An agent in WSL
-  is reviewed with its Windows host's agents, as one machine ([WSL and its
-  host](docs/wsl-host.md)).
+  that more tasks fit at the machine's task budget, it proposes a higher one, at most double,
+  to each of its agents whose own budget is lower. It proposes none for a machine without a
+  task budget, or when the move freed less than a task's processors ([after the
+  move](docs/work-drive.md#after-the-move)). An agent in WSL is reviewed with its Windows
+  host's agents, as one machine ([WSL and its host](docs/wsl-host.md)).
 
 Each proposal comes with its evidence, for example *the machine of w1 and w2: memory went
 under 2 GiB 4 times in the last hour while 3 tasks ran at once; suggest a machine task
 budget of 2*. It goes to the boss's feed and to the machine's card under **Connected
-peers**. The card shows what was proposed, the evidence, the limits it changes, when, and
-what became of it: *Applied within w1's owner's ranges*, *Sent to w1's owner to apply on its
-own page: …* or *Not sent: …*.
+peers**. The card shows what was proposed and to which agents (one proposal for each change,
+whichever of the machine's agents it goes to), the evidence, the limits it changes, when, and
+what became of it at each agent: *Applied within w1's owner's ranges*, *Sent to w1's owner to
+apply on its own page: …* or *Not sent: …*. Under its numbers the boss's card says which of
+the machine's agents enforce its task budget and which run without one: *office and office2
+enforce its task budget of 1; reader runs without one and starts tasks regardless*, or,
+when none does, *Without a task budget, its agents run up to 8 tasks*. A proposal leaves the
+card once it no longer applies: its change is in effect at its agent; for a lower budget, the
+machine stayed under its floors and ceiling for an hour since; or a day passed without the
+boss proposing it again. The owner may dismiss a machine's proposal
+with its **Dismiss** button (`POST /api/capacity/proposals/{id}/dismiss`), which takes it off
+every card it is on and shows a refusal under the button. The boss keeps the dismissal for a
+day, across restarts, and doesn't propose that change for that machine again meanwhile,
+unless new evidence comes: memory or disk ran short 3 times since, or a check went past
+twice its usual time since.
 
 The boss applies a proposal itself only when both of these hold:
 - **Automatic limits** is on. It is off by default; find it in **Settings** under the

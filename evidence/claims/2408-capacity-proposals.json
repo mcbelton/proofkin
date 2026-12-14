@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-CPU-NEEDS-HARM-2408",
+      "area": "machines",
+      "claim": "Processor use over a machine's ceiling proposes a lower task budget only together with other evidence of harm in the same hour (issue #2408): memory or disk ran short, a check runs past twice its usual time, or a task or check of one of its agents waited for the processor ceiling. Processor use over the ceiling 4 times while 3 tasks ran at once proposes nothing alone, nor with work held for the processors more than an hour ago; with work held within the hour, or a check running long, it proposes a budget of 2, and the evidence names the agent whose work waited for the processor ceiling.",
+      "tests": [
+        "lib::capacity::processor_use_over_the_ceiling_alone_proposes_nothing",
+        "lib::capacity::a_paused_peers_slots_dont_count_and_the_budget_is_one_less_than_ran_under_pressure"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-LEAVES-CARD-2408",
+      "area": "machines",
+      "claim": "A capacity proposal stays on its machine's card only while it applies (issue #2408): it leaves once its change is in effect at its agent (a lowered budget the agent's own is at or under, a raised one it is at or over, the slots proposed), or once it lowers a budget, was made an hour ago or more and the machine stayed under its floors and ceiling for the last hour; a higher budget or a slot more, which apply on a calm machine, stays then; and any leaves a day after it was last made. Each card shows the proposal's id, the same for each of the machine's agents it goes to, the agents it names, and which of the machine's agents enforce a task budget, with each one's, and which run without one.",
+      "tests": [
+        "lib::ui::capacity::a_shown_proposal_leaves_the_card_once_its_budget_is_in_effect",
+        "lib::ui::capacity::a_higher_budget_stays_on_a_calm_machines_card_until_in_effect_or_a_day_on",
+        "lib::ui::capacity::the_feed_says_what_the_boss_saw_what_became_of_it_and_the_evidence"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-DISMISS-2408",
+      "area": "machines",
+      "claim": "The owner can dismiss a machine's capacity proposal (issue #2408, POST /api/capacity/proposals/{id}/dismiss): it leaves the card of each of the agents it went to, and the boss keeps the dismissal of that change for that machine in its profile for a day, across restarts. Meanwhile the review doesn't propose the same change for that machine again for the evidence it had, including memory that went short or a check that went long before the dismissal; it does for new evidence since, memory or disk going short 3 times or a check going past twice its usual time, and once the day is over. Another change, or the same change for another machine, isn't held back. An id no card shows dismisses nothing.",
+      "tests": [
+        "lib::capacity::a_dismissed_proposal_isnt_proposed_again_within_a_day_but_is_for_new_memory_pressure",
+        "lib::ui::capacity::a_dismissed_proposal_leaves_each_of_its_agents_cards_and_is_kept"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-CARD-UI-2408",
+      "area": "web-ui",
+      "claim": "In the web UI (issue #2408), the boss's machine card says which of the machine's agents enforce its task budget, with each one's, and which run without one (\"office and office2 enforce its task budget of 1; reader runs without one and starts tasks regardless\"), and \"Without a task budget, its agents run up to N tasks\" only when none does. It shows one capacity proposal for each change, by its id, with the agents it goes to and what became of it at each. Its Dismiss button posts to /api/capacity/proposals/{id}/dismiss, says Dismissing… and is disabled while the boss answers, then takes the proposal off every agent's card and moves focus to the machine's next proposal's Dismiss, else the machine's heading; a refusal shows under it in the boss's words, with role alert, and focus stays on it.",
+      "tests": [
+        "ui::the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence"
+      ]
+    }
+  ]
+}

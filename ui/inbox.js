@@ -2550,6 +2550,8 @@ async function submitInboxAssigned(e) {
 function initInboxAssigned() {
   $("#inbox-assigned-change").addEventListener("click", (e) => openInboxAssigned(e.currentTarget));
   $("#inbox-assigned-form").addEventListener("submit", submitInboxAssigned);
+  // As the handler dialog's: enabled only once its form is wired (#2563).
+  $("#inbox-assigned-save").disabled = false;
   $("#inbox-assigned-cancel").addEventListener("click", () => $("#inbox-assigned-dialog").close());
   for (const id of ["me", "members"]) {
     $(`#inbox-assigned-${id}`).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
@@ -2565,6 +2567,9 @@ function initInboxAssigned() {
 function initInboxHandlers() {
   $("#inbox-handler-add").addEventListener("click", (e) => openInboxHandler(null, e.currentTarget));
   $("#inbox-handler-form").addEventListener("submit", submitInboxHandler);
+  // Save stays disabled in the page until its form is wired, so it can't close the dialog as if
+  // it had saved (#2563).
+  $("#inbox-handler-save").disabled = false;
   $("#inbox-handler-cancel").addEventListener("click", () => $("#inbox-handler-dialog").close());
   $("#inbox-handler-skill-search").addEventListener("input", inboxHandlerShowSkills);
   $("#inbox-handler-skill-all").addEventListener("click", () => {
@@ -2601,6 +2606,8 @@ function initInbox() {
     if (!fold.hidden) inboxState.ignoredOpen = fold.open;
   });
   $("#inbox-repo-form").addEventListener("submit", submitInboxRepo);
+  // As the handler dialog's: enabled only once its form is wired (#2563).
+  $("#inbox-repo-save").disabled = false;
   $("#inbox-repo-cancel").addEventListener("click", () => $("#inbox-repo-dialog").close());
   $("#inbox-repo-add-channel").addEventListener("click", () => {
     const row = inboxChannelRow();

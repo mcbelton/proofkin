@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-SETUP-ON-THE-PAGE",
+      "area": "inbox",
+      "claim": "The Inbox's setup controls work on the whole page (#2563). The page wires itself up once every script it loads has run (DOMContentLoaded), so app.js finds inbox.js's initInbox, which loads after it, and every other function and value of a later script it looks for (standin.js, settings.js, start.js…), and its first read runs each loader it guards. The Ignored fold remembers whether it was open when the Inbox is drawn again. Settings › Inbox's Add a handler… and a handler's Change… open the handler dialog, whose built-in picker, Follow, Until and skill search work and whose Save sends the handler to the agent once and closes it; Assigned work › Change… opens its dialog, whose Save sends its settings once; a repository's Inbox settings open its dialog, whose Add a channel adds a row and whose Save sends them once; Cancel sends nothing. Until inbox.js has wired a dialog, its Save is disabled, so no click closes it without sending.",
+      "tests": [
+        "ui::the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order"
+      ]
+    }
+  ]
+}

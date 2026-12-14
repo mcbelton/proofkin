@@ -3641,7 +3641,7 @@
   </dialog>
 
   <dialog id="inbox-repo-dialog" aria-labelledby="inbox-repo-h">
-    <form method="dialog" id="inbox-repo-form" novalidate>
+    <form id="inbox-repo-form" novalidate>
       <h2 id="inbox-repo-h">Inbox settings</h2>
       <p class="muted small">Whether the Inbox reads what people ask you about this repository, and what its triage knows of it. Only your Inbox actions act on a request, each by its policy in this repository.</p>
       <label class="check"><input type="checkbox" id="inbox-repo-on" aria-describedby="inbox-repo-on-hint"><span>Read requests for this repository</span></label>
@@ -3677,7 +3677,7 @@
       <p class="form-error" id="inbox-repo-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="inbox-repo-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="inbox-repo-save" data-icon="save">Save changes</button>
+        <button type="submit" class="btn primary" id="inbox-repo-save" data-icon="save" disabled>Save changes</button>
       </div>
     </form>
   </dialog>
@@ -3888,7 +3888,7 @@
         <p class="form-error" id="inbox-handler-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="inbox-handler-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="inbox-handler-save" data-icon="save">Add handler</button>
+          <button type="submit" class="btn primary" id="inbox-handler-save" data-icon="save" disabled>Add handler</button>
         </div>
       </div>
     </form>
@@ -3909,7 +3909,7 @@
       <p class="form-error" id="inbox-assigned-dialog-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="inbox-assigned-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="inbox-assigned-save" data-icon="save">Save changes</button>
+        <button type="submit" class="btn primary" id="inbox-assigned-save" data-icon="save" disabled>Save changes</button>
       </div>
     </form>
   </dialog>
