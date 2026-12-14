@@ -1778,6 +1778,16 @@ pub struct Progress {
     /// collaborators its rounds don't act on (#1213), for a person to act on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_reviews: Vec<HeldReview>,
+    /// For a pull request step waiting to merge: the base branch's merge rules its pull
+    /// request doesn't meet yet (#2496), each with links to what it names, such as the
+    /// unresolved conversations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_rules: Vec<MergeRule>,
+    /// For a pull request step: how the boss merges its pull request under the base branch's
+    /// rules (#2496), in words: "squash", "GitHub's merge queue", "semi-linear merge". Boxed,
+    /// as `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_method: Option<Box<str>>,
     /// For a pull request step: the head the folder's agent found ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pull_request: Option<ReadyPullRequest>,
@@ -1904,6 +1914,24 @@ pub struct HeldReview {
     pub location: String,
     /// The GitHub accounts of its comments the rounds don't act on.
     pub authors: Vec<String>,
+}
+
+/// A merge rule of a pull request's base branch that the pull request doesn't meet yet (see
+/// [`Progress::merge_rules`]): "3 unresolved conversations", "required check `test` hasn't
+/// started".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeRule {
+    pub text: String,
+    /// Links to what it names, such as each unresolved conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<RuleLink>,
+}
+
+/// A link of a [`MergeRule`]: where it goes, and what it shows ("README.md:1").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleLink {
+    pub url: String,
+    pub label: String,
 }
 
 /// What a step waits for outside the agent running it (see [`Progress::waiting`]).

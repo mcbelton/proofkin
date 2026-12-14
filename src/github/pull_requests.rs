@@ -1,7 +1,11 @@
 //! Pull requests on GitHub: asking reviewers, the boss's checks of a plan's pull request
 //! before it merges it, the merge, and opening pull requests.
 
+use std::collections::BTreeMap;
+
 use super::*;
+use crate::pulls::approvals;
+use crate::pulls::merge_rules::{self, MergeRules};
 
 impl GithubCredentials {
     pub(crate) async fn collaborator_can_write(&self, slug: &str, login: &str) -> Result<bool> {
@@ -256,7 +260,7 @@ impl GithubCredentials {
                 }
             }
         }
-        check_plan_pull_clean(pr, false)?;
+        check_plan_pull_clean(pr, false, false)?;
         // Without branch protection GitHub reports a head clean before its CI starts.
         if !crate::pulls::ci_started(pr) {
             return Ok(UnattendedPull::Waiting(format!(
@@ -476,7 +480,10 @@ impl GithubCredentials {
         let mut extended = false;
         // The jobs of the repository's workflows that call another, read once (#1717).
         let mut calls = None;
+        // The base branch's rules, read once its checks passed (#2496).
+        let mut rules: Option<MergeRules> = None;
         loop {
+            let mut unmet = Vec::new();
             let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
             let pr = &data["repository"]["pullRequest"];
             if pr["state"].as_str() != Some("OPEN") {
@@ -568,12 +575,30 @@ impl GithubCredentials {
                 return Ok(PlanMergeCheck::LabeledMissing(words));
             }
             if passed && missing.is_empty() {
+                // The boss merges only once the base branch's rules are met, though its
+                // account could bypass them (#2496): it waits for what they still need.
+                let read = match rules.take() {
+                    Some(read) => read,
+                    None => {
+                        let base = pr["baseRefName"]
+                            .as_str()
+                            .filter(|base| safe_branch(base))
+                            .context("GitHub didn't report the pull request's base branch")?;
+                        merge_rules::read(&api, slug, base).await
+                    }
+                };
+                unmet = self.rules_unmet(slug, ready.number, pr, &read).await?;
+                rules = Some(read);
+            }
+            if passed && missing.is_empty() && unmet.is_empty() {
                 // GitHub says UNSTABLE for a cancelled check run, though another run of its
                 // job replaced it (#1717).
                 let replaced = jobs
                     .as_ref()
                     .is_some_and(|jobs| crate::pulls::passed_with_replaced(rollup, jobs));
-                check_plan_pull_clean(pr, replaced)?;
+                // A merge queue blocks a direct merge: the boss adds it to the queue.
+                let queue = rules.as_ref().is_some_and(|read| read.rules.merge_queue);
+                check_plan_pull_clean(pr, replaced, queue)?;
                 let id = self.check_plan_review_threads(slug, pr, true).await?;
                 if strict {
                     let base = pr["baseRefName"]
@@ -628,6 +653,13 @@ impl GithubCredentials {
                     wait.up_to
                 };
                 let waited = crate::pulls::duration_words(waited);
+                if !unmet.is_empty() {
+                    bail!(
+                        "the base branch's rules weren't met in {waited}, and the boss never \
+                         bypasses them: {}",
+                        unmet.join("; ")
+                    );
+                }
                 if verdict == ChecksVerdict::NotStarted {
                     bail!("no GitHub checks started on `{short}` in {waited}");
                 }
@@ -778,14 +810,54 @@ impl GithubCredentials {
         }
     }
 
-    /// Asks GitHub to merge the pull request at its ready head, as the boss. A refusal, or
-    /// no answer, is a [`MergeRefusal`].
+    /// Asks GitHub to merge the pull request at its ready head, as the boss, only as the base
+    /// branch's rules allow (#2496). It never bypasses them: no `--admin`, and no merge while
+    /// they still need something, though its account could bypass them. When they require
+    /// GitHub's merge queue, it adds the pull request to the queue ([`MergeStart::Queued`]);
+    /// otherwise it merges with the method the repository's merge settings and the rules allow,
+    /// the repository's default first, and never a merge commit when they require a linear
+    /// history. A squash keeps its commits' trailers. A refusal, or no answer, is a
+    /// [`MergeRefusal`].
     pub(crate) async fn merge_plan_pull(
         &self,
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
-    ) -> Result<()> {
+    ) -> Result<MergeStart> {
+        let api = GhApi::new(self.clone());
+        let pull = self.plan_pull_merge_info(slug, ready.number).await?;
+        let rules = merge_rules::read(&api, slug, &pull.base).await;
+        let needs = &rules.rules;
+        if needs.policy.required > 0
+            || needs.policy.code_owners
+            || needs.policy.last_push
+            || needs.conversations
+            || !needs.checks.is_empty()
+        {
+            let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+            let pr = &data["repository"]["pullRequest"];
+            if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
+                bail!("the pull request's head changed on GitHub");
+            }
+            let unmet = self.rules_unmet(slug, ready.number, pr, &rules).await?;
+            if !unmet.is_empty() {
+                bail!(
+                    "the base branch's rules aren't met, and the boss never bypasses them: {}",
+                    unmet.join("; ")
+                );
+            }
+        }
+        if needs.merge_queue {
+            return self.enqueue_plan_pull(slug, id, ready).await;
+        }
+        let Some(method) = rules.method() else {
+            bail!(
+                "the repository's merge settings and the {} branch's rules allow no merge method",
+                rules.branch
+            );
+        };
+        let squash = (method == merge_rules::MergeMethod::Squash)
+            .then(|| merge_rules::squash_message(&pull.title, ready.number, &pull.messages));
         let mut cmd = self.gh_command();
         cmd.args([
             "pr",
@@ -793,14 +865,35 @@ impl GithubCredentials {
             &ready.number.to_string(),
             "--repo",
             &format!("{}/{slug}", self.host),
-            "--merge",
-            "--match-head-commit",
-            &ready.head,
+            method.flag(),
         ]);
-        let Ok(out) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await else {
+        if let Some((subject, _)) = &squash {
+            // A multiline body can't be passed as an argument to a Windows batch launcher.
+            cmd.args(["--subject", subject, "--body-file", "-"])
+                .stdin(Stdio::piped());
+        }
+        cmd.args(["--match-head-commit", &ready.head]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let body = squash.map(|(_, body)| body).unwrap_or_default();
+        let run = async {
+            let mut child = cmd
+                .spawn()
+                .context("running the GitHub CLI (gh) to merge the pull request")?;
+            let stdin = child.stdin.take();
+            let send = async move {
+                use tokio::io::AsyncWriteExt;
+                if let Some(mut pipe) = stdin {
+                    pipe.write_all(body.as_bytes()).await?;
+                }
+                std::io::Result::Ok(())
+            };
+            let (_, out) = tokio::join!(send, child.wait_with_output());
+            out.context("running the GitHub CLI (gh) to merge the pull request")
+        };
+        let Ok(out) = tokio::time::timeout(Duration::from_secs(60), run).await else {
             return Err(MergeRefusal::new(MERGE_NO_ANSWER).into());
         };
-        let out = out.context("running the GitHub CLI (gh) to merge the pull request")?;
+        let out = out?;
         if !out.status.success() {
             return Err(MergeRefusal::new(String::from_utf8_lossy(&out.stderr).trim()).into());
         }
@@ -816,7 +909,164 @@ impl GithubCredentials {
         {
             bail!("GitHub didn't confirm that the boss merged the pull request");
         }
-        Ok(())
+        Ok(MergeStart::Merged)
+    }
+
+    /// The base branch, title and commit messages of pull request `number`, for its merge.
+    async fn plan_pull_merge_info(&self, slug: &str, number: u64) -> Result<PlanPullInfo> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "query PlanPullMerge($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                        title baseRefName
+                        commits(first: 100) { nodes { commit { message } } }
+                    } }
+                }",
+                serde_json::json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+        let data = reviews::confirmed(reply)?;
+        let pr = &data["repository"]["pullRequest"];
+        let base = pr["baseRefName"]
+            .as_str()
+            .filter(|base| safe_branch(base))
+            .context("GitHub didn't report the pull request's base branch")?;
+        let messages = pr["commits"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["commit"]["message"].as_str().map(str::to_owned))
+            .collect();
+        Ok(PlanPullInfo {
+            base: base.to_owned(),
+            title: pr["title"].as_str().unwrap_or_default().to_owned(),
+            messages,
+        })
+    }
+
+    /// What the base branch's `rules` still need of pull request `number` (`pr`, as
+    /// [`Self::pull_request_state`] read it) before the boss may merge it (#2496): the
+    /// approvals they require, its conversations resolved, and their required checks passed on
+    /// its head. Empty once they're met. Rulesets are readable with read access; classic branch
+    /// protection only to admins, who are the only ones it lets bypass it.
+    async fn rules_unmet(
+        &self,
+        slug: &str,
+        number: u64,
+        pr: &serde_json::Value,
+        rules: &MergeRules,
+    ) -> Result<Vec<String>> {
+        let api = GhApi::new(self.clone());
+        let needs = &rules.rules;
+        let head = pr["headRefOid"]
+            .as_str()
+            .context("GitHub didn't report the pull request's head")?;
+        let mut unmet = Vec::new();
+        if needs.policy.required > 0 || needs.policy.code_owners || needs.policy.last_push {
+            let policy =
+                approvals::policy_of(&api, slug, number, &rules.branch, needs.clone()).await?;
+            let reviews = approvals::read_reviews(&api, slug, number).await?;
+            let pusher = reviews.head_committer.clone();
+            let found =
+                approvals::work_out(&policy, &reviews, head, pusher.as_deref(), &BTreeMap::new());
+            unmet.extend(found.missing());
+        }
+        if needs.conversations {
+            let id = pr["id"]
+                .as_str()
+                .context("GitHub didn't identify the pull request")?;
+            if reviews::has_open_thread(self, slug, id, false).await? {
+                unmet.push("its conversations resolved".to_owned());
+            }
+        }
+        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let checks = crate::pulls::head_checks(rollup);
+        unmet.extend(
+            rules
+                .checks_unmet(checks.as_deref())
+                .into_iter()
+                .map(|rule| rule.text),
+        );
+        Ok(unmet)
+    }
+
+    /// Adds pull request `id` to its base branch's merge queue at its ready head (#2496), unless
+    /// it is in the queue already. GitHub's refusal is a [`MergeRefusal`].
+    async fn enqueue_plan_pull(
+        &self,
+        slug: &str,
+        id: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<MergeStart> {
+        if let QueueState::Queued = self.merge_queue_state(slug, ready).await? {
+            return Ok(MergeStart::Queued);
+        }
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "mutation EnqueuePullRequest($id: ID!, $head: GitObjectID!) {
+                    enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
+                        mergeQueueEntry { position }
+                    }
+                }",
+                serde_json::json!({ "id": id, "head": ready.head }),
+            )
+            .await?;
+        if let Some(error) = reply.errors.first() {
+            return Err(MergeRefusal::new(error.message.clone()).into());
+        }
+        if !reply.data["enqueuePullRequest"]["mergeQueueEntry"].is_object() {
+            bail!("GitHub didn't confirm that it added the pull request to its merge queue");
+        }
+        Ok(MergeStart::Queued)
+    }
+
+    /// Where pull request `ready`, which the boss added to its base branch's merge queue, is
+    /// now (#2496).
+    pub(crate) async fn merge_queue_state(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<QueueState> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "query PlanPullQueue($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                        state headRefOid isInMergeQueue
+                        timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+                            nodes { ... on RemovedFromMergeQueueEvent { reason } }
+                        }
+                    } }
+                }",
+                serde_json::json!({ "owner": owner, "name": name, "number": ready.number }),
+            )
+            .await?;
+        let data = reviews::confirmed(reply)?;
+        let pr = &data["repository"]["pullRequest"];
+        let at_head = pr["headRefOid"].as_str() == Some(ready.head.as_str());
+        Ok(match pr["state"].as_str() {
+            // The queue merges the head the boss added, as the boss.
+            Some("MERGED") => QueueState::Merged { by_boss: at_head },
+            Some("CLOSED") => QueueState::Removed("the pull request was closed".to_owned()),
+            Some("OPEN") if pr["isInMergeQueue"].as_bool() == Some(true) && at_head => {
+                QueueState::Queued
+            }
+            Some("OPEN") if !at_head => {
+                QueueState::Removed("the pull request's head changed".to_owned())
+            }
+            Some("OPEN") => QueueState::Removed(
+                pr["timelineItems"]["nodes"][0]["reason"]
+                    .as_str()
+                    .filter(|reason| !reason.trim().is_empty())
+                    .map_or_else(|| "GitHub didn't say why".to_owned(), crate::runs::one_line),
+            ),
+            _ => bail!("GitHub didn't report the pull request's state"),
+        })
     }
 
     /// The base branch of pull request `number` (#1174).
@@ -989,6 +1239,35 @@ pub(crate) enum BranchUpdate {
     HeadMoved,
 }
 
+/// What [`GithubCredentials::merge_plan_pull`] did (#2496).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeStart {
+    /// GitHub merged the pull request.
+    Merged,
+    /// The base branch requires GitHub's merge queue: the pull request is in it, and the queue
+    /// merges it once its checks pass there.
+    Queued,
+}
+
+/// Where a pull request the boss added to GitHub's merge queue is (see
+/// [`GithubCredentials::merge_queue_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueueState {
+    /// In the queue.
+    Queued,
+    /// Merged: by the queue at the head the boss added, or by someone else at another head.
+    Merged { by_boss: bool },
+    /// Out of the queue unmerged, and why.
+    Removed(String),
+}
+
+/// What the boss's merge of a pull request reads of it first.
+struct PlanPullInfo {
+    base: String,
+    title: String,
+    messages: Vec<String>,
+}
+
 /// What [`GithubCredentials::merge_plan_pull`] says when GitHub didn't answer in time.
 const MERGE_NO_ANSWER: &str = "GitHub didn't answer the merge request in 60 seconds";
 
@@ -1086,11 +1365,13 @@ fn check_plan_pull_branch(pr: &serde_json::Value, branch: &str) -> Result<()> {
 
 /// Fails unless GitHub reports the pull request mergeable, not a draft, and clean: `CLEAN`, or
 /// `UNSTABLE` when `replaced` says only a cancelled check run that another run of its job
-/// replaced keeps it from `CLEAN` (#1717).
-fn check_plan_pull_clean(pr: &serde_json::Value, replaced: bool) -> Result<()> {
+/// replaced keeps it from `CLEAN` (#1717), or `BLOCKED` when `queue` says the base branch
+/// requires its merge queue, which blocks a direct merge, and nothing else blocks it (#2496).
+fn check_plan_pull_clean(pr: &serde_json::Value, replaced: bool, queue: bool) -> Result<()> {
     let clean = match pr["mergeStateStatus"].as_str() {
         Some("CLEAN") => true,
         Some("UNSTABLE") => replaced,
+        Some("BLOCKED") => queue,
         _ => false,
     };
     if pr["mergeable"].as_str() != Some("MERGEABLE")

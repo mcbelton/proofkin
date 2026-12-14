@@ -674,6 +674,14 @@ impl PullRequests for FastPulls {
         Ok(self.4.reviews.lock().unwrap().clone())
     }
 
+    async fn merge_rules(
+        &self,
+        share: &str,
+        base: &str,
+    ) -> Result<Option<proofkin::pulls::merge_rules::MergeRules>> {
+        self.0.merge_rules(share, base).await
+    }
+
     async fn request_review(
         &self,
         _share: &str,
@@ -3812,6 +3820,110 @@ fn a_base_branch_refusal_is_tried_again_and_merged_without_a_person() {
     );
 }
 
+/// Issue #2496: the repository allows only squash merges, so the boss squashes its pull
+/// request, never with `--admin`, still pinned to the ready head; the squash commit's message
+/// keeps every commit's trailers once, so it still says who and what made them.
+#[test]
+fn a_squash_only_repository_merges_with_squash_and_keeps_the_trailers() {
+    with_fake_gh(
+        "a_squash_only_repository_merges_with_squash_and_keeps_the_trailers",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["mergeSettings"] = json!({"mergeCommitAllowed": false,
+                "squashMergeAllowed": true, "rebaseMergeAllowed": false,
+                "viewerDefaultMergeMethod": "MERGE"});
+            f.state["title"] = json!("Add the parser");
+            f.state["commitMessages"] = json!([
+                "Add the parser\n\nCo-authored-by: Copilot <c@example.com>\nAI-Model: gpt-5",
+                "Fix CI\n\nAI-Model: gpt-5",
+            ]);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(
+                f.calls("MergeMethod"),
+                [json!({"method": "squash", "subject": "Add the parser (#7)",
+                    "body": "* Add the parser\n* Fix CI\n\n\
+                             Co-authored-by: Copilot <c@example.com>\nAI-Model: gpt-5"})]
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2496: the base branch's rules require GitHub's merge queue, so GitHub blocks a direct
+/// merge. The boss adds the pull request to the queue at its ready head instead of merging it,
+/// its card says it is in GitHub's merge queue, and once the queue merges it the boss records
+/// that merge once.
+#[test]
+fn a_merge_queue_ruleset_queues_the_pull_request_then_records_its_merge_once() {
+    with_fake_gh(
+        "a_merge_queue_ruleset_queues_the_pull_request_then_records_its_merge_once",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["rules"] = json!([{"type": "merge_queue", "parameters": {}}]);
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.save();
+            run.queue_says("in GitHub's merge queue").await;
+            assert_eq!(f.calls("Enqueued"), [json!({"head": f.signed})]);
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // The queue merges it.
+            f.state["queueMerges"] = json!(true);
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("Enqueued").len(), 1);
+            assert!(f.calls("MergeAttempt").is_empty());
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2496: GitHub calls the pull request clean, as it may for an account that can bypass
+/// the base branch's rules, but the rules require an approval it doesn't have. The boss never
+/// bypasses them: it doesn't merge while the approval is missing, and merges once it is given.
+#[test]
+fn a_boss_that_could_bypass_the_rules_still_waits_for_them() {
+    with_fake_gh(
+        "a_boss_that_could_bypass_the_rules_still_waits_for_them",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["rules"] = json!([{"type": "pull_request",
+                "parameters": {"required_approving_review_count": 1}}]);
+            f.state["bossReviews"] = json!({"decision": "REVIEW_REQUIRED"});
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(100),
+                up_to: Duration::from_secs(120),
+            };
+            let (profile, run) = f.merge_plan(PlanMerge::Auto, true, "", false);
+            wait_for("the boss to look at the approvals again", || {
+                f.calls("BossPullRequestApprovals").len() >= 3
+            })
+            .await;
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A reviewer approves it.
+            f.state["bossReviews"] = json!({"decision": "APPROVED",
+                "reviews": [{"login": "reviewer", "state": "APPROVED"}]});
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #1132: a refusal that doesn't pass (a required review) isn't tried again: the boss
 /// leaves the merge to its owner at once, and the note says when GitHub refused and names
 /// what it wants.
@@ -6608,7 +6720,10 @@ fn a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_
             let progress = f.finish(run, true).await;
             let waiting = progress
                 .iter()
-                .find(|p| p.text.contains("src/ needs @worker or @alice"))
+                .find(|p| {
+                    p.text
+                        .contains("code owners (@worker or @alice) must approve src/")
+                })
                 .expect("the wait names the missing approval");
             let approvals = waiting.approvals.as_ref().expect("the wait has approvals");
             assert!(!approvals.ready);
@@ -9813,6 +9928,149 @@ fn the_steps_own_failing_status_alone_never_makes_it_wait_for_failed_checks() {
             assert!(f.calls("PullRequestFailedChecks").is_empty());
             assert_eq!(f.head(), f.signed);
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2496: the base branch requires every conversation resolved, so GitHub blocks the
+/// merge. The step's progress and card name the unresolved conversations, with a link to each,
+/// rather than GitHub's required reviews or checks. Its round fixes the writer's thread and
+/// resolves it, and never resolves the other collaborator's, which it didn't address.
+#[test]
+fn required_conversations_are_named_with_links_and_the_round_resolves_only_its_fixed_one() {
+    with_fake_gh(
+        "required_conversations_are_named_with_links_and_the_round_resolves_only_its_fixed_one",
+        async |gh| {
+            let url = [
+                "https:",
+                "",
+                "github.com",
+                "acme",
+                "app",
+                "pull",
+                "7#discussion_r1",
+            ]
+            .join("/");
+            let mut other = thread("other", "triager", "User");
+            other["comments"][0]["url"] = json!(url);
+            let threads = vec![thread("fix", "writer", "User"), other];
+            let mut f = Fixture::new(gh, Mode::Replies, threads).await;
+            f.state["rules"] = json!([{"type": "pull_request",
+                "parameters": {"required_review_thread_resolution": true}}]);
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            let run = f.start();
+            wait_for("the round on the writer's thread", || {
+                !f.summaries().is_empty()
+            })
+            .await;
+            let named = |p: &Progress| {
+                p.merge_rules
+                    .iter()
+                    .any(|rule| rule.text == "1 unresolved conversation")
+            };
+            wait_for("the step to name the conversation left", || {
+                f.seen.lock().unwrap().iter().any(named)
+            })
+            .await;
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+            assert_ne!(f.head(), f.signed);
+            let progress = f.finish(run, true).await;
+            let left = progress.iter().rfind(|p| named(p)).unwrap();
+            assert_eq!(left.waiting, Some(Waiting::Person));
+            assert!(
+                left.text.contains("1 unresolved conversation"),
+                "{}",
+                left.text
+            );
+            let links: Vec<&str> = left.merge_rules[0]
+                .links
+                .iter()
+                .map(|link| link.url.as_str())
+                .collect();
+            assert_eq!(links, [url.as_str()]);
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| !p.text.contains("GitHub's required reviews or checks")),
+                "{progress:?}"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert!(!f.calls("MergeSettings").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2496: with the base branch requiring conversations resolved, a round declines a
+/// person's thread: it replies and leaves the thread open. The merge then waits for that
+/// person to resolve it, and the step says so; once they do, GitHub lets it merge.
+#[test]
+fn a_declined_thread_leaves_the_merge_waiting_for_its_author_to_resolve_it() {
+    with_fake_gh(
+        "a_declined_thread_leaves_the_merge_waiting_for_its_author_to_resolve_it",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("human", "writer", "User")]).await;
+            f.state["rules"] = json!([{"type": "pull_request",
+                "parameters": {"required_review_thread_resolution": true}}]);
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            let run = f.start();
+            let waits = |p: &Progress| {
+                p.merge_rules
+                    .iter()
+                    .any(|rule| rule.text == "writer to resolve 1 conversation")
+            };
+            wait_for("the step to wait for the thread's author", || {
+                f.seen.lock().unwrap().iter().any(waits)
+            })
+            .await;
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], "human");
+            assert!(
+                replies[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Not changed: ")
+            );
+            f.wait_polls(2).await;
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            assert!(f.ready_comments().is_empty());
+            let before = f.seen.lock().unwrap().clone();
+            assert!(
+                before
+                    .iter()
+                    .all(|p| !p.text.contains("GitHub's required reviews or checks")),
+                "{before:?}"
+            );
+
+            // Its author resolves it, and GitHub lets the pull request merge.
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("the pull request to be ready", || {
+                f.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.text.contains("ready for you to merge"))
+            })
+            .await;
+            let progress = f.finish(run, true).await;
+            let waited = progress.iter().find(|p| waits(p)).unwrap();
+            assert_eq!(waited.waiting, Some(Waiting::Person));
+            assert!(
+                waited.text.contains("writer to resolve 1 conversation"),
+                "{}",
+                waited.text
+            );
+            let ready = progress
+                .iter()
+                .rfind(|p| p.text.contains("ready for you to merge"))
+                .unwrap();
+            assert!(ready.merge_rules.is_empty(), "{ready:?}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
             f.shutdown().await;
         },
     );

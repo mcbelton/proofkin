@@ -37,9 +37,6 @@ pub const FIT_FILE: &str = "repo-fit.json";
 const DOCS: &str = "https://github.com/mcbelton/proofkin/blob/main/";
 /// The README, for its sections' anchors.
 const README: &str = "https://github.com/mcbelton/proofkin#";
-/// The GitHub App ID of GitHub Actions, as rulesets and branch protection name a required
-/// check's source.
-const GITHUB_ACTIONS_APP: u64 = 15368;
 
 /// How well a part of the repository works with Proofkin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,90 +343,33 @@ pub fn keep_tools(profile_dir: &Path, tools: BTreeMap<String, ToolsSeen>) -> Res
 }
 
 /// The merge rules of branch `branch` of GitHub repository `slug`, from its rulesets and its
-/// classic branch protection, as `hub` answers them: the reads Doctor makes for signed
-/// commits (see [`crate::pulls::approvals::signatures_required`]). What it can't read is
-/// noted, not failed.
+/// classic branch protection, as `hub` answers them (see
+/// [`crate::pulls::merge_rules::read_branch`], which pull request steps read too): the reads
+/// Doctor makes for signed commits (see [`crate::pulls::approvals::signatures_required`]).
+/// What it can't read is noted, not failed.
 pub(crate) async fn github_rules(
     hub: &dyn crate::pulls::approvals::Hub,
     slug: &str,
     branch: &str,
 ) -> RulesSeen {
-    use crate::pulls::approvals::{Policy, add_protection, add_rules, branch_path, said};
-    let path = branch_path(branch);
-    let mut policy = Policy::default();
-    let mut seen = RulesSeen {
+    let rules = crate::pulls::merge_rules::read_branch(hub, slug, branch).await;
+    let mut unreadable = Vec::new();
+    if let Some(said) = rules.rules_error {
+        unreadable.push(format!("the {branch} branch's rulesets: {said}"));
+    }
+    if let Some(said) = rules.protection_error {
+        unreadable.push(format!("its classic branch protection: {said}"));
+    }
+    RulesSeen {
         at_ms: crate::check_history::now_ms(),
         branch: branch.to_owned(),
+        reviewers: rules.policy.required,
+        code_owners: rules.policy.code_owners,
+        conversations: rules.conversations,
+        checks: rules.checks,
+        unreadable,
         ..RulesSeen::default()
-    };
-    let source = |app: &Value| match app.as_u64() {
-        Some(GITHUB_ACTIONS_APP) => CheckSource::GithubActions,
-        Some(_) => CheckSource::OtherApp,
-        None => CheckSource::AnySource,
-    };
-    let require = |seen: &mut RulesSeen, name: &Value, app: &Value| {
-        let Some(name) = name.as_str().filter(|n| !n.trim().is_empty()) else {
-            return;
-        };
-        let check = RequiredCheck {
-            name: plain(name),
-            source: source(app),
-        };
-        if !seen.checks.contains(&check) {
-            seen.checks.push(check);
-        }
-    };
-    match hub
-        .get(&format!("repos/{slug}/rules/branches/{path}"))
-        .await
-    {
-        Ok(rules) => {
-            add_rules(&mut policy, &rules);
-            for rule in rules.as_array().into_iter().flatten() {
-                let p = &rule["parameters"];
-                match rule["type"].as_str() {
-                    Some("pull_request") => {
-                        seen.conversations |= p["required_review_thread_resolution"] == true;
-                    }
-                    Some("required_status_checks") => {
-                        for check in p["required_status_checks"].as_array().into_iter().flatten() {
-                            require(&mut seen, &check["context"], &check["integration_id"]);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Err(error) => seen
-            .unreadable
-            .push(format!("the {branch} branch's rulesets: {}", said(&error))),
     }
-    match hub
-        .get(&format!("repos/{slug}/branches/{path}/protection"))
-        .await
-    {
-        Ok(protection) => {
-            add_protection(&mut policy, &protection);
-            seen.conversations |= protection["required_conversation_resolution"]["enabled"] == true;
-            let required = &protection["required_status_checks"];
-            let checks = required["checks"].as_array();
-            for check in checks.into_iter().flatten() {
-                require(&mut seen, &check["context"], &check["app_id"]);
-            }
-            if checks.is_none() {
-                for context in required["contexts"].as_array().into_iter().flatten() {
-                    require(&mut seen, context, &Value::Null);
-                }
-            }
-        }
-        Err(error) if format!("{error:#}").contains("Branch not protected") => {}
-        Err(error) => seen
-            .unreadable
-            .push(format!("its classic branch protection: {}", said(&error))),
-    }
-    seen.reviewers = policy.required;
-    seen.code_owners = policy.code_owners;
-    seen
 }
 
 /// Azure DevOps' policy types the fit report knows, by their IDs.

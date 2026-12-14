@@ -98,9 +98,20 @@ const realMerge = (pinned, number) => {
 if (args[0] === "pr") {
   if (args[1] === "merge") {
     assert.ok(boss, "only the boss can ask GitHub to merge a pull request");
+    // The boss never bypasses the base branch's rules (#2496).
+    assert.ok(!args.includes("--admin"), "the boss asked to bypass the rules");
     const pinned = args.at(-1);
     const number = Number(args[2]);
-    assert.deepEqual(args, ["pr", "merge", String(number), "--repo", "github.com/acme/app", "--merge", "--match-head-commit", pinned]);
+    // It merges with a method the repository allows; a squash gives its subject and body.
+    const method = args[5];
+    assert.ok(["--merge", "--squash", "--rebase"].includes(method), args.join(" "));
+    const squash = method === "--squash" ? ["--subject", args[7], "--body-file", "-"] : [];
+    assert.deepEqual(args, ["pr", "merge", String(number), "--repo", "github.com/acme/app", method,
+      ...squash, "--match-head-commit", pinned]);
+    if (method !== "--merge" || state.mergeSettings) {
+      record({ op: "MergeMethod", variables: { method: method.slice(2), subject: squash[1],
+        body: squash.length ? fs.readFileSync(0, "utf8") : undefined } });
+    }
     if (number !== 7) {
       assert.ok(other(number), `unexpected pull request #${number}`);
       assert.ok(!otherMerged(number));
@@ -577,6 +588,25 @@ if (repoEndpoint) {
   const content = Buffer.from(text).toString("base64").replace(/(.{60})/g, "$1\n");
   reply({ name: match[1], encoding: "base64", content });
 }
+// The base branch's merge rules a pull request step reads (#2496): `state.rules` as GitHub
+// answers its rulesets, and `state.protection` as its classic branch protection (none: the
+// branch isn't protected).
+const rulesEndpoint = args.find((arg) =>
+  arg === "repos/acme/app/rules/branches/main" || arg === "repos/acme/app/branches/main/protection");
+if (rulesEndpoint) {
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  if (rulesEndpoint.startsWith("repos/acme/app/rules/")) {
+    console.log(JSON.stringify(state.rules ?? []));
+    process.exit(0);
+  }
+  if (state.protection) {
+    console.log(JSON.stringify(state.protection));
+    process.exit(0);
+  }
+  console.log(JSON.stringify({ message: "Branch not protected" }));
+  fs.writeSync(2, "gh: Branch not protected (HTTP 404)");
+  process.exit(1);
+}
 if (args[1] !== "graphql") {
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
   assert.ok(match, args.join(" "));
@@ -817,6 +847,54 @@ switch (op) {
     const added = prior.filter((c) => c.op === "AddLabels").flatMap((c) => c.variables.labels);
     const labels = [...new Set([...added, ...(state.labels ?? [])])];
     data({ repository: { pullRequest: { labels: { nodes: labels.map((name) => ({ name })) } } } });
+    break;
+  }
+  // The repository's merge settings, as the base branch's rules read them (#2496).
+  case "MergeSettings":
+    assert.deepEqual([variables.owner, variables.name], ["acme", "app"]);
+    data({ repository: state.mergeSettings ?? { mergeCommitAllowed: true, squashMergeAllowed: true,
+      rebaseMergeAllowed: true, viewerDefaultMergeMethod: "MERGE" } });
+    break;
+  // The title and commits of pull request #7 the boss merges (#2496): `state.commitMessages`.
+  case "PlanPullMerge":
+    assert.ok(boss);
+    assert.equal(variables.number, 7);
+    data({ repository: { pullRequest: { title: state.title ?? "Plan step", baseRefName: "main",
+      commits: { nodes: (state.commitMessages ?? ["Signed work"]).map((message) =>
+        ({ commit: { message } })) } } } });
+    break;
+  // The reviews of #7, as the base branch's required approvals count them (#2496):
+  // `state.bossReviews` gives GitHub's decision and the latest reviews.
+  case "PullRequestApprovals": {
+    assert.equal(variables.number, 7);
+    const given = state.bossReviews ?? {};
+    data({ viewer: { login: boss ? "boss" : "worker" }, repository: { pullRequest: {
+      reviewDecision: given.decision ?? null, author: { login: "worker" },
+      commits: { nodes: [{ commit: { oid: head(), committer: { user: { login: "worker" } },
+        author: { user: { login: "worker" } } } }] },
+      latestOpinionatedReviews: { nodes: (given.reviews ?? []).map((review) => ({
+        state: review.state, author: { login: review.login }, commit: { oid: head() } })) },
+      reviewRequests: { nodes: [] } } } });
+    break;
+  }
+  // The boss adds #7 to GitHub's merge queue (#2496), which merges it once the test sets
+  // `state.queueMerges`.
+  case "EnqueuePullRequest":
+    assert.ok(boss);
+    assert.equal(variables.id, "PR_7");
+    assert.equal(variables.head, head());
+    record({ op: "Enqueued", variables: { head: variables.head } });
+    data({ enqueuePullRequest: { mergeQueueEntry: { position: 1 } } });
+    break;
+  case "PlanPullQueue": {
+    assert.ok(boss);
+    assert.equal(variables.number, 7);
+    const enqueued = prior.some((c) => c.op === "Enqueued");
+    const mergesNow = enqueued && state.queueMerges === true && pullState(prior) === "OPEN";
+    if (mergesNow) record({ op: "Merged", variables: { head: head(), queue: true } });
+    const merged = mergesNow || pullState(prior) === "MERGED";
+    data({ repository: { pullRequest: { state: merged ? "MERGED" : "OPEN", headRefOid: head(),
+      isInMergeQueue: enqueued && !merged, timelineItems: { nodes: [] } } } });
     break;
   }
   default:

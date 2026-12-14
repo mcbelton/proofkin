@@ -20,7 +20,7 @@
 //! such a workflow, or of one that calls it, that hasn't finished holds the merge for a while
 //! after its check runs did: such a job may yet start (see [`LabeledState::settling`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -152,6 +152,63 @@ fn callers_of(text: &str, path: &str) -> Vec<String> {
         .filter(|(_, called)| called == path)
         .map(|(job, _)| job)
         .collect()
+}
+
+/// Where required check `check`, which hasn't started on a pull request's head, comes from
+/// among `workflows` (paths and YAML), as workflows are usually written (#2496): the workflow
+/// with a job of its name (`<job> / <its job>` for a job of a workflow another one calls:
+/// the calling workflow), and the labels it runs on when it runs on a pull request's label.
+pub(crate) fn check_start(
+    workflows: &[(String, String)],
+    check: &str,
+) -> Option<crate::pulls::merge_rules::CheckStart> {
+    let caller = check.split_once(" / ").map(|(job, _)| job);
+    let (path, text, called) = workflows.iter().find_map(|(path, text)| {
+        let jobs = jobs::workflow_jobs(text);
+        if jobs.iter().any(|(job, _)| job == check) {
+            Some((path, text, false))
+        } else if jobs.iter().any(|(job, _)| Some(job.as_str()) == caller) {
+            Some((path, text, true))
+        } else {
+            None
+        }
+    })?;
+    // A job a label starts: one of a workflow that runs on labels, or one calling another
+    // workflow only for a label.
+    let labels = if runs_on_labeled(text) || (called && text.contains("labels.*.name")) {
+        named_labels(text)
+    } else {
+        Vec::new()
+    };
+    Some(crate::pulls::merge_rules::CheckStart {
+        workflow: path.clone(),
+        labels,
+    })
+}
+
+/// The labels workflow `text` names in quotes on the lines that read a label's name
+/// (`github.event.label.name == 'windows'`, `contains(...labels.*.name, 'windows')`).
+fn named_labels(text: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for line in text.lines().filter(|line| {
+        let line = line.to_lowercase();
+        line.contains("label.name") || line.contains("labels.*.name")
+    }) {
+        for quote in ['\'', '"'] {
+            for label in line.split(quote).skip(1).step_by(2) {
+                let label = label.trim();
+                let plain = !label.is_empty()
+                    && label.len() <= 50
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | ':'));
+                if plain && !labels.iter().any(|seen| seen.eq_ignore_ascii_case(label)) {
+                    labels.push(label.to_owned());
+                }
+            }
+        }
+    }
+    labels
 }
 
 /// The check runs on a head of the workflows a pull request's labels start.
@@ -456,6 +513,23 @@ impl GithubCredentials {
         }
         let workflows = self.workflow_texts(slug).await?.unwrap_or_default();
         Ok(labeled_workflows(labels, &workflows))
+    }
+
+    /// Where each of `checks`, checks the base branch requires, comes from among the
+    /// workflows of `slug`'s default branch, by check (see [`check_start`]).
+    pub(crate) async fn check_starts(
+        &self,
+        slug: &str,
+        checks: &[String],
+    ) -> Result<BTreeMap<String, crate::pulls::merge_rules::CheckStart>> {
+        if checks.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let workflows = self.workflow_texts(slug).await?.unwrap_or_default();
+        Ok(checks
+            .iter()
+            .filter_map(|check| Some((check.clone(), check_start(&workflows, check)?)))
+            .collect())
     }
 
     /// The check runs of `workflows` on `head` of `slug` on `host`, by the workflow runs

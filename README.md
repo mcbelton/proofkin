@@ -5438,9 +5438,23 @@ ship after ok pr @alice:shop
   @alice or @bob (asked 12 min ago) · docs/: ✓ @carol`. The line also lists stale
   approvals, the last push, whom GitHub couldn't ask and what couldn't be read. The
   step's wait names the same things instead of a bare "waiting", e.g. "waiting for
-  approvals: 1 of 2; src/ needs @alice or @bob". You can print the line with
+  1 of 2 approving reviews still needed; code owners (@alice or @bob) must approve src/".
+  You can print the line with
   `proofkin pr approvals <number|url> --profile boss`, which needs the boss's web UI
   running, or with `POST /api/pr/approvals` and `{"pr": "1126"}`.
+
+  When GitHub blocks the merge, the step reads the base branch's rulesets, branch protection
+  and merge settings and names the rules that aren't met: unresolved conversations with
+  links, approvals, required checks and how they start, signed commits and more. The boss
+  merges only as those rules allow: with a method they allow (a squash keeps the commits'
+  trailers), through GitHub's merge queue when they require it, and never by bypassing them.
+  On Azure Repos, the step names what each blocking branch policy still needs (unresolved
+  comments, reviewers, builds, linked work items), and the boss completes the pull request
+  with a merge type the branch's policy allows, never bypassing a policy. The step's card and
+  **Settings › Merging** › *Waiting for the base branch's rules* show those unmet rules and
+  the merge method the boss uses. There is no bypass button: you can bypass the rules on
+  GitHub or Azure DevOps yourself.
+  See [docs/merge-rules.md](docs/merge-rules.md).
 
   A pull request is only **ready** once it has the approvals the policy requires: GitHub's
   `reviewDecision` is `APPROVED`, or there is none (no review required) and nothing the

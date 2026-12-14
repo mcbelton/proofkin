@@ -4936,6 +4936,7 @@ mod tests {
                 author: Some("alice".to_owned()),
                 body: "Say what it fixes.".to_owned(),
             }],
+            url: None,
         };
         let found = reviews::ReviewThreads::from_host("w", vec![thread], None);
         let threads: Vec<&ReviewThread> = found.candidates.iter().collect();
@@ -5027,6 +5028,7 @@ mod tests {
                 author: Some("alice".to_owned()),
                 body: "Say that it was handed on.".to_owned(),
             }],
+            url: None,
         };
         let found = reviews::ReviewThreads::from_host("w", vec![thread], None);
         let threads: Vec<&ReviewThread> = found.candidates.iter().collect();

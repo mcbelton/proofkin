@@ -210,8 +210,9 @@ fn ago(elapsed_ms: u64) -> String {
 }
 
 impl Approvals {
-    /// What it still needs, for the step's wait ("approvals: 1 of 2", "src/ needs @alice or
-    /// @bob"); empty once it has what the policy requires.
+    /// What it still needs, for the step's wait ("1 of 2 approving reviews still needed",
+    /// "code owners (@alice or @bob) must approve src/"); empty once it has what the policy
+    /// requires.
     pub fn missing(&self) -> Vec<String> {
         if self.ready {
             return Vec::new();
@@ -219,10 +220,18 @@ impl Approvals {
         let mut missing = Vec::new();
         let count = u32::try_from(self.approved.len()).unwrap_or(u32::MAX);
         if count < self.required {
-            missing.push(format!("approvals: {count} of {}", self.required));
+            missing.push(format!(
+                "{} of {} approving reviews still needed",
+                self.required - count,
+                self.required
+            ));
         }
         for path in self.paths.iter().filter(|path| path.approved_by.is_none()) {
-            missing.push(format!("{} needs {}", path.pattern, mention(&path.owners)));
+            missing.push(format!(
+                "code owners ({}) must approve {}",
+                mention(&path.owners),
+                path.pattern
+            ));
         }
         if let Some(push) = self.last_push.as_ref().filter(|push| !push.approved) {
             missing.push(if push.asked_again.is_empty() {
@@ -792,29 +801,32 @@ pub(crate) async fn read_policy(
     number: u64,
     base: &str,
 ) -> Result<Policy> {
+    // The rules a pull request step names read the same way (#2496).
+    let rules = super::merge_rules::read_branch(hub, slug, base).await;
+    policy_of(hub, slug, number, base, rules).await
+}
+
+/// [`read_policy`], from the base branch's `rules` read already.
+pub(crate) async fn policy_of(
+    hub: &dyn Hub,
+    slug: &str,
+    number: u64,
+    base: &str,
+    rules: super::merge_rules::BranchRules,
+) -> Result<Policy> {
     let (owner, name) = slug
         .split_once('/')
         .context("expected a GitHub owner/repo")?;
-    let branch = branch_path(base);
-    let mut policy = Policy::default();
-    match hub
-        .get(&format!("repos/{slug}/rules/branches/{branch}"))
-        .await
-    {
-        Ok(rules) => add_rules(&mut policy, &rules),
-        Err(error) => policy
+    let mut policy = rules.policy;
+    if let Some(said) = rules.rules_error {
+        policy
             .unreadable
-            .push(format!("the base branch's rulesets: {}", said(&error))),
+            .push(format!("the base branch's rulesets: {said}"));
     }
-    match hub
-        .get(&format!("repos/{slug}/branches/{branch}/protection"))
-        .await
-    {
-        Ok(protection) => add_protection(&mut policy, &protection),
-        Err(error) if format!("{error:#}").contains("Branch not protected") => {}
-        Err(error) => policy
+    if let Some(said) = rules.protection_error {
+        policy
             .unreadable
-            .push(format!("classic branch protection: {}", said(&error))),
+            .push(format!("classic branch protection: {said}"));
     }
     if policy.code_owners {
         match code_owned(hub, owner, name, number, base, &mut policy.unreadable).await {
@@ -1504,7 +1516,10 @@ mod tests {
         assert_eq!(approvals.approved, ["carol"]);
         assert_eq!(approvals.stale, ["alice", "bob"]);
         assert!(!approvals.ready);
-        assert_eq!(approvals.missing(), ["approvals: 1 of 2"]);
+        assert_eq!(
+            approvals.missing(),
+            ["1 of 2 approving reviews still needed"]
+        );
         assert_eq!(
             approvals.summary(0),
             "Approvals: 1 of 2 · stale after a push: @alice, @bob"
@@ -1687,7 +1702,13 @@ mod tests {
             &BTreeMap::new(),
         )
         .missing();
-        assert_eq!(missing, ["approvals: 0 of 1", "src/ needs @alice"]);
+        assert_eq!(
+            missing,
+            [
+                "1 of 1 approving reviews still needed",
+                "code owners (@alice) must approve src/",
+            ]
+        );
         // No review required: ready, and the card says so.
         let none = work_out(
             &Policy::default(),

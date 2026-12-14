@@ -302,10 +302,63 @@ function renderMergeHolds() {
   $("#plan-merge-holds-error").textContent = mergeHoldsError;
 }
 
-/** Draws again what the Merging card says of the tasks: how many wait, and which are held. */
+/** Your plans' pull request steps whose merge waits for the base branch's rules (#2496): the
+ * rules their progress names, the approvals they still need, or GitHub's merge queue. */
+function mergeRuleSteps() {
+  const seen = new Set();
+  return (state.tasks ?? []).filter((t) => {
+    if (!t.pull_request || t.for_peer || t.finished_ms || t.status !== "running") return false;
+    if (!t.progress?.merge_rules?.length && !approvalsNeeded(t.progress) && !inGithubQueue(t.progress)) return false;
+    const key = `${t.plan ?? ""}:${t.step ?? t.id}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Whether a pull request step still needs approvals its base branch requires (#1126). */
+function approvalsNeeded(progress) {
+  return Boolean(progress?.approvals && !progress.approvals.ready);
+}
+
+/** Whether the boss added a pull request step's pull request to GitHub's merge queue, which
+ * its base branch's rules require (#2496): its place says so. */
+function inGithubQueue(progress) {
+  return Boolean(progress?.merge_queue?.startsWith("in GitHub's merge queue"));
+}
+
+/** A step waiting for the base branch's rules in the Merging card: its pull request (linked),
+ * its plan and step, the rules it doesn't meet yet, the approvals it still needs, its place in
+ * GitHub's merge queue, and how the boss merges it. */
+function mergeRuleRow(t) {
+  const progress = t.progress;
+  const pull = progress.pull;
+  const where = t.plan ? ` · plan ${t.plan}, step ${t.step}` : "";
+  const since = progress.merge_queue_since_ms ? ` since ${stamp(progress.merge_queue_since_ms)}` : "";
+  return el("li", { class: "merge-hold" },
+    el("p", {},
+      pull ? externalLink(pull.url, `#${pull.number}`, `Pull request #${pull.number}`) : `Task #${t.id}'s pull request`,
+      where),
+    progress.merge_rules?.length ? mergeRulesNode(progress.merge_rules) : null,
+    approvalsNeeded(progress) ? approvalsNode(progress.approvals) : null,
+    inGithubQueue(progress) ? el("p", { class: "task-progress merge-queue", text: `${progress.merge_queue}${since}` }) : null,
+    progress.merge_method ? mergeMethodNode(progress.merge_method) : null);
+}
+
+function renderMergeRules() {
+  const list = $("#plan-merge-rules");
+  if (!list) return;
+  const waiting = mergeRuleSteps();
+  list.replaceChildren(...(waiting.length ? waiting.map(mergeRuleRow)
+    : [el("li", { class: "muted small", text: "None waiting." })]));
+}
+
+/** Draws again what the Merging card says of the tasks: how many wait, which are held, and
+ * which wait for the base branch's rules. */
 function renderMergeCard() {
   renderMergeFreezeSetting();
   renderMergeHolds();
+  renderMergeRules();
 }
 
 /** Releases the hold on plan step `t`'s merge after asking (#1198), from the Merging card's

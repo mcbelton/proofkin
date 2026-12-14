@@ -22,6 +22,7 @@ folder the worker shares. Use your own names.
 - [A peer's GitHub warning](#a-peers-github-warning)
 - [A peer whose provider refuses the model](#a-peer-whose-provider-refuses-the-model)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
+- [Why is my pull request waiting for the base branch's rules?](#why-is-my-pull-request-waiting-for-the-base-branchs-rules)
 - [A tracked run's step issues](#a-tracked-runs-step-issues)
 - [Slow work and overload](#slow-work-and-overload)
 - [Moving a step to another peer](#moving-a-step-to-another-peer)
@@ -1104,6 +1105,25 @@ with **Merge queue** in Settings (GitHub and the tracker) or with
 `proofkin plans merge-queue off --profile boss` (`strict` turns it back on). To keep the
 queue to one pull request at a time, run
 `proofkin plans merge-queue strict --batch 1 --profile boss`.
+
+## Why is my pull request waiting for the base branch's rules?
+
+A pull request step whose merge is `BLOCKED` on GitHub, or held by a branch policy on Azure
+Repos, names each rule that isn't met: on its card's **Merge rules** line, in its progress and
+in **Settings › Merging** › *Waiting for the base branch's rules*
+([merge rules](merge-rules.md)). Some common lines:
+
+| The card says | What to do |
+| --- | --- |
+| **alice to resolve 2 conversations** | The boss declined those threads, and the rules require conversations resolved. Their author resolves them (each is a link), or you do |
+| **1 of 1 approving reviews still needed**, **code owners (@x) must approve src/** | Get the approval the rules ask for. The boss never approves its own pull request |
+| **required check `test` hasn't started: …** | The workflow it names doesn't start on this pull request. Add the label it names to the folder's `pr_labels:`, or fix the workflow's triggers |
+| **needs signed commits**, **needs a linear history** | Fix the commits' signatures or history; the step can't tell when these are met, so it names them while GitHub blocks the merge |
+| **in GitHub's merge queue** | The rules require GitHub's own merge queue. The boss queued the pull request and follows it until GitHub merges or removes it |
+| **Merge method: none: the repository's merge settings and the main branch's rules allow no merge method …** | The settings and rulesets allow no way to merge. The boss leaves the merge to you |
+
+The boss never bypasses a rule, not even when its account could. If you must, bypass it on
+GitHub or Azure DevOps yourself: there is no bypass button.
 
 ## A tracked run's step issues
 

@@ -42,6 +42,7 @@ pub(crate) mod ci;
 pub(crate) mod claims;
 mod copilot;
 pub(crate) mod maintenance;
+pub mod merge_rules;
 pub mod peer_approve;
 pub mod peer_review;
 pub(crate) mod reruns;
@@ -65,6 +66,9 @@ pub const CHECKS_START_WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// What a pull request step waits for while GitHub reports no CI check on its clean head.
 pub(crate) const CHECKS_TO_START: &str = "GitHub checks to start";
+/// What a pull request step waits for while GitHub says its merge is `BLOCKED`, when the base
+/// branch's rules don't say which rule blocks it (#2496).
+pub(crate) const BLOCKED_WAIT: &str = "GitHub's required reviews or checks";
 
 /// How the comment that attaches the signed record of the checks a pull request step's
 /// agent ran without CI ends, before the head they ran on (#1153).
@@ -947,6 +951,12 @@ pub struct Status {
     /// run's Azure Boards work item checks the link then, and otherwise only every
     /// [`PullRequests::work_item_check`].
     pub work_item_linking_unapproved: bool,
+    /// The head's checks by name and how each stands, as its rollup lists them; none when it
+    /// doesn't list them all (#2496).
+    pub head_checks: Option<Vec<merge_rules::HeadCheck>>,
+    /// On Azure Repos, what each blocking branch policy that holds the merge still needs
+    /// (#2496): the step names them rather than "Azure DevOps' branch policies to pass".
+    pub policies_unmet: Vec<merge_rules::UnmetPolicy>,
 }
 
 impl Status {
@@ -984,7 +994,7 @@ impl Status {
             Some("CLEAN") if !self.ci_started => Some(CHECKS_TO_START),
             Some("CLEAN") => None,
             Some("BEHIND") => Some("the branch to be brought up to date"),
-            Some("BLOCKED") => Some("GitHub's required reviews or checks"),
+            Some("BLOCKED") => Some(BLOCKED_WAIT),
             Some("DIRTY") => Some("merge conflicts to be resolved"),
             Some("UNSTABLE") if self.checks_failed => Some(CHECKS_FAILED_WAIT),
             // Only the step's own status keeps it from CLEAN: the step works that out itself.
@@ -1125,6 +1135,52 @@ impl CancelledRun {
             workflow_job: jobs.and_then(|jobs| jobs.job_of(check)),
         }
     }
+}
+
+/// The head's checks by name as its rollup lists them (see [`Status::head_checks`]): a check
+/// with several runs counts by its best (passed, then running, then failed); none when the
+/// rollup doesn't list them all. No rollup: no check.
+pub(crate) fn head_checks(rollup: &serde_json::Value) -> Option<Vec<merge_rules::HeadCheck>> {
+    use merge_rules::{CheckState, HeadCheck};
+    if rollup.is_null() {
+        return Some(Vec::new());
+    }
+    let contexts = &rollup["contexts"];
+    if contexts["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
+        return None;
+    }
+    let mut checks: Vec<HeadCheck> = Vec::new();
+    for check in contexts["nodes"].as_array()? {
+        let (name, state) = if let Some(context) = check["context"].as_str() {
+            let state = match check["state"].as_str()? {
+                "SUCCESS" => CheckState::Passed,
+                "PENDING" | "EXPECTED" => CheckState::Pending,
+                _ => CheckState::Failed,
+            };
+            (context, state)
+        } else {
+            let state = match ci::check_run_conclusion(check).as_deref() {
+                Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => CheckState::Passed,
+                Some("CANCELLED") | None => CheckState::Pending,
+                Some(_) => CheckState::Failed,
+            };
+            (check["name"].as_str()?, state)
+        };
+        let rank = |state: CheckState| match state {
+            CheckState::Passed => 0,
+            CheckState::Pending => 1,
+            CheckState::Failed => 2,
+        };
+        match checks.iter_mut().find(|seen| seen.name == name) {
+            Some(seen) if rank(state) < rank(seen.state) => seen.state = state,
+            Some(_) => {}
+            None => checks.push(HeadCheck {
+                name: name.to_owned(),
+                state,
+            }),
+        }
+    }
+    Some(checks)
 }
 
 /// The head's rollup read check by check (see [`RollupChecks`]), a cancelled check run by the
@@ -1559,6 +1615,17 @@ pub trait PullRequests: Send + Sync {
         bail!("this agent doesn't read pull request reviews")
     }
 
+    /// The effective merge rules of base branch `base` of folder `share`'s repository, kept a
+    /// few minutes (#2496, see [`merge_rules::MergeRules`]); none when this agent doesn't read
+    /// them, and the step then leaves them to GitHub's merge state.
+    async fn merge_rules(
+        &self,
+        _share: &str,
+        _base: &str,
+    ) -> Result<Option<merge_rules::MergeRules>> {
+        Ok(None)
+    }
+
     /// Asks GitHub to request `reviewer`'s review of pull request `number`.
     async fn request_review(
         &self,
@@ -1864,6 +1931,8 @@ pub struct ProfilePulls {
     /// The jobs of a repository's workflows that call another, by repository and head, read
     /// once for a head with a cancelled check run (#1717, see [`GithubCredentials::head_jobs`]).
     calls: std::sync::Mutex<BTreeMap<(String, String), Vec<Call>>>,
+    /// The base branches' merge rules, kept a few minutes by repository (#2496).
+    rules: merge_rules::RulesCache,
     /// The GitHub CLI asked for a GitHub account's token; `None`: [`Cli::gh`], as the process
     /// names it each time.
     gh: Option<Cli>,
@@ -1874,6 +1943,7 @@ impl ProfilePulls {
         Self {
             profile,
             calls: Default::default(),
+            rules: Default::default(),
             gh: None,
         }
     }
@@ -2107,6 +2177,7 @@ impl PullRequests for ProfilePulls {
             ..Default::default()
         };
         status.read_checks(checks, jobs.as_ref(), head_commit);
+        status.head_checks = head_checks(checks);
         status.draft_mergeable = merge_state == Some("DRAFT")
             && pr["mergeable"].as_str() == Some("MERGEABLE")
             && !status.checks_pending_or_failed
@@ -2475,6 +2546,58 @@ impl PullRequests for ProfilePulls {
         approvals::read_reviews(&crate::tracker::GhApi::new(creds), &repo.slug, number).await
     }
 
+    /// On Azure Repos, the branch's blocking policies (see [`AzureRepos::merge_rules`]).
+    async fn merge_rules(
+        &self,
+        share: &str,
+        base: &str,
+    ) -> Result<Option<merge_rules::MergeRules>> {
+        if self.on_azure(share) {
+            let profile = self.profile.reload()?;
+            let repo = Self::linked_repo(&profile, share)?
+                .with_context(|| format!("folder {share} has no linked repository"))?;
+            if let Some(kept) = self.rules.get(&repo.slug, base) {
+                return Ok(Some(kept));
+            }
+            let slug = repo.slug.clone();
+            let azure = AzureRepos::for_linked(&profile, repo).await?;
+            let rules = azure.merge_rules(base).await;
+            return Ok(Some(self.rules.keep(&slug, base, rules)));
+        }
+        let (repo, creds) = self.linked(share).await?;
+        if let Some(kept) = self.rules.get(&repo.slug, base) {
+            return Ok(Some(kept));
+        }
+        let api = crate::tracker::GhApi::new(creds.clone());
+        let mut rules = merge_rules::read(&api, &repo.slug, base).await;
+        // Where the checks GitHub Actions may run come from, for one that never starts.
+        let checks: Vec<String> = rules
+            .rules
+            .checks
+            .iter()
+            .filter(|check| {
+                matches!(
+                    check.source,
+                    crate::repo_fit::CheckSource::GithubActions
+                        | crate::repo_fit::CheckSource::AnySource
+                )
+            })
+            .map(|check| check.name.clone())
+            .collect();
+        match creds.check_starts(&repo.slug, &checks).await {
+            Ok(starts) => rules.starts = starts,
+            Err(error) => eprintln!(
+                "{}",
+                crate::redact::redact(&format!(
+                    "couldn't read the workflows of {} for its required checks: {error:#}",
+                    repo.slug
+                ))
+                .0
+            ),
+        }
+        Ok(Some(self.rules.keep(&repo.slug, base, rules)))
+    }
+
     async fn request_review(
         &self,
         share: &str,
@@ -2594,9 +2717,24 @@ pub(crate) trait MergeHost: Send + Sync {
     /// whose answer was lost), `Some(false)` otherwise, `None` while it isn't.
     async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>>;
 
-    /// Merges `ready` (ID `id`) at its ready head. A refusal, or no answer, is a
+    /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
+    /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
     /// [`crate::github::MergeRefusal`].
-    async fn merge(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()>;
+    async fn merge(
+        &self,
+        slug: &str,
+        id: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::MergeStart>;
+
+    /// Where `ready`, which [`Self::merge`] added to its base branch's merge queue, is now.
+    async fn merge_queue_state(
+        &self,
+        _slug: &str,
+        _ready: &ReadyPullRequest,
+    ) -> Result<crate::github::QueueState> {
+        bail!("{} has no merge queue the boss follows", self.host_name())
+    }
 
     /// The paths the ready pull request `ready` of repository `slug` on `host` changes at its
     /// ready head, a renamed file's old path too: all of them, or why not (#1814, #2300). The
@@ -2744,8 +2882,21 @@ impl MergeHost for GithubCredentials {
         self.plan_pull_merged(slug, ready).await
     }
 
-    async fn merge(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()> {
+    async fn merge(
+        &self,
+        slug: &str,
+        id: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::MergeStart> {
         self.merge_plan_pull(slug, id, ready).await
+    }
+
+    async fn merge_queue_state(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::QueueState> {
+        GithubCredentials::merge_queue_state(self, slug, ready).await
     }
 
     async fn changed_paths(
