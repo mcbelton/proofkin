@@ -2,7 +2,9 @@
 // more of each than a page holds, so Load older has pages to load. The test agent has few runs
 // and little in its log, so the check routes the sections' own requests (those that ask for a
 // `limit`) to these, as GET /api/runs and GET /api/audit answer them, and leaves the rest (the
-// Tasks state's full GET /api/runs) to the agent.
+// Tasks state's full GET /api/runs) to the agent. The page is open already, its sections
+// loaded from the agent, so it loads again once they are routed.
+import { expect } from "@playwright/test";
 
 /** How many of each the check's agent holds. */
 export const PAGED = { runs: 45, audit: 70 };
@@ -64,4 +66,6 @@ export async function servePages(page) {
     const { page: held, next } = pageOf(entries, params, (_, i) => String((i + 1) * 100));
     return route.fulfill({ json: { enabled: true, entries: held, next: next === null ? null : Number(next) } });
   });
+  await page.reload();
+  await expect(page.locator("#me-name")).toHaveText("boss");
 }
