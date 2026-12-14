@@ -26,7 +26,7 @@ for (const screen of SCREENS) {
       test.describe(`${size.width} px`, () => {
         test.use({ viewport: size });
 
-        test("has no UX failures", async ({ signedIn: page, agent }, testInfo) => {
+        const check = async (page, agent, testInfo) => {
           const theme = testInfo.project.name;
           await screen.open(page, { plans: agent.plans, conversations: agent.conversations, runs: agent.runs });
           const where = `${screen.name} at ${size.width} px, ${theme}`;
@@ -45,7 +45,14 @@ for (const screen of SCREENS) {
           const notFailing = describeNotFailing(sorted, where);
           if (notFailing) console.log(notFailing);
           expect(sorted.failing, `${where}: ${sorted.failing.length} UX failure(s)\n${describeFailures(sorted.failing)}`).toEqual([]);
-        });
+        };
+        // A screen whose squads the shared agent hasn't opens on an agent that has them
+        // (fixtures.mjs): Playwright starts a fixture only for the tests that ask for it.
+        if (screen.agent === "squads") {
+          test("has no UX failures", ({ squadsSignedIn, squadsAgent }, testInfo) => check(squadsSignedIn, squadsAgent, testInfo));
+        } else {
+          test("has no UX failures", ({ signedIn, agent }, testInfo) => check(signedIn, agent, testInfo));
+        }
       });
     }
   });

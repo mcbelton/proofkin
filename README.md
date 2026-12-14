@@ -11282,8 +11282,8 @@ It opens these screens and dialogs:
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
   started, and its Set up more with each capability's guided steps;
 - New from an idea, filled with long text, at its idea step (a Lint check the folder doesn't
-  offer, warned about) and at its preview, with a reviewers squad of eight members that a
-  route of the check's own adds to the page ([e2e/ux/idea.mjs](e2e/ux/idea.mjs)).
+  offer, warned about) and at its preview, with a reviewers squad of eight members, on a test
+  agent of their own whose squads file has it ([e2e/ux/idea.mjs](e2e/ux/idea.mjs)).
 
 It opens each at 390 (a phone, 390 × 844), 1024, 1440 and 1920 px wide, in the light and the
 dark theme; a screen can name sizes of its own (`sizes`), as New from an idea does: 1280×720
