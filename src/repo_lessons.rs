@@ -1905,6 +1905,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         }
     }
 

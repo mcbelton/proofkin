@@ -2932,6 +2932,7 @@ p after a pr @bob:app {option}"
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let states: BTreeMap<String, StepState> = [
             ("a", done("bob")),

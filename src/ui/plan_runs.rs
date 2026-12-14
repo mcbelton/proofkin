@@ -1914,6 +1914,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let mut run = RunRecord::new(
             "boss",
@@ -1963,6 +1964,7 @@ mod tests {
             pr_note: None,
             merge_attempts: Default::default(),
             reviewed_declines: Default::default(),
+            built_on: None,
             work: SentWork::Task {
                 task: Box::new(LlmTask::new(Provider::Copilot, "Build the ui")),
                 origin: None,

@@ -1697,6 +1697,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         states.insert("lint".into(), done);
         states.insert("docs".into(), on("w3", attempt(1)));

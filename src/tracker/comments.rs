@@ -596,6 +596,7 @@ mod tests {
             patch: None,
             model: None,
             note: Some(note.into()),
+            built_on: None,
         };
         let broke = StepState::Failed {
             peer: Some("worker".into()),

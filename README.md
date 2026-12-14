@@ -6312,7 +6312,12 @@ ship after ok pr @alice:shop
   doesn't run after each step it applies, as it does for a step that applies one.
 - It starts from the commit of the first step it applies (`core`) and merges the others'
   patches onto it, in the order `apply=` names them (here `docs`). Work they share from an
-  earlier step is merged once.
+  earlier step is merged once, but only in the version that is there: work built on an
+  earlier version of a step done again since (after a sign-off asked for changes) is merged
+  whole, so what changed shows as conflicts rather than being undone. Each step's result
+  keeps the SHA-256 of each earlier patch it started from, with the run, so this holds after
+  the boss restarts or is upgraded, and when the run is resumed. A step whose result doesn't
+  say, as in runs saved before it was kept, is merged whole.
 - A conflict between their work is left in its worktree, as for *Earlier work on a
   repository that moved on* below. Its model is told which files have conflicts and how the
   work came together, resolves them, then does its task, so a light model is enough for a

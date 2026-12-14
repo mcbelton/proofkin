@@ -1781,6 +1781,7 @@ impl Fixture {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             },
         );
         let updates = Arc::new(Mutex::new(Vec::new()));
@@ -1863,6 +1864,7 @@ fn no_claims_runs_report_passing_merged_pr_checks_or_warn() {
                         patch: None,
                         model: None,
                         note: None,
+                        built_on: None,
                     },
                 )]);
                 let mut earlier = RunRecord::new(
@@ -4742,6 +4744,7 @@ fn the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card() 
                     patch: None,
                     model: None,
                     note: None,
+                    built_on: None,
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -4912,6 +4915,7 @@ fn a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again() {
                     patch: None,
                     model: None,
                     note: None,
+                    built_on: None,
                 },
             )]);
             let mut earlier = RunRecord::new(

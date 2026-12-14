@@ -1020,6 +1020,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let w = |name: &str| Target::Peer(name.into());
         let mut states = BTreeMap::new();

@@ -1249,9 +1249,10 @@ pub(crate) async fn run_plan_reporting(
     let mut holder_waits = Box::new(HolderWaits::new(agent.branch_holds(ctx.plan)));
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: Box<HashMap<String, String>> = Box::default();
-    // What the work each step this run sent started from was made on (#2309): a fan-in merges
-    // only work made on the versions there.
-    let mut built_on: Box<HashMap<String, fan_in::BuiltOn>> = Box::default();
+    // What the work each step this run sent started from was made on (#2309), until its state
+    // keeps it once it is done (#2480): a fan-in merges only work made on the versions there.
+    // A restarted or resumed run's steps keep what they had (see [`fan_in::kept`]).
+    let mut built_on: Box<HashMap<String, fan_in::BuiltOn>> = Box::new(fan_in::kept(&ctx.resume));
     // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
     let control_run = ctx.run_id.clone().or_else(|| {
         plan.steps
@@ -1544,6 +1545,7 @@ pub(crate) async fn run_plan_reporting(
                         pr_note: None,
                         merge_attempts: BTreeMap::new(),
                         reviewed_declines: BTreeMap::new(),
+                        built_on: None,
                         work: SentWork::PullWatch,
                     });
                     let watching = match &step.target {
@@ -1909,6 +1911,7 @@ pub(crate) async fn run_plan_reporting(
                                         pr_note: None,
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
+                                        built_on: None,
                                         work: SentWork::Approval {
                                             title: title.clone(),
                                             text: text.clone(),
@@ -2024,6 +2027,7 @@ pub(crate) async fn run_plan_reporting(
                                         pr_note: None,
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
+                                        built_on: None,
                                         work: SentWork::Changes,
                                     },
                                 );
@@ -2599,7 +2603,7 @@ pub(crate) async fn run_plan_reporting(
                     let earlier_run =
                         |base: &str| runs_dir.and_then(|dir| base_patch(dir, base).ok());
                     let mut started_from = None;
-                    match fan_in::applied_work(plan, step, &states, earlier_run, &built_on) {
+                    match fan_in::applied_work(plan, step, &states, earlier_run) {
                         Ok((patch, fan_in, from)) => {
                             task.patch = patch;
                             task.fan_in = fan_in;
@@ -2887,6 +2891,7 @@ pub(crate) async fn run_plan_reporting(
                             pr_note: note.clone().filter(|_| step.pr),
                             merge_attempts: BTreeMap::new(),
                             reviewed_declines: BTreeMap::new(),
+                            built_on: built_on.get(&step.id).cloned(),
                             work: SentWork::Task {
                                 task: Box::new(task),
                                 origin: Some(origin),
@@ -3826,6 +3831,7 @@ pub(crate) async fn run_plan_reporting(
                                         labels: labels.unwrap_or_default(),
                                         previous_answer: answer,
                                         found: Vec::new(),
+                                        built_on: states[step_id].built_on().cloned(),
                                     };
                                     reworks.insert(step_id.clone(), rework);
                                 }
@@ -3883,6 +3889,9 @@ pub(crate) async fn run_plan_reporting(
                     (made, note) => made.or(note),
                 };
                 let state = state.noted(note);
+                // Its result keeps what the work it started from was made on, for the fan-ins
+                // after it (#2480).
+                let state = state.built_on_with(built_on.get(&id).cloned());
                 // Made again from its kept work, it ends as it did before unless it is done:
                 // its pull request step fails, saying why (#2176).
                 let (state, failed) = holder_waits.remakes.ended(&id, state);
@@ -4543,6 +4552,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             }
         };
         let mut states = BTreeMap::from([

@@ -1392,6 +1392,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             },
         )]);
         let history = CheckHistory::default();
@@ -1615,6 +1616,7 @@ mod tests {
                     patch: None,
                     model: None,
                     note: None,
+                    built_on: None,
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
@@ -2173,6 +2175,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let states = BTreeMap::from([
             ("docs".to_owned(), done()),
@@ -2871,6 +2874,7 @@ mod tests {
                     patch: None,
                     model: None,
                     note: None,
+                    built_on: None,
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
