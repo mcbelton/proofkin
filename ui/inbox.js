@@ -165,8 +165,12 @@ async function loadInbox() {
 /** The requests in the order the agent lists them: those waiting first, then those not triaged
  * yet, then the rest, then those ignored; each group asked last first. */
 function inboxSorted(requests) {
-  return [...requests].sort((a, b) => (INBOX_STATES[a.state]?.rank ?? 9) - (INBOX_STATES[b.state]?.rank ?? 9)
-    || b.asked_ms - a.asked_ms);
+  return [...requests].sort(inboxTriageOrder);
+}
+
+/** inboxSorted's order of two requests; the Inbox's toolbar sorts by it too (By triage). */
+function inboxTriageOrder(a, b) {
+  return (INBOX_STATES[a.state]?.rank ?? 9) - (INBOX_STATES[b.state]?.rank ?? 9) || b.asked_ms - a.asked_ms;
 }
 
 /** How many of the handlers' proposals wait for the owner: changes to sign off, and practice
@@ -203,9 +207,12 @@ function renderInbox() {
   inboxState.refocus = null;
   $("#inbox-error").textContent = [inboxState.error, inboxState.handledError].filter(Boolean).join(" ");
   $("#inbox-off").hidden = !info || info.on;
-  const sorted = inboxSorted(requests);
-  const open = sorted.filter((r) => r.state !== "ignored");
-  const ignored = sorted.filter((r) => r.state === "ignored");
+  // The toolbar (ui/pane-sections.js) filters and sorts them. Ignored ones fold apart, except
+  // while its Ignored chip is on: then they are listed with the rest.
+  const sorted = typeof paneSectionShow === "function" ? paneSectionShow("inbox", requests, renderInbox) : inboxSorted(requests);
+  const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
+  const open = together ? sorted : sorted.filter((r) => r.state !== "ignored");
+  const ignored = together ? [] : sorted.filter((r) => r.state === "ignored");
   const waiting = requests.filter((r) => r.state === "waiting").length;
   const { signOffs, drafts } = inboxWaitingAnswers();
   $("#inbox-count").textContent = info ? [
@@ -217,6 +224,7 @@ function renderInbox() {
   // Each row carries what the pane's find bar (ui/pane-find.js) reads of it.
   const found = (r) => (typeof paneFindTag === "function" ? paneFindTag(inboxRow(r), paneFindInboxRecord(r)) : inboxRow(r));
   list.replaceChildren(...open.map(found));
+  if (requests.length && !sorted.length) list.append(paneSectionNone());
   $("#inbox-empty").hidden = !info || requests.length > 0;
   const fold = $("#inbox-ignored");
   fold.hidden = !ignored.length;

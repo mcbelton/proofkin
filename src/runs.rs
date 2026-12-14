@@ -25,6 +25,8 @@ use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::plan::{ClaimDef, Plan, Step, StepState};
 use crate::pulls::MergedPullRequest;
 
+pub mod search;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {

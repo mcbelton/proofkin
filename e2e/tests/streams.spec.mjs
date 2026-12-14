@@ -76,7 +76,8 @@ async function openSkill(page, name) {
   const toggle = page.locator("#tasks-pane .pane-toggle");
   if ((await toggle.isVisible()) && (await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
   const skills = page.locator(".skills-box");
-  if (!(await skills.evaluate((box) => box.open))) await skills.locator("summary").click();
+  // Its own summary: its toolbar's More filters is a summary too (#2500).
+  if (!(await skills.evaluate((box) => box.open))) await skills.locator("#skills-summary").click();
   // Its button is named by what it shows, the skill's name first (#2083, WCAG 2.5.3).
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const title = new RegExp(`^${escaped}$`);

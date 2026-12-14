@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "TASKS-SECTIONS-FILTER-SORT",
+      "area": "web ui",
+      "claim": "The Tasks pane's Waiting for your approval, Waiting to start, Inbox, From an idea, Health, Knowledge, Skills and Schedules each have the shared filter and sort toolbar, kept per profile in storage and in the address under its own parameters (approvals-, after-, inbox-, ideas-, health-, kb-, skills-, schedules-). The Inbox filters by source (Teams, Mail, GitHub, Azure Boards), state (Waits for you, Not triaged yet, Triaged, Ignored), kind (the kind its triage named, else its verdict) and triage grade (right, wrong, not graded), and sorts by triage (the default), newest or oldest; with Ignored on, ignored requests are listed with the rest instead of folded apart, and when the filters hide every request a placeholder says so. Waiting for your approval, Waiting to start and From an idea sort oldest first (the default) or newest. Health filters its monitors by state (incident, failing, can't run, unknown, up), SLO (missed, met) and folder, and sorts by name (the default), problems first or lowest availability first. Knowledge filters its topics by kind (TSGs, from Microsoft 365, other), sharing (an unreadable sharing counts as not shared) and TSG status, and sorts by name (the default), changed last first or largest first. Skills filters by source (yours, from a plugin, built-in), the sharing of yours and plugin, and sorts by name (the default) or yours first. Schedules filters by state (running, active, paused) and last run (passed, failed, missed, didn't start, no claims, cancelled, not run yet), and sorts in the order added (the default), next run first, by name or ran last first. In each, when the filters hide every item a placeholder says so. A section with five items or fewer shows only the find bar, unless its filters or sort aren't the defaults or its toolbar has the focus. The find bar's words and qualifiers (is:, peer:, repo:, pr:, since:) match each of these sections' cards, by what each card's record says (a monitor's state, missed SLO and last check; a topic's tsg, active, draft or cut and when it changed; a skill's source and plugin), and its link says how many of how many each shows. Skills, inside Knowledge, folds apart from it when it has no match, Knowledge stays open while Skills has matches, and Skills' link opens its list.",
+      "tests": [
+        "ui::tasks_pane_sections_filter_sort_and_show_find_matches",
+        "ui::sections_share_a_filter_and_sort_toolbar_kept_in_storage_and_the_address",
+        "ui::the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_address"
+      ]
+    }
+  ]
+}

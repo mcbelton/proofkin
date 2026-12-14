@@ -75,6 +75,10 @@ function renderSchedules(schedules) {
     list.append(el("li", { class: "empty" }, "None yet. Write or pick a plan in ", el("strong", { text: "Plan" }),
       " mode, then press ", el("strong", { text: "Schedule…" }), " to run it on its own, e.g. every weekday at 09:00."));
   }
+  // Its toolbar (ui/pane-sections.js) filters and sorts them.
+  const shown = typeof paneSectionShow === "function"
+    ? paneSectionShow("schedules", schedules, () => renderSchedules(state.schedules)) : schedules;
+  if (schedules.length && !shown.length) list.append(paneSectionNone());
   const act = async (button, path, init, done) => {
     button.disabled = true;
     try {
@@ -85,7 +89,7 @@ function renderSchedules(schedules) {
       toast(err.message, "error");
     }
   };
-  for (const s of schedules) {
+  for (const s of shown) {
     const status = s.running ? ["running", "Running"] : s.enabled ? ["done", "Active"] : ["skipped", "Paused"];
     const path = `/api/schedules/${encodeURIComponent(s.name)}`;
     const meta = [describeWhen(s.when_parts, s.when), `${s.steps} step${s.steps === 1 ? "" : "s"}`, s.source || null]
@@ -107,7 +111,7 @@ function renderSchedules(schedules) {
         ? el("div", { class: "task-meta warn-text" }, "Trying again ", timeEl(s.retry_unix, fromNow(s.retry_unix)), `: ${detail}`)
         : detail ? el("div", { class: "task-meta", text: detail }) : null;
     }
-    const card = el("li", { class: "task schedule" },
+    const card = el("li", { class: "task schedule", "data-schedule": s.name },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: s.name }),
         el("span", { class: `status ${status[0]}`, text: status[1] })),
