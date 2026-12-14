@@ -1332,7 +1332,7 @@ The assigned-work handler's settings ([Its settings](#its-settings)) have a rout
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/inbox/assigned-work` | Answers its settings (`settings`, or null with why they aren't valid, `error`), whether a handler is made from them (`handler`, null when the handlers can't be read), the members no peer or squad of yours matches (`unknown_members`, each `{"repo", "member", "warning"}`), and the plans it follows through (`follows`, newest first, 100 at most, each as `GET /api/inbox/follows` answers it) |
+| `GET /api/inbox/assigned-work` | Answers its settings (`settings`, or null with why they aren't valid, `error`), whether a handler is made from them (`handler`, null with why, secrets redacted, in `handler_error` when the handlers can't be read), the members no peer or squad of yours matches (`unknown_members`, each `{"repo", "member", "warning"}`; empty, with why in `members_error`, when your allowlist or squads can't be read, as the card says), and the plans it follows through (`follows`, newest first, 100 at most, each as `GET /api/inbox/follows` answers it) |
 | `PUT /api/inbox/assigned-work` | Replaces them, `{"work_repositories_only", "me", "members"}`: each given replaces what it had, `me` (names by host) and `members` (members by repository) each whole. It answers them as `GET` does |
 
 What is wrong is refused with 400, naming the field, and changes nothing. A member no peer or
@@ -1381,9 +1381,12 @@ Under them, **What your handlers did** with it:
     **Send the reply**, **Post the comment**, **Post the review**, **Approve**, **Start the
     plan** or **File it**) signs off exactly the change shown and makes it, once. A sign-off
     refused, for a change edited elsewhere since you were shown it, says why and shows the
-    change as it is now, to sign off again. A sign-off that failed shows its error with
-    **Retry** beside it, which signs off the same change again and keeps the proposal as it
-    was;
+    change as it is now, to sign off again. A sign-off the agent couldn't take, while the change
+    still waits as you were shown it, shows its error with **Retry** beside it, which signs off
+    the same change, by the same SHA-256, again;
+  - a change **tried and failed**: why, and no Retry, as Proofkin never tries a change twice;
+    the card says what to do instead: make it yourself where it acts if it is still wanted, or,
+    when what it acts on moved, answer what its handler proposes when it runs again;
   - a **change made**: how it ended with a link to it, and **Undo**, which asks first, where its
     host allows, or why it can't be undone.
 

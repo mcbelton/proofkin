@@ -347,6 +347,22 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   assert.equal(words($("#inbox-assigned-none-text")),
     "No handler is made from these settings yet, so nothing plans the work assigned to you: add the assigned-work handler to start.");
   assert.equal(words($("#inbox-assigned-add")), "Add the assigned-work handler…");
+  // Review of #2564: files it checks with that can't be read are said, the settings and the
+  // work it follows showing all the same; not knowing of a handler isn't said to be none.
+  const render = vm.runInContext("renderInboxAssigned", sandbox);
+  S.inboxState.assigned = {
+    ...warned, handler: null, unknown_members: [],
+    handler_error: "reading inbox/handlers.json: expected value", members_error: "reading squads.json: expected value",
+  };
+  render();
+  assert.deepEqual($("#inbox-assigned-warnings").children.map(words), [
+    "Your handlers couldn't be read, so whether one runs these settings isn't known: reading inbox/handlers.json: expected value.",
+    "Your allowlist or squads couldn't be read, so the members weren't checked: reading squads.json: expected value.",
+  ]);
+  assert.equal($("#inbox-assigned-none").hidden, true);
+  assert.equal($("#inbox-assigned-settings").children.length, 6, "its settings still show");
+  S.inboxState.assigned = warned;
+  render();
 
   // ---------- starting from the built-in ----------
   // Add a handler… with Start from assigned-work brings its kind and its follow-through, which

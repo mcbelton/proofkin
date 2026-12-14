@@ -527,6 +527,58 @@ const kept = (changed, n) => {
   assert.deepEqual(buttons(following), []);
   assert.equal(document.activeElement, following.querySelector(".inbox-follow-what"));
 
+  // ---------- a failed Approve ----------
+  // A sign-off the agent couldn't take, busy, while the change still waits as it was shown,
+  // offers Retry, which signs off the same SHA-256 again.
+  const approving = {
+    ...run, id: "1e2f3a4b", at: 16, at_ms: 16000, dropped: [],
+    proposals: [{ ...approval, policy: "ask", acted: { status: "asking", policy: "ask", at: 16, digest: "d6", change: approval.acted.change } }],
+  };
+  agent.runs = [agent.runs[0], approving];
+  answer = listing;
+  await S.loadInbox();
+  requests.length = 0;
+  assert.deepEqual(buttons(card("1e2f3a4b-1")), ["Edit…", "Decline", "Approve"]);
+  const busy = "the agent is busy: try again in a minute";
+  answer = (call) => (call.startsWith("POST") ? { status: 503, body: { error: busy } } : listing(call));
+  control("1e2f3a4b-1-sign").focus();
+  await fire(control("1e2f3a4b-1-sign"), "click");
+  const signOff = 'POST /api/inbox/runs/1e2f3a4b/proposals/1/sign-off {"digest":"d6"}';
+  assert.deepEqual(requests.splice(0), [signOff, "GET /api/inbox/runs"]);
+  assert.equal(words($("#inbox-p-1e2f3a4b-1-error")), busy);
+  assert.equal(words(control("1e2f3a4b-1-retry")), "Retry");
+  // Retried, it is tried, once, and fails there: the agent keeps it failed, never tried again,
+  // so the card offers no Retry, and says why and what to do instead.
+  const notMade = "Not made: GitHub refused the approval (HTTP 422): the pull request is closed";
+  const failedApproval = actedAs(approving, 1, {
+    ...approving.proposals[0].acted, status: "failed", signed_off: { digest: "d6", at: 17 }, ended: { at: 17, text: notMade },
+  });
+  release = deferred();
+  const retriedApproval = fire(control("1e2f3a4b-1-retry"), "click");
+  await tick();
+  assert.deepEqual(requests.splice(0), [signOff], "the same sign-off, by the same SHA-256");
+  assert.equal(words(control("1e2f3a4b-1-retry")), "Retrying…");
+  agent.runs = [agent.runs[0], failedApproval];
+  release({ body: { proposal: failedApproval.proposals[0], run: failedApproval } });
+  await retriedApproval;
+  const failedCard = card("1e2f3a4b-1");
+  assert.equal(chip(failedCard), "Failed");
+  assert.equal(control("1e2f3a4b-1-retry"), null, "a change tried once is never tried again");
+  assert.deepEqual(buttons(failedCard), []);
+  assert.equal(words($("#inbox-p-1e2f3a4b-1-error")), "");
+  assert.deepEqual(lines(failedCard).slice(2), [
+    `${notMade}.`,
+    "Proofkin never tries it again, so nothing retries it: if it is still wanted, check where it acts, then make it yourself there.",
+  ]);
+  // One whose handler runs on the request again says that instead.
+  const proposalNode = vm.runInContext("inboxProposalNode", sandbox);
+  const again = proposalNode({ ...failedApproval, again: 17 }, failedApproval.proposals[0], 1);
+  assert.equal(words(again.querySelector("[data-inbox-next]")),
+    "Proofkin never tries it again: its handler runs on the request again, and anything it proposes then waits here for you.");
+  agent.runs = [agent.runs[0]];
+  answer = listing;
+  await S.loadInbox();
+  requests.length = 0;
   // ---------- what can't be read ----------
   answer = (call) => (call === "GET /api/inbox/runs" ? { status: 500, body: { error: "parsing inbox/runs.json: expected value" } } : listing(call));
   await S.loadInbox();

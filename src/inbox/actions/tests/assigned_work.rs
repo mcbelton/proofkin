@@ -1727,3 +1727,42 @@ fn members_no_allowed_peer_or_squad_matches_are_warned_of_and_the_rest_are_not()
     assert_eq!(unknown.len(), 1, "{unknown:?}");
     assert_eq!(unknown[0].member, "DevBox1");
 }
+
+/// Review of #2564: a handlers or squads file that can't be read hides none of the settings
+/// and work the card shows, and isn't shown as a clean answer either: `handler` is null and
+/// `unknown_members` empty, each with why it couldn't be told (`handler_error`,
+/// `members_error`), where a clean read has neither.
+#[test]
+fn assigned_work_says_which_files_it_could_not_read_and_still_shows_its_settings() {
+    let alice = Alice::new(600);
+    let settings = Settings {
+        members: BTreeMap::from([("github.com/acme/app".to_owned(), vec!["devbox1".into()])]),
+        ..Settings::default()
+    };
+    let path = Settings::path(&alice.profile);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_string(&settings).unwrap()).unwrap();
+    let clean = assigned_work::to_json(&alice.profile).unwrap();
+    assert_eq!(clean["handler_error"], Value::Null, "{clean}");
+    assert_eq!(clean["members_error"], Value::Null, "{clean}");
+    assert_eq!(
+        clean["unknown_members"].as_array().unwrap().len(),
+        1,
+        "{clean}"
+    );
+
+    std::fs::write(Handlers::path(&alice.profile), "{ not json").unwrap();
+    std::fs::write(alice.profile.squads_path(), "{ not json").unwrap();
+    let shown = assigned_work::to_json(&alice.profile).unwrap();
+    assert_eq!(
+        shown["settings"]["members"],
+        json!({ "github.com/acme/app": ["devbox1"] })
+    );
+    assert_eq!(shown["error"], Value::Null);
+    assert_eq!(shown["handler"], Value::Null);
+    assert_eq!(shown["unknown_members"], json!([]));
+    assert_eq!(shown["follows"], json!([]));
+    let unread = |field: &str| shown[field].as_str().unwrap_or_default().to_owned();
+    assert!(unread("handler_error").contains("handlers"), "{shown}");
+    assert!(unread("members_error").contains("squads"), "{shown}");
+}

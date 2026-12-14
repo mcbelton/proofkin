@@ -2103,7 +2103,9 @@ async fn the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alo
         "settings": none,
         "error": null,
         "handler": false,
+        "handler_error": null,
         "unknown_members": [],
+        "members_error": null,
         "follows": [],
     });
     assert_eq!(shown.body, expected);

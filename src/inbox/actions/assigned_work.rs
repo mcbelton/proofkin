@@ -516,28 +516,35 @@ pub fn unknown_members(
 
 /// `profile`'s assigned-work settings as the web UI's API and `proofkin inbox assigned-work show
 /// --json` answer them: `settings`, or null with why they can't be read (`error`: the handler's
-/// runs stop until they are fixed); whether a handler is made from it (`handler`, null when the
-/// handlers can't be read); the members no peer or squad of the owner's matches, with a
-/// warning each (`unknown_members`, see [`unknown_members`]); and the work it follows through
-/// (`follows`, each as [`Followed::to_json`] answers it), newest first, at most [`MAX_LISTED`].
+/// runs stop until they are fixed); whether a handler is made from it (`handler`, null with
+/// why, secrets redacted, in `handler_error` when the handlers can't be read); the members no
+/// peer or squad of the owner's matches, with a warning each (`unknown_members`, see
+/// [`unknown_members`]; empty, with why they couldn't be checked in `members_error` when the
+/// allowlist or the squads can't be read); and the work it follows through (`follows`, each
+/// as [`Followed::to_json`] answers it), newest first, at most [`MAX_LISTED`].
 pub fn to_json(profile: &Profile) -> Result<Value> {
     let (settings, error) = match Settings::load(profile) {
         Ok(settings) => (Some(settings), None),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
-    // Neither is needed to show the settings: a file that can't be read leaves `handler` null
-    // (the card then says nothing of it) and no member warned of.
-    let handler = super::handlers::Handlers::load(profile)
-        .ok()
-        .map(|handlers| handlers.handlers.iter().any(made_from));
-    let unknown = match &settings {
+    // Neither is needed to show the settings: a file that can't be read is said, and the rest
+    // shows all the same.
+    let failed = |e: anyhow::Error| crate::redact::redact(&format!("{e:#}")).0;
+    let (handler, handler_error) = match super::handlers::Handlers::load(profile) {
+        Ok(handlers) => (Some(handlers.handlers.iter().any(made_from)), None),
+        Err(e) => (None, Some(failed(e))),
+    };
+    let (unknown, members_error) = match &settings {
         Some(settings) if !settings.members.is_empty() => {
-            match (profile.trust(), SquadStore::load(&profile.squads_path())) {
-                (Ok(trust), Ok(squads)) => unknown_members(settings, &trust, &squads),
-                _ => Vec::new(),
+            let read = profile
+                .trust()
+                .and_then(|trust| Ok((trust, SquadStore::load(&profile.squads_path())?)));
+            match read {
+                Ok((trust, squads)) => (unknown_members(settings, &trust, &squads), None),
+                Err(e) => (Vec::new(), Some(failed(e))),
             }
         }
-        _ => Vec::new(),
+        _ => (Vec::new(), None),
     };
     let follows = Follows::load(profile)?;
     let through: Vec<Value> = follows
@@ -552,7 +559,9 @@ pub fn to_json(profile: &Profile) -> Result<Value> {
         "settings": settings,
         "error": error,
         "handler": handler,
+        "handler_error": handler_error,
         "unknown_members": unknown,
+        "members_error": members_error,
         "follows": through,
     }))
 }

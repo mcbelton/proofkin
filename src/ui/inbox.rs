@@ -83,7 +83,8 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 /// each state; how often triage was right per kind, by the owner's grades; whether the Inbox
 /// is on; why a request not triaged yet waits, when the next look can't triage it
 /// (`untriaged`, see [`triage::status`]), and why the last look failed (`triage_error`); and
-/// the kinds a grade may name as right (`kinds`: the actions catalog's, then the verdicts).
+/// the kinds a grade may name as right (`kinds`: the actions catalog's, then the verdicts; the
+/// verdicts only, with why, `kinds_error`, when the catalog can't be read).
 pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let requests = Requests::load(&profile).map_err(failed)?;
@@ -111,8 +112,15 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
         .failed
         .as_ref()
         .map(|failure| json!({ "error": failure.error, "at_ms": failure.at.saturating_mul(1000) }));
-    // A catalog that can't be read leaves the verdicts only: the list still loads.
-    let catalogs = triage::Catalogs::load(&profile).unwrap_or_default();
+    // A catalog that can't be read leaves the verdicts only, with why (`kinds_error`, secrets
+    // redacted): the list still loads.
+    let (catalogs, kinds_error) = match triage::Catalogs::load(&profile) {
+        Ok(catalogs) => (catalogs, None),
+        Err(e) => (
+            triage::Catalogs::default(),
+            Some(crate::redact::redact(&format!("{e:#}")).0),
+        ),
+    };
     let kinds: Vec<&str> = catalogs
         .actions
         .iter()
@@ -127,6 +135,7 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
         "untriaged": status.untriaged(on),
         "triage_error": triage_error,
         "kinds": kinds,
+        "kinds_error": kinds_error,
     })))
 }
 

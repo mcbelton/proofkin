@@ -448,10 +448,13 @@ function inboxGradeForm(r, grading) {
   select.addEventListener("change", () => {
     grading.rightKind = select.value;
   });
+  const kindsError = inboxState.info?.kinds_error;
   const rightKind = el("div", { class: "field", hidden: grading.kind !== false },
     el("label", { for: select.id, text: "The right kind" }),
     select,
-    el("p", { class: "muted small", id: `${id}-right-kind-hint`, text: "Triage uses it when it triages this request again." }));
+    el("p", { class: "muted small", id: `${id}-right-kind-hint`, text: "Triage uses it when it triages this request again." }),
+    kindsError ? el("p", { class: "small warn-text", "data-kinds-error": "" },
+      ...wholeWords(inboxSentence(`Your handlers' kinds couldn't be read, so only the verdicts are offered: ${kindsError}`))) : null);
   const choice = (part, legend) => el("fieldset", { class: "field" },
     el("legend", {}, ...wholeWords(legend)),
     el("div", { class: "inbox-grade-choices" }, ...[[true, "Right"], [false, "Wrong"]].map(([right, text]) => {
@@ -975,8 +978,9 @@ function inboxPolicyWords(p, acted) {
 
 /** What a proposal's card says of how it stands, focusable so focus has somewhere to go once its
  * buttons go: the grade of a practice draft, what a sign-off does, or how it ended, with a link
- * to what it made and, when it can't be undone, why. */
-function inboxProposalSaid(p, acted, key) {
+ * to what it made and, when it can't be undone, why; one that failed, the safe next step, as it
+ * is never tried again (by whether `run`'s handler runs on the request again). */
+function inboxProposalSaid(run, p, acted, key) {
   if (!acted) return null;
   const said = (...parts) => el("p", { class: "small inbox-proposal-said", tabindex: "-1", "data-inbox-focus": `${key}-said` }, ...parts);
   const ended = acted.ended;
@@ -1009,6 +1013,16 @@ function inboxProposalSaid(p, acted, key) {
     }
     case "off":
       return said(...wholeWords(inboxSentence(acted.why || "Its action was off, so nothing happened")));
+    case "failed": {
+      // Tried once, it is never tried again, so it offers no Retry: the safe next step instead.
+      const next = run.again
+        ? "Proofkin never tries it again: its handler runs on the request again, and anything it proposes then waits here for you"
+        : "Proofkin never tries it again, so nothing retries it: if it is still wanted, check where it acts, then make it yourself there";
+      return [
+        said(...wholeWords(inboxSentence(ended?.text || "Not made"))),
+        el("p", { class: "muted small", "data-inbox-next": "" }, ...wholeWords(inboxSentence(next))),
+      ];
+    }
     default:
       return said(...wholeWords(inboxSentence(ended?.text || acted.why || "")));
   }
@@ -1065,7 +1079,7 @@ function inboxProposalNode(run, p, n) {
       title ? el("p", { class: "inbox-proposal-change-title" }, el("span", { class: "muted", text: "Title: " }), ...wholeWords(title)) : null,
       // Focusable, so that a long text scrolls from the keyboard too.
       el("pre", { class: "inbox-proposal-text", tabindex: "0", text })),
-    inboxProposalSaid(p, acted, key),
+    inboxProposalSaid(run, p, acted, key),
     change && !form ? inboxExactChange(key, change, acted.digest) : null,
     form?.kind === "grade" ? inboxDraftGradeForm(run, p, n, form) : null,
     form?.kind === "edit" ? inboxEditForm(run, p, n, form) : null,
@@ -2580,9 +2594,16 @@ function renderInboxAssigned() {
     ["Members", inboxAssignedWords(settings.members, "None: no plan is drafted for any repository's work")],
   ] : [];
   $("#inbox-assigned-settings").replaceChildren(...facts.flatMap(([term, value]) => [el("dt", { text: term }), el("dd", {}, ...wholeWords(value))]));
-  // Saved all the same, a member no peer or squad matches is warned of (#2564).
-  $("#inbox-assigned-warnings").replaceChildren(...(answer?.unknown_members ?? []).map((m) =>
-    el("p", { class: "small warn-text", "data-member": m.member }, ...wholeWords(`Warning: ${m.warning}.`))));
+  // Saved all the same, a member no peer or squad matches is warned of (#2564); a file it is
+  // checked with that can't be read is said, the rest showing all the same.
+  const unread = [
+    answer?.handler_error ? `Your handlers couldn't be read, so whether one runs these settings isn't known: ${answer.handler_error}` : "",
+    answer?.members_error ? `Your allowlist or squads couldn't be read, so the members weren't checked: ${answer.members_error}` : "",
+  ].filter(Boolean);
+  $("#inbox-assigned-warnings").replaceChildren(
+    ...unread.map((text) => el("p", { class: "small warn-text", "data-unread": "" }, ...wholeWords(inboxSentence(text)))),
+    ...(answer?.unknown_members ?? []).map((m) =>
+      el("p", { class: "small warn-text", "data-member": m.member }, ...wholeWords(`Warning: ${m.warning}.`))));
   // Nothing runs the settings until a handler is made from them (#2564).
   const handlerless = Boolean(answer) && !inboxAssignedHandled(answer);
   $("#inbox-assigned-none").hidden = !handlerless;
@@ -2852,7 +2873,8 @@ async function submitInboxAssigned(e) {
     inboxState.assignedError = "";
     renderInboxAssigned();
     $("#inbox-assigned-dialog").close();
-    const warned = inboxState.assigned?.unknown_members?.length ?? 0;
+    const answer = inboxState.assigned;
+    const warned = (answer?.unknown_members?.length ?? 0) + (answer?.members_error ? 1 : 0) + (answer?.handler_error ? 1 : 0);
     toast(warned
       ? `Saved the assigned-work settings, with ${warned === 1 ? "a warning" : `${warned} warnings`} under Assigned work`
       : "Saved the assigned-work settings");
