@@ -36,6 +36,10 @@ pub struct Rework {
     /// The failed steps that sent the work back, with what they found in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub found: Vec<Found>,
+    /// What the earlier work started from was made on, as its result kept it (#2480, see
+    /// [`StepState::built_on`]): done again from that work, the step keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_on: Option<BTreeMap<String, String>>,
 }
 
 /// What a failed step found in the work it built on (see [`Rework::found`]).

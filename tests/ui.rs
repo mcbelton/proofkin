@@ -4065,6 +4065,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         },
     )]
     .into_iter()
@@ -20882,6 +20883,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         patch: None,
         model: None,
         note: None,
+        built_on: None,
     };
     let states = std::collections::BTreeMap::from([("fix".to_owned(), state)]);
     let run = proofkin::runs::RunRecord::new("solo", "id", text, &plan, &states, 0);

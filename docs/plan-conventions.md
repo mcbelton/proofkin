@@ -587,6 +587,10 @@ The drafter lays out steps that need nothing of each other's work, such as areas
 depend on each other, in parallel, and joins their work in a
 [fan-in step](../README.md#fan-in-steps) before the review; steps that build on each other's
 work stay in order. The pull request after the review opens one pull request with all of it.
+The fan-in keeps, with the run, which version of each earlier step's work each step started
+from, so after a sign-off asks for changes and the boss restarts, is upgraded or resumes the
+run, the join keeps the rework or shows conflicts, never undoes it. A run saved before this
+was kept merges the earlier work in full.
 
 Like skills, plan conventions are trusted like code. A peer never approves a pull request
 that touches `.proofkin/**` on its own, the boss never merges one on its own, and a model's

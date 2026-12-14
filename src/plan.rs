@@ -1441,6 +1441,13 @@ pub enum StepState {
         /// that checked work on the peer that made it, as no other member could.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// What the work it started from was made on (#2480): each earlier step's patch it
+        /// applied, by step (`base=RUN:STEP` for an earlier run's), as the SHA-256 of that
+        /// patch then. A fan-in after it reads it (see `fan_in::applied_work`), across
+        /// restarts and resumes. None where it isn't known, as in runs from before it was
+        /// kept: a fan-in then merges the step's work whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        built_on: Option<BTreeMap<String, String>>,
     },
     Failed {
         peer: Option<String>,
@@ -1526,6 +1533,24 @@ impl StepState {
         self
     }
 
+    /// What a done step's work started from was made on, if known (see
+    /// [`StepState::Done::built_on`]).
+    pub(crate) fn built_on(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            StepState::Done { built_on, .. } => built_on.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The state with `made_on` as what its work started from was made on: only a done step
+    /// keeps it.
+    fn built_on_with(mut self, made_on: Option<BTreeMap<String, String>>) -> Self {
+        if let StepState::Done { built_on, .. } = &mut self {
+            *built_on = made_on;
+        }
+        self
+    }
+
     /// The step's state from what `peer` sent back. Evidence that isn't signed by
     /// `peer`, or a result that says it succeeded without the evidence its requested
     /// checks or sign-off need, fails the step.
@@ -1546,6 +1571,7 @@ impl StepState {
                 patch: d.patch,
                 model: d.model,
                 note: None,
+                built_on: None,
             };
         }
         let machine_stop = if problem.is_none()
@@ -1764,6 +1790,10 @@ pub struct SentStep {
     /// Per PR URL: thread id and the worker comment reserved for the boss's review.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reviewed_declines: BTreeMap<String, BTreeMap<String, String>>,
+    /// What the work it started from was made on (#2480, see [`StepState::Done::built_on`]):
+    /// a step that ends after a restart keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_on: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     pub work: SentWork,
 }
@@ -2005,6 +2035,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let states: BTreeMap<String, StepState> = [
             ("design".to_owned(), done(true)),
@@ -2451,6 +2482,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let states: BTreeMap<String, StepState> = [
             ("a".to_owned(), done("Bands are fixed.")),
@@ -2496,6 +2528,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             },
         )]
         .into();
