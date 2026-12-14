@@ -21,6 +21,11 @@
 //   resumed plan comes from its resume, one the agent says a running plan works on from that
 //   plan; a met wait keeps its arrow and a dropped one has none;
 // - `peers`: each peer with the plan steps it runs now and its free slots.
+// - `offline`: a peer on standby, and a squad's member that isn't connected, is offline (#2332),
+//   never paused, and a peer whose machine is at its task budget is full, in the graph and on
+//   their cards, in words, in their names and in the legend;
+// - `inplace`: drawn again with only its counts or statuses moved on, the view changes them in
+//   place, every element of its drawing kept (#2332).
 // The view's sections:
 // - `cards`: a card per plan and one for the wait no plan will meet, each plan's with its id,
 //   title and issue, its status with when it started or when and how it ended (an ended plan's
@@ -535,7 +540,7 @@ function peersCases() {
   assert.deepEqual(graph.peers[1], {
     id: "p2", name: "belton-devbox2", machine: "m1",
     steps: [{ plan: 634, step: "layout", task: 6340 }, { plan: 724, step: "checks", task: 7240 }],
-    slots: 4, running: 2, queued: 1, free: 2, paused: false, queue: null,
+    slots: 4, running: 2, queued: 1, free: 2, paused: false, offline: null, full: null, queue: null,
   });
   assert.deepEqual([graph.peers[4].slots, graph.peers[4].running, graph.peers[4].queued], [null, null, null]);
   // The same steps name their peer on their plans' nodes.
@@ -544,11 +549,13 @@ function peersCases() {
   assert.deepEqual(onPeers, onNodes);
   assert.equal(onNodes.length, 4);
 
-  // A peer paused by its owner, or offline at your request, is paused too.
+  // A peer paused by its owner is paused too; one offline at your request (on standby) is
+  // offline, not paused (#2332).
   const state = evening();
   state.peers[2].availability = { pause: "by_owner" };
   state.peers[3] = { ...state.peers[3], paused: false, availability: { standby: true, pause: "at_your_request" } };
-  assert.deepEqual(graphOf(state).peers.map((p) => p.paused), [false, false, true, true, false]);
+  const now = graphOf(state).peers;
+  assert.deepEqual(now.map((p) => [p.paused, p.offline]), [[false, null], [false, null], [true, null], [false, "yours"], [false, null]]);
 
   // No state yet: nothing to draw.
   assert.deepEqual(graphOf({}), { now: NOW, nodes: [], arrows: [], chains: [], peers: [] });
@@ -832,6 +839,152 @@ async function rowCases() {
   const narrow = viewOf(evening(), 760);
   assert.deepEqual(narrow.laid.peers.map((p) => [p.row, p.slot]), [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1]]);
   narrow.box.remove();
+}
+
+/// evening(), but its peers as issue #2332 found them: belton-devbox-office on standby (its
+/// owner's), belton-devbox-office2 offline at your request, and the machine belton-devbox and
+/// belton-devbox2 share at its task budget of 4 by belton-devbox's report, while
+/// belton-devbox2's lags at 3; old-peer's machine has no budget. The squads list two members
+/// that aren't connected: w-ai2 (in #any and #devs, on the allowlist) and w-mac, which plan
+/// 718's step still runs on.
+function away() {
+  const s = evening();
+  const at = (name) => s.peers.find((p) => p.name === name);
+  at("belton-devbox").machine = { id: "m1", tasks_running: 4, task_budget: 4 };
+  at("belton-devbox2").machine = { id: "m1", tasks_running: 3, task_budget: 4 };
+  at("belton-devbox-office").availability = { standby: true };
+  Object.assign(at("belton-devbox-office2"), { paused: false, availability: { standby: true, pause: "at_your_request" } });
+  at("old-peer").machine = { id: "m4", tasks_running: 2 };
+  for (const t of s.tasks.filter((t) => t.plan === 718)) Object.assign(t, runs("w-mac", 9, "the model is working"));
+  const member = (name, online) => ({ name, online });
+  s.squads = [
+    { name: "any", built_in: true, members: [...s.peers.map((p) => member(p.name, true)), member("w-ai2", false), member("w-mac", false)] },
+    { name: "devs", members: [member("w-ai2", false), member("belton-devbox2", true)] },
+  ];
+  s.trusted = [{ id: "t-ai2", name: "w-ai2", connected: false }];
+  return s;
+}
+
+async function offlineCases() {
+  // A peer on standby is offline, whose (#2332): its owner's, or yours; never paused then. The
+  // squads' members that aren't connected follow the connected peers, each once, offline, with
+  // the plan steps still said to run on them. A machine at its task budget is full, by its
+  // peer's report or by another's on it (belton-devbox2's lags): no free slot on either peer.
+  const graph = graphOf(away());
+  assert.deepEqual(graph.peers.map((p) => [p.name, p.offline, p.paused, p.free, p.full, p.steps.map((s) => `${s.plan}:${s.step}`)]), [
+    ["belton-devbox", null, false, 0, { running: 4, budget: 4 }, ["752:impl"]],
+    ["belton-devbox2", null, false, 0, { running: 4, budget: 4 }, ["634:layout", "724:checks"]],
+    ["belton-devbox-office", "standby", false, 4, null, []],
+    ["belton-devbox-office2", "yours", false, 2, null, []],
+    ["old-peer", null, false, null, null, []],
+    ["w-ai2", "disconnected", false, null, null, []],
+    ["w-mac", "disconnected", false, null, null, ["718:get"]],
+  ]);
+  assert.deepEqual(graph.peers.slice(5).map((p) => [p.id, p.machine, p.slots, p.running, p.queued, p.queue]),
+    [["t-ai2", null, null, null, null, null], [null, null, null, null, null, null]]);
+  // Under its budget, a machine isn't full: each peer's own slots say what is free.
+  const under = away();
+  under.peers[0].machine.tasks_running = 3;
+  assert.deepEqual(graphOf(under).peers.slice(0, 2).map((p) => [p.full, p.free]), [[null, 2], [null, 2]]);
+
+  // Their cards say so, in words beside their icons: offline (a power sign, the card outlined
+  // dashed), at your request, with a step still on it, and why it takes no work; full, its
+  // stripe in the warning color.
+  const { box, laid, card, said, texts } = viewOf(away());
+  const peers = laid.peers.map((p) => p.key);
+  assert.deepEqual(peers.map((key) => [
+    texts(key, "name").join(""), card(key).getAttribute("data-status"), card(key).querySelector(".pg-icon").getAttribute("data-status"),
+    card(key).getAttribute("data-full"), said(key, "status"), said(key, "slots"), texts(key, "step"),
+  ]), [
+    ["belton-devbox", "running", "running", "true", "Runs 1 plan step", "Full: its machine is at its task budget (4 of 4 tasks)", ["plan 752: impl"]],
+    ["belton-devbox2", "running", "running", "true", "Runs 2 plan steps", "Full: its machine is at its task budget (4 of 4 tasks) · 1 queued",
+      ["plan 634: layout", "plan 724: checks"]],
+    ["belton-devbox-office", "offline", "offline", null, "Offline", "Takes no work while offline", []],
+    ["belton-devbox-office2", "offline", "offline", null, "Offline at your request", "Takes no work while offline", []],
+    ["old-peer", "idle", "idle", null, "Runs no plan step", "Its free slots aren't known", []],
+    ["w-ai2", "offline", "offline", null, "Offline", "Not connected", []],
+    ["w-mac", "offline", "offline", null, "Offline · 1 plan step on it", "Not connected", ["plan 718: get"]],
+  ]);
+  // Named for screen readers as they read.
+  assert.deepEqual(["belton-devbox", "belton-devbox-office2", "w-mac"].map((name) => card(`peer:${name}`).getAttribute("aria-label")), [
+    "Peer belton-devbox. Runs 1 plan step: step impl of plan 752. Full: its machine is at its task budget (4 of 4 tasks)",
+    "Peer belton-devbox-office2. Offline at your request. Takes no work while offline",
+    "Peer w-mac. Offline, 1 plan step on it: step get of plan 718. Not connected",
+  ]);
+  // Hovering plan 718 lights up the member its step is still on.
+  await fire(card("plan:718"), "pointerenter");
+  assert.equal(card("peer:w-mac").getAttribute("data-lit"), "near");
+  await fire(card("plan:718"), "pointerleave");
+  const legend = box.querySelectorAll(".pg-legend li");
+  const item = (start) => legend.find((li) => li.textContent.startsWith(start));
+  assert.equal(item("Offline:").textContent, "Offline: a peer on standby, or a member of your squads that isn't connected; it takes no work");
+  assert.equal(item("Offline:").querySelector(".pg-icon").getAttribute("data-status"), "offline");
+  assert.equal(item("Full:").textContent,
+    "Full: a peer whose machine runs as many tasks as its task budget allows, so no more start there for now");
+  assert.ok(item("Full:").querySelector(".pv-full-swatch"));
+  box.remove();
+  // None of them overlaps, cuts its words or reads under 12 px, at any width; with no one away
+  // or full, the legend says nothing of it.
+  for (const width of [760, 1440, 1920]) {
+    const view = viewOf(away(), width);
+    readable(view.box, view.laid, width, `the peers away at ${width} px`);
+    view.box.remove();
+  }
+  const usual = viewOf(evening());
+  assert.ok(!usual.box.querySelectorAll(".pg-legend li").some((li) => /^(Offline|Full):/.test(li.textContent)));
+  usual.box.remove();
+
+  // The CSS draws what the words say: an offline peer's card outlined dashed with its stripe
+  // muted, a full one's stripe in the warning color, as is its swatch.
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  assert.match(css, /\.pv-node\[data-kind="peer"\]\[data-status="offline"\] \.pg-box \{ stroke-dasharray: 5 4; \}/);
+  assert.match(css, /\.pg-node\[data-status="offline"\] \.pg-bar \{ fill: var\(--muted\); \}/);
+  assert.match(css, /\.pv-node\[data-full="true"\] \.pg-bar \{ fill: var\(--warn\); \}/);
+  assert.match(css, /\.pv-full-swatch \{[^}]*background: var\(--warn\); \}/);
+}
+
+/// The drawing's elements, each with what it says: the same objects while it changes in place.
+const elementsOf = (box) => box.querySelectorAll(".pv-svg *");
+
+async function inPlaceCases() {
+  // Drawn again with only its counts moved on (a peer runs one more task, its queue grows, a
+  // plan's step is done), the view changes them in place (#2332): every element of the drawing
+  // stays, the focus and the pointer on them, and only their words change.
+  const box = new Element("div");
+  box.clientWidth = 1440;
+  document.body.append(box);
+  const opts = { label: "Plans" };
+  V.show(box, graphOf(evening()), opts);
+  const before = elementsOf(box);
+  const card = (key) => box.querySelectorAll(".pv-node").find((g) => g.getAttribute("data-key") === key);
+  const said = (key, role) => squash(card(key).querySelectorAll(`text[data-role="${role}"]`).map((t) => t.textContent).join(" "));
+  const office = card("peer:belton-devbox-office");
+  office.focus();
+  await fire(office, "pointerenter");
+  const counted = evening();
+  counted.peers[1].load = { running: 3, queued: 2, slots: 4 };
+  V.show(box, graphOf(counted), opts);
+  assert.equal(said("peer:belton-devbox2", "slots"), "1 of 4 slots free · 2 queued");
+  const after = elementsOf(box);
+  assert.equal(after.length, before.length);
+  assert.ok(after.every((n, i) => n === before[i]), "every element of the drawing stays");
+  assert.deepEqual([document.activeElement, card("peer:belton-devbox-office").getAttribute("data-lit")], [office, "self"]);
+  // So do its statuses: a peer goes offline, its words and icon change where they are.
+  const gone = evening();
+  gone.peers[2].availability = { standby: true };
+  gone.peers[1].load = { running: 3, queued: 2, slots: 4 };
+  V.show(box, graphOf(gone), opts);
+  assert.deepEqual([office.getAttribute("data-status"), said("peer:belton-devbox-office", "status")], ["offline", "Offline"]);
+  assert.ok(elementsOf(box).every((n, i) => n === before[i]), "the same elements still");
+
+  // What adds or drops something drawn (a plan, a line) draws it again, the focus kept on its card.
+  const more = evening();
+  more.tasks.push(...plan(790, { title: "New", issue: 1790, steps: [["new", "waiting"]] }));
+  V.show(box, graphOf(more), opts);
+  assert.ok(card("plan:790"), "the new plan is drawn");
+  assert.notEqual(card("peer:belton-devbox-office"), office, "drawn again");
+  assert.equal(document.activeElement, card("peer:belton-devbox-office"));
+  box.remove();
 }
 
 function placesCases() {
@@ -1943,13 +2096,19 @@ async function priorityMenuCases() {
   await fire(document.activeElement, "keydown", { key: "ArrowUp" });
   assert.equal(document.activeElement, items()[1], "the arrow keys move in it");
   // While it is open, the view isn't drawn again under it; it is once it closes. Escape closes
-  // it, not the dialog, and the focus goes back to Priority.
+  // it, not the dialog, and the focus goes back to Priority. (Plan 805 is raised to high
+  // meanwhile, then back to low.)
   const drawn = box.querySelector(".pv-nodes");
-  sends(queuedAt("low"), 805);
-  assert.equal(box.querySelector(".pv-nodes"), drawn, "not drawn under the open menu");
+  const tidy = () => cardIn(box, "plan:805").querySelector('text[data-role="priority"]').textContent;
+  const raised = queued();
+  for (const t of raised.tasks.filter((t) => t.plan === 805)) t.plan_run = { ...t.plan_run, priority: "high" };
+  sends(raised, 805);
+  assert.deepEqual([box.querySelector(".pv-nodes"), tidy()], [drawn, "Low priority"], "not drawn under the open menu");
   await fire(document.activeElement, "keydown", { key: "Escape" });
   assert.ok(menu() === null && dialog.open, "closed, the dialog open");
-  assert.notEqual(box.querySelector(".pv-nodes"), drawn, "drawn again once it closed");
+  assert.equal(tidy(), "High priority", "drawn again once it closed");
+  sends(queued(), 805);
+  assert.equal(tidy(), "Low priority");
   assert.deepEqual([document.activeElement, button().getAttribute("aria-expanded")], [button(), "false"]);
   // Choosing the plan's own priority sends nothing.
   await fire(button(), "click");
@@ -2002,7 +2161,8 @@ async function priorityMenuCases() {
 
 const sections = {
   plans: plansCases, arrows: arrowsCases, holds: holdsCases, peers: peersCases,
-  cards: cardsCases, labels: labelsCases, flagged: flaggedCases, row: rowCases, places: placesCases, sizes: sizesCases, keys: keysCases,
+  cards: cardsCases, labels: labelsCases, flagged: flaggedCases, row: rowCases, offline: offlineCases, inplace: inPlaceCases,
+  places: placesCases, sizes: sizesCases, keys: keysCases,
   open: openCases, pause: pauseCases, start: startCases, live: liveCases, reach: reachCases,
   priority: priorityCases, queue: queueCases, order: orderCases, menu: priorityMenuCases,
 };

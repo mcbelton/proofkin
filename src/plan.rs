@@ -467,6 +467,11 @@ pub struct Step {
     /// (`pin=strict`, `move-after=N`, #1943): see [`Pin`].
     #[serde(default, skip_serializing_if = "Pin::is_default")]
     pub pin: Pin,
+    /// The operating systems its runs need (`os=linux`, `os=linux,windows`, #2332), as peers
+    /// report them (see [`os_runs::SYSTEMS`]): the plan check warns when no peer it may run on
+    /// runs one. It doesn't change where the step runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub os: Vec<String>,
 }
 
 /// A step pinned to a peer with no fallback squad of its own (#1943): while its peer is away

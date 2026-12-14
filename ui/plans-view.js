@@ -12,7 +12,9 @@
 //   of the waiting plan's card that says so ("Waits for #1399 to merge"): its label. A wait no
 //   plan will meet is a card of its own, flagged as holding its chain, with its arrows.
 // - Over the plans, a row of the squad's peers, each with the plan steps it runs now, its free
-//   slots and this agent's tasks in its queue, next first (#1839).
+//   slots and this agent's tasks in its queue, next first (#1839). A peer offline, on standby or
+//   a squad's member that isn't connected, says so, and one whose machine runs as many tasks as
+//   its task budget allows says it is full (#2332).
 // - A plan's card shows its priority while it hasn't ended, urgent and high on a badge, and each
 //   of its steps that waits for room with its place ("fix: 2nd in line on belton-devbox") and
 //   whether it moved up a priority for waiting long (#1839).
@@ -37,7 +39,8 @@ const plansView = (() => {
   const WIDTH = 760;
   /// A status's icon beside its words, in 12 × 12, as the plan view's cards draw it: a check, a
   /// cross, a play mark, a clock, a pause mark, a struck circle, a turning arrow; a flag for a
-  /// wait no plan will meet, and a dash for any other (a peer that runs no plan step).
+  /// wait no plan will meet, a power sign for a peer that is offline, and a dash for any other (a
+  /// peer that runs no plan step).
   const ICONS = {
     done: "M2.5 6.5 L5 9 L9.5 3.5",
     failed: "M3 3 L9 9 M9 3 L3 9",
@@ -47,6 +50,7 @@ const plansView = (() => {
     cancelled: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M2.8 9.2 L9.2 2.8",
     resumed: "M10 6 A4 4 0 1 1 8.8 3.2 M9.2 1 V3.6 H6.6",
     held: "M3 10.5 V1.5 M3 2 H9.5 L7.5 4.5 L9.5 7 H3",
+    offline: "M6 1.5 V6 M3.2 3.7 A4 4 0 1 0 8.8 3.7",
     other: "M5 6 H7",
   };
   /// The status an ended plan's card shows (its icon and its stripe), by how it ended.
@@ -217,17 +221,29 @@ const plansView = (() => {
   const workedText = (h) => (h.plans.length && !/^plan\s/i.test(h.wait)
     ? `${h.plans.length === 1 ? "Plan" : "Plans"} ${andList(h.plans)} worked on it` : null);
 
-  /// Peer `p`'s state: "Runs 2 plan steps", "Runs no plan step", "Paused".
+  /// Peer `p`'s state: "Runs 2 plan steps", "Runs no plan step", "Paused"; offline (#2332),
+  /// "Offline", "Offline at your request" or "Offline · 1 plan step on it" (a step still said to
+  /// run there).
   function peerState(p) {
     const count = p.steps.length;
+    if (p.offline) {
+      const word = p.offline === "yours" ? "Offline at your request" : "Offline";
+      return count ? `${word} · ${plural(count, "plan step")} on it` : word;
+    }
     if (p.paused) return count ? `Paused · runs ${plural(count, "plan step")}` : "Paused";
     return count ? `Runs ${plural(count, "plan step")}` : "Runs no plan step";
   }
 
-  /// Peer `p`'s free slots: "2 of 4 slots free · 1 queued".
+  /// Peer `p`'s free slots: "2 of 4 slots free · 1 queued"; none while its machine runs as many
+  /// tasks as its budget allows, "Full: its machine is at its task budget (4 of 4 tasks)"; none
+  /// while it is offline, "Takes no work while offline", or "Not connected" (#2332).
   function slotsText(p) {
+    if (p.offline === "disconnected") return "Not connected";
+    if (p.offline) return "Takes no work while offline";
+    const queued = p.queued ? ` · ${p.queued} queued` : "";
+    if (p.full) return `Full: its machine is at its task budget (${p.full.running} of ${plural(p.full.budget, "task")})${queued}`;
     if (p.free == null || p.slots == null) return "Its free slots aren't known";
-    return `${p.free} of ${plural(p.slots, "slot")} free${p.queued ? ` · ${p.queued} queued` : ""}`;
+    return `${p.free} of ${plural(p.slots, "slot")} free${queued}`;
   }
 
   /// A plan's issue as its card says it: "Issue #1399", or, for a run tracked in Azure Boards
@@ -333,13 +349,13 @@ const plansView = (() => {
   /// Peer `p` as the layout reads a card: its name (the one you show it by, #1890), its state,
   /// its free slots, the plan steps it runs now and this agent's tasks in its queue, next first
   /// (#1839), under a line that says so when it starts its queue first in, first out (an older
-  /// peer).
+  /// peer). Offline (#2332), its status is too.
   function peerStep(p) {
     const queue = p.queue?.tasks ?? [];
     return {
       id: p.shownAs || p.name,
       kind: "peer",
-      status: p.paused ? "paused" : p.steps.length ? "running" : "idle",
+      status: p.offline ? "offline" : p.paused ? "paused" : p.steps.length ? "running" : "idle",
       statusText: peerState(p),
       lines: [
         { role: "slots", text: slotsText(p) },
@@ -774,7 +790,9 @@ const plansView = (() => {
   /// Lays the view out for its width and draws it: the sections' headings, the arrows under the
   /// cards, the peers' cards and the plans' with their issues and buttons. The focused card,
   /// link or button keeps the focus (a button gone, its card takes it): an update never moves
-  /// it, nor the view.
+  /// it, nor the view. A drawing that only says other words or numbers (a peer's free slots or
+  /// queue moved on, a plan's status) changes them in place (#2332): what it shows stays where
+  /// it was, with the focus and the pointer on it (planGraph.patch).
   function draw(st) {
     const active = document.activeElement;
     const kept = active && active !== st.svg && st.svg.contains(active) ? {
@@ -790,17 +808,18 @@ const plansView = (() => {
     st.svg.setAttribute("viewBox", `0 0 ${laid.width} ${laid.height}`);
     sizeSvg(st);
     st.svg.setAttribute("aria-label", viewLabel(st));
-    st.nodesG = svg("g", { class: "pg-nodes pv-nodes" });
-    for (const c of [...laid.peers, ...laid.cards]) st.nodesG.append(...drawCard(st, c));
-    st.svg.replaceChildren(
+    const nodesG = svg("g", { class: "pg-nodes pv-nodes" });
+    for (const c of [...laid.peers, ...laid.cards]) nodesG.append(...drawCard(st, c));
+    planGraph.patch(st.svg, [
       svg("defs", {}, marker(st, "wait"), marker(st, "met"), marker(st, "held")),
       svg("g", { class: "pv-heads", "aria-hidden": "true" }, ...laid.heads.map((l) => textOf(l, "pv-head"))),
       svg("g", { class: "pg-edges pv-edges", "aria-hidden": "true" }, ...laid.arrows.map((a) => svg("path", {
         class: "pg-edge pv-edge", d: a.d, "marker-end": `url(#${st.id}-${edgeKind(a)})`,
         "data-from": a.from, "data-to": a.to, "data-wait": a.wait, "data-state": a.state, "data-flagged": a.flagged ? "true" : null,
       }))),
-      st.nodesG,
-      ...laid.empty.map((l) => textOf(l, "pg-line pv-empty")));
+      nodesG,
+      ...laid.empty.map((l) => textOf(l, "pg-line pv-empty"))]);
+    st.nodesG = st.svg.querySelector(".pv-nodes");
     if (kept) {
       const again = (kept.link != null && linkEl(st, kept.link))
         || (kept.key != null && ((kept.slot != null && actEl(st, kept.key, kept.slot)) || cardEl(st, kept.key)));
@@ -836,6 +855,9 @@ const plansView = (() => {
       "aria-keyshortcuts": moves.length ? moves.join(" ") : null,
       "data-key": c.key, "data-kind": c.kind, "data-status": c.status,
       "data-ended": c.ended ? "true" : null, "data-flagged": c.flagged ? "true" : null,
+      // A peer whose machine is at its task budget (#2332): its stripe in the warning color,
+      // beside its words that say it is full.
+      "data-full": c.type === "peer" && c.peer?.full ? "true" : null,
       transform: `translate(${c.x} ${c.y})`,
     },
     tip,
@@ -1031,7 +1053,8 @@ const plansView = (() => {
     st.opts.onAction(card.node, action, { step, element });
   }
 
-  /// What the arrows, statuses and marks mean, and what each card says.
+  /// What the arrows, statuses and marks mean, and what each card says: changed in place, as the
+  /// drawing is, when only its words do.
   function drawLegend(st) {
     const laid = st.laid;
     const plans = laid.cards.filter((c) => c.type === "plan");
@@ -1040,7 +1063,7 @@ const plansView = (() => {
       svg("line", { x1: 1, y1: 5, x2: 27, y2: 5, class: "pg-edge pv-edge", ...attrs }));
     const icon = (status) => svg("svg", { class: "pg-icon", "data-status": status, viewBox: "0 0 12 12", "aria-hidden": "true" },
       svg("path", { d: ICONS[status] }));
-    st.legend.replaceChildren(...[
+    planGraph.patch(st.legend, [
       laid.arrows.length
         ? html("li", {}, edge({}), "Arrow: from a plan to a plan that waits for it, ending at the line that says what it waits for")
         : null,
@@ -1059,6 +1082,12 @@ const plansView = (() => {
         ? html("li", { text: "A plan's card opens its plan view; its buttons do what they do on its card in Tasks: Pause plan or Resume plan, Start now, which asks first, and Priority, a menu. Move up, Move down and Move to top move a plan waiting to start, or a step that waits for room, within its priority" })
         : null,
       laid.peers.length ? html("li", { text: "Each peer: the plan steps it runs now, its free slots and your steps in its queue, next first" }) : null,
+      laid.peers.some((c) => c.peer.offline)
+        ? html("li", {}, icon("offline"), "Offline: a peer on standby, or a member of your squads that isn't connected; it takes no work")
+        : null,
+      laid.peers.some((c) => c.peer.full)
+        ? html("li", {}, html("span", { class: "pv-full-swatch", "aria-hidden": "true" }), "Full: a peer whose machine runs as many tasks as its task budget allows, so no more start there for now")
+        : null,
     ].filter(Boolean));
   }
 

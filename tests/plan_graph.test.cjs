@@ -26,7 +26,10 @@
 //   task on hover or focus), its checks, its model and effort, and each card as tall as its
 //   lines, nothing cut, at any width;
 // - `fit`: the drawing is no taller than its cards and arrows and its margin (#1395): a one-row
-//   plan's is as tall as its row; its canvas is told how tall the drawing is.
+//   plan's is as tall as its row; its canvas is told how tall the drawing is;
+// - `tick`: as the clock moves on, a running step's time changes on its card in place (#2332),
+//   every element of the drawing kept, and only the view that shows (the graph or the table) is
+//   drawn, the other as it shows.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -1271,10 +1274,85 @@ async function fitCases() {
   narrow.remove();
 }
 
+/// The drawing's elements in `box`: the same objects while it changes in place.
+const elementsIn = (box) => box.querySelectorAll(".pg-svg *");
+
+async function tickCases() {
+  // A running plan's graph drawn as of the page's clock: its running step says how long it has
+  // run, kept up every 30 s. A tick changes the time on its card in place (#2332): every element
+  // of the drawing stays, with the focus on it, and nothing is drawn again.
+  const timers = [];
+  const pending = () => timers.filter((t) => t.live);
+  const [setTimer, clearTimer] = [sandbox.setTimeout, sandbox.clearTimeout];
+  sandbox.setTimeout = (fn, ms) => timers.push({ fn, ms, live: true });
+  sandbox.clearTimeout = (id) => {
+    if (id) timers[id - 1].live = false;
+  };
+  sandbox.clockNow = NOW;
+  vm.runInContext("globalThis.realNow = Date.now; Date.now = () => globalThis.clockNow;", sandbox);
+  try {
+    const tasks = [
+      task(71, "design", "done", { finished_ms: ago(20), card: { kind: "model", peer: "w1", started_ms: ago(30) } }),
+      task(72, "impl", "running", {
+        after: ["design"], target: "w2", progress: { phase: "running", text: "editing src/lib.rs" },
+        card: { kind: "model", peer: "w2", started_ms: ago(14) },
+      }),
+      task(73, "docs", "waiting", { after: ["impl"] }),
+    ];
+    const box = boxOf(1440);
+    G.show(box, G.fromTasks(tasks), { label: "Plan 1", onActivate: () => {}, actionLabel: "Show its task" });
+    const said = (id) => nodeIn(box, id).querySelectorAll('text[data-role="status"]').map((t) => t.textContent).join(" ");
+    assert.equal(said("impl"), "Running on w2 for 14 min");
+    assert.deepEqual(pending().map((t) => t.ms), [30_000]);
+    nodeIn(box, "impl").focus();
+    const before = elementsIn(box);
+    sandbox.clockNow = NOW + 60_000;
+    const tick = pending()[0];
+    tick.live = false;
+    tick.fn();
+    assert.equal(said("impl"), "Running on w2 for 15 min");
+    assert.match(nodeIn(box, "impl").getAttribute("aria-label"), /Running on w2 for 15 min/);
+    const after = elementsIn(box);
+    assert.ok(after.length === before.length && after.every((n, i) => n === before[i]), "every element of the drawing stays");
+    assert.equal(document.activeElement, nodeIn(box, "impl"));
+    assert.deepEqual(pending().map((t) => t.ms), [30_000], "and again in 30 s");
+
+    // Only the view that shows is drawn. While the graph shows, the table isn't drawn as the
+    // plan moves on; it is as it shows, with the latest.
+    const radios = () => box.querySelectorAll('[role="radio"]');
+    const view = (name) => fire(radios().find((r) => r.textContent === name), "click");
+    const rows = () => box.querySelectorAll(".pg-table tbody tr").map((r) => r.children[0].textContent);
+    assert.deepEqual(rows(), [], "the table isn't drawn while the graph shows");
+    await view("Table");
+    assert.deepEqual(rows(), ["design", "impl", "docs"]);
+    // While the table shows, the graph isn't drawn as the plan moves on (a step is added); it
+    // is as it shows again, with the latest, its first card focused as ever.
+    const drawn = elementsIn(box);
+    const grown = [...tasks, task(74, "ship", "waiting", { after: ["docs"] })];
+    G.show(box, G.fromTasks(grown), { label: "Plan 1", onActivate: () => {}, actionLabel: "Show its task" });
+    assert.deepEqual(rows(), ["design", "impl", "docs", "ship"]);
+    assert.ok(elementsIn(box).every((n, i) => n === drawn[i]) && !nodeIn(box, "ship"), "the graph isn't drawn while the table shows");
+    await view("Graph");
+    assert.ok(nodeIn(box, "ship"), "drawn as it shows again");
+    assert.ok(G.focusFirst(box));
+    assert.equal(document.activeElement.getAttribute("data-step"), "design");
+    // And the table waits again, while the graph shows.
+    G.show(box, G.fromTasks(tasks), { label: "Plan 1", onActivate: () => {}, actionLabel: "Show its task" });
+    assert.deepEqual(rows(), ["design", "impl", "docs", "ship"], "not drawn while the graph shows");
+    await view("Table");
+    assert.deepEqual(rows(), ["design", "impl", "docs"]);
+    box.remove();
+  } finally {
+    vm.runInContext("Date.now = globalThis.realNow;", sandbox);
+    Object.assign(sandbox, { setTimeout: setTimer, clearTimeout: clearTimer });
+  }
+}
+
 const sections = {
   text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases,
   wrap: wrapCases, implied: impliedCases, whole: wholeCases, status: statusCases, waits: waitsCases,
   pulls: pullsCases, resumed: resumedCases, details: detailsCases, fit: fitCases,
+  tick: tickCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);

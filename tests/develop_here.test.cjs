@@ -3,7 +3,8 @@
 // first and chosen when the profile is signed in to Copilot or Claude, whether or not this
 // agent serves tasks with it, with Model and Reasoning listing what the profile's account
 // offers; when it isn't signed in, This agent is listed but can't be chosen, and says why and
-// the sign-in command; Codex alone isn't offered; the peers are listed as before. The page is
+// the sign-in command; Codex alone isn't offered; the peers are listed as before; Reasoning's
+// first choice names where its default comes from (#2332). The page is
 // ui/index.html's markup, app.js's own helpers and ui/models.js's model picker on the small
 // fake page of tests/fake-page.cjs, with the agent played by a fake fetch.
 const assert = require("node:assert/strict");
@@ -193,11 +194,34 @@ async function codexAloneIsntOffered() {
   assert.equal($("#develop-where").value, "worker");
 }
 
+async function reasoningNamesWhereItsDefaultComesFrom() {
+  // Reasoning's first choice says where the lead's reasoning comes from when the session asks for
+  // none (#2332): the model's own while this agent's Models settings set no effort, this agent's
+  // default once they do (the nearest the model takes, for one that doesn't take it), and on a
+  // peer, the peer's.
+  assert.equal(await shown(signedIn, leadPeers, { providers: [] }), "");
+  $("#develop-where").value = "local";
+  await fire($("#develop-where"), "change");
+  assert.equal(choices("#develop-effort")[0][1], "The model's own default");
+  const high = { ...signedIn, models: { copilot: { default: "gpt-5.5", effort: "high" } } };
+  assert.equal(await shown(high), "");
+  assert.equal($("#develop-where").value, "local");
+  assert.equal(choices("#develop-effort")[0][1], "high (this agent's default)");
+  $("#develop-model").value = "claude-sonnet-5.5";
+  await fire($("#develop-model"), "change");
+  assert.equal(choices("#develop-effort")[0][1], "medium (nearest to this agent's default, high)");
+  Object.assign(worker, { models: { copilot: { effort: "low" } }, offers: { copilot: [gpt, sonnet] } });
+  $("#develop-where").value = "worker";
+  await fire($("#develop-where"), "change");
+  assert.equal(choices("#develop-effort")[0][1], "low (worker's default)");
+}
+
 (async () => {
   await thisAgentIsFirstAndChosenWhenSignedIn();
   await thisAgentIsUnavailableWithTheSignInCommandWhenNot();
   await codexAloneIsntOffered();
-  console.log("ok: Runs on lists This agent first and chooses it when the profile is signed in, and marks it with the sign-in command when not; Codex alone isn't offered; the peers are listed as before");
+  await reasoningNamesWhereItsDefaultComesFrom();
+  console.log("ok: Runs on lists This agent first and chooses it when the profile is signed in, and marks it with the sign-in command when not; Codex alone isn't offered; the peers are listed as before; Reasoning names where its default comes from");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

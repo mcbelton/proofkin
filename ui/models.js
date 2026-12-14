@@ -125,6 +125,23 @@ function modelOptionNodes(options) {
 
 const namedModel = (value, name) => value === OTHER_MODEL ? name.trim() : value;
 
+/** The Reasoning list's first choice, the effort a task that asks for none runs at, named by
+ * where it comes from (#2332): for one agent (this one, `local`, or a peer), the default it sets,
+ * "high (this agent's default)", else the least level it allows, "low (the least level worker
+ * allows)", as the model takes it (`pick.fitted`): "xhigh (nearest to worker's default, max)";
+ * the model's own when the agent sets neither; each peer's for several. */
+function effortDefaultText(agents, provider, pick, local) {
+  if (pick.fixed) return "None for this model";
+  if (agents.length > 1) return "Each peer's default";
+  const set = agents[0]?.models?.[provider] ?? {};
+  const given = set.effort ?? set.efforts?.[0] ?? null;
+  if (!given || !pick.fitted) return "The model's own default";
+  const name = agents[0]?.name;
+  const whose = local || !name ? "this agent" : typeof peerShown === "function" ? peerShown(name) : name;
+  const source = set.effort ? `${whose}'s default` : `the least level ${whose} allows`;
+  return pick.fitted === given ? `${given} (${source})` : `${pick.fitted} (nearest to ${source}, ${given})`;
+}
+
 /** Choices and values for the Model and Reasoning lists, keeping a pick still offered. */
 function modelPickerOptions(agents, provider, previous, local = false, listing = false) {
   const menu = modelMenu(agents, provider, local);
@@ -141,7 +158,7 @@ function modelPickerOptions(agents, provider, previous, local = false, listing =
     ? OTHER_MODEL : rest.find((m) => sameModel(m.id, previous.model))?.id ?? "";
   const pick = effortChoices(menu, namedModel(model, previous.name));
   const efforts = [
-    { value: "", text: pick.fixed ? "None for this model" : pick.fitted ? `${pick.fitted} (default)` : theirs },
+    { value: "", text: effortDefaultText(agents, provider, pick, local) },
     ...pick.levels.filter((e) => e !== pick.fitted).map((e) => ({ value: e, text: e })),
   ];
   const effort = efforts.some((e) => e.value === previous.effort) ? previous.effort : "";

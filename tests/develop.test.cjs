@@ -83,6 +83,8 @@ Object.assign(sandbox, {
   submitComposer: (press) => submits.push(press.key),
 });
 vm.runInContext(fs.readFileSync(path.join(ui, "develop.js"), "utf8"), sandbox, { filename: "develop.js" });
+// A message's #N drawn by ui/markdown.js, as the page draws them (mentionCases).
+vm.runInContext(fs.readFileSync(path.join(ui, "markdown.js"), "utf8"), sandbox, { filename: "markdown.js" });
 // A plan's link shows its card in Tasks through taskGroupsReveal.
 vm.runInContext(fs.readFileSync(path.join(ui, "task-groups.js"), "utf8"), sandbox, { filename: "task-groups.js" });
 const D = vm.runInContext(`({ developState, developFolders, developProviders, developLead, developTargets, developResult,
@@ -496,6 +498,112 @@ async function approvalCases() {
   const notice = $("#develop-error").querySelector(".restarting-notice");
   assert.ok(notice, "a notice, not an error");
   assert.equal(notice.textContent, `The lead couldn't answer yet: ${restarting}`);
+  await tick();
+
+  // Approved (#2349): the agent answers at once and makes the change on its own; the card says
+  // it is being approved, with nothing to answer, and Send says why it waits. The event stream's
+  // word that the session changed then brings what came of it: a failure, in the agent's words,
+  // with Try again, which approves it again; then the change made.
+  const fourth = { ...request, id: "r4" };
+  const asked4 = lead("Filing one more.", 360, { approval: fourth });
+  const base4 = D.developState.open.messages;
+  const at4 = (approval, ...more) => view({ mode: "ask_first", messages: [...base4, { ...asked4, approval }, ...more],
+    waiting: approval.state === "waiting" ? approval : null });
+  D.developShow(at4(fourth));
+  const listed = { body: { sessions: [{ id: "s1", title: "Plan", folder: "api", updated_ms: 370, state: "waiting", waiting: true }], limits: {} } };
+  const issue812 = { "GET /api/tracker/issues/812?repo=acme%2Fapi": () => ({ body: { repo: "acme/api", issue: { number: 812, open: true } } }) };
+  const slow = "GitHub didn't answer within 60s";
+  routes = {
+    ...issue812,
+    "POST /api/develop/approvals/r4": (r) => {
+      assert.deepEqual(r.body, { approve: true });
+      return { body: { approving: true, session: at4({ ...fourth, approving: true }) } };
+    },
+  };
+  await fire(button(cards().at(-1), "Approve"), "click");
+  let card4 = cards().at(-1);
+  assert.equal(card4.querySelector("h3").textContent, "Waiting for your approval: File an issue");
+  assert.ok(button(card4, "Approving…").disabled, "it says so while the agent makes the change");
+  assert.ok(card4.querySelectorAll("button").every((b) => b.disabled), "nothing to answer meanwhile");
+  assert.match(card4.querySelector('[role="status"]').textContent, /this agent is making the change/);
+  assert.equal(toasts.at(-1), "Approving: the change is being made, and the lead is told what came of it");
+  assert.equal(D.developComposer(true), "This agent is making the change you approved: the lead answers once it's made.",
+    "Send says why it waits, not to answer the request");
+  routes = {
+    ...issue812,
+    "GET /api/develop/sessions": () => listed,
+    "GET /api/develop/settings": () => ({ body: settings }),
+    "GET /api/develop/sessions/s1": () => ({ body: at4({ ...fourth, error: slow }) }),
+  };
+  D.onDevelopEvent({ type: "develop", session: "s1" });
+  await tick();
+  await tick();
+  card4 = cards().at(-1);
+  assert.equal(card4.querySelector(".form-error").textContent, `Approving it failed: ${slow}`);
+  assert.equal(card4.querySelector(".form-error").getAttribute("role"), "alert");
+  assert.ok(!button(card4, "Try again").disabled);
+  assert.equal(card4.querySelector('[role="status"]'), null);
+  assert.match(D.developComposer(true), /approve or reject it first/);
+  routes = {
+    ...issue812,
+    "POST /api/develop/approvals/r4": (r) => {
+      assert.deepEqual(r.body, { approve: true });
+      return { body: { approving: true, session: at4({ ...fourth, error: slow, approving: true }) } };
+    },
+  };
+  await fire(button(card4, "Try again"), "click");
+  assert.ok(button(cards().at(-1), "Approving…").disabled);
+  assert.equal(cards().at(-1).querySelector(".form-error").textContent, "", "no stale failure while it runs again");
+  const outcome = "I approved your request to file issue \"Add X\": filed #813 \"Add X\".";
+  routes = {
+    ...issue812,
+    "GET /api/develop/sessions": () => listed,
+    "GET /api/develop/settings": () => ({ body: settings }),
+    "GET /api/develop/sessions/s1": () => ({ body: at4({ ...fourth, state: "approved", decided_ms: 380, outcome },
+      owner(outcome, 380, { answers: "r4" })) }),
+  };
+  D.onDevelopEvent({ type: "develop", session: "s1" });
+  await tick();
+  await tick();
+  card4 = cards().at(-1);
+  assert.equal(card4.querySelector("h3").textContent, "Approved: File an issue");
+  assert.match(card4.textContent, /You approved it · T380/);
+  assert.match(card4.textContent, /filed #813/);
+  assert.equal(card4.querySelector("button"), null, "nothing left to answer");
+  await tick();
+
+  // A change made before the agent's answer reaches the page (a quick one, say): the event
+  // stream's word that the session changed comes first, and is newer than that answer. The card
+  // shows what came of it, not Approving… for good.
+  const fifth = { ...request, id: "r5" };
+  const asked5 = lead("Filing the last one.", 390, { approval: fifth });
+  const base5 = D.developState.open.messages;
+  const at5 = (approval, ...more) => view({ mode: "ask_first", messages: [...base5, { ...asked5, approval }, ...more],
+    waiting: approval.state === "waiting" ? approval : null });
+  D.developShow(at5(fifth));
+  const quick = "I approved your request to file issue \"Add X\": filed #814 \"Add X\".";
+  routes = {
+    ...issue812,
+    "POST /api/develop/approvals/r5": () => ({ body: { approving: true, session: at5({ ...fifth, approving: true }) } }),
+    "GET /api/develop/sessions": () => listed,
+    "GET /api/develop/settings": () => ({ body: settings }),
+    "GET /api/develop/sessions/s1": () => ({ body: at5({ ...fifth, state: "approved", decided_ms: 400, outcome: quick },
+      owner(quick, 400, { answers: "r5" })) }),
+  };
+  let answer5;
+  gate = new Promise((resolve) => { answer5 = resolve; });
+  const approving5 = fire(button(cards().at(-1), "Approve"), "click");
+  await tick();
+  D.onDevelopEvent({ type: "develop", session: "s1" });
+  answer5();
+  await approving5;
+  gate = Promise.resolve();
+  await tick();
+  await tick();
+  const card5 = cards().at(-1);
+  assert.equal(card5.querySelector("h3").textContent, "Approved: File an issue");
+  assert.match(card5.textContent, /filed #814/);
+  assert.equal(card5.querySelector("button"), null, "nothing left to answer");
   await tick();
   D.developShow(view({ mode: "ask_first", messages: base3 }));
 }
@@ -954,6 +1062,91 @@ async function waitingCases() {
   assert.equal(document.activeElement, $("#develop-after-w2-cancel"));
 }
 
+async function keptCases() {
+  // An approved run_plan_after card has Show in Tasks (#2332), by the change's result: while its
+  // plan waits, it goes to the plan under Waiting to start; once the plan started, to the plan the
+  // session heard it started as; for one whose issue had closed already, to the plan it ran. A
+  // plan that no longer waits and didn't start, two kept for the same issue (the event doesn't say
+  // which), or a rejected request, have none.
+  const after = { kind: "issue", repo: "acme/api", number: 5 };
+  const keep = (id, at, result, state = "approved") => {
+    const approval = {
+      id, tool: "run_plan_after", state, summary: "run a plan of 1 step once issue #5 closes as completed",
+      arguments: { plan: "work @api Add X\n", issue: 5 }, decided_ms: at + 5, outcome: "I approved your request.",
+    };
+    const made = { name: "run_plan_after", arguments: approval.arguments, result: JSON.stringify(result, null, 2) };
+    return [lead("Keeping it.", at, { approval }), owner("I approved your request.", at + 5, { answers: id, tools: [made] })];
+  };
+  const tasksCard = (id) => {
+    const card = new Element("li");
+    card.id = id;
+    card.setAttribute("tabindex", "-1");
+    document.body.append(card);
+    return card;
+  };
+  const show = () => button(cards().at(-1), "Show in Tasks");
+  routes = { "GET /api/develop/waiting": () => ({ body: { waiting: [{
+    id: "w7", session: "k1", session_title: "Kept", folder: "api", summary: "run a plan of 1 step", plan: "work @api Add X\n",
+    after, waits_for: "issue acme/api#5 closes as completed", created_ms: 605, problem: null,
+  }] } }) };
+  await vm.runInContext("loadDevelopAfter()", sandbox);
+  const kept = keep("k1", 600, { waiting: "w7", after });
+  D.developShow(view({ id: "k1", messages: kept }));
+  assert.equal(cards().at(-1).querySelector("h3").textContent, "Approved: Run a plan after an issue or pull request");
+  assert.equal(show().parentNode.textContent, "You approved it · T605 · Show in Tasks");
+  assert.equal(show().getAttribute("aria-describedby"), "develop-approval-k1-h");
+  await fire(show(), "click");
+  assert.equal(document.activeElement, $("#develop-after-w7"));
+
+  // It started: Tasks no longer lists it, and the card has no way to it until the session hears
+  // the plan it started as.
+  routes = { "GET /api/develop/waiting": () => ({ body: { waiting: [] } }) };
+  D.onDevelopEvent({ type: "develop", waiting: true });
+  await tick();
+  assert.equal(show(), undefined);
+  const started = { role: "event", at_ms: 700, text: "", events: [{
+    kind: "plan_started", text: "The plan you kept with run_plan_after started as plan 41 (run r41): issue acme/api#5 closed as completed.", at_ms: 690,
+  }] };
+  D.developShow(view({ id: "k1", messages: [...kept, started] }));
+  const plan41 = tasksCard("plan-41");
+  await fire(show(), "click");
+  assert.equal(document.activeElement, plan41);
+  D.developShow(view({ id: "k1", messages: [...kept, ...keep("k2", 620, { waiting: "w8", after }), started] }));
+  assert.deepEqual(cards().map((c) => button(c, "Show in Tasks")), [undefined, undefined], "which plan started isn't said");
+
+  // Its issue had closed already: it ran at once, as plan 42.
+  D.developShow(view({ id: "k3", messages: keep("k3", 800, { plan: 42, run: "r42", steps: {} }) }));
+  const plan42 = tasksCard("plan-42");
+  await fire(show(), "click");
+  assert.equal(document.activeElement, plan42);
+  D.developShow(view({ id: "k4", messages: keep("k4", 900, { waiting: "w9", after }, "rejected") }));
+  assert.equal(cards().at(-1).querySelector("h3").textContent, "Rejected: Run a plan after an issue or pull request");
+  assert.equal(show(), undefined);
+}
+
+async function mentionCases() {
+  // A #N the agent says is a pull request of the repository the page links #N to (the tracker's)
+  // is named and linked as one (#2332), in the owner's messages and the lead's; the others stay
+  // issues. Until GitHub answers, each is an issue, and once it does the messages are drawn
+  // again. Pull requests of another repository name nothing. Drawn by ui/markdown.js, as the
+  // page draws messages.
+  const fake = sandbox.markdownShown.chat;
+  sandbox.markdownShown.chat = (text, refs) => sandbox.renderMarkdown(text, { ...refs, breaks: true });
+  const links = () => feed.querySelectorAll(".develop-msg").map((msg) => msg.querySelectorAll("a.md-issue")
+    .map((a) => `${a.textContent} ${a.getAttribute("href")} ${a.getAttribute("aria-label")}`));
+  const issue = (n) => `#${n} https://github.com/acme/api/issues/${n} Issue #${n} of acme/api on GitHub (opens a new tab)`;
+  const pull = (n) => `#${n} https://github.com/acme/api/pull/${n} Pull request #${n} of acme/api on GitHub (opens a new tab)`;
+  const said = [owner("Did #2325 merge? It fixes #12.", 100), lead("#2325 merged; #12 stays open.", 200)];
+  D.developShow(view({ id: "m1", messages: said, mentions_repo: "ACME/api" }));
+  assert.deepEqual(links(), [[issue(2325), issue(12)], [issue(2325), issue(12)]]);
+  const named = said.map((m) => ({ ...m, pull_requests: [2325] }));
+  D.developShow(view({ id: "m1", messages: named, mentions_repo: "ACME/api" }));
+  assert.deepEqual(links(), [[pull(2325), issue(12)], [pull(2325), issue(12)]]);
+  D.developShow(view({ id: "m1", messages: named, mentions_repo: "acme/web" }));
+  assert.deepEqual(links(), [[issue(2325), issue(12)], [issue(2325), issue(12)]], "numbers of another repository");
+  sandbox.markdownShown.chat = fake;
+}
+
 function wiringCases() {
   // app.js shows the pane with the tab, sends through it, and hands it live updates and the
   // plan editor's Run while it edits a lead's plan.
@@ -1109,9 +1302,11 @@ async function peerCases() {
   await releaseCases();
   await draftCases();
   await waitingCases();
+  await keptCases();
+  await mentionCases();
   wiringCases();
   await modeSwitchCases();
-  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards, the plans its lead drafts, the plans waiting to start and the mode switch it is in");
+  console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards, the plans its lead drafts, the plans waiting to start, Show in Tasks for a kept plan, pull requests named as such and the mode switch it is in");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

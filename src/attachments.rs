@@ -1,5 +1,6 @@
 //! Documents attached to a message (#1840): PDF, Word (`.docx`), Markdown (`.md`) and text
-//! (`.txt`), turned into text on this agent before anything goes to a model.
+//! (`.txt`, and Proofkin's own plans, `.plan`: #2332), turned into text on this agent before
+//! anything goes to a model.
 //!
 //! - [`check`] refuses, before anything is sent, a document of another kind (known by its
 //!   content as well as by its name), one larger than [`MAX_DOCUMENT_BYTES`], and more than
@@ -53,8 +54,10 @@ pub const MAX_DOCUMENTS: usize = 5;
 /// The most characters of text a model gets of each attachment; longer text is cut.
 pub const MAX_TEXT_CHARS: usize = 60_000;
 /// The limits in words, as a refusal states them.
-pub const LIMITS: &str = "a message may carry PDF, Word (.docx), Markdown (.md) or text (.txt) \
-                          documents only, at most 10 MB each and 5 per message";
+pub const LIMITS: &str = "a message may carry PDF, Word (.docx), Markdown (.md) or text (.txt, \
+                          .plan) documents only, at most 10 MB each and 5 per message";
+/// The kinds of document a message may carry, in words, as a refusal names them.
+const KINDS: &str = "a PDF, Word (.docx), Markdown (.md) or text (.txt, .plan) document";
 /// How much longer than [`MAX_TEXT_CHARS`] text is kept while secrets are redacted, so a
 /// secret that runs past the cut is still found.
 const REDACT_MARGIN_CHARS: usize = 16 * 1024;
@@ -84,15 +87,16 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The kind a file named `name` says it is, by its ending (`.pdf`, `.docx`, `.md` or
-    /// `.txt`, in any case); none for any other.
+    /// The kind a file named `name` says it is, by its ending (`.pdf`, `.docx`, `.md`, or
+    /// `.txt` and `.plan` for text, in any case); none for any other. A `.plan` file is a
+    /// Proofkin plan, which is text.
     pub fn by_name(name: &str) -> Option<Self> {
         let (_, ending) = name.rsplit_once('.')?;
         match ending.to_ascii_lowercase().as_str() {
             "pdf" => Some(Self::Pdf),
             "docx" => Some(Self::Word),
             "md" => Some(Self::Markdown),
-            "txt" => Some(Self::Text),
+            "txt" | "plan" => Some(Self::Text),
             _ => None,
         }
     }
@@ -292,10 +296,7 @@ fn checked(documents: &[NewDocument]) -> Result<Vec<(DocumentRef, Kind)>> {
             Kind::by_name(&name)
         };
         let Some(kind) = kind else {
-            bail!(
-                "{shown} isn't a PDF, Word (.docx), Markdown (.md) or text (.txt) document: \
-                 {LIMITS}"
-            );
+            bail!("{shown} isn't {KINDS}: {LIMITS}");
         };
         if !kind.holds(&document.data) {
             bail!(
@@ -919,6 +920,28 @@ mod tests {
         assert_eq!(err, "empty.txt has no text to read");
     }
 
+    /// Issue #2332: a Proofkin plan file (`.plan`, in any case) is attached as text, under its
+    /// own name and as `text/plain`, read as it is; one whose content isn't text is refused as
+    /// the text document it is named as.
+    #[test]
+    fn a_plan_file_is_attached_as_text_under_its_own_name() {
+        let plan = "about: Ship the CSV export\n\nbuild @w1:app Add the export\n";
+        let read = one("release.plan", plan);
+        assert_eq!(
+            (read.source, read.name.as_str(), read.text.as_str()),
+            (Source::Document, "release.plan", plan)
+        );
+        let told = check(&[NewDocument::new("C:\\plans\\Release.PLAN", plan)]).unwrap();
+        assert_eq!(
+            (told[0].name.as_str(), told[0].media_type.as_str()),
+            ("Release.PLAN", "text/plain")
+        );
+        assert_eq!(
+            refused(&[NewDocument::new("broken.plan", b"bin\0ary".to_vec())]),
+            format!("broken.plan is named as a text document but isn't one: {LIMITS}")
+        );
+    }
+
     /// A file of another kind, a file whose content isn't what its name says, a file over
     /// 10 MB and a sixth document are refused by the check made before anything is sent, with
     /// the limits; so is a Word document that unzips to far more than its size.
@@ -928,14 +951,14 @@ mod tests {
         assert_eq!(
             refused(&[NewDocument::new("shot.png", png.clone())]),
             format!(
-                "shot.png isn't a PDF, Word (.docx), Markdown (.md) or text (.txt) document: \
-                 {LIMITS}"
+                "shot.png isn't a PDF, Word (.docx), Markdown (.md) or text (.txt, .plan) \
+                 document: {LIMITS}"
             )
         );
         assert_eq!(
             refused(&[NewDocument::new("", png)]),
             format!(
-                "document 1 isn't a PDF, Word (.docx), Markdown (.md) or text (.txt) \
+                "document 1 isn't a PDF, Word (.docx), Markdown (.md) or text (.txt, .plan) \
                  document: {LIMITS}"
             )
         );

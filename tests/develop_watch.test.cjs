@@ -1,6 +1,7 @@
 // Cases for keeping watch in the Develop tab (ui/develop.js, #1814), run by tests/ui.rs: what a
 // session wakes on (What it made or Everything the boss runs) under Change, where its turns run
-// and its turns a day; the agent's refusal of a second session keeping watch, in its words, with
+// and its turns a day, with what keeping watch costs a day and a lighter model (#2332); the
+// agent's refusal of a second session keeping watch, in its words, with
 // a way to the one that does; while it keeps watch, Pause watch, Resume watch and Stop keeping
 // watch, its turns today and when they go on once spent, and its sweeps; what it did, each with
 // its link; and the asks of the tools that keep what the boss runs going. The page is
@@ -482,16 +483,71 @@ async function whatWokeTheWatchSaysItsKinds() {
     ["Boss restarted", "Step paused", "Sign-off waits"]);
 }
 
+async function theWatchSettingsSayWhatKeepingWatchCostsAndALighterModel() {
+  // Under Change, the watch's settings say what keeping watch costs a day on Copilot (#2332), as
+  // the agent estimates it: at the turns a day in the field, as typed (within the lead's), and for
+  // a model above one premium request a turn, a lighter one, which a new session takes.
+  const lighter = { model: "claude-sonnet-5.5", multiplier: 1, premium_requests_per_day: 100 };
+  const estimate = { model: "claude-opus-5.5", multiplier: 15, turns_per_day: 100, premium_requests_per_day: 1500, lighter };
+  D.developState.unfolded = "c1";
+  D.developShow(view("c1", "What it costs", made({ estimate })));
+  const cost = $("#develop-watch-cost");
+  const light = $("#develop-watch-lighter");
+  assert.ok(shown(cost) && shown(light));
+  assert.equal(cost.textContent,
+    "Keeping watch would cost up to 1,500 premium requests a day: 100 turns on claude-opus-5.5, each counting as 15 premium requests.");
+  assert.equal(light.textContent,
+    "A lighter model, claude-sonnet-5.5, would cost up to 100 premium requests a day, each turn counting as 1 premium request. "
+      + "A session keeps its model: to keep watch on claude-sonnet-5.5, start a new session with it.");
+  assert.deepEqual($("#develop-watch-turns").getAttribute("aria-describedby").split(" "),
+    ["develop-watch-turns-hint", "develop-watch-cost", "develop-scope-error"]);
+  $("#develop-watch-turns").value = "40";
+  await fire($("#develop-watch-turns"), "input");
+  assert.match(cost.textContent, /^Keeping watch would cost up to 600 premium requests a day: 40 turns on claude-opus-5.5,/);
+  assert.match(light.textContent, /would cost up to 40 premium requests a day,/);
+  $("#develop-watch-turns").value = "250";
+  await fire($("#develop-watch-turns"), "input");
+  assert.match(cost.textContent, /up to 1,500 premium requests a day: 100 turns/, "past the lead's 200: the agent's estimate");
+
+  // Keeping watch, at its own turns: what it costs; on a model at one premium request a turn or
+  // less, no lighter one.
+  const own = { ...estimate, turns_per_day: 40, premium_requests_per_day: 600, lighter: { ...lighter, premium_requests_per_day: 40 } };
+  D.developShow(view("c2", "What it costs", keeping({ estimate: own, budget: { ...budget, turns_per_day: 40, most_today: 40 } })));
+  assert.equal(cost.textContent,
+    "Keeping watch costs up to 600 premium requests a day: 40 turns on claude-opus-5.5, each counting as 15 premium requests.");
+  D.developShow(view("c3", "What it costs", keeping({
+    estimate: { model: "claude-haiku-5", multiplier: 0.33, turns_per_day: 30, premium_requests_per_day: 9.9, lighter: null },
+    budget: { ...budget, turns_per_day: 30, most_today: 30 },
+  })));
+  assert.equal(cost.textContent,
+    "Keeping watch costs up to 9.9 premium requests a day: 30 turns on claude-haiku-5, each counting as 0.33 premium requests.");
+  assert.ok(light.hidden);
+  assert.equal(light.textContent, "");
+
+  // A multiplier Proofkin doesn't know: neither is the cost. On Claude, which bills its own price
+  // (no estimate), it says nothing.
+  D.developShow(view("c4", "What it costs", made({
+    estimate: { model: "o9", multiplier: null, turns_per_day: 100, premium_requests_per_day: null, lighter: null },
+  })));
+  assert.equal(cost.textContent,
+    "What keeping watch costs a day isn't known: Proofkin doesn't know how many premium requests a turn on o9 counts as.");
+  D.developShow(view("c5", "What it costs", made({ estimate: null }), { provider: "claude" }));
+  assert.ok(cost.hidden && light.hidden);
+  assert.equal(cost.textContent, "");
+  D.developState.unfolded = null;
+}
+
 (async () => {
   await aSecondSessionIsRefusedWithTheAgentsWordsAndAWayToTheOne();
   await keepingWatchShowsWhereItRunsItsTurnsAndItsSweeps();
   await itsSpentTurnsSayWhenItGoesOn();
   await pauseResumeAndStop();
   await startingAndSavingItsSettings();
+  await theWatchSettingsSayWhatKeepingWatchCostsAndALighterModel();
   await whatItDidListsEachChangeWithItsLink();
   await theUpkeepToolsAskAsTheOtherChangesDo();
   await whatWokeTheWatchSaysItsKinds();
-  console.log("ok: a lead session keeps watch: its scope, where it runs, its turns, Pause, Stop, what it did with links, the refusal of a second, and the upkeep tools' asks");
+  console.log("ok: a lead session keeps watch: its scope, where it runs, its turns and what they cost, Pause, Stop, what it did with links, the refusal of a second, and the upkeep tools' asks");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

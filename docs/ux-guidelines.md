@@ -275,7 +275,10 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   finding the button again (an SVG element is no `HTMLElement`). **Plans** in the Tasks header
   shows it in a `dialog.tall` up to 1400 px wide (`#plans-dialog`), drawn again from the
   page's state as it changes (it polls nothing), keeping the focus on its card, link or
-  button.
+  button, and changing in place what only says other words (#2332). A peer offline, on standby
+  or a squad's member not connected, has its status's icon (a power sign) and a dashed outline
+  beside its words; a full one (its machine at its task budget) its stripe in the warning color
+  beside its words: never color alone.
 - **Plan designer** (`planDesigner.mount()` in `ui/plan-designer.js`): the plan graph,
   editable, beside a side panel (an `aside`) with the chosen step's options. The plan's
   text stays the source of truth: an edit rewrites only its steps' lines, keeping comments.
@@ -375,7 +378,14 @@ of its parts' states, the parts in the order they can run, and one Cancel for th
 whole group. A peer's load is a badge ("idle", "1/2 busy · 1 waiting") with the
 details in its tooltip. Updates replace text in place: they never move focus or
 the scroll position, and screen readers hear when a part finishes (a polite
-status), not every update.
+status), not every update. Timers and counts change only their words, in place (`tickTimers()`
+and `sayInPlace()` in app.js, and `planGraph.patch()` for the plan view and the Plans view, which
+keeps every element of a drawing whose shape didn't change): a tick never draws its card or its
+section again (#2332). A section the page draws again as its state changes isn't drawn while it is
+hidden (a collapsed pane or card, another tab's pane on a phone, the page under Settings, a
+view not chosen): it puts its drawing off with `deferWhileHidden()` and is drawn once, with the
+latest, as it shows again, or at once (`drawPutOff(node, true)`) for a link that goes to one of
+its cards. The counts it gives elsewhere (a pane's head and rail) change all the same.
 
 ## Forms
 
@@ -541,6 +551,12 @@ Digital workers and the peers' Machine limits dialog. A follow-up moves them ont
   for icon lines only, and `svg text` (and the plan graph's `.pg-svg text`) has
   `stroke: none`. An SVG that isn't an icon sets the strokes it wants on its own shapes.
 - Respect `prefers-reduced-motion`; no information is conveyed by motion alone.
+- A change the agent makes for a button that can take long (a lead's approval, which closes an
+  issue, say) isn't made in the button's request: the agent answers at once and makes it in a
+  task of its own, so the page's wait never cuts it short and closing the tab doesn't stop it.
+  Until it is made, its card says what is going on (*Approving…*) with its buttons disabled;
+  the page reads the result as the event stream says it changed, and a failure shows on the card
+  as an alert with a button that tries it again (#2349).
 
 ## Security and trust in the UI
 

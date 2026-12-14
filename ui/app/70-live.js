@@ -761,20 +761,26 @@ function init() {
   $("#invite-form").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   $("#invite-form").addEventListener("submit", submitInvite);
   $("#invite-copy").addEventListener("click", copyInviteCommand);
-  elapsedTicker = setInterval(() => {
-    for (const span of document.querySelectorAll(".elapsed[data-start]")) {
-      const so = duration(Date.now() - Number(span.dataset.start));
-      span.textContent = span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`;
-    }
-    for (const span of document.querySelectorAll(".ask-elapsed[data-start]")) {
-      span.textContent = duration(Date.now() - Number(span.dataset.start));
-    }
-    for (const span of document.querySelectorAll(".progress-time[data-since]")) {
-      span.replaceWith(progressTimeNode(progressTimeOf(span)));
-    }
-  }, 1000);
+  elapsedTicker = setInterval(() => tickTimers(), 1000);
 
   startSession();
+}
+
+/** The page's timers, each second: how long each running task has run, each question has waited
+ * for its answer and each step's progress line has gone on, in place (#2332): only the words that
+ * moved on change, never the card or the section they are in. */
+function tickTimers(now = Date.now()) {
+  const say = (node, text) => {
+    if (node.textContent !== text) node.textContent = text;
+  };
+  for (const span of document.querySelectorAll(".elapsed[data-start]")) {
+    const so = duration(now - Number(span.dataset.start));
+    say(span, span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`);
+  }
+  for (const span of document.querySelectorAll(".ask-elapsed[data-start]")) {
+    say(span, duration(now - Number(span.dataset.start)));
+  }
+  for (const span of document.querySelectorAll(".progress-time[data-since]")) progressTimeTick(span, now);
 }
 
 // The page's scripts are deferred and run in ui/index.html's order, those after this one

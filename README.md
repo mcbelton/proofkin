@@ -84,7 +84,8 @@ the command asks the agent to restart through the service when idle; otherwise, 
 running agent keeps the old version until you restart it. A boss restarts by itself this
 way even with plans running, so you don't need to stop it. It waits only for the local work
 a restart would lose: chat questions (also those to the digital workers it supervises),
-plan drafts, Develop turns, checks and tasks, and the short sections of a web UI plan run
+plan drafts, Develop turns and the changes you approve for a lead, checks and tasks, and the
+short sections of a web UI plan run
 that save its record, post to GitHub or Azure Boards, merge or start a step. While the
 restart waits, a new section waits up to 30 seconds before it starts, so sections that keep
 starting can't hold the restart off; one that takes in a step's result or a sign-off that
@@ -95,7 +96,7 @@ sign-off you answer once the restart has begun is refused, as a notice to answer
 once the agent is back and asks again. A plan run that isn't kept for a restart, such as
 a scheduled plan on an agent without its web UI, holds it up until the run ends. While the
 restart waits, the agent takes no new chat questions (also to its digital workers), plan
-drafts, Develop turns, tasks or checks: it answers at once that it is restarting in a
+drafts, Develop turns or approvals, tasks or checks: it answers at once that it is restarting in a
 moment, to ask again once it's back. The web UI shows that answer as a notice where you
 asked, not as a failure, and a banner under its top bar says what the restart waits for
 until the agent is back. Nor does the agent propose next steps in Microsoft 365 for a chat
@@ -724,8 +725,14 @@ its named agent's model if set, then its peer's defaults. The web UI lists what 
 peer lets you pick: the models it allows, or all its account offers when it allows any (by
 vendor, with their cost multiplier; a name typed by hand only for a peer that lists none,
 such as Claude, Codex or an older version), and the levels it allows that the chosen model
-supports, its defaults selected (the default level as the model takes it). For *Any peer*
-or a squad it lists what their peers allow together. The result names the model that did
+supports, its defaults selected (the default level as the model takes it). **Reasoning**'s
+first choice says where that default comes from (issue
+[#2332](https://github.com/mcbelton/proofkin/issues/2332)): the peer's default, "high
+(worker's default)" ("this agent's" on this agent), as its owner sets it in **Models…**; the
+least level it allows when it sets only some, "low (the least level worker allows)"; "xhigh
+(nearest to worker's default, max)" for a model that doesn't take that level; and "The
+model's own default" when it sets neither. For *Any peer* or a squad it lists what their
+peers allow together ("Each peer's default"). The result names the model that did
 the work, its effort and the context window it ran on, as its provider says it, e.g.
 `claude-opus-5.5 (max reasoning, 1M context)`, and so does the signed output's model line
 (`` **Model** `claude-opus-5.5` (copilot), max reasoning, 1M context ``). The task's usage
@@ -2872,19 +2879,24 @@ report after api,tests @helper Write a one-paragraph status report
   `--machine-tasks`, else the sum of its agents' slots), it warns: *steps a, b, c can run at
   once on one machine (w1, w2), more than its task budget of 2: the others wait there for a
   free slot*. It's a warning: the plan runs, the extra steps wait.
-- **The plan check counts the systems squads run.** Each peer's hello tells the operating
-  system it runs on (`linux`, `windows` or `macos`; older peers tell none). The boss keeps the
-  last one each allowlisted peer told in its allowlist, so it knows it while the peer is
-  offline and after a restart, and forgets it when you remove the peer. A step whose text
-  asks for runs on a system, as in *200-run loops on Linux and Windows* or *run the tests on
-  macOS*, gets a warning when it is drafted, checked and started if no member of its squad
-  (or the peer it names) runs it: *it asks for runs on Linux, and no member of #devboxes runs
-  Linux: w1 and w2 run Windows*. A sign-off that asks for such runs is checked against the
-  squads of the steps it runs after. Only a request to run there counts: a system named after
-  "on" or "under" in a sentence that asks for runs, tests, loops or builds, not one in a
-  sentence that says not to, in backticks, or merely mentioned. A member whose system isn't
-  known yet might run it, so there is no warning until every member's is known. It's a
-  warning: the plan runs.
+- <a id="plan-systems"></a>**The plan check counts the systems squads run.** Each peer's hello
+  tells the operating system it runs on (`linux`, `windows` or `macos`; older peers tell
+  none). The boss keeps the last one each allowlisted peer told in its allowlist, so it knows
+  it while the peer is offline and after a restart, and forgets it when you remove the peer. A
+  step that asks for runs on a system gets a warning when it is drafted, checked and started
+  if no member of its squad (or the peer it names) runs it: *it asks for runs on Linux, and no
+  member of #devboxes runs Linux: w1 and w2 run Windows*. A step asks with `os=linux` (or
+  `windows`, `macos`; a list such as `os=linux,windows`), or with a clear request in its text
+  (issue #2332): an instruction to run, test, build, check or reproduce there, as in *then run
+  200-run loops on Linux and Windows*, *On macOS, run the e2e tests* or *the new test must run
+  on Windows*, or a run passing there that the step waits for or must make true, as in *once
+  the loops pass on Linux* or *the tests must pass on Windows*. A system only mentioned asks
+  for nothing: in a statement (*CI runs on Linux*, *fix the test that fails on Windows*), as
+  what something is about (*the notes on Windows support*), in a sentence that says not to, or
+  in backticks. Give `os=` when a step needs a system its words only name. A sign-off that
+  asks for such runs is checked against the squads of the steps it runs after. A member whose
+  system isn't known yet might run it, so there is no warning until every member's is known.
+  It's a warning: the plan runs, and `os=` doesn't change where a step runs.
 - **Work stays on managed machines.** A squad or `#any` step in the folder of a
   [work repository](docs/work-repositories.md#what-makes-a-repository-a-work-repository), or
   one that carries Microsoft 365 content (`workiq=`, the results of a `@workiq` step, or work
@@ -4547,7 +4559,11 @@ A plan's steps show as a graph, the plan view. It is the same view wherever it s
   [Editing a plan on its graph](#editing-a-plan-on-its-graph).
 - **A plan's card in Tasks**: **View graph** shows the plan live as it runs, with its summary
   strip and its **Graph**, **Timeline** and **Table** views. They are drawn again as its steps
-  move on, keeping the view you chose, the parts you opened and the focus. It opens in a dialog
+  move on, keeping the view you chose, the parts you opened and the focus. Only the view that
+  shows is drawn: the others are drawn as you choose them, with the latest. A running step's
+  time keeps up every 30 seconds, changing in place on its card, so nothing under the pointer
+  or the focus is drawn again (issue
+  [#2332](https://github.com/mcbelton/proofkin/issues/2332)). It opens in a dialog
   titled as the card is, which uses the window: up to about 1400 px wide and most of its
   height. The graph, the Timeline or the table fills it under the strip and the tools, and
   scrolls in itself: in a 1024 × 768 window the graph gets more than half the dialog's height.
@@ -4685,15 +4701,18 @@ saved run's steps as `graph`: for each, its `id`, `kind`, `target`, `model`, `ch
 #### The Plans view
 
 **Plans**, in the head of **Tasks**, opens the Plans view: every plan running, waiting or
-paused here, and each that ended in the last day, as one graph, with the connected peers
-over it. It shows which plans wait for which, what holds them, where their steps run and
+paused here, and each that ended in the last day, as one graph, with your squads' peers over
+it: the connected ones, and the members that aren't connected. It shows which plans wait for
+which, what holds them, where their steps run and
 where they wait for room. It opens in a dialog that uses the window, as **View graph**'s
 does, and is drawn as the [plan view](#the-plan-graph) draws a plan's steps: at 100% and
 never shrunk, with no text under 12 px, laid out for the width it has. A chain of plans that
 wait for each other reads left to right and wraps onto rows like text, the plans of a chain
 that can run at once are stacked, and plans that don't wait for each other sit side by side.
 It is drawn again as plans and peers change, keeping the focus where it was, and polls
-nothing.
+nothing. When only its words and numbers change (a peer's free slots, a plan's status), they
+change in place, and its cards stay where they are under the pointer and the focus (issue
+[#2332](https://github.com/mcbelton/proofkin/issues/2332)).
 
 - **Plan cards**: each plan is a card with its number, what it is about (its `about:`
   summary, else its first claim, else its first step's task) and the issue it is for, linked.
@@ -4729,7 +4748,14 @@ nothing.
   too ("plan 801: fix · 3rd in line · urgent, ranked as normal among other bosses' tasks",
   [plan priority](#plan-priority)). The card of a peer on an older release says it starts its
   queue first in, first out ("Its queue: first in, first out (an older release)"), its places
-  counting only your tasks ("1st of yours").
+  counting only your tasks ("1st of yours"). A peer on standby says it is offline ("Offline",
+  or "Offline at your request"), not paused, and takes no work while offline; each member of
+  your squads that isn't connected follows the connected peers, "Offline" and "Not
+  connected", with any plan step still said to run on it. Their cards have a power sign and a
+  dashed outline. A peer whose machine runs as many tasks as its task budget allows (`proofkin
+  agent limits --machine-tasks`), by its own report or another peer's on that machine, is full:
+  "Full: its machine is at its task budget (4 of 4 tasks)", its stripe in the warning color,
+  as the boss's placement skips it (issue [#2332](https://github.com/mcbelton/proofkin/issues/2332)).
 - Hovering or focusing a card lights up its arrows, the cards at their other ends and the
   peers its steps run on (for a peer, the plans it runs steps of), and dims the rest. A legend
   says what the arrows, icons and colors mean.
@@ -6449,6 +6475,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), then the comments people wrote on it by the time the run starts or resumes, newest first (each redacted, 10,000 characters in all, saying how many older ones were left out), so the plan needn't repeat them. The run's own tracking comments and apps' comments are left out; those a person wrote from the same account are kept. Each other step whose text names the issue (`#15`, `owner/repo#15` or its address) gets the same text, after its own issue's; one issue is never given twice, and issues the plan doesn't work on aren't given. Its commit is titled with the issue's title. |
 | `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot, its [hourly limit](#plan-hourly-limit) or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
 | `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
+| `os=linux` / `os=linux,windows` | The operating systems the step's runs, tests or builds need: `linux`, `windows` or `macos`, in any case; repeat it to add more. The plan check warns when no member of its squad (or the peer it names) runs one, by the system each last told the boss ([the systems squads run](#plan-systems)); it doesn't change where the step runs. Give it when the step needs a system its words only name: the check also reads a clear request in them (*Run the tests on Linux*), not a mention (*fix the test that fails on Windows*). Not on sign-offs, pull request steps, team steps or `@workiq` steps. |
 
 <a id="fan-in-steps"></a>
 
@@ -10518,7 +10545,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   border above it resizes the split between the feed and the composer the same way. The
   layout is kept in this browser; **Reset layout** in the header returns every pane, card
   and the composer to the default. On phones the panes
-  are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them).
+  are tabs (**Conversation**, **Tasks**, **Peers**; arrow keys move between them). What you
+  can't see isn't drawn: Tasks, the connected peers and Settings' lists (the allowlist, squads,
+  projects, digital workers and held pull requests) wait while their pane or card is
+  collapsed, on another tab, or under Settings or Get started, and are drawn once, with the
+  latest, as they show again; the counts on a pane's head and rail change all the same.
+  Timers and counts change in place: how long a task has run, or its check has gone on, ticks
+  each second, and a peer's load badge follows its tasks, without drawing the card again (issue
+  [#2332](https://github.com/mcbelton/proofkin/issues/2332)).
 - **Compact peer cards**: under **Connected peers** a card shows the peer's name, how busy
   it is, its Proofkin version and whether it's older than this boss. **Details** opens the
   rest: its endpoint id, providers, whether its machine is company-managed (found on the
@@ -10924,7 +10958,8 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
   Tab reaches it. It opens a menu that works by keyboard: the arrow keys, Home and End move,
   Enter picks, and Escape closes it and puts focus back on the **+**. It offers:
   - **Image**: a PNG, JPEG, GIF or WebP image, as below.
-  - **Document**: a PDF, Word (`.docx`), Markdown (`.md`) or text (`.txt`) file.
+  - **Document**: a PDF, Word (`.docx`), Markdown (`.md`) or text (`.txt`) file, or a
+    Proofkin plan (`.plan`), which is text.
   - **Document from Microsoft 365**, once the agent says [Work IQ](#microsoft-365-work-context-work-iq)
     is signed in: search your SharePoint and OneDrive with your account, and attach a Word
     or PDF file Work IQ finds.
@@ -10943,7 +10978,8 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
   **Remove**. A document dropped on the box or pasted into it is attached as a document.
   Documents, topics and links show by name, with their kind and their own **Remove**.
 - **What a message takes.** PNG, JPEG, GIF or WebP images, at most 5 MB each and 5 per
-  message. PDF, Word, Markdown or text documents, at most 10 MB each and 5 per message,
+  message. PDF, Word, Markdown or text documents (a `.plan` file is text), at most 10 MB each
+  and 5 per message,
   Microsoft 365 files counted among them. At most 5 knowledge topics and 5 links. The kind
   comes from the file's content, not its name or the type the browser gives it: a PDF's
   header, a zip file for Word, and UTF-8 or UTF-16 text for Markdown and text. Before
@@ -11968,7 +12004,7 @@ where the provider reports them), then:
 See [what each turn cost](docs/develop-sessions.md#what-each-turn-cost). The text box has **@** and **#**
 suggestions and **Write / Preview**, as Chat has; Enter sends, Shift+Enter starts a new
 line. The first message starts the session with the lead you chose. Send waits, saying why,
-while a turn runs or a request waits for your answer.
+while a turn runs, a request waits for your answer, or this agent makes a change you approved.
 
 Each change the lead asks for is a card in the conversation saying what it is: an issue's
 title, kind, parent, labels and body (for one offered instead of a review whose pull
@@ -11982,7 +12018,16 @@ lines; or a decision of yours to remember, change or forget, in your own words, 
 message of yours they came from (**Show your message** goes to it) and the decision it
 changes, forgets or goes against, with when and where you said that one. Its buttons:
 
-- **Approve** makes the change.
+- **Approve** makes the change. This agent makes it in a task of its own, not in your
+  browser's request: the card says **Approving…** at once, however long the change takes
+  (closing an issue, say, while GitHub is slow), and closing the tab or losing the
+  connection doesn't stop it. The card shows what came of it once it is made, as the event
+  stream says, even when that word reaches the page before the agent's answer to your
+  approval does. If the change fails, the request still waits: the card shows the agent's
+  error, and **Try again** approves it again as you did, for a decision you edited in your
+  words, which the card shows (or reject it, and the lead is told the error). A page opened
+  since doesn't know your words: for a decision it offers **Approve** and **Edit decision…**
+  again. It is never made twice at once.
 - **Reject…** opens a note for the lead (optional), then **Reject**.
 - **Edit plan**, for a plan: opens the plan editor with its text. Its **Approve and run
   plan** runs the plan as you edited it, which approves the request; closing the editor
@@ -12006,7 +12051,13 @@ the lead hears so. It says "Cancelling…" while it runs; an error shows under t
 the agent's words, with focus kept on **Cancel**, and once it is done focus moves to the
 next plan's **Cancel**. Live checks a lead keeps with `upgrade_peers` show there too, as
 "Live checks: run once worker runs v1.3.0", with whom they still wait for as plain text,
-not as a failed check. This list follows [docs/ux-guidelines.md](docs/ux-guidelines.md)
+not as a failed check. An approved `run_plan_after` card has **Show in Tasks** (issue
+[#2332](https://github.com/mcbelton/proofkin/issues/2332)): while its plan waits, it goes to
+the plan under **Waiting to start**; once the plan ran, to its plan's card, whether it ran at
+once (its issue had closed as completed already) or later, as the session's **Waiting plan
+started** event says. A plan that won't start has none, nor have two kept in one session for
+the same issue or pull request once they started, since the event doesn't say which is which.
+This list follows [docs/ux-guidelines.md](docs/ux-guidelines.md)
 too: plain JavaScript and CSS, text set as text, buttons reached and used from the
 keyboard, times in your own format, and the theme's colors in both themes.
 
@@ -12019,15 +12070,15 @@ the rest of it, with the same request checks as its other POST routes.
 | --- | --- |
 | `GET /api/develop/sessions` | Lists the sessions at hand, the latest changed first, each with its `title`, `named_by` (`message`, `lead` or `owner`), `folder`, `pinned`, `last_activity_ms` and `state` (`answering`, `waiting` or `idle`), with how sessions are kept (`kept`), the limits, whether a lead runs on this agent with the profile's own sign-in (`here`: see [A new session's lead](docs/develop-sessions.md#a-new-sessions-lead)) and the peers a lead may run on (`peers`: each with its `name`, its `providers`, its `state` (`ready`, `paused` or `offline`) and the `folders` linked to a repository it shares with this agent, each with its `name` and `repo`). |
 | `POST /api/develop/sessions` | Starts a session: `{"folder", "provider", "model"?, "effort"?, "title"?, "mode"?, "peer"?, "project"?}`, `mode` being `ask_first` (the default) or `on_its_own`, `peer` the name of a peer to run its turns on, in a folder linked to a repository it shares with this agent, and `project` a [project](#projects-an-app-of-several-repositories) it plans in. |
-| `GET /api/develop/sessions/{id}` | Shows a session's messages, each answer with the lead tool calls its turn made (`tools`: each with its `name`, `arguments` and `result`, and `error`, true for a call that failed, was refused, timed out or hadn't answered when the turn ended; see [what each turn called](docs/develop-sessions.md#what-each-turn-called)), its running turn's live status, the plans its lead is drafting in the background (`drafting`: each with its `id`, the `issue` it is for, if any, and `started_ms`; see [Plans a lead drafts](docs/develop-sessions.md#plans-a-lead-drafts)), the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). |
+| `GET /api/develop/sessions/{id}` | Shows a session's messages, each answer with the lead tool calls its turn made (`tools`: each with its `name`, `arguments` and `result`, and `error`, true for a call that failed, was refused, timed out or hadn't answered when the turn ended; see [what each turn called](docs/develop-sessions.md#what-each-turn-called)), its running turn's live status, the plans its lead is drafting in the background (`drafting`: each with its `id`, the `issue` it is for, if any, and `started_ms`; see [Plans a lead drafts](docs/develop-sessions.md#plans-a-lead-drafts)), the request waiting for your answer (`waiting`) and the model's usage in all its turns (`usage`); each message that used something has its `cost`: the session's usage so far and, on Copilot, its model's premium request multiplier (`null` where it isn't known; see [what each turn cost](docs/develop-sessions.md#what-each-turn-cost)). `mentions_repo` is the repository the `#N` in its messages are numbers of (the tracker's; `null` without one), and each message but an event that mentions pull requests of it lists them in `pull_requests` (see [Pull requests a message names](docs/develop-sessions.md#pull-requests-a-message-names)). |
 | `DELETE /api/develop/sessions/{id}` | Stops its turn, if one runs, and deletes it; `POST /api/develop/sessions/{id}/undelete` undoes it within ten minutes. |
 | `POST /api/develop/sessions/{id}/title`, `/pin`, `/archive`; `GET /api/develop/archive`, `GET /api/develop/search?q=` | Rename, pin, archive or restore a session, list the archived ones, and search titles and messages: see [Keeping lead sessions](docs/develop-sessions.md). |
 | `POST /api/develop/sessions/{id}/messages` | Sends `{"text", "images"?, "attachments"?}`; the lead's turn answers it, one turn at a time. `images` and `attachments` go to the lead's runner with that turn only (see [Attachments in a message](#attachments-in-a-message)); `GET /api/develop/sessions/{id}/messages/{m}/images/{n}` serves each image. |
 | `POST /api/develop/sessions/{id}/cancel` | Cancels the running turn. |
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
 | `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. For the session keeping watch, this is **Pause watch** and **Resume watch**. |
-| `POST /api/develop/sessions/{id}/scope` | What the session wakes on: `{"scope": "everything", "runs_on"?, "turns_per_day"?}` starts it keeping watch, or changes where its turns run on this agent (`sign_in`, the default, or `executor`) and its own turns a day; 409 with `watching`, the session that keeps watch, while another does. `{"scope": "made"}` stops it. A session shows it as `watch`: `{scope, keeping, paused, runs_on, peer, watching, since_ms, stopped_ms, budget, swept_ms, next_sweep_ms, did, problems}`, and `GET /api/develop/sessions` names the session keeping watch (`watching`) and each session's `scope`. See [Keeping watch](#keeping-watch). |
-| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. The outcome goes back to the lead as its next turn. A review you approve whose pull request merged or closed meanwhile posts nothing: the answer has `offered: true`, and the offer to file its findings as an issue is the next request, which the lead's next turn waits for. |
+| `POST /api/develop/sessions/{id}/scope` | What the session wakes on: `{"scope": "everything", "runs_on"?, "turns_per_day"?}` starts it keeping watch, or changes where its turns run on this agent (`sign_in`, the default, or `executor`) and its own turns a day; 409 with `watching`, the session that keeps watch, while another does. `{"scope": "made"}` stops it. A session shows it as `watch`: `{scope, keeping, paused, runs_on, peer, watching, estimate, since_ms, stopped_ms, budget, swept_ms, next_sweep_ms, did, problems}`, and `GET /api/develop/sessions` names the session keeping watch (`watching`) and each session's `scope`. See [Keeping watch](#keeping-watch). |
+| `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. A rejection answers with its `outcome`. An approval answers at once with `{"approving": true, "session"}`, the request `approving` in it: the change is made in a task of the agent's own, which a client that stops waiting doesn't cancel, and an approval sent while it runs is refused with 400. What came of it is saved in the session (`develop` event) and goes back to the lead as its next turn. A change that fails leaves the request waiting, with the agent's `error` on it: approving it again tries again. A review you approve whose pull request merged or closed meanwhile posts nothing: the offer to file its findings as an issue is the next request, which the lead's next turn waits for. |
 | `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
 | `GET /api/develop/settings` | Shows the lead's budgets, the turns taken today and the limits. |
@@ -12362,6 +12413,25 @@ on everything the boss runs, whoever started it, and keeps it going between your
   executor**. A session whose lead runs on a peer of yours keeps watch there; one whose lead
   runs on another person's peer can't keep watch. **Save watch settings**
   saves it with **Turns a day**; **Cancel** or Escape puts them back.
+- **What it costs**: each of its turns is a turn of the session's model, so on Copilot a day
+  of watching costs up to its turns a day times what a request to that model counts as: 100
+  turns on a model at 15 premium requests a request are up to 1,500 premium requests a day,
+  on one at 1 up to 100 (issue [#2332](https://github.com/mcbelton/proofkin/issues/2332)). A
+  session's `watch` says so in `estimate`: the `model` its turns run on (the session's, else
+  its agent's default, else the one its latest answer ran on), its `multiplier` as the
+  account of the agent it runs on lists it, the `turns_per_day` (those it would start with
+  until it keeps watch, then its own) and `premium_requests_per_day`, `null` where the
+  multiplier isn't known. For a model above one premium request a request, `lighter` names
+  one to keep watch with instead: the dearest at one or less that is enabled and may be asked
+  for, of the same vendor first, with what it would cost. A session keeps its model, so
+  keeping watch with a lighter one is a new session's. `estimate` is `null` on Claude, which
+  bills its own price. Under **Change**, **Wakes on** says it below **Turns a day**, for the
+  turns you type there (within the lead's): "Keeping watch would cost up to 1,500 premium
+  requests a day: 100 turns on claude-opus-5.5, each counting as 15 premium requests" ("costs"
+  once it keeps watch), or that the cost isn't known; and for such a model, "A lighter model,
+  claude-sonnet-5.5, would cost up to 100 premium requests a day, each turn counting as 1
+  premium request. A session keeps its model: to keep watch on claude-sonnet-5.5, start a new
+  session with it."
 - **What it did**: **What it did keeping watch** lists each change it made, newest first
   (the latest 100), each with its link: the issue, check or review on GitHub, or its plan,
   run, task or session on the page. A decision of yours it proposed is listed once you

@@ -715,16 +715,16 @@ const planBuilder = (() => {
         if (!["timeout", "issue", "reviewer", ...prOptions].includes(option)) planText.setValues(s, option, null);
       }
     } else if (kind === "signoff") {
-      // A person's decision: no folder, checks, retries, patch, saved result, tools, agent or search.
+      // A person's decision: no folder, checks, retries, patch, saved result, tools, agent, search or system.
       s.target = "@me";
       s.using = null;
-      for (const option of ["verify", "attempts", "apply", "save", "mcp", "agent", "levels", "base", "workiq"]) planText.setValues(s, option, null);
+      for (const option of ["verify", "attempts", "apply", "save", "mcp", "agent", "levels", "base", "workiq", "os"]) planText.setValues(s, option, null);
     } else if (kind === "team") {
-      // The lead's team plan does and proves it: no checks, retries, patch, tools or agent of its
-      // own, and the builder offers it no Microsoft 365 search.
+      // The lead's team plan does and proves it: no checks, retries, patch, tools, agent or system of
+      // its own, and the builder offers it no Microsoft 365 search.
       s.target = null;
       s.using = null;
-      for (const option of ["verify", "attempts", "apply", "mcp", "agent", "base", "workiq"]) planText.setValues(s, option, null);
+      for (const option of ["verify", "attempts", "apply", "mcp", "agent", "base", "workiq", "os"]) planText.setValues(s, option, null);
     } else {
       s.target = null;
       planText.setValues(s, "levels", null);

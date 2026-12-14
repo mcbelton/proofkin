@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "ATTACH-PLAN-FILE-2332",
+      "area": "message attachments",
+      "claim": "A Proofkin plan file (.plan, in any case) attached to a message is a text document, as a .txt file is: kept under its own name as text/plain and read as it is. One whose content isn't text is refused as the text document it is named as, and a refusal of another kind of file names .plan among the text endings.",
+      "tests": [
+        "lib::attachments::a_plan_file_is_attached_as_text_under_its_own_name",
+        "lib::attachments::other_kinds_large_files_and_a_sixth_document_are_refused"
+      ]
+    },
+    {
+      "id": "LEAD-MENTIONS-PULL-REQUESTS-2332",
+      "area": "lead sessions",
+      "claim": "A lead session's view names the pull requests its messages mention as #N, so the page names them as pull requests, not issues: each message but an event lists in pull_requests the numbers it mentions that GitHub says are pull requests of the tracker's repository, the owner's messages and the lead's alike, and mentions_repo names that repository (null without a GitHub tracker, when nothing is named or asked). A message mentions the #N the page links: not in a word, an address, an HTML entity or owner/repo#N, not with a leading 0 or 10 digits or more, and not in code, each once, at most 100. GitHub is asked in the background, with one issueOrPullRequest request for up to 50 numbers of a repository, once for each number; the session is then drawn again (its develop event). A number GitHub has no issue or pull request for is neither; one it refused to answer for, or a request it couldn't answer, is asked again only 10 minutes later.",
+      "tests": [
+        "lib::develop::a_message_mentions_the_numbers_the_page_links_each_once",
+        "lib::ui::develop::mentions::github_says_in_one_request_which_numbers_are_pull_requests",
+        "lib::ui::develop::mentions::a_number_is_asked_about_once_and_again_only_after_github_couldnt_answer",
+        "lib::ui::develop::mentions::a_pull_request_a_message_mentions_is_named_a_pull_request"
+      ]
+    },
+    {
+      "id": "LEAD-WATCH-COST-2332",
+      "area": "lead sessions",
+      "claim": "A Copilot session's watch says what keeping watch costs a day (estimate): the model its turns run on (the session's, else its agent's default, else the one its latest answer ran on), that model's multiplier as its agent's account lists it, the turns a day (those it would start with, 100 within the lead's, until it keeps watch with its own), and their product in premium requests (100 turns on a model at 15 are 1,500). Where the multiplier isn't known, neither is the cost. For a model above one premium request a turn it names a lighter one: the dearest at one or less that is enabled and the agent lets a session ask for, of the same vendor first.",
+      "tests": [
+        "lib::ui::develop::cost::keeping_watch_costs_its_turns_times_its_models_multiplier_and_names_a_lighter_model",
+        "lib::ui::develop::cost::a_sessions_watch_says_what_keeping_watch_costs_a_day"
+      ]
+    }
+  ]
+}

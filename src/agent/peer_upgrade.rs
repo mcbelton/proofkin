@@ -64,6 +64,8 @@ pub enum WorkKind {
     PlanDraft,
     /// A Develop session's turn.
     DevelopTurn,
+    /// The change its owner approved for a Develop session's lead, made in the background.
+    DevelopApproval,
     /// Checks its owner runs, here or on a peer.
     Check,
     /// A task its owner gave it.
@@ -85,6 +87,7 @@ impl WorkKind {
             Self::ChatQuestion => ("chat question", "chat questions"),
             Self::PlanDraft => ("plan draft", "plan drafts"),
             Self::DevelopTurn => ("Develop turn", "Develop turns"),
+            Self::DevelopApproval => ("approved Develop change", "approved Develop changes"),
             Self::Check => ("check run", "check runs"),
             Self::Task => ("task", "tasks"),
             Self::PlanRun => ("plan run", "plan runs"),

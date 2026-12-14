@@ -1,6 +1,7 @@
 // Cases for documents, knowledge topics and links attached to a message (#1840,
 // ui/app/63-attach.js), run by tests/ui.rs: the composer's + button beside its text box, its
-// menu by keyboard (ui/menu.js), the documents it refuses before anything is sent, the forms
+// menu by keyboard (ui/menu.js), the documents it refuses before anything is sent, a Proofkin
+// plan's .plan file taken as text (#2332), the forms
 // that pick a knowledge topic, a link and a Microsoft 365 file, the requests Run task and
 // Develop send them with (the requests the route step's Rust tests take), Run plan taking images
 // only, a sent message showing them by name, and a plan draft's offers to save one as a
@@ -33,7 +34,7 @@ const docx = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from("
 const markdown = Buffer.from("# Albums\n\nThe albums page lists them by year.\n");
 const text = Buffer.from("Ship the export before Friday.\n");
 const base64 = (bytes) => bytes.toString("base64");
-const DOCS = "documents are PDF, Word (.docx), Markdown (.md) or text (.txt), up to 10 MB each, 5 per message.";
+const DOCS = "documents are PDF, Word (.docx), Markdown (.md) or text (.txt, .plan), up to 10 MB each, 5 per message.";
 
 // ---------- the page ----------
 installPopovers();
@@ -138,7 +139,7 @@ async function menuCases() {
     assert.equal(item.getAttribute("role"), "menuitem");
   }
   assert.equal(document.activeElement, items()[0]);
-  assert.match(itemNamed("Document").textContent, /PDF, Word \(\.docx\), Markdown \(\.md\) or text \(\.txt\), up to 10 MB each, 5 per message$/);
+  assert.match(itemNamed("Document").textContent, /PDF, Word \(\.docx\), Markdown \(\.md\) or text \(\.txt, \.plan\), up to 10 MB each, 5 per message$/);
 
   // Arrow keys move, round the ends; Home and End go to them.
   const key = (k) => fire(document.activeElement, "keydown", { key: k });
@@ -160,9 +161,10 @@ async function menuCases() {
   assert.equal(menu().hasAttribute("data-popover-open"), false);
   assert.equal(document.activeElement, button);
 
-  // Document opens the documents' picker, which takes their kinds; the menu closes.
+  // Document opens the documents' picker, which takes their kinds, a Proofkin plan (.plan) among
+  // text (#2332); the menu closes.
   const picker = $("#composer-images-doc-file");
-  assert.equal(picker.getAttribute("accept").split(",").slice(0, 4).join(","), ".pdf,.docx,.md,.txt");
+  assert.equal(picker.getAttribute("accept").split(",").slice(0, 5).join(","), ".pdf,.docx,.md,.txt,.plan");
   let opened = 0;
   picker.addEventListener("click", () => { opened += 1; });
   await openMenu();
@@ -346,6 +348,31 @@ async function runTaskCases() {
   assert.equal("attachments" in requests.splice(0)[0].body, false);
 }
 
+async function planFileCases() {
+  // A Proofkin plan (.plan, in any case, #2332) is a text document: picked, or dropped whatever
+  // type the browser gives it, it shows and is sent under its own name, for the agent to read as
+  // text; one whose content isn't text is refused as the text document it is named as.
+  const plan = Buffer.from("about: Ship the CSV export\n\nbuild @w1:app Add the export\n");
+  const picker = $("#composer-images-doc-file");
+  picker.files = [new File("release.plan", plan)];
+  await fire(picker, "change");
+  await fire($("#composer-input"), "drop", {
+    dataTransfer: {
+      types: ["Files"],
+      files: [new File("Nightly.PLAN", plan, "application/octet-stream"), new File("broken.plan", Buffer.from("bin\0ary"))],
+    },
+  });
+  assert.deepEqual(shown(), [["Document", "release.plan"], ["Document", "Nightly.PLAN"]]);
+  assert.equal(error(), `broken.plan is named as a text document but isn't one: ${DOCS}`);
+  routes["POST /api/tasks"] = () => ({ body: { id: 8, target: "worker" } });
+  $("#composer-input").value = "Check the release plan";
+  await sandbox.submitComposer();
+  const [sent] = requests.splice(0).filter((r) => r.method === "POST");
+  assert.deepEqual(sent.body.attachments, {
+    documents: [{ name: "release.plan", data: base64(plan) }, { name: "Nightly.PLAN", data: base64(plan) }],
+  });
+}
+
 async function planModeCases() {
   // Run plan takes images only: the menu says so on what it can't attach, a document is
   // refused, and what was attached before stops the plan until it is removed.
@@ -485,6 +512,7 @@ function wiringCases() {
   await linkCases();
   await m365Cases();
   await runTaskCases();
+  await planFileCases();
   await planModeCases();
   await developCases();
   shownCases();

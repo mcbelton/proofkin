@@ -34,7 +34,9 @@
 // or now, its waits apart from its work, a line for now, and what the steps not started wait
 // for. The plan editor's Graph tab draws it from the plan's text, a plan card's
 // View graph from its steps as they run, a playbook's from its plan and a run's report from
-// the run. Plain JavaScript, no library; text goes in with textContent only.
+// the run. Only the view that shows is drawn, and drawn again as the plan moves on or the clock
+// does: in place when only its words, numbers or statuses changed (patch, which the Plans view
+// draws with too, #2332). Plain JavaScript, no library; text goes in with textContent only.
 "use strict";
 
 const planGraph = (() => {
@@ -782,6 +784,59 @@ const planGraph = (() => {
     return inSvg ? svg("a", { ...attrs, class: "pg-link" }) : html("a", { ...attrs, text });
   }
 
+  // ---------- drawn again in place (#2332) ----------
+
+  /// The attributes that say which step, part, card, link or button an element of a drawing is:
+  /// its listeners act on what these name, so an element drawn again saying another is another.
+  const IDENTITY = [
+    "data-index", "data-step", "data-part", "data-key", "data-acts-of", "data-act-of", "data-action", "data-slot",
+    "data-link", "data-link-of",
+  ];
+
+  /// Whether `fresh`, part of a drawing drawn again, is `old` saying other words, numbers or
+  /// attributes only: the same kind of node, the same element (IDENTITY) with as many children,
+  /// each of the same shape in turn.
+  function sameShape(old, fresh) {
+    if (old.nodeType !== fresh.nodeType) return false;
+    if (old.nodeType !== 1) return true;
+    if (old.localName !== fresh.localName || IDENTITY.some((k) => old.getAttribute(k) !== fresh.getAttribute(k))) return false;
+    const [was, now] = [old.childNodes, fresh.childNodes];
+    if (was.length !== now.length) return false;
+    for (let i = 0; i < was.length; i += 1) if (!sameShape(was[i], now[i])) return false;
+    return true;
+  }
+
+  /// Makes `old` say what `fresh` (of the same shape: sameShape) says: its attributes and its
+  /// words, changing only what differs.
+  function copyInto(old, fresh) {
+    if (old.nodeType !== 1) {
+      if (old.textContent !== fresh.textContent) old.textContent = fresh.textContent;
+      return;
+    }
+    for (const k of old.getAttributeNames()) if (!fresh.hasAttribute(k)) old.removeAttribute(k);
+    for (const k of fresh.getAttributeNames()) {
+      const v = fresh.getAttribute(k);
+      if (old.getAttribute(k) !== v) old.setAttribute(k, v);
+    }
+    const [was, now] = [old.childNodes, fresh.childNodes];
+    for (let i = 0; i < was.length; i += 1) copyInto(was[i], now[i]);
+  }
+
+  /// Puts `kids` (a drawing, or a part of the page, drawn again) in `parent`. When what it holds
+  /// is of the same shape (a timer or a count moved on, a status changed: sameShape), what
+  /// differs changes in place: its elements stay, with the focus, the pointer and their
+  /// listeners, and nothing is drawn again. Otherwise `kids` take the place of what it held.
+  /// Whether it changed in place.
+  function patch(parent, kids) {
+    const old = [...parent.childNodes];
+    if (old.length === kids.length && old.every((n, i) => sameShape(n, kids[i]))) {
+      old.forEach((n, i) => copyInto(n, kids[i]));
+      return true;
+    }
+    parent.replaceChildren(...kids);
+    return false;
+  }
+
   /// Builds the graph's frame in `box` once: the summary strip over a running plan's graph;
   /// the toolbar (Graph, a running plan's Timeline, or Table; Expand all, the implied arrows'
   /// count with Show every dependency, the zoom, and How to read this); what How to read this
@@ -795,7 +850,7 @@ const planGraph = (() => {
       id, box, view: "graph", zoom: 1, width: null, size: null, laid: null, graph: { nodes: [], edges: [] }, opts: {},
       problems: new Map(), open: new Map(), expandAll: false, showEvery: false, hover: null, focus: null,
       label: undefined, link: null, dragged: false, nodesG: null, observer: null, now: 0, tick: null,
-      tipAt: null, tipHover: null, tipGone: null, tipWait: null, timelineTimed: false,
+      tipAt: null, tipHover: null, tipGone: null, tipWait: null, timelineTimed: false, painted: false, tableDue: true,
     };
     const pick = (view, label) => html("button", { type: "button", role: "radio", "data-pg-view": view, "aria-checked": String(view === "graph"), tabindex: view === "graph" ? "0" : "-1", text: label });
     // The Timeline is offered for a running plan only (offerViews).
@@ -866,6 +921,7 @@ const planGraph = (() => {
       fitKey(st);
       showTools(st);
       if (graph) relayout(st);
+      else if (view === "table" && st.tableDue) drawTable(st);
       else if (view === "timeline" && changed) refreshTimeline(st);
     };
     st.switch.addEventListener("click", (e) => {
@@ -982,11 +1038,12 @@ const planGraph = (() => {
   /// 0 while it isn't shown.
   const viewWidth = (st) => Math.floor(st.canvas.clientWidth || st.box.clientWidth || 0);
 
-  /// Lays the graph out again if its view's width changed (it was shown, or resized), and shows
-  /// its legend in short if that fits on one line at that width.
+  /// Lays the graph out again if its view's width changed (it was shown, or resized), or draws it
+  /// once it shows again after the table or the Timeline, and shows its legend in short if that
+  /// fits on one line at that width.
   function relayout(st) {
     const width = viewWidth(st);
-    if (st.view !== "graph" || !st.laid || !width || width === st.width) return;
+    if (st.view !== "graph" || !st.laid || !width || (width === st.width && st.painted)) return;
     draw(st);
     fitKey(st);
   }
@@ -1088,6 +1145,8 @@ const planGraph = (() => {
   /// tab order, over the arrows and the implied arrows (shown when asked for), with what is
   /// traced. The focused step, part header or link keeps the focus, and the part a focused step
   /// (or a link on its card) is in stays open as the plan moves on: focus never moves by itself.
+  /// While the table or the Timeline shows, only its layout is worked out (#2332): it serves the
+  /// summary strip, the legend and the Timeline, and the graph is drawn as it shows again.
   function draw(st) {
     const active = document.activeElement;
     const attr = (name) => active.getAttribute?.(name) ?? null;
@@ -1103,30 +1162,41 @@ const planGraph = (() => {
     const part = kept?.part ?? (kept?.link === "part" ? kept.of : null);
     const held = step == null ? null : st.laid?.parts.find((p) => p.steps.includes(step))?.key ?? null;
     const open = held != null && !st.open.has(held) ? new Map([...st.open, [held, true]]) : st.open;
-    const laid = layout(st.graph, {
+    st.laid = layout(st.graph, {
       width: st.width, open, expandAll: st.expandAll, problems: st.opts.problems, marks: st.opts.marks, now: st.now,
     });
-    st.laid = laid;
+    st.painted = st.view === "graph";
+    if (st.painted) paint(st, kept, step, part);
+    keepTime(st);
+    drawSummary(st);
+  }
+
+  /// Draws the graph laid out (st.laid), the focus back where it was (`kept`, on `step` or
+  /// `part`), in place when only words, numbers or statuses changed (a step's time as the clock
+  /// moves on, #2332: see patch).
+  function paint(st, kept, step, part) {
+    const laid = st.laid;
     const count = st.graph.nodes.length;
     st.size = { w: laid.width, h: count ? laid.height : Math.max(laid.height, 48) };
     st.svg.setAttribute("viewBox", `0 0 ${st.size.w} ${st.size.h}`);
     sizeSvg(st);
     const parts = laid.parts.length;
     st.svg.setAttribute("aria-label", `${st.opts.label ?? "Plan graph"}: ${count} step${count === 1 ? "" : "s"}${parts > 1 ? ` in ${parts} parts` : ""}`);
-    st.nodesG = svg("g", { class: "pg-nodes" });
+    const nodesG = svg("g", { class: "pg-nodes" });
     // Each card's whole task, its description by reference, goes with what the drawing refers
     // to and never draws: out of the card, so it isn't part of what the card shows.
     const descs = [];
     for (const p of laid.parts) {
-      if (p.header) st.nodesG.append(drawHeader(st, p));
-      for (const c of laid.cards) if (c.part === p.number) st.nodesG.append(...drawCard(st, c, descs));
+      if (p.header) nodesG.append(drawHeader(st, p));
+      for (const c of laid.cards) if (c.part === p.number) nodesG.append(...drawCard(st, c, descs));
     }
-    st.svg.replaceChildren(
+    patch(st.svg, [
       svg("defs", {}, marker(st, "after"), marker(st, "apply"), marker(st, "implied"), ...descs),
       svg("g", { class: "pg-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.arrows, (a) => a.kind)),
       svg("g", { class: "pg-implied-edges", "aria-hidden": "true" }, ...drawEdges(st, laid.impliedArrows, () => "implied")),
-      st.nodesG,
-      ...(count ? [] : [svgText({ class: "pg-line", x: 16, y: 30, "font-size": 12 }, "No steps yet")]));
+      nodesG,
+      ...(count ? [] : [svgText({ class: "pg-line", x: 16, y: 30, "font-size": 12 }, "No steps yet")])]);
+    st.nodesG = st.svg.querySelector(".pg-nodes");
     const back = laid.back.map((l) => `${l.from} → ${l.to}`);
     st.backLine.textContent = back.length
       ? `Not drawn: ${back.join(", ")}, which ${back.length === 1 ? "closes a loop" : "close loops"} the plan check refuses`
@@ -1142,8 +1212,6 @@ const planGraph = (() => {
     }
     trace(st);
     showTip(st);
-    keepTime(st);
-    drawSummary(st);
   }
 
   // ---------- the summary strip ----------
@@ -1235,9 +1303,10 @@ const planGraph = (() => {
   }
 
   /// Draws the graph again in a while (TICK) when its cards say how long something has gone on
-  /// by the page's clock (its layout is `timed`), so they keep up, while it shows; or the
-  /// Timeline, with the summary strip, while that shows and its cards or the Timeline are
-  /// timed. Never for a drawing as of a set time (show's `now`).
+  /// by the page's clock (its layout is `timed`), so they keep up, while it shows: in place, the
+  /// cards' times changing where they are (#2332, paint); or the Timeline, with the summary strip,
+  /// while that shows and its cards or the Timeline are timed. Never for a drawing as of a set
+  /// time (show's `now`).
   function keepTime(st) {
     clearTimeout(st.tick);
     st.tick = null;
@@ -1600,8 +1669,11 @@ const planGraph = (() => {
   /// hyphen). Each step's model and effort are as they resolve
   /// ("claude-opus-5.5 · high (default)"). Its links are an icon button, named for what
   /// activating the step does, and its issue and pull request by number. Drawn again, the
-  /// control that had the focus has it again, without scrolling.
+  /// control that had the focus has it again, without scrolling. Drawn only while the table
+  /// shows (#2332): otherwise it is drawn as it shows again (setView).
   function drawTable(st) {
+    st.tableDue = st.view !== "table";
+    if (st.tableDue) return;
     const nodes = st.graph.nodes;
     const live = nodes.some((n) => n.status);
     const checked = st.problems.size > 0;
@@ -1764,6 +1836,6 @@ const planGraph = (() => {
 
   return {
     KINDS, STATUSES, MARKS, ZOOMS, fromText, fromPlan, fromSteps, fromTasks, liveStatus, layout, measure, statusText,
-    show, fit: fitShown, focusFirst,
+    show, fit: fitShown, focusFirst, patch,
   };
 })();

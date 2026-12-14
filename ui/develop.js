@@ -55,6 +55,10 @@ const developState = {
   // provider they were for) while their provider is chosen and the owner keeps them.
   want: null,
   deciding: null,
+  // How the owner last approved each request this page sent an approval of, by request id: the
+  // decision in their words if they edited it, else null. Should its change fail, Try again
+  // approves it so again (#2349).
+  approvedAs: new Map(),
   cancelling: false,
   // A plan request's check, by request id: its result, or its error.
   checks: new Map(),
@@ -379,6 +383,55 @@ function developMade(messages) {
   return { issues: [...issues.values()], plans: [...plans.values()] };
 }
 
+/** The result of the change the owner's answer to request `id` made, as `messages` keep it on
+ * that answer, and where the answer is among them (-1 when there is none). */
+function developAnswerResult(messages, id) {
+  const at = messages.findIndex((m) => m.role === "owner" && m.answers === id);
+  const made = at < 0 ? null : (messages[at].tools ?? []).find((call) => !call.error);
+  return { at, result: developResult(made?.result) };
+}
+
+/** The issue or pull request a kept plan waits for, as the change's result names it (`after`:
+ * its `kind`, `repo` and `number`), in the words the session's events use: "issue
+ * acme/app#5", "pull request acme/app#12"; null for none. */
+function developAfterItem(after) {
+  if (!after || !Number.isInteger(after.number)) return null;
+  return `${after.kind === "pull_request" ? "pull request" : "issue"} ${after.repo ?? ""}#${after.number}`;
+}
+
+/** Where the plan an approved run_plan_after kept is in Tasks (#2332), by the change's result on
+ * the owner's answer: under Waiting to start while it waits ({ waiting: its id }), else its
+ * plan's card ({ plan }): the plan it ran at once, its issue or pull request being done
+ * already, or the one the session heard it started as, when no other plan the session kept
+ * waits for the same one. Null for any other card, and for a plan that won't start. */
+function developKeptAt(approval, session) {
+  if (approval?.tool !== "run_plan_after" || approval.state !== "approved") return null;
+  const messages = session?.messages ?? [];
+  const { at, result } = developAnswerResult(messages, approval.id);
+  if (Number.isInteger(result?.plan)) return { plan: result.plan };
+  if (typeof result?.waiting !== "string") return null;
+  if (developState.waiting.some((w) => w.id === result.waiting)) return { waiting: result.waiting };
+  const item = developAfterItem(result.after);
+  const same = messages.filter((m) => m.approval?.tool === "run_plan_after" && m.approval.state === "approved"
+    && developAfterItem(developAnswerResult(messages, m.approval.id).result?.after) === item);
+  const plan = item && same.length === 1 ? developStartedAs(messages.slice(at + 1), item) : null;
+  return plan === null ? null : { plan };
+}
+
+/** The plan a kept plan waiting for `item` (developAfterItem) started as, as `messages` told the
+ * session: its Waiting plan started event says "The plan you kept with run_plan_after started
+ * as plan 9 (run r9): issue acme/app#5 closed as completed."; null when none did. */
+function developStartedAs(messages, item) {
+  const said = /^The plan you kept with run_plan_after started as plan (\d+) \(run [^)]*\): (.+) (?:closed as completed|merged)\.$/;
+  for (const m of messages) {
+    for (const e of m.events ?? []) {
+      const found = e.kind === "plan_started" ? said.exec(e.text ?? "") : null;
+      if (found && found[2].toLowerCase() === item.toLowerCase()) return Number(found[1]);
+    }
+  }
+  return null;
+}
+
 /** How plan `plan` stands, from its steps in Tasks: running, failed, cancelled or done; gone
  * when Tasks no longer has it (cleared). */
 function developPlanStatus(plan, tasks) {
@@ -396,6 +449,8 @@ function developPlanStatus(plan, tasks) {
  * a lead runs on this agent (`developHere`). */
 function developBlocked({ session, folders, providers, where = "local", peer = null, here = null }) {
   if (session?.turn) return "The lead is answering. Wait for its reply, or cancel the turn.";
+  // Approved (#2349): this agent makes the change, and what came of it is the lead's next turn.
+  if (session?.waiting?.approving) return "This agent is making the change you approved: the lead answers once it's made.";
   if (session?.waiting) return "The lead waits for your answer to its request: approve or reject it first.";
   if (session?.archived_ms) return "This session is archived: restore it in the list to talk to its lead again.";
   if (session) return "";
@@ -1114,6 +1169,40 @@ function renderDevelopFollow() {
   developSetText($("#develop-follow-now"), developFollowWords(session));
 }
 
+/** What keeping watch costs a day on Copilot (#2332), as the session's watch estimates it
+ * (`estimate`: the model its turns run on, the premium requests a turn on it counts as, the
+ * turns a day and their premium requests, and a lighter model's): at the turns a day in the
+ * field (`turns`, as typed, when the lead's turns allow them), `cost`, or that it isn't known;
+ * and for a model above one premium request a turn, `lighter`, the model it suggests, which a
+ * new session takes. Both "" without an estimate (on Claude, which bills its own price). */
+function developWatchCost(session, turns) {
+  const estimate = session?.watch?.estimate;
+  if (!estimate) return { cost: "", lighter: "" };
+  const most = developState.settings?.settings?.turns_per_day ?? Infinity;
+  const typed = /^\d+$/.test(turns.trim()) ? Number(turns.trim()) : 0;
+  const days = typed >= 1 && typed <= most ? typed : estimate.turns_per_day;
+  const n = (x) => Number(x.toFixed(2)).toLocaleString();
+  const requests = (x) => `${n(x)} premium request${Number(x.toFixed(2)) === 1 ? "" : "s"}`;
+  // The agent's count at the turns it estimated for; at others, the same product.
+  const perDay = (x, counted) => (days === estimate.turns_per_day && counted != null ? counted : x * days);
+  const model = estimate.model ?? "the default model";
+  if (estimate.multiplier == null) {
+    return {
+      cost: `What keeping watch costs a day isn't known: Proofkin doesn't know how many premium requests a turn on ${model} counts as.`,
+      lighter: "",
+    };
+  }
+  const costs = session.watch.keeping ? "costs" : "would cost";
+  const cost = `Keeping watch ${costs} up to ${requests(perDay(estimate.multiplier, estimate.premium_requests_per_day))} a day: `
+    + `${days.toLocaleString()} turn${days === 1 ? "" : "s"} on ${model}, each counting as ${requests(estimate.multiplier)}.`;
+  const light = estimate.lighter;
+  const lighter = light
+    ? `A lighter model, ${light.model}, would cost up to ${requests(perDay(light.multiplier, light.premium_requests_per_day))} a day, `
+      + `each turn counting as ${requests(light.multiplier)}. A session keeps its model: to keep watch on ${light.model}, start a new session with it.`
+    : "";
+  return { cost, lighter };
+}
+
 /** The open session's watch (#1814): what it wakes on, in its settings; while it keeps watch,
  * Pause watch (or Resume watch) and Stop keeping watch, what it does now, its turns today and
  * its sweeps; and what it did. All hidden for an agent whose sessions have no watch. */
@@ -1150,7 +1239,8 @@ function renderDevelopWatch() {
 }
 
 /** What the open session wakes on, in its settings: What it made or Everything the boss runs
- * (saved at once, as Changes is), where its turns run and its turns a day, with Save watch
+ * (saved at once, as Changes is), where its turns run and its turns a day, with what keeping
+ * watch costs a day and a lighter model to keep watch with (developWatchCost), and Save watch
  * settings while it keeps watch and they changed; the agent's refusal in its words, and Open
  * for the session keeping watch it names. */
 function renderDevelopScope() {
@@ -1180,6 +1270,11 @@ function renderDevelopScope() {
   if (lead) turns.setAttribute("max", String(lead));
   developSetText($("#develop-watch-turns-hint"), lead
     ? `Its own, a share of the lead's ${lead} turns a day.` : "Its own, a share of the lead's turns a day.");
+  const cost = developWatchCost(session, form.turns);
+  for (const [id, text] of [["#develop-watch-cost", cost.cost], ["#develop-watch-lighter", cost.lighter]]) {
+    $(id).hidden = !text;
+    developSetText($(id), text);
+  }
   const error = developState.scopeError?.id === id ? developState.scopeError : null;
   developSetText($("#develop-scope-error"), error?.text ?? "");
   if (error?.field === "turns") turns.setAttribute("aria-invalid", "true");
@@ -1373,7 +1468,12 @@ function renderDevelopFeed() {
   let added = false;
   messages.forEach((m, i) => {
     const waiting = session.waiting?.id && m.approval?.id === session.waiting.id;
-    const drawnFrom = `${JSON.stringify(m)}|${waiting ? "waiting" : ""}|${session.watch?.keeping ? "watch" : ""}`;
+    // How the owner approved a request this page answered: its card's Try again sends it again.
+    const approvedAs = developState.approvedAs.has(m.approval?.id) ? JSON.stringify(developState.approvedAs.get(m.approval.id)) : "";
+    // Where an approved run_plan_after's plan is in Tasks, which its card's Show in Tasks goes to;
+    // and the repository its #N are numbers of, which its pull requests are named by.
+    const kept = JSON.stringify(developKeptAt(m.approval, session));
+    const drawnFrom = `${JSON.stringify(m)}|${waiting ? "waiting" : ""}|${session.watch?.keeping ? "watch" : ""}|${approvedAs}|${kept}|${session.mentions_repo ?? ""}`;
     const node = nodes.get(keys[i]);
     if (node && developState.drawn.get(keys[i]) === drawnFrom) return;
     const fresh = developMessageNode(m, session);
@@ -1406,6 +1506,17 @@ function developTotalText(u) {
     : { input_tokens: u.input_tokens, output_tokens: u.output_tokens });
 }
 
+/** What message `m` of `session` links, as a chat message does (chatRefs): its #N to the
+ * tracker's issues, each the agent says is a pull request named and linked as one (#2332). The
+ * agent lists them in the message's `pull_requests`, numbers of the session's `mentions_repo`,
+ * which must be the repository the page links #N to. */
+function developRefs(m, session) {
+  const refs = chatRefs();
+  const repo = session?.mentions_repo;
+  const linked = typeof refs.issues === "string" && typeof repo === "string" && refs.issues.toLowerCase() === repo.toLowerCase();
+  return linked && m.pull_requests?.length ? { ...refs, pulls: new Set(m.pull_requests) } : refs;
+}
+
 function developMessageNode(m, session) {
   if (m.role === "event") return developEventNode(m, session);
   const mine = m.role === "owner";
@@ -1415,7 +1526,7 @@ function developMessageNode(m, session) {
     el("div", { class: "msg-body" },
       meta,
       m.ended ? el("span", { class: "badge danger", text: DEVELOP_ENDED[m.ended] ?? m.ended }) : null,
-      el("div", { class: "bubble" }, markdownShown.chat(m.text ?? "", chatRefs())),
+      el("div", { class: "bubble" }, markdownShown.chat(m.text ?? "", developRefs(m, session))),
       m.images?.length ? imageShownList(m.images, mine ? "Images you sent" : "Images") : null,
       m.attachments?.length ? attachmentShownList(m.attachments, mine ? "What you attached" : "Attached") : null,
       m.tools?.length ? developToolsNode(m) : null,
@@ -1597,9 +1708,20 @@ function developRewordNodes(head, tool, words) {
   return { open, input, cancel, send, form };
 }
 
+/** An approved run_plan_after card's Show in Tasks (#2332), for where its plan is (`kept`, see
+ * developKeptAt): its entry under Waiting to start, or its plan's card. None for null. */
+function developKeptLink(kept, head) {
+  if (!kept) return null;
+  return [" · ", el("button", {
+    type: "button", class: "btn link", "aria-describedby": `${head}-h`,
+    onclick: () => (kept.waiting ? developShowWaiting(kept.waiting) : developShowPlan(kept.plan)),
+  }, "Show in Tasks")];
+}
+
 /** A change the lead asks for: what it is, then Approve, Reject (with a note) and, for a
- * plan, Edit plan, or for a decision to remember or change, Edit decision; once answered, what
- * was decided. */
+ * plan, Edit plan, or for a decision to remember or change, Edit decision; while this agent makes
+ * the change you approved, Approving…; if that failed, its error and Try again (#2349); once
+ * answered, what was decided, and for a plan kept with run_plan_after, Show in Tasks (#2332). */
 function developApprovalNode(approval, session) {
   const id = approval.id;
   const head = `develop-approval-${id}`;
@@ -1691,18 +1813,34 @@ function developApprovalNode(approval, session) {
     }
     card.append(el("p", { class: "small" },
       approval.state === "approved" ? "You approved it" : "You rejected it",
-      approval.decided_ms ? [" · ", el("time", { text: stamp(approval.decided_ms) })] : null));
+      approval.decided_ms ? [" · ", el("time", { text: stamp(approval.decided_ms) })] : null,
+      developKeptLink(developKeptAt(approval, session), head)));
     if (approval.note) card.append(el("p", { class: "small" }, el("strong", { text: "Your note: " }), approval.note));
     if (approval.outcome) card.append(el("p", { class: "muted small", text: approval.outcome }));
     return card;
   }
   const error = el("p", { class: "form-error", id: `${head}-error`, role: "alert" });
-  const approve = el("button", { "data-icon": "approve", type: "button", class: "btn small primary", "aria-describedby": `${head}-h` }, "Approve");
+  const words = approval.tool === "remember" ? args.decision : approval.tool === "update" ? args.to : null;
+  const reword = typeof words === "string" ? developRewordNodes(head, approval.tool, words) : null;
+  // Its change failed after you approved it (#2349): the agent's error, and Try again, which
+  // approves it again as you did, in your words if you edited the decision. A page that didn't
+  // send that approval (opened since) doesn't know your words: a decision's card offers Approve
+  // and Edit decision… again.
+  const failed = Boolean(approval.error) && !approval.approving;
+  const known = developState.approvedAs.has(id);
+  const again = failed && (known || !reword) ? { decision: known ? developState.approvedAs.get(id) : null } : null;
+  if (failed) error.textContent = `Approving it failed: ${approval.error}`;
+  const edited = reword && again?.decision != null
+    ? el("p", { class: "muted small", id: `${head}-again`, text: `Try again approves it as you edited it: “${again.decision.trim()}”` })
+    : null;
+  if (edited) reword.input.value = again.decision;
+  const approve = el("button", {
+    "data-icon": "approve", type: "button", class: "btn small primary",
+    "aria-describedby": edited ? `${head}-h ${head}-again` : `${head}-h`,
+  }, approval.approving ? "Approving…" : again ? "Try again" : "Approve");
   const reject = el("button", { type: "button", class: "btn small", "aria-expanded": "false", "aria-controls": `${head}-reject` }, "Reject…");
   const edit = approval.tool === "run_plan"
     ? el("button", { "data-icon": "edit", type: "button", class: "btn small", "aria-haspopup": "dialog" }, "Edit plan") : null;
-  const words = approval.tool === "remember" ? args.decision : approval.tool === "update" ? args.to : null;
-  const reword = typeof words === "string" ? developRewordNodes(head, approval.tool, words) : null;
   const note = el("textarea", { id: `${head}-note`, rows: "2", "aria-describedby": `${head}-note-hint` });
   const cancelReject = el("button", { type: "button", class: "btn small" }, "Cancel");
   const sendReject = el("button", { "data-icon": "reject", type: "button", class: "btn small primary" }, "Reject");
@@ -1712,6 +1850,8 @@ function developApprovalNode(approval, session) {
     el("p", { class: "muted small", id: `${head}-note-hint`, text: "It goes to the lead as its next message: say what to change, or why not." }),
     el("div", { class: "develop-actions" }, cancelReject, sendReject));
   const buttons = [approve, reject, edit, cancelReject, sendReject, reword?.open, reword?.cancel, reword?.send].filter(Boolean);
+  // The agent is making the change you approved: nothing to answer until it says what came of it.
+  if (approval.approving) for (const b of buttons) b.disabled = true;
   // One form opens at a time: Reject…'s note, or Edit decision…'s field.
   const forms = [[reject, rejectForm], ...(reword ? [[reword.open, reword.form]] : [])];
   const unfold = (opener) => {
@@ -1720,7 +1860,8 @@ function developApprovalNode(approval, session) {
       button.setAttribute("aria-expanded", String(button === opener));
     }
   };
-  approve.addEventListener("click", () => developDecide(approval, { approve: true }, { error, pressed: approve, buttons }));
+  approve.addEventListener("click", () =>
+    developDecide(approval, { approve: true, decision: again?.decision ?? null }, { error, pressed: approve, buttons }));
   reject.addEventListener("click", () => {
     unfold(reject);
     note.focus();
@@ -1757,7 +1898,8 @@ function developApprovalNode(approval, session) {
     const decision = text === words.trim() ? null : reword.input.value;
     await developDecide(approval, { approve: true, decision }, { error, pressed: reword.send, buttons });
   });
-  card.append(rejectForm, ...(reword ? [reword.form] : []), error,
+  card.append(rejectForm, ...(reword ? [reword.form] : []), error, ...(edited ? [edited] : []),
+    ...(approval.approving ? [el("p", { class: "muted small", role: "status", text: "Approving: this agent is making the change. The lead is told what came of it." })] : []),
     el("div", { class: "develop-actions" }, reject, edit, reword?.open, approve));
   return card;
 }
@@ -1852,10 +1994,11 @@ function developImagesQuery(query) {
   return target && provider ? query({ target, provider, model: developState.picker?.selected().model }) : null;
 }
 
-/** Answers the lead's request: approves it (the change is made now), with the decision it
- * proposes as the owner reworded it (`decision`) if they did, or rejects it, with the owner's
- * note. The answer is the lead's next turn. While it runs, `pressed` says so and `buttons`
- * are disabled; a refusal shows in `error`. */
+/** Answers the lead's request: approves it (the agent makes the change on its own, and its card
+ * shows what came of it, see developApprovalNode), with the decision it proposes as the owner
+ * reworded it (`decision`) if they did, or rejects it, with the owner's note. The answer is the
+ * lead's next turn. While it runs, `pressed` says so and `buttons` are disabled; a refusal shows
+ * in `error`. */
 async function developDecide(approval, { approve, note = "", decision = null }, { error, pressed, buttons }) {
   if (developState.deciding) return;
   developState.deciding = approval.id;
@@ -1865,11 +2008,26 @@ async function developDecide(approval, { approve, note = "", decision = null }, 
   pressed.textContent = approve ? "Approving…" : "Rejecting…";
   const answer = !approve ? { approve: false, ...(note ? { note } : {}) }
     : decision === null ? { approve: true } : { approve: true, decision };
+  const seq = developState.seq;
   try {
     const res = await api(`/api/develop/approvals/${encodeURIComponent(approval.id)}`, {
       method: "POST", body: JSON.stringify(answer),
     });
     developState.deciding = null;
+    if (res.approving) {
+      // The agent makes the change on its own (#2349): its card shows what came of it once the
+      // event stream says the session changed. Should the change fail, Try again approves it so.
+      developState.approvedAs.set(approval.id, decision);
+      toast("Approving: the change is being made, and the lead is told what came of it");
+      // The change may be made already: what the page read while this answer was on its way (on
+      // the event stream's word, say), which showing the answer drops, is newer than it, so the
+      // sessions are read again.
+      const read = developState.seq !== seq;
+      developShow(res.session);
+      if (read) loadDevelop();
+      $("#develop-input").focus();
+      return;
+    }
     toast(!approve ? "Rejected: the lead is told, with your note"
       : res.offered ? "Approved, but its pull request merged or closed meanwhile, so nothing was posted: answer the offer to file its findings as an issue"
         : decision === null ? "Approved: the lead is told what came of it"
@@ -2346,6 +2504,20 @@ function renderDevelopAfter() {
   const shown = typeof paneSectionShow === "function" ? paneSectionShow("develop-after", waiting, renderDevelopAfter) : waiting;
   const found = (w) => (typeof paneFindTag === "function" ? paneFindTag(developWaitingNode(w), paneFindWaitingRecord(w)) : developWaitingNode(w));
   $("#develop-after-list").replaceChildren(...shown.map(found));
+  // An approved run_plan_after card's Show in Tasks follows its plan (developKeptAt).
+  if (developState.open) renderDevelopFeed();
+}
+
+/** Shows kept plan `id` in Tasks, under Waiting to start, with the focus; a toast says so when it
+ * no longer waits there. */
+function developShowWaiting(id) {
+  const entry = $(`#develop-after-${id}`);
+  if (!entry) {
+    toast("That plan no longer waits to start", "error");
+    return;
+  }
+  entry.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  entry.focus({ preventScroll: true });
 }
 
 /** A kept plan: what it waits for, the session that kept it, the plan, and Cancel. */
@@ -2356,7 +2528,7 @@ function developWaitingNode(w) {
     type: "button", class: "btn small danger", id: `${head}-cancel`, disabled: cancelling,
     "aria-describedby": `${head}-h`, onclick: () => developCancelWaiting(w.id),
   }, cancelling ? "Cancelling…" : "Cancel");
-  return el("li", { class: "task develop-waiting", id: head },
+  return el("li", { class: "task develop-waiting", id: head, tabindex: "-1" },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", id: `${head}-h`, text: `${w.live_checks ? "Live checks: run" : "Runs"} once ${w.waits_for}` }),
       el("span", { class: "status waiting", text: "Waiting" })),

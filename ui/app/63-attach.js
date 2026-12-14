@@ -2,9 +2,10 @@
 // The boxes whose message a model answers, but the stand-in's Try it (Chat's Ask an agent, Run
 // task, Plan's draft, Develop, From an idea), attach more than images: imageAttacher(id,
 // { attach: true }) gives them a + button (attachmentBox) whose menu offers Image; Document (PDF,
-// Word, Markdown or text, by drop and paste too; and a Word or PDF file from Microsoft 365 when
-// Work IQ is signed in); Knowledge topic (one of the profile's); and Link (a GitHub issue, pull
-// request or file of a repository the profile links). The menu works by keyboard (ui/menu.js):
+// Word, Markdown or text, a Proofkin plan's .plan file among text (#2332), by drop and paste
+// too; and a Word or PDF file from Microsoft 365 when Work IQ is signed in); Knowledge topic
+// (one of the profile's); and Link (a GitHub issue, pull request or file of a repository the
+// profile links). The menu works by keyboard (ui/menu.js):
 // arrow keys move, Enter picks, Escape closes it and focus goes back to the + button. Each
 // attachment shows by name with Remove. The box refuses a document the agent would refuse before
 // anything is sent, saying why: another kind by its name or content, over 10 MB, or a sixth, as
@@ -21,8 +22,8 @@ function attachLimits() {
     topics: 5,
     links: 5,
     bytes: 10 * 1024 * 1024,
-    accept: ".pdf,.docx,.md,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown,text/plain",
-    text: "PDF, Word (.docx), Markdown (.md) or text (.txt), up to 10 MB each, 5 per message",
+    accept: ".pdf,.docx,.md,.txt,.plan,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown,text/plain",
+    text: "PDF, Word (.docx), Markdown (.md) or text (.txt, .plan), up to 10 MB each, 5 per message",
   };
 }
 
@@ -32,9 +33,10 @@ function documentNamed(kind) {
 }
 
 /** The kind of document a file named `name` says it is, by its ending in any case (pdf, docx,
- * md or txt); null for any other. */
+ * md or txt; a Proofkin plan, .plan, is text: txt); null for any other. */
 function documentKind(name) {
   const ending = /\.([^.]*)$/.exec(name ?? "")?.[1]?.toLowerCase();
+  if (ending === "plan") return "txt";
   return ["pdf", "docx", "md", "txt"].includes(ending) ? ending : null;
 }
 
@@ -100,7 +102,7 @@ async function documentRead(file, at) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (bytes.length > limits.bytes) throw new Error(tooBig);
   const ext = clean ? documentKind(clean) : ["pdf", "docx", "txt"].find((kind) => documentHolds(kind, bytes)) ?? null;
-  if (!ext) throw new Error(`${shown} isn't a PDF, Word (.docx), Markdown (.md) or text (.txt) document: documents are ${limits.text}.`);
+  if (!ext) throw new Error(`${shown} isn't a PDF, Word (.docx), Markdown (.md) or text (.txt, .plan) document: documents are ${limits.text}.`);
   if (!documentHolds(ext, bytes)) throw new Error(`${shown} is named as ${documentNamed(ext)} but isn't one: documents are ${limits.text}.`);
   return { name: file.name ?? "", clean, ext, size: bytes.length, data: imageBase64(bytes) };
 }

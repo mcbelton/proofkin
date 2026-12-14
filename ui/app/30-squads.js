@@ -1,6 +1,9 @@
 // ---------- squads ----------
+/** Settings' squads, each with its members and what each takes: drawn while the list shows,
+ * else once it shows again (#2332). */
 function renderSquads() {
   const list = $("#squad-list");
+  if (deferWhileHidden(list, renderSquads)) return;
   list.replaceChildren();
   const squads = state.squads ?? [];
   for (const s of squads) {
@@ -555,10 +558,11 @@ let projectEditing = null;
 let projectOpener = null;
 
 /** The Projects card: each project's repositories in the order their changes land, with the
- * folders linked to each, its tracker, and what to do with it. */
+ * folders linked to each, its tracker, and what to do with it. Drawn while it shows, else once
+ * it shows again (#2332). */
 function renderProjects() {
   const list = $("#project-list");
-  if (!list) return;
+  if (!list || deferWhileHidden(list, renderProjects)) return;
   const projects = state.projects ?? [];
   list.replaceChildren(...projects.map((p) => el("li", { class: "project" },
     el("div", { class: "who" },

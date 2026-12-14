@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "UI-APPROVAL-ANSWERS-WAIT-2349",
+      "area": "web ui",
+      "claim": "Answering a request for approval from the page (issue #2349), a lead's (POST /api/develop/approvals/{id}) or a peer's (POST /api/approvals/{id}), has the 10-minute limit of requests known to be slow, not 15 s: rejecting a lead's request, or answering a peer's, reaches it, and the agent answers in a task of its own however long that takes. The page still waits a minute on, never cancelling the request, and gets the agent's answer; past 10 minutes it is cancelled and says the browser is waiting for a free connection, as any slow request.",
+      "tests": [
+        "ui::answering_a_request_for_approval_waits_past_15_s_for_the_agents_answer"
+      ]
+    },
+    {
+      "id": "DEVELOP-APPROVAL-CARD-APPROVING-2349",
+      "area": "develop",
+      "claim": "Once the agent answers the owner's approval of a lead's request with approving (issue #2349), the request's card says Approving…, all its buttons disabled, with a status that this agent is making the change and the lead is told what came of it, and Send says \"This agent is making the change you approved: the lead answers once it's made.\" instead of asking to approve or reject it. When the event stream says the session changed, the page reads it again and the card shows what came of it: the change made (Approved, with when and its outcome, nothing left to answer), or a failure. It does so even when the event stream's word reaches the page before the agent's answer to the approval (a change made at once): the session is read again after that answer, so the card shows the outcome, not Approving… for good.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "DEVELOP-APPROVAL-TRY-AGAIN-SAME-2349",
+      "area": "develop",
+      "claim": "A lead's request whose change failed after the owner approved it (issue #2349) shows on its card the agent's error, \"Approving it failed: …\" as an alert, and Try again, which sends the same approval again: as the lead proposed it, or, for a decision the owner edited before approving, in their words, which the card says (\"Try again approves it as you edited it: …\") and Edit decision…'s field holds. While it runs the card says Approving… again, without the old error. A page that didn't send that approval (opened since) doesn't know the owner's words: a decision's card offers Approve, as the lead proposed it, and Edit decision… with the lead's words; a request with nothing to edit (a decision to forget, say) offers Try again, which approves it as it is.",
+      "tests": [
+        "ui::develop_decision_cards_show_the_owners_words_and_take_approve_edit_or_reject",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

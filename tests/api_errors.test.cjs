@@ -5,7 +5,8 @@
 // cancelled, so the browser never sends it later, and says the browser is waiting for a free
 // connection (#2020); one that fails sooner says its own error. Only what a button waits on has
 // a limit: the page's own reads wait as long as a busy agent takes, so its state still loads,
-// and a resume, which waits for peers to reconnect and checks its plan, has the slow limit.
+// and a resume, which waits for peers to reconnect and checks its plan, has the slow limit, as
+// has answering a request for approval (#2349).
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, statement, take } = require("./app-loader.cjs");
@@ -203,10 +204,40 @@ async function slowResume() {
   return "a resume past 15 s keeps its button busy until the agent answers";
 }
 
+async function slowApproval() {
+  // Answering a request for approval (#2349): a lead's approval answers at once, but rejecting
+  // one, or answering a peer's, reaches it, and the agent answers in a task of its own however
+  // long that takes. Either waits past 15 s for the agent's answer, up to the 10 minutes of
+  // requests known to be slow.
+  for (const path of ["/api/develop/approvals/r1", "/api/approvals/41"]) {
+    const busy = lateAnswer();
+    answer = busy.answer;
+    let ended = null;
+    page.api(path, { method: "POST", body: JSON.stringify({ approve: false }) })
+      .then((body) => { ended = body; }, (err) => { ended = err; });
+    await advance(0);
+    assert.equal(sent.at(-1).path, path);
+    await advance(60 * 1000);
+    assert.equal(ended, null, `${path} still waits after a minute`);
+    assert.equal(sent.at(-1).options.signal.aborted, false);
+    busy.send({ outcome: "rejected" });
+    await advance(0);
+    assert.deepEqual(ended, { outcome: "rejected" }, "the agent's answer comes back");
+    assert.equal(timers.size, 0, "an answered request leaves no timer");
+
+    const held = await holdBack(path, 10 * 60 * 1000 - 100);
+    assert.equal(held.ended, null, `${path} waits up to 10 minutes`);
+    await advance(100);
+    assert.equal(held.ended?.message, waiting, `${path} is cancelled at 10 minutes`);
+    assert.equal(timers.size, 0);
+  }
+  return "answering a request for approval waits past 15 s for the agent's answer";
+}
+
 // The first case runs when none is named.
 const run = {
   unreachable: unreachableOrCancelled, "held-back": heldBackPastItsLimit,
-  "slow-state": slowState, "slow-resume": slowResume,
+  "slow-state": slowState, "slow-resume": slowResume, "slow-approval": slowApproval,
 }[process.argv[3] ?? "unreachable"];
 assert(run, `unknown case ${process.argv[3]}`);
 run().then((said) => console.log(`ok: ${said}`)).catch((err) => {

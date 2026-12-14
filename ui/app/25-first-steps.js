@@ -499,6 +499,21 @@ function progressTimeOf(span) {
   };
 }
 
+/** Progress time `span` (a progressTimeNode) as of `now`, by the page's timer (see tickTimers):
+ * its words changed in place (#2332), or the node drawn again only as it turns into the warning
+ * that the step runs longer than usual. */
+function progressTimeTick(span, now = Date.now()) {
+  const fresh = progressTimeNode(progressTimeOf(span), now);
+  if (!fresh) return;
+  const [was, will] = [span.querySelector(".long-run"), fresh.querySelector(".long-run")];
+  if (Boolean(was) !== Boolean(will)) {
+    span.replaceWith(fresh);
+    return;
+  }
+  const [node, text] = was ? [was, will.textContent] : [span, fresh.textContent];
+  if (node.textContent !== text) node.textContent = text;
+}
+
 /** `node` with the pull requests a pull request step's result names as links: its words are
  * its agent's, not a model's (the Markdown of results never links). */
 function linkPullRequests(node) {
@@ -1771,14 +1786,34 @@ function renderTasks() {
   if (typeof deferWhileMenuOpen === "function" && deferWhileMenuOpen([$("#task-list")], renderTasks)) return;
   // The Merging card in Settings says which pull requests wait and which are held (#1198).
   if (typeof renderMergeCard === "function") renderMergeCard();
+  // The counts show on the pane's head and rail too: changed in place, the list hidden or not.
+  $("#task-count").textContent = state.tasks.length;
+  if (typeof layoutCounts === "function") layoutCounts();
+  drawTaskList();
+  // Each peer's load badge says its counts in place (#2332).
+  for (const p of state.peers) {
+    const badge = document.getElementById(`peer-load-${p.id}`);
+    const fresh = badge && loadBadge(p);
+    if (fresh) sayInPlace(badge, fresh);
+  }
+  renderSquads();
+  // A lead session's plan chips show their plan's status (ui/develop.js).
+  if (typeof renderDevelopMade === "function") renderDevelopMade();
+  // A plan's graph, open, shows its steps as they run.
+  if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
+  renderPlansDialog();
+}
+
+/** The Tasks list: each plan's card and each task's, through its groups, filters and find, with
+ * what is picked to clear. Drawn while it shows, else once it shows again (#2332). */
+function drawTaskList() {
   const list = $("#task-list");
+  if (deferWhileHidden(list, drawTaskList)) return;
   // Its checkbox keeps focus when the list is drawn again (it is, on every update), and so
   // does a group's toggle.
   const focusedPick = taskClearFocused(list);
   const focusedGroup = typeof taskGroupsFocused === "function" ? taskGroupsFocused(list) : null;
   list.replaceChildren();
-  $("#task-count").textContent = state.tasks.length;
-  if (typeof layoutCounts === "function") layoutCounts();
   if (!state.tasks.length) {
     list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
@@ -1813,15 +1848,6 @@ function renderTasks() {
   taskClearPrune(taskClearPicked, state.tasks);
   taskClearMark(grouped?.cards ?? list, state.tasks, focusedPick);
   renderTaskClearBar();
-  for (const p of state.peers) {
-    document.getElementById(`peer-load-${p.id}`)?.replaceWith(loadBadge(p));
-  }
-  renderSquads();
-  // A lead session's plan chips show their plan's status (ui/develop.js).
-  if (typeof renderDevelopMade === "function") renderDevelopMade();
-  // A plan's graph, open, shows its steps as they run.
-  if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
-  renderPlansDialog();
 }
 
 // ---------- a plan's graph (ui/plan-graph.js) ----------

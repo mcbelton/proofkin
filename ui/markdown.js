@@ -4,10 +4,11 @@
 //
 // What a text links is up to who shows it (`refs`, all optional): `mentions` (a Map of the
 // names of the peers it knows to the hue of their avatar) makes @name a chip in that hue,
-// `issues` (a GitHub repository, owner/repo) makes #N a link to that issue, and `breaks`
-// keeps a paragraph's line breaks (a chat message's bubble shows them); `shown` (a Map of
-// peers' real names to the names their owner shows them by, #1890) shows a mentioned peer by
-// that name, its real one in its tooltip. Without them, @name
+// `issues` (a GitHub repository, owner/repo) makes #N a link to that issue, or to that pull
+// request for a number in `pulls` (a Set of the numbers known to be its pull requests, #2332),
+// and `breaks` keeps a paragraph's line breaks (a chat message's bubble shows them); `shown`
+// (a Map of peers' real names to the names their owner shows them by, #1890) shows a mentioned
+// peer by that name, its real one in its tooltip. Without them, @name
 // and #N are text. The Documents view (ui/docs-reader.js) passes three more: `fence(lang,
 // code)` draws a fenced block with a language (a Mermaid diagram) as the node it returns, or
 // as code when it returns null; `outline`, an array, gets each heading as { level, text,
@@ -34,7 +35,8 @@ function mdEl(tag, attrs = {}, ...children) {
 }
 
 /// `text` with the @names of the peers in refs.mentions as chips (the name kept as text, so
-/// the color never says it alone) and #N as links to issue N of refs.issues; the rest, and
+/// the color never says it alone) and #N as links to issue N of refs.issues, named and linked
+/// as pull request N when refs.pulls has N (GitHub numbers both in one sequence); the rest, and
 /// any @name or #N it doesn't know, stays text.
 function mdRefs(text, refs) {
   const mentions = refs.mentions instanceof Map && refs.mentions.size ? refs.mentions : null;
@@ -59,9 +61,10 @@ function mdRefs(text, refs) {
         length = name.length + 1;
       }
     } else if (issue && repo) {
+      const pull = refs.pulls instanceof Set && refs.pulls.has(Number(issue));
       node = mdEl("a", {
-        class: "md-issue", href: `https://github.com/${repo}/issues/${issue}`, target: "_blank", rel: "noopener",
-        "aria-label": `Issue #${issue} of ${repo} on GitHub (opens a new tab)`, text: `#${issue}`,
+        class: "md-issue", href: `https://github.com/${repo}/${pull ? "pull" : "issues"}/${issue}`, target: "_blank", rel: "noopener",
+        "aria-label": `${pull ? "Pull request" : "Issue"} #${issue} of ${repo} on GitHub (opens a new tab)`, text: `#${issue}`,
       });
     }
     if (!node) continue;
