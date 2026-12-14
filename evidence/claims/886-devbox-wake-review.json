@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "DEVBOX-WAKE-886-REVIEW-1",
+      "area": "agents",
+      "claim": "The boss's Dev Box waker follows a start as @microsoft/devbox-mcp 0.0.3-alpha.4 answers it: the start's answer is the operation's status, with no operationId, and the waker takes the operation from its name, else the last part of its id, else of an operationLocation (an operationId, if there is one, comes first). It asks get_operation_status with the Dev Box's devCenterName, locationInUri and projectName as well as the operationId, which that server requires. That server answers a tool's failure as text beginning 'Failed an error:', not marked as an error, and the waker takes it for a failure and says why, so a refused read or start isn't taken for an answer. The fake Dev Box server answers in the same way: the start's operation status, a JSON-RPC error -32602 for a get_operation_status call without all four arguments, and failures not marked isError (issue #886).",
+      "tests": [
+        "lib::devbox_wake::devbox_start_answer_names_operation_to_follow",
+        "lib::devbox_wake::devbox_waker_starts_and_follows_until_running"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAKE-886-REVIEW-2",
+      "area": "plans",
+      "claim": "Only work placed to be sent wakes a member's Dev Box: a plan step the run loop places, or a squad task being sent (Run task, `proofkin agent delegate`, or moving to the next member). A check of where squad work could go wakes no Dev Box, even when every member that could take the work is full: the Run task draft's image check (GET /api/images/takes), the image check of plans and ideas, and a refused send's retry without images (issue #886).",
+      "tests": [
+        "lib::plan::devbox_waits::checking_where_squad_work_could_go_wakes_no_devbox"
+      ]
+    }
+  ]
+}

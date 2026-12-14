@@ -1,0 +1,55 @@
+{
+  "claims": [
+    {
+      "id": "DEVBOX-WAIT-886-1",
+      "area": "plans",
+      "claim": "When a plan step pinned to a member that isn't connected waits for it, the boss wakes the member's Microsoft Dev Box with its Dev Box waker: it starts it and follows it until it runs. Steps that wait for the same member share one wake, so the Dev Box is started once (issue #886).",
+      "tests": [
+        "lib::plan::devbox_waits::devbox_woken_when_step_waits_for_away_member"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAIT-886-2",
+      "area": "plans",
+      "claim": "When squad work is placed while every member of the squad that placement would put it on is full (no free slot, a full queue, its hourly limit or a busy folder), the boss wakes the Dev Box of another member of the squad that isn't connected and could take it, and the step's card says so: queued on a member, its choice says so; waiting here for a member (a full queue, say), its wait says so too and follows the wake, as a pinned step's card does, from checking it to starting to running. Only the members placement would use count: a member on a personal or unknown machine, which work in a work repository's folder skips (#2311), doesn't keep the Dev Box from being woken, and a member away on such a machine isn't woken for that work. While a member that could take the work has room, nothing is woken, and a squad step that fails at once, as no member of its squad is connected, wakes no Dev Box (issue #886).",
+      "tests": [
+        "lib::plan::devbox_waits::devbox_woken_when_squad_work_queued_and_others_full",
+        "lib::plan::devbox_waits::devbox_woken_while_squad_work_waits_and_its_card_says_so"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAIT-886-3",
+      "area": "agents",
+      "claim": "The boss wakes a member's Dev Box only when the owner turned waking on for that member (`proofkin peers devbox-wake NAME on`): with it off, a step in the member's reconnect grace waits and fails as it always did, its card saying only that it waits, and neither that step nor a step that waits for the member installs or starts the Dev Box server. Turned on, the boss wakes it (issue #886).",
+      "tests": [
+        "lib::agent::devbox_wakes::devbox_not_woken_when_wake_off"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAIT-886-4",
+      "area": "agents",
+      "claim": "The boss never wakes a member whose hello told no Dev Box, though waking is on for it: its steps wait for it as they did, and the Dev Box server never runs (issue #886).",
+      "tests": [
+        "lib::agent::devbox_wakes::member_without_devbox_never_woken"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAIT-886-5",
+      "area": "plans",
+      "claim": "The card of a step that waits for a member whose Dev Box the boss wakes follows the waker: \"waking belton-devbox's Dev Box `beltoalb` (checking it…)\", then \"(starting…)\", then \"belton-devbox's Dev Box `beltoalb` is running\"; when the start fails, \"couldn't wake belton-devbox2's Dev Box `failing-box`: \" and why, in the Dev Box service's words. Each card still says where the step goes if its member stays away (issue #886).",
+      "tests": [
+        "lib::plan::devbox_waits::step_card_says_waking_devbox"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAIT-886-6",
+      "area": "agents",
+      "claim": "A plan step whose member dropped waits for it in its reconnect grace while the boss wakes the member's Dev Box, and the grace starts once the Dev Box runs, not when the member dropped: the step fails a whole grace after the Dev Box runs, however long its start took. Its card says the Dev Box is starting and that the wait starts once it runs, then that it runs and how long the step waits. If the start fails, the card says why and the grace runs as it does without a wake, from the drop: the step fails once that grace is over, at once if it was over by the failure, not a grace after the failure. Members that are the same Dev Box (as agents of one machine are, whatever case each names it in) and drop together share one wake: the Dev Box is started once, and the steps of each say it starts, then runs, never that it can't be started again so soon, each grace starting once it runs. A member that comes back before its wake ends has its Dev Box read again the next time it is away, though the earlier wake then reports it runs; a failed start is kept when it comes back, so it isn't tried again within 15 minutes (issue #886).",
+      "tests": [
+        "lib::agent::devbox_wakes::reconnect_grace_starts_when_devbox_running",
+        "lib::agent::devbox_wakes::devbox_shared_by_members_woken_once_for_both",
+        "lib::agent::devbox_wakes::devbox_woken_again_after_its_member_came_back"
+      ]
+    }
+  ]
+}

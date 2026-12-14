@@ -2036,6 +2036,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         }
     }
 
@@ -2990,6 +2991,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let real = step_changed_files(&ended(evidence.clone())).unwrap();
         assert_eq!(

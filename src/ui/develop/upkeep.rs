@@ -1192,6 +1192,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let merged = "Pull request #12 was merged: https://github.com/acme/app/pull/12";
         let states = BTreeMap::from([

@@ -30,6 +30,7 @@ mod check_slots;
 pub mod check_tools;
 pub mod checks_mcp;
 pub mod design;
+pub mod devbox_wake;
 pub mod develop;
 pub mod device;
 pub mod docs;

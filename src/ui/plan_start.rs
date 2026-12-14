@@ -196,6 +196,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             patch,
             model,
             note,
+            built_on: _,
         } => {
             t.status = "done";
             t.target = step_target(t, peer);

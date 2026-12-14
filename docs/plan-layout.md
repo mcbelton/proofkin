@@ -73,7 +73,12 @@ draws what it gives, and nothing else. The node tests in
     ("Model step · @alice:app"). Optional.
   - `after`: the names of the steps it runs after.
   - `apply`: the step whose work it builds on, or a list of them for a fan-in (`apply=a,b`),
-    which has a solid arrow from each. Optional.
+    which has a solid arrow from each. Optional. A fan-in merges the others' work onto the
+    first step's, and shares earlier work only in the version its steps were built on. Each
+    done step keeps, with the run, the SHA-256 of each earlier patch it started from, so a
+    boss restart, an upgrade or a resume decides as before; a run saved before it was kept
+    merges that step's earlier work in full
+    ([more](../README.md#fan-in-steps)).
   - `pr`: true for a pull request step. Kind `pr` counts too.
   - `status`: where a running step is (`waiting`, `running`, `paused`, `done`, `failed`,
     `skipped`, `cancelled` or `resumed`). Optional. Its line starts `SIZE.statusIcon` (18 px)

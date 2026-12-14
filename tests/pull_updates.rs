@@ -1395,6 +1395,7 @@ impl StoppedPull<'_> {
                 patch,
                 model: None,
                 note: None,
+                built_on: None,
             },
         );
         let mut approval = Evidence::new(
@@ -1416,6 +1417,7 @@ impl StoppedPull<'_> {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             },
         );
         (text, plan, ctx)
@@ -1978,6 +1980,7 @@ impl StoppedPull<'_> {
                     }),
                     handoff: None,
                 },
+                built_on: None,
             },
         );
         let moves = ctx.moves.clone();
@@ -2905,6 +2908,7 @@ impl StoppedPull<'_> {
                     model: _,
                     evidence: _,
                     note,
+                    built_on: _,
                 } = ship
                 else {
                     panic!("expected a merge; got {ship:?}");
@@ -4544,6 +4548,7 @@ async fn run_case(gh: &Path, case: Case) {
                     patch,
                     model: None,
                     note: None,
+                    built_on: None,
                 },
             ),
             (

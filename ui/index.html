@@ -1190,6 +1190,10 @@
             <h4 class="merge-holds-h" id="plan-merge-holds-h" tabindex="-1">Held pull requests</h4>
             <ul class="merge-holds" id="plan-merge-holds" aria-labelledby="plan-merge-holds-h"></ul>
             <p class="form-error" id="plan-merge-holds-error" role="alert"></p>
+            <h4 class="merge-holds-h" id="lessons-pulls-h" tabindex="-1">Lessons pull requests</h4>
+            <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. Who merges it is set in its repository's Lessons, on the GitHub card.</p>
+            <ul class="merge-holds" id="lessons-pulls" aria-labelledby="lessons-pulls-h" aria-describedby="lessons-pulls-hint"></ul>
+            <p class="form-error" id="lessons-pulls-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-cancel-ci-h" data-setting="cancel-ci">
             <div class="card-head"><h3 id="setting-cancel-ci-h">Cancel CI on conflicts</h3></div>
@@ -1803,6 +1807,7 @@
           <p class="small">Running this plan approves the lead's request, with your changes: the lead is told what you ran.</p>
           <p class="form-error" id="plan-editor-develop-error" role="alert"></p>
         </div>
+        <p class="form-error" id="plan-editor-error" role="alert"></p>
         <button type="button" class="btn" id="plan-editor-schedule" data-icon="schedule">Schedule…</button>
         <button type="button" class="btn primary" id="plan-editor-run" data-icon="run">Run plan</button>
       </div>
@@ -3596,6 +3601,17 @@
         <p class="small merge-state" id="repo-lessons-on-why"></p>
         <p class="muted small" id="repo-lessons-on-hint">On: once one of its pull requests merges, your model reads what had to be fixed in it (its CI-fix and review rounds, and checks fixed between attempts, redacted) and keeps the lessons here. The repository gets them only by a pull request you merge. Off: its merged pull requests aren't gathered or sent to a model, and nothing is proposed. The lessons kept stay.</p>
         <p class="form-error" id="repo-lessons-error" role="alert"></p>
+      </div>
+      <div class="field merge-part">
+        <label for="repo-lessons-merge">Who merges its lessons pull requests</label>
+        <select id="repo-lessons-merge" aria-describedby="repo-lessons-merge-state repo-lessons-merge-hint repo-lessons-merge-error" disabled>
+          <option value="ask">The boss, once I approve</option>
+          <option value="auto">The boss, after an hour ready</option>
+          <option value="off">I do, on GitHub</option>
+        </select>
+        <p class="small merge-state" id="repo-lessons-merge-state" aria-live="polite"></p>
+        <p class="muted small" id="repo-lessons-merge-hint">The boss merges a lessons pull request only once its checks pass, it can merge, no review asks for changes and nothing holds it, and only if it changes nothing but lessons: anything else is left to you. Once I approve: the boss asks you on Settings › Merging. After an hour ready: it merges unless you close it first; a lesson whose evidence is a review by someone you don't trust still asks you.</p>
+        <p class="form-error" id="repo-lessons-merge-error" role="alert"></p>
       </div>
       <div class="repo-lessons-body" id="repo-lessons-list" role="region" aria-label="Lessons" tabindex="0"></div>
     </div>

@@ -54,7 +54,10 @@ proofkin agent devbox --clear --profile alice       # forgets it
 
 The three names go together. Each is 3 to 63 letters, digits, `-`, `_` or `.`, starting with a
 letter or a digit; anything else is refused and nothing changes. Waking a stopped Dev Box
-([#886](https://github.com/mcbelton/proofkin/issues/886)) needs to know which one a member is.
+([#886](https://github.com/mcbelton/proofkin/issues/886)) needs to know which one a member is:
+the boss's owner turns it on for each member with `proofkin peers devbox-wake NAME on`, and
+[the README](../README.md#waking-a-members-dev-box) says when the boss wakes it, how often, and
+what the step's card says.
 
 ## What a member tells its bosses
 

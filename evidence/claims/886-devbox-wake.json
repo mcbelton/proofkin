@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "DEVBOX-WAKE-886-1",
+      "area": "agents",
+      "claim": "On the boss, the owner turns waking a member's Microsoft Dev Box on or off for each member, by its name or endpoint ID, with `proofkin peers devbox-wake NAME on|off --profile P`, and `proofkin peers list` says when it is on. It is off by default: while it is off, the boss's Dev Box waker starts nothing for the member and refuses before it installs or starts the Dev Box server, saying how to turn it on, also for a member that shares its Dev Box with one whose waking is on; a member that told no Dev Box can have it on, but nothing is woken until it tells one. The waker reads the saved allowlist, so a change counts at once. The choice is kept when the member is allowed again, moves with a rotated key, and goes with the member's entry (issue #886).",
+      "tests": [
+        "lib::devbox_wake::devbox_wake_off_by_default"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAKE-886-2",
+      "area": "agents",
+      "claim": "The boss's Dev Box waker uses the owner's Azure sign-in on the boss's machine and the pinned Dev Box server (@microsoft/devbox-mcp 0.0.3-alpha.4 in Proofkin's own folder, run with node), which it installs with npm on first use and checks before each use. It reads the member's Dev Box with devbox_resource, operation=read and scope /projects/*/users/me/devboxes/*, which gives its powerState and the devCenterName (in additionalProperties) and locationInUri that devbox_action needs; when it isn't running, it starts it with devbox_action action=start and asks get_operation_status until the start succeeds, reporting starting, then running. A Dev Box that runs already is only read and reported running. It reports failed with the reason when the start fails (in the Dev Box service's words), when the Dev Box isn't among those of the sign-in (naming those it has), when there is no Azure sign-in, and when the boss lacks Node.js 18 or later, the last before anything runs. Tested against a fake Dev Box server that answers these calls, with no network or Azure sign-in (issue #886).",
+      "tests": [
+        "lib::devbox_wake::devbox_waker_starts_and_follows_until_running"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAKE-886-3",
+      "area": "agents",
+      "claim": "The waker starts a Dev Box at most once every 15 minutes, counted per Dev Box (its dev center, project and name, whatever their case), not per member: once it started one, a wake for that member or another that shares the Dev Box (as belton-devbox and belton-devbox2 share beltoalb) doesn't start it again, and fails saying when it was started and how long until it may be started again; another Dev Box isn't held by it. A start is taken in Proofkin's own folder (mcp/devbox-starts.json, under its lock) before the Dev Box is asked to start, so every profile and process of the machine counts it; 15 minutes after it, the Dev Box is started again (issue #886).",
+      "tests": [
+        "lib::devbox_wake::devbox_started_at_most_once_per_15_minutes"
+      ]
+    },
+    {
+      "id": "DEVBOX-WAKE-886-4",
+      "area": "security",
+      "claim": "The waker calls only devbox_resource read, devbox_action start and get_operation_status: whatever state a Dev Box is in (running, deallocated, hibernated or powered off), and when its start fails, it never stops, restarts or hibernates it, and it asks it to start only when it isn't running. Any other call (devbox_action stop, restart, repair, getRemoteConnection or with hibernate, devbox_resource create or delete, or any other tool, however its arguments are spelled) is refused before it reaches the server (issue #886).",
+      "tests": [
+        "lib::devbox_wake::devbox_waker_never_stops_or_hibernates"
+      ]
+    }
+  ]
+}

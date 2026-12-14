@@ -65,7 +65,7 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     syncAskTurns: noop, loadChats: noop, loadChatSettings: noop, catchUpPrivateChat: noop, loadSkills: async () => {},
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
-    loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,
+    loadMergeFreezeSetting: noop, loadLessonsPulls: noop, loadCancelCiSetting: noop,
     loadChecksSetting: noop, loadUpgradeSettings: noop,
     loadKeepAwake: noop, loadAgentLimits: noop, loadPeerReviews: noop, loadTools: noop, loadWorkers: noop, loadConnect: noop, loadFactory: noop,
     loadInvites: noop, toast: assert.fail,

@@ -838,6 +838,7 @@ impl RunRecord {
                 patch: _,
                 model: _,
                 note: _,
+                built_on: _,
             } = &s.state
             else {
                 return None;
@@ -1624,6 +1625,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         }
     }
 
@@ -2064,6 +2066,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         states.insert("ask".to_owned(), answer);
         states.insert("notes".to_owned(), done("written", None, false));

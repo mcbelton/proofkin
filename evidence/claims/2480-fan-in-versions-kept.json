@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-FAN-IN-VERSIONS-KEPT-2480",
+      "area": "plans",
+      "claim": "Each finished step's result keeps the SHA-256 of each earlier step's patch (or earlier run's, for base=) the work it started from was made on, in the step's state, the boss's saved progress and the saved run, so a fan-in after a boss restart or a resume shares, skips or merges earlier work exactly as before it: after a sign-off's rework, work built on the reworked step's earlier version is merged whole, never subtracted from the new version or taken as there already. A step sent before a restart that ends after it keeps what it was sent with, and a step a resume does again from its earlier work keeps what that work started from. A step saved without it, as in runs from before it was kept, reads back and is merged whole.",
+      "tests": [
+        "lib::plan::fan_in::a_fan_in_after_the_run_is_reloaded_keeps_a_sign_offs_rework",
+        "lib::plan::fan_in::a_step_ending_after_a_restart_or_done_again_by_a_resume_keeps_what_it_was_built_on",
+        "lib::plan::fan_in::a_step_saved_without_what_it_was_built_on_is_merged_whole",
+        "lib::plan::fan_in::what_each_step_was_built_on_round_trips_through_the_saved_record",
+        "lib::resume::a_step_sent_back_keeps_what_its_earlier_work_was_built_on",
+        "agents::a_fan_in_step_waits_for_each_step_it_applies_and_merges_their_work_in_order"
+      ]
+    }
+  ]
+}

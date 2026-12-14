@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{ApiError, AppState, Shared, bad_request, internal};
 use crate::llm::Access;
-use crate::mcp::{Fill, McpServer, McpTemplate};
+use crate::mcp::{ArgRule, Fill, McpServer, McpTemplate};
 use crate::mcp_preset::McpPreset;
 use crate::plugins::{Fetched, Inspection, Plugin, Source, display_source};
 use crate::shares::{DATA_SHARE, McpOffer, ShareStore, parse_task_limit};
@@ -503,6 +503,13 @@ pub(super) struct OfferBody {
     cluster_uri: Option<String>,
     #[serde(default)]
     version: Option<String>,
+    /// The built-in Microsoft Dev Box server, with its optional version (#886).
+    #[serde(default)]
+    devbox: bool,
+    /// Rules on its tools' arguments, besides those the server comes with: each as it shows
+    /// and as `proofkin mcp add` takes it (`--allow-arg TOOL:ARG=VALUE[,VALUE…]`, …).
+    #[serde(default)]
+    rules: Vec<String>,
     /// From a plugin's template (`server`: which one).
     #[serde(default)]
     plugin: Option<String>,
@@ -575,13 +582,30 @@ pub(super) async fn offer_mcp(
             "Change tools are only configurable for Work IQ",
         ));
     }
-    if !body.azure_data_explorer
-        && (nonblank(&body.cluster_uri).is_some() || nonblank(&body.version).is_some())
-    {
+    let built_in = [body.workiq, body.azure_data_explorer, body.devbox];
+    if built_in.into_iter().filter(|on| *on).count() > 1 {
         return Err(bad_request(
-            "A cluster URI and a version are only for the built-in Azure Data Explorer server",
+            "Pick one built-in server: Work IQ, Azure Data Explorer or Microsoft Dev Box",
         ));
     }
+    if !body.azure_data_explorer && nonblank(&body.cluster_uri).is_some() {
+        return Err(bad_request(
+            "A cluster URI is only for the built-in Azure Data Explorer server",
+        ));
+    }
+    if !body.azure_data_explorer && !body.devbox && nonblank(&body.version).is_some() {
+        return Err(bad_request(
+            "A version is only for the built-in Azure Data Explorer and Microsoft Dev Box servers",
+        ));
+    }
+    let arg_rules = body
+        .rules
+        .iter()
+        .map(|rule| rule.trim())
+        .filter(|rule| !rule.is_empty())
+        .map(str::parse::<ArgRule>)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(err400)?;
     let offer = McpOffer {
         share: body.share.clone(),
         name: body.name.trim().to_owned(),
@@ -592,7 +616,7 @@ pub(super) async fn offer_mcp(
         }),
         tools: clean(&body.tools),
         description: body.description.clone(),
-        arg_rules: Vec::new(),
+        arg_rules,
         replace: body.replace,
         peers: body.peers.clone(),
     };
@@ -620,7 +644,12 @@ pub(super) async fn offer_mcp(
         let mut server = McpServer::workiq(Vec::new());
         server.changes = body.changes;
         profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))
-    } else if body.azure_data_explorer {
+    } else if body.azure_data_explorer || body.devbox {
+        let what = if body.devbox {
+            "Microsoft Dev Box"
+        } else {
+            "Azure Data Explorer"
+        };
         if [
             &body.plugin,
             &body.config,
@@ -635,14 +664,29 @@ pub(super) async fn offer_mcp(
             || !body.headers.is_empty()
             || !values.is_empty()
         {
-            return Err(bad_request(
-                "The Azure Data Explorer server starts with its own command; do not supply a server or connection",
-            ));
+            return Err(bad_request(format!(
+                "The {what} server starts with its own command; do not supply a server or \
+                 connection"
+            )));
         }
-        let server =
+        let preset = if body.devbox {
+            McpPreset::devbox(nonblank(&body.version))
+        } else {
             McpPreset::azure_data_explorer(nonblank(&body.version), nonblank(&body.cluster_uri))
-                .and_then(|preset| preset.server(&offer.tools))
-                .map_err(err400)?;
+        }
+        .map_err(err400)?;
+        let server = preset.server(&offer.tools).map_err(err400)?;
+        // The offer must hold before the server is made ready, a Dev Box server's package
+        // installed with npm and checked (#886), and is saved once it is.
+        profile
+            .shares()
+            .and_then(|mut shares| shares.offer_mcp(&offer, |_| Ok(server.clone())))
+            .map_err(err400)?;
+        preset
+            .ready()
+            .await
+            .with_context(|| format!("MCP server '{}' wasn't added", offer.name))
+            .map_err(err400)?;
         profile.update_shares(|shares| shares.offer_mcp(&offer, |_| Ok(server)))
     } else if let Some(plugin) = nonblank(&body.plugin) {
         let store = profile.plugins();

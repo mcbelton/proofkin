@@ -1548,6 +1548,7 @@ mod tests {
                     patch: None,
                     model: None,
                     note: None,
+                    built_on: None,
                 },
             ),
             (
@@ -1901,6 +1902,7 @@ mod tests {
             patch: None,
             model: model.map(str::to_owned),
             note: None,
+            built_on: None,
         };
         let states = BTreeMap::from([
             (build.id.clone(), done("RAW-BUILD-OUTPUT", Some(model))),
@@ -1987,6 +1989,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let states = BTreeMap::from([
             ("build".to_owned(), done("RAW-BUILD-OUTPUT")),

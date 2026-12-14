@@ -963,7 +963,8 @@ function wiringCases() {
   assert.match(app, /msg\.type === "develop" && typeof onDevelopEvent === "function"\) onDevelopEvent\(msg\)/);
   assert.match(take("loadState"), /loadDevelop\(\)/);
   assert.match(take("loadState"), /loadDevelopAfter\(\)/, "Tasks shows the kept plans from the start");
-  assert.match(app, /if \(developState\.editing\) \{\s*developRunEdited\(\);\s*return;\s*\}/);
+  assert.match(app, /\$\("#plan-editor-run"\)\.addEventListener\("click", runPlanEditor\)/);
+  assert.match(take("runPlanEditor"), /if \(developState\.editing\) return developRunEdited\(\);/);
   assert.match(app, /guardDialog\(\$\(id\)\);\r?\n\s+initDevelop\(\);/, "after app.js's own editor close listener");
   for (const id of ["develop-error", "plan-editor-develop-error"]) {
     assert.match(index, new RegExp(`class="form-error" id="${id}" role="alert"`));

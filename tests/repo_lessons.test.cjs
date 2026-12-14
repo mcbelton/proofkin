@@ -1,6 +1,7 @@
 // Cases for a linked repository's development lessons in the web UI (ui/repo-skill.js, #1550),
 // run by tests/ui.rs. The GitHub card (ui/app/55-github.js) offers Lessons on each linked
-// repository, which opens them: the switch that turns them on or off, and the lessons waiting,
+// repository, which opens them: the switch that turns them on or off, who merges its lessons
+// pull requests (#2462), and the lessons waiting,
 // in the open lessons pull request and rejected, each with its evidence, as GET and PUT
 // /api/repos/{name}/lessons answer. The card and the dialog load from ui/index.html on the small
 // fake page of tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an API
@@ -107,7 +108,7 @@ const rejected = [
 ];
 const all = [...waiting, ...proposed, ...rejected];
 const listing = (more = {}) => ({
-  name: "app", repository: "acme/app", on: true, skills: true, pull_request: null, lessons: [], ...more,
+  name: "app", repository: "acme/app", on: true, merge: "ask", skills: true, pull_request: null, lessons: [], ...more,
 });
 
 (async () => {
@@ -248,6 +249,52 @@ const listing = (more = {}) => ({
     "The boss proposes them in one pull request once 5 wait, or once one has waited a week: the oldest was kept at 1000000.",
   );
 
+  // Who merges its lessons pull requests (#2462): labeled above, its hint below, as saved.
+  const merge = $("#repo-lessons-merge");
+  const mergeState = () => words($("#repo-lessons-merge-state"));
+  assert.equal(merge.localName, "select");
+  assert.equal(words(dialog.querySelector('label[for="repo-lessons-merge"]')), "Who merges its lessons pull requests");
+  assert.deepEqual(merge.querySelectorAll("option").map((o) => [o.value, words(o)]), [
+    ["ask", "The boss, once I approve"],
+    ["auto", "The boss, after an hour ready"],
+    ["off", "I do, on GitHub"],
+  ]);
+  for (const id of merge.getAttribute("aria-describedby").split(" ")) {
+    assert.ok(dialog.contains(document.getElementById(id)), `#${id} is in the dialog`);
+  }
+  assert.match($("#repo-lessons-merge-hint").className, /\bmuted\b.*\bsmall\b/);
+  assert.equal($("#repo-lessons-merge-error").getAttribute("role"), "alert");
+  assert.equal(merge.disabled, false);
+  assert.equal(merge.value, "ask");
+  // Auto: it sends it and says so meanwhile, disabled; then it shows what is saved.
+  release = deferred();
+  merge.value = "auto";
+  const changed = fire(merge, "change");
+  await tick();
+  assert.deepEqual(requests.splice(0), ['PUT /api/repos/app/lessons {"merge":"auto"}']);
+  assert.equal(mergeState(), "Saving…");
+  assert.equal(merge.disabled, true);
+  release({ body: listing({ merge: "auto", lessons: waiting }) });
+  await changed;
+  assert.equal(merge.value, "auto");
+  assert.equal(mergeState(), "");
+  assert.equal(merge.disabled, false);
+  // A refusal shows under it in the server's words, and it goes back to what is saved.
+  answer = () => ({ status: 400, body: { error: "unknown variant `never`" } });
+  merge.value = "off";
+  await fire(merge, "change");
+  assert.deepEqual(requests.splice(0), ['PUT /api/repos/app/lessons {"merge":"off"}']);
+  assert.equal(words($("#repo-lessons-merge-error")), "unknown variant `never`");
+  assert.equal(merge.value, "auto");
+  assert.equal(state(), "On", "the switch stays as it was");
+  // The open pull request says why it waits to merge.
+  answer = () => ({ body: listing({ merge: "ask", pull_request: { ...pull, asking: true, waiting: "waiting for your approval" }, lessons: proposed }) });
+  merge.value = "ask";
+  await fire(merge, "change");
+  requests.length = 0;
+  assert.equal(words($("#repo-lessons-merge-error")), "");
+  assert.match(note(groups()[0]), /Closing it without merging rejects them all\. Its merge: waiting for your approval\.$/);
+
   // Escape closes it, back to the button that opened it: drawn again meanwhile, found by its
   // repository.
   answer = () => ({ body: github });
@@ -329,7 +376,7 @@ const listing = (more = {}) => ({
   await switched;
   assert.deepEqual(toasts.splice(0), [{ text: "the web UI's session ended", kind: "error" }]);
 
-  console.log("ok: a linked repository's Lessons show its development lessons by state, each with its evidence as plain text and the open lessons pull request linked, and the switch turns them on or off, saying so meanwhile and showing a refusal in the server's words");
+  console.log("ok: a linked repository's Lessons show its development lessons by state, each with its evidence as plain text and the open lessons pull request linked, and the switch turns them on or off, and the merge setting sets who merges their pull requests, each saying so meanwhile and showing a refusal in the server's words");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

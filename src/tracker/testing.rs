@@ -914,6 +914,7 @@ pub(super) fn done(peer: &str, evidence: Option<Evidence>) -> StepState {
         patch: None,
         model: Some("claude-sonnet-5.5".into()),
         note: None,
+        built_on: None,
     }
 }
 

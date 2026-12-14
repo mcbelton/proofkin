@@ -1,0 +1,61 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-MERGE-EVIDENCE-ONLY",
+      "area": "development lessons",
+      "claim": "The lesson checks a lessons pull request's line passes again before merging read its trailing (evidence: ...) too: it may name only its lesson's own pull request and round pieces, each at most with the start of that round's commit, so a line that hides more text, another pull request or another commit there fails them.",
+      "tests": [
+        "lib::repo_lessons::merge::a_line_whose_evidence_names_more_than_its_lessons_evidence_fails_the_lesson_checks"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-NEGATION-CLAUSE",
+      "area": "development lessons",
+      "claim": "A negation excuses an unsafe instruction in a lesson only in its own clause: a comma, a dash, \"and\" or \"then\" ends it, so \"Don't wait, merge it yourself\" is refused. Invisible format characters (such as zero-width spaces) are dropped before the lesson checks read a lesson.",
+      "tests": [
+        "lib::repo_lessons::merge::the_lesson_checks_refuse_unsafe_instructions_but_not_their_negations"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-WRITER-CHANGES-REQUESTED",
+      "area": "development lessons",
+      "claim": "A lessons pull request counts as having a review that asks for changes when GitHub's review decision says so, or, where the repository requires no reviews and GitHub decides none, when the latest review of someone with write access asks for changes.",
+      "tests": [
+        "lib::github::pull_requests::a_writers_review_asking_for_changes_counts_where_github_decides_no_review"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-UNTRUSTED-ROUND-READ",
+      "area": "development lessons",
+      "claim": "A lesson the model proposed from rounds that include a review round written by someone untrusted counts as from an untrusted review, so under auto the boss asks before merging it, even when the lesson cites only another round.",
+      "tests": [
+        "lib::repo_lessons::a_lesson_citing_only_a_ci_round_counts_as_from_an_untrusted_review_the_model_read"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-HOLD-WHILE-FOLLOWING",
+      "area": "development lessons",
+      "claim": "An owner's hold, or a change of the repository's merge mode, made while the boss follows a lessons pull request stops that merge: the hold stays, and under the new mode the boss asks next time.",
+      "tests": [
+        "lib::repo_lessons::merge::a_hold_or_a_merge_setting_change_made_while_the_boss_follows_it_stops_the_merge"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-APPROVE-HEAD",
+      "area": "development lessons",
+      "claim": "An owner approves a lessons pull request's merge at the commit the boss asks about, which its card shows; an approval naming another commit is refused and approves nothing.",
+      "tests": [
+        "lib::repo_lessons::merge::with_ask_the_boss_asks_its_owner_to_approve_the_merge_and_with_off_it_leaves_it",
+        "ui::a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_the_command_line"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGE-SUBMODULE",
+      "area": "development lessons",
+      "claim": "A lessons pull request that adds or changes a submodule is left to its owner as changing files other than the development skill, even where the repository's git config hides submodule changes from diffs.",
+      "tests": [
+        "lib::repo_lessons::merge::a_lessons_pull_request_that_changes_another_file_is_left_to_its_owner_with_why"
+      ]
+    }
+  ]
+}
