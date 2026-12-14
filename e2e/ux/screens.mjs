@@ -656,6 +656,24 @@ export const SCREENS = [
       // human reviewer.
       await openSettings(page, "inbox");
       await expect(page.locator("#inbox-handlers .inbox-handler")).toHaveCount(2);
+      // Add a handler…, clicked as a person does, opens the dialog for a new handler, and its
+      // Cancel closes it having sent nothing (#2563).
+      const dialog = page.locator("#inbox-handler-dialog");
+      const changes = [];
+      const watch = (request) => {
+        if (request.method() !== "GET" && new URL(request.url()).pathname.startsWith("/api/inbox/actions")) changes.push(request.url());
+      };
+      page.on("request", watch);
+      await page.locator("#settings-inbox").getByRole("button", { name: "Add a handler…", exact: true }).click();
+      await expect(dialog).toBeVisible();
+      await expect(page.locator("#inbox-handler-h")).toHaveText("Add a handler");
+      await expect(page.locator("#inbox-handler-kind")).toHaveValue("");
+      await expect(page.locator("#inbox-handler-kind")).toBeFocused();
+      await expect(page.locator("#inbox-handler-save")).toBeEnabled();
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(dialog).toBeHidden();
+      page.off("request", watch);
+      expect(changes).toEqual([]);
       await page.locator('#inbox-handlers [data-handler="review"] [data-handler-change]').click();
       await expect(page.locator("#inbox-handler-dialog")).toBeVisible();
       await page.locator("#inbox-handler-action-approve-add").click();

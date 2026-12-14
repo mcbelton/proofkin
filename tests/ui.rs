@@ -34198,6 +34198,32 @@ fn inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throu
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2563: the Inbox's setup controls work on the whole page. ui/index.html loads with
+/// every script its head names, in that order, each as the agent serves it, and the page wires
+/// itself up once they have all run (DOMContentLoaded), so app.js finds inbox.js's initInbox and
+/// every other function and value of a later script it looks for (inbox.js, standin.js,
+/// settings.js, start.js…), and its first read runs each loader it guards. The Ignored fold stays
+/// open, or closed, when the Inbox is drawn again. Clicked as a browser clicks them, Settings ›
+/// Inbox's Add a handler… and a handler's Change… open the handler dialog, whose built-in picker,
+/// Follow, Until and skill search work and whose Save sends the handler once (POST, or PUT to
+/// change one) and closes it; Assigned work › Change… opens its dialog, whose Save sends PUT
+/// /api/inbox/assigned-work once; a repository's Inbox settings in Settings › GitHub opens its
+/// dialog, whose Add a channel adds a row and whose Save sends PUT /api/inbox/repos once; Cancel
+/// sends nothing; until inbox.js wires them the dialogs' Saves are disabled; no form leaves the
+/// page, and the page shows no error (tests/inbox-page.test.cjs, run in node).
+#[test]
+fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox-page.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #1893: Connect a repository's last stage shows the fit report of
 /// `GET /api/repos/{folder}/fit` for the folder the clone stage found: a row each for Host,
 /// Tracker, CI, Merge rules and Workers, in order, with its status in words (Works fully, Works

@@ -777,4 +777,7 @@ function init() {
   startSession();
 }
 
-init();
+// The page's scripts are deferred and run in ui/index.html's order, those after this one
+// (ui/inbox.js, ui/standin.js, ui/settings.js, ui/start.js…) once it has run. init waits until
+// they all have (DOMContentLoaded), so no guard above skips a later script's function (#2563).
+document.addEventListener("DOMContentLoaded", init, { once: true });
