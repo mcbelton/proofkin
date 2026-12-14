@@ -163,6 +163,7 @@ async function removePlaybook(name) {
     body: "It is no longer offered when you start a plan. Plans you started from it, and their runs, stay.",
     confirm: "Remove playbook",
     danger: true,
+    irreversible: true,
     focusFallback: () => $("#playbook-choices input:checked"),
   });
   if (!ok) return;
@@ -1049,7 +1050,8 @@ async function submitPlanDraft(e) {
   if (plan && !note && !answers.length && !(await confirmDialog({
     title: "Replace the plan in the editor?",
     body: "The model writes a new plan from what you said, in place of the one in the editor. To keep it and have it changed, say what should change instead.",
-    confirm: "Replace it",
+    confirm: "Replace the plan",
+    irreversible: true,
   }))) return;
   const { model, effort } = draftModelPicker.selected();
   const images = planDraftImages();

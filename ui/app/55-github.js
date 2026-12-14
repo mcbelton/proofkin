@@ -211,6 +211,7 @@ async function deleteBranch(r, b) {
     body: branchDeleteNote(taskBranchStates.get(branchKey(r, b.name)) ?? null, r.branch, r.slug),
     confirm: "Delete branch",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return false;
   try {
@@ -473,7 +474,7 @@ async function unlinkRepo(r) {
   const ok = await confirmDialog({
     title: `Stop sharing ${r.slug}?`,
     body: `Peers can no longer use the folder ${r.name}. The clone and its branches stay on this machine.`,
-    confirm: "Stop sharing",
+    confirm: "Stop sharing repository",
     danger: true,
   });
   if (!ok) return;

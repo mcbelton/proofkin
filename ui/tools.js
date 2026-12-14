@@ -533,7 +533,7 @@ async function removeServer(sh, s, path) {
   const ok = await confirmDialog({
     title: `Stop offering ${s.name} in ${sh.name}?`,
     body: `Peers' tasks in ${sh.name} can no longer use it.${s.plugin ? ` The plugin ${s.plugin.plugin} stays imported, so you can offer it again.` : " To offer it again, add it again."}`,
-    confirm: "Stop offering",
+    confirm: "Stop offering server",
     danger: true,
   });
   if (!ok) return;
@@ -1130,6 +1130,7 @@ async function removeSkill(name) {
     body: "Plans that name it can't run until it's back. If a built-in skill has the same name, that one applies again.",
     confirm: "Remove skill",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -1253,6 +1254,7 @@ async function removeAgent(name) {
     body: "Plans that name it can't run until it's back. A plugin's agent of the same name applies again.",
     confirm: "Remove agent",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {

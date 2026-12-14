@@ -817,8 +817,30 @@ test("The flow can be used with the keyboard and a screen reader: names, focus o
   assert.ok(statuses.every((radio) => radio.getAttribute("aria-invalid") === "true"));
   assert.equal(document.activeElement, statuses.find((radio) => radio.checked), "focus goes to the status picked");
 
-  // Escape leaves the flow, giving focus back to its place's row.
-  await leave("escape");
+  // Escape asks before it goes with the refused choice (guardDialog): Keep editing has the focus
+  // and goes back to the status picked; Discard leaves the flow, giving focus back to its place's
+  // row.
+  const confirm = $("#confirm-dialog");
+  const escape = async () => {
+    await fire(document.activeElement, "keydown", { key: "Escape" });
+    assert.ok(confirm.open, "it asks first");
+    assert.equal($("#confirm-h").textContent, "Discard your changes?");
+    assert.equal($("#confirm-ok").textContent, "Discard");
+    assert.equal(document.activeElement, $("#confirm-cancel"), "it opens on Keep editing");
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await escape();
+  assert.equal($("#confirm-cancel").textContent, "Keep editing");
+  confirm.close();
+  await settle();
+  assert.ok(flowDialog().open, "Keep editing keeps the flow");
+  assert.equal(document.activeElement, statuses.find((radio) => radio.checked), "Keep editing goes back to the status picked");
+  await escape();
+  confirm.returnValue = "ok";
+  confirm.close();
+  await settle();
+  assert.ok(!flowDialog().open, "the flow closed");
+  await S.standinSetup.closing;
   assert.equal(document.activeElement, setupOf("Design review"));
   assert.equal(words(rowOf("Design review").querySelector(".standin-setup-progress")),
     "Set-up at Practice, then go live (Subject saved, Sources saved, Skills and read-only tools saved, Rules saved, Try it saved).");

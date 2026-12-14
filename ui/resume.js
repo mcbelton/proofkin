@@ -258,6 +258,7 @@ async function resumeWaitingStep(task, button) {
     title: `Move step ${task.step}?`,
     body: "This stops the current run. In Resume, choose where the step runs next. Finished steps are reused.",
     confirm: "Stop and open Resume",
+    irreversible: true,
   })) return;
   button.disabled = true;
   button.textContent = "Stopping…";

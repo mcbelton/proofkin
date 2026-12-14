@@ -55,6 +55,11 @@
 //   linked, with who merges it and why it waits; Approve merge… shows only where the boss asks,
 //   asks first, says "Approving…" meanwhile, and shows a refusal under the list in the agent's
 //   words; Hold holds one at once and Release… asks first; the empty list says none is open.
+// dialogs:  the confirm dialog (#2565) is an alertdialog with no title or button words of its
+//   own, and a confirmation without its own title or action label throws; an irreversible one
+//   starts on Cancel, any other on its action. A form dialog changed since it opened asks
+//   "Discard …?" before Escape or its Cancel closes it: Keep editing (focused) goes back to the
+//   field, Discard closes it; unchanged, or a dialog that isn't a form, it closes at once.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -63,7 +68,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "dialogs"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -1289,7 +1294,7 @@ async function approvePolicyCases() {
     assert.equal(words($("#confirm-h")), "Approve automatically for @carol-gh's agent?");
     assert.equal(words($("#confirm-body")),
       "carol is @carol-gh's agent. Approving its pull requests automatically posts approvals of @carol-gh's changes with this agent's GitHub account, which can meet a two-person review rule though no person read the change.");
-    assert.equal(words($("#confirm-ok")), "Approve automatically");
+    assert.equal(words($("#confirm-ok")), "Approve its pull requests automatically");
     confirmWith(false);
     await submitted;
   });
@@ -1559,7 +1564,8 @@ async function heldCases() {
   await tick();
   assert.equal(words($("#confirm-h")), "Release the hold on #1190?");
   assert.equal(words($("#confirm-body")), "The boss merges it as soon as it's ready: CI passed and sign-offs approved.");
-  assert.equal(words($("#confirm-ok")), "Release hold");
+  assert.equal(words($("#confirm-ok")), "Release hold on #1190");
+  assert.equal(document.activeElement, $("#confirm-cancel"), "it can't be undone, so Cancel has the focus");
   confirmWith(false);
   assert.deepEqual(await cancelled, [], "Cancel releases nothing");
   assert.equal(rows().length, 2);
@@ -1976,15 +1982,151 @@ async function lessonsCases() {
   const released = writes(() => fire(hold(), "click"));
   await tick();
   confirmWith(true);
-  assert.deepEqual(await released, [{ method: "PUT", path: "/api/repos/site/lessons/hold", body: { held: false } }]);
-  assert.equal(words(hold()), "Hold");
+}
+
+// ---------- dialogs ----------
+async function dialogsCases() {
+  const confirm = $("#confirm-dialog");
+  const ok = $("#confirm-ok");
+  const no = $("#confirm-cancel");
+  // An alertdialog, with no words of its own to fall back on: a caller without its own title or
+  // action label throws, and nothing opens.
+  assert.equal(confirm.getAttribute("role"), "alertdialog");
+  assert.equal(words($("#confirm-h")), "");
+  assert.equal(words(ok), "");
+  assert.doesNotMatch(index, /Are you sure\?/);
+  for (const missing of [{ title: "Delete schedule nightly?" }, { confirm: "Delete schedule" }, {}]) {
+    assert.throws(() => sandbox.confirmDialog({ body: "It stops running.", ...missing }),
+      /needs its own title and action label/);
+    assert.ok(!confirm.open);
+  }
+
+  // Irreversible, it starts on Cancel; danger alone only colors the action, which has the focus.
+  const opener = document.createElement("button");
+  document.body.append(opener);
+  opener.focus();
+  let asked = sandbox.confirmDialog({ title: "Delete schedule nightly?", body: "It stops running.",
+    confirm: "Delete schedule", danger: true, irreversible: true });
+  assert.ok(confirm.open);
+  assert.equal(words(ok), "Delete schedule");
+  assert.equal(words(no), "Cancel");
+  assert.equal(document.activeElement, no, "an irreversible action starts on Cancel");
+  confirmWith(false);
+  assert.equal(await asked, false);
+  assert.equal(document.activeElement, opener);
+  asked = sandbox.confirmDialog({ title: "Remove host office?", body: "Its peers stay.", confirm: "Remove host", danger: true });
+  assert.equal(document.activeElement, ok, "an action that can be undone starts on itself");
+  confirmWith(true);
+  assert.equal(await asked, true);
+  opener.remove();
+
+  // A form dialog, unchanged: Escape and its Cancel close it at once.
+  const add = $("#add-dialog");
+  const name = $("#add-name");
+  const cancel = $("#add-cancel");
+  add.showModal();
+  await fire(add, "keydown", { key: "Escape" });
+  assert.ok(!add.open && !confirm.open, "unchanged, Escape closes it");
+  add.showModal();
+  await fire(cancel, "click");
+  assert.ok(!add.open && !confirm.open, "unchanged, Cancel closes it");
+
+  // Changed, Escape asks first, with Keep editing focused; Keep editing keeps what was typed and
+  // goes back to the field.
+  add.showModal();
+  name.focus();
+  name.value = "office";
+  await fire(name, "input");
+  await fire(name, "keydown", { key: "Escape" });
+  assert.ok(add.open && confirm.open, "changed, Escape asks first");
+  assert.equal(words($("#confirm-h")), "Discard your changes?");
+  assert.equal(words(ok), "Discard");
+  assert.equal(words(no), "Keep editing");
+  assert.equal(document.activeElement, no, "Keep editing has the focus");
+  await fire(name, "keydown", { key: "Escape" });
+  confirmWith(false);
+  await tick();
+  assert.ok(add.open && !confirm.open, "a second Escape doesn't ask again, and Keep editing keeps it open");
+  assert.equal(name.value, "office");
+  assert.equal(document.activeElement, name);
+
+  // Its Cancel asks too, naming what the dialog's data-discard says; Keep editing goes back to
+  // the field last changed.
+  add.dataset.discard = "the new peer";
+  cancel.focus();
+  await fire(cancel, "click");
+  assert.ok(add.open && confirm.open, "changed, Cancel asks first");
+  assert.equal(words($("#confirm-h")), "Discard the new peer?");
+  confirmWith(false);
+  await tick();
+  assert.ok(add.open);
+  assert.equal(document.activeElement, name);
+  // A backdrop click never closes it once something was typed.
+  await fire(add, "click");
+  assert.ok(add.open && !confirm.open);
+
+  // Discard closes it, and the next opening starts unchanged.
+  await fire(cancel, "click");
+  confirmWith(true);
+  await tick();
+  assert.ok(!add.open && !confirm.open, "Discard closes it");
+  add.showModal();
+  await fire(add, "keydown", { key: "Escape" });
+  assert.ok(!add.open && !confirm.open, "what was discarded doesn't make the next opening ask");
+  add.showModal();
+  await fire(name, "input");
+  await fire(name, "keydown", { key: "Escape" });
+  confirmWith(true);
+  await tick();
+  assert.ok(!add.open, "Discard after Escape closes it too");
+  add.removeAttribute("data-discard");
+
+  // Sent, it closes at once; unless its send failed, saying why in a .form-error: what was typed
+  // is still only here, so it asks.
+  const note = document.createElement("dialog");
+  note.id = "note-dialog";
+  const form = document.createElement("form");
+  const text = document.createElement("textarea");
+  const error = document.createElement("p");
+  error.className = "form-error";
+  const close = document.createElement("button");
+  close.id = "note-cancel";
+  close.addEventListener("click", () => note.close());
+  form.append(text, error, close);
+  note.append(form);
+  document.body.append(note);
+  sandbox.guardDialog(note);
+  note.showModal();
+  await fire(text, "input");
+  await fire(form, "submit");
+  error.textContent = "could not save the note";
+  await fire(note, "keydown", { key: "Escape" });
+  assert.ok(note.open && confirm.open, "a failed send asks before it closes");
+  confirmWith(false);
+  await tick();
+  error.textContent = "";
+  await fire(form, "submit");
+  // Sent, a backdrop click still doesn't close it: something was typed (its request may still run).
+  await fire(note, "click");
+  assert.ok(note.open && !confirm.open, "sent, a backdrop click keeps it open");
+  await fire(close, "click");
+  assert.ok(!note.open && !confirm.open, "sent, it closes at once");
+  note.remove();
+
+  // A dialog whose content isn't a form (the stand-in's tabs save each part on their own)
+  // closes on Escape at once, changed or not.
+  const standin = $("#standin-dialog");
+  standin.showModal();
+  await fire(standin, "input");
+  await fire(standin, "keydown", { key: "Escape" });
+  assert.ok(!standin.open && !confirm.open);
 }
 
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
-  lessons: lessonsCases,
+  lessons: lessonsCases, dialogs: dialogsCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

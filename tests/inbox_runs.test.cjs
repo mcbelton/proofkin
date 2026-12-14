@@ -414,7 +414,7 @@ const kept = (changed, n) => {
   await tick();
   assert.equal(words($("#confirm-h")), `Undo: Approve, pull request ${APP}#12?`);
   assert.equal(words($("#confirm-body")), "It withdraws the approval: it dismisses the review on GitHub, or resets your vote and deletes its comment on Azure Repos. It is undone once, and never made again.");
-  assert.equal(words($("#confirm-ok")), "Undo it");
+  assert.equal(words($("#confirm-ok")), "Undo change");
   confirmWith(false);
   await undoing;
   assert.deepEqual(requests, []);
@@ -478,7 +478,7 @@ const kept = (changed, n) => {
   const stopping = fire(control("f-5e6f7a8b-stop"), "click");
   await tick();
   assert.equal(words($("#confirm-h")), `Stop following pull request ${APP}#12?`);
-  assert.equal(words($("#confirm-ok")), "Stop following");
+  assert.equal(words($("#confirm-ok")), "Stop following request");
   confirmWith(true);
   await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/follows/5e6f7a8b/stop"]);

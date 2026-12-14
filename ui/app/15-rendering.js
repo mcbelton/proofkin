@@ -418,8 +418,9 @@ async function requestPeerUpgrade(peer, now = false) {
   if (now && !(await confirmDialog({
     title: `Upgrade ${peerShown(peer.name)} now?`,
     body: `It stops the tasks it runs for peers now, installs Proofkin v${peer.upgrade_to} and restarts, as proofkin --upgrade does on its machine. The plans that sent those tasks see them stopped. Its own work still ends first.`,
-    confirm: "Upgrade now",
+    confirm: `Upgrade ${peerShown(peer.name)} now`,
     danger: true,
+    irreversible: true,
   }))) return;
   peerUpgradePending.add(peer.id);
   peerUpgradeErrors.delete(peer.id);
@@ -538,7 +539,7 @@ async function setAvailability({ name, key, route, availability, render, refresh
   const now = choice === "now";
   if (now && !await confirmDialog({
     title: `Take ${name} offline now?`, body: offlineNowText(name, availability),
-    confirm: "Take offline now", danger: true,
+    confirm: `Take ${name} offline now`, danger: true, irreversible: true,
   })) return;
   availabilityErrors.delete(key);
   availabilityPending.add(key);

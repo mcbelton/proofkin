@@ -1215,6 +1215,7 @@ async function standinSaveTopic() {
       body: "It already has a topic of that name: saving replaces what that topic covers and picks.",
       confirm: "Replace topic",
       danger: true,
+      irreversible: true,
     });
     if (!ok) return;
   }
@@ -1239,6 +1240,7 @@ async function standinRemoveTopic(name) {
     body: "It no longer answers questions on it. Its knowledge, skills and tools stay in your profile.",
     confirm: "Remove topic",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   $("#standin-topic-list-error").textContent = "";
@@ -1537,6 +1539,7 @@ async function standinRemoveSource(topic, source) {
     body: `The topic ${topic} no longer answers from it, and its knowledge ${source.knowledge} is removed unless another topic answers from it.`,
     confirm: "Remove source",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   $("#standin-source-list-error").textContent = "";
@@ -2724,6 +2727,7 @@ async function standinLearnReject(draft, button) {
     body: `"${draft.question}" is deleted and nothing of it is kept, so a later run may draft it again.`,
     confirm: "Reject draft",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   standinClearErrors($("#standin-learn-section"));
@@ -4291,6 +4295,7 @@ async function standinDraftDiscard(entry, button) {
     body: "Nothing is sent. The message stays taken: the question still waits for you to answer it yourself or mark it done.",
     confirm: "Discard draft",
     danger: true,
+    irreversible: true,
   });
   if (!ok) {
     button.focus();

@@ -1564,7 +1564,7 @@ async function chatDelete(id) {
   if (c?.answering && !(await confirmDialog({
     title: `Delete “${title}”?`,
     body: "An answer is coming in this conversation: deleting it stops that question. Undo brings the conversation back for 10 minutes, without the answer that was coming. Its tasks stay under Tasks.",
-    confirm: "Delete conversation", danger: true, focusFallback: () => $("#chat-new"),
+    confirm: "Delete conversation", danger: true, irreversible: true, focusFallback: () => $("#chat-new"),
   }))) return;
   const wasOpen = chatOpenId() === id ? id : null;
   const deleted = await chatAct(id, "delete", "", null);
@@ -1847,7 +1847,7 @@ async function saveChatRetention(submit) {
   if (due && !(await confirmDialog({
     title: `Delete ${nOf(due, "chat conversation")} now?`,
     body: `A ${nOf(days, "day")} retention deletes the chat conversations archived or untouched for ${nOf(days, "day")}, unless they are pinned or an answer is coming in them: ${nOf(due, "conversation")} now, then each other one once it is. Undo in the list of conversations brings them back for 10 minutes; after that they are gone, with their images. Their tasks stay under Tasks.`,
-    confirm: "Save retention", danger: true, focusFallback: () => $("#chat-retention-save"),
+    confirm: "Save retention", danger: true, irreversible: true, focusFallback: () => $("#chat-retention-save"),
   }))) return;
   r.saving = true;
   r.error = "";

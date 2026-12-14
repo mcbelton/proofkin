@@ -558,7 +558,7 @@ function showPlanLessons(report, lessons) {
       if (!(await confirmDialog({
         title: "Delete this lesson?",
         body: `The drafter will no longer read it.${item.lesson.by_owner ? "" : " The original run report stays as it was."}`,
-        confirm: "Delete lesson", danger: true,
+        confirm: "Delete lesson", danger: true, irreversible: true,
       }))) return;
       error.textContent = "";
       remove.disabled = true;
@@ -768,7 +768,7 @@ function showOwnerDecisions(report, decisions) {
       if (!(await confirmDialog({
         title: `Delete the decision “${about}”?`,
         body: "The leads and the plan drafter no longer read it. Your other decisions stay as they are.",
-        confirm: "Delete decision", danger: true,
+        confirm: "Delete decision", danger: true, irreversible: true,
       }))) return;
       error.textContent = "";
       remove.disabled = true;
@@ -861,7 +861,8 @@ function topicDeleteText(topic, res) {
 async function deleteTopic(topic, res, button) {
   if (button.disabled) return;
   if (!(await confirmDialog({
-    title: `Delete topic ${topic}?`, body: topicDeleteText(topic, res), confirm: "Delete topic", danger: true,
+    title: `Delete topic ${topic}?`, body: topicDeleteText(topic, res), confirm: "Delete topic",
+    danger: true, irreversible: true,
   }))) return;
   const error = $("#run-delete-error");
   const dialog = $("#run-dialog");

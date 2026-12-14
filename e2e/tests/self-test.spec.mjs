@@ -2,7 +2,8 @@
 // and what it measured, and leaves the same page without the fault alone. It needs no agent.
 import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
-import { uxFailures } from "../ux/run.mjs";
+import { uxFailures, focusFailures } from "../ux/run.mjs";
+import { PHONE_WIDTH, classify, describeNotFailing, ruleOf } from "../ux/rules.mjs";
 import { machineReadings } from "../ux/readings.mjs";
 import { aboutLayout, sessionRow } from "../ux/develop.mjs";
 import { branchRow, tableHeaders } from "../ux/documents.mjs";
@@ -116,6 +117,127 @@ test.describe("accessibility", () => {
   test("catches a serious one too, not only a critical one: text too faint to read", async ({ page }) => {
     const failures = only(await found(page, `<p id="faint" style="color: #c8c8c8; background: #fff">Hard to read</p>`), "axe");
     expect(failures.some((f) => f.element === "#faint" && f.measurement.startsWith("color-contrast (serious)"))).toBe(true);
+  });
+
+  test("runs WCAG 2.2 AA's and best practice's rules too, as rule 1", async ({ page }) => {
+    const failures = only(await found(page, `<div id="jumps" tabindex="1">First in the tab order</div>
+      <button id="nameless" type="button"></button>`), "axe");
+    const jumps = failures.find((f) => f.element === "#jumps");
+    expect(jumps?.measurement).toMatch(/^tabindex \(serious\)/);
+    expect(jumps?.rule).toBe(1);
+    expect(failures.find((f) => f.element === "#nameless")?.rule).toBeUndefined();
+  });
+});
+
+test.describe("target size (rule 2)", () => {
+  /** Two 16 px icon buttons in a row, the second with `style` (CSS). */
+  const icons = (style) => `<div style="display: flex">
+    <button type="button" id="pin" aria-label="Pin" style="width: 16px; height: 16px; padding: 0"></button>
+    <button type="button" id="forget" aria-label="Forget" style="width: 16px; height: 16px; padding: 0; ${style}"></button></div>`;
+
+  test("catches two 16 px buttons 4 px apart, each reaching the other's circle", async ({ page }) => {
+    const failures = only(await found(page, icons("margin-left: 4px")), "target-size");
+    expect(failures.map((f) => f.element)).toEqual(['button#pin "Pin"', 'button#forget "Forget"']);
+    expect(failures[0].rule).toBe(2);
+    expect(failures[0].measurement).toBe('16 × 16 px, under 24 × 24 px, and its 24 px circle reaches the 24 px circle of button#forget "Forget" (20 px between their centers)');
+  });
+
+  test("catches a 16 px button against a bigger one", async ({ page }) => {
+    const failures = only(await found(page, `<div style="display: flex">
+      <button type="button" id="pin" aria-label="Pin" style="width: 16px; height: 16px; padding: 0"></button>
+      <button type="button" id="save" style="height: 32px; margin-left: 2px">Save</button></div>`), "target-size");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe('button#pin "Pin"');
+    expect(failures[0].measurement).toMatch(/^16 × 16 px, under 24 × 24 px, and its 24 px circle reaches button#save "Save"/);
+  });
+
+  test("leaves 16 px buttons spaced 16 px apart alone, and 24 px ones side by side", async ({ page }) => {
+    expect(only(await found(page, icons("margin-left: 16px")), "target-size")).toEqual([]);
+    expect(only(await found(page, `<div style="display: flex">
+      <button type="button" aria-label="Pin" style="width: 24px; height: 24px; padding: 0"></button>
+      <button type="button" aria-label="Forget" style="width: 24px; height: 24px; padding: 0"></button></div>`), "target-size")).toEqual([]);
+  });
+
+  test("counts a checkbox with the label it sits in, as a chip", async ({ page }) => {
+    const chip = (name) => `<label style="display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 8px; border: 1px solid">
+      <input type="checkbox" style="width: 16px; height: 16px; margin: 0"> ${name}</label>`;
+    expect(only(await found(page, `<div style="display: flex">${chip("Pinned")}${chip("Forgotten")}</div>`), "target-size")).toEqual([]);
+  });
+
+  test("leaves links in a sentence alone", async ({ page }) => {
+    expect(only(await found(page, `<p>Read <a href="#guide">the guide</a> first, or <a href="#faq">the FAQ</a>.</p>`), "target-size")).toEqual([]);
+  });
+});
+
+test.describe("focus not obscured (rule 3)", () => {
+  /** A pane 200 px tall that scrolls under its sticky footer (60 px), with `css` of its own, a
+   * field at its top and one under the footer. */
+  async function pane(page, css = "") {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; } input { display: block; box-sizing: border-box; height: 30px; }</style></head><body><main>
+      <div id="pane" style="height: 200px; overflow: auto; ${css}">
+        <input id="first" aria-label="First">
+        <div style="height: 120px"></div>
+        <input id="under" aria-label="Under the footer">
+        <div style="height: 300px"></div>
+        <div style="position: sticky; bottom: 0; height: 60px; background: #fff"><button type="button" id="save">Save</button></div>
+      </div></main></body></html>`);
+    return focusFailures(page, { root: "body" });
+  }
+
+  test("catches a field hidden whole under a sticky footer when it takes the focus", async ({ page }) => {
+    const failures = await pane(page);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ check: "focus-obscured", rule: 3, element: 'input#under "Under the footer"' });
+    expect(failures[0].measurement).toMatch(/^focused, it is hidden whole under div "Save" in #pane: its [\d.]+ × 30 px box at/);
+  });
+
+  test("leaves it alone when the pane's scroll padding keeps it above the footer, and puts focus and scroll back", async ({ page }) => {
+    expect(await pane(page, "scroll-padding-bottom: 64px")).toEqual([]);
+    expect(await page.evaluate(() => [document.querySelector("#pane").scrollTop, document.activeElement === document.body])).toEqual([0, true]);
+  });
+});
+
+test.describe("rules: what fails, what is known and what only reports", () => {
+  const where = { screen: "Tasks", width: 390, theme: "light" };
+  const finding = (f = {}) => ({
+    screen: "Tasks", width: 390, theme: "light", check: "target-size", rule: 2,
+    element: 'button#pin "Pin"', measurement: "16 × 16 px", ...f,
+  });
+  const pin = { name: "Pin is 16 px", rule: 2, screen: "Tasks", check: "target-size", element: "button#pin" };
+
+  test("a finding of a check from before #2565 is rule 15's at 390 px, and no rule's wider", () => {
+    expect(ruleOf({ check: "overflow" }, PHONE_WIDTH)).toBe(15);
+    expect(ruleOf({ check: "overflow" }, 1024)).toBeNull();
+    expect(ruleOf({ check: "target-size", rule: 2 }, PHONE_WIDTH)).toBe(2);
+  });
+
+  test("a known finding doesn't fail, and is printed by rule and screen with its name", () => {
+    const sorted = classify([finding(), finding({ element: 'button#forget "Forget"' })], where, { known: [pin] });
+    expect(sorted.failing.map((f) => f.element)).toEqual(['button#forget "Forget"']);
+    expect(describeNotFailing(sorted, "Tasks at 390 px, light")).toBe(
+      'known finding, rule 2, Tasks at 390 px, light: Pin is 16 px. target-size: button#pin "Pin": 16 × 16 px',
+    );
+  });
+
+  test("the same finding on another screen, width or rule still fails", () => {
+    for (const f of [finding({ screen: "Inbox" }), finding({ rule: 3 }), finding({ width: 1024 })]) {
+      const sorted = classify([f], { screen: f.screen, width: f.width, theme: f.theme }, { known: [{ ...pin, widths: [PHONE_WIDTH] }] });
+      expect(sorted.failing).toEqual([f]);
+    }
+  });
+
+  test("a report-only rule's finding never fails, and is printed by its rule", () => {
+    const rules = { 2: { title: "Targets", mode: "gate" }, 5: { title: "A report-only rule", mode: "report" } };
+    const sorted = classify([finding({ rule: 5, check: "rule-5" })], where, { rules, known: [] });
+    expect(sorted.failing).toEqual([]);
+    expect(describeNotFailing(sorted, "Tasks at 390 px, light")).toBe('report only, rule 5, Tasks at 390 px, light: rule-5: button#pin "Pin": 16 × 16 px');
+  });
+
+  test("names a known finding no longer seen, so its entry can go", () => {
+    const sorted = classify([], where, { known: [pin] });
+    expect(sorted.failing).toEqual([]);
+    expect(describeNotFailing(sorted, "Tasks at 390 px, light")).toMatch(/^known finding not seen, rule 2, Tasks at 390 px, light: Pin is 16 px\./);
   });
 });
 

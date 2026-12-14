@@ -4,9 +4,10 @@
 // and nothing in it, the Reviewers list included, runs sideways.
 //
 // The test agent's squads are only the built-in #any (seed.mjs), and the check's screens share
-// the agent, so the long squad the Reviewers list shows comes from a route of the check's own,
-// on the page's /api/state: the page only, the agent unchanged. Its members are builder-one and
-// builder-two (connected coding peers, peers.json) and made-up offline names.
+// it, so these screens open on a test agent of their own whose squads file has the long squad
+// (fixtures.mjs, squadsAgent): the page's state and its live updates both list it, and no other
+// screen sees it. Its members are builder-one and builder-two (connected coding peers,
+// peers.json) and made-up names no peer has, offline.
 //
 // ideaLayout is the screens' own assertion, run in the page (page.evaluate) like checks.mjs, and
 // self-contained (Playwright sends its source to the page).
@@ -48,20 +49,17 @@ export const LONG_IDEA = {
 export const MISSING_CHECK = "lint-and-format-every-package";
 
 /**
- * Opens New from an idea from Tasks (`openTasks`) with the long squad in its Reviewers list,
- * fills its fields with long text, and picks #any to review (the agent has no #devboxes to
- * check). With `preview`, goes on to the preview of the stages; else, Reviewers and checks
- * open, names a lint check the folder lacks, so its warning shows.
+ * Opens New from an idea from Tasks (`openTasks`) with the long squad in its Reviewers list (on
+ * the agent that has it), fills its fields with long text, and picks #any to review. With
+ * `preview`, goes on to the preview of the stages; else, Reviewers and checks open, names a lint
+ * check the folder lacks, so its warning shows.
  */
 export async function openIdeaFilled(page, { openTasks, preview = false }) {
-  await page.route((url) => url.pathname === "/api/state", async (route) => {
-    const response = await route.fetch();
-    const json = await response.json();
-    json.squads = [...(json.squads ?? []), LONG_SQUAD];
-    await route.fulfill({ response, json });
-  });
-  await page.evaluate(() => loadState());
-  await page.waitForFunction((name) => state.squads?.some((q) => q.name === name), LONG_SQUAD.name);
+  // The squad as the agent tells it, its two builders connected, before the dialog lists it.
+  const connected = LONG_SQUAD.members.filter((m) => m.online).length;
+  await page.waitForFunction(({ name, connected }) =>
+    state.squads?.find((q) => q.name === name)?.members.filter((m) => m.online).length === connected,
+  { name: LONG_SQUAD.name, connected });
   await openTasks(page);
   await page.getByRole("button", { name: "New from an idea" }).click();
   const dialog = page.getByRole("dialog", { name: "New from an idea" });

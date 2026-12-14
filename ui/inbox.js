@@ -783,7 +783,7 @@ async function inboxStopFollow(f, view = "panel") {
   const ok = await confirmDialog({
     title: `Stop following ${f.what}?`,
     body: "It looks no more, and the request stays as it is. Its handler still runs on the request's next triage, which may follow it again.",
-    confirm: "Stop following",
+    confirm: "Stop following request",
     danger: true,
     focusFallback: () => document.querySelector(`${root} [data-inbox-focus="${key}-stop"]`) ?? $(view === "panel" ? "#inbox-h" : "#inbox-actions-h"),
   });
@@ -1256,8 +1256,9 @@ async function inboxUndo(run, p, n) {
   const ok = await confirmDialog({
     title: `Undo: ${what?.name ?? p.action}, ${p.target}?`,
     body: `${what?.undo || "It undoes the change."} It is undone once, and never made again.`,
-    confirm: "Undo it",
+    confirm: "Undo change",
     danger: true,
+    irreversible: true,
     focusFallback: () => document.querySelector(`#inbox-panel [data-inbox-focus="${key}-undo"]`) ?? $("#inbox-h"),
   });
   if (!ok) return;
@@ -2442,7 +2443,7 @@ async function inboxAssignedStop(f) {
   const ok = await confirmDialog({
     title: `Stop following ${f.what} through?`,
     body: "It looks no more, and reports nothing more on the issue or work item. Its plan runs on.",
-    confirm: "Stop following",
+    confirm: "Stop follow-through",
     danger: true,
     focusFallback: () => document.querySelector(`#inbox-assigned [data-assigned-focus="${f.id}-stop"]`) ?? $("#inbox-assigned-h"),
   });

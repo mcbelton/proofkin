@@ -225,6 +225,7 @@ async function changeMergeFreezeSetting() {
       title: "Release all merges?",
       body: `The boss merges each pull request as soon as it's ready: CI passed and sign-offs approved.${now} Pull requests held one by one stay held.`,
       confirm: "Release all merges",
+      irreversible: true,
       focusFallback: () => $("#plan-merge-freeze"),
     }))) return;
     if (savingMergeFreeze || !state.mergeFreeze) return;
@@ -376,7 +377,8 @@ async function releaseMergeHold(t, { inline = false } = {}) {
   if (!(await confirmDialog({
     title: `Release the hold on ${mergeHoldName(t)}?`,
     body: `The boss merges it as soon as it's ready: CI passed and sign-offs approved.${all}`,
-    confirm: "Release hold",
+    confirm: `Release hold on ${mergeHoldName(t)}`,
+    irreversible: true,
     focusFallback: () => button() ?? (inline ? $("#plan-merge-holds-h") : holdButton()),
   }))) return;
   if (mergeReleases.has(key)) return;
@@ -514,6 +516,7 @@ function approveLessonsMerge(p) {
       title: `Approve the merge of lessons pull request ${name}?`,
       body: `The boss merges it at commit ${head.slice(0, 12)} if it is still ready there: its checks passed, nothing holds it and it changes only lessons. A lesson line that fails the lesson checks is removed first.`,
       confirm: "Approve merge",
+      irreversible: true,
       focusFallback,
     }),
     request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/approve`, { method: "POST", body: JSON.stringify({ head }) }],
@@ -530,7 +533,8 @@ function holdLessonsPull(p, held) {
     ask: held ? null : (focusFallback) => confirmDialog({
       title: `Release lessons pull request ${name}?`,
       body: `The boss merges it once it's ready, as its repository's merge setting says: ${lessonsMergeSaid(p.merge)}.`,
-      confirm: "Release",
+      confirm: `Release pull request #${p.pull_request.number}`,
+      irreversible: true,
       focusFallback,
     }),
     request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/hold`, { method: "PUT", body: JSON.stringify({ held }) }],
@@ -577,8 +581,9 @@ async function mergeAnyway(t) {
   if (!(await confirmDialog({
     title: `Merge ${name} anyway?`,
     body: `Main is failing (#${issue}): the boss holds the other pull requests until it passes. Released, ${name} merges as soon as it's ready, before main is fixed, and may make main harder to fix. Only this pull request goes on.`,
-    confirm: "Merge anyway",
+    confirm: `Merge ${name} anyway`,
     danger: true,
+    irreversible: true,
     focusFallback: () => button(),
   }))) return;
   if (mergeAnyways.going.has(key)) return;
@@ -1186,7 +1191,7 @@ function peerReviewsConfirmation(people, commentOnly) {
   return {
     title: one ? `Approve automatically for @${people[0].login}'s agent?` : "Approve automatically for other people's agents?",
     body: `${whose}. ${effect}`,
-    confirm: "Approve automatically",
+    confirm: `Approve ${one ? "its" : "their"} pull requests automatically`,
     focusFallback: () => $("#peer-reviews-save"),
   };
 }
@@ -1316,9 +1321,9 @@ async function stopPeerReviews(offer) {
   const yes = await confirmDialog({
     title: `Stop reviewing ${offer.repo}?`,
     body: `${offer.requesters.join(", ")} can no longer ask this agent to review ${offer.repo}'s pull requests. Reviews it already posted stay on GitHub.`,
-    confirm: "Stop reviewing",
+    confirm: "Stop reviewing pull requests",
     danger: true,
-    focusFallback: $("#peer-reviews-repo"),
+    focusFallback: () => $("#peer-reviews-repo"),
   });
   if (!yes) return;
   savingPeerReviews = true;
@@ -1343,9 +1348,10 @@ async function stopPeerApproving(offer) {
   const yes = await confirmDialog({
     title: `Stop approving ${offer.repo}?`,
     body: `This agent goes on reviewing ${offer.repo}'s pull requests for ${offer.requesters.join(", ")}, but no longer approves them for ${approving.join(", ")}. Approval requests waiting for you are declined now. Approvals it already posted stay on GitHub.`,
-    confirm: "Stop approving",
+    confirm: "Stop approving pull requests",
     danger: true,
-    focusFallback: $("#peer-reviews-repo"),
+    irreversible: true,
+    focusFallback: () => $("#peer-reviews-repo"),
   });
   if (!yes) return;
   savingPeerReviews = true;

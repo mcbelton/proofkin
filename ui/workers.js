@@ -170,6 +170,7 @@ async function deleteWorker(w) {
     body: `${running}It leaves your allowlist and squads, and its profile goes: its key, its allowlist, the folders it shares and its audit log. Its data folder stays (${w.data_folder}).${release}`,
     confirm: "Delete worker",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {

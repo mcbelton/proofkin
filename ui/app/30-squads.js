@@ -458,6 +458,7 @@ async function removeTeamPlan() {
     body: "Peers can no longer hand this folder team steps. The folder, its checks and its other settings stay.",
     confirm: "Remove team plan",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   await sendTeamPlan($("#team-remove"), "Removing…", (url) => api(url, { method: "DELETE" }),

@@ -82,6 +82,7 @@ async function newConnectToken() {
     body: "The current token stops working: clients that use it need the new one.",
     confirm: "Make a new token",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   connectState.info = await api("/api/connect", { method: "POST" });
@@ -96,7 +97,7 @@ async function toggleConnect() {
     const ok = await confirmDialog({
       title: "Stop other agents connecting?",
       body: "Agents that use the token can no longer hand work to your peers. Work they already started keeps running.",
-      confirm: "Turn off",
+      confirm: "Stop connections",
       danger: true,
     });
     if (!ok) return;

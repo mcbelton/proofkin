@@ -140,6 +140,7 @@ function renderSchedules(schedules) {
               body: "It stops running. Its past runs stay under Evidence runs.",
               confirm: "Delete schedule",
               danger: true,
+              irreversible: true,
             });
             if (ok) act(button, path, { method: "DELETE" }, `Deleted '${s.name}'`);
           },

@@ -21,8 +21,9 @@ const SIZES = [
   { width: 1920, height: 1080 },
 ];
 
-/** Runs `walk` with a list for what the UX check finds on the way, then fails on any: the list
- * goes to the report as screens.spec.mjs's does, also when the walk stops early. */
+/** Runs `walk` with a list for what the UX check finds on the way, then fails on what fails: the
+ * list goes to the report as screens.spec.mjs's does, with the known and report-only findings
+ * (rules.mjs), also when the walk stops early. */
 async function heldToTheCheck(testInfo, walk) {
   const found = [];
   let walked = false;
@@ -32,9 +33,11 @@ async function heldToTheCheck(testInfo, walk) {
   } finally {
     if (walked || found.length) {
       await testInfo.attach("ux-failures", { body: JSON.stringify(found, null, 2), contentType: "application/json" });
+      await testInfo.attach("ux-known", { body: JSON.stringify(found.known ?? [], null, 2), contentType: "application/json" });
+      await testInfo.attach("ux-reported", { body: JSON.stringify(found.reported ?? [], null, 2), contentType: "application/json" });
     }
   }
-  expect(found, `${found.length} UX failure(s)\n${describeFailures(found)}`).toEqual([]);
+  expect([...found], `${found.length} UX failure(s)\n${describeFailures(found)}`).toEqual([]);
 }
 
 test.describe("Set up answering here", () => {

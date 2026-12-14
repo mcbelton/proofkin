@@ -1,7 +1,9 @@
 // The screens and dialogs the UX check opens on the test agent, each with the element its
 // checks run on (`root`), how a person gets there, and any assertions of its own (`measure`,
 // run in the page on its root). A screen may name its own window `sizes` (else the check's), and
-// with `axe: "all"` fails on every issue axe finds, not only the serious ones. `plans` are the test agent's plan ids (seed.mjs): the running
+// with `axe: "all"` fails on every issue axe finds, not only the serious ones. With
+// `agent: "squads"`, it opens on a test agent of its own whose squads file has New from an idea's
+// long squad (fixtures.mjs). `plans` are the test agent's plan ids (seed.mjs): the running
 // plan and the one-row plan; `conversations` its chat conversations' ids: the Ask an agent one,
 // the private one and the archived one; `runs` the ids of the earlier runs whose ledgers it has
 // (seed.mjs, runLedgers): the flagged one, the older one and the broken one.
@@ -896,11 +898,12 @@ export const SCREENS = [
   },
   {
     // Filled with long text, Reviewers and checks open, at a laptop's window and a phone's
-    // (e2e/ux/idea.mjs): its title and actions stay in view as its body scrolls, nothing runs
-    // sideways, and axe finds nothing at all.
+    // (e2e/ux/idea.mjs), on the agent with the long squad: its title and actions stay in view as
+    // its body scrolls, nothing runs sideways, and axe finds nothing at all.
     name: "New from an idea: the idea, filled",
     root: "#idea-new-dialog",
     sizes: IDEA_SIZES,
+    agent: "squads",
     axe: "all",
     measure: ideaLayout,
     open: (page, { plans }) => openIdeaFilled(page, { openTasks: (p) => openTasks(p, plans) }),
@@ -909,6 +912,7 @@ export const SCREENS = [
     name: "New from an idea: the preview",
     root: "#idea-new-dialog",
     sizes: IDEA_SIZES,
+    agent: "squads",
     axe: "all",
     measure: ideaLayout,
     open: (page, { plans }) => openIdeaFilled(page, { openTasks: (p) => openTasks(p, plans), preview: true }),

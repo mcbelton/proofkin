@@ -155,8 +155,9 @@ async function heldCases() {
   assert.equal(asked[0].title, "Merge #12 anyway?");
   assert.match(asked[0].body, /^Main is failing \(#7\): the boss holds the other pull requests until it passes\./);
   assert.match(asked[0].body, /Only this pull request goes on\.$/);
-  assert.equal(asked[0].confirm, "Merge anyway");
+  assert.equal(asked[0].confirm, "Merge #12 anyway");
   assert.equal(asked[0].danger, true);
+  assert.equal(asked[0].irreversible, true);
   assert.equal(requests.length, 0);
 
   // Confirmed, it releases that pull request, saying "Releasing…" meanwhile, then that it was.
