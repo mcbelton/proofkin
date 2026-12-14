@@ -1100,6 +1100,7 @@ pub(crate) async fn run_plan_reporting(
             branch_holder(&pr_routes, pull, step, states),
             pr_branch(plan, pull, step, states),
             true,
+            true,
             &carries,
             |peer| {
                 let refusal = if let Some(pull) = pull {

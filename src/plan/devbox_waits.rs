@@ -158,7 +158,7 @@ fn waiting_with(error: anyhow::Error, card: &str) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -167,7 +167,7 @@ mod tests {
     use crate::agent::devbox_testing::{FakeDevboxes, dev_box, member};
     use crate::agent::{Agent, AgentConfig, Network, PeerLoad};
     use crate::device::Management;
-    use crate::llm::Access;
+    use crate::llm::{Access, LlmTask, Provider};
     use crate::plan::{Plan, RunContext, SquadStore, StepState, run_plan_with};
     use crate::shares::ShareInfo;
 
@@ -421,6 +421,65 @@ mod tests {
         );
         assert_eq!(fake.starts_of("beltoalb"), 1);
         assert_eq!(fake.power("beltoalb"), "Running");
+    }
+
+    /// Issue #886: checking where squad work could go, as the Run task draft's image check
+    /// (`/api/images/takes`), the image check of plans and ideas, and a refused send's retry
+    /// without images do (`squad_choice_with`), wakes no Dev Box, though every member that could
+    /// take it is full; sending it (`squad_choice`) does.
+    #[tokio::test]
+    async fn checking_where_squad_work_could_go_wakes_no_devbox() {
+        let fake = FakeDevboxes::new(vec![dev_box("beltoalb", 2, None)]);
+        let mut squads = SquadStore::default();
+        let devs = ["belton-devbox", "w1"].map(String::from).to_vec();
+        squads.set("devs", devs).unwrap();
+        let (boss, ids) = boss(
+            &fake,
+            &[
+                ("belton-devbox", Management::Managed, Some("beltoalb"), true),
+                ("w1", Management::Managed, None, false),
+            ],
+        )
+        .await;
+        let app = ShareInfo {
+            name: "app".into(),
+            access: Access::WorkspaceWrite,
+            ..Default::default()
+        };
+        let busy = PeerLoad {
+            running: 1,
+            slots: 1,
+            ..PeerLoad::default()
+        };
+        let _w1 = boss.stand_in("w1", ids[1], vec![app], Some(busy));
+        let mut task = LlmTask::new(Provider::Copilot, "do it");
+        task.share = Some("app".into());
+        let none = HashSet::new();
+
+        for images in [false, true] {
+            let _ = crate::plan::squad_choice_with(&boss, &squads, "devs", &task, &none, images);
+        }
+        assert_eq!(boss.devbox_wake("belton-devbox"), None);
+        assert_eq!(fake.server_starts(), 0);
+
+        let sent = crate::plan::squad_choice(&boss, &squads, "devs", &task, &none).unwrap();
+        assert_eq!(sent.peer.name, "w1");
+        let why = sent.why.unwrap_or_default();
+        assert!(
+            why.contains("waking belton-devbox's Dev Box `beltoalb`"),
+            "{why}"
+        );
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while boss
+                .devbox_wake("belton-devbox")
+                .is_some_and(|w| w.waking())
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fake.starts_of("beltoalb"), 1);
     }
 
     /// Issue #886: the card of a step that waits for its member while the boss wakes the

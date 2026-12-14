@@ -4,8 +4,11 @@
 // version does, on dev boxes it keeps in a file: devbox_resource with operation read lists them,
 // each with its powerState, additionalProperties.devCenterName and locationInUri; devbox_action
 // acts on one, named by its scope (/projects/{project}/users/me/devboxes/{name}), devCenterName
-// and locationInUri, and answers with the operationId of what it started; get_operation_status
-// says how that operation goes. Other calls are answered with what they asked.
+// and locationInUri, and answers with the operation status of what it started, whose name is the
+// operation's ID (it has no operationId); get_operation_status, which needs devCenterName,
+// locationInUri, projectName and operationId (without one, the call is invalid: JSON-RPC error
+// -32602), says how that operation goes. As that version does, it answers a tool's failure as
+// text, "Failed an error: …", not marked isError. Other calls are answered with what they asked.
 //
 // fake_npm.cjs installs it as that package's dist/devbox-mcp-server.mjs, beside its package.json.
 // Installed, it loads a dependency at startup as the real package does, so an install that lost
@@ -56,7 +59,12 @@ const TOOLS = [
     action: text("What to do", ["listAll", "delayAll", "skipAll"]),
     scope: SCOPE,
   }, ["action"]),
-  tool("get_operation_status", "The status of a dev box operation.", { operationId: text("The operation") }, ["operationId"]),
+  tool("get_operation_status", "The status of a dev box operation.", {
+    devCenterName: text("The dev center"),
+    locationInUri: text("Where the dev center is"),
+    projectName: text("The project"),
+    operationId: text("The operation"),
+  }, ["devCenterName", "locationInUri", "projectName", "operationId"]),
   tool("devbox_entra_id_check", "Checks the signed-in Microsoft Entra ID account."),
   tool("devbox_think", "Thinks through the next step.", { thought: text("The thought") }, ["thought"]),
   tool("search_doc", "Searches the Microsoft Dev Box documentation.", { query: text("What to search for") }, ["query"]),
@@ -101,7 +109,16 @@ function locked(fn) {
   }
 }
 const answer = (value) => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
-const failure = (message) => ({ content: [{ type: "text", text: `Error: ${message}` }], isError: true });
+// The server catches a tool's failure and answers it as text, not marked isError.
+const failure = (message) => ({ content: [{ type: "text", text: `Failed an error: ${message}` }] });
+// The arguments a tool's schema requires, missing or not strings, are refused before the tool
+// runs, as its MCP SDK refuses them.
+const invalid = (tool, args, names) => {
+  const missing = names.filter((name) => typeof args[name] !== "string");
+  return missing.length > 0
+    ? { rpcError: { code: -32602, message: `Invalid arguments for tool ${tool}: ${missing.join(", ")} required` } }
+    : undefined;
+};
 const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const DEVBOXES = /^\/projects\/([^/]+)\/users\/([^/]+)\/devboxes\/([^/]+)$/;
 const TENANT = "00000000-0000-0000-0000-000000000000";
@@ -170,16 +187,30 @@ function act(state, { action, scope, devCenterName, locationInUri, hibernate }) 
     box.actionState = "Started";
   }
   state.operations = { ...(state.operations ?? {}), [id]: operation };
+  // The 202 answer of the Dev Center's devboxes/{name}:start, an OperationStatus: its name is
+  // the operation's ID.
   return answer({
-    operationId: id,
-    operationLocation: `https://${TENANT}-${devCenterName}.${locationInUri}.devcenter.azure.com/projects/${box.projectName}/operationstatuses/${id}?api-version=2024-02-01`,
+    id: `/projects/${box.projectName}/operationstatuses/${id}`,
+    name: id,
     status: "Running",
+    resourceId: `/projects/${box.projectName}/users/${TENANT}/devboxes/${box.name}`,
+    startTime: "2026-01-05T09:00:00.000Z",
+    endTime: null,
+    percentComplete: 0,
+    properties: {},
+    error: null,
   });
 }
 
-function status(state, { operationId }) {
+function status(state, args) {
+  const required = ["devCenterName", "locationInUri", "projectName", "operationId"];
+  const refused = invalid("get_operation_status", args, required);
+  if (refused) return refused;
+  const { projectName, operationId } = args;
   const operation = state.operations?.[operationId];
-  if (!operation) return failure(`Operation ${operationId} not found`);
+  if (!operation || !same(operation.project, projectName)) {
+    return failure(`Operation ${operationId} not found in project ${projectName}`);
+  }
   const box = (state.devBoxes ?? []).find((b) => b.name === operation.box && b.projectName === operation.project);
   const shown = {
     id: `/projects/${operation.project}/operationstatuses/${operationId}`,

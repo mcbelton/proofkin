@@ -16,7 +16,12 @@
 //!   boxes of the sign-in, each with its `powerState`, and the `devCenterName` (in its
 //!   `additionalProperties`) and `locationInUri` that a start needs;
 //! - `devbox_action` with `action=start`, only when the Dev Box isn't running;
-//! - `get_operation_status`, which it asks until the start succeeds or fails.
+//! - `get_operation_status`, with the start's operation (the `name` of the operation status the
+//!   start answers with) and the Dev Box's `devCenterName`, `locationInUri` and `projectName`,
+//!   which it asks until the start succeeds or fails.
+//!
+//! The server answers a tool's failure as text that begins `Failed an error:`, not marked an
+//! error, and the waker takes it for one.
 //!
 //! So it never stops, restarts or hibernates a Dev Box. It starts one at most once every 15
 //! minutes ([`START_EVERY`]), counted per Dev Box, not per member, as members can share one:
@@ -57,6 +62,8 @@ const MAX_TOLD: usize = 400;
 const MAX_OBJECTS: usize = 10_000;
 /// The most dev boxes named when the one asked for isn't among them.
 const MAX_NAMED: usize = 5;
+/// How the Dev Box server begins the text of a tool's failure, which it doesn't mark an error.
+const FAILED: &str = "Failed an error:";
 
 /// A state of a wake, as the waker reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,17 +240,22 @@ impl Waker {
                 told(&said)
             ));
         };
-        self.follow(&mut session, &operation).await
+        self.follow(&mut session, &found, &operation).await
     }
 
-    /// Asks how the start `operation` goes, every [`Self::poll`], until it ends or
+    /// Asks how the start `operation` of `found` goes, every [`Self::poll`], until it ends or
     /// [`Self::limit`] passes.
-    async fn follow(&self, session: &mut Session, operation: &str) -> Result<WakeState, String> {
+    async fn follow(
+        &self,
+        session: &mut Session,
+        found: &Found,
+        operation: &str,
+    ) -> Result<WakeState, String> {
         let started = Instant::now();
         loop {
             tokio::time::sleep(self.poll).await;
             let said = session
-                .call("get_operation_status", json!({ "operationId": operation }))
+                .call("get_operation_status", found.status(operation))
                 .await
                 .map_err(|why| format!("couldn't follow its start: {why}"))?;
             match Progress::of(&said) {
@@ -324,13 +336,18 @@ impl Session {
     }
 
     /// Calls `tool` with `args`, once [`refusal`] lets it: what it answered, or why it didn't.
+    /// The server answers a tool's failure as text, `Failed an error: …`, without marking it an
+    /// error: that counts as one too.
     async fn call(&mut self, tool: &str, args: Value) -> Result<String, String> {
         if let Some(why) = refusal(&self.server, tool, &args) {
             return Err(why);
         }
         match self.client.call(tool, args, CALL_WAIT).await {
             Ok(answer) if answer.is_error => Err(told(&answer.text)),
-            Ok(answer) => Ok(answer.text),
+            Ok(answer) => match answer.text.trim_start().strip_prefix(FAILED) {
+                Some(why) => Err(told(why)),
+                None => Ok(answer.text),
+            },
             Err(e) => Err(e.message),
         }
     }
@@ -432,6 +449,17 @@ impl Found {
             "locationInUri": location,
         }))
     }
+
+    /// The arguments of `get_operation_status` that ask how its operation `operation` goes: the
+    /// server needs its dev center, where it is and its project too.
+    fn status(&self, operation: &str) -> Value {
+        json!({
+            "devCenterName": self.dev_center,
+            "locationInUri": self.location,
+            "projectName": self.project,
+            "operationId": operation,
+        })
+    }
 }
 
 impl fmt::Display for Found {
@@ -484,15 +512,37 @@ impl Progress {
     }
 }
 
-/// The operation a start's answer `said` names, to follow it: its `operationId`.
+/// The operation a start's answer `said` names, to follow it: its `operationId`, or, as the
+/// server answers with the start's operation status, that status's `name`, else the last part of
+/// its `id`, else of the answer's `operationLocation`.
 fn operation_of(said: &str) -> Option<String> {
+    fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+        field(object, key)?.as_str()
+    }
     let answer = json_in(said)?;
-    objects(&answer)
+    let objects = objects(&answer);
+    let anywhere = |key: &str| objects.iter().find_map(|object| text(object, key));
+    let last_part = |path: &str| {
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        path.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .map(str::to_owned)
+    };
+    let status = objects
         .iter()
-        .find_map(|object| field(object, "operationId")?.as_str())
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control))
+        .find(|object| field(object, "status").is_some());
+    anywhere("operationId")
         .map(str::to_owned)
+        .or_else(|| {
+            status
+                .and_then(|object| text(object, "name"))
+                .map(str::to_owned)
+        })
+        .or_else(|| status.and_then(|object| last_part(text(object, "id")?)))
+        .or_else(|| last_part(anywhere("operationLocation")?))
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control))
 }
 
 /// The JSON a tool's answer holds: all of it, or the first JSON value in it, from its first `[`
@@ -815,6 +865,39 @@ mod tests {
         WakeState::Failed(why.to_owned())
     }
 
+    /// The waker follows a start by the operation its answer names (#886): the operation status
+    /// @microsoft/devbox-mcp 0.0.3-alpha.4 answers a start with names it by its `name`, else the
+    /// last part of its `id`, else of an `operationLocation`; an `operationId` comes first. An
+    /// answer that names none, as a failure's text, gives none.
+    #[test]
+    fn devbox_start_answer_names_operation_to_follow() {
+        let uuid = "6f1c4a8e-2b3d-4e5f-9a0b-1c2d3e4f5a6b";
+        let status = json!({
+            "id": format!("/projects/proofkin/operationstatuses/{uuid}"),
+            "name": uuid,
+            "status": "Running",
+            "resourceId": "/projects/proofkin/users/me/devboxes/beltoalb",
+            "properties": {},
+            "error": null,
+        });
+        let followed = |answer: &Value| operation_of(&answer.to_string());
+        assert_eq!(followed(&status).as_deref(), Some(uuid));
+        let mut by_id = status.clone();
+        by_id.as_object_mut().unwrap().remove("name");
+        assert_eq!(followed(&by_id).as_deref(), Some(uuid));
+        let location = json!({
+            "operationLocation": format!(
+                "https://contoso-dc.westus3.devcenter.azure.com/projects/proofkin/operationstatuses/{uuid}?api-version=2024-02-01"
+            ),
+        });
+        assert_eq!(followed(&location).as_deref(), Some(uuid));
+        let mut with_id = status;
+        with_id["operationId"] = "op-1".into();
+        assert_eq!(followed(&with_id).as_deref(), Some("op-1"));
+        assert_eq!(operation_of("Failed an error: Forbidden"), None);
+        assert_eq!(followed(&json!({ "status": "Running" })), None);
+    }
+
     /// The owner turns waking a member's Dev Box on or off on the boss, per member (#886). It
     /// is off by default, and while it is off the waker starts nothing for the member: it
     /// refuses before it installs or starts the Dev Box server, also for a member that shares a
@@ -974,7 +1057,12 @@ mod tests {
         let operation = operations.keys().next().unwrap();
         let status = (
             "get_operation_status".to_owned(),
-            json!({ "operationId": operation }),
+            json!({
+                "devCenterName": "contoso-dc",
+                "locationInUri": "westus3",
+                "projectName": "proofkin",
+                "operationId": operation,
+            }),
         );
         // The fake's start runs for two answers, then succeeds.
         assert_eq!(calls[2..], [status.clone(), status.clone(), status]);
@@ -1019,9 +1107,9 @@ mod tests {
         assert_eq!(
             woke(&waker, &devbox("beltoalb")).await,
             [failed(
-                "couldn't read your dev boxes with your Azure sign-in on this machine: Error: No \
-                 Azure account is signed in on this machine: sign in with Azure CLI (az login), \
-                 VS Code, Azure PowerShell or Windows"
+                "couldn't read your dev boxes with your Azure sign-in on this machine: No Azure \
+                 account is signed in on this machine: sign in with Azure CLI (az login), VS \
+                 Code, Azure PowerShell or Windows"
             )]
         );
         assert_eq!(fake.calls()[calls + 1..], [read]);
