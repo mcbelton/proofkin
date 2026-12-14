@@ -226,6 +226,7 @@ pub(super) fn plan_notes(plan: &Plan) -> Vec<super::Problem> {
             code: Some("review-changes-nothing"),
             error: false,
             info: true,
+            details: Vec::new(),
             message: format!(
                 "{} is told to change nothing, so a check of verify={} that fails on the work \
                  it reviews can't pass here: the work goes back to the steps that made it, with \

@@ -301,6 +301,9 @@ pub(super) struct NewBody {
     test: Option<String>,
     #[serde(default)]
     lint: Option<String>,
+    /// The knowledge topics the owner picked for the stages that write and build.
+    #[serde(default)]
+    knowledge: Vec<String>,
     /// The first stage's plan as the owner edited it in the preview (`POST
     /// /api/ideas/preview`): checked like any other plan, and run on the stage's first attempt.
     #[serde(default)]
@@ -377,6 +380,7 @@ pub(super) async fn create(
         reviewers: Some(reviewers),
         test: body.test,
         lint: body.lint,
+        knowledge: body.knowledge,
         first_plan: body.plan,
     };
     // Checked before anything is made.

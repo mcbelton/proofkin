@@ -7428,6 +7428,108 @@ async fn a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_b
     boss.agent.shutdown().await;
 }
 
+/// Issue #2577: with `wait: overlapping` in the plan conventions of folder data (acme/data),
+/// plan B, which changes src/x.rs, runs. The plan check of an urgent plan that changes it too
+/// says the conventions add the wait when the plan starts, without a `wait:` line, and offers
+/// **Run without waiting** beside **Run after it**. Urgent alone still waits: plan U's card
+/// shows its priority and its wait for plan B, with the files that make it. Plan W, with
+/// `wait: off`, starts at once while plan B runs, and the check of its text says it waits for
+/// nothing.
+#[tokio::test]
+async fn a_plan_with_wait_off_starts_beside_overlapping_work_the_conventions_would_wait_for() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let rig = PauseRig::new(&["edit src/x.rs"]).await;
+    let clone = rig.home.path().join("clone");
+    std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.join(".proofkin").join("plan-conventions.md"),
+        "---\nwait: overlapping\n---\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "data".into(),
+            slug: "acme/data".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let boss = rig.boss().await;
+    let b = boss.plan("edit @worker:data edit src/x.rs").await;
+    rig.until_started("edit src/x.rs", 1).await;
+
+    let urgent = "priority: urgent\nlater @worker:data update src/x.rs";
+    let problems = boss.check(urgent).await;
+    let overlaps = problems_coded(&problems, "plan_overlap");
+    assert_eq!(overlaps.len(), 1, "{problems:#?}");
+    let message = overlaps[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "(wait: overlapping): they add this wait when the plan starts, even without a wait: \
+             line, so deleting its wait: lines doesn't stop it. Run without waiting (wait: off)"
+        ),
+        "{message}"
+    );
+    let labels: Vec<&str> = overlaps[0]["fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Run after it", "Run without waiting"]);
+
+    boss.plan(urgent).await;
+    let steps = boss
+        .until("urgent plan U, at its start, waits for plan B", |steps| {
+            paused_of(steps, "later").is_some_and(|p| p["waits"][0]["wait"] == format!("plan {b}"))
+        })
+        .await;
+    let later = step_of(&steps, "later");
+    assert_eq!(later["plan_run"]["priority"], "urgent", "{later:#?}");
+    assert_eq!(later["paused"]["waits"][0]["files"], json!(["src/x.rs"]));
+
+    let off = "priority: urgent\nwait: off\nfix @worker:data fix src/x.rs";
+    boss.plan(off).await;
+    rig.until_started("fix src/x.rs", 1).await;
+    let steps = boss
+        .until("plan W is done", |steps| status_of(steps, "fix") == "done")
+        .await;
+    assert!(step_of(&steps, "fix")["paused"].is_null(), "{steps:#?}");
+    assert_eq!(rig.started("edit src/x.rs"), 1);
+    assert_eq!(
+        rig.started("update src/x.rs"),
+        0,
+        "plan U started beside plan B"
+    );
+
+    let problems = boss.check(off).await;
+    let said = problems_coded(&problems, "plan_overlap");
+    let of_b = said
+        .iter()
+        .find(|p| {
+            p["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("plan {b} ("))
+        })
+        .unwrap_or_else(|| panic!("{problems:#?}"));
+    assert!(
+        of_b["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("but this plan waits for nothing (wait: off): both run, and their pull requests may conflict"),
+        "{of_b:#?}"
+    );
+    assert_eq!(of_b["fixes"][0]["label"], "Run after it", "{of_b:#?}");
+    assert_eq!(of_b["fixes"].as_array().unwrap().len(), 1, "{of_b:#?}");
+    boss.agent.shutdown().await;
+}
+
 /// Issue #2346: with `wait: overlapping` in the plan conventions of folder data (acme/data),
 /// plan A, whose step says it changes src/x.rs and src/y.rs, waits at its start for plans B1
 /// and B2, whose steps say they change one each. Its card shows each wait with what made it:
@@ -8162,7 +8264,9 @@ fn the_step_card_names_the_unmet_merge_rules_and_the_merge_method() {
 /// plan waits for its owner and why) with Start without waiting; the running plans and open
 /// pull requests that change the same files are listed with Run after it, which adds the
 /// wait, "Adding…" while it does; the plan check's Run after it fix adds the `wait:` line
-/// once (tests/plan_waits.test.cjs, run in node).
+/// once, and its Run without waiting fix replaces the `wait:` lines with `wait: off`; an urgent
+/// plan that waits for overlapping work says so in its first line, with Start without waiting
+/// (#2577) (tests/plan_waits.test.cjs, run in node).
 #[test]
 fn the_plan_card_shows_its_waits_and_overlaps_with_run_after_it() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_waits.test.cjs");
@@ -35610,7 +35714,9 @@ fn an_ideas_impossible_choice_is_flagged_before_start() {
 /// repository is asked for). The first stage's plan is edited there and checked like any other
 /// plan; Start stops on its errors, sends it as edited, and Back keeps the edit while the
 /// choices give the same plan. Both steps keep the header, the section cards in a body that
-/// alone scrolls, and the footer (#2551) (tests/idea_preview.test.cjs, run in node).
+/// alone scrolls, and the footer (#2551). Knowledge is empty until the owner picks topics,
+/// and Microsoft 365 content a member may not have offers Run without that content before the
+/// folded grant commands (#2562) (tests/idea_preview.test.cjs, run in node).
 #[test]
 fn an_ideas_stages_and_plans_are_previewed_before_anything_runs() {
     let cases =

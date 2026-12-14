@@ -44,7 +44,7 @@ models: docs claude-sonnet-5.5 high, design max
 | `squad: name` | Steps in the folder run on this squad (`#name` also works). A step pinned to a peer whose peer stays away moves to it, when the plan's other steps in the folder use no squad ([Steps that need their machine](#steps-that-need-their-machine)) | `#name:folder` as who runs the step |
 | `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)) | A `checks:` line |
 | `verify: a, b` | The checks each model step in the folder runs | `verify=a,b` on each model step |
-| `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one; for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
+| `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
 | `pr_labels: a, b` | The labels each pull request step in the folder adds to the pull request it opens, after its own `labels=`, so that the workflows those labels start run before the merge ([Labels for pull requests](#labels-for-pull-requests)) | None: the model is told them, and the boss gives them to each pull request step when it sends it |
@@ -306,6 +306,13 @@ line above, an overlap in CHANGELOG.md makes a plan wait again, so name CHANGELO
 it should stay shared. `shared: []` names none, so every overlap waits. A pattern can't
 contain a space.
 
+Drafts change only the shared docs the repository has. The drafter reads which of them, a
+pattern without a wildcard, no file on the repository's branch matches, such as a
+CHANGELOG.md the default list names in a repository that keeps none, and is told no step
+changes or creates it. A draft whose step changes one anyway goes back to the model with an
+error such as *CHANGELOG.md isn't in acme/app: this step would create it*, unless the owner's
+goal or note names the file.
+
 A file a step names by its name alone, such as `70-live.js`, counts as the path the plan
 names that ends with it, such as `ui/app/70-live.js`: an overlap names it once.
 
@@ -346,6 +353,23 @@ of the two starts first goes first, and the other waits for it when it starts, a
 conventions of proofkin (mcbelton/proofkin) say (wait: overlapping)*.
 
 Any other overlap, with a plan that has started or with an open pull request, adds its wait.
+
+### A plan that waits for nothing
+
+Issue [#2577](https://github.com/mcbelton/proofkin/issues/2577). The conventions add the
+overlap waits when the plan starts, so deleting a drafted plan's `wait:` lines doesn't stop
+them, and neither does its [priority](../README.md#plan-priority): an urgent plan waits for
+overlapping work too. A plan with the line `wait: off` waits for nothing: drafting adds no
+`wait:` line to it, and the check at its start makes it wait for nothing, so it runs beside
+the overlapping work, and their pull requests may conflict. `wait: off` can't go with
+another `wait:` line, and the line is kept with the plan, so it holds after a restart or a
+resume. **Run without waiting** on the plan check's overlap warning, beside **Run after it**,
+replaces the plan's `wait:` lines with it. For a plan with `wait: off`, the warning says it
+waits for nothing, and **Run after it** replaces that line with the wait. A plan that already
+waits for overlapping work starts at once with **Start without waiting** on its card; an
+urgent plan's card says, in the line under its title, what it waits for and why, with that
+button. The conventions' own `wait: off` is different: it turns the overlap waits off for
+every plan of the repository.
 
 ## Labels for pull requests
 
@@ -392,7 +416,7 @@ editor), and in the console's `/plan`.
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
 | A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), nor does its agent set a model (`agent=`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |
-| With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning, which names the files that make the plan wait and the shared docs apart | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N** |
+| With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning, which names the files that make the plan wait and the shared docs apart, then says that the conventions add this wait when the plan starts, even without a `wait:` line, so deleting its `wait:` lines doesn't stop it | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N**; and **Run without waiting**, which replaces the plan's `wait:` lines with `wait: off` ([A plan that waits for nothing](#a-plan-that-waits-for-nothing)) |
 
 An overlap that makes no plan wait, only in the shared docs or with a plan that hasn't
 started, shows as a note with no fix

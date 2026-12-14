@@ -613,6 +613,7 @@ mod tests {
             code: None,
             error,
             info,
+            details: Vec::new(),
             message: message.to_owned(),
             fixes: Vec::new(),
         };
@@ -716,6 +717,7 @@ mod tests {
             code: None,
             error: false,
             info: false,
+            details: Vec::new(),
             message: "nothing checks the release".to_owned(),
             fixes: Vec::new(),
         };
@@ -873,6 +875,7 @@ mod tests {
                 code: None,
                 error: false,
                 info: false,
+                details: Vec::new(),
                 message: format!("nothing checks part {i} of the release once it is approved"),
                 fixes: Vec::new(),
             })

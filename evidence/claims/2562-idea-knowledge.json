@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-KNOWLEDGE-PICKED",
+      "area": "from an idea",
+      "claim": "A flow from an idea gives its spec, design and implementation steps only the knowledge topics the owner picks (#2562): its stage playbooks take no context=all, Knowledge in New from an idea is empty by default, even for a topic named like the folder, the owner's picks are sent with the preview and Start, and a flow refuses context all.",
+      "tests": [
+        "lib::idea::a_flows_plans_take_only_the_knowledge_the_owner_picks",
+        "ui::an_ideas_stages_and_plans_are_previewed_before_anything_runs"
+      ]
+    },
+    {
+      "id": "IDEA-PLANS-PUNCTUATED",
+      "area": "from an idea",
+      "claim": "A flow's plans built from the idea's text have no doubled periods where the idea's sentences meet the playbook's (#2562).",
+      "tests": [
+        "lib::idea::a_flows_plans_have_no_doubled_periods"
+      ]
+    },
+    {
+      "id": "PLAN-CHECK-M365-GROUPED",
+      "area": "plans",
+      "claim": "The plan check says Microsoft 365 content a member may not receive once for each cause, naming its members, with the members and the grant command each would take as details (#2562). It offers Run without that content, which takes the marked topics off the steps; a grant is the owner's decision, and a member on a personal machine is never offered one. New from an idea's preview shows Run without that content first, before the folded members and commands, and running without it unpicks those topics and previews again.",
+      "tests": [
+        "lib::plan::checking::microsoft_365_content_errors_come_once_per_cause_and_never_offer_a_personal_machine_a_grant",
+        "ui::an_ideas_stages_and_plans_are_previewed_before_anything_runs"
+      ]
+    }
+  ]
+}

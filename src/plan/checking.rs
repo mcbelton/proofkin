@@ -35,6 +35,10 @@ pub struct Problem {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub info: bool,
     pub message: String,
+    /// What it rests on, member by member, such as their IDs and the commands that would
+    /// change it: the web UI folds them under the message.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
     /// Changes to the plan that resolve it, which the web UI offers as buttons.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixes: Vec<Fix>,
@@ -667,6 +671,142 @@ fn may_run_on(
     all
 }
 
+/// `names` in words: "alice", "alice and bob", "alice, bob and carol", or the first three and
+/// how many more.
+fn names_in_words(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] if names.len() <= 3 => format!("{} and {last}", rest.join(", ")),
+        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+    }
+}
+
+/// The plan check's errors for Microsoft 365 content that members may not receive, from the
+/// refusals `refused` (step, member, its ID, why): one per cause, naming its steps and members,
+/// with each member's ID and grant command folded in its details (#2562). Running without that
+/// content comes first: removing the marked topics from the `context=` of those steps and the
+/// steps before them, as its fix does. A grant is the owner's decision, and a member on a
+/// personal machine gets none: Microsoft 365 content stays on managed machines.
+fn m365_problems(
+    plan: &Plan,
+    kb: &KnowledgeBase,
+    refused: &[(String, String, EndpointId, super::M365Refusal)],
+) -> Vec<Problem> {
+    type Cause = (Vec<String>, Option<super::M365Cause>);
+    type Refused = (String, String, EndpointId, super::M365Refusal);
+    let mut causes: Vec<(Cause, Vec<&Refused>)> = Vec::new();
+    for entry in refused {
+        let refusal = &entry.3;
+        let cause = (
+            refusal.needed.clone(),
+            refusal.grant.as_ref().map(|_| refusal.cause.clone()),
+        );
+        match causes.iter_mut().find(|(c, _)| *c == cause) {
+            Some((_, entries)) => entries.push(entry),
+            None => causes.push((cause, vec![entry])),
+        }
+    }
+    let marked: Vec<String> = kb
+        .list()
+        .into_iter()
+        .filter(|t| t.workiq.is_some())
+        .map(|t| t.name)
+        .collect();
+    causes
+        .into_iter()
+        .map(|((needed, cause), entries)| {
+            let mut steps: Vec<&str> = Vec::new();
+            let mut members: Vec<(&str, &EndpointId, &super::M365Refusal)> = Vec::new();
+            for (step, name, id, refusal) in &entries {
+                if !steps.contains(&step.as_str()) {
+                    steps.push(step);
+                }
+                if !members.iter().any(|(n, ..)| n == name) {
+                    members.push((name, id, refusal));
+                }
+            }
+            let names: Vec<String> = members.iter().map(|(n, ..)| (*n).to_owned()).collect();
+            let several = names.len() > 1;
+            let subject = match steps.as_slice() {
+                [one] => format!("step '{one}' gets"),
+                _ => format!(
+                    "steps {} get",
+                    names_in_words(&steps.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>())
+                ),
+            };
+            let what = format!(
+                "{subject} Microsoft 365 content (labels: {}) that {} may not receive",
+                needed.join(", "),
+                names_in_words(&names)
+            );
+            let message = match &cause {
+                Some(cause) => format!(
+                    "{what}: {}. Run without that content, or, if you decide {} may have it, \
+                     grant it: the plan check lists the commands",
+                    cause.why(several),
+                    if several { "they" } else { &names[0] }
+                ),
+                None => format!(
+                    "{what}: {} a personal machine, and {}. Run without that content, or give \
+                     the work to a member on a managed machine",
+                    if several { "each is on" } else { "it is" },
+                    crate::work_guard::M365_STAYS
+                ),
+            };
+            let details = members
+                .iter()
+                .map(|(name, id, refusal)| match &refusal.grant {
+                    Some(command) => format!("{name}: {command}"),
+                    None => format!("{name} ({id}): a personal machine, no grant"),
+                })
+                .collect();
+            // The marked topics the steps and the steps before them take.
+            let mut edits: Vec<Edit> = Vec::new();
+            let mut takers: Vec<String> = Vec::new();
+            for step in &steps {
+                for id in std::iter::once((*step).to_owned()).chain(ancestors(plan, step)) {
+                    if !takers.contains(&id) {
+                        takers.push(id);
+                    }
+                }
+            }
+            for step in plan.steps.iter().filter(|s| takers.contains(&s.id)) {
+                let topics: Vec<&str> = step
+                    .context
+                    .iter()
+                    .filter(|t| *t == "all" || marked.contains(t))
+                    .map(String::as_str)
+                    .collect();
+                if !topics.is_empty() {
+                    edits.push(Edit::Remove {
+                        step: step.id.clone(),
+                        option: format!("context={}", topics.join(",")),
+                    });
+                }
+            }
+            let fixes = if edits.is_empty() {
+                Vec::new()
+            } else {
+                vec![Fix {
+                    label: "Run without that content".to_owned(),
+                    edits,
+                }]
+            };
+            Problem {
+                step: steps.first().map(|s| (*s).to_owned()),
+                claim: None,
+                code: Some("m365-content"),
+                error: true,
+                info: false,
+                details,
+                message,
+                fixes,
+            }
+        })
+        .collect()
+}
+
 /// Checks `plan` against what is known now (connected peers, their folders, checks
 /// and access, squads, knowledge and skills) so problems show before anything runs.
 pub fn preflight(
@@ -717,6 +857,7 @@ pub fn preflight(
             code: Some("todo-task"),
             error: true,
             info: false,
+            details: Vec::new(),
             message: format!("the task is still \"{TODO_TASK}\": say what the step should do"),
             fixes: Vec::new(),
         })
@@ -734,6 +875,7 @@ pub fn preflight(
                 code: Some("review-attempts"),
                 error: false,
                 info: true,
+                details: Vec::new(),
                 message: "it reviews the work with attempts=1: a whole-change review often \
                           passes its model's hour, and its run then goes on past it only once; \
                           give it `attempts=2` so its work goes on in another attempt"
@@ -747,6 +889,7 @@ pub fn preflight(
                 }],
             }),
     );
+    let mut m365_refused: Vec<(String, String, EndpointId, super::M365Refusal)> = Vec::new();
     let mut report = |step: Option<&Step>, error: bool, message: String| {
         problems.push(Problem {
             step: step.map(|s| s.id.clone()),
@@ -754,6 +897,7 @@ pub fn preflight(
             code: None,
             error,
             info: false,
+            details: Vec::new(),
             message,
             fixes: Vec::new(),
         })
@@ -1060,13 +1204,13 @@ pub fn preflight(
             };
             let mut warned = false;
             for (name, id) in receivers {
-                let why = if via_workiq {
-                    recipients.refusal_for_labels(step, &labels, &name, &id)
+                let refused = if via_workiq {
+                    recipients.m365_refusal_for_labels(step, &labels, &name, &id)
                 } else {
-                    recipients.refusal(step, &name, &id)
+                    recipients.m365_refusal(step, &name, &id)
                 };
-                if let Some(why) = why {
-                    report(Some(step), true, why);
+                if let Some(refused) = refused {
+                    m365_refused.push((step.id.clone(), name.clone(), id, refused));
                 }
                 let own_worker = matches!(recipients.audience_of(&id), Some(Audience::Local));
                 let waits_for_worker = ancestors(plan, &step.id)
@@ -1228,6 +1372,7 @@ pub fn preflight(
             );
         }
     }
+    problems.extend(m365_problems(plan, kb, &m365_refused));
     // Each claim needs a step that can prove it: one with checks, or a sign-off.
     for claim in &plan.claims {
         let mut warn =
@@ -1238,6 +1383,7 @@ pub fn preflight(
                     code: Some(code),
                     error: false,
                     info: false,
+                    details: Vec::new(),
                     message,
                     fixes,
                 })
@@ -1382,6 +1528,7 @@ fn machine_budget_warnings(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore)
             code: None,
             error: false,
             info: false,
+            details: Vec::new(),
             message: format!(
                 "steps {} can run at once on one machine ({}), more than its task budget of {budget}: the others wait there for a free slot",
                 ids.join(", "),
@@ -3245,7 +3392,11 @@ ship after build pr #any:app",
                 problems
                     .iter()
                     .filter(|p| p.error == error)
-                    .map(|p| p.message.clone())
+                    .map(|p| {
+                        [vec![p.message.clone()], p.details.clone()]
+                            .concat()
+                            .join("\n")
+                    })
                     .collect()
             };
             (by(true), by(false))
@@ -3402,7 +3553,7 @@ ship after build pr #any:app",
             )
             .into_iter()
             .filter(|p| p.error)
-            .map(|p| p.message)
+            .map(|p| [vec![p.message], p.details].concat().join("\n"))
             .collect()
         };
 
@@ -3456,6 +3607,176 @@ ship after build pr #any:app",
         let found = errors("a #mixed context=hr do");
         assert_eq!(found.len(), 1, "any member the squad may pick: {found:?}");
         assert!(found[0].contains("wide may not receive"), "{}", found[0]);
+    }
+
+    /// The plan check says Microsoft 365 content members may not receive once per cause, not
+    /// once per member and step (#2562): its steps and members by name, each member's ID and
+    /// grant command folded in its details, and running without that content first, as a fix
+    /// that takes only the marked topics out of `context=`. A member on a personal machine is
+    /// never offered a grant.
+    #[test]
+    fn microsoft_365_content_errors_come_once_per_cause_and_never_offer_a_personal_machine_a_grant()
+    {
+        use crate::device::Management;
+        use crate::trust::{M365Grant, TrustedPeer};
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        kb.write("hr", &with_mark("Pay bands", &["HR".into()]), "")
+            .unwrap();
+        kb.write("notes", "Own notes.", "").unwrap();
+        let members = [
+            ("ann", None, Management::Managed),
+            ("bo", None, Management::Managed),
+            ("cy", None, Management::Unknown),
+            ("home", None, Management::Personal),
+            ("gen", Some("General"), Management::Managed),
+        ];
+        let peers: Vec<PeerInfo> = members
+            .iter()
+            .map(|(name, ..)| any_peer(name, vec![Provider::Copilot], &[crate::shares::DATA_SHARE]))
+            .collect();
+        let mut trust = TrustStore::default();
+        for (peer, (_, label, management)) in peers.iter().zip(members) {
+            trust.allow(TrustedPeer {
+                name: peer.name.clone(),
+                id: peer.id,
+                addrs: Default::default(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 5,
+                access: Access::ReadOnly,
+                shares: vec![crate::shares::DATA_SHARE.into()],
+                m365: label.map(|l| M365Grant {
+                    labels: vec![l.to_owned()],
+                    tools: false,
+                }),
+                own: false,
+                github: None,
+                agents: Vec::new(),
+            });
+            told_machine(&mut trust, &peer.id, management);
+        }
+        let recipients = Recipients::new(trust, Vec::new());
+        let mut squads = SquadStore::default();
+        squads
+            .set(
+                "team",
+                members.iter().map(|(n, ..)| (*n).to_owned()).collect(),
+            )
+            .unwrap();
+        let content = |text: &str| -> Vec<Problem> {
+            preflight(
+                &Plan::parse(text).unwrap(),
+                &peers,
+                &squads,
+                &kb,
+                &skills,
+                &recipients,
+            )
+            .into_iter()
+            .filter(|p| p.code == Some("m365-content"))
+            .collect()
+        };
+
+        let found = content("spec #team context=notes,hr do\nproto after spec #team do");
+        assert_eq!(
+            found.len(),
+            3,
+            "no grant, outside the grant, personal: {found:#?}"
+        );
+        let run_without = Fix {
+            label: "Run without that content".to_owned(),
+            edits: vec![Edit::Remove {
+                step: "spec".to_owned(),
+                option: "context=hr".to_owned(),
+            }],
+        };
+        for problem in &found {
+            assert!(problem.error, "{problem:?}");
+            assert_eq!(problem.step.as_deref(), Some("spec"));
+            assert_eq!(
+                problem.fixes,
+                std::slice::from_ref(&run_without),
+                "{problem:?}"
+            );
+            for part in [
+                "steps 'spec' and 'proto' get Microsoft 365 content (labels: HR)",
+                "Run without that content",
+            ] {
+                assert!(
+                    problem.message.contains(part),
+                    "{part}: {}",
+                    problem.message
+                );
+            }
+            assert!(
+                !problem.message.contains("peers allow"),
+                "{}",
+                problem.message
+            );
+        }
+        let id = |name: &str| peers.iter().find(|p| p.name == name).unwrap().id;
+        let cause = |part: &str| {
+            found
+                .iter()
+                .find(|p| p.message.contains(part))
+                .unwrap_or_else(|| panic!("{part}: {found:#?}"))
+        };
+        let no_grant = cause("that ann, bo and cy may not receive");
+        assert!(
+            no_grant
+                .message
+                .contains("none of them has a Microsoft 365 grant"),
+            "{}",
+            no_grant.message
+        );
+        assert!(
+            no_grant
+                .message
+                .contains("if you decide they may have it, grant it")
+        );
+        assert_eq!(no_grant.details.len(), 3, "{:?}", no_grant.details);
+        for (detail, name) in no_grant.details.iter().zip(["ann", "bo", "cy"]) {
+            let command = format!("{name}: proofkin peers allow {} --name {name}", id(name));
+            assert!(detail.starts_with(&command), "{detail}");
+            assert!(detail.ends_with("--m365 HR"), "{detail}");
+        }
+        let personal = cause("that home may not receive");
+        assert!(
+            personal.message.contains(
+                "home may not receive: it is a personal machine, and Microsoft 365 content \
+                 stays on managed machines"
+            ),
+            "{}",
+            personal.message
+        );
+        assert_eq!(
+            personal.details,
+            [format!(
+                "home ({}): a personal machine, no grant",
+                id("home")
+            )]
+        );
+        let outside = cause("that gen may not receive");
+        assert!(
+            outside
+                .message
+                .contains("that gen may not receive: its grant doesn't include HR"),
+            "{}",
+            outside.message
+        );
+        assert_eq!(outside.details.len(), 1);
+        assert!(
+            outside.details[0].ends_with("--m365 General,HR"),
+            "{:?}",
+            outside.details
+        );
+
+        // Running without it: no such error is left.
+        assert!(content("spec #team context=notes do\nproto after spec #team do").is_empty());
     }
 
     /// The plan check warns of the owner's knowledge a step would take to a peer outside its

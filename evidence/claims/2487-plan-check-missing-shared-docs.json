@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CHECK-MISSING-SHARED-DOCS",
+      "area": "plans",
+      "claim": "The plan check warns, without refusing the plan, of a step that changes a shared doc its folder's repository's branch doesn't have (#2487), such as one adding an entry to CHANGELOG.md in a repository that keeps none: it reads which shared docs the branch lacks as the drafter does. A step told to create or add the file, and a step that runs after one told to, aren't warned.",
+      "tests": [
+        "lib::plan::conventions::the_plan_check_warns_of_a_step_changing_a_shared_doc_its_branch_doesnt_have"
+      ]
+    }
+  ]
+}

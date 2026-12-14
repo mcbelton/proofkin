@@ -237,7 +237,13 @@ nothing else of the conversation does.
   a mark without labels counts as `unlabeled`.
 - **Checked twice**: the plan check fails a step that would send marked content to a peer
   without a grant, or above its labels, naming the step, the peer and the grant to add. The
-  runner checks again when it sends each task, and filters by labels then.
+  runner checks again when it sends each task, and filters by labels then. When several members
+  may not receive the content for the same reason, the check says so once (*steps 'spec' and
+  'api' get Microsoft 365 content (labels: …) that office, laptop and lab may not receive: none
+  of them has a Microsoft 365 grant*), not once for each member, with the peers and the grant
+  commands folded under it. A grant is the owner's decision; in the
+  [From an idea](from-an-idea.md#6-the-preview-and-editing-stage-1s-plan) preview the first
+  choice is **Run without that content**.
 - **Managed machines only** (#2311): a grant isn't enough. Marked content goes only to a member
   whose machine is company-managed, by what its hello last told, your own digital workers
   included ([Work repositories and company-managed machines](work-repositories.md#microsoft-365-content)).

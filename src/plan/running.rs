@@ -2548,7 +2548,12 @@ pub(crate) async fn run_plan_reporting(
                         .and_then(|t| crate::tracker::issue_title(&t.text))
                         .map(crate::llm::title_of);
                     task.issues = if step.pr {
-                        pr_task_issues(plan, original, &states, &peer.name, &ctx.issues)
+                        let repo = original
+                            .share
+                            .as_deref()
+                            .and_then(|f| peer.shares.iter().find(|s| s.name == f))
+                            .and_then(|s| s.repo.as_deref());
+                        pr_task_issues(plan, original, &states, &peer.name, repo, &ctx.issues)
                     } else {
                         ctx.issues.get(&step.id)
                     };
@@ -4202,14 +4207,20 @@ pub(crate) async fn run_plan_reporting(
 /// they are when it is sent: its own, then those of the work it opens, each step in its folder
 /// whose commit `peer` made (see [`pr_ask`]). That work's commits reference the step issues
 /// made before its tasks were sent; its pull request closes those made after too (#1695).
+/// Then the issue each step whose work it holds names with `issue=` (#2561): those steps,
+/// and each step their `apply=` reaches, as a fan-in's that other members did, when the run's
+/// tracking gave that step none (an untracked run). `#N` is an issue of the plan's tracker,
+/// else of the folder's repository on `peer` (`repo`).
 fn pr_task_issues(
     plan: &Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
     peer: &str,
+    repo: Option<&str>,
     issues: &crate::tracker::IssueRefs,
 ) -> Vec<String> {
     let mut carried = issues.get(&step.id);
+    let mut held: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for source in pr_sources(plan, step) {
         let Some(StepState::Done {
             peer: by,
@@ -4230,6 +4241,45 @@ fn pr_task_issues(
             if !carried.contains(&issue) {
                 carried.push(issue);
             }
+        }
+        let mut todo = vec![source.id.as_str()];
+        while let Some(id) = todo.pop() {
+            if !held.insert(id) {
+                continue;
+            }
+            if let Some(s) = plan.steps.iter().find(|s| s.id == id) {
+                todo.extend(s.apply.iter().map(String::as_str));
+            }
+        }
+    }
+    // The repository a bare `#N` is in, as `owner/repo`.
+    let local = plan
+        .tracking_repo()
+        .or_else(|| {
+            repo.map(|repo| {
+                // `host/owner/repo` off github.com.
+                repo.split_once('/')
+                    .filter(|(_, rest)| rest.contains('/'))
+                    .map_or(repo, |(_, rest)| rest)
+            })
+        })
+        .filter(|repo| repo.contains('/'));
+    // In the plan's order: those a fan-in joins may be in other members' folders.
+    for source in plan.steps.iter().filter(|s| held.contains(s.id.as_str())) {
+        if !issues.get(&source.id).is_empty() {
+            continue;
+        }
+        let named = match &source.issue {
+            Some(super::NamedIssue::Qualified { repo, number }) => format!("{repo}#{number}"),
+            Some(super::NamedIssue::Local(number)) => match local {
+                Some(repo) => format!("{repo}#{number}"),
+                None => continue,
+            },
+            None => continue,
+        };
+        let same = |r: &String| r.eq_ignore_ascii_case(&named);
+        if crate::tracker::valid_ref(&named) && !carried.iter().any(same) {
+            carried.push(named);
         }
     }
     carried
@@ -4673,7 +4723,7 @@ mod tests {
         };
         let issues = crate::tracker::IssueRefs::default();
         let carried = |states: &BTreeMap<String, StepState>| {
-            pr_task_issues(&plan, &plan.steps[2], states, "bob", &issues)
+            pr_task_issues(&plan, &plan.steps[2], states, "bob", None, &issues)
         };
         // The work's issues are still to make: it carries its own.
         issues.set(refs(&[("ship", vec!["acme/app#4"])]));
@@ -4689,6 +4739,134 @@ mod tests {
         assert_eq!(carried(&states), ["acme/app#4", "acme/app#2"]);
         states.insert("api".into(), done("bob", None));
         assert_eq!(carried(&states), ["acme/app#4"]);
+    }
+
+    /// Step `peer`'s done work, committed on its branch.
+    fn committed(peer: &str) -> StepState {
+        let key = iroh::SecretKey::generate();
+        let mut evidence = Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            peer,
+            key.public(),
+            key.public(),
+            1,
+        );
+        evidence.git = Some(crate::evidence::GitCommit {
+            branch: "p2p/boss/1-1".into(),
+            base: "base".into(),
+            commit: Some("c1".into()),
+            files: vec!["a.rs".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        StepState::Done {
+            peer: peer.into(),
+            output: "did it".into(),
+            evidence: Some(evidence),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        }
+    }
+
+    fn step_refs(steps: &[(&str, &[&str])]) -> crate::tracker::IssueRefs {
+        steps
+            .iter()
+            .map(|(step, refs)| {
+                (
+                    step.to_string(),
+                    refs.iter().map(|r| r.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Issue #2561: a plan that does several issues, each step its own with `issue=`, opens one
+    /// pull request after a fan-in that joins them, and that pull request closes every one,
+    /// that of the step another member did too, even when the run's tracking gave the steps no
+    /// issues. A bare `#N` is in the folder's repository; a tracked run's issues stay those its
+    /// tracking gave, and no other is added.
+    #[test]
+    fn a_pull_request_after_a_fan_in_closes_the_issue_of_each_step_it_joins() {
+        let plan = Plan::parse(
+            "parse @bob:app issue=#2 Fix the parser\n\
+             lex @alice:app issue=acme/lib#3 Fix the lexer\n\
+             join after parse,lex @bob:app apply=parse,lex Join them\n\
+             ship after join pr @bob:app",
+        )
+        .unwrap();
+        let states = BTreeMap::from([
+            ("parse".to_owned(), committed("bob")),
+            ("lex".to_owned(), committed("alice")),
+            ("join".to_owned(), committed("bob")),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let ship = &plan.steps[3];
+        let untracked = crate::tracker::IssueRefs::default();
+        let carried = pr_task_issues(&plan, ship, &states, "bob", Some("acme/app"), &untracked);
+        assert_eq!(carried, ["acme/app#2", "acme/lib#3"]);
+        let asked = crate::pulls::Asked {
+            by: "boss".into(),
+            ..crate::pulls::Asked::default()
+        };
+        let body = crate::pulls::description(&carried, "acme/app", &asked, &[]);
+        assert!(
+            body.starts_with("Closes #2\nCloses acme/lib#3\n\nOpened by Proofkin"),
+            "{body}"
+        );
+        // Tracked in another repository: its tracking's issues, its own first.
+        let tracked = step_refs(&[
+            ("parse", &["acme/tracker#2"]),
+            ("lex", &["acme/lib#3"]),
+            ("join", &["acme/tracker#9", "acme/lib#3", "acme/tracker#2"]),
+            ("ship", &["acme/tracker#10"]),
+        ]);
+        assert_eq!(
+            pr_task_issues(&plan, ship, &states, "bob", Some("acme/app"), &tracked),
+            [
+                "acme/tracker#10",
+                "acme/tracker#2",
+                "acme/tracker#9",
+                "acme/lib#3"
+            ]
+        );
+    }
+
+    /// Issue #2561: a plan that does one issue (`issue=#N` on its one step) still has its pull
+    /// request close it, tracked or not; untracked, `#N` is in the repository the folder links
+    /// (`host/owner/repo` off github.com), and with none, nothing is guessed.
+    #[test]
+    fn a_single_issue_plans_pull_request_still_closes_its_issue() {
+        let plan = Plan::parse(
+            "fix @bob:app issue=#7 Fix it\n\
+             ship after fix pr @bob:app",
+        )
+        .unwrap();
+        let states = BTreeMap::from([
+            ("fix".to_owned(), committed("bob")),
+            ("ship".to_owned(), StepState::Waiting),
+        ]);
+        let ship = &plan.steps[1];
+        let untracked = crate::tracker::IssueRefs::default();
+        let on = |repo, issues| pr_task_issues(&plan, ship, &states, "bob", repo, issues);
+        assert_eq!(on(Some("acme/app"), &untracked), ["acme/app#7"]);
+        assert_eq!(
+            on(Some("git.example.com/acme/app"), &untracked),
+            ["acme/app#7"]
+        );
+        assert!(on(None, &untracked).is_empty());
+        let tracked = step_refs(&[("fix", &["acme/app#7"]), ("ship", &["acme/app#8"])]);
+        assert_eq!(on(Some("acme/app"), &tracked), ["acme/app#8", "acme/app#7"]);
+        // Work its peer didn't commit isn't the pull request's.
+        let mut elsewhere = states.clone();
+        elsewhere.insert("fix".into(), committed("alice"));
+        assert!(
+            pr_task_issues(&plan, ship, &elsewhere, "bob", Some("acme/app"), &untracked).is_empty()
+        );
     }
 
     /// The most bytes [`run_plan_with`]'s future may take (#1532). It took 7,208 before the run

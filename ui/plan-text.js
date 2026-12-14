@@ -63,7 +63,7 @@ const planText = (() => {
       context: "the context window of the plan's model steps (max or default), unless a step sets one",
       kind: "what kind of work the plan is: bug, feature, enhancement, docs or task",
       about: "the plan's description in Markdown: its first line is its summary",
-      wait: "holds the plan until an issue (#N) closes as completed or a plan (plan N) is done",
+      wait: "holds the plan until an issue (#N) is completed or a plan (plan N) is done; off: waits for nothing",
       priority: "how much the plan's work matters: urgent, high, normal (without it) or low",
     },
     options: {

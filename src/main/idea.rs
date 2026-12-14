@@ -60,6 +60,11 @@ pub(super) enum IdeaCommand {
         /// The folder's lint check the implementation runs (default: lint).
         #[arg(long)]
         lint: Option<String>,
+        /// A knowledge topic the spec, design and implementation steps read (repeat, or
+        /// separate with commas; default: none). A Microsoft 365 topic goes only to members
+        /// whose grant covers its labels.
+        #[arg(long, value_name = "TOPIC", value_delimiter = ',')]
+        knowledge: Vec<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -125,6 +130,7 @@ pub(super) async fn run_idea_command(command: IdeaCommand) -> Result<()> {
             reviewers,
             test,
             lint,
+            knowledge,
             profile,
         } => {
             let starter = starter.unwrap_or_default();
@@ -179,6 +185,7 @@ pub(super) async fn run_idea_command(command: IdeaCommand) -> Result<()> {
                     "reviewers": reviewers,
                     "test": test,
                     "lint": lint,
+                    "knowledge": knowledge,
                 }),
             )
         }

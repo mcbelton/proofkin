@@ -1572,6 +1572,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-warn:empty, #inbox-handler-approve-forbidden:empty { display: none; }
 #inbox-handler-approve-forbidden { margin: 0; overflow-wrap: anywhere; }
 .idea-where, .repo-new-choices { display: flex; flex-direction: column; gap: 4px; }
+#idea-knowledge { display: flex; flex-direction: column; gap: 4px; }
+#idea-knowledge label.check { overflow-wrap: anywhere; }
 /* New from an idea (#2551): its title, intro and where you are stay at the top, and its error
    and buttons at the bottom, on any window height; only the section cards between them scroll. */
 #idea-new-dialog { width: min(760px, calc(100vw - 32px)); overflow: hidden; }
@@ -2140,6 +2142,10 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .repo-tracker-fixes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
 .plan-check-fixes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .plan-check-fixes .btn { color: var(--text); }
+/* A plan check problem's members and commands (#2562), folded under it. */
+.plan-check-details { margin-top: 4px; color: var(--text); }
+.plan-check-details ul { margin: 4px 0 0; padding-left: 18px; }
+.plan-check-details li { overflow-wrap: anywhere; }
 .branch-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .branch { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .branch .btn { margin-left: auto; }

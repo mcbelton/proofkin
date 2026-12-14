@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-WAIT-OFF",
+      "area": "plans",
+      "claim": "Issue #2577: where a repository's plan conventions say wait: overlapping, the plan check's overlap warning says plainly that the conventions add the wait when the plan starts, even without a wait: line, so deleting its wait: lines doesn't stop it, and offers Run without waiting beside Run after it. Run without waiting replaces the plan's wait: lines with wait: off. A plan with wait: off waits for nothing: drafting adds no overlap wait, the check at its start adds none, so it starts at once beside the overlapping work, and its warning says it waits for nothing, with Run after it replacing that line. wait: off is refused beside another wait: line or twice. An urgent plan without it still waits for overlapping work.",
+      "tests": [
+        "lib::plan::conventions::run_without_waiting_sets_wait_off_and_the_conventions_add_no_wait_at_the_start",
+        "ui::a_plan_with_wait_off_starts_beside_overlapping_work_the_conventions_would_wait_for",
+        "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it"
+      ]
+    },
+    {
+      "id": "PLAN-URGENT-WAIT-LINE",
+      "area": "plans",
+      "claim": "Issue #2577: the card of an urgent plan that waits for overlapping work says so in the line under its title: which plans it waits for, that the plan conventions add this wait when a plan starts (wait: overlapping) whatever its priority, with Start without waiting, which stops its waits; its wait lines then don't offer the button again. A plan of another priority, or one held only by its own wait: lines, has no such line.",
+      "tests": [
+        "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it",
+        "ui::a_plan_with_wait_off_starts_beside_overlapping_work_the_conventions_would_wait_for"
+      ]
+    }
+  ]
+}

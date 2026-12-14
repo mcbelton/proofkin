@@ -558,6 +558,7 @@ impl Available {
                 code: Some("plan_conventions"),
                 error: false,
                 info: false,
+                details: Vec::new(),
                 message,
                 fixes: Vec::new(),
             })
@@ -568,6 +569,21 @@ impl Available {
     /// The problems of plan `text`, as Run plan's check finds them.
     pub fn check(&self, text: &str) -> Vec<Problem> {
         self.problems(Plan::parse(text))
+    }
+
+    /// The drafting errors of plan `text` for steps that change a shared doc their
+    /// repository doesn't have (see [`Linked::missing_docs`], #2487), unless the owner's own
+    /// words for `request`, its goal and note, ask for the file.
+    fn missing_docs(&self, text: &str, request: &Request) -> Vec<Problem> {
+        let Ok(plan) = Plan::parse(text) else {
+            return Vec::new();
+        };
+        let mut asked = request.goal.clone();
+        if let Some(change) = &request.change {
+            asked += &format!("\n{}", change.note);
+        }
+        self.conventions
+            .missing_docs(&plan, &asked, &self.peers, &self.squads)
     }
 
     /// Each connected peer's capacity for the drafting prompt (see
@@ -600,6 +616,7 @@ impl Available {
             code: None,
             error: true,
             info: false,
+            details: Vec::new(),
             message,
             fixes: Vec::new(),
         };
@@ -1438,6 +1455,7 @@ fn with_offers(
                 code: None,
                 error: true,
                 info: false,
+                details: Vec::new(),
                 message: format!("{e:#}"),
                 fixes: Vec::new(),
             });
@@ -1449,6 +1467,7 @@ fn with_offers(
                 code: Some("attachment_topic"),
                 error: false,
                 info: false,
+                details: Vec::new(),
                 message: format!(
                     "context={}: save {} as knowledge topic {} before the plan runs, as \
                      offered; the step gets it within the sharing scope you give it",
@@ -1658,12 +1677,13 @@ pub(crate) async fn write(
             Some(_) => from_the_inbox(&plan),
             None => plan,
         };
-        let problems = with_offers(
+        let mut problems = with_offers(
             available.check(&plan),
             &plan,
             &request.offers,
             &available.knowledge,
         );
+        problems.extend(available.missing_docs(&plan, request));
         let errors = errors_of(&problems);
         let gaps = if named.contains(&true) {
             Vec::new()
@@ -1765,6 +1785,7 @@ pub(crate) async fn write(
     );
     problems.extend(warning);
     problems.extend(available.with_conventions(without_header(&plan), request).1);
+    problems.extend(available.missing_docs(&plan, request));
     problems.extend(available.clones.problems());
     if !tidy::has_claims(&plan) {
         problems.push(Problem {
@@ -1773,6 +1794,7 @@ pub(crate) async fn write(
             code: Some("no_claims"),
             error: false,
             info: false,
+            details: Vec::new(),
             message: NO_CLAIMS.to_owned(),
             fixes: Vec::new(),
         });
@@ -2631,6 +2653,7 @@ mod tests {
                     "---\nmodels: docs gpt-5.5 medium, design max\n---\n",
                 )
                 .unwrap(),
+                missing_docs: Vec::new(),
             }],
             ..Linked::default()
         };
@@ -3862,6 +3885,100 @@ mod tests {
             without_header(&drafted.plan),
             drafted.plan[header.len()..].trim()
         );
+    }
+
+    /// Issue #2487: acme/app's plan conventions have no `shared:` line, so its shared docs
+    /// are README.md and CHANGELOG.md, but its branch has no CHANGELOG.md. The drafter is told
+    /// so, and a draft whose docs step adds to CHANGELOG.md goes back with that error: the plan
+    /// it returns names none. With a CHANGELOG.md on the branch, or when the owner's goal asks
+    /// for one, the same docs step stays as the model wrote it.
+    #[tokio::test]
+    async fn a_draft_gives_no_docs_step_a_shared_doc_its_repository_doesnt_have() {
+        const NAMES_IT: &str = "claim: C-1 Exports are CSV\n\
+            export @alice:app Change src/export.rs: write CSV\n\
+            docs @alice:app Change README.md: describe the CSV export. Add an entry for it to \
+            CHANGELOG.md.\n\
+            ok after export,docs approve @me claims=C-1 Is the export CSV?";
+        const NAMES_NONE: &str = "claim: C-1 Exports are CSV\n\
+            export @alice:app Change src/export.rs: write CSV\n\
+            docs @alice:app Change README.md: describe the CSV export.\n\
+            ok after export,docs approve @me claims=C-1 Is the export CSV?";
+        const TOLD: &str = "- Its branch has no CHANGELOG.md, though its shared docs (`shared: \
+            README.md, CHANGELOG.md`) name it: no step changes, creates or adds entries to it \
+            unless the owner asks for it. Docs steps change only the shared docs it has: \
+            README.md.";
+        let draft = |changelog: bool, goal_text: &'static str| async move {
+            let mut f = checked();
+            let clone = f.dir.path().join("clones").join("app");
+            std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+            git(&clone, &["init", "-q"]);
+            git(&clone, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+            std::fs::write(
+                clone.join(crate::plan::conventions::FILE),
+                "Each step changes one area.\n",
+            )
+            .unwrap();
+            std::fs::write(clone.join("README.md"), "# App\n").unwrap();
+            if changelog {
+                std::fs::write(clone.join("CHANGELOG.md"), "# Changes\n").unwrap();
+            }
+            git(&clone, &["add", "-A"]);
+            git(&clone, &["commit", "-q", "-m", "App"]);
+            let repos = RepoStore {
+                repos: vec![crate::github::Repo {
+                    name: "app".into(),
+                    slug: "acme/app".into(),
+                    host: "github.com".into(),
+                    path: clone,
+                    branch: "main".into(),
+                }],
+            };
+            f.available.conventions = Linked::load_fetched(&repos).await;
+            let model = Scripted::new(&[fenced(NAMES_IT), fenced(NAMES_NONE)]);
+            let drafted = write(
+                &model,
+                default_model(),
+                &goal(goal_text),
+                &f.available,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            let asked: Vec<String> = model.asked().into_iter().map(|a| a.0.prompt).collect();
+            (drafted, asked)
+        };
+
+        let (drafted, asked) = draft(false, "Add a CSV export").await;
+        assert_eq!(
+            (drafted.tries, drafted.errors()),
+            (2, 0),
+            "{:?}",
+            drafted.problems
+        );
+        assert!(drafted.plan.ends_with(&format!("\n{NAMES_NONE}\n")));
+        assert!(!drafted.plan.contains("CHANGELOG"), "{}", drafted.plan);
+        assert!(asked[0].contains(TOLD), "{}", asked[0]);
+        assert!(
+            asked[1]
+                .contains("step docs: CHANGELOG.md isn't in acme/app: this step would create it."),
+            "{}",
+            asked[1]
+        );
+
+        for (changelog, goal_text) in [
+            (true, "Add a CSV export"),
+            (false, "Add a CSV export and start a CHANGELOG.md"),
+        ] {
+            let (drafted, asked) = draft(changelog, goal_text).await;
+            assert_eq!(
+                (drafted.tries, drafted.errors()),
+                (1, 0),
+                "{:?}",
+                drafted.problems
+            );
+            assert!(drafted.plan.ends_with(&format!("\n{NAMES_IT}\n")));
+            assert_eq!(asked[0].contains("Its branch has no"), !changelog);
+        }
     }
 
     /// Issue #2309: the drafter is told the tracker's open issues that no plan running here

@@ -1137,7 +1137,7 @@ function planNode(planId, steps, plans = null) {
     class: `plan-group${ended ? " ended" : ""}${child ? " plan-child" : ""}`, "data-plan": planId, id: `plan-${planId}`,
     tabindex: "-1",
   },
-    head, priority.error ?? null,
+    head, active && !lead ? planUrgentWaitLine(planId, steps) : null, priority.error ?? null,
     el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     resumeParts.basis ?? null,
     cancellation ? cancellationLine(cancellation) : null,
@@ -1228,6 +1228,8 @@ function planWaitParts(planId, steps) {
   const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
   const waits = paused.waits ?? [];
   const overlaps = paused.overlaps ?? [];
+  // An urgent plan's first line offers it already (planUrgentWaitLine).
+  const offered = planUrgentOverlapWaits(steps).length > 0;
   const parts = waits.flatMap((w, i) => [el("p", { class: "task-meta plan-waits" },
     el("span", { class: `badge ${w.blocked ? "warn" : "neutral"}`, text: w.blocked ? "Waits for you" : "Waiting" }),
     `${w.text}.`,
@@ -1237,12 +1239,43 @@ function planWaitParts(planId, steps) {
       label: "Not a real overlap", busy: "Clearing…", notOverlap: true,
       title: `Stop waiting for ${w.wait} alone: the two don't really change the same files`,
     }) : null,
-    i === waits.length - 1 ? waitButton(planId, null, {
-      label: "Start without waiting", busy: "Starting…", icon: "run",
-      title: "Start the plan's steps now, without waiting for what it waits for",
-    }) : null), waitGuesses(planId, w)].filter(Boolean));
+    i === waits.length - 1 && !offered ? startWithoutWaitingButton(planId) : null),
+  waitGuesses(planId, w)].filter(Boolean));
   if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
   return parts;
+}
+
+/** The button that has plan `planId` stop every wait and start its steps now. */
+function startWithoutWaitingButton(planId) {
+  return waitButton(planId, null, {
+    label: "Start without waiting", busy: "Starting…", icon: "run",
+    title: "Start the plan's steps now, without waiting for what it waits for",
+  });
+}
+
+/** What an urgent plan waits for because its work overlaps (#2577): the waits for an overlap
+ * that the plan conventions (`wait: overlapping`) added when it started, which its priority
+ * doesn't skip. None for a plan of another priority. */
+function planUrgentOverlapWaits(steps) {
+  if (typeof planPriorityOf !== "function" || planPriorityOf(steps) !== "urgent") return [];
+  const waits = steps.find((s) => s.paused?.waits)?.paused.waits ?? [];
+  return waits.filter((w) => w.files?.length);
+}
+
+/** An urgent plan's first line while it waits for overlapping work (#2577): what it waits
+ * for, that the plan conventions added the wait when it started, with Start without waiting.
+ * Null when it waits for no overlap, or isn't urgent. */
+function planUrgentWaitLine(planId, steps) {
+  const waits = planUrgentOverlapWaits(steps);
+  if (!waits.length) return null;
+  const names = waits.map((w) => w.wait);
+  const listed = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  return el("p", { class: "task-meta plan-waits plan-urgent-wait" },
+    el("span", { class: "badge danger", text: "Urgent, waiting" }),
+    `This urgent plan waits for ${listed}, which change${names.length === 1 ? "s" : ""} the same files: `
+      + "the plan conventions add this wait when a plan starts (wait: overlapping), whatever its "
+      + "priority. Start without waiting runs it now, and their pull requests may conflict.",
+    startWithoutWaitingButton(planId));
 }
 
 /** What made plan `planId` wait for `w`, a wait for an overlap (#2346), as a list under it:
