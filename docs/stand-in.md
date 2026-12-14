@@ -584,16 +584,22 @@ the owner's to edit and send. It drafts from:
 - the owner's earlier answers to like questions (sharing words of four letters or more, at
   most 5): the FAQ entries in the knowledge of the topics the stand-in answers from there, and
   the answers sent from the queue in the same chat;
-- where a topic of the place has a Microsoft 365 search source, what a Work IQ search for the
-  question finds there, on the stand-in's Work IQ budget, when its sensitivity labels are ones
-  the stand-in's askers may get.
+- where the question's own topic has a Microsoft 365 search source, what a Work IQ search
+  with that source's query and scope finds again, on the stand-in's Work IQ budget, when its
+  sensitivity labels are ones the stand-in's askers may get. It never searches for the
+  asker's words, and a question with no topic, or whose topic has no search source, searches
+  nothing. The search it ran comes back as `searched` (like `the topic payments-release's
+  search "payments release" in email`), and the dialog and `queue draft` say Microsoft 365
+  was searched.
 
 It uses only what the stand-in may use where the question was asked: the place's topics,
 those whose sensitivity labels its askers may get, and nothing but the messages before the
 question and the answers sent there when people outside the stand-in's audience asked it or
 can read the answer (rule 6). The model answers JSON, the draft and the numbers of the material
 it used, which come back as its sources (`topic`, `faq`, `answer` or `microsoft-365`, each
-with a title); what it went without, and why, comes back as `left_out`. A `note` ("shorter",
+with a title); what it went without, and why, comes back as `left_out`. The prompt names each
+piece of material without its title, since a title can be a question or an FAQ heading other
+people wrote: their words reach the model only inside its data envelope. A `note` ("shorter",
 "in Spanish", one line, at most 500 characters) says how the owner wants it; with `text`, the
 owner's current answer, edits included, it is rewritten as the note asks, from nothing else.
 A draft is plain text, at most 4,000 characters, cut there if longer.
@@ -611,9 +617,12 @@ In the answer dialog, **Draft** sends the note in **How should it change?**, if 
 the draft in **Your answer**, with its sources and what it went without under it. **Redraft**
 sends the note and **Your answer** as it is, edits included, and keeps the sources of the
 draft it rewrites. Either one is busy while the model works ("Drafting…"), with **Your
-answer** read-only and the other buttons waiting; Enter in the note redrafts. **Undo** brings
+answer** read-only and the other buttons waiting; Enter in the note redrafts. Closing the
+dialog gives them back at once, and a draft that comes back after it closed, or fails, is
+dropped: it never fills or blocks the dialog opened next. **Undo** brings
 back **Your answer** as it was before the last draft. A draft that fails says why under the
-note, in the server's words, and keeps what was typed. The hints under **Send to asker** and
+note, in the server's words, and keeps what was typed. Under the draft, "Searched Microsoft
+365: …" names the search it ran, if any. The hints under **Send to asker** and
 **Save to topic** say when the answer goes with the AI label and the reviewed line: once it
 started from a draft, until **Your answer** is emptied.
 
@@ -2889,7 +2898,7 @@ the stand-in uses from each reply and what it must not keep.
 | Who can read a reply in a channel, for the watcher, `channel add` and the Where it listens tab | `fetch /teams/{teamId}/channels/{channelId}` (its `membershipType`), then `/teams/{teamId}/members` for a standard channel or `/teams/{teamId}/channels/{channelId}/members` for a private or shared one; for a shared channel, also `…/sharedWithTeams` and, for each of the organization's own teams there, `…/sharedWithTeams/{teamId}/allowedMembers`; batched, following `@odata.nextLink` (at most 5 fetches). The watcher reads them at most once in 15 minutes, and the tab reads all of a team's channels together, its members once ([#1785](https://github.com/mcbelton/proofkin/issues/1785)) | The channel's `membershipType`; each member's `@odata.type`, `tenantId` and `roles`; each team it is shared with's `id` and `tenantId`. The watcher keeps the result and its time in memory for at most 15 minutes; `channel add` and the tab only say it | The channel's other details, the members and the teams it is shared with |
 | Watched channels | `call_function /teams/{teamId}/channels/{channelId}/messages/delta`, keeping the delta link as the checkpoint; the first call filters `lastModifiedDateTime gt` the start of the away period | The delta link, as the channel's checkpoint, and each new message that @mentions the owner: its ID, time, sender and body | The channel's other messages |
 | Mentions in channel thread replies | `fetch /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`, for each root message the channel delta returns | Each reply after the checkpoint that @mentions the owner: its ID, time, sender and body. For a question, the thread's first message and the replies before it that were read, as its thread for the model, in memory only | The thread's other replies; the thread before a question goes to the model only, never to a file |
-| The owner's draft of an answer from the queue, on **Draft** or `queue draft` without `--text` ([#2489](https://github.com/mcbelton/proofkin/issues/2489)) | `fetch /chats/{chatId}/messages`, or the thread's `/teams/{teamId}/channels/{channelId}/messages/{rootId}/replies` for a channel's question; and, where a topic of the place has a Microsoft 365 search source, a `retrieve` for the question over that source's kinds. Both on the stand-in's budget; a redraft reads nothing | The messages before the question (each sender's display name and text, at most 10 and 4,000 characters), and what the search found with its sensitivity labels, used only when the stand-in's askers may get them, for the draft's model call, in memory only (see [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)) | Everything it reads: the messages and what the search found go to the model only, never to a file |
+| The owner's draft of an answer from the queue, on **Draft** or `queue draft` without `--text` ([#2489](https://github.com/mcbelton/proofkin/issues/2489)) | `fetch /chats/{chatId}/messages`, or the thread's `/teams/{teamId}/channels/{channelId}/messages/{rootId}/replies` for a channel's question; and, where the question's own topic has a Microsoft 365 search source, a `retrieve` with that source's query over its kinds, never with the question's words. Both on the stand-in's budget; a redraft reads nothing | The messages before the question (each sender's display name and text, at most 10 and 4,000 characters), and what the search found with its sensitivity labels, used only when the stand-in's askers may get them, for the draft's model call, in memory only (see [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)) | Everything it reads: the messages and what the search found go to the model only, never to a file |
 | Reply in a chat | `do_action /chats/{chatId}/messages/replyWithQuote` (quotes the question) | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | Reply in a channel thread | `create_entity /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`; the owner's answer from the queue to a channel's question goes the same way, in the thread its log entry keeps | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | The owner's presence | `fetch /me/presence`, before setting the status message and when the owner is back | Whether the owner has a status message, and whether it is still the stand-in's own | The owner's availability and activity, and the owner's own status message |

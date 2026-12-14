@@ -1216,6 +1216,24 @@ async function answerCases() {
   shownAt("standin-answer-note", noNote, answering);
   assert.equal(textOf("#standin-answer-draft-error"), "");
 
+  // A draft still working when the dialog closes leaves the next question's dialog alone: its
+  // buttons and Your answer are free at once, and the draft's failure doesn't show there.
+  await type("#standin-answer-note", "break the draft");
+  const stale = fire($("#standin-answer-draft"), "click");
+  assert.ok($("#standin-answer-text").readOnly);
+  await fire($("#standin-answer-cancel"), "click");
+  await fire(answerOf("c3c3c3c3"), "click");
+  assert.equal(textOf("#standin-answer-draft"), "Draft");
+  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(!$(id).disabled, `${id} is free`);
+  assert.ok(!$("#standin-answer-text").readOnly);
+  await type("#standin-answer-text", "Mine.");
+  await stale;
+  assert.equal(textOf("#standin-answer-draft-error"), "");
+  assert.equal($("#standin-answer-text").value, "Mine.");
+  assert.ok(!$("#standin-answer-text").readOnly && !$("#standin-answer-draft").disabled);
+  await fire($("#standin-answer-cancel"), "click");
+  await fire(answerOf("b2b2b2b2"), "click");
+
   // Emptied, Your answer is the owner's own again: no AI label.
   await type("#standin-answer-text", "");
   assert.equal(textOf("#standin-answer-send-hint"), unassisted);

@@ -3816,9 +3816,11 @@ const STANDIN_ANSWER_FIELDS = {
 
 // The question the answer dialog answers, the button that opened it, and where focus goes
 // once the dialog closes after answering; whether Your answer is the stand-in's model's
-// draft (`drafted`, sent with its AI label), the sources the draft says it used, and what
-// Undo brings back (`before`: the text, `drafted` and sources before the last draft).
-const standinAnswering = { entry: null, opener: null, after: null, drafted: false, sources: [], leftOut: [], before: null, busy: false };
+// draft (`drafted`, sent with its AI label), the sources the draft says it used, the
+// Microsoft 365 search it ran (`searched`), what Undo brings back (`before`: the text,
+// `drafted`, sources and search before the last draft), and the draft the model is working
+// on (`busy`: its button, the button's label and the buttons it disabled), if any.
+const standinAnswering = { entry: null, opener: null, after: null, drafted: false, sources: [], leftOut: [], searched: null, before: null, busy: null };
 
 /// Whether the owner's answer to `entry` can be sent where it was asked: its Teams chat,
 /// quoting it, or its watched channel's thread (the server decides, in `send_to`; this only
@@ -3853,6 +3855,7 @@ function openStandinAnswer(entry, opener) {
   standinAnswering.drafted = Boolean(held);
   standinAnswering.sources = held?.sources ?? [];
   standinAnswering.leftOut = [];
+  standinAnswering.searched = null;
   standinAnswering.before = null;
   const form = $("#standin-answer-form");
   standinClearErrors(form);
@@ -3885,17 +3888,18 @@ function openStandinAnswer(entry, opener) {
   $("#standin-answer-text").focus();
 }
 
-/// Shows what the dialog knows of the draft in Your answer: its sources and what it was
-/// drafted without, Undo when there is something to bring back, and hints that say whether
-/// sending or saving it adds the stand-in's AI label.
+/// Shows what the dialog knows of the draft in Your answer: its sources, the Microsoft 365
+/// search it ran and what it was drafted without, Undo when there is something to bring back,
+/// and hints that say whether sending or saving it adds the stand-in's AI label.
 function standinAnswerDrafted() {
-  const { entry, drafted, sources, leftOut, before } = standinAnswering;
+  const { entry, drafted, sources, leftOut, searched, before } = standinAnswering;
   const list = $("#standin-answer-sources");
   const shown = sources.map((s) => (s.shown ? el("li", { text: s.shown }) : standinSource(s)));
-  list.hidden = !drafted || (!shown.length && !leftOut.length);
+  list.hidden = !drafted || (!shown.length && !leftOut.length && !searched);
   list.replaceChildren(...[
     shown.length ? el("p", { class: "muted", text: "The draft's sources:" }) : null,
     shown.length ? el("ul", { class: "plain-list" }, ...shown) : null,
+    searched ? el("p", { class: "muted", text: `Searched Microsoft 365: ${searched}.` }) : null,
     leftOut.length ? el("p", { class: "muted", text: "Drafted without:" }) : null,
     leftOut.length ? el("ul", { class: "plain-list muted" }, ...leftOut.map((why) => el("li", { text: why }))) : null,
   ].filter(Boolean));
@@ -3929,42 +3933,60 @@ async function standinAnswerDraft(redraft) {
   const button = $(redraft ? "#standin-answer-redraft" : "#standin-answer-draft");
   const others = ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-undo", "#standin-answer-submit"]
     .map((id) => $(id)).filter((b) => b !== button && !b.disabled);
-  standinAnswering.busy = true;
+  const busy = { button, label: button.textContent, others };
+  standinAnswering.busy = busy;
   textarea.readOnly = true;
+  button.disabled = true;
+  button.textContent = redraft ? "Redrafting…" : "Drafting…";
   for (const b of others) b.disabled = true;
   let drafted;
+  let failed = null;
   try {
-    drafted = await standinBusy(button, redraft ? "Redrafting…" : "Drafting…", () =>
-      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/draft`, { method: "POST", body: JSON.stringify(body) }));
+    drafted = await api(`/api/standin/queue/${encodeURIComponent(entry.id)}/draft`, { method: "POST", body: JSON.stringify(body) });
   } catch (err) {
-    if (err.body?.field === "never") {
-      entry.no_draft = err.message;
+    failed = err;
+  }
+  // The dialog was closed, or opened again, while the model drafted: closing gave the buttons
+  // back, and what came back is for a dialog no longer open.
+  if (standinAnswering.busy !== busy) return;
+  standinAnswerIdle();
+  if (failed) {
+    if (failed.body?.field === "never") {
+      entry.no_draft = failed.message;
       $("#standin-answer-drafting").hidden = true;
       $("#standin-answer-never").hidden = false;
-      $("#standin-answer-never").textContent = `No draft: ${standinSentence(err.message)}`;
+      $("#standin-answer-never").textContent = `No draft: ${standinSentence(failed.message)}`;
     } else {
-      standinShowError(form, err, "#standin-answer-draft-error", STANDIN_ANSWER_FIELDS);
+      standinShowError(form, failed, "#standin-answer-draft-error", STANDIN_ANSWER_FIELDS);
     }
     return;
-  } finally {
-    standinAnswering.busy = false;
-    textarea.readOnly = false;
-    for (const b of others) b.disabled = false;
   }
-  // The dialog was closed, or opened for another question, while the model drafted.
-  if (standinAnswering.entry !== entry || !$("#standin-answer-dialog").open) return;
-  const { drafted: was, sources, leftOut } = standinAnswering;
-  standinAnswering.before = { text: textarea.value, drafted: was, sources, leftOut };
+  const { drafted: was, sources, leftOut, searched } = standinAnswering;
+  standinAnswering.before = { text: textarea.value, drafted: was, sources, leftOut, searched };
   textarea.value = drafted.text;
   standinAnswering.drafted = true;
   // A redraft names no sources of its own: the text it rewrote keeps its draft's.
   if (!drafted.redraft || !was) {
     standinAnswering.sources = drafted.sources ?? [];
     standinAnswering.leftOut = drafted.left_out ?? [];
+    standinAnswering.searched = drafted.searched ?? null;
   }
   standinAnswerDrafted();
   textarea.focus();
   toast(drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
+}
+
+/// Gives back what a draft the model is working on held: Your answer to edit, its button's
+/// label, and the buttons it disabled. When the dialog closes mid-draft, so the next question
+/// opens it unblocked; the draft, when it comes back, is then dropped.
+function standinAnswerIdle() {
+  const busy = standinAnswering.busy;
+  if (!busy) return;
+  standinAnswering.busy = null;
+  $("#standin-answer-text").readOnly = false;
+  busy.button.disabled = false;
+  busy.button.textContent = busy.label;
+  for (const b of busy.others) b.disabled = false;
 }
 
 /// Brings back Your answer as it was before the last draft, and whether it was drafted.
@@ -3975,6 +3997,7 @@ function standinAnswerUndo() {
   standinAnswering.drafted = before.drafted;
   standinAnswering.sources = before.sources;
   standinAnswering.leftOut = before.leftOut;
+  standinAnswering.searched = before.searched;
   standinAnswering.before = null;
   standinAnswerDrafted();
   $("#standin-answer-text").focus();
@@ -4420,6 +4443,7 @@ async function standinToggle() {
     standinAnswering.drafted = false;
     standinAnswering.sources = [];
     standinAnswering.leftOut = [];
+    standinAnswering.searched = null;
     standinAnswerDrafted();
   });
   // Enter in How should it change? redrafts, rather than sending the answer.
@@ -4430,6 +4454,7 @@ async function standinToggle() {
   });
   submit("#standin-answer-form", standinAnswer);
   answering.addEventListener("close", () => {
+    standinAnswerIdle();
     (standinAnswering.after ?? standinAnswerOpener() ?? $("#standin-queue")).focus();
     standinAnswering.entry = null;
     standinAnswering.opener = null;

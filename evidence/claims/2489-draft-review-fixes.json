@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-QUEUE-DRAFT-BOUNDARIES-2489",
+      "area": "stand-in",
+      "claim": "The owner's draft of an answer from the queue (issue #2489) uses only what the stand-in may use where the question was asked: it searches Microsoft 365 only for the question's own topic, with that topic's search source's query and scope, never with the asker's words nor for a question with no topic, and says which search it ran (searched); it names its material to the model without titles other people wrote, so a forged closing tag stays inside its data envelope; a question people outside the audience asked or can read gets no topic knowledge, FAQ entry or search; a topic the place didn't pick gives nothing; a search result with sensitivity labels the askers may not get is left out, saying why; and only answers sent in the question's own chat are used.",
+      "tests": [
+        "lib::standin::drafting::a_draft_searches_microsoft_365_only_for_the_questions_own_topic",
+        "lib::standin::drafting::a_draft_keeps_text_others_wrote_inside_its_wrappers",
+        "lib::standin::drafting::a_draft_for_people_outside_the_audience_gets_no_knowledge_faq_or_search",
+        "lib::standin::drafting::a_draft_uses_only_the_topics_its_place_picked",
+        "lib::standin::drafting::a_draft_leaves_out_search_results_with_labels_askers_may_not_get",
+        "lib::standin::drafting::a_draft_uses_only_answers_sent_in_the_questions_chat",
+        "lib::standin::drafting::a_draft_returns_its_text_and_sources"
+      ]
+    },
+    {
+      "id": "STANDIN-ANSWER-DIALOG-DRAFT-CLOSED-2489",
+      "area": "stand-in",
+      "claim": "Closing the answer dialog while the stand-in's model drafts gives back Your answer and the buttons at once, and the draft, or its failure, when it comes back, is dropped: it never fills, blocks or shows an error in the dialog opened next (issue #2489).",
+      "tests": [
+        "ui::the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it"
+      ]
+    }
+  ]
+}
