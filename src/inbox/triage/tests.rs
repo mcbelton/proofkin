@@ -329,13 +329,14 @@ fn an_answer_not_in_the_shape_or_naming_what_isnt_in_the_catalogs_is_none() {
         ..Owner::default()
     };
     let asked = item(Source::Mail, "m1", "ada@contoso.com", "Look?", NOW);
-    let listed = prompt(&owner, &[&asked], &catalogs);
+    let listed = prompt(&owner, &[&asked], &catalogs, None);
     assert!(listed.contains("- review: Review a pull request\n"));
     let repo = "- github.com/contoso-labs/widgets: The widget service (keywords: widget) (a work \
                 repository) (its work items: the issues of github.com/contoso-labs/widgets) (its \
                 Teams channels: Widgets/General (19:general@thread.tacv2))\n";
     assert!(listed.contains(repo), "{listed}");
-    let none_yet = prompt(&owner, &[&asked], &Catalogs::default());
+    assert!(!listed.contains("correction"), "{listed}");
+    let none_yet = prompt(&owner, &[&asked], &Catalogs::default(), None);
     assert!(none_yet.contains("- (none yet"), "{none_yet}");
 }
 
@@ -459,4 +460,83 @@ fn the_owner_grades_each_triage_and_the_inbox_counts_how_often_it_was_right_per_
     };
     let expected = BTreeMap::from([("fyi".to_owned(), fyi), ("review".to_owned(), review)]);
     assert_eq!(tallies, expected);
+}
+
+/// When the owner grades a triage's kind wrong and names the right one, the next triage of the
+/// request tells the model so, as the owner's correction: a kind still in the actions catalog,
+/// or a verdict that names none. A kind no longer in the catalog isn't passed on, and a right
+/// kind can't go with a kind graded right.
+#[tokio::test]
+async fn a_kind_the_owner_names_as_right_reaches_the_next_triage_of_the_request() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = alice(root.path());
+    let id = add(
+        &profile,
+        vec![item(
+            Source::Teams,
+            "chat-1/t1",
+            "ada-id",
+            "AB#1 a note",
+            NOW,
+        )],
+    )
+    .remove(0);
+    let act = says(json!({
+        "verdict": "act", "kind": null, "repo": null, "missing": [], "confidence": 60,
+        "summary": "Ada asks something", "why": "It asks",
+    }));
+    let model = FakeModel::new(vec![act, fyi()]);
+    triage_due(&profile, &model.asking(), NOW).await.unwrap();
+    Requests::update(&profile, |requests| {
+        assert!(
+            requests
+                .grade_with(&id, NOW + 1, true, true, Some("fyi".into()))
+                .is_err()
+        );
+        requests.grade_with(&id, NOW + 1, false, true, Some("fyi".into()))?;
+        requests.retriage(&id)
+    })
+    .unwrap();
+    triage_due(&profile, &model.asking(), NOW + 60)
+        .await
+        .unwrap();
+    let prompts = model.prompts();
+    assert!(!prompts[0].contains("correction"), "{}", prompts[0]);
+    assert!(
+        prompts[1].contains("## Alice Smith's correction")
+            && prompts[1].contains("its verdict is fyi"),
+        "{}",
+        prompts[1]
+    );
+
+    let mut request = Requests::load(&profile).unwrap().get(&id).unwrap().clone();
+    request.grades[0].right_kind = Some("review".into());
+    let review = Catalogs {
+        actions: vec![Action {
+            kind: "review".into(),
+            about: "Review a pull request".into(),
+        }],
+        ..Catalogs::default()
+    };
+    assert_eq!(corrected(&request, &review), Some("review"));
+    assert_eq!(corrected(&request, &Catalogs::default()), None);
+    // A later triage graded right keeps the correction; one graded wrong overrules it, naming
+    // the right kind or not.
+    let later = |at: u64, kind_right: bool, right_kind: Option<&str>| crate::inbox::Grade {
+        at,
+        kind_right,
+        right_kind: right_kind.map(str::to_owned),
+        ..request.grades[0].clone()
+    };
+    let mut regraded = request.clone();
+    regraded.grades.push(later(NOW + 100, true, None));
+    assert_eq!(corrected(&regraded, &review), Some("review"));
+    regraded.grades.push(later(NOW + 200, false, None));
+    assert_eq!(corrected(&regraded, &review), None);
+    regraded.grades.push(later(NOW + 300, false, Some("fyi")));
+    assert_eq!(corrected(&regraded, &review), Some("fyi"));
+    let owner = Owner::of(&profile);
+    let asked = &request.items[0];
+    let told = prompt(&owner, &[asked], &review, Some("review"));
+    assert!(told.contains("the right kind is review"), "{told}");
 }

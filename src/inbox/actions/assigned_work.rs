@@ -465,14 +465,86 @@ pub fn made_from(handler: &Handler) -> bool {
 /// The most follow-throughs [`to_json`] lists.
 const MAX_LISTED: usize = 100;
 
+/// A member of the settings that names no peer on the owner's allowlist and no squad of theirs:
+/// no plan for the work of the repository that lists it runs there until it does (see
+/// [`Settings::members`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnknownMember {
+    /// The repository that lists it, as the Inbox names it.
+    pub repo: String,
+    /// It as the settings keep it: a peer by its name, a squad as `#squad`.
+    pub member: String,
+    /// What is wrong, and what to do, in words.
+    pub warning: String,
+}
+
+/// The members of `settings` that `trust`'s allowlist and `squads` don't know, each with the
+/// repository that lists it, in the settings' order: a peer by a name no allowed peer has, and
+/// a squad that isn't one (`#any` is built in, every allowed peer). Saving them is allowed,
+/// since a peer or a squad can come later; the owner is warned instead.
+pub fn unknown_members(
+    settings: &Settings,
+    trust: &crate::trust::TrustStore,
+    squads: &SquadStore,
+) -> Vec<UnknownMember> {
+    let mut unknown = Vec::new();
+    for (repo, members) in &settings.members {
+        for member in members {
+            let member = member_named(member);
+            let warning = match member.strip_prefix('#') {
+                Some(squad) if squads.is_any(squad) || squads.get(squad).is_some() => continue,
+                Some(squad) => format!(
+                    "{member}, a member of {repo}, matches no squad of yours: plans for its work \
+                     run there only once you make the squad {squad} (Settings › Peers and \
+                     allowlist › Squads), or fix the name"
+                ),
+                None if trust.get_by_name(member).is_some() => continue,
+                None => format!(
+                    "{member}, a member of {repo}, matches no peer on your allowlist: plans for \
+                     its work run there only once you allow a peer by that name, or fix the name"
+                ),
+            };
+            unknown.push(UnknownMember {
+                repo: repo.clone(),
+                member: member.to_owned(),
+                warning,
+            });
+        }
+    }
+    unknown
+}
+
 /// `profile`'s assigned-work settings as the web UI's API and `proofkin inbox assigned-work show
 /// --json` answer them: `settings`, or null with why they can't be read (`error`: the handler's
-/// runs stop until they are fixed); and the work it follows through (`follows`, each as
-/// [`Followed::to_json`] answers it), newest first, at most [`MAX_LISTED`].
+/// runs stop until they are fixed); whether a handler is made from it (`handler`, null with
+/// why, secrets redacted, in `handler_error` when the handlers can't be read); the members no
+/// peer or squad of the owner's matches, with a warning each (`unknown_members`, see
+/// [`unknown_members`]; empty, with why they couldn't be checked in `members_error` when the
+/// allowlist or the squads can't be read); and the work it follows through (`follows`, each
+/// as [`Followed::to_json`] answers it), newest first, at most [`MAX_LISTED`].
 pub fn to_json(profile: &Profile) -> Result<Value> {
     let (settings, error) = match Settings::load(profile) {
         Ok(settings) => (Some(settings), None),
         Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    // Neither is needed to show the settings: a file that can't be read is said, and the rest
+    // shows all the same.
+    let failed = |e: anyhow::Error| crate::redact::redact(&format!("{e:#}")).0;
+    let (handler, handler_error) = match super::handlers::Handlers::load(profile) {
+        Ok(handlers) => (Some(handlers.handlers.iter().any(made_from)), None),
+        Err(e) => (None, Some(failed(e))),
+    };
+    let (unknown, members_error) = match &settings {
+        Some(settings) if !settings.members.is_empty() => {
+            let read = profile
+                .trust()
+                .and_then(|trust| Ok((trust, SquadStore::load(&profile.squads_path())?)));
+            match read {
+                Ok((trust, squads)) => (unknown_members(settings, &trust, &squads), None),
+                Err(e) => (Vec::new(), Some(failed(e))),
+            }
+        }
+        _ => (Vec::new(), None),
     };
     let follows = Follows::load(profile)?;
     let through: Vec<Value> = follows
@@ -483,7 +555,15 @@ pub fn to_json(profile: &Profile) -> Result<Value> {
         .take(MAX_LISTED)
         .map(Followed::to_json)
         .collect();
-    Ok(json!({ "settings": settings, "error": error, "follows": through }))
+    Ok(json!({
+        "settings": settings,
+        "error": error,
+        "handler": handler,
+        "handler_error": handler_error,
+        "unknown_members": unknown,
+        "members_error": members_error,
+        "follows": through,
+    }))
 }
 
 /// The assigned-work handler (see the module's documentation).

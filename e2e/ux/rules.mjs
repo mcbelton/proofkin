@@ -86,18 +86,23 @@ const SETUP_RADIOS = [
   "Set up answering: Sources", "Set up answering: Sources, reopened", "Set up answering: Practice, then go live",
 ];
 const LEFT_AT_A_STEP = "Stand-in dialog: Where it listens, a set-up left at Sources";
+/** The Inbox handler dialog as the screens show it, and with a field it checks or the agent
+ * refuses (e2e/ux/inbox-handler.mjs). */
+const INBOX_HANDLER = ["Inbox handler", "Inbox handler: a field it checks", "Inbox handler: the agent's refusal under its field"];
+/** A repository's Inbox settings as e2e/tests/inbox-settings.spec.mjs walks them. */
+const INBOX_SETTINGS = ["Inbox settings", "Inbox settings, an area path refused", "Inbox settings, a channel added to the stand-in"];
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 2, "target-size",
-  /^input(\.standin-place-topic)?( in #|#inbox-repo-items-)/, {
-    ...at(["Inbox settings", "Inbox handler", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", "Stand-in dialog: Who and limits", "From an idea"]),
+  /^input(\.standin-place-topic)?( in #|#inbox-repo-items-|#inbox-handler-follow$)/, {
+    ...at([...INBOX_SETTINGS, ...INBOX_HANDLER, "Add a handler, the assigned-work handler picked", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", "Stand-in dialog: Who and limits", "From an idea"]),
     "Settings: This agent": [1440, 1920],
     "New from an idea: the idea, filled": null,
     ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
   });
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 1, "axe",
   /^(input\[|#inbox-repo-items-|#inbox-p-[0-9a-f]+-\d+-grade-|\.standin-place\.standin-entry\[.*\[type="checkbox"\]$)/, {
-    ...at(["Inbox settings", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens"]),
+    ...at([...INBOX_SETTINGS, "Inbox handler", "Inbox handler: a field it checks", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens"]),
     "Inbox: what the handlers did": [390, 1440, 1920],
-    ...at(["Inbox handler", "Stand-in dialog: Who and limits", "From an idea"], [1024, 1440, 1920]),
+    ...at(["Inbox handler: the agent's refusal under its field", "Stand-in dialog: Who and limits", "From an idea"], [1024, 1440, 1920]),
     ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
   });
 known("The plan graph's issue links are small links in the drawing", 2, "target-size",
@@ -118,9 +123,9 @@ known("An answer's long path spills past its list on a phone", 15, "overflow",
   /^span\.whole-word "[^"]*" in #ask-turn-\d+$/, at(["Next steps in Microsoft 365", "Next steps in Microsoft 365: editing a draft"], PHONE));
 known("Run performance on a phone: the runs table's caption is wider than its column", 15, "overflow",
   'caption "Premium requests: ', at(["Run performance", "Run performance: filters"], PHONE));
-known("Long words break on a phone: the tunnel's install command, stand-in, --serve and the data folder's path", 15, "word-break",
-  /^(code\.mono\.connect-value "[^"]*" in #tunnel|p\.form-section-about\.muted "[^"]*" in #inbox-handler-form|p\.muted\.small "[^"]*" in #github|span\.setting-now-value "[^"]*" in #setting-data-folder-value)$/,
-  at(["Inbox handler", "Settings: GitHub and the tracker", "Settings: Remote access", "Settings: Data and retention"], PHONE));
+known("Long words break on a phone: the tunnel's install command, --serve and the data folder's path", 15, "word-break",
+  /^(code\.mono\.connect-value "[^"]*" in #tunnel|p\.muted\.small "[^"]*" in #github|span\.setting-now-value "[^"]*" in #setting-data-folder-value)$/,
+  at(["Settings: GitHub and the tracker", "Settings: Remote access", "Settings: Data and retention"], PHONE));
 known("Board items on a phone: each item's title and facts are squeezed to 16 px", 15, "overflow",
   / in #tracker-items$/, at(["Board items"], PHONE));
 known("Settings: This agent on a phone: the ticket is cut off", 15, "overflow",

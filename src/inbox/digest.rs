@@ -216,7 +216,10 @@ impl Digest {
                     .as_ref()
                     .map(|p| p.source.name().to_owned())
                     .unwrap_or_default(),
-                place: place.as_ref().map(|p| piece(p.place)).unwrap_or_default(),
+                place: place
+                    .as_ref()
+                    .map(|p| piece(&p.shown()))
+                    .unwrap_or_default(),
                 link: super::view::link(request).map(str::to_owned),
                 at: request.last_asked(),
             });

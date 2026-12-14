@@ -37,6 +37,7 @@ const sandbox = Object.assign(loadApp({}, statement("let github =")), {
   stamp: (ms) => `at ${ms}`,
   repoSkillLabel: () => "Learn this repository",
 });
+vm.runInContext(read("layout.js"), sandbox, { filename: "layout.js" });
 vm.runInContext(read("inbox.js"), sandbox, { filename: "inbox.js" });
 vm.runInContext('initInbox(); guardDialog($("#inbox-repo-dialog"));', sandbox);
 const S = vm.runInContext("({ loadInbox, loadGithub, inboxState })", sandbox);
@@ -141,8 +142,15 @@ const goneSettings = {
   assert.equal($("#inbox-off").hidden, true);
   assert.equal($("#inbox-empty").hidden, true);
   assert.equal($("#inbox-error").getAttribute("role"), "alert");
-  assert.match(words(panel.querySelector("p.muted")), /Only your Inbox actions act on a request, each action by its policy: under the request, you grade what they drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows\. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage\./);
+  assert.equal(words(panel.querySelector("p.muted")), "What people asked you for, sorted by triage. Only your Inbox actions act on a request.");
   assert.equal(panel.querySelector("p.muted a").getAttribute("href"), "#settings/inbox");
+  // How it works is folded under one line, closed until the owner opens it.
+  const how = $("#inbox-how");
+  assert.equal(how.open, false);
+  assert.equal(words(how.querySelector("summary")), "How the Inbox works");
+  assert.match(words(how.querySelector("p")), /Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows\. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage\./);
+  // No look of triage failed: nothing says so.
+  assert.equal($("#inbox-triage-error").hidden, true);
 
   // Those waiting first, then the one not triaged yet, then the rest, each asked last first;
   // the ignored ones folded apart, saying how many.
@@ -218,7 +226,7 @@ const goneSettings = {
 
   // ---------- ignore ----------
   // Ignore says so while it waits, disabled, then the request goes with the ignored ones;
-  // focus, on a row the fold now hides, goes to the panel's heading.
+  // focus, on a row the fold now hides, goes on to the next request's first control.
   control(second, "ignore").focus();
   let release = deferred();
   let clicked = fire(control(second, "ignore"), "click");
@@ -232,7 +240,7 @@ const goneSettings = {
   assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8", "b2c3d4e5"]);
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (2)");
   assert.equal(words($("#inbox-count")), "1 waiting");
-  assert.equal(document.activeElement, $("#inbox-h"));
+  assert.equal(document.activeElement, control(rowOf("d4e5f6a7"), "ignore"));
 
   // A refusal shows on its row, in the agent's words.
   answer = () => ({ status: 404, body: { error: "there is no request \"a1b2c3d4\" in the Inbox", field: "id" } });
@@ -269,7 +277,7 @@ const goneSettings = {
   assert.equal(grade().getAttribute("aria-expanded"), "true");
   assert.equal(grade().getAttribute("aria-controls"), "inbox-a1b2c3d4-grade");
   assert.deepEqual(form.querySelectorAll("legend").map(words), ["Its kind: needs action", "Its repository: github.com/acme/app"]);
-  assert.deepEqual(form.querySelectorAll("label").map(words), ["Right", "Wrong", "Right", "Wrong"]);
+  assert.deepEqual(form.querySelectorAll("label").map(words), ["Right", "Wrong", "The right kind", "Right", "Wrong"]);
   assert.equal(document.activeElement, $("#inbox-a1b2c3d4-kind-right"));
   assert.deepEqual(form.querySelector(".form-actions").children.map(words), ["Cancel", "Save grade"]);
   assert.match(form.querySelector('button[type="submit"]').className, /\bprimary\b/);
@@ -319,6 +327,65 @@ const goneSettings = {
   assert.equal(document.activeElement, grade());
   assert.deepEqual(requests, []);
 
+  // ---------- the right kind ----------
+  // A wrong kind can name the right one, for the request's next triage: one of the kinds the
+  // agent lists, less the one triage named, shown only while the kind is graded wrong.
+  answer = () => ({ body: inbox({ kinds: ["review", "release-question", "act", "fyi", "none"] }) });
+  await S.loadInbox();
+  requests.length = 0;
+  await fire(grade(), "click");
+  const rightKind = () => $("#inbox-a1b2c3d4-right-kind");
+  assert.equal(rightKind().closest(".field").hidden, true);
+  assert.deepEqual(rightKind().querySelectorAll("option").map((o) => [o.getAttribute("value"), words(o)]), [
+    ["", "Don't say"], ["review", "review"], ["release-question", "release-question"],
+    ["fyi", "For your information"], ["none", "Needs nothing"],
+  ]);
+  assert.equal(words(panel.querySelector(`label[for="inbox-a1b2c3d4-right-kind"]`)), "The right kind");
+  assert.equal(words($("#inbox-a1b2c3d4-right-kind-hint")), "Triage uses it when it triages this request again.");
+  // Answering the part an error asked for clears the error at once.
+  $("#inbox-a1b2c3d4-kind-right").checked = false;
+  $("#inbox-a1b2c3d4-repo-wrong").checked = false;
+  vm.runInContext('inboxState.grading.set("a1b2c3d4", { kind: null, repo: null, rightKind: "", busy: false, error: "", missing: null }); renderInbox();', sandbox);
+  await fire($("#inbox-a1b2c3d4-grade"), "submit");
+  assert.equal(words($("#inbox-a1b2c3d4-grade-error")), "Say whether its kind was right.");
+  $("#inbox-a1b2c3d4-kind-wrong").checked = true;
+  await fire($("#inbox-a1b2c3d4-kind-wrong"), "change");
+  assert.equal(words($("#inbox-a1b2c3d4-grade-error")), "");
+  assert.equal(rightKind().closest(".field").hidden, false);
+  rightKind().value = "review";
+  await fire(rightKind(), "change");
+  $("#inbox-a1b2c3d4-repo-right").checked = true;
+  await fire($("#inbox-a1b2c3d4-repo-right"), "change");
+  const regraded = { at_ms: 9950, revision: 2, verdict: "act", kind: null, repo: "github.com/acme/app", kind_right: false, repo_right: true, right_kind: "review" };
+  answer = () => ({ body: changed(review, { graded: regraded }) });
+  await fire($("#inbox-a1b2c3d4-grade"), "submit");
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/requests/a1b2c3d4/grade {"kind_right":false,"repo_right":true,"right_kind":"review"}']);
+  assert.ok(lines(rowOf("a1b2c3d4")).includes("Your grade: kind wrong (the right kind: review), repository right."));
+  // Graded right, the kind named before isn't sent.
+  await fire(grade(), "click");
+  assert.equal(rightKind().value, "review");
+  $("#inbox-a1b2c3d4-kind-right").checked = true;
+  await fire($("#inbox-a1b2c3d4-kind-right"), "change");
+  assert.equal(rightKind().closest(".field").hidden, true);
+  answer = () => ({ body: changed(review, { graded }) });
+  await fire($("#inbox-a1b2c3d4-grade"), "submit");
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/requests/a1b2c3d4/grade {"kind_right":true,"repo_right":true}']);
+
+  // ---------- why a request isn't triaged ----------
+  // The agent says why triage can't run, on the request still waiting for it, and when its
+  // last look failed.
+  answer = () => ({ body: inbox({ untriaged: "Triage can't run: Copilot isn't signed in.", triage_error: { error: "Copilot isn't signed in", at_ms: 9100 } }) });
+  await S.loadInbox();
+  requests.length = 0;
+  assert.ok(lines(rowOf("d4e5f6a7")).includes("Triage can't run: Copilot isn't signed in."));
+  assert.equal($("#inbox-triage-error").hidden, false);
+  assert.equal(words($("#inbox-triage-error")), "Triage couldn't run at its last look, at 9100: Copilot isn't signed in");
+  answer = () => ({ body: inbox() });
+  await S.loadInbox();
+  requests.length = 0;
+  assert.ok(lines(rowOf("d4e5f6a7")).includes("Not triaged yet: the agent triages it at its next look."));
+  assert.equal($("#inbox-triage-error").hidden, true);
+
   // ---------- its states ----------
   // Off, with requests: it says nothing new comes in, and where to turn it on.
   answer = () => ({ body: inbox({ on: false }) });
@@ -348,6 +415,37 @@ const goneSettings = {
   assert.equal(panel.hidden, true);
   requests.length = 0;
   assert.deepEqual(toasts, []);
+
+  // ---------- the address #inbox ----------
+  // It brings the panel into view on a phone too: the Tasks tab, that pane expanded and not
+  // behind another maximized one, the panel's card open, and its heading focused. The panel
+  // is hidden until the Inbox loads, so the address waits for it.
+  const run = (code) => vm.runInContext(code, sandbox);
+  sandbox.location = { hash: "#inbox" };
+  run('paneLayout = { ...layoutDefault(), right: { collapsed: true, width: null }, maximized: "left", cards: ["inbox", "ideas"], tab: "left" };');
+  $("#inbox-tallies-h").focus();
+  run("inboxShowFromHash()");
+  assert.equal(document.activeElement, $("#inbox-tallies-h"), "nothing moves while the panel is hidden");
+  answer = () => ({ body: inbox() });
+  await S.loadInbox();
+  requests.length = 0;
+  assert.equal(panel.hidden, false);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(paneLayout)")), {
+    left: { collapsed: false, width: null }, right: { collapsed: false, width: null },
+    maximized: null, composer: { collapsed: false, height: null }, cards: ["ideas"], tab: "right",
+  });
+  assert.equal(document.activeElement, $("#inbox-h"));
+  // Once there, a later load leaves focus where the owner put it.
+  control(rowOf("a1b2c3d4"), "grade").focus();
+  answer = () => ({ body: inbox({ counts: { waiting: 3 } }) });
+  await S.loadInbox();
+  requests.length = 0;
+  assert.equal(document.activeElement, control(rowOf("a1b2c3d4"), "grade"));
+  // Another address brings nothing.
+  sandbox.location.hash = "#settings/inbox";
+  run("inboxShowFromHash()");
+  assert.equal(document.activeElement, control(rowOf("a1b2c3d4"), "grade"));
+  sandbox.location.hash = "";
 
   // ---------- each connected repository's row ----------
   answer = (call) => (call === "GET /api/github" ? { body: github } : { body: { repos: [appSettings, webSettings, goneSettings] } });
@@ -391,6 +489,11 @@ const goneSettings = {
   assert.deepEqual(channels().map((c) => c.querySelectorAll("input").map((i) => i.value)), [["Platform", "General"]]);
   assert.equal($("#inbox-repo-error").getAttribute("role"), "alert");
   assert.deepEqual(dialog.querySelector(".dialog-actions").children.map(words), ["Cancel", "Save changes"]);
+  // Its title and intro stay above the fields, which scroll, and its error and buttons below
+  // them (#2564).
+  assert.deepEqual($("#inbox-repo-form").children.map((c) => c.className), ["inbox-repo-head", "inbox-repo-body", "form-footer inbox-repo-foot"]);
+  assert.equal($("#inbox-repo-error").parentNode.className, "form-footer inbox-repo-foot");
+  assert.ok($("#inbox-repo-body").contains($("#inbox-repo-keywords")));
   // Escape closes it, back to the button.
   await fire(dialog, "keydown", { key: "Escape" });
   assert.equal(dialog.open, false);
@@ -429,12 +532,41 @@ const goneSettings = {
   assert.equal(words($("#inbox-repo-error")), "Name the channel, or remove its row.");
   assert.equal(document.activeElement, channels()[1].querySelectorAll("input")[1]);
   channels()[1].querySelectorAll("input")[1].value = "Sign-in";
+  // Add to the stand-in adds a row's channel there through the agent, as `proofkin standin
+  // channel add` does: it says "Adding…" meanwhile, then what the stand-in did, keeping the
+  // names and IDs it saved; a refusal shows under its row, in the agent's words (#2564).
+  const standin = (at) => channels()[at].querySelector(".inbox-channel-standin button");
+  const said = (at) => channels()[at].querySelectorAll(".inbox-channel-said").map(words);
+  assert.equal(words(standin(0)), "Add to the stand-in");
+  release = deferred();
+  let adding = fire(standin(0), "click");
+  await tick();
+  assert.deepEqual(requests.splice(0), ['POST /api/standin/channels {"team":"Platform","channel":"General"}']);
+  assert.equal(words(standin(0)), "Adding…");
+  assert.equal(standin(0).disabled, true);
+  const looked = { team: "Platform", team_id: "t-1", channel: "General", channel_id: "c-1" };
+  release({ body: { channel: looked, replaced: true, shown: "Platform/General: team t-1, channel c-1", take_messages_only: null } });
+  await adding;
+  assert.deepEqual(said(0), ["The stand-in still watches it for @mentions of you: Platform/General: team t-1, channel c-1.", ""]);
+  assert.equal(words(standin(0)), "Add to the stand-in");
+  assert.equal(standin(0).disabled, false);
+  answer = () => ({ status: 400, body: { error: "Work IQ isn't signed in: proofkin workiq login" } });
+  await fire(standin(1), "click");
+  assert.equal(requests.splice(0).length, 1);
+  assert.deepEqual(said(1), ["", "Work IQ isn't signed in: proofkin workiq login"]);
+  assert.deepEqual(channels()[1].querySelectorAll("input").map((i) => i.value), ["Support", "Sign-in"]);
   await fire($("#inbox-repo-add-channel"), "click");
   // Remove takes a row off, focus to Add a channel.
   await fire($("#inbox-repo-add-channel"), "click");
   await fire(channels()[3].querySelector("button"), "click");
   assert.equal(channels().length, 3);
   assert.equal(document.activeElement, $("#inbox-repo-add-channel"));
+  // An empty row can't be added to the stand-in: said under it, asking nothing.
+  await fire(standin(2), "click");
+  assert.deepEqual(requests, []);
+  assert.deepEqual(said(2), ["", "Name the team and the channel, as Teams shows them, to add it to the stand-in."]);
+  assert.equal(document.activeElement, channels()[2].querySelector("input"));
+  assert.equal(channels()[2].querySelector("input").getAttribute("aria-invalid"), "true");
   $("#inbox-repo-on").checked = false;
   $("#inbox-repo-description").value = "  The web app  ";
   $("#inbox-repo-keywords").value = "passkey, , sign-in ";
@@ -458,6 +590,15 @@ const goneSettings = {
   assert.equal($("#inbox-repo-github").value, "acme/tracker");
   assert.equal(words($("#inbox-repo-save")), "Save changes");
   assert.equal($("#inbox-repo-save").disabled, false);
+  // One that names a field of the dialog marks and focuses that field (#2564).
+  answer = () => ({ status: 400, body: { error: "a keyword is at most 60 characters", field: "keywords" } });
+  await fire($("#inbox-repo-form"), "submit");
+  requests.length = 0;
+  assert.equal(words($("#inbox-repo-error")), "a keyword is at most 60 characters");
+  assert.equal($("#inbox-repo-keywords").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, $("#inbox-repo-keywords"));
+  await fire($("#inbox-repo-keywords"), "input");
+  assert.equal($("#inbox-repo-keywords").hasAttribute("aria-invalid"), false);
   // Saved: the dialog closes, back to the button, the row shows the settings, and the panel
   // loads again (its Inbox may have turned on or off).
   const saved = { ...appSettings, on: false, description: "The web app", work_items: sent.work_items, uses: sent.work_items, channels: sent.channels, keywords: sent.keywords };
@@ -481,6 +622,18 @@ const goneSettings = {
   assert.equal($("#inbox-repo-project").value, "Web");
   assert.equal($("#inbox-repo-area-paths").value, "Web\\Sign-in");
   assert.equal(words($("#inbox-repo-items-own-text")), "Its own: its project's Azure Boards on Azure Repos, its issues on GitHub");
+  // An area path that isn't one is said as the agent says it, a backslash as typed, and focus
+  // goes to Area paths, not Organization (#2564).
+  $("#inbox-repo-area-paths").value = "Sign-in\\Team";
+  const wrongPath = "“Sign-in\\Team” isn't an area path of the project Web: an area path starts with its project's name, like Web\\Team";
+  answer = () => ({ status: 400, body: { error: wrongPath, field: "work_items.area_paths" } });
+  await fire($("#inbox-repo-form"), "submit");
+  requests.length = 0;
+  assert.equal(words($("#inbox-repo-error")), wrongPath);
+  assert.equal($("#inbox-repo-area-paths").getAttribute("aria-invalid"), "true");
+  assert.equal($("#inbox-repo-organization").hasAttribute("aria-invalid"), false);
+  assert.equal(document.activeElement, $("#inbox-repo-area-paths"));
+  assert.equal(dialog.open, true);
   // Cancel closes it, sending nothing.
   await fire($("#inbox-repo-cancel"), "click");
   assert.equal(dialog.open, false);

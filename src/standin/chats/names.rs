@@ -53,11 +53,43 @@ pub(super) fn chat(
     asked: &Asked,
     listed: Option<&str>,
 ) -> Option<String> {
+    let sender = &asked.sender;
+    by_sender(
+        kind,
+        naming,
+        owner,
+        (&sender.id, sender.name.as_deref()),
+        listed,
+    )
+}
+
+/// The chat `chat` of the chat list, as the Inbox names where a request was asked (#2564),
+/// the message being from the Teams user `sender` (their ID and name), the owner's Teams user
+/// ID being `owner`, and the name the owner listed it by `listed`: as [`chat`] names it.
+pub(crate) fn inbox_chat(
+    chat: &Value,
+    owner: &str,
+    sender: (&str, &str),
+    listed: Option<&str>,
+) -> Option<String> {
+    let kind = ChatKind::of(str_of(chat, "chatType"));
+    let naming = Naming::of(chat);
+    by_sender(kind, &naming, owner, (sender.0, Some(sender.1)), listed)
+}
+
+/// The chat as [`chat`] names it, for a question from `sender`: their Teams user ID and name.
+fn by_sender(
+    kind: ChatKind,
+    naming: &Naming,
+    owner: &str,
+    sender: (&str, Option<&str>),
+    listed: Option<&str>,
+) -> Option<String> {
     let what = match kind {
         ChatKind::Meeting => "meeting chat",
         _ => "group chat",
     };
-    let asker = asked.sender.name.as_deref().map(channels::clean);
+    let asker = sender.1.map(channels::clean);
     let asker = asker.filter(|name| !name.is_empty());
     if kind == ChatKind::OneOnOne {
         return asker.map(|asker| format!("your chat with {asker}"));
@@ -72,7 +104,7 @@ pub(super) fn chat(
     };
     let others = members
         .iter()
-        .filter(|id| !id.eq_ignore_ascii_case(owner) && !id.eq_ignore_ascii_case(&asked.sender.id))
+        .filter(|id| !id.eq_ignore_ascii_case(owner) && !id.eq_ignore_ascii_case(sender.0))
         .count();
     Some(match others {
         0 => format!("your {what} with {asker}"),
@@ -85,26 +117,35 @@ pub(super) fn chat(
 /// `standin` keeps for it ("the channel "General" in the team "Payments""), or, for a
 /// channel of a listed team, by the team's ("a channel of the team "Payments""). None when
 /// `standin` keeps no name for either.
-pub(super) fn channel(standin: &StandIn, team: &str, channel: &str) -> Option<String> {
+pub(crate) fn channel(standin: &StandIn, team: &str, channel: &str) -> Option<String> {
     let watched = standin.channels.iter().find(|watched| {
         watched
             .channel_id
             .as_deref()
             .is_some_and(|id| channels::same_id(id, channel))
     });
-    let named = |name: &str| Some(channels::clean(name)).filter(|name| !name.is_empty());
-    if let Some(name) = watched.and_then(|watched| named(&watched.channel)) {
-        return Some(match watched.and_then(|watched| named(&watched.team)) {
-            Some(team) => format!("the channel \"{name}\" in the team \"{team}\""),
-            None => format!("the channel \"{name}\""),
-        });
+    if let Some(name) = watched.and_then(|watched| in_team(&watched.team, &watched.channel)) {
+        return Some(name);
     }
+    let named = |name: &str| Some(channels::clean(name)).filter(|name| !name.is_empty());
     standin
         .teams
         .iter()
         .find(|listed| channels::same_id(&listed.id, team))
         .and_then(|listed| named(&listed.name))
         .map(|team| format!("a channel of the team \"{team}\""))
+}
+
+/// The channel named `channel` of the team named `team`, as the owner reads it: "the channel
+/// "General" in the team "Payments"", or "the channel "General"" when its team has no name.
+/// None when the channel has none.
+pub(crate) fn in_team(team: &str, channel: &str) -> Option<String> {
+    let named = |name: &str| Some(channels::clean(name)).filter(|name| !name.is_empty());
+    let name = named(channel)?;
+    Some(match named(team) {
+        Some(team) => format!("the channel \"{name}\" in the team \"{team}\""),
+        None => format!("the channel \"{name}\""),
+    })
 }
 
 #[cfg(test)]

@@ -97,6 +97,11 @@ pub struct Grade {
     pub kind_right: bool,
     /// Whether its repository was right.
     pub repo_right: bool,
+    /// The kind the owner says was right, when triage's was wrong (#2564): a kind of the
+    /// actions catalog, or a verdict that names no kind (`act`, `fyi` or `none`). Triage reads
+    /// it when it triages the request again (see [`super::triage::prompt`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_kind: Option<String>,
 }
 
 /// A place a request was asked: the source and where there, with a link to it.
@@ -105,10 +110,38 @@ pub struct Place<'a> {
     pub source: Source,
     #[serde(rename = "where")]
     pub place: &'a str,
+    /// Where, in words, if its items named it (see [`super::Arrived::place_name`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<&'a str>,
     /// When it was last asked there, in seconds since the Unix epoch.
     pub at: u64,
+}
+
+impl Place<'_> {
+    /// Where, as the owner reads it: its name, or else, for a Teams chat or channel (whose
+    /// place is an ID that means nothing to them, like `19:…@thread.v2`), what kind of place it
+    /// is, or else the place itself, such as a mail folder or a repository (#2564).
+    pub fn shown(&self) -> String {
+        if let Some(name) = self.name.filter(|name| !name.trim().is_empty()) {
+            return name.to_owned();
+        }
+        if self.source != Source::Teams {
+            return self.place.to_owned();
+        }
+        let id = self.place.trim().to_ascii_lowercase();
+        let kind = if id.ends_with("@unq.gbl.spaces") {
+            "a 1:1 chat"
+        } else if id.starts_with("19:meeting_") {
+            "a meeting chat"
+        } else if crate::standin::channels::is_channel(&id) {
+            "a Teams channel"
+        } else {
+            "a group chat"
+        };
+        kind.to_owned()
+    }
 }
 
 /// A request a handler handed over to the owner (see [`crate::inbox::actions::follows`]), as its
@@ -165,6 +198,7 @@ impl Request {
         let mut places: Vec<Place> = Vec::new();
         for item in &self.items {
             let link = item.link.as_deref();
+            let name = item.place_name.as_deref();
             match places
                 .iter_mut()
                 .find(|p| p.source == item.source && p.place == item.place)
@@ -172,10 +206,12 @@ impl Request {
                 Some(place) => {
                     place.at = item.at;
                     place.link = link.or(place.link);
+                    place.name = name.or(place.name);
                 }
                 None => places.push(Place {
                     source: item.source,
                     place: &item.place,
+                    name,
                     link,
                     at: item.at,
                 }),
@@ -432,6 +468,22 @@ impl Requests {
     /// were right. A grade of the same triage replaces the one before. Fails for a request
     /// with no triage.
     pub fn grade(&mut self, id: &str, at: u64, kind_right: bool, repo_right: bool) -> Result<()> {
+        self.grade_with(id, at, kind_right, repo_right, None)
+    }
+
+    /// [`Requests::grade`], with the kind the owner says was right when triage's was wrong
+    /// (`right_kind`, see [`Grade::right_kind`]), which only a wrong kind may have.
+    pub fn grade_with(
+        &mut self,
+        id: &str,
+        at: u64,
+        kind_right: bool,
+        repo_right: bool,
+        right_kind: Option<String>,
+    ) -> Result<()> {
+        if kind_right && right_kind.is_some() {
+            bail!("only a wrong kind can be given the right one");
+        }
         let request = self.get_mut(id)?;
         let Some(triage) = &request.triage else {
             bail!("request {id} has no triage to grade yet");
@@ -444,6 +496,7 @@ impl Requests {
             repo: triage.repo.clone(),
             kind_right,
             repo_right,
+            right_kind,
         };
         request
             .grades
@@ -515,6 +568,7 @@ mod tests {
                 name: "Ada".into(),
             },
             place: place.into(),
+            place_name: None,
             link: None,
             subject: String::new(),
             text: text.into(),
@@ -603,6 +657,47 @@ mod tests {
         let second = requests.add(item(Source::Mail, "m4", "inbox", repo_only, NOW));
         assert!(matches!((&first, &second), (Added::New(a), Added::New(b)) if a != b));
         assert_eq!(requests.requests.len(), 4);
+    }
+
+    /// A place shows its name, the latest its items gave; a Teams place with none shows what
+    /// kind of chat it is, never its ID; another source's place shows as it is.
+    #[test]
+    fn a_place_shows_its_name_or_what_kind_of_teams_chat_it_is_never_its_id() {
+        let mut requests = Requests::default();
+        let text = format!("Review {WIDGETS_PR}?");
+        let mut named = item(Source::Teams, "t1", "19:abc@thread.v2", &text, NOW);
+        named.place_name = Some("the group chat \"Old\"".into());
+        let Added::New(id) = requests.add(named) else {
+            panic!("a new request")
+        };
+        let mut renamed = item(Source::Teams, "t2", "19:abc@thread.v2", &text, NOW + 1);
+        renamed.place_name = Some("the group chat \"Release\"".into());
+        requests.add(renamed);
+        let request = requests.get(&id).unwrap();
+        let places = request.places();
+        assert_eq!(places[0].shown(), "the group chat \"Release\"");
+        assert_eq!(request.items[0].place_shown(), "the group chat \"Old\"");
+
+        let shown = |source: Source, place: &str| {
+            let place = Place {
+                source,
+                place,
+                name: None,
+                link: None,
+                at: NOW,
+            };
+            place.shown()
+        };
+        let one_on_one = "19:a_b@unq.gbl.spaces";
+        assert_eq!(shown(Source::Teams, one_on_one), "a 1:1 chat");
+        let meeting = "19:meeting_xyz@thread.v2";
+        assert_eq!(shown(Source::Teams, meeting), "a meeting chat");
+        assert_eq!(
+            shown(Source::Teams, "19:abc@thread.tacv2"),
+            "a Teams channel"
+        );
+        assert_eq!(shown(Source::Teams, "19:abc@thread.v2"), "a group chat");
+        assert_eq!(shown(Source::Mail, "inbox"), "inbox");
     }
 
     /// An item that names the things of two requests joins them into the oldest, which is

@@ -1562,7 +1562,7 @@ fn run_standin_place(command: StandinPlaceCommand) -> Result<()> {
 
 /// Watches a Teams channel, looked up through Work IQ, stops watching one, or lists them.
 async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
-    use proofkin::standin::{StandIn, channels, places};
+    use proofkin::standin::{StandIn, channels};
     match command {
         StandinChannelCommand::Add {
             team,
@@ -1578,23 +1578,8 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
                 picked_topics(&standin, pick.clone())?;
             }
             let client = channels::connect(&profile)?;
-            let mut found = channels::resolve(&client, &team, &channel).await?;
-            let (team_id, channel_id) = (
-                found.team_id.clone().unwrap_or_default(),
-                found.channel_id.clone().unwrap_or_default(),
-            );
-            let outside = places::outsiders(&client, &profile, &team_id, &channel_id).await;
-            let (replaced, shown) = StandIn::update_channels(&profile.standin_path(), |standin| {
-                let before = standin.clone();
-                found.topics = picked_topics(standin, pick)?;
-                let replaced = standin.add_channel(found.clone());
-                // A channel set live before it was looked up goes live only as Go live allows.
-                proofkin::standin::going_live::check_going_live(&profile, &before, standin)?;
-                let saved = standin.channels.iter().find(|saved| saved.same(&found));
-                let shown = saved.unwrap_or(&found).describe(&profile.name);
-                Ok((replaced, shown))
-            })?;
-            let done = if replaced {
+            let added = channels::add(&profile, &client, &team, &channel, pick).await?;
+            let done = if added.replaced {
                 "still watches"
             } else {
                 "now watches"
@@ -1604,9 +1589,9 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
                  agent reads it while you are away",
                 profile.name
             );
-            println!("  {shown}");
-            if let Some(why) = outside {
-                println!("  {}", places::take_messages_only(why));
+            println!("  {}", added.shown);
+            if let Some(why) = added.take_messages_only {
+                println!("  {why}");
             }
         }
         StandinChannelCommand::Remove {

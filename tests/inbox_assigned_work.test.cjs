@@ -330,6 +330,40 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   assert.equal(S.inboxState.follows.find((f) => f.id === following.id).status, "stopped");
   assert.deepEqual(toasts, []);
 
+  // ---------- members no peer or squad matches, and no handler made from it (#2564) ----------
+  // Saved all the same, each member no peer or squad matches shows a warning under the
+  // settings, and the toast says so.
+  const warning = `devbox9, a member of ${APP}, matches no peer on your allowlist: plans for its work run there only once you allow a peer by that name, or fix the name`;
+  const warned = { ...assigned(saved, [following, done]), handler: false, unknown_members: [{ repo: APP, member: "devbox9", warning }] };
+  await fire($("#inbox-assigned-change"), "click");
+  answer = () => ({ body: warned });
+  await fire(form, "submit");
+  assert.equal(requests.splice(0).length, 1);
+  assert.equal(dialog.open, false);
+  assert.deepEqual(toasts.splice(0), [{ text: "Saved the assigned-work settings, with a warning under Assigned work", kind: undefined }]);
+  assert.deepEqual($("#inbox-assigned-warnings").children.map(words), [`Warning: ${warning}.`]);
+  // No handler made from it: the card says nothing takes the work, and offers to add one.
+  assert.equal($("#inbox-assigned-none").hidden, false);
+  assert.equal(words($("#inbox-assigned-none-text")),
+    "No handler is made from these settings yet, so nothing plans the work assigned to you: add the assigned-work handler to start.");
+  assert.equal(words($("#inbox-assigned-add")), "Add the assigned-work handler…");
+  // Review of #2564: files it checks with that can't be read are said, the settings and the
+  // work it follows showing all the same; not knowing of a handler isn't said to be none.
+  const render = vm.runInContext("renderInboxAssigned", sandbox);
+  S.inboxState.assigned = {
+    ...warned, handler: null, unknown_members: [],
+    handler_error: "reading inbox/handlers.json: expected value", members_error: "reading squads.json: expected value",
+  };
+  render();
+  assert.deepEqual($("#inbox-assigned-warnings").children.map(words), [
+    "Your handlers couldn't be read, so whether one runs these settings isn't known: reading inbox/handlers.json: expected value.",
+    "Your allowlist or squads couldn't be read, so the members weren't checked: reading squads.json: expected value.",
+  ]);
+  assert.equal($("#inbox-assigned-none").hidden, true);
+  assert.equal($("#inbox-assigned-settings").children.length, 6, "its settings still show");
+  S.inboxState.assigned = warned;
+  render();
+
   // ---------- starting from the built-in ----------
   // Add a handler… with Start from assigned-work brings its kind and its follow-through, which
   // the handler is added with, and keeps the built-in's actions while none is ticked.
@@ -342,13 +376,29 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
       { action: "plan", about: "draft a plan and start it on your peers", policy: "practice" },
     ],
   });
-  answer = () => ({ body: handlers([]) });
-  await S.loadInboxHandlers();
-  answer = (call) => {
+  const offers = (call) => {
     if (call === "GET /api/standin") return { body: { offer: { knowledge: [], skills: [], mcp: [] } } };
     if (call === "GET /api/inbox/repos") return { body: { repos: [] } };
     return assert.fail(`no answer for ${call}`);
   };
+  // Add the assigned-work handler… loads the handlers first when they aren't, then opens Add a
+  // handler with it picked, its kind and follow-through in; Cancel goes back to it.
+  answer = (call) => (call === "GET /api/inbox/actions" ? { body: handlers([]) } : offers(call));
+  await fire($("#inbox-assigned-add"), "click");
+  await tick();
+  assert.equal(requests.splice(0)[0], "GET /api/inbox/actions");
+  assert.equal($("#inbox-handler-dialog").open, true);
+  assert.equal(words($("#inbox-handler-h")), "Add a handler");
+  assert.equal($("#inbox-handler-builtin").value, "assigned-work");
+  assert.equal(document.activeElement, $("#inbox-handler-builtin"));
+  assert.equal($("#inbox-handler-kind").value, "work-item");
+  assert.equal($("#inbox-handler-kind").hasAttribute("readonly"), true);
+  assert.equal($("#inbox-handler-follow").checked, true);
+  await fire($("#inbox-handler-cancel"), "click");
+  assert.equal($("#inbox-handler-dialog").open, false);
+  assert.equal(document.activeElement, $("#inbox-assigned-add"));
+  assert.deepEqual(requests, []);
+  answer = offers;
   await fire($("#inbox-handler-add"), "click");
   requests.length = 0;
   assert.equal($("#inbox-handler-dialog").open, true);
@@ -369,8 +419,10 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   assert.deepEqual(sentHandler.follow, FOLLOW_THROUGH);
   assert.equal("actions" in sentHandler, false, "it keeps the built-in's actions");
   assert.equal($("#inbox-handler-dialog").open, false);
+  // Made, the card no longer says none is.
+  assert.equal($("#inbox-assigned-none").hidden, true);
 
-  console.log("ok: Settings › Inbox › Inbox actions shows the assigned-work handler's settings and changes them whole, saying a wrong line or the agent's refusal under its field, lists each plan it follows through with Extend… and Stop, and a handler started from it keeps its follow-through");
+  console.log("ok: Settings › Inbox › Inbox actions shows the assigned-work handler's settings and changes them whole, saying a wrong line or the agent's refusal under its field, warns of each member no peer or squad matches, lists each plan it follows through with Extend… and Stop, says when no handler is made from it and opens Add a handler with it picked, and a handler started from it keeps its follow-through");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

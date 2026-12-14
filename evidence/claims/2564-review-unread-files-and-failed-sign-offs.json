@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ASSIGNED-WORK-UNREAD-FILES",
+      "area": "inbox",
+      "claim": "A file the assigned-work settings are checked with that can't be read hides none of them, and isn't shown as a clean answer (#2564, review): GET /api/inbox/assigned-work and `proofkin inbox assigned-work show --json` still answer the settings and the work it follows through, with handler null and why in handler_error when the handlers can't be read, and unknown_members empty with why in members_error when the allowlist or the squads can't be read, secrets redacted; the Assigned work card says each, and doesn't say no handler is made from them. GET /api/inbox answers why the handlers' kinds couldn't be read (kinds_error), which the grade form says under the right kind's choices.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::assigned_work_says_which_files_it_could_not_read_and_still_shows_its_settings",
+        "inbox::the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alone",
+        "ui::inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs"
+      ]
+    },
+    {
+      "id": "INBOX-FAILED-SIGN-OFF",
+      "area": "inbox",
+      "claim": "A sign-off of an Approve the agent couldn't take, while the change still waits as it was shown, offers Retry, which signs off the same SHA-256 again (#2564, item 9, review); one tried and failed, kept failed, offers no Retry, as a change is never tried twice, and its card says why and the safe next step: make it yourself where it acts if it is still wanted, or, when its handler runs on the request again, answer what it proposes then.",
+      "tests": [
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo"
+      ]
+    }
+  ]
+}

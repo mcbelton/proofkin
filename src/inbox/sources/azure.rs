@@ -280,6 +280,7 @@ async fn work_items(
                 name: by,
             },
             place: target.clone(),
+            place_name: None,
             link: Some(format!(
                 "{}/{}/_workitems/edit/{id}",
                 azure.organization_url(),
@@ -402,6 +403,7 @@ async fn pull_requests(
                 name: by,
             },
             place: target.clone(),
+            place_name: None,
             link: Some(azure.pull_request_url(number)),
             subject: title.to_owned(),
             text: format!(

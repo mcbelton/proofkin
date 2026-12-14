@@ -163,6 +163,14 @@ listed as such, and doesn't count.
 `repo set` changes only what you give it. `--channel` and `--keyword` replace the whole list.
 A change that isn't valid changes nothing and says why.
 
+In the web UI, the dialog (**Inbox settings** on the repository's row under Settings › GitHub
+and the tracker) checks before it asks the agent that work items name their organization and
+project, or a GitHub repository as owner/repo, and that each channel row names its channel.
+What the agent still refuses is said in the agent's words, with a path shown as typed (an area
+path's backslashes as they are), and marks and focuses the field it names: a bad area path
+marks **Area paths**, not **Organization**. The dialog's title and its **Cancel** and **Save
+changes** stay in view while only its fields scroll, at 1366×768 and 390×844 too.
+
 ```text
 proofkin inbox repo set github.com/contoso-labs/widgets --keyword widget --keyword gizmo --channel Widgets/General --profile alice
 proofkin inbox repo set https://dev.azure.com/fabrikam-dev/Gadgets/_git/app --on --boards fabrikam-dev/Gadgets --area-path "Gadgets\App" --work --profile alice
@@ -170,11 +178,14 @@ proofkin inbox repo list --profile alice
 ```
 
 The Teams source reads a repository's channel only once it knows both the team's ID and the
-channel's ID. Neither `repo set` nor the dialog looks those IDs up. It takes them from the
-channel of the same team and name (or the same channel ID) that you listed for the stand-in
-with `proofkin standin channel add <team> <channel>`, which looks them up. A channel named
-without its team takes them only when one channel the stand-in lists has that name. So to have
-the Inbox read a repository's channel, list it for the stand-in too.
+channel's ID. Neither `repo set` nor the dialog's Save changes looks those IDs up. They take
+them from the channel of the same team and name (or the same channel ID) that you listed for
+the stand-in, which looks them up: with `proofkin standin channel add <team> <channel>`, or with
+**Add to the stand-in** on the channel's row in the dialog, which does the same through the
+agent (`POST /api/standin/channels`, see [the stand-in](stand-in.md)) and says under the row
+what it did, or why it couldn't. A channel named without its team takes them only when one
+channel the stand-in lists has that name. So to have the Inbox read a repository's channel,
+list it for the stand-in too.
 
 ## Requests
 
@@ -185,6 +196,14 @@ characters, and the subject, names and places to 300. An item also keeps whether
 with you only on Cc, and whether you already answered it. You answered an item if you wrote
 after it in its Teams chat or thread.
 
+Where it was asked reads as a person would say it, never as an ID: a one-on-one chat as `your
+chat with Ada`, a group or meeting chat by its topic (`the group chat "Design review"`), a
+channel by its name and team (`the channel "General" in the team "Widgets"`), each as the
+stand-in names them ([docs/stand-in.md](stand-in.md)). A Teams place with no name known, such
+as an item kept before Proofkin saved place names, says what kind it is: `a 1:1 chat`, `a
+meeting chat`, `a Teams channel` or `a group chat`. The panel, `proofkin inbox list`,
+`proofkin inbox show` and the daily digest all say it so (`Teams: a group chat`, never
+`Teams: 19:design@thread.v2`).
 Proofkin finds what each item is about (its **refs**): the work items, issues, pull requests
 and repositories it links to or names. It reads GitHub and Azure DevOps links and `AB#123`, and
 also uses the refs its source gives. Items that share a work item, issue or pull request join
@@ -196,7 +215,7 @@ A request is in one of these states:
 | State | What it means |
 | --- | --- |
 | `waiting` | Triage says it needs action. It waits for you |
-| `new` | Not triaged yet, or to be triaged again |
+| `new` | Not triaged yet, or to be triaged again. The panel says why when it can: the Inbox is off, or triage can't run |
 | `triaged` | Triage says it is for your information or needs nothing |
 | `ignored` | You ignored it. A later message about it doesn't bring it back. Retriage does |
 
@@ -233,12 +252,27 @@ A look triages at most 5 requests with the model, starting with those asked long
 stops at the model's first failure and tries again later. A triage that says act makes the
 request wait for you. The agent's log says only how many requests triage sorted.
 
+A request that isn't triaged says why, not only that it waits for the agent's next look:
+
+- **The Inbox is off**, with no repository on for it: "turn on a repository's Inbox settings"
+  (the panel's note above the list links to them);
+- **Triage can't run**, when its last try failed because the model it runs on isn't signed
+  in: "Copilot isn't signed in". Another failure, such as a timeout, is retried at the next
+  look, and the request says it waits for that look.
+
+The panel's head shows the last triage error once, with when it happened, in its words, not on
+every request, and clears it once a look runs without failing.
+
 ## Grading triage
 
 You grade a request's triage in the web UI's Inbox panel: **Grade…**, then whether its
-**kind** was right and whether its **repository** was right. Grading the same triage again
-replaces the earlier grade. When a request is triaged again, its new triage gets a grade of
-its own.
+**kind** was right and whether its **repository** was right. With a wrong kind, **The right
+kind** can name the kind that was right: one your handlers handle, or a verdict (needs action
+with no kind, for your information, or needs nothing). Triage reads it the next times it
+triages that request, as your correction, until you grade a later triage's kind wrong again.
+Each question's error ("Say whether its kind was
+right.") goes away once you answer it. Grading the same triage again replaces the earlier
+grade. When a request is triaged again, its new triage gets a grade of its own.
 
 The panel's **How often triage was right** shows, for each kind, how many graded triages had
 the right kind, the right repository, and both. A triage that named no kind counts by its
@@ -310,24 +344,33 @@ their policies, when `auto` acts, its follow, instructions, skills, tools and bu
 built-in handler's own settings, and **Change…**, **Turn off** (or **Turn on**) and **Remove**,
 which asks first. Under them, **What it follows now** lists the handler's follows that still
 follow, each with where it stands, its runs and looks, when it looks next and its deadline:
-**Extend…** gives one more hours or runs, and **Stop** ends it once you confirm, which takes it
-off the list (see [Follows](#follows)). **Add a handler…** opens the same form as **Change…**:
+**Extend…** gives one more hours or runs, within the follow's limits (its fields carry them as
+`min` and `max` and say so as you type), and **Stop** ends it once you confirm, which takes it
+off the list (see [Follows](#follows)). Above them, one line says what handlers do, and **How the
+Inbox's handlers work** opens the rest. **Add a handler…** opens the same form as **Change…**.
+Its title, one line on what a handler does (with **How a handler works** to open the rest) and
+its buttons stay in view while its sections scroll:
 
 - **Start from**: a built-in handler, such as **pr-review**
   ([Pull request reviews](#pull-request-reviews)) or **assigned-work** ([Work items](#work-items)),
   or a kind of your own. It shows only when you add a handler. A built-in handler picked fills
-  the form with its kind and what a handler made from it starts with: its mode, actions and
-  follow, when it has one, and its own settings at their defaults, which you can change before
-  you add it;
+  the form with its kind, what it covers (unless you typed your own) and what a handler made
+  from it starts with: its mode, actions and follow, when it has one, and its own settings at
+  their defaults, which you can change before you add it. What it covers left as the
+  built-in's is saved as the built-in's, so it follows the built-in's own;
 - the **kind** and **what it covers**, in a line, and whether it is **on**. A handler's kind
-  can't be changed;
+  can't be changed; a kind of your own needs what it covers. Picking a built-in handler fills
+  **What it covers** with the built-in's line (unless you typed your own), so you see, and can
+  edit, what will be saved;
 - **Where it takes requests**: a box for each place. All ticked is everywhere the Inbox reads;
   untick all and the form asks for one;
 - its **instructions**, its **skills** (those it has show; search for another, or **Show all
-  skills**) and its read-only **MCP tools**, ticked one by one, or typed for a server that
+  skills**; none is fine, since skills are optional, and the form says so in a muted hint, not
+  as a warning) and its read-only **MCP tools**, ticked one by one, or typed for a server that
   doesn't list them, from the same choices a stand-in topic has;
 - **What it may do**: **Practice or live** first: in practice, it drafts every change for you
-  to grade, whatever the policies below. Then tick each action it may take, then pick its
+  to grade, whatever the policies below. Then tick each action it may take (at least one,
+  unless a built-in handler gives its own), then pick its
   policy and, with **Add a repository**, a connected repository's own. Approving shows `ask`
   until you change it, and offers `auto` only in a repository's own policy, never while
   automatic approvals are forbidden (a repository it approves in on its own already keeps
@@ -343,9 +386,18 @@ off the list (see [Follows](#follows)). **Add a handler…** opens the same form
 - **Follow**: until its pull request is approved, merged or closed, its work item or issue is
   resolved, its mail is answered, or a condition of your own; every so many minutes, for so
   many hours and runs at most;
-- **Its daily budget**.
+- **Its daily budget**: model calls (1 to 1000), Work IQ calls (0 to 600) and its follows' looks
+  (1 to 5000).
 
-A field the agent refuses shows under it, in its words, and what you typed stays.
+The form checks the required fields and ranges itself first, before it asks the agent: a field
+missing, or a number that isn't a whole number within its bounds, is said under that field in
+its label's words ("Give Follows' looks a day as a whole number from 1 to 5000."), and that
+field gets the focus. What the agent still refuses is shown under its own field as a sentence,
+with the actions it names said as their boxes say them rather than by their internal names;
+the field is marked and focused, and what you typed stays: a follow's minutes, hours or runs
+mark that field, not **Follow**; its looks a day mark **Follows' looks a day**, not **Model
+calls a day**; and the actions mark each action's box. The dialog's title stays in view and so
+do its buttons while its body scrolls, and its intro is one line.
 
 ### Commands for handlers
 
@@ -1176,7 +1228,9 @@ drafted or started, reads again. Show and change them under **Assigned work** in
 Inbox › Inbox actions, whose **Change…** saves them whole, with `proofkin inbox assigned-work
 show` and `set` (see [Commands](#commands)), or write the file. Without it, the handler takes
 work in every repository on for your Inbox, assigned to the accounts they are connected with,
-and drafts no plan, since no member may work on a repository.
+and drafts no plan, since no member may work on a repository. While no handler is made from
+the built-in, the **Assigned work** card says so, as the CLI does, with an **Add the
+assigned-work handler…** button that opens **Add a handler…** with **assigned-work** picked.
 
 ```json
 {
@@ -1199,7 +1253,12 @@ A file that isn't valid stops the handler's runs, saying what is wrong, until yo
 plan isn't drafted or started with it. `set` and **Change…** check them first: a repository
 that isn't connected, a member or a name that isn't one, or taking away what they don't have is
 refused, naming what is wrong, and changes nothing. A repository named by its URL is kept as
-the Inbox names it, each member once and without its `@`, and each host in lower case.
+the Inbox names it, each member once and without its `@`, and each host in lower case. A member
+that is well formed but no peer on your allowlist or squad of yours matches (`#any` always
+does) isn't refused, since the peer or the squad can come later, but plans for that
+repository's work run there only once it does: the **Assigned work** card warns about each
+such name, naming its repository (a typo would mean no plan ever runs), and so does the toast
+when you save.
 
 ```text
 > proofkin inbox assigned-work set --members github.com/contoso-labs/widgets=devbox1,#work --me github.com=alice-gh --profile alice
@@ -1224,7 +1283,10 @@ bound. Change it with the handler's follow ([Follows](#follows)).
 
 The web UI's API manages handlers: `GET` and `POST /api/inbox/actions`, and `PUT` and
 `DELETE /api/inbox/actions/{kind}`. Like the rest of the Inbox, it answers your own session
-only. A wrong field is refused, named, and changes nothing. When a change turns on approving
+only. A wrong field is refused, named, and changes nothing: one of a handler's `follow`,
+`budget` or `settings` is named with its own, such as `follow.every_mins`,
+`budget.looks_per_day` or `settings.max_lines` (`{"error": "...", "field":
+"budget.looks_per_day"}`); a whole one that isn't an object as itself. When a change turns on approving
 on its own in a repository, the answer's `notice` says your organization may require a human
 reviewer. `POST` and `PUT` take a handler's settings as `GET` answers them: `PUT` changes only
 the fields it is given. `mode` is `practice` or `live`; `places` a list of places, or `null`
@@ -1270,27 +1332,35 @@ The assigned-work handler's settings ([Its settings](#its-settings)) have a rout
 
 | Route | What it does |
 | --- | --- |
-| `GET /api/inbox/assigned-work` | Answers its settings (`settings`, or null with why they aren't valid, `error`) and the plans it follows through (`follows`, newest first, 100 at most, each as `GET /api/inbox/follows` answers it) |
+| `GET /api/inbox/assigned-work` | Answers its settings (`settings`, or null with why they aren't valid, `error`), whether a handler is made from them (`handler`, null with why, secrets redacted, in `handler_error` when the handlers can't be read), the members no peer or squad of yours matches (`unknown_members`, each `{"repo", "member", "warning"}`; empty, with why in `members_error`, when your allowlist or squads can't be read, as the card says), and the plans it follows through (`follows`, newest first, 100 at most, each as `GET /api/inbox/follows` answers it) |
 | `PUT /api/inbox/assigned-work` | Replaces them, `{"work_repositories_only", "me", "members"}`: each given replaces what it had, `me` (names by host) and `members` (members by repository) each whole. It answers them as `GET` does |
 
-What is wrong is refused with 400, naming the field, and changes nothing.
+What is wrong is refused with 400, naming the field, and changes nothing. A member no peer or
+squad matches isn't wrong: `PUT` saves it and its answer lists it under `unknown_members`.
 
 ## The Inbox panel
 
-The Inbox panel is in the web UI's **Tasks** pane. It lists the requests waiting for you
+The Inbox panel is in the web UI's **Tasks** pane, and the address `#inbox` brings it into
+view at any width: on a phone it opens the **Tasks** tab (never **Conversation**), and it
+expands the pane and the panel if they are folded. Its head says in one line what the Inbox is;
+**How the Inbox works**, folded under it, says the rest. It lists the requests waiting for you
 first, then those not triaged yet, then the rest, each group newest first. Ignored requests
 are folded under **Ignored**. Its head counts the requests waiting for you, and the changes
 that wait for your sign-off and the practice drafts that wait for your grade. Each request
 shows:
 
-- what it is about, who asked, and where and when;
-- its triage and why, and what's missing;
-- your grade.
+- what it is about, who asked, and where and when (a place by its chat's topic or channel's
+  name, never its ID, as [Requests](#requests) says);
+- its triage and why, and what's missing, or why it isn't triaged yet (see [Triage](#triage));
+- your grade of its triage, with the right kind when you named one.
+
+When triage's last look failed, the panel's head says when and why, until a look runs without
+failing. A practice draft's grade is confirmed as "Graded the draft: small edits".
 
 A request itself offers only four buttons:
 
 - **Open**: opens it where it was asked, in a new tab. It shows only for https links;
-- **Ignore**;
+- **Ignore**: focus goes to the next request, or to the **Ignored** fold when none is left;
 - **Triage again**;
 - **Grade…**.
 
@@ -1298,7 +1368,8 @@ Under them, **What your handlers did** with it:
 
 - **Its follows**: what each follows and until when, where it stands, its runs and looks, when
   it looks next and stops at the latest, or how it ended and what showed it. While it follows,
-  **Extend…** gives it more hours or runs, and **Stop** ends it.
+  **Extend…** gives it more hours or runs, each field saying the most it can have (never past
+  14 days from when it started, nor 100 runs), and **Stop** ends it.
 - **Its runs**, newest first: which handler ran and when, how it ended and why, its model and
   calls, and what it dropped or left out, folded. Then each proposal: its action and where it
   stands, what it acts on, the policy it went by and why, its text, and its **Exact change**,
@@ -1310,7 +1381,12 @@ Under them, **What your handlers did** with it:
     **Send the reply**, **Post the comment**, **Post the review**, **Approve**, **Start the
     plan** or **File it**) signs off exactly the change shown and makes it, once. A sign-off
     refused, for a change edited elsewhere since you were shown it, says why and shows the
-    change as it is now, to sign off again;
+    change as it is now, to sign off again. A sign-off the agent couldn't take, while the change
+    still waits as you were shown it, shows its error with **Retry** beside it, which signs off
+    the same change, by the same SHA-256, again;
+  - a change **tried and failed**: why, and no Retry, as Proofkin never tries a change twice;
+    the card says what to do instead: make it yourself where it acts if it is still wanted, or,
+    when what it acts on moved, answer what its handler proposes when it runs again;
   - a **change made**: how it ended with a link to it, and **Undo**, which asks first, where its
     host allows, or why it can't be undone.
 
@@ -1322,7 +1398,7 @@ it.
 
 | Command | What it does |
 | --- | --- |
-| `proofkin inbox list [--state waiting\|new\|triaged\|ignored] [--all] [--json] --profile P` | Lists the requests in the panel's order, one line each: its ID, state, what triage said, and when and where it was last asked, then what it is about. Ignored requests are left out unless you add `--all` or `--state ignored`. `--json` adds how often triage was right, per kind |
+| `proofkin inbox list [--state waiting\|new\|triaged\|ignored] [--all] [--json] --profile P` | Lists the requests in the panel's order, one line each: its ID, state, what triage said, and when and where it was last asked (a Teams place by its topic or channel's name, as the panel shows it), then what it is about. Ignored requests are left out unless you add `--all` or `--state ignored`. `--json` adds how often triage was right, per kind |
 | `proofkin inbox show <id> [--json] --profile P` | Shows a request: each place it was asked, with its link; what it is about; its triage, with why, how sure and by which model; your grade; and its items |
 | `proofkin inbox ignore <id> --profile P` | Ignores a request |
 | `proofkin inbox retriage <id> --profile P` | Has a request triaged again at the agent's next look, ignored or not |

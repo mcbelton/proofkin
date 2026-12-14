@@ -113,6 +113,9 @@ pub struct Arrived {
     pub sender: Sender,
     /// Where it was asked: the chat's or channel's ID, the mail folder, or the repository.
     pub place: String,
+    /// Where it was asked, as the owner reads it, when the place is an ID that means nothing
+    /// to them: a Teams chat's or channel's name (#2564), like `your chat with Ana`.
+    pub place_name: Option<String>,
     /// A link that opens it in its source, if the source gave one.
     pub link: Option<String>,
     pub subject: String,
@@ -144,6 +147,9 @@ pub struct Item {
     /// Where it was asked.
     #[serde(rename = "where")]
     pub place: String,
+    /// Where it was asked, in words (see [`Arrived::place_name`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place_name: Option<String>,
     /// A link that opens it in its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
@@ -203,6 +209,11 @@ impl Item {
                 name: cut(&redacted(&arrived.sender.name), MAX_NAME_CHARS),
             },
             place: cut(&redacted(&arrived.place), MAX_NAME_CHARS),
+            place_name: arrived
+                .place_name
+                .as_deref()
+                .map(|name| cut(&redacted(name), MAX_NAME_CHARS))
+                .filter(|name| !name.is_empty()),
             link,
             subject: cut(&subject, MAX_SUBJECT_CHARS),
             text: cut(&text, MAX_TEXT_CHARS),
@@ -216,6 +227,18 @@ impl Item {
     /// Whether it is the same message as `other`: the same ID in the same source.
     pub fn same(&self, other: &Self) -> bool {
         self.source == other.source && self.id == other.id
+    }
+
+    /// Where it was asked, as the owner reads it (see [`Place::shown`]).
+    pub fn place_shown(&self) -> String {
+        let place = Place {
+            source: self.source,
+            place: &self.place,
+            name: self.place_name.as_deref(),
+            link: None,
+            at: self.at,
+        };
+        place.shown()
     }
 }
 
@@ -317,6 +340,7 @@ mod tests {
                 name: "Ada".into(),
             },
             place: "chat-1".into(),
+            place_name: None,
             link: None,
             subject: "A review".into(),
             text: text.into(),

@@ -287,7 +287,7 @@ async fn the_daily_digest_goes_once_each_morning_in_full_by_mail_and_only_counts
     assert!(text.contains("(github.com/contoso-labs/widgets)"), "{text}");
     assert!(text.contains(WIDGETS_PR), "{text}");
     assert!(
-        text.contains("asked in Teams: 19:widgets@thread.v2, 2026-12-14 16:00"),
+        text.contains("asked in Teams: a group chat, 2026-12-14 16:00"),
         "{text}"
     );
     assert!(!text.contains("javascript"), "{text}");

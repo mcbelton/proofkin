@@ -88,7 +88,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -96,7 +96,7 @@ use super::act::{
     self, Answer, Checks, GIT_VERSION, NO_PLANNER, Planner, Repository, Rest, Thread,
 };
 use super::builtin::{About, BuiltIn, Declined, Gathered, Material, ReplyTo, Round, Ruled, Ruling};
-use super::handlers::{ActionKind, ActionPolicy, Follow, Mode, Policy, Until};
+use super::handlers::{ActionKind, ActionPolicy, FieldError, Follow, Mode, Policy, Until};
 use crate::inbox::triage::Owner;
 use crate::inbox::{Item, Ref, Request, Source};
 use crate::llm::thousands;
@@ -246,32 +246,46 @@ impl Default for Settings {
 
 impl Settings {
     /// The settings `kept` (a handler's) set, the others at their defaults; or why they aren't
-    /// valid.
+    /// valid, naming the setting that isn't when one is (see [`FieldError`]).
     pub fn of(kept: &Map<String, Value>) -> anyhow::Result<Self> {
         let mut settings: Self = serde_json::from_value(Value::Object(kept.clone())).context(
             "max_lines and max_files are whole numbers, max_reviews_per_day too, squad a \
              squad's name, and tone professional, friendly or brief",
         )?;
-        ensure!(
-            (1..=MAX_LINES).contains(&settings.max_lines),
-            "the handler reviews pull requests of 1 to {} lines at most, not {}",
-            thousands(MAX_LINES.into()),
-            thousands(settings.max_lines.into())
-        );
-        ensure!(
-            (1..=MAX_FILES).contains(&settings.max_files),
-            "the handler reviews pull requests of 1 to {MAX_FILES} files at most, not {}",
-            thousands(settings.max_files.into())
-        );
-        ensure!(
-            (1..=MAX_REVIEWS_PER_DAY).contains(&settings.max_reviews_per_day),
-            "the handler reviews a pull request 1 to {MAX_REVIEWS_PER_DAY} times a day, not {}",
-            thousands(settings.max_reviews_per_day.into())
-        );
+        if !(1..=MAX_LINES).contains(&settings.max_lines) {
+            return Err(FieldError::wrap(
+                "settings.max_lines",
+                anyhow!(
+                    "the handler reviews pull requests of 1 to {} lines at most, not {}",
+                    thousands(MAX_LINES.into()),
+                    thousands(settings.max_lines.into())
+                ),
+            ));
+        }
+        if !(1..=MAX_FILES).contains(&settings.max_files) {
+            return Err(FieldError::wrap(
+                "settings.max_files",
+                anyhow!(
+                    "the handler reviews pull requests of 1 to {MAX_FILES} files at most, not {}",
+                    thousands(settings.max_files.into())
+                ),
+            ));
+        }
+        if !(1..=MAX_REVIEWS_PER_DAY).contains(&settings.max_reviews_per_day) {
+            return Err(FieldError::wrap(
+                "settings.max_reviews_per_day",
+                anyhow!(
+                    "the handler reviews a pull request 1 to {MAX_REVIEWS_PER_DAY} times a day, \
+                     not {}",
+                    thousands(settings.max_reviews_per_day.into())
+                ),
+            ));
+        }
         if let Some(squad) = &settings.squad {
             let name = squad.trim().trim_start_matches('#');
             crate::profile::validate_name(name)
-                .with_context(|| format!("squad: {name:?} isn't a squad's name"))?;
+                .with_context(|| format!("squad: {name:?} isn't a squad's name"))
+                .map_err(|e| FieldError::wrap("settings.squad", e))?;
             settings.squad = Some(name.to_owned());
         }
         Ok(settings)

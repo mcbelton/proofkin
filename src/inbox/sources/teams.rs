@@ -27,7 +27,7 @@ use serde_json::Value;
 use super::{Answered, Look, Meter, OnRepo, Stop, call_function, fetch, secs, text_of};
 use crate::inbox::{Arrived, Sender};
 use crate::standin::channels::{self, Checkpoint as ChannelCheckpoint};
-use crate::standin::chats::{self, ME, graph_link, time_of, values};
+use crate::standin::chats::{self, ME, graph_link, names, time_of, values};
 use crate::standin::listening::Mode;
 use crate::standin::{StandIn, stand_in_label};
 use crate::workiq::changes::html_text;
@@ -79,12 +79,16 @@ pub struct Places {
     /// The channels listed for the stand-in, then those of the repositories on for the Inbox,
     /// each once, by their team's ID and their own.
     pub channels: Vec<(String, String)>,
+    /// The names the owner listed chats by, by their IDs in lower case.
+    pub chat_names: BTreeMap<String, String>,
+    /// Each of [`Places::channels`] in words, as the owner reads it, by its ID in lower case.
+    pub channel_names: BTreeMap<String, String>,
 }
 
 impl Places {
     /// The places `standin` lists (not those it is off in), and the channels of `repos` whose
     /// IDs are known, or that the stand-in has looked up (see
-    /// [`crate::inbox::ChannelRef::ids`]).
+    /// [`crate::inbox::ChannelRef::ids`]), with the names they are known by.
     pub fn of(standin: &StandIn, repos: &[OnRepo]) -> Self {
         let chats = standin
             .chats
@@ -92,23 +96,53 @@ impl Places {
             .filter(|chat| chat.mode != Mode::Off && id_ok(&chat.id))
             .map(|chat| chat.id.clone())
             .collect();
+        let chat_names = standin
+            .chats
+            .iter()
+            .filter(|chat| !chat.name.trim().is_empty())
+            .map(|chat| (chat.id.trim().to_ascii_lowercase(), chat.name.clone()))
+            .collect();
         let listed = standin
             .channels
             .iter()
             .filter(|channel| channel.mode != Mode::Off)
             .filter_map(|channel| Some((channel.team_id.clone()?, channel.channel_id.clone()?)));
-        let about = repos
+        let about: Vec<(&crate::inbox::ChannelRef, (String, String))> = repos
             .iter()
             .flat_map(|(settings, _)| &settings.channels)
-            .filter_map(|channel| channel.ids(&standin.channels));
+            .filter_map(|channel| Some((channel, channel.ids(&standin.channels)?)))
+            .collect();
         let mut channels: Vec<(String, String)> = Vec::new();
-        for (team, channel) in listed.chain(about) {
+        for (team, channel) in listed.chain(about.iter().map(|(_, ids)| ids.clone())) {
             let known = channels.iter().any(|(_, id)| id == &channel);
             if id_ok(&team) && id_ok(&channel) && !known {
                 channels.push((team, channel));
             }
         }
-        Self { chats, channels }
+        let mut channel_names = BTreeMap::new();
+        for (team, channel) in &channels {
+            let named = names::channel(standin, team, channel).or_else(|| {
+                about
+                    .iter()
+                    .filter(|(_, ids)| &ids.1 == channel)
+                    .find_map(|(about, _)| names::in_team(&about.team, &about.channel))
+            });
+            if let Some(name) = named {
+                channel_names.insert(channel.trim().to_ascii_lowercase(), name);
+            }
+        }
+        Self {
+            chats,
+            channels,
+            chat_names,
+            channel_names,
+        }
+    }
+
+    /// The channel `channel` in words, if it has a name.
+    fn channel_name(&self, channel: &str) -> Option<String> {
+        let id = channel.trim().to_ascii_lowercase();
+        self.channel_names.get(&id).cloned()
     }
 }
 
@@ -127,6 +161,8 @@ struct Chat<'a> {
     id: &'a str,
     kind: &'a str,
     topic: &'a str,
+    /// What the chat list says of it, which names it (see [`names::inbox_chat`]).
+    listing: &'a Value,
     /// Its checkpoint: what is newer is new.
     floor: i64,
 }
@@ -200,6 +236,7 @@ pub async fn look(
                 id,
                 kind: text_of(chat, "chatType"),
                 topic: text_of(chat, "topic"),
+                listing: chat,
                 floor,
             });
         }
@@ -241,7 +278,11 @@ pub async fn look(
                     continue;
                 }
                 let id = format!("{}/{}", chat.id, text_of(message, "id"));
-                if let Some(arrived) = reader.arrived(message, id, chat.id, chat.topic, at) {
+                if let Some(mut arrived) = reader.arrived(message, id, chat.id, chat.topic, at) {
+                    let listed = places.chat_names.get(&chat.id.to_ascii_lowercase());
+                    let sender = (arrived.sender.id.as_str(), arrived.sender.name.as_str());
+                    let listed = listed.map(String::as_str);
+                    arrived.place_name = names::inbox_chat(chat.listing, &owner, sender, listed);
                     look.items.push(arrived);
                 }
             }
@@ -296,7 +337,8 @@ pub async fn look(
             if let Some(at) = time_of(message.get("createdDateTime")).filter(|&at| at > floor) {
                 newest = newest.max(at);
                 let id = format!("{channel}/{root}");
-                if let Some(arrived) = reader.arrived(message, id, channel, "", at) {
+                if let Some(mut arrived) = reader.arrived(message, id, channel, "", at) {
+                    arrived.place_name = places.channel_name(channel);
                     look.items.push(arrived);
                 }
             }
@@ -359,7 +401,8 @@ pub async fn look(
                     thread.root,
                     text_of(reply, "id")
                 );
-                if let Some(arrived) = reader.arrived(reply, id, thread.channel, "", at) {
+                if let Some(mut arrived) = reader.arrived(reply, id, thread.channel, "", at) {
+                    arrived.place_name = places.channel_name(thread.channel);
                     look.items.push(arrived);
                 }
             }
@@ -446,6 +489,7 @@ impl Reader<'_> {
                 name: text_of(user, "displayName").to_owned(),
             },
             place: place.to_owned(),
+            place_name: None,
             link,
             subject: subject.to_owned(),
             text: text.to_owned(),

@@ -31990,6 +31990,71 @@ async fn standin_channels_saved_through_the_api_are_the_ones_channel_list_shows_
     agent.shutdown().await;
 }
 
+/// The Inbox settings' Add to the stand-in (#2564, item 18): POST /api/standin/channels adds a
+/// Teams channel to the stand-in as `proofkin standin channel add` does, looked up through the
+/// fake Work IQ CLI, only with the access token. It answers the channel with its IDs, that it
+/// is new, the channel in words and why questions there get only take-a-message replies;
+/// added again, that it replaced the one watched. The channel is then the one `channel list`
+/// and GET /api/standin/listening give. A channel it can't find, or a request without the
+/// team, is refused in Proofkin's words, changing nothing.
+#[tokio::test]
+async fn the_inbox_settings_add_a_channel_to_the_stand_in_as_channel_add_does() {
+    const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+    const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+
+    let root = tempfile::tempdir().unwrap();
+    let profiles = root.path().join("profiles");
+    let (profile, agent, port, token) =
+        standin_ui(&profiles, Arc::new(StandinModel::default())).await;
+    let (_bin, _cli_state) = standin_workiq_in_mode(&profile, "teams");
+    let path = "/api/standin/channels";
+    let releases = json!({ "team": "payments", "channel": "RELEASES" });
+    let anonymous = call_ui(port, None, "POST", path, releases.clone()).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+
+    let added = standin_call(port, &token, "POST", path, releases.clone(), 200).await;
+    assert_eq!(
+        added["channel"],
+        json!({
+            "team": "Payments", "team_id": PAYMENTS, "channel": "Releases", "channel_id": RELEASES
+        }),
+        "{added}"
+    );
+    assert_eq!(added["replaced"], false);
+    let shown = added["shown"].as_str().unwrap();
+    assert!(shown.starts_with("Payments / Releases"), "{added}");
+    let why = added["take_messages_only"].as_str().unwrap();
+    assert!(
+        why.starts_with("Questions there get only take-a-message replies"),
+        "{added}"
+    );
+    let again = standin_call(port, &token, "POST", path, releases, 200).await;
+    assert_eq!(again["replaced"], true, "{again}");
+
+    let listening = "/api/standin/listening";
+    let watched = standin_call(port, &token, "GET", listening, Value::Null, 200).await;
+    let channels = watched["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 1, "{watched}");
+    assert_eq!(channels[0]["channel_id"], RELEASES);
+    assert_eq!(channels[0]["looked_up"], true);
+
+    let file = profile.standin_path();
+    let kept = std::fs::read(&file).unwrap();
+    let nowhere = json!({ "team": "Payments", "channel": "Nowhere" });
+    let refused = standin_call(port, &token, "POST", path, nowhere, 400).await;
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("no channel named \"Nowhere\""), "{refused}");
+    let no_team = json!({ "channel": "Releases" });
+    let refused = standin_call(port, &token, "POST", path, no_team, 400).await;
+    assert_eq!(refused["field"], "team", "{refused}");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        kept,
+        "a refusal changed the file"
+    );
+    agent.shutdown().await;
+}
+
 /// `proofkin standin channel add` and the Where it listens tab's channels (from the fake Work
 /// IQ CLI's teams) say why questions in a channel get only take-a-message replies, from the
 /// same check the stand-in makes before answering there: shared with a team of another
@@ -35489,7 +35554,11 @@ fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_sta
 /// one no longer connected without Inbox settings), and Inbox settings opens a dialog that
 /// sends them with PUT /api/inbox/repos, asks for what it needs inline, keeps a channel's IDs
 /// while it is unchanged, says "Saving…", keeps what was typed on a refusal, and goes back to
-/// its button (tests/inbox.test.cjs, run in node).
+/// its button. Its title and intro stay above its fields, and its error and buttons below them,
+/// only the fields scrolling; a refusal naming one of its fields, such as an area path, marks and
+/// focuses that field; and a channel's Add to the stand-in adds it there through POST
+/// /api/standin/channels, saying "Adding…", then what the stand-in did or why it couldn't under
+/// its row (#2564) (tests/inbox.test.cjs, run in node).
 #[test]
 fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
@@ -35552,8 +35621,14 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
 /// defaults: the size limit, reviews of a pull request a day, the reply's tone and the squad,
 /// each sent as null at its default, a missing number said inline and the agent's refusal under
 /// them; Change… shows them over their defaults, and its card says them in the agent's words.
-/// Each handler's card lists what it follows now (not what ended, nor another handler's), each
-/// with where it stands, its next look and its deadline: Extend… gives it more time, and Stop
+/// Issue #2564: the dialog checks before sending what it can (what a kind of the owner's own
+/// covers, an action ticked, each number a whole one within its input's bounds) and says what is
+/// wrong under that input; the agent's refusal of a follow's, a budget's or a setting's own field
+/// (follow.every_mins, budget.looks_per_day, settings.squad…) shows under that input, as a
+/// sentence, action names as their boxes say them; Start from fills what it covers unless the
+/// owner typed it, sent empty while it is the built-in's; a handler without skills says so in a
+/// hint. Each handler's card lists what it follows now (not what ended, nor another handler's),
+/// each with where it stands, its next look and its deadline: Extend… gives it more time, and Stop
 /// asks first, shows a refusal in the agent's words, then drops it from the card. A digital
 /// worker's agent has no Inbox, and the card says so (tests/inbox_actions.test.cjs, run in node).
 #[test]
@@ -35584,7 +35659,9 @@ fn inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and
 /// shows the new deadline, in the Inbox panel too; Stop asks first, says "Stopping…", shows a
 /// refusal on its card, and shows it stopped. Add a handler… started from the built-in brings
 /// its kind and its follow-through, which the handler is added with, keeping the built-in's
-/// actions (tests/inbox_assigned_work.test.cjs, run in node).
+/// actions. Each member no peer or squad matches shows a warning, saved all the same; while no
+/// handler is made from the settings the part says so, and Add the assigned-work handler… opens
+/// Add a handler with it picked (#2564) (tests/inbox_assigned_work.test.cjs, run in node).
 #[test]
 fn inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs() {
     let cases =

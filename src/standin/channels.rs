@@ -515,7 +515,7 @@ pub(super) fn thread_ok(channel: &str, thread: &Thread) -> bool {
 
 /// Whether `id` is a Teams channel's rather than a chat's: a channel's ends with
 /// `@thread.tacv2` (or `@thread.skype`, in older teams); a group chat's with `@thread.v2`.
-pub(super) fn is_channel(id: &str) -> bool {
+pub(crate) fn is_channel(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
     id.ends_with("@thread.tacv2") || id.ends_with("@thread.skype")
 }
@@ -855,6 +855,52 @@ pub async fn resolve(client: &Client, team: &str, channel: &str) -> Result<Chann
         channel: found.name.clone(),
         channel_id: Some(found.id.clone()),
         ..Channel::default()
+    })
+}
+
+/// What [`add`] did: the channel as the stand-in saved it, whether it replaced one it watched,
+/// the channel in words (see [`Channel::describe`]), and why questions there get only
+/// take-a-message replies, when they do (see [`super::places::take_messages_only`]).
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub channel: Channel,
+    pub replaced: bool,
+    pub shown: String,
+    pub take_messages_only: Option<String>,
+}
+
+/// Watches the channel `channel` of the team `team`, as `proofkin standin channel add` and the
+/// web UI's Inbox settings do: looks it up through `client` (see [`resolve`]), checks who can
+/// read it (see [`super::places::outsiders`]), and saves it in `profile`'s stand-in with the
+/// topics `pick` (none: those it has, or else the stand-in's default), replacing the channel it
+/// is (see [`StandIn::add_channel`]). A channel set live before it was looked up goes live only
+/// as Go live allows (see [`super::going_live::check_going_live`]).
+pub async fn add(
+    profile: &Profile,
+    client: &Client,
+    team: &str,
+    channel: &str,
+    pick: Option<PlaceTopics>,
+) -> Result<Added> {
+    let mut found = resolve(client, team, channel).await?;
+    let (team_id, channel_id) = (
+        found.team_id.clone().unwrap_or_default(),
+        found.channel_id.clone().unwrap_or_default(),
+    );
+    let outside = super::places::outsiders(client, profile, &team_id, &channel_id).await;
+    let (replaced, saved) = StandIn::update_channels(&profile.standin_path(), |standin| {
+        let before = standin.clone();
+        found.topics = standin.check_place_topics(pick)?;
+        let replaced = standin.add_channel(found.clone());
+        super::going_live::check_going_live(profile, &before, standin)?;
+        let saved = standin.channels.iter().find(|saved| saved.same(&found));
+        Ok((replaced, saved.unwrap_or(&found).clone()))
+    })?;
+    Ok(Added {
+        shown: saved.describe(&profile.name),
+        channel: saved,
+        replaced,
+        take_messages_only: outside.map(super::places::take_messages_only),
     })
 }
 
@@ -1263,6 +1309,47 @@ mod tests {
         for kept in ["PRIVATE", "payments@contoso.com", "teams.microsoft.com"] {
             assert!(!files.contains(kept), "{kept} was kept: {files}");
         }
+    }
+
+    /// [`add`], which `proofkin standin channel add` and the Inbox settings' Add to the
+    /// stand-in share, looks the channel up and saves it in the stand-in, in practice, saying it
+    /// added it, with take-a-message replies only while its readers can't be checked; added
+    /// again, it replaces the one saved, keeping its status, and says so. A channel it can't
+    /// find changes nothing.
+    #[tokio::test]
+    async fn adding_a_channel_looks_it_up_saves_it_once_and_says_whether_it_replaced_one() {
+        let alice = Alice::new(teams_and_channels(), 600);
+        let path = alice.profile.standin_path();
+
+        let added = add(&alice.profile, &alice.client, "payments", "releases", None)
+            .await
+            .unwrap();
+        assert!(!added.replaced);
+        assert_eq!(added.channel.team_id.as_deref(), Some(PAYMENTS));
+        assert_eq!(added.channel.channel_id.as_deref(), Some(RELEASES));
+        assert_eq!(added.channel.status, Some(PlaceStatus::Practice));
+        assert!(added.shown.contains("Payments"), "{}", added.shown);
+        assert!(added.shown.contains("Releases"), "{}", added.shown);
+        let why = added.take_messages_only.as_deref().unwrap_or_default();
+        assert!(
+            why.starts_with("Questions there get only take-a-message replies"),
+            "{why}"
+        );
+        let saved = StandIn::load(&path).unwrap();
+        assert_eq!(saved.channels, std::slice::from_ref(&added.channel));
+
+        let again = add(&alice.profile, &alice.client, PAYMENTS, RELEASES, None)
+            .await
+            .unwrap();
+        assert!(again.replaced);
+        assert_eq!(again.channel, added.channel);
+        assert_eq!(StandIn::load(&path).unwrap().channels.len(), 1);
+
+        let error = add(&alice.profile, &alice.client, "payments", "nowhere", None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("nowhere"), "{error:#}");
+        assert_eq!(StandIn::load(&path).unwrap(), saved);
     }
 
     /// `channel add` refuses, saying why in Proofkin's words and never Work IQ's: an empty

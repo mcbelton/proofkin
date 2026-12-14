@@ -80,8 +80,11 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 }
 
 /// The requests, those waiting for the owner first, without their messages; how many are in
-/// each state; how often triage was right per kind, by the owner's grades; and whether the
-/// Inbox is on.
+/// each state; how often triage was right per kind, by the owner's grades; whether the Inbox
+/// is on; why a request not triaged yet waits, when the next look can't triage it
+/// (`untriaged`, see [`triage::status`]), and why the last look failed (`triage_error`); and
+/// the kinds a grade may name as right (`kinds`: the actions catalog's, then the verdicts; the
+/// verdicts only, with why, `kinds_error`, when the catalog can't be read).
 pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let requests = Requests::load(&profile).map_err(failed)?;
@@ -103,11 +106,36 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
             .count();
         counts.insert(view::state_name(state).to_owned(), json!(count));
     }
+    let on = inbox_on(&profile)?;
+    let status = triage::status::TriageStatus::load(&profile).map_err(failed)?;
+    let triage_error = status
+        .failed
+        .as_ref()
+        .map(|failure| json!({ "error": failure.error, "at_ms": failure.at.saturating_mul(1000) }));
+    // A catalog that can't be read leaves the verdicts only, with why (`kinds_error`, secrets
+    // redacted): the list still loads.
+    let (catalogs, kinds_error) = match triage::Catalogs::load(&profile) {
+        Ok(catalogs) => (catalogs, None),
+        Err(e) => (
+            triage::Catalogs::default(),
+            Some(crate::redact::redact(&format!("{e:#}")).0),
+        ),
+    };
+    let kinds: Vec<&str> = catalogs
+        .actions
+        .iter()
+        .map(|action| action.kind.as_str())
+        .chain(triage::VERDICT_KINDS)
+        .collect();
     Ok(Json(json!({
-        "on": inbox_on(&profile)?,
+        "on": on,
         "requests": listed,
         "counts": counts,
         "tallies": triage::tallies(&requests),
+        "untriaged": status.untriaged(on),
+        "triage_error": triage_error,
+        "kinds": kinds,
+        "kinds_error": kinds_error,
     })))
 }
 
@@ -177,24 +205,60 @@ pub(super) async fn retriage(
     change_request(&s, &id, |requests| requests.retriage(&id))
 }
 
-/// The owner's grade of the request's triage, `{"kind_right": bool, "repo_right": bool}`: a
-/// later grade of the same triage replaces it. Refuses a request with no triage yet, and
-/// another body, naming the field.
+/// The owner's grade of the request's triage, `{"kind_right": bool, "repo_right": bool}`, and,
+/// with a wrong kind, the kind that was right, `"right_kind"`: a kind of the actions catalog,
+/// or `act`, `fyi` or `none` for a request no kind fits (#2564). A later grade of the same
+/// triage replaces it. Refuses a request with no triage yet, and another body, naming the field.
 pub(super) async fn grade(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("grade", &body)?;
-    only("grade", body, &["kind_right", "repo_right"])?;
+    only("grade", body, &["kind_right", "repo_right", "right_kind"])?;
     let right = |field: &str| match body.get(field) {
         Some(Value::Bool(right)) => Ok(*right),
         _ => Err(refused(field, format!("{field} is true or false"))),
     };
     let (kind_right, repo_right) = (right("kind_right")?, right("repo_right")?);
+    let right_kind = match body.get("right_kind") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(kind)) if !kind_right => {
+            let kind = kind.trim();
+            // No handler's kind may be a verdict's name, so a verdict is known without the
+            // catalog: grading with one works while the catalog can't be read.
+            let verdict = triage::VERDICT_KINDS
+                .iter()
+                .find(|verdict| verdict.eq_ignore_ascii_case(kind))
+                .map(|verdict| (*verdict).to_owned());
+            let known = match verdict {
+                Some(verdict) => Some(verdict),
+                None => {
+                    let catalogs = triage::Catalogs::load(&owners(&s)?).map_err(failed)?;
+                    catalogs.kind(kind).map(str::to_owned)
+                }
+            };
+            Some(known.ok_or_else(|| {
+                refused(
+                    "right_kind",
+                    format!(
+                        "{kind:?} isn't a kind the Inbox knows: name one its handlers handle, \
+                         or act, fyi or none"
+                    ),
+                )
+            })?)
+        }
+        Some(Value::String(_)) => {
+            return Err(refused(
+                "right_kind",
+                "only a kind graded wrong can be given the right one",
+            ));
+        }
+        Some(_) => return Err(refused("right_kind", "right_kind is a kind, or null")),
+    };
     let now = crate::runs::unix_now();
     change_request(&s, &id, |requests| {
-        requests.grade(&id, now, kind_right, repo_right)
+        requests.grade_with(&id, now, kind_right, repo_right, right_kind)
     })
 }
 
@@ -288,7 +352,10 @@ pub(super) async fn set_repo(
     let change = change_of(body)?;
     let accounts = RepoAccounts::load(&profile.dir).map_err(failed)?;
     let repo = repos::named(&accounts, &name).map_err(|e| refused("repo", format!("{e:#}")))?;
-    let set = repos::set(&profile, &repo, change).map_err(|e| refused("repo", format!("{e:#}")))?;
+    let set = repos::set(&profile, &repo, change).map_err(|e| {
+        let field = repos::Invalid::field_of(&e).unwrap_or("repo");
+        refused(field, format!("{e:#}"))
+    })?;
     Ok(Json(json!({
         "repo": set.repo.to_string(),
         "line": view::describe_repo(&set, true),

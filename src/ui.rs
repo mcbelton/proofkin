@@ -2687,6 +2687,10 @@ async fn start_inner(
             "/api/standin/teams/{team}/channels",
             get(standin_listening::channels),
         )
+        .route(
+            "/api/standin/channels",
+            post(standin_listening::add_channel),
+        )
         .route("/api/inbox", get(inbox::list_requests))
         .route("/api/inbox/requests/{id}", get(inbox::get_request))
         .route("/api/inbox/requests/{id}/ignore", post(inbox::ignore))

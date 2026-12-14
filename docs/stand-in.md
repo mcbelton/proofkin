@@ -1229,6 +1229,15 @@ owner's group and meeting chats, teams and a team's channels to pick from, throu
 the stand-in's budget, with `GET /api/standin/chats`, `/api/standin/teams` and
 `/api/standin/teams/{teamId}/channels`, each with `?search=`.
 
+`POST /api/standin/channels` adds one channel as `channel add` does, `{"team", "channel"}` by
+their names or IDs: it looks them up through Work IQ on the stand-in's budget, saves the
+channel once, and answers it with its IDs (`channel`: `team`, `team_id`, `channel`,
+`channel_id`), whether it replaced one already listed (`replaced`), the line `channel add`
+prints (`shown`), and the take-a-message-only note when people outside the organization can
+read it (`take_messages_only`, else `null`). An empty name is refused with 400, naming the
+field; a team or channel it can't find with 400 too, saying why, as `channel add` does. A repository's Inbox settings use
+it for **Add to the stand-in** on a channel's row ([the Inbox](inbox.md)).
+
 Each chat, team and channel in `GET` and `PUT` carries `topics` (`"all"`, a list of topic
 names, or `null` for none of its own: all topics, or for a channel, its team's),
 `off_subject` (`stay-quiet`, `take-message`, or `null` for the default for its mode),

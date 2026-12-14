@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-GRADE-VERDICT-UNREAD-CATALOG",
+      "area": "inbox",
+      "claim": "While the handlers can't be read, GET /api/inbox offers only act, fyi and none as the right kind, with why in kinds_error, and the grade route still saves a wrong kind's grade naming one of those verdicts, which it knows without the actions catalog; one naming a handler's kind fails then and saves nothing (#2564, review).",
+      "tests": [
+        "inbox::a_grade_names_a_verdict_as_the_right_kind_while_the_handlers_cant_be_read"
+      ]
+    }
+  ]
+}

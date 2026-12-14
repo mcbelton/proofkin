@@ -11436,6 +11436,15 @@ flow left with Escape at Sources and reopened there from the place's row. Each s
 checks above and axe. The test agent has no Work IQ and no model, so the chat a search finds,
 the suggested subject and questions, and Try it's judged batch come from routes of the check's
 own ([e2e/ux/standin-setup.mjs](e2e/ux/standin-setup.mjs)), in the shape the agent's API gives.
+The `inbox-settings-light` and `inbox-settings-dark` projects
+(`e2e/tests/inbox-settings.spec.mjs`, #2564) check acme/app's Inbox settings at a laptop's
+window (1366 × 768) and a phone's (390 × 844): the title, Cancel and **Save changes** stay in
+view while only the fields scroll; an area path that isn't one is refused as typed, under
+Area paths; and a channel's **Add to the stand-in** says what it did, its Teams lookup from a
+route of the check's own ([e2e/ux/inbox-settings.mjs](e2e/ux/inbox-settings.mjs)). In
+Settings › Inbox, Assigned work says no handler is made from it and **Add the assigned-work
+handler…** opens Add a handler with it picked; members no peer or squad matches are saved with
+a warning each. They run on agents of their own, as they save assigned-work members.
 The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
 that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
@@ -11459,6 +11468,7 @@ npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
+npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work
 npx playwright test --project light -g "Plan table"
 npx playwright show-report ux-report/html
 node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C
@@ -13353,6 +13363,8 @@ nothing of the log goes to peers.
   Work IQ gives are neither kept nor logged. When two of your teams, or two channels of the
   team, have the same name, it lists their IDs: give the ID of the one you mean. A channel
   written by hand with names only is kept, and `channel list` says how to look it up.
+  **Add to the stand-in** on a channel's row in a repository's Inbox settings does the same
+  from the web UI (`POST /api/standin/channels`) and says what it did.
   `show` has a `channels` row, and both say the agent reads the channels looked up while you
   are away.
   Tests with a fake Work IQ prove it (claim STAND-CHANNELS in `evidence/claims.json`:
@@ -13704,7 +13716,10 @@ them in the web UI's **Tasks** pane and with `proofkin inbox list`, those that n
 first. You can ignore a request, have it triaged again, open it where it was asked, and grade
 its triage. It looks only while a connected repository is on for it
 (`proofkin inbox repo set <repo> --on`, or **Inbox settings** on the repository's row under
-**Settings › GitHub and the tracker**). When you set sign-off notices, it sends you a daily
+**Settings › GitHub and the tracker**). A request that isn't triaged says why (the Inbox is
+off, or triage can't run), and a place reads as its chat's topic or channel's name, never an
+ID. The panel's help is one line, with the rest under **How the Inbox works**. When you set
+sign-off notices, it sends you a daily
 digest through them. Its requests stay on your machine, for you alone, no longer than the
 stand-in log's retention period.
 
@@ -13727,7 +13742,11 @@ from the built-in **assigned-work** handler to have Proofkin propose a plan for 
 Azure Boards work item assigned to you in your repositories, run it only on the members you
 allow there, with a pull request, reply on the work once it starts, and follow it until its
 pull request merges, reporting progress there ([Work items](docs/inbox.md#work-items)). Its
-settings are under Settings › Inbox, and in `proofkin inbox assigned-work`.
+settings are under Settings › Inbox, and in `proofkin inbox assigned-work`; its card there warns
+about a member that matches no peer or squad and has an **Add the assigned-work handler…**
+button while no handler is made from it. The Inbox's handler form checks its fields before it
+sends them, shows an error the agent still gives under its own field, and keeps its title and
+buttons in view, as a repository's Inbox settings do.
 
 See [docs/inbox.md](docs/inbox.md) for its sources and budget, a repository's Inbox settings,
 triage and its grading, the handlers with their policies, actions and follows, the commands,
