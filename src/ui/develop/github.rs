@@ -132,6 +132,15 @@ pub(super) trait LeadGithub: Send + Sync {
         number: u64,
         comment: &str,
     ) -> Result<String>;
+    /// What each of `numbers` is in `repo`, the tracker's repository (see [`super::mentions`]):
+    /// an issue or a pull request, or neither (none), as GitHub says to the profile's GitHub
+    /// account. A number GitHub didn't answer for is left out.
+    async fn kinds(
+        &self,
+        profile: &Profile,
+        repo: &str,
+        numbers: &[u64],
+    ) -> Result<Vec<(u64, Option<after::ItemKind>)>>;
 }
 
 /// A check's latest run on the head of a pull request, as GitHub reports it.
@@ -667,6 +676,29 @@ impl LeadGithub for LiveGithub {
                 .context("this agent has no tracker: give the issue's repository as owner/name")?,
         };
         tracker.close_completed(number, comment).await
+    }
+
+    async fn kinds(
+        &self,
+        profile: &Profile,
+        repo: &str,
+        numbers: &[u64],
+    ) -> Result<Vec<(u64, Option<after::ItemKind>)>> {
+        let path = crate::tracker::Slot::Main.path(profile);
+        let tracker = crate::tracker::TrackerConfig::load(&path)?
+            .filter(|tracker| tracker.repo.eq_ignore_ascii_case(repo))
+            .with_context(|| format!("{repo} is no longer this agent's tracker"))?;
+        let creds = profile.github()?;
+        if !tracker.host.eq_ignore_ascii_case(&creds.host) {
+            bail!(
+                "tracker {repo} is on {}, but profile '{}' is signed in to GitHub on {}",
+                tracker.host,
+                profile.name,
+                creds.host
+            );
+        }
+        let api = crate::tracker::GhApi::new(creds);
+        super::mentions::kinds(&api, &tracker.repo, numbers).await
     }
 }
 

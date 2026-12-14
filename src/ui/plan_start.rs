@@ -32,7 +32,13 @@ pub(super) async fn create_plan_route(
                 "a lead session's plan is run without images: send it without them",
             ));
         }
-        let decided = develop::decide(&s, &request, develop::Answer::Edited(body.text)).await?;
+        // Carried out in a task of its own, which a browser that goes doesn't cancel.
+        let (shared, text) = (s.clone(), body.text);
+        let decided = tokio::spawn(async move {
+            develop::decide(&shared, &request, develop::Answer::Edited(text)).await
+        })
+        .await
+        .map_err(|e| internal(format!("running the edited plan stopped: {e}")))??;
         return Ok(Json(json!({
             "plan": decided["result"]["plan"],
             "steps": decided["result"]["steps"],

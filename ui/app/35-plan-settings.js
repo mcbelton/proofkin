@@ -289,9 +289,11 @@ function mergeHoldRow(t) {
     }, going ? "Releasing…" : "Release…"));
 }
 
+/** The Merging card's held pull requests, each with Release…: drawn while the list shows, else
+ * once it shows again (#2332). */
 function renderMergeHolds() {
   const list = $("#plan-merge-holds");
-  if (!list) return;
+  if (!list || deferWhileHidden(list, renderMergeHolds)) return;
   const held = mergeHeldSteps();
   // The Release… button that has focus keeps it when the list is drawn again.
   const focused = document.activeElement?.closest?.("[data-release-hold]");

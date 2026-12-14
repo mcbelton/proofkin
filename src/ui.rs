@@ -1767,6 +1767,8 @@ async fn start_inner(
     develop::watch::start(&shared, stopped_note.as_deref());
     develop::after::watch(&shared);
     develop::kept::watch(&shared);
+    // What the `#N` the lead sessions mention are, as their views ask (#2332).
+    develop::mentions::watch(&shared);
     // The open P0 issues of the linked repositories, and the priority labels of the issues of
     // the plans that wait or run (#1879).
     fix_main::start(&shared);

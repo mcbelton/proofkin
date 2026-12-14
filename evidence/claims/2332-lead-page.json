@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "DEVELOP-PULL-REQUESTS-NAMED-2332",
+      "area": "develop",
+      "claim": "In a lead session's conversation (issue #2332), a #N that the agent lists in a message's pull_requests, numbers of the session's mentions_repo, links to the pull request's page on GitHub and is named \"Pull request #N of owner/repo on GitHub (opens a new tab)\", in the owner's messages and the lead's; the message's other #N stay links named \"Issue #N of owner/repo on GitHub (opens a new tab)\". Until the agent names them, each is an issue, and once it does the messages are drawn again. While mentions_repo isn't the repository the page links #N to (in any case), none is named a pull request.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "ATTACH-PLAN-FILE-PICKER-2332",
+      "area": "message attachments",
+      "claim": "The + menu's Document takes a Proofkin plan file (.plan, in any case) as text (issue #2332): its picker's accept list has .plan, and the menu and the limits name text as (.txt, .plan). A .plan file picked, or dropped whatever type the browser gives it, shows as a Document under its own name and goes with the message under that name; one whose content isn't text is refused before anything is sent: \"broken.plan is named as a text document but isn't one\", with the limits.",
+      "tests": [
+        "ui::message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu"
+      ]
+    },
+    {
+      "id": "DEVELOP-KEPT-PLAN-SHOW-IN-TASKS-2332",
+      "area": "develop",
+      "claim": "An approved run_plan_after card (issue #2332) says \"You approved it · <when> · Show in Tasks\", its Show in Tasks described by the card's heading, as the change's result on the owner's answer says where the plan is: while Tasks › Waiting to start lists the kept plan, Show in Tasks focuses its entry there; once the plan ran, its plan's card, whether it ran at once (its issue had closed already) or later, as the session's Waiting plan started event names the plan for the same issue. When the waiting list changes, the card is drawn again: a plan that no longer waits and whose start the session hasn't heard of has no Show in Tasks, nor have two plans kept in one session for the same issue once they started, nor a rejected request.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "REASONING-DEFAULT-NAMES-ITS-SOURCE-2332",
+      "area": "models",
+      "claim": "The Reasoning list's first choice, in Run task, the plan draft and a new lead session's settings, names where the effort a task or lead that asks for none runs at comes from (issue #2332): for one agent, the default its Models settings set, \"max (this agent's default)\" on this agent or \"max (worker's default)\" on a peer (by the name the page shows it by); the least level it allows when it sets no default, \"low (the least level picky allows)\"; for a model that doesn't take that level, the nearest it takes, \"xhigh (nearest to worker's default, max)\"; \"The model's own default\" when the agent sets neither; \"Each peer's default\" for several peers; and \"None for this model\" for a model that takes no level.",
+      "tests": [
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
+        "ui::develop_runs_on_lists_this_agent_first_when_signed_in_and_gives_the_sign_in_command_when_not"
+      ]
+    },
+    {
+      "id": "DEVELOP-WATCH-COST-SHOWN-2332",
+      "area": "develop",
+      "claim": "Under Change, a Copilot session's watch settings say what keeping watch costs a day, from the agent's estimate (watch.estimate, issue #2332): \"Keeping watch would cost up to 1,500 premium requests a day: 100 turns on claude-opus-5.5, each counting as 15 premium requests.\" (\"costs\" once it keeps watch), for the turns a day typed in the field while the lead's turns allow them, else the agent's; where the model's multiplier isn't known, that the cost isn't either; and for a model above one premium request a turn, the lighter model the agent names, with what it would cost at those turns, and that a session keeps its model, so keeping watch on it takes a new session. Turns a day is described by the cost. A session with no estimate (Claude) shows neither.",
+      "tests": [
+        "ui::develop_shows_keeping_watch_its_turns_what_it_did_and_the_upkeep_tools_asks"
+      ]
+    }
+  ]
+}

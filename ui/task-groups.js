@@ -448,6 +448,8 @@ function taskGroupsClearFor(key) {
  * over the list says so, with the focus on its Clear; when Tasks hasn't it, `onGone()` runs,
  * else a toast says so. The card, or null. */
 function taskGroupsReveal(key, onGone = null) {
+  // A list put off while hidden (#2332) is drawn first, so the card found is its latest.
+  if (typeof drawPutOff === "function" && typeof document === "object") drawPutOff(document.getElementById("task-list"), true);
   const [kind, id] = String(key).split(":");
   const drawn = taskGroupsDrawn;
   const place = drawn ? taskGroupPlace(drawn.items, drawn.shown, key) : null;

@@ -654,7 +654,7 @@ const READ_WORDS: &[&str] = &["read", "reads", "follow", "follows", "see"];
 
 /// Words that say the step changes the files named after them (#2346): `Change src/x.rs`,
 /// `Add … to src/x.rs`, `Remove … from src/x.rs`, `Create docs/x.md`.
-const CHANGE_WORDS: &[&str] = &[
+pub(super) const CHANGE_WORDS: &[&str] = &[
     "add",
     "append",
     "change",
@@ -744,7 +744,7 @@ const SUBJECT_VERBS: &[&str] = &[
 const OBJECT_WORDS: &[&str] = &["how", "what", "when", "where", "whether", "which"];
 
 /// `word` without the marks around it, in lower case, with a typographic apostrophe as `'`.
-fn bare_word(word: &str) -> String {
+pub(super) fn bare_word(word: &str) -> String {
     word.trim_matches(|c: char| !c.is_alphanumeric())
         .replace('\u{2019}', "'")
         .to_lowercase()
@@ -752,7 +752,7 @@ fn bare_word(word: &str) -> String {
 
 /// Whether `word` ends a sentence: a full stop (not an abbreviation such as `e.g.`), a
 /// question or exclamation mark, or a semicolon.
-fn ends_sentence(word: &str) -> bool {
+pub(super) fn ends_sentence(word: &str) -> bool {
     let word = word.trim_end_matches(['"', '\'', '`', ')', ']', '*']);
     if word.ends_with(['?', '!', ';']) {
         return true;
@@ -765,7 +765,7 @@ fn ends_sentence(word: &str) -> bool {
 }
 
 /// Whether a line is an item of a list: `- `, `* `, `+ ` or `1.`.
-fn list_item(line: &str) -> bool {
+pub(super) fn list_item(line: &str) -> bool {
     let line = line.trim_start();
     let digits = line.chars().take_while(char::is_ascii_digit).count();
     line.starts_with(['-', '*', '+']) || (digits > 0 && line[digits..].starts_with(['.', ')']))
@@ -779,7 +779,7 @@ fn heading(line: &str) -> bool {
 }
 
 /// Whether `word` marks a list item: `-`, `*`, `+`, `1.` or `1)`.
-fn item_mark(word: &str) -> bool {
+pub(super) fn item_mark(word: &str) -> bool {
     let digits = word.trim_end_matches(['.', ')']);
     matches!(word, "-" | "*" | "+")
         || (!digits.is_empty()
@@ -788,7 +788,7 @@ fn item_mark(word: &str) -> bool {
 }
 
 /// Whether `word` (bare) says "not": `not`, `never`, `no`, `don't`, `avoid` (#2443).
-fn negative(word: &str) -> bool {
+pub(super) fn negative(word: &str) -> bool {
     matches!(
         word,
         "avoid" | "avoiding" | "cannot" | "neither" | "never" | "no" | "nor" | "not" | "without"

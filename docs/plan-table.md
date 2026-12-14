@@ -66,6 +66,8 @@ and links must stay inside the row, on one line.
   "Step ship-it's pull request, #1528, open, CI passing (opens a new tab)". The card in the graph
   says how the pull request stands in its text too.
 
-The table is drawn again each time the plan's steps change. The button or link that had the
+The table is drawn again each time the plan's steps change, while it shows: chosen again after
+the graph or the Timeline, it is drawn with the latest (issue
+[#2332](https://github.com/mcbelton/proofkin/issues/2332)). The button or link that had the
 focus keeps it, and the table's box takes it when that control is gone. The scroll position
 stays.

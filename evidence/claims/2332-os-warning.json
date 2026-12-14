@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "OS-WARNING",
+      "area": "plans",
+      "claim": "The plan check's operating system warning fires only on a step's explicit os= option or a clear request in its text to run on that system, never on prose that only mentions one (#2332). os= takes linux, windows and macos (in any case, a list, adding up when repeated) on steps a model runs, and is refused with another name and on a sign-off, pull request, team or @workiq step. A step with os= on a squad whose members all run other systems gets the warning naming the system and the squad, whatever its text says, with the systems its text asks for after those of os=; there is none when a member runs it or a member's system isn't known, and a step pinned to a peer is checked by that peer's system. A clear request is an instruction to run, rerun, test, build, check, verify, loop or reproduce there (first in its clause, after then, must or make sure to, or after and in an instruction; with where it runs before it too, in a list item or in parentheses) or a run passing there that the step waits for or must make true (once the loops pass on Linux, make sure the tests pass on Windows). A system named in a statement (CI runs on Linux, the test that fails on Windows, the e2e tests also run on macOS), as what something is about (the notes on Windows support, test coverage on Linux is low), in a clause of its own after a request, in an aside, in a clause that says not to, or in backticks asks for no runs, whatever system the squad's members run.",
+      "tests": [
+        "lib::plan::os_runs::an_os_option_warns_when_no_member_it_may_run_on_runs_its_system",
+        "lib::plan::os_runs::the_os_option_takes_linux_windows_or_macos_on_steps_a_model_runs",
+        "lib::plan::os_runs::a_clear_request_to_run_on_a_system_warns",
+        "lib::plan::os_runs::prose_that_mentions_windows_linux_or_macos_doesnt_warn"
+      ]
+    }
+  ]
+}

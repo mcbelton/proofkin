@@ -162,14 +162,22 @@ pub(in crate::ui) fn find(s: &Shared, id: &str) -> Result<Session, ApiError> {
 
 /// A session as the page shows it, with its running turn's live status, the plans its lead is
 /// drafting (`drafting`, see [`drafts`]), what its turns used (and each turn's cost: see
-/// [`cost::costs`]), the change its lead waits for the owner to approve, and its watch (see
-/// [`watch::view`]).
+/// [`cost::costs`]), the change its lead waits for the owner to approve (`approving` while the
+/// owner's approval of it is being carried out, see [`approve_in_background`]), its watch
+/// (see [`watch::view`]), and the pull requests its messages mention (see [`mentions::name`]).
 pub(super) fn view(s: &Shared, session: &Session) -> Value {
     let mut view = serde_json::to_value(session).unwrap_or_else(|_| json!({}));
     view["turn"] = s.develop.turn_view(&session.id).unwrap_or(Value::Null);
     view["drafting"] = json!(session.follow.drafts);
     view["usage"] = json!(session.usage());
     view["waiting"] = json!(session.waiting());
+    let approving = session
+        .waiting()
+        .map(|waiting| waiting.id.as_str())
+        .filter(|id| s.develop.is_deciding(id));
+    if approving.is_some() {
+        view["waiting"]["approving"] = json!(true);
+    }
     view["follow"] = follow::view(session);
     view["watch"] = watch::view(s, session);
     let costs = cost::costs(session, &cost::offered(s, session));
@@ -185,8 +193,14 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
                 let base = format!("/api/develop/sessions/{}/messages/{at}/images", session.id);
                 message["images"] = json!(crate::images::shown(&kept.images, &base));
             }
+            if let (Some(id), Some(asked)) = (approving, &kept.approval)
+                && asked.id == id
+            {
+                message["approval"]["approving"] = json!(true);
+            }
         }
     }
+    mentions::name(s, session, &mut view);
     view
 }
 
@@ -434,20 +448,32 @@ pub(in crate::ui) struct DecideBody {
     pub(super) decision: Option<String>,
 }
 
-/// `POST /api/develop/approvals/{id}`: the owner approves the change the lead asked for (it
-/// is made now) or rejects it, with a note if they like. A decision the lead proposed to
-/// remember or update may be approved as the owner rewords it (`decision`). What came of it is
-/// the lead's next turn.
+/// `POST /api/develop/approvals/{id}`: the owner approves the change the lead asked for or
+/// rejects it, with a note if they like. A decision the lead proposed to remember or update may
+/// be approved as the owner rewords it (`decision`). An approval is recorded and its change made
+/// in a task of this agent's own, not the request's (see [`approve_in_background`]): it answers
+/// at once with `approving` and the session, and a browser that stops waiting, or goes, doesn't
+/// stop the change. A rejection answers with what came of it, as [`decide`] does. What came of
+/// either is the lead's next turn, and reaches the page through the event stream.
 pub(in crate::ui) async fn approve(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<DecideBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let answer = answer_of(body)?;
+    if matches!(answer, Answer::Reject(_)) {
+        return decide(&s, &id, answer).await.map(Json);
+    }
+    approve_in_background(&s, &id, answer).map(|(reply, _)| Json(reply))
+}
+
+/// The owner's answer as `POST /api/develop/approvals/{id}`'s `body` gives it.
+pub(super) fn answer_of(body: DecideBody) -> Result<Answer, ApiError> {
     let note = trimmed(body.note)
         .map(|note| develop::check_message(&note))
         .transpose()
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let answer = match (body.approve, body.decision) {
+    Ok(match (body.approve, body.decision) {
         (true, Some(decision)) => Answer::Reworded {
             decision: decisions::checked(&decision).map_err(bad_request)?,
             note,
@@ -459,8 +485,7 @@ pub(in crate::ui) async fn approve(
         }
         (true, None) => Answer::Approve(note),
         (false, None) => Answer::Reject(note),
-    };
-    decide(&s, &id, answer).await.map(Json)
+    })
 }
 
 /// The owner's answer to a lead's request for approval.
@@ -476,38 +501,171 @@ pub(in crate::ui) enum Answer {
     },
 }
 
+/// A request for approval claimed while the owner's answer to it is carried out: its session,
+/// and the request, which waits.
+struct Claimed {
+    _deciding: Deciding,
+    session: Session,
+    approval: Approval,
+}
+
+fn no_request() -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "there is no such request for approval" })),
+    )
+}
+
+/// Claims request `id`, which waits for the owner's answer: refused while it is being answered
+/// already, so that its change is never made twice at once.
+fn claim(s: &Shared, id: &str) -> Result<Claimed, ApiError> {
+    if !develop::is_id(id) {
+        return Err(no_request());
+    }
+    let deciding = s
+        .develop
+        .deciding(id)
+        .ok_or_else(|| bad_request("this request is being answered already"))?;
+    let (session, approval) = Sessions::of(&s.info.profile)
+        .with_approval(id)
+        .map_err(internal)?
+        .ok_or_else(no_request)?;
+    if approval.state != Decision::Waiting {
+        return Err(bad_request("this request was answered already"));
+    }
+    Ok(Claimed {
+        _deciding: deciding,
+        session,
+        approval,
+    })
+}
+
+/// The decision the lead proposed in `approval`, as the owner reworded it (`decision`).
+fn reworded(approval: &Approval, decision: &str) -> Result<remember::Proposal, ApiError> {
+    remember::Proposal::of_request(&approval.tool, &approval.arguments)
+        .ok()
+        .and_then(|proposal| proposal.reworded(decision))
+        .ok_or_else(|| {
+            bad_request(
+                "only a decision the lead proposes to remember or update can be reworded: \
+                 approve or reject this request",
+            )
+        })
+}
+
+/// The task making the change of an approval (see [`approve_in_background`]); it ends with
+/// what [`decide`] answers.
+pub(in crate::ui) type Approving = tokio::task::JoinHandle<Result<Value, ApiError>>;
+
+/// Claims request `id` (see [`claim`]) and carries out the owner's approval of it (`answer`) in
+/// a task of this agent's own, which neither a browser that stops waiting nor one that goes
+/// cancels: what came of it is saved in the session, which the event stream says changed, and
+/// is the lead's next turn, as [`decide`] has it. A change that failed leaves the request
+/// waiting with its error, to be approved again or rejected. The task holds this agent busy
+/// until it ends, so that a restart waits for it, and while a restart waits none starts (see
+/// [`approval_work`]). Answers at once with `approving` and the session, its request
+/// `approving` (see [`view`]) until the task ends; and the task.
+pub(in crate::ui) fn approve_in_background(
+    s: &AppState,
+    id: &str,
+    answer: Answer,
+) -> Result<(Value, Approving), ApiError> {
+    let claimed = claim(s, id)?;
+    if let Answer::Reworded { decision, .. } = &answer {
+        reworded(&claimed.approval, decision)?;
+    }
+    let work = approval_work(s)?;
+    let reply = json!({ "approving": true, "session": view(s, &claimed.session) });
+    let session = claimed.session.id.clone();
+    let title = claimed.session.title.clone();
+    s.send(json!({ "type": "develop", "session": session }));
+    let shared = s.clone();
+    let approving = tokio::spawn(async move {
+        let _work = work;
+        let decided = settle(&shared, claimed, answer).await;
+        match &decided {
+            Err((_, Json(error))) => shared.system(
+                "warn",
+                format!(
+                    "{LEAD}: your approval in lead session \"{title}\" wasn't saved: {}",
+                    error["error"].as_str().unwrap_or("it failed")
+                ),
+            ),
+            // No one waits for this answer: why the lead didn't answer is told in its session.
+            Ok(reply) => {
+                if let Some(why) = reply["next_turn"].as_str()
+                    && !shared.develop.turns().contains_key(&session)
+                {
+                    let why = format!("The lead couldn't answer: {why}");
+                    let ended = Message::ended(Ended::Failed, &why, Vec::new(), now());
+                    let saved = Sessions::of(&shared.info.profile).update(&session, |session| {
+                        session.answer(ended);
+                        Ok(())
+                    });
+                    if let Err(e) = saved {
+                        shared.system(
+                            "warn",
+                            format!("Lead session \"{title}\": couldn't save why: {e:#}"),
+                        );
+                    }
+                    shared.system("warn", format!("Lead session \"{title}\": {why}"));
+                }
+            }
+        }
+        // Its request is no longer being approved.
+        shared.send(json!({ "type": "develop", "session": session }));
+        decided
+    });
+    Ok((reply, approving))
+}
+
+/// Holds this agent busy while the change of an approval is made in the background (see
+/// [`approve_in_background`]): neither a restart its owner asked for nor an upgrade's install
+/// cuts it short, which could leave a change made but not saved in its session, to be made
+/// again when the owner approves it again. While a restart waits, the approval is refused at
+/// once, as new work is (#1800): its request still waits, to be approved once the agent is back.
+fn approval_work(s: &Shared) -> Result<crate::agent::Work, ApiError> {
+    let restarting = || crate::ui::restarting(&crate::agent::Restarting.into());
+    if s.agent.restart_waits() {
+        return Err(restarting());
+    }
+    s.agent
+        .try_work(crate::agent::WorkKind::DevelopApproval)
+        .map_err(|error| {
+            // The restart may have just taken this agent idle.
+            if s.agent.restart_waits() {
+                restarting()
+            } else {
+                bad_request(error)
+            }
+        })
+}
+
 /// Answers the lead's request `id`: makes the change if the owner approves, records the
 /// answer in its session and starts the lead's next turn with it. Returns the session,
 /// what came of it (`outcome`, and `result` for a change made) and, if the next turn
 /// couldn't start, why (`next_turn`). A review whose pull request merged or closed meanwhile
 /// isn't posted: the session asks the owner instead to file its findings as an issue (see
-/// [`holds::offer`]), and the lead's next turn waits for that answer (`offered`).
+/// [`holds::offer`]), and the lead's next turn waits for that answer (`offered`). A change
+/// that failed leaves the request waiting, with its error (`failed`, see [`kept_open`]).
 pub(in crate::ui) async fn decide(
     s: &AppState,
     id: &str,
     answer: Answer,
 ) -> Result<Value, ApiError> {
-    let missing = || {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "there is no such request for approval" })),
-        )
-    };
-    if !develop::is_id(id) {
-        return Err(missing());
-    }
-    let _deciding = s
-        .develop
-        .deciding(id)
-        .ok_or_else(|| bad_request("this request is being answered already"))?;
+    let claimed = claim(s, id)?;
+    settle(s, claimed, answer).await
+}
+
+/// [`decide`], for request `claimed`.
+async fn settle(s: &AppState, claimed: Claimed, answer: Answer) -> Result<Value, ApiError> {
+    let Claimed {
+        _deciding,
+        session,
+        approval,
+    } = claimed;
+    let id = approval.id.as_str();
     let store = Sessions::of(&s.info.profile);
-    let (session, approval) = store
-        .with_approval(id)
-        .map_err(internal)?
-        .ok_or_else(missing)?;
-    if approval.state != Decision::Waiting {
-        return Err(bad_request("this request was answered already"));
-    }
     let origin = Origin::of(&session);
     let asked = &approval.summary;
     // The issue the owner is offered instead of a review that couldn't be posted.
@@ -516,12 +674,17 @@ pub(in crate::ui) async fn decide(
         Answer::Reject(note) => {
             remember::rejected(s, &origin, &approval);
             let released = holds::rejected(s, &origin, &approval).unwrap_or_default();
+            let failed = approval
+                .error
+                .as_deref()
+                .map(|error| format!(" Approving it had failed: {error}"))
+                .unwrap_or_default();
             (
                 Decision::Rejected,
                 note,
                 None,
                 Value::Null,
-                format!("I rejected your request to {asked}.{released}"),
+                format!("I rejected your request to {asked}.{failed}{released}"),
             )
         }
         Answer::Approve(note) => {
@@ -532,11 +695,16 @@ pub(in crate::ui) async fn decide(
                         record(s, &origin, &change, &approval.arguments, None, &refused);
                         refused
                     }
-                    None => carry_out(s, &origin, &change, &approval.arguments).await,
+                    None => match carry_out(s, &origin, &change, &approval.arguments).await {
+                        Err(e) if !e.is::<holds::Closed>() => {
+                            return kept_open(s, &session.id, id, &e);
+                        }
+                        outcome => outcome,
+                    },
                 },
                 Err(e) => Err(e),
             };
-            let made = made_call(&approval.tool, &approval.arguments, &outcome);
+            let made = made_call(&approval.tool, &approval.arguments, outcome.as_ref());
             match outcome {
                 Ok(done) => (
                     Decision::Approved,
@@ -564,41 +732,25 @@ pub(in crate::ui) async fn decide(
             }
         }
         Answer::Reworded { decision, note } => {
-            let proposal = remember::Proposal::of_request(&approval.tool, &approval.arguments)
-                .ok()
-                .and_then(|proposal| proposal.reworded(&decision))
-                .ok_or_else(|| {
-                    bad_request(
-                        "only a decision the lead proposes to remember or update can be \
-                         reworded: approve or reject this request",
-                    )
-                })?;
+            let proposal = reworded(&approval, &decision)?;
             let arguments = proposal.stored();
             let change = Change::Decisions(proposal);
-            let outcome = carry_out(s, &origin, &change, &arguments).await;
-            let made = made_call(&approval.tool, &arguments, &outcome);
-            let reworded = format!(
-                "I reworded the decision as \"{decision}\" and approved your request to {asked}"
-            );
-            match outcome {
-                Ok(done) => (
-                    Decision::Approved,
-                    note,
-                    Some(made),
-                    done.result,
-                    format!("{reworded}: {}.", done.text),
+            let done = match carry_out(s, &origin, &change, &arguments).await {
+                Ok(done) => done,
+                Err(e) => return kept_open(s, &session.id, id, &e),
+            };
+            let made = made_call(&approval.tool, &arguments, Ok(&done));
+            (
+                Decision::Approved,
+                note,
+                Some(made),
+                done.result,
+                format!(
+                    "I reworded the decision as \"{decision}\" and approved your request to \
+                     {asked}: {}.",
+                    done.text
                 ),
-                Err(e) => (
-                    Decision::Approved,
-                    note,
-                    Some(made),
-                    Value::Null,
-                    format!(
-                        "{reworded}, but it failed: {}",
-                        crate::redact::redact(&format!("{e:#}")).0
-                    ),
-                ),
-            }
+            )
         }
         Answer::Edited(plan) => {
             if approval.tool != "run_plan" {
@@ -608,7 +760,7 @@ pub(in crate::ui) async fn decide(
             }
             let arguments = json!({ "plan": plan });
             let outcome = carry_out(s, &origin, &Change::RunPlan(plan), &arguments).await;
-            let made = made_call("run_plan", &arguments, &outcome);
+            let made = made_call("run_plan", &arguments, outcome.as_ref());
             let done = outcome.map_err(|e| bad_request(format!("{e:#}")))?;
             (
                 Decision::Approved,
@@ -669,8 +821,29 @@ pub(in crate::ui) async fn decide(
     Ok(reply)
 }
 
+/// The change the owner approved for request `id` of session `session` failed with `error`:
+/// the request still waits, with the error, to be approved again or rejected, and the lead
+/// isn't told yet. Answers with the error (`failed`) and the session.
+fn kept_open(
+    s: &Shared,
+    session: &str,
+    id: &str,
+    error: &anyhow::Error,
+) -> Result<Value, ApiError> {
+    let error = crate::redact::redact(&format!("{error:#}")).0;
+    let saved =
+        Sessions::of(&s.info.profile).update(session, |session| session.failed(id, &error, now()));
+    let session = match saved {
+        Ok(Some((session, ()))) => session,
+        Ok(None) => return Err(not_found()),
+        Err(e) => return Err(bad_request(format!("{e:#}"))),
+    };
+    s.send(json!({ "type": "develop", "session": session.id }));
+    Ok(json!({ "failed": error, "session": view(s, &session) }))
+}
+
 /// The change an approved request made, as its session keeps it.
-fn made_call(tool: &str, arguments: &Value, outcome: &Result<Done>) -> ToolCall {
+fn made_call(tool: &str, arguments: &Value, outcome: Result<&Done, &anyhow::Error>) -> ToolCall {
     let (text, error) = match outcome {
         Ok(done) => (
             serde_json::to_string_pretty(&done.result).unwrap_or_default(),
@@ -779,9 +952,298 @@ pub(in crate::ui) async fn send(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        fixture, fixture_serving_nothing, refused_after, request_of, trusted,
+        Fixture, fixture, fixture_in, fixture_serving_nothing, refused_after, request_of, trusted,
     };
     use super::*;
+
+    /// A session whose lead asks the owner to approve filing an issue, and the request's id; the
+    /// lead's next turn answers "Done.".
+    async fn asking_to_file(f: &Fixture) -> (String, String) {
+        asking_to_file_then(f, vec![vec![]]).await
+    }
+
+    /// [`asking_to_file`], the lead's later turns making the tool calls of `then`.
+    async fn asking_to_file_then(
+        f: &Fixture,
+        then: Vec<Vec<(&'static str, Value)>>,
+    ) -> (String, String) {
+        let id = f.session().await;
+        let mut script = vec![vec![(
+            "file_issue",
+            json!({
+                "title": "Show what a plan costs",
+                "body": "The plan page shows each step's usage.\n\nDone when: it does.",
+                "kind": "feature",
+            }),
+        )]];
+        script.extend(then);
+        f.script(script);
+        let _ = f.ask(&id, "File the cost display").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        (id, request_of(&session))
+    }
+
+    /// The owner presses Approve on request `request`'s card.
+    async fn press_approve(f: &Fixture, request: &str) -> Result<Json<Value>, ApiError> {
+        let body = DecideBody {
+            approve: true,
+            note: None,
+            decision: None,
+        };
+        approve(State(f.shared()), Path(request.to_owned()), Json(body)).await
+    }
+
+    /// Waits until the fake GitHub is filing an issue, held there.
+    async fn filing(f: &Fixture) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.github.filing_held.receiver_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the approved change is being made");
+    }
+
+    const FILED: &str = ": filed #42 \"Show what a plan costs\".";
+
+    /// Issue #2349: approving answers at once with `approving`, however long its change takes,
+    /// even past what the page waits: the change runs in the agent's own task, never twice at
+    /// once, and is still made after the page has its answer. What came of it is the lead's
+    /// next turn, and the event stream tells the page, whose card then shows it.
+    #[tokio::test]
+    async fn an_approval_answers_at_once_and_its_change_outlasting_the_page_is_still_made() {
+        let f = fixture(false).await;
+        let (id, request) = asking_to_file(&f).await;
+        let mut events = f.server.shared.tx.subscribe();
+        f.github.filing_held.send_replace(true);
+        let Json(reply) = tokio::time::timeout(Duration::from_secs(5), press_approve(&f, &request))
+            .await
+            .expect("it answers before the change is made")
+            .unwrap();
+        assert_eq!(reply["approving"], true, "{reply}");
+        assert_eq!(reply["session"]["waiting"]["id"], request.as_str());
+        assert_eq!(reply["session"]["waiting"]["approving"], true);
+        assert_eq!(
+            reply["session"]["messages"][1]["approval"]["approving"],
+            true
+        );
+        filing(&f).await;
+        let (_, Json(error)) = press_approve(&f, &request).await.unwrap_err();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("being answered already"),
+            "{error}"
+        );
+        let Json(session) = get(State(f.shared()), Path(id.clone())).await.unwrap();
+        assert_eq!(session["waiting"]["approving"], true, "{session}");
+        assert!(f.github.filed.lock().unwrap().is_empty());
+        while events.try_recv().is_ok() {}
+
+        f.github.filing_held.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("the event stream ended: {e}"),
+                };
+                let event: Value = serde_json::from_str(&event).unwrap();
+                if event["type"] == "develop" && event["session"] == id.as_str() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the event stream tells the page");
+        let session = f.messages(&id, 4).await;
+        let asked = &session["messages"][1]["approval"];
+        assert_eq!(asked["state"], "approved", "{session}");
+        assert!(asked.get("approving").is_none(), "{asked}");
+        let outcome = asked["outcome"].as_str().unwrap();
+        assert!(
+            outcome.starts_with("I approved your request to file a feature issue")
+                && outcome.ends_with(FILED),
+            "{outcome}"
+        );
+        assert!(session["waiting"].is_null(), "{session}");
+        assert_eq!(f.github.filed.lock().unwrap().len(), 1);
+        assert_eq!(session["messages"][2]["text"], outcome);
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        let prompt = f.lead.seen.lock().unwrap().prompt.clone();
+        assert!(
+            prompt.contains("## The owner's new message\n\nI approved your request to file"),
+            "{prompt}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #2349: a browser that sends the approval and goes while its change is being made,
+    /// as the page's request does when it stops waiting, doesn't stop the change: it is made,
+    /// and the lead is told.
+    #[tokio::test]
+    async fn a_browser_that_goes_mid_approval_doesnt_stop_its_change() {
+        use tokio::io::AsyncWriteExt;
+
+        let f = fixture(false).await;
+        let (id, request) = asking_to_file(&f).await;
+        f.github.filing_held.send_replace(true);
+        let port = f
+            .server
+            .url
+            .trim_start_matches("http://127.0.0.1:")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = json!({ "approve": true }).to_string();
+        let sent = format!(
+            "POST /api/develop/approvals/{request} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            f.server.shared.token,
+            body.len()
+        );
+        let mut browser = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        browser.write_all(sent.as_bytes()).await.unwrap();
+        filing(&f).await;
+        drop(browser);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(f.github.filed.lock().unwrap().is_empty());
+
+        f.github.filing_held.send_replace(false);
+        let session = f.messages(&id, 4).await;
+        let asked = &session["messages"][1]["approval"];
+        assert_eq!(asked["state"], "approved", "{session}");
+        assert!(
+            asked["outcome"].as_str().unwrap().ends_with(FILED),
+            "{asked}"
+        );
+        assert_eq!(f.github.filed.lock().unwrap().len(), 1);
+        assert_eq!(session["messages"][3]["text"], "Done.");
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #2349: a restart its owner asked for (`proofkin --upgrade`) waits for the change of
+    /// an approval being made in the background, as its status says, so that it never cuts the
+    /// change short, made but not saved, to be made again on the next approval. While it waits,
+    /// another approval is refused at once as a restart's notice, its request still waiting;
+    /// once the change is made and saved, the agent restarts.
+    #[tokio::test]
+    async fn a_restart_waits_for_an_approved_change_and_refuses_new_approvals_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let service = json!({ "args": [], "working_dir": root.path() });
+        std::fs::write(profile.dir.join("service.json"), service.to_string()).unwrap();
+        let f = fixture_in(root, false, Vec::new(), |config| {
+            config.upgrade_profile = Some(profile.clone());
+            config.service = true;
+        })
+        .await;
+        // No turn follows either answer: the restart refuses them.
+        let (id, request) = asking_to_file_then(&f, Vec::new()).await;
+        let (other, later) = asking_to_file_then(&f, Vec::new()).await;
+        f.github.filing_held.send_replace(true);
+        let Json(reply) = press_approve(&f, &request).await.unwrap();
+        assert_eq!(reply["approving"], true, "{reply}");
+        filing(&f).await;
+
+        crate::store::write_atomic(&profile.dir.join("service-restart"), b"999.0.0").unwrap();
+        let waits_for = || f.agent.restart_wait().map(|wait| wait.waits_for);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while waits_for() != Some(vec!["1 approved Develop change".to_owned()]) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the restart waits for the change: {:?}", waits_for()));
+        let (status, Json(refused)) = press_approve(&f, &later).await.unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+        assert_eq!(refused["restarting"], true, "{refused}");
+        let Json(session) = get(State(f.shared()), Path(other.clone())).await.unwrap();
+        assert_eq!(session["waiting"]["id"], later.as_str(), "{session}");
+        assert!(session["waiting"].get("approving").is_none(), "{session}");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!f.agent.restarting(), "it waits for the change");
+
+        f.github.filing_held.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(20), f.agent.wait_restarting())
+            .await
+            .expect("the agent restarts once the change is made");
+        assert_eq!(f.github.filed.lock().unwrap().len(), 1);
+        let Json(session) = get(State(f.shared()), Path(id)).await.unwrap();
+        let asked = &session["messages"][1]["approval"];
+        assert_eq!(asked["state"], "approved", "{session}");
+        assert!(
+            asked["outcome"].as_str().unwrap().ends_with(FILED),
+            "{asked}"
+        );
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #2349: a change that fails after the owner approved it keeps its request waiting,
+    /// with the agent's error on its card, and the lead isn't told yet; approving it again makes
+    /// the change, and that is the lead's next turn. Rejecting one that failed tells the lead the
+    /// error.
+    #[tokio::test]
+    async fn a_change_that_failed_keeps_its_error_and_approving_again_makes_it() {
+        let f = fixture(false).await;
+        let (id, request) = asking_to_file(&f).await;
+        let slow = "GitHub didn't answer within 60s";
+        *f.github.filing_fails.lock().unwrap() = Some(slow.to_owned());
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(reply["failed"], slow, "{reply}");
+        let Json(session) = get(State(f.shared()), Path(id.clone())).await.unwrap();
+        assert_eq!(session["waiting"]["id"], request.as_str(), "{session}");
+        assert_eq!(session["waiting"]["error"], slow);
+        let asked = &session["messages"][1]["approval"];
+        assert_eq!(asked["state"], "waiting", "{asked}");
+        assert_eq!(asked["error"], slow);
+        assert!(asked.get("approving").is_none(), "{asked}");
+        assert_eq!(
+            session["messages"].as_array().unwrap().len(),
+            2,
+            "the lead isn't told yet"
+        );
+        assert!(f.github.filed.lock().unwrap().is_empty());
+        let feed = f.feed();
+        assert_eq!(feed.len(), 1, "{feed:?}");
+        assert!(
+            feed[0].starts_with("Lead: couldn't file a feature issue") && feed[0].ends_with(slow),
+            "{feed:?}"
+        );
+
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert!(
+            reply["outcome"].as_str().unwrap().ends_with(FILED),
+            "{reply}"
+        );
+        let session = f.messages(&id, 4).await;
+        let asked = &session["messages"][1]["approval"];
+        assert_eq!(asked["state"], "approved", "{asked}");
+        assert!(asked.get("error").is_none(), "{asked}");
+        assert_eq!(f.github.filed.lock().unwrap().len(), 1);
+
+        let (other, request) = asking_to_file(&f).await;
+        *f.github.filing_fails.lock().unwrap() = Some(slow.to_owned());
+        let reply = f.answer(&request, true, None).await.unwrap();
+        assert_eq!(reply["failed"], slow, "{reply}");
+        let reply = f.answer(&request, false, None).await.unwrap();
+        assert_eq!(
+            reply["outcome"],
+            format!(
+                "I rejected your request to file a feature issue \"Show what a plan costs\". \
+                 Approving it had failed: {slow}"
+            )
+        );
+        let session = f.messages(&other, 4).await;
+        assert_eq!(session["messages"][1]["approval"]["state"], "rejected");
+        f.agent.shutdown().await;
+    }
 
     #[tokio::test]
     async fn a_lead_session_needs_a_shared_git_folder_and_a_provider_that_takes_mcp() {

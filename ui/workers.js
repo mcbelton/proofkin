@@ -70,6 +70,8 @@ function renderWorkers() {
   // An open availability menu stays put: the list redraws once it closes.
   if (deferWhileMenuOpen([$("#worker-list")], renderWorkers)) return;
   const list = $("#worker-list");
+  // Drawn while it shows, else once it shows again (#2332).
+  if (typeof deferWhileHidden === "function" && deferWhileHidden(list, renderWorkers)) return;
   $("#add-worker-btn").hidden = !workerState.canOwn;
   if (!workerState.canOwn) {
     list.replaceChildren(el("li", {

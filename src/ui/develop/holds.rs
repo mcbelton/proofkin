@@ -666,6 +666,7 @@ pub(super) fn offer(closed: &Closed) -> Approval {
         note: None,
         outcome: None,
         decided_ms: None,
+        error: None,
     }
 }
 

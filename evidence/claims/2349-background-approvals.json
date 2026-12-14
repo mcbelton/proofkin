@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "DEVELOP-APPROVE-IN-BACKGROUND",
+      "area": "develop",
+      "claim": "Approving a lead's request (POST /api/develop/approvals/{id}) records the approval and makes its change in a task of the agent's own, not the request's: it answers at once with approving and the session, its card approving, however long the change takes, so the page's wait never cuts it short. A second approval while the change runs is refused, so it never runs twice at once. What came of it is saved in the session, is the lead's next turn, and the event stream tells the page, whose card then shows it. A browser that sends the approval and goes while the change runs doesn't stop the change. The change holds the agent busy: a restart its owner asked for waits for it, as its status says (\"waiting for 1 approved Develop change\"), and the agent restarts only once it is made and saved; while the restart waits, another approval is refused at once (503, restarting), its request still waiting and not approving.",
+      "tests": [
+        "lib::ui::develop::routes::an_approval_answers_at_once_and_its_change_outlasting_the_page_is_still_made",
+        "lib::ui::develop::routes::a_browser_that_goes_mid_approval_doesnt_stop_its_change",
+        "lib::ui::develop::routes::a_restart_waits_for_an_approved_change_and_refuses_new_approvals_meanwhile",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    },
+    {
+      "id": "DEVELOP-APPROVAL-FAILED-TRY-AGAIN",
+      "area": "develop",
+      "claim": "A change that fails after the owner approved it keeps its request waiting, with the agent's error saved on it and shown on its card with Try again, and the lead isn't told yet. Approving it again makes the change, clears the error, and that is the lead's next turn; rejecting it tells the lead the error.",
+      "tests": [
+        "lib::ui::develop::routes::a_change_that_failed_keeps_its_error_and_approving_again_makes_it",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

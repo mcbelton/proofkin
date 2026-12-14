@@ -1,0 +1,57 @@
+{
+  "claims": [
+    {
+      "id": "PLANS-VIEW-PEERS-OFFLINE-2332",
+      "area": "ui",
+      "claim": "In the Plans view (issue #2332), a peer on standby is offline, never paused: its card says \"Offline\", or \"Offline at your request\" when this boss took it offline, and \"Takes no work while offline\" in place of its free slots. Each member of the squads (the built-in #any's being every peer on the allowlist) that isn't connected gets a card after the connected peers, once, \"Offline\" and \"Not connected\", with any plan step still said to run on it (\"Offline · 1 plan step on it\"), which hovering that plan lights up. An offline card has a power sign for its status's icon, a muted stripe and a dashed outline beside its words, its name says the same (\"Peer w-mac. Offline, 1 plan step on it: step get of plan 718. Not connected\"), and the legend says what Offline means once a card is offline. The graph gives each peer why it is offline (yours, standby or disconnected) and the members' allowlist ids.",
+      "tests": [
+        "ui::the_plans_view_says_offline_for_offline_members_and_full_for_a_machine_at_its_task_budget",
+        "ui::the_plans_graph_lists_each_peer_with_the_plan_steps_it_runs_and_its_free_slots"
+      ]
+    },
+    {
+      "id": "PLANS-VIEW-MACHINE-FULL-2332",
+      "area": "ui",
+      "claim": "In the Plans view (issue #2332), a peer whose machine runs as many tasks as its task budget allows is full, as the boss's placement reads it: by its own last report, or by another connected peer's on the same machine when its own lags. It has no free slot, and its card says \"Full: its machine is at its task budget (4 of 4 tasks)\", with its queue (\"· 1 queued\"), its stripe in the warning color, in its name too; the legend says what Full means once a card is full. A machine under its budget, or with none, is never full: each peer's own slots say what is free. The cards of the peers offline or full read at 760, 1440 and 1920 px with nothing overlapping, cut or under 12 px.",
+      "tests": [
+        "ui::the_plans_view_says_offline_for_offline_members_and_full_for_a_machine_at_its_task_budget"
+      ]
+    },
+    {
+      "id": "PLANS-VIEW-CHANGES-IN-PLACE-2332",
+      "area": "ui",
+      "claim": "The Plans view (issue #2332), drawn again with only its words, numbers or statuses moved on (a peer's free slots and queue, a peer gone offline), changes them in place: every element of its drawing stays the same, with the focus and the pointer's highlight on it, and only what differs changes. What adds or drops a card, a line or a button draws it again, the focus kept on its card. It is still not drawn under an open Priority menu, and is drawn once the menu closes.",
+      "tests": [
+        "ui::the_plans_view_changes_its_counts_in_place_without_drawing_its_cards_again",
+        "ui::the_plans_view_is_drawn_again_as_the_state_changes_with_no_requests_of_its_own",
+        "ui::priority_on_a_plans_card_in_the_plans_view_is_a_menu_that_changes_it"
+      ]
+    },
+    {
+      "id": "PLAN-GRAPH-TICKS-IN-PLACE-2332",
+      "area": "ui",
+      "claim": "A running plan's graph (View graph, issue #2332) keeps its running steps' times up every 30 seconds in place: a tick changes the time on the card (\"Running on w2 for 15 min\") and in its accessible name where they are, every element of the drawing and the focus kept, and sets the next tick. Only the view that shows is drawn: while the graph shows, the table isn't drawn as the plan moves on, and while the table shows, the graph isn't; each is drawn with the latest as it is chosen, the graph's first step taking the focus as ever.",
+      "tests": [
+        "ui::a_plan_graph_tick_changes_its_times_in_place_and_only_the_view_shown_is_drawn",
+        "ui::the_plan_graph_is_keyboard_navigable_and_has_a_table_view"
+      ]
+    },
+    {
+      "id": "PAGE-HIDDEN-SECTIONS-WAIT-2332",
+      "area": "web-ui",
+      "claim": "The page doesn't draw a section while it is hidden (issue #2332): Tasks while its pane is collapsed, the connected peers while theirs is, and Settings' allowlist, squads, projects, digital workers and held pull requests while Settings is closed, are left as they were as tasks and peers change. The counts on the panes' heads and rails and on Tasks' heading change in place all the same (\"3\", \"1 running\", \"2 connected\", \"2 online\"). As a section shows again it is drawn once, with the latest, and from then on at each change; Show in Tasks draws a Tasks list that waits at once, so the card it focuses is the latest. A peer's load badge on its card says its counts in place as tasks change: the same badge, its words and class moved on. A browser that can't tell what shows draws every section, as before.",
+      "tests": [
+        "ui::tasks_isnt_drawn_while_its_pane_is_collapsed_and_shows_the_latest_once_open",
+        "ui::the_peers_and_settings_lists_arent_drawn_while_hidden_and_show_the_latest_once_shown"
+      ]
+    },
+    {
+      "id": "PAGE-TIMERS-IN-PLACE-2332",
+      "area": "web-ui",
+      "claim": "Each second the page's timer (issue #2332) changes in place how long each running task has run (\"running 4m 0s\") and how long each step's progress line has gone on (\" for 3 min · usually 5 min on w1\"): the card and its list stay as they were, and a tick that changes nothing changes nothing. Only a line that turns into the warning that its check runs longer than usual is drawn again, and then changes in place too.",
+      "tests": [
+        "ui::the_page_timer_changes_running_times_in_place_without_drawing_tasks_again"
+      ]
+    }
+  ]
+}

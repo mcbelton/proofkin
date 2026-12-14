@@ -2,8 +2,8 @@
 
 How an agent keeps the [lead sessions](../README.md#the-lead-tab) of its **Lead** tab,
 the list that shows them, and the API the list reads them through. It also says what each
-turn cost and called, how a lead drafts plans in the background, and how it holds a pull
-request's merge while it reviews it.
+turn cost and called, how the changes you approve are made, how a lead drafts plans in the
+background, and how it holds a pull request's merge while it reviews it.
 
 ## The list
 
@@ -80,9 +80,13 @@ session or turn on this agent is refused with it.
 
 In the Develop tab, **Runs on** lists **This agent** first, before the peers, when the profile
 is signed in to Copilot or Claude, and a new session chooses it; **Model** and **Reasoning**
-list what the profile's account offers. When the profile isn't signed in, **This agent (not
-signed in)** is listed but can't be chosen, and below **Runs on** it says why, with the
-command that signs it in.
+list what the profile's account offers. **Reasoning**'s first choice says where the lead's
+reasoning comes from when you pick none (issue
+[#2332](https://github.com/mcbelton/proofkin/issues/2332)): "high (this agent's default)", or
+on a peer "high (worker's default)", as **Models…** sets it, "The model's own default" when it
+sets none, and so on (see [Models](../README.md#models)). When the profile isn't signed in,
+**This agent (not signed in)** is listed but can't be chosen, and below **Runs on** it says
+why, with the command that signs it in.
 
 ## What each turn cost
 
@@ -101,6 +105,30 @@ In `GET /api/develop/sessions/{id}`, each message that used something has `cost`
 the session's usage so far, and on Copilot `premium`, with the turn's `model` (the session's
 when the provider named none, `null` when neither did) and its `multiplier` (`null` where it
 isn't known).
+
+## What keeping watch costs
+
+A session that [keeps watch](../README.md#keeping-watch) wakes its lead up to its turns a day,
+and each turn is a turn of the session's model (issue
+[#2332](https://github.com/mcbelton/proofkin/issues/2332)). On Copilot, **Wakes on** under
+**Change** says what that costs below **Turns a day**, for the turns typed there, within the
+lead's:
+
+- "Keeping watch would cost up to 1,500 premium requests a day: 100 turns on
+  claude-opus-5.5, each counting as 15 premium requests." It says "costs" once the session
+  keeps watch, and then counts the session's own turns a day. It changes as you type.
+- Where Proofkin doesn't know the model's multiplier (as for the turns above), it says the cost
+  isn't known, and doesn't guess one.
+- For a model that counts as more than one premium request a turn, the lighter model it would
+  suggest, with what that would cost: "A lighter model, claude-sonnet-5.5, would cost up to 100
+  premium requests a day, each turn counting as 1 premium request." It is the dearest model at
+  one request or less that is enabled and that the agent lets a session ask for, of the same
+  vendor first. A session keeps its model, so this says to start a new session with it.
+
+A Claude session shows neither: Claude bills its own price. The estimate is the session's
+`watch.estimate` in `GET /api/develop/sessions/{id}`, with the `model`, its `multiplier`, the
+`turns_per_day`, the `premium_requests_per_day` (`null` where the multiplier isn't known), and
+`lighter`; it is `null` on Claude.
 
 ## What each turn called
 
@@ -128,6 +156,72 @@ that ran off the list. Those that didn't answer are marked **failed**, with why:
 
 A turn on a peer lists each call as this agent ran it: the peer doesn't say when its model
 stops waiting for one.
+
+## Approving a request
+
+When the lead asks for your approval (a decision to remember, a review to post, an issue to
+close, a plan to run after one), the request is a card in the conversation, and **Approve**
+makes the change (issue [#2349](https://github.com/mcbelton/proofkin/issues/2349)). This agent
+makes it in a task of its own, not in your browser's request, so a change that takes long (an
+issue to close while GitHub is slow) is never cut short by the page's wait:
+
+- **Approving.** The agent answers at once, and the card says **Approving…**, all its buttons
+  disabled, with a status that this agent is making the change and the lead is told what came
+  of it. **Send** says the lead answers once it's made, instead of asking you to approve or
+  reject. Closing the tab, or losing the connection, doesn't stop the change. An approval sent
+  while the change runs is refused, so it is never made twice at once. The change holds the
+  agent busy: a restart you ask for (`proofkin --upgrade`) waits for it ("waiting for 1
+  approved Develop change"), and an upgrade isn't installed meanwhile, so the change is never
+  cut short, made but not saved. While a restart waits, an approval is refused at once with a
+  notice to approve it once the agent is back; its request keeps waiting.
+- **Made.** What came of it is saved in the session, and the card shows it: **Approved**, with
+  when, the outcome and nothing left to answer. The page reads the session again when the event
+  stream says it changed, and again after the agent's answer to your approval, so a change made
+  at once doesn't leave **Approving…** on the card. The outcome is the lead's next turn.
+- **Failed.** The request keeps waiting, with the agent's error saved on it. Its card shows
+  "Approving it failed: …" as an alert, and **Try again**, which approves it again as you did:
+  as the lead proposed it, or, for a decision you edited, in your words, which the card says
+  ("Try again approves it as you edited it: …"). While it runs, the card says **Approving…**
+  again, without the old error. The lead isn't told yet: approving it again makes the change,
+  clears the error and tells the lead what came of it, and rejecting it tells the lead the
+  error. A page opened since doesn't know your words: for a decision it offers **Approve** and
+  **Edit decision…** again, with the lead's.
+- **Rejected.** Rejecting needs no change, so it answers with its outcome.
+
+A request to run a plan after an issue or pull request is done, once approved, says "You
+approved it" with when, and **Show in Tasks** (issue
+[#2332](https://github.com/mcbelton/proofkin/issues/2332)): while the plan waits, it goes to
+the plan under **Waiting to start**; once the plan ran, to the plan's card, whether it ran at
+once (its issue had closed already) or later, as the session's **Waiting plan started** event
+says. A plan that won't start has none, nor have two plans kept in one session for the same
+issue once they started, since the event doesn't say which is which. The card is drawn again
+when the waiting list changes.
+
+Answering a request from the page has the 10-minute limit of requests known to be slow, not
+the 15 seconds of an ordinary one: the page still waits a minute on without cancelling it, and
+past 10 minutes it says the browser is waiting for a free connection.
+
+## Pull requests a message names
+
+GitHub numbers a repository's issues and pull requests in one sequence, so `#2325` in a
+message may be either (issue [#2332](https://github.com/mcbelton/proofkin/issues/2332)). The
+page links each `#N` of a message to the tracker's repository, and names it as what it is:
+"Pull request #2325 of mcbelton/proofkin on GitHub" for a pull request, as the lead's cards
+do, rather than an issue, and links it to the pull request's page.
+
+This agent asks GitHub what each number is, in the background, with the profile's GitHub
+account: up to 50 numbers in one request, once for each number, as long as the agent runs.
+Until GitHub answers, a number is named an issue, as before; once it says a number is a pull
+request, the page draws the session's messages again. A number GitHub couldn't be asked about
+is asked about again 10 minutes later. Without a GitHub tracker, the page links no `#N`, and
+nothing is asked.
+
+A message mentions the `#N` the page links: `#` and a number of at most 9 digits that doesn't
+start with 0, not inside a word, an address, an HTML entity or `owner/repo#N`, and not in
+code. In `GET /api/develop/sessions/{id}`, `mentions_repo` is the repository its numbers are
+of (`null` without a tracker), and each message but an event (which shows as plain text) that
+mentions pull requests of it lists them in `pull_requests`. The page names them so only while
+`mentions_repo` is the repository it links `#N` to.
 
 ## Plans a lead drafts
 
@@ -406,6 +500,8 @@ with `at_ms`, `role` and `snippet`, its words around the match.
 | `DELETE /api/develop/sessions/{id}` | Deletes a session; the answer says how long it can be undone (`undo_ms`, `undo_until_ms`). |
 | `POST /api/develop/sessions/{id}/undelete` | Undoes a deletion within ten minutes; 404 after. |
 | `GET /api/develop/search?q=…` | Searches the sessions' titles and messages. |
+| `POST /api/develop/approvals/{id}` | Answers a request for approval. An approval answers at once with `{"approving": true, "session"}`, the request `approving` in it, and the change is made in the background (see [Approving a request](#approving-a-request)); a second one while it runs is refused with 400, and a change that fails leaves the request waiting with its `error`. A rejection answers with its outcome. |
+| `POST /api/develop/sessions/{id}/scope` | Starts or stops keeping watch; the session's `watch.estimate` says what it costs a day (see [What keeping watch costs](#what-keeping-watch-costs)). |
 
 Starting a session answers with the session, and `archived`: the session archived to make
 room, if one was.

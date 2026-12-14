@@ -929,9 +929,12 @@ pub(super) fn link(result: &Value, session: &str) -> String {
 
 /// What the page shows of a session's watch: its `scope` and whether it keeps watch
 /// (`keeping`, `paused`), where its turns run (`runs_on`: `sign_in`, `executor` or `peer`),
-/// when it started and stopped, its turns a day and today (`budget`: `spent` and when it
-/// `goes_on_ms`), its sweeps, what it did (newest first, each with its link), what its last
-/// looks couldn't read, and the session keeping watch if it is another (`watching`).
+/// what keeping watch costs a day on Copilot at its turns a day (`estimate`, see
+/// [`super::cost::watch_estimate`]: at those it would start with, while it never kept watch;
+/// null on another provider), when it started and stopped, its turns a day and today (`budget`:
+/// `spent` and when it `goes_on_ms`), its sweeps, what it did (newest first, each with its
+/// link), what its last looks couldn't read, and the session keeping watch if it is another
+/// (`watching`).
 pub(super) fn view(s: &Shared, session: &Session) -> Value {
     let at = now();
     let keeping = session.keeps_watch();
@@ -950,11 +953,16 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
         "watching": watching,
         "did": [],
     });
+    let store = Sessions::of(&s.info.profile);
+    let lead = store.settings().unwrap_or_default().turns_per_day;
+    let turns = session.watch.as_ref().map_or_else(
+        || develop::WATCH_TURNS_PER_DAY.min(lead),
+        |watch| watch.budget(lead),
+    );
+    view["estimate"] = json!(super::cost::watch_estimate(s, session, turns));
     let Some(watch) = &session.watch else {
         return view;
     };
-    let store = Sessions::of(&s.info.profile);
-    let lead = store.settings().unwrap_or_default().turns_per_day;
     let lead_spent = store.turns_today(at).is_ok_and(|turns| turns >= lead);
     let goes_on = keeping
         .then(|| {

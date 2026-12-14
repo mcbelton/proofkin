@@ -367,6 +367,7 @@ mod tests {
             note: None,
             outcome: None,
             decided_ms: None,
+            error: None,
         };
         Sessions::of(&f.server.shared.info.profile)
             .update(&waiting, |s| {
