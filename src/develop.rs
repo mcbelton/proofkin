@@ -63,6 +63,8 @@ pub const MAX_QUERY_CHARS: usize = 200;
 pub const MAX_MESSAGES: usize = 200;
 /// The longest message the owner may send, in characters.
 pub const MAX_MESSAGE_CHARS: usize = 20_000;
+/// The most `#N` of one message the page is told the kind of (see [`mentions`]).
+pub const MAX_MENTIONS: usize = 100;
 /// How much of a lead's answer a session keeps, in characters.
 pub const MAX_ANSWER_CHARS: usize = 40_000;
 /// How much of a tool's result a session keeps with the answer, in characters.
@@ -705,6 +707,10 @@ pub struct Approval {
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_ms: Option<u64>,
+    /// Why its change failed the last time the owner approved it: it still waits, to be
+    /// approved again or rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Who wrote a message.
@@ -1036,12 +1042,30 @@ impl Session {
         approval.note = note;
         approval.outcome = Some(message.text.clone());
         approval.decided_ms = Some(at_ms);
+        approval.error = None;
         self.updated_ms = at_ms;
         if self.messages.len() + 2 > MAX_MESSAGES {
             return Ok(false);
         }
         self.messages.push(message);
         Ok(true)
+    }
+
+    /// Records that the change of request `id`, which the owner approved, failed with `error`:
+    /// the request still waits, to be approved again or rejected.
+    pub fn failed(&mut self, id: &str, error: &str, at_ms: u64) -> Result<()> {
+        let approval = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find_map(|m| m.approval.as_mut().filter(|a| a.id == id))
+            .context("there is no such request for approval")?;
+        if approval.state != Decision::Waiting {
+            bail!("this request was answered already");
+        }
+        approval.error = Some(error.to_owned());
+        self.updated_ms = at_ms;
+        Ok(())
     }
 
     /// Adds the owner's message `text` (see [`check_message`]), refused when the session has
@@ -1207,6 +1231,81 @@ pub fn cut(text: &str, max: usize) -> String {
         ),
         None => text.to_owned(),
     }
+}
+
+/// The issue and pull request numbers `text` mentions as `#N` (#2332), as the page links them
+/// (`mdRefs` in ui/markdown.js): `#` and a number of at most 9 digits that doesn't start with 0,
+/// not after a letter, digit or one of `_@.#&/-` (so not in a word, an address, an HTML entity
+/// or `owner/repo#N`), nor before a letter, digit, `_` or `-`, and not in code (a fenced block
+/// or a code span). Each once, in the order they come, at most [`MAX_MENTIONS`].
+pub fn mentions(text: &str) -> Vec<u64> {
+    let mut found: Vec<u64> = Vec::new();
+    // The backticks of the fenced block it is in, if it is in one.
+    let mut fence: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let ticks = trimmed.chars().take_while(|&c| c == '`').count();
+        match fence {
+            // Only a line of as many backticks or more closes it.
+            Some(open) => {
+                if ticks >= open && ticks == trimmed.len() {
+                    fence = None;
+                }
+                continue;
+            }
+            None if ticks >= 3 => {
+                fence = Some(ticks);
+                continue;
+            }
+            None => {}
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut before: Option<char> = None;
+        let mut at = 0;
+        while at < chars.len() {
+            let c = chars[at];
+            // A code span: a backtick, some text, and the next backtick on the line.
+            if c == '`'
+                && let Some(end) = chars[at + 1..].iter().position(|&c| c == '`')
+                && end > 0
+            {
+                at += end + 2;
+                before = Some('`');
+                continue;
+            }
+            if c == '#'
+                && !before.is_some_and(|b| b.is_ascii_alphanumeric() || "_@.#&/-".contains(b))
+            {
+                // Ten digits or more are no number the page links.
+                let digits = chars[at + 1..]
+                    .iter()
+                    .take(10)
+                    .take_while(|c| c.is_ascii_digit())
+                    .count();
+                let after = chars.get(at + 1 + digits);
+                let linked = (1..=9).contains(&digits)
+                    && chars[at + 1] != '0'
+                    && !after.is_some_and(|&a| a.is_ascii_alphanumeric() || a == '_' || a == '-');
+                if linked {
+                    let number: String = chars[at + 1..=at + digits].iter().collect();
+                    if let Ok(number) = number.parse::<u64>()
+                        && !found.contains(&number)
+                    {
+                        found.push(number);
+                        if found.len() == MAX_MENTIONS {
+                            return found;
+                        }
+                    }
+                    at += 1 + digits;
+                    before = Some(chars[at - 1]);
+                    continue;
+                }
+            }
+            before = Some(c);
+            at += 1;
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -2059,6 +2158,20 @@ mod tests {
         }
     }
 
+    /// Issue #2332: a message mentions the `#N` the page links: not in a word, an address, an
+    /// HTML entity or `owner/repo#N`, not with 10 digits or more or a leading 0, and not in
+    /// code; each once, in the order they come, at most 100.
+    #[test]
+    fn a_message_mentions_the_numbers_the_page_links_each_once() {
+        let text = "Merged #2325 (see #12, #12 and #7.)\n\
+                    Not acme/app#3, a#4, &#5;, x@#6, #0, #08, #16a, #1234567890 or `#40`.\n\
+                    ```rust\n#41 in a block\n```\n\
+                    - #9: a list's, then ##10 and #11-b, but #13/14 and (#15).";
+        assert_eq!(mentions(text), [2325, 12, 7, 9, 13, 15]);
+        let many: String = (1..=150).map(|n| format!("#{n} ")).collect();
+        assert_eq!(mentions(&many), (1..=100).collect::<Vec<u64>>());
+    }
+
     #[test]
     fn the_lead_is_told_to_read_capacity_prefer_squads_stagger_heavy_steps_and_say_why() {
         let text = instructions();
@@ -2444,6 +2557,7 @@ mod tests {
             note: None,
             outcome: None,
             decided_ms: None,
+            error: None,
         }
     }
 

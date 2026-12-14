@@ -57,6 +57,7 @@ mod github;
 mod here;
 mod holds;
 pub(super) mod kept;
+pub(super) mod mentions;
 mod never;
 mod reads;
 mod release;
@@ -184,8 +185,9 @@ pub(super) struct Leads {
     /// How a turn starts an executor with the profile's own sign-in, for a provider this
     /// agent's executor doesn't serve (see [`here`]; tests set a fake).
     starter: OnceLock<Arc<dyn here::StartLead>>,
-    /// The requests for approval being answered now, by id.
-    deciding: Mutex<HashSet<String>>,
+    /// The requests for approval being answered now, by id: an approval's change runs in a task
+    /// of its own, which holds its id until it ends.
+    deciding: Arc<Mutex<HashSet<String>>>,
     /// How long a turn may run, instead of [`Settings::turn_minutes`] (tests set a short
     /// one).
     turn_limit: OnceLock<Duration>,
@@ -202,6 +204,8 @@ pub(super) struct Leads {
     release: release::Releases,
     /// The plans the lead's `draft_plan` drafts in the background.
     drafts: drafts::Drafts,
+    /// What the `#N` the sessions' messages mention are: issues or pull requests (#2332).
+    mentions: mentions::Mentions,
 }
 
 struct Turn {
@@ -328,26 +332,33 @@ impl Leads {
 
     /// Claims request `id` while the owner's answer to it is carried out; none if it is
     /// being answered already.
-    fn deciding(&self, id: &str) -> Option<Deciding<'_>> {
+    fn deciding(&self, id: &str) -> Option<Deciding> {
         let mut deciding = self.deciding.lock().unwrap_or_else(|e| e.into_inner());
         deciding.insert(id.to_owned()).then(|| Deciding {
-            leads: self,
+            deciding: self.deciding.clone(),
             id: id.to_owned(),
         })
+    }
+
+    /// Whether request `id` is being answered now (an approval's change being made).
+    fn is_deciding(&self, id: &str) -> bool {
+        self.deciding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
     }
 }
 
 /// A request for approval being answered; it can be answered again once this is dropped
 /// (if the answer wasn't saved).
-struct Deciding<'a> {
-    leads: &'a Leads,
+struct Deciding {
+    deciding: Arc<Mutex<HashSet<String>>>,
     id: String,
 }
 
-impl Drop for Deciding<'_> {
+impl Drop for Deciding {
     fn drop(&mut self) {
-        self.leads
-            .deciding
+        self.deciding
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
@@ -397,7 +408,7 @@ fn now() -> u64 {
 #[cfg(test)]
 pub(in crate::ui) mod tests {
     use super::github::Posted;
-    use super::routes::{CreateBody, DecideBody, MessageBody};
+    use super::routes::{CreateBody, DecideBody, MessageBody, answer_of, approve_in_background};
     use super::*;
     use crate::agent::{Agent, AgentConfig, Network};
     use crate::trust::TrustedPeer;
@@ -426,6 +437,14 @@ pub(in crate::ui) mod tests {
         pub(super) closed: Mutex<Vec<(String, u64, String)>>,
         pub(super) pulls: Mutex<HashMap<u64, github::PullState>>,
         pub(super) held: tokio::sync::watch::Sender<bool>,
+        /// While true, file_issue waits until it is false again.
+        pub(super) filing_held: tokio::sync::watch::Sender<bool>,
+        /// The error the next file_issue fails with, if set.
+        pub(super) filing_fails: Mutex<Option<String>>,
+        /// What its numbers are, by number (#2332): neither, unless set; and the numbers asked
+        /// about, request by request, with their repository.
+        pub(super) kinds: Mutex<HashMap<u64, after::ItemKind>>,
+        pub(super) kinds_asked: Mutex<Vec<(String, Vec<u64>)>>,
         pub(super) rest: Arc<FakeRest>,
         release: Arc<FakeReleases>,
     }
@@ -801,6 +820,10 @@ pub(in crate::ui) mod tests {
             })
         }
         async fn file_issue(&self, _: &Profile, issue: &IssueToFile) -> Result<Filed> {
+            let _ = self.filing_held.subscribe().wait_for(|held| !held).await;
+            if let Some(why) = self.filing_fails.lock().unwrap().take() {
+                bail!("{why}");
+            }
             self.filed.lock().unwrap().push(issue.clone());
             Ok(Filed {
                 repo: "acme/app".to_owned(),
@@ -884,6 +907,23 @@ pub(in crate::ui) mod tests {
             number: u64,
         ) -> Result<Value> {
             bail!("there is no pull request #{number} in acme/app")
+        }
+
+        async fn kinds(
+            &self,
+            _: &Profile,
+            repo: &str,
+            numbers: &[u64],
+        ) -> Result<Vec<(u64, Option<after::ItemKind>)>> {
+            self.kinds_asked
+                .lock()
+                .unwrap()
+                .push((repo.to_owned(), numbers.to_vec()));
+            let kinds = self.kinds.lock().unwrap();
+            Ok(numbers
+                .iter()
+                .map(|n| (*n, kinds.get(n).copied()))
+                .collect())
         }
     }
 
@@ -1379,7 +1419,8 @@ pub(in crate::ui) mod tests {
 
         /// Answers request `request` as the owner does on its card: approved or not, with
         /// `note`, and for a decision the lead proposed, the owner's own wording of it
-        /// (`decision`).
+        /// (`decision`). An approval's change is made in the background, as the page's is:
+        /// what came of it once it is made.
         pub(super) async fn decide(
             &self,
             request: &str,
@@ -1387,17 +1428,17 @@ pub(in crate::ui) mod tests {
             note: Option<&str>,
             decision: Option<&str>,
         ) -> Result<Value, ApiError> {
-            super::approve(
-                State(self.shared()),
-                Path(request.to_owned()),
-                Json(DecideBody {
-                    approve,
-                    note: note.map(str::to_owned),
-                    decision: decision.map(str::to_owned),
-                }),
-            )
-            .await
-            .map(|Json(reply)| reply)
+            let answer = answer_of(DecideBody {
+                approve,
+                note: note.map(str::to_owned),
+                decision: decision.map(str::to_owned),
+            })?;
+            if !approve {
+                return super::decide(&self.shared(), request, answer).await;
+            }
+            let (reply, approving) = approve_in_background(&self.shared(), request, answer)?;
+            assert_eq!(reply["approving"], true, "{reply}");
+            approving.await.unwrap()
         }
 
         /// The activity feed's lines the lead's changes made.

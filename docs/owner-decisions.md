@@ -155,8 +155,9 @@ approve, and that you can edit or delete them under **Knowledge › owner-decisi
 - **Reject…** opens a note for the lead (optional), then **Reject**.
 
 One of the two forms opens at a time. A button says so while it runs (*Approving…*), and a
-refusal shows under the card in the agent's words, keeping what you typed. Your answer, with what
-came of it, is the lead's next message: *I approved your request to forget the decision "Run
+refusal shows under the card in the agent's words, keeping what you typed. This agent then makes
+the change in a task of its own: the card says *Approving…* until it is made. Your answer, with
+what came of it, is the lead's next message: *I approved your request to forget the decision "Run
 heavy steps anywhere.": it is no longer among my decisions.*, or, for a decision you reworded,
 *I reworded the decision as "…" and approved your request to …*.
 
@@ -167,8 +168,11 @@ heavy steps anywhere.": it is no longer among my decisions.*, or, for a decision
 - `forget` removes its line.
 
 If the decision was changed or deleted since the lead asked (on the Knowledge page, say), or the
-same decision was kept meanwhile, approving changes nothing and the lead is told why:
-*I approved your request to …, but it failed: …*.
+same decision was kept meanwhile, approving changes nothing and the request still waits: its card
+shows why, with **Try again**, which approves it again as you did, in your words if you edited it
+(the card says so). A page opened since doesn't know your words: it offers **Approve** and
+**Edit decision…** again. Reject it, and the lead is told why: *I rejected your request to ….
+Approving it had failed: …*.
 
 ## 5. On the Knowledge page
 
@@ -234,7 +238,7 @@ These routes of the web UI's API answer only with the page's access token:
 
 | Route | What it does |
 | --- | --- |
-| `POST /api/develop/approvals/{id}` | Answers a lead's request: `{"approve": true}` makes the change as the lead proposed it; `{"approve": true, "decision": "…"}` approves a `remember` or `update` as you word it, one line of at most 300 characters; `{"approve": false, "note"?}` rejects it. A `decision` that rejects, or that answers a `forget` or another tool's request, is refused with 400. |
+| `POST /api/develop/approvals/{id}` | Answers a lead's request: `{"approve": true}` makes the change as the lead proposed it; `{"approve": true, "decision": "…"}` approves a `remember` or `update` as you word it, one line of at most 300 characters; `{"approve": false, "note"?}` rejects it. A `decision` that rejects, or that answers a `forget` or another tool's request, is refused with 400. An approval answers at once with `approving`; the change is made in the background (see [Lead sessions](../README.md#lead-sessions)). |
 | `GET /api/kb/owner-decisions` | The topic, as `GET /api/kb/{topic}` answers any topic, with `decisions`: each one's `id` (the first 16 hexadecimal digits of its line's SHA-256), `text`, `date` (`YYYY-MM-DD HH:MM:SS`, UTC) and `said`. |
 | `PUT /api/kb/owner-decisions/{id}` | `{"text": "…"}`: your own wording of decision `id`, in its place, dated now and said on the Knowledge page. Answers `decisions`, as they are now, and `changed`, its new id. |
 | `DELETE /api/kb/owner-decisions/{id}` | Deletes decision `id`. Answers `decisions`, as they are now, and `removed`. |
@@ -275,3 +279,8 @@ Among them:
   `ui::the_owner_edits_or_deletes_a_decision_on_the_knowledge_page_audited` and
   `ui::the_knowledge_page_shows_the_owners_decisions_and_edits_or_deletes_them`: the card and the
   Knowledge page.
+- `lib::ui::develop::routes::an_approval_answers_at_once_and_its_change_outlasting_the_page_is_still_made`,
+  `lib::ui::develop::routes::a_browser_that_goes_mid_approval_doesnt_stop_its_change` and
+  `lib::ui::develop::routes::a_change_that_failed_keeps_its_error_and_approving_again_makes_it`
+  (claims in [2349-background-approvals.json](../evidence/claims/2349-background-approvals.json)):
+  an approval is made in the background, and one that failed is tried again.

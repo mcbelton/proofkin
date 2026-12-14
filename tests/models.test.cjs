@@ -67,7 +67,7 @@ assert.deepStrictEqual(defaults.models.map((o) => o.options ? [o.label, ...o.opt
   ["Anthropic", "claude-sonnet-5.5"],
   [OTHER_MODEL, "Another model…"],
 ]);
-assert.deepStrictEqual(defaults.efforts.map((o) => o.text), ["max (default)", "low", "medium", "high"]);
+assert.deepStrictEqual(defaults.efforts.map((o) => o.text), ["max (this agent's default)", "low", "medium", "high"]);
 assert.deepStrictEqual([defaults.model, defaults.effort], ["", ""]);
 
 // Describe can use the default or a named model while the account's list loads.
@@ -89,7 +89,7 @@ assert.deepStrictEqual([other.model, other.effort], [OTHER_MODEL, "low"]);
 
 const chosen = pick(local, "copilot", "claude-sonnet-5.5", "low");
 assert.deepStrictEqual([chosen.model, chosen.effort], ["claude-sonnet-5.5", "low"]);
-assert.deepStrictEqual(chosen.efforts.map((o) => o.text), ["high (default)", "low", "medium"]);
+assert.deepStrictEqual(chosen.efforts.map((o) => o.text), ["high (nearest to this agent's default, max)", "low", "medium"]);
 const fixed = pick(local, "copilot", "gpt-5-mini", "low");
 assert.strictEqual(fixed.fixed, true);
 assert.strictEqual(fixed.effort, "");
@@ -108,10 +108,26 @@ const limited = {
 const kept = pick(limited, "copilot", chosen.model, chosen.effort);
 assert.deepStrictEqual([kept.model, kept.effort], ["claude-sonnet-5.5", "low"]);
 assert.deepStrictEqual(kept.models.map((o) => o.value), ["", "claude-sonnet-5.5"]);
-assert.deepStrictEqual(kept.efforts.map((o) => o.text), ["medium (default)", "low"]);
+assert.deepStrictEqual(kept.efforts.map((o) => o.text), ["medium (this agent's default)", "low"]);
 const gone = pick(limited, "copilot", "gpt-5.5", "high");
 assert.deepStrictEqual([gone.model, gone.effort], ["", ""]);
 assert.strictEqual(pick(limited, "copilot", OTHER_MODEL).model, "");
+
+// Reasoning's first choice names where its default comes from (#2332): the default a peer sets,
+// by the name the page shows it by (#1890), as the model takes it; the least level an agent
+// allows when it sets no default; the model's own when it sets neither; each peer's for several.
+const reasoning = (agents, local = false, model = "") =>
+  modelPickerOptions(agents, "copilot", { model, effort: "", name: "" }, local).efforts[0].text;
+const named = { ...local, name: "worker" };
+assert.strictEqual(reasoning([named]), "max (worker's default)");
+assert.strictEqual(reasoning([named], false, "gpt-5.5"), "xhigh (nearest to worker's default, max)");
+globalThis.peerShown = (name) => (name === "worker" ? "Build box" : name);
+assert.strictEqual(reasoning([named]), "max (Build box's default)");
+delete globalThis.peerShown;
+assert.strictEqual(reasoning([{ ...picky, name: "picky" }]), "low (the least level picky allows)");
+assert.strictEqual(reasoning([{ name: "plain", models: {}, offers: { copilot: [gpt] } }]), "The model's own default");
+assert.strictEqual(reasoning([{ models: {}, offers: { copilot: [gpt] } }], true), "The model's own default");
+assert.strictEqual(reasoning([named, { ...picky, name: "picky" }]), "Each peer's default");
 
 // A level fitted to a model as the worker fits it (src/models.rs fit_effort).
 assert.strictEqual(fitEffort("max", ["low", "medium", "high"]), "high");

@@ -63,7 +63,8 @@ and cancelled cards shown. **Clear selected** clears what you ticked.
 The links that go to a card in Tasks (a plan's chips and **Show its task** in the Plans view,
 a lead session's plans and steps, *Resumed in plan N*, a tracker item's plan, the task **Ask
 again** made) expand the groups that hold it, and keep them so, then scroll to it and give it
-the focus. When the filters or the find hide it, a note over the list says so ("Task #3 is
+the focus. A list put off while it was hidden (its pane collapsed, #2332) is drawn first, so the
+card is its latest. When the filters or the find hide it, a note over the list says so ("Task #3 is
 hidden by the filters or the find.") with the focus on its **Clear**, which clears both and
 shows the card. Only work Tasks no longer has is said to be gone.
 

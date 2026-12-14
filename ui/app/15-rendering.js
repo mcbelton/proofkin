@@ -595,10 +595,25 @@ function peerDescription(p) {
 function renderPeers() {
   // An open availability menu stays put: the list redraws once it closes.
   if (deferWhileMenuOpen([$("#peer-list")], renderPeers)) return;
-  const list = $("#peer-list");
-  list.replaceChildren();
+  // Counted in place, the lists hidden or not.
   $("#peer-count").textContent = state.peers.length;
   $("#peer-count").setAttribute("aria-label", `${state.peers.length} connected`);
+  drawPeerList();
+  drawTrustList();
+  // The first steps are done once a peer is on the allowlist, online or not.
+  if (state.trusted.length && $("#feed .get-started")) renderFeed();
+  hideResolvedRefusals();
+  renderTaskOptions();
+  syncEditorModels();
+  if (typeof layoutCounts === "function") layoutCounts();
+}
+
+/** The connected peers in the peers pane, each in its machine's column once peers report
+ * machines: drawn while the list shows, else once it shows again (#2332). */
+function drawPeerList() {
+  const list = $("#peer-list");
+  if (deferWhileHidden(list, drawPeerList)) return;
+  list.replaceChildren();
   if (!state.peers.length) {
     list.append(el("li", { class: "empty" },
       state.trusted.length
@@ -716,8 +731,13 @@ function renderPeers() {
         peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
           text: peerUpgradeErrors.get(p.id) }) : null)));
   }
+}
 
+/** Settings' allowlist: each peer that may connect, connected or offline, with what it may do
+ * here: drawn while it shows, else once it shows again (#2332). */
+function drawTrustList() {
   const trust = $("#trust-list");
+  if (deferWhileHidden(trust, drawTrustList)) return;
   trust.replaceChildren();
   if (!state.trusted.length) {
     trust.append(el("li", { class: "empty", text: "Only allowlisted peers can connect to this agent." }));
@@ -803,12 +823,6 @@ function renderPeers() {
             onclick: () => removePeer(t),
           }, icon(ICONS.trash))))));
   }
-  // The first steps are done once a peer is on the allowlist, online or not.
-  if (state.trusted.length && $("#feed .get-started")) renderFeed();
-  hideResolvedRefusals();
-  renderTaskOptions();
-  syncEditorModels();
-  if (typeof layoutCounts === "function") layoutCounts();
 }
 
 /** Why a connected peer's card has no Availability or Machine limits… (#1216): the peer doesn't

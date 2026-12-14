@@ -15,7 +15,9 @@
 //   closed as not planned, or a plan that failed or was cancelled.
 // - Plans joined by arrows make a chain, each plan after those it waits for.
 // - The squad's peers, each with the plan steps it runs now, its free slots and this agent's
-//   tasks in its queue, next first.
+//   tasks in its queue, next first; a peer offline (on standby) and a squad's member that isn't
+//   connected say they are offline, and a peer whose machine runs as many tasks as its task
+//   budget allows is full (#2332).
 // - Each plan's priority, and what moves by hand within its priority (#1839): a plan waiting to
 //   start, among the plans waiting at its priority, and a step that waits for room, among those
 //   waiting where it does (the boss's line for its squad or peer, or its peer's queue).
@@ -262,8 +264,9 @@ const plansGraph = (() => {
     return order;
   }
 
-  /// The Plans view's graph of the page's `state` (`tasks`, `runLinks`, `runs` and `peers`, as
-  /// GET /api/state, GET /api/runs and the live messages give them), as of `now` (ms):
+  /// The Plans view's graph of the page's `state` (`tasks`, `runLinks`, `runs`, `peers`, `squads`
+  /// and `trusted`, as GET /api/state, GET /api/runs and the live messages give them), as of `now`
+  /// (ms):
   /// - `nodes`, chain by chain, each chain's in order (see ordered): a plan's (`type` "plan")
   ///   for each plan running, waiting or paused, and each that ended in the last day:
   ///   - `key` ("plan:752"), `id`, `title` (what it is about), `issue` ({ number, url }: the
@@ -311,12 +314,19 @@ const plansGraph = (() => {
   /// - `chains`: each chain's node keys, in order: the chains with a plan that hasn't ended
   ///   first, then by their oldest plan.
   /// - `peers`: each of the squad's peers (`peers`), { id, name, machine, steps, slots, running,
-  ///   queued, free, paused, queue }: the plan steps it runs now ({ plan, step, task }), its task
-  ///   slots, how many tasks it runs and has queued, its free slots (when it says its load),
-  ///   whether it is paused, and this agent's tasks in its queue for a slot (#1839), { ranked,
-  ///   tasks: { place, plan, step, task, priority, text } next first }, or null when the agent
-  ///   doesn't say: an older peer (not `ranked`) starts its queue first in, first out, and its
-  ///   places count only this agent's tasks.
+  ///   queued, free, paused, offline, full, queue }: the plan steps it runs now ({ plan, step,
+  ///   task }), its task slots, how many tasks it runs and has queued, its free slots (when it
+  ///   says its load; none while its machine is full), whether it is paused, why it is offline
+  ///   (#2332: "yours", on standby at your request; "standby", on standby otherwise;
+  ///   "disconnected", a squad's member that isn't connected; null while it is online, and it is
+  ///   never paused then), whether its machine runs as many tasks as its budget allows ({ running,
+  ///   budget }, as its own report says, else another connected peer's on that machine, as
+  ///   placement reads them; null otherwise), and this agent's tasks in its queue for a slot
+  ///   (#1839), { ranked, tasks: { place, plan, step, task, priority, text } next first }, or null
+  ///   when the agent doesn't say: an older peer (not `ranked`) starts its queue first in, first
+  ///   out, and its places count only this agent's tasks. The connected peers come first, in their
+  ///   order, then the members of the squads (`squads`, the built-in #any's being every peer on
+  ///   the allowlist) that aren't connected, in the order the squads list them.
   function of(state, { now = Date.now() } = {}) {
     const families = planFamilies(state?.tasks ?? [], state?.runLinks ?? []);
     const runs = state?.runs ?? [];
@@ -425,24 +435,65 @@ const plansGraph = (() => {
       .flatMap((n) => n.running.map((r) => ({ plan: n.id, step: r.step, task: r.task, peer: r.peer })));
     movesOf(nodes.filter((n) => n.type === "plan" && n.live), peerList);
     const count = (n) => (Number.isFinite(n) ? n : null);
+    const stepsOn = (name) => running.filter((r) => r.peer === name).map(({ plan, step, task }) => ({ plan, step, task }));
     const peers = peerList.map((p) => {
       const load = p.load ?? null;
       const [slots, busy] = [count(load?.slots), count(load?.running)];
       const report = p.availability?.pause;
+      // On standby it is offline (#2332), and the report says whose: yours, or its owner's.
+      const offline = p.availability?.standby ? (report === "at_your_request" ? "yours" : "standby") : null;
+      const full = budgetFull(p, peerList);
       return {
         id: p.id ?? null,
         name: p.name,
         machine: p.machine?.id ?? null,
-        steps: running.filter((r) => r.peer === p.name).map(({ plan, step, task }) => ({ plan, step, task })),
+        steps: stepsOn(p.name),
         slots,
         running: busy,
         queued: count(load?.queued),
-        free: slots == null ? null : Math.max(0, slots - (busy ?? 0)),
-        paused: Boolean(p.paused || p.availability?.standby || (report != null ? report !== "online" : load?.paused)),
+        free: slots == null ? null : full ? 0 : Math.max(0, slots - (busy ?? 0)),
+        paused: !offline && Boolean(p.paused || (report != null ? report !== "online" : load?.paused)),
+        offline,
+        full,
         queue: queueOf(p),
       };
     });
+    // The squads' members that aren't connected are offline (#2332), with the plan steps still
+    // said to run on them.
+    for (const member of (state?.squads ?? []).flatMap((s) => s.members ?? [])) {
+      const name = member?.name;
+      if (!name || peers.some((p) => p.name === name)) continue;
+      peers.push({
+        id: (state?.trusted ?? []).find((t) => t.name === name)?.id ?? null,
+        name,
+        machine: null,
+        steps: stepsOn(name),
+        slots: null,
+        running: null,
+        queued: null,
+        free: null,
+        paused: false,
+        offline: "disconnected",
+        full: null,
+        queue: null,
+      });
+    }
     return { now, nodes, arrows, chains: chains.map((chain) => chain.map((n) => n.key)), peers };
+  }
+
+  /// Whether peer `p`'s machine runs as many tasks as its task budget allows (#2266), as its own
+  /// last report says, else another of `peers` on that machine (one agent's report of their
+  /// machine can lag behind another's), as the boss's placement reads them: { running, budget },
+  /// or null (a machine with no budget, or one an older peer doesn't report, is never full).
+  function budgetFull(p, peers) {
+    const id = p.machine?.id;
+    if (id == null) return null;
+    for (const q of [p, ...peers]) {
+      const m = q.machine;
+      if (m?.id !== id || !Number.isFinite(m.task_budget) || !Number.isFinite(m.tasks_running)) continue;
+      if (m.tasks_running >= m.task_budget) return { running: m.tasks_running, budget: m.task_budget };
+    }
+    return null;
   }
 
   /// Peer `p`'s queue as the agent says it (its `queue`), or null when it doesn't: whether it

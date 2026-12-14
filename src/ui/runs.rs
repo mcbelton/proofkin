@@ -600,7 +600,14 @@ pub(super) async fn answer_approval(
         }));
     }
     // Refused once a restart holds the agent idle: the request comes back with it (#1800).
-    s.agent.answer(id, answer, &body.note).await.map_err(|e| {
+    // Answered in a task of its own, which a browser that stops waiting, or goes, doesn't
+    // cancel: the answer still reaches the work that waits for it.
+    let agent = s.agent.clone();
+    let note = body.note.clone();
+    let answered = tokio::spawn(async move { agent.answer(id, answer, &note).await })
+        .await
+        .map_err(|e| internal(format!("answering request #{id} stopped: {e}")))?;
+    answered.map_err(|e| {
         if e.is::<crate::agent::Restarting>() {
             super::restarting(&e)
         } else {

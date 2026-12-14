@@ -16841,14 +16841,19 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
 /// with Run task's models for it and its folders linked to a repository,
 /// Ask me first or Act on its own; the running turn's live status and Cancel turn; approval
 /// cards that approve, reject with a note (an error inline, keeping it) or, for a plan, open
-/// the plan editor, whose Run approves it; what the session made; and Delete session; the
+/// the plan editor, whose Run approves it; an approval the agent makes on its own, its card
+/// saying so (and Send why it waits) until the event stream brings what came of it, even when
+/// that word comes before the approval's answer, a failure with Try again (#2349);
+/// what the session made; and Delete session; the
 /// cards of review_pull_request, resume_run, run_plan_after and cancel_retry, of hold_merge,
 /// and of the issue offered instead of a review whose pull request merged or closed meanwhile,
 /// saying when (#2339); the cards of the
 /// release tools, which always ask, the release events and the live checks waiting for the
 /// peers' upgrade; the plans the lead drafts in the background, each "Drafting a plan for #N
-/// (started HH:MM)", and their Plan drafted and Plan not drafted events (#2326); and Tasks'
-/// Waiting to start with Cancel (tests/develop.test.cjs, run in node).
+/// (started HH:MM)", and their Plan drafted and Plan not drafted events (#2326); Tasks'
+/// Waiting to start with Cancel; an approved run_plan_after card's Show in Tasks, to its plan
+/// waiting to start or to its plan's card; and a message's #N the agent says is a pull request
+/// named and linked as one (#2332) (tests/develop.test.cjs, run in node).
 #[test]
 fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop.test.cjs");
@@ -16903,7 +16908,9 @@ fn new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_pause
 /// and chosen when the profile is signed in to Copilot or Claude, though it serves no tasks,
 /// with Model and Reasoning listing what the profile's account offers; when it isn't signed in,
 /// This agent is listed but can't be chosen, and says why with the sign-in command; Codex alone
-/// isn't offered; the peers are listed as before (tests/develop_here.test.cjs, run in node).
+/// isn't offered; the peers are listed as before; Reasoning's first choice names where its
+/// default comes from, this agent's or the peer's (#2332) (tests/develop_here.test.cjs, run in
+/// node).
 #[test]
 fn develop_runs_on_lists_this_agent_first_when_signed_in_and_gives_the_sign_in_command_when_not() {
     let cases =
@@ -16937,7 +16944,8 @@ fn develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_op
 }
 
 /// Issue #1814: the Develop tab shows keeping watch: what a session wakes on (What it made or
-/// Everything the boss runs) under Change, with where its turns run and its turns a day; the
+/// Everything the boss runs) under Change, with where its turns run and its turns a day, and
+/// what keeping watch costs a day with a lighter model (#2332); the
 /// agent's refusal of a second session keeping watch in its words, with Open for the one that
 /// does; Pause watch, Resume watch and Stop keeping watch; its turns today, and once spent when
 /// it goes on; what it did, each with its link; and the upkeep tools' asks as cards, as the
@@ -16980,7 +16988,10 @@ fn develop_turn_cost_lines_say_the_models_multiplier_and_the_session_total() {
 /// Approve, Reject… with a note and, to remember or change one, Edit decision…, whose field
 /// approves the decision as the owner words it: an empty one is refused inline before anything
 /// is sent, the agent's refusal shows in its words keeping what was typed, and one form opens
-/// at a time (tests/develop_decisions.test.cjs, run in node).
+/// at a time. After its change failed, Try again approves it again as the owner did, in their
+/// words if they edited it, which the card says; a page that didn't send that approval offers
+/// Approve and Edit decision… again, and a request with nothing to edit Try again (#2349)
+/// (tests/develop_decisions.test.cjs, run in node).
 #[test]
 fn develop_decision_cards_show_the_owners_words_and_take_approve_edit_or_reject() {
     let cases =
@@ -17261,6 +17272,65 @@ fn a_plan_graph_card_shows_what_its_step_does_its_checks_and_its_model_and_effor
 #[test]
 fn a_one_row_plans_graph_is_no_taller_than_its_row() {
     plan_graph_cases("fit");
+}
+
+/// Issue #2332: as the clock moves on, a running plan's graph changes its running steps' times
+/// in place every 30 s: a tick changes the time on its card where it is, its accessible name
+/// too, every element of the drawing and the focus kept. Only the view that shows is drawn: the
+/// table waits while the graph shows, and the graph while the table does, each drawn with the
+/// latest as it shows.
+#[test]
+fn a_plan_graph_tick_changes_its_times_in_place_and_only_the_view_shown_is_drawn() {
+    plan_graph_cases("tick");
+}
+
+/// Runs one section of the page's sections drawn only while they show and its timers changed in
+/// place (tests/hidden_sections.test.cjs, #2332) in node: app.js's own Tasks, peers and Settings
+/// lists, live updates and timers, on ui/index.html's Tasks pane, peers pane and Settings page on
+/// the small fake page of tests/fake-page.cjs, the browser's checkVisibility and ResizeObserver
+/// played by the test.
+fn hidden_sections_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/hidden_sections.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the page's sections tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2332: Tasks, its pane collapsed, isn't drawn as tasks come and change: its cards stay
+/// as they were, while the counts on the pane's rail and Tasks' heading change in place. It is
+/// drawn once, with the latest, as the pane opens again, then at each change while it shows,
+/// and at once for Show in Tasks while it waits.
+#[test]
+fn tasks_isnt_drawn_while_its_pane_is_collapsed_and_shows_the_latest_once_open() {
+    hidden_sections_cases("tasks");
+}
+
+/// Issue #2332: the connected peers, their pane collapsed, and Settings' allowlist, squads,
+/// projects, digital workers and held pull requests, Settings closed, aren't drawn as the peers
+/// and tasks change, while the peers' counts on the pane's head and rail change in place; each
+/// is drawn with the latest as it shows again. A peer's load badge says its counts in place as
+/// tasks change.
+#[test]
+fn the_peers_and_settings_lists_arent_drawn_while_hidden_and_show_the_latest_once_shown() {
+    hidden_sections_cases("peers");
+}
+
+/// Issue #2332: each second the page's timer changes how long a running task has run and how
+/// long its progress line has gone on in place: the card and its list stay as they were, a tick
+/// that changes nothing changes nothing, and only a line that turns into the warning that its
+/// check runs longer than usual is drawn again, then changes in place too.
+#[test]
+fn the_page_timer_changes_running_times_in_place_without_drawing_tasks_again() {
+    hidden_sections_cases("timers");
 }
 
 /// Runs one section of the plan view's summary strip cases (tests/plan_summary.test.cjs,
@@ -17681,8 +17751,8 @@ fn a_wait_no_plan_will_meet_is_a_node_of_its_own_flagged_as_holding_its_chain() 
 }
 
 /// The Plans view's graph (#1499) lists each peer with the plan steps it runs now, its machine,
-/// its free slots and whether it is paused; each running step names the same peer on its
-/// plan's node.
+/// its free slots and whether it is paused, or offline on standby (#2332); each running step
+/// names the same peer on its plan's node.
 #[test]
 fn the_plans_graph_lists_each_peer_with_the_plan_steps_it_runs_and_its_free_slots() {
     plans_graph_cases("peers");
@@ -17724,6 +17794,27 @@ fn the_plans_view_flags_each_wait_no_plan_will_meet_on_a_card_of_its_own() {
 #[test]
 fn the_plans_view_draws_a_row_of_the_peers_with_the_plan_steps_they_run_and_their_free_slots() {
     plans_graph_cases("row");
+}
+
+/// Issue #2332: the Plans view's peers say they are offline: a peer on standby ("Offline", or
+/// "Offline at your request", never paused then), and each member of the squads that isn't
+/// connected, after the connected peers, with a plan step still said to run on it ("Not
+/// connected"); a peer whose machine runs as many tasks as its task budget allows, by its own
+/// report or another connected peer's on that machine, is full, with no free slot ("Full: its
+/// machine is at its task budget (4 of 4 tasks)"). Each says so in words beside its icon, in
+/// its card's name and in the legend, at 760, 1440 and 1920 px with nothing overlapping.
+#[test]
+fn the_plans_view_says_offline_for_offline_members_and_full_for_a_machine_at_its_task_budget() {
+    plans_graph_cases("offline");
+}
+
+/// Issue #2332: drawn again with only its counts or statuses moved on (a peer's free slots and
+/// queue, a peer gone offline), the Plans view changes them in place: every element of its
+/// drawing stays, with the focus and the pointer on it, and only their words change; what adds
+/// or drops a card draws it again, the focus kept.
+#[test]
+fn the_plans_view_changes_its_counts_in_place_without_drawing_its_cards_again() {
+    plans_graph_cases("inplace");
 }
 
 /// The Plans view (#1499) is laid out with the plan view's layout: a chain of plans reads left
@@ -19399,7 +19490,8 @@ fn task_text_shows_as_markdown_and_markup_stays_text() {
 /// The Run task form and the plan builder offer what a worker lets peers pick: the
 /// models it allows, else all its account offers (by name only when it lists none), what
 /// several allow together, and the reasoning levels it allows that the model supports,
-/// with its defaults as the model takes them. The squad dialog and card say what a peer
+/// with its defaults as the model takes them, the first choice naming where the default
+/// comes from (#2332). The squad dialog and card say what a peer
 /// takes as a squad member, or why it takes no steps (it only delegates, or shares no
 /// folder). The chat composer keeps explicit picks and previews the current question without
 /// replacing the dropdowns or emptying the preview while it checks. Peer updates refresh the
@@ -21220,6 +21312,16 @@ fn a_slow_answer_to_the_pages_own_read_still_loads_its_state() {
 #[test]
 fn a_resume_past_15_s_keeps_its_button_busy_until_the_agent_answers() {
     api_errors_case("slow-resume");
+}
+
+/// Answering a request for approval (#2349), a lead's (`POST /api/develop/approvals/{id}`) or a
+/// peer's (`POST /api/approvals/{id}`), has the 10-minute limit of requests known to be slow:
+/// rejecting a lead's request, or answering a peer's, reaches it, and the agent answers in a task
+/// of its own however long that takes, so the page waits past 15 s for its answer
+/// (tests/api_errors.test.cjs).
+#[test]
+fn answering_a_request_for_approval_waits_past_15_s_for_the_agents_answer() {
+    api_errors_case("slow-approval");
 }
 
 fn api_errors_case(case: &str) {
@@ -35496,7 +35598,8 @@ fn message_boxes_attach_images_and_show_the_images_sent_full_size() {
 /// #1840: the message boxes that take images (Chat's Ask an agent, Run task, Plan's draft,
 /// Develop, From an idea) have a + button beside their text box, named and reached by keyboard,
 /// whose menu (arrow keys move, Enter picks, Escape closes it back on the button) attaches an
-/// image, a document (also by drop and paste, and from Microsoft 365 when Work IQ is signed in),
+/// image, a document (also by drop and paste, and from Microsoft 365 when Work IQ is signed in;
+/// a Proofkin plan's .plan file as text, #2332),
 /// a knowledge topic or a link. Each shows by name with Remove; a file of another kind, over
 /// 10 MB or a sixth document is refused before anything is sent, naming it; the agent's refusal
 /// of a link shows in its words. Run task and Develop send them as `attachments`, Run plan takes

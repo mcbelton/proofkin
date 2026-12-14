@@ -138,6 +138,60 @@ function radioGroup(container, onSelect) {
   });
 }
 
+// ---------- sections drawn while they show (#2332) ----------
+// A section the page draws again as its state changes (Tasks, the connected peers, the lists of
+// Settings) isn't drawn while it is hidden: a collapsed pane or card, the other panes on a phone,
+// the page under Settings or Get started, a Settings section not open. It is drawn once it shows
+// again, from the state then, however often that changed meanwhile: a ResizeObserver sees it get
+// a box. The counts it gives elsewhere (a pane's head and rail) change all the same, in place.
+
+/** Whether section `node` shows now: it is on the page, and neither it nor what holds it is
+ * hidden (checkVisibility). A browser that can't tell shows every section, as before. */
+function sectionShows(node) {
+  if (!node?.isConnected) return false;
+  return typeof node.checkVisibility !== "function" || node.checkVisibility();
+}
+
+/** Puts off `draw`, which draws section `node`, while the section doesn't show: whether it did.
+ * Only the last draw put off runs, once the section shows (drawPutOff). A browser without
+ * ResizeObserver draws it now. */
+function deferWhileHidden(node, draw) {
+  if (!node || node.drawForced || typeof ResizeObserver !== "function" || sectionShows(node)) {
+    if (node) node.drawDue = null;
+    return false;
+  }
+  node.drawDue = draw;
+  node.drawWatch ??= new ResizeObserver(() => drawPutOff(node));
+  node.drawWatch.observe(node);
+  return true;
+}
+
+/** Draws section `node` as deferWhileHidden put it off, once it shows; or now, hidden as it is
+ * (`force`), for what needs its latest cards (Show in Tasks): whether it drew. */
+function drawPutOff(node, force = false) {
+  const draw = node?.drawDue;
+  if (!draw || (!force && !sectionShows(node))) return false;
+  node.drawDue = null;
+  node.drawWatch?.unobserve(node);
+  node.drawForced = force;
+  try {
+    draw();
+  } finally {
+    node.drawForced = false;
+  }
+  return true;
+}
+
+/** Makes `old`, an element that holds only its words (a count's badge), say what `fresh`, drawn
+ * from the latest, says: its attributes and words change in place, the element stays. */
+function sayInPlace(old, fresh) {
+  for (const name of old.getAttributeNames()) if (!fresh.hasAttribute(name)) old.removeAttribute(name);
+  for (const name of fresh.getAttributeNames()) {
+    if (old.getAttribute(name) !== fresh.getAttribute(name)) old.setAttribute(name, fresh.getAttribute(name));
+  }
+  if (old.textContent !== fresh.textContent) old.textContent = fresh.textContent;
+}
+
 // Markdown rendering (renderMarkdown, inlineMd) lives in ui/markdown.js.
 
 // ---------- API ----------
@@ -397,7 +451,10 @@ async function openNewLink(e) {
  * answers; the agent reaches GitHub, Git, Microsoft 365, a tunnel or a peer, or waits up to 10 s
  * for its peers to reconnect and checks a plan, as resuming a run does; or the request uploads
  * images. Checks tried once take as long as the checks, so they keep no limit. A request in
- * doubt is in the slow list: it then waits as long as it always did. */
+ * doubt is in the slow list: it then waits as long as it always did. Answering a request for
+ * approval (#2349), under /api/develop/approvals/ or /api/approvals/, is too: a lead's approval
+ * answers at once, its change made by the agent, but rejecting one, or answering a peer's,
+ * reaches it. */
 function requestLimit(path) {
   const route = path.split("?")[0];
   if (/^\/api\/(shares\/[^/]+\/checks\/try|checks\/run)$/.test(route)) return 0;
@@ -407,6 +464,7 @@ function requestLimit(path) {
     /^\/api\/standin\/queue\/[^/]+\/(answer|send|draft)$/, /^\/api\/chat\/(ask|context-preview)$/,
     /^\/api\/standin\/topics\/[^/]+\/sources(\/[^/]+\/refresh)?$/,
     /^\/api\/chat\/conversations\/[^/]+\/actions\//, /^\/api\/factory\//, /^\/api\/develop\/sessions(\/[^/]+\/messages)?$/,
+    /^\/api\/(develop\/)?approvals\//,
     /^\/api\/(repos|new-repo|repo-connect|repo-accounts|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,
     /^\/api\/runs\/[^/]+\/(pull-request|perf\/issues|resume)$/, /^\/api\/start\/(repos|folder)$/,
     /^\/api\/shares\/[^/]+\/checks\/proposed$/, /^\/api\/workers(\/[^/]+\/(start|models))?$/, /^\/api\/peers\/upgrade$/,

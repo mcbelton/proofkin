@@ -53,7 +53,7 @@ pub(super) async fn options(State(s): State<AppState>) -> Result<Json<Value>, Ap
             "topics": attachments::MAX_TOPICS,
             "links": attachments::MAX_LINKS,
             "text_chars": attachments::MAX_TEXT_CHARS,
-            "types": [".pdf", ".docx", ".md", ".txt"],
+            "types": [".pdf", ".docx", ".md", ".txt", ".plan"],
             "text": attachments::LIMITS,
             "references": attachments::REFERENCE_LIMITS,
         },

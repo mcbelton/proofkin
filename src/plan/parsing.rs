@@ -732,7 +732,7 @@ pub(super) const TODO_CLAIM: &str = "What must be true at the end";
 /// Step options (`name=value`, before what to do).
 const STEP_OPTIONS: &[&str] = &[
     "verify", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp", "save",
-    "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin",
+    "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os",
 ];
 
 /// How plan text is written, for a model that writes a plan (see [`crate::plan_draft`]):
@@ -878,6 +878,12 @@ issue one way, not both.
 cancelled. Only the time its task runs counts: not the time it waits at its peer before it \
 starts (for a free slot, its machine, a folder or the peer to come back), nor paused time, \
 nor the time its checks run after its model.
+- `os=linux` (or `windows`, `macos`; a list a,b): the operating systems its runs, tests or \
+builds need. The plan check warns when no member of its squad (or the peer it names) runs one, \
+by the system each last reported; it doesn't change where the step runs. The check also reads \
+a clear request in what to do (`Run the tests on Linux`, `then build it on macOS`, `once the \
+loops pass on Windows`), but not a system only mentioned (`the test that fails on Windows`, \
+`CI runs on Linux`): give `os=` when the step needs a system its words only name.
 
 Other kinds of step:
 - `id after x approve @person [claims=ID] [changes=N] [delegate=off] what to approve`: a sign-off: that \
@@ -886,7 +892,7 @@ person (`@me`: you) approves the work so far before the steps after it go on. `c
 makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
-`save=`, `workiq=`, `agent=`, `model=`, `effort=` or `context=max|default`, and isn't for a squad.
+`save=`, `workiq=`, `agent=`, `model=`, `effort=`, `context=max|default` or `os=`, and isn't for a squad.
 - `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [labels=a,b] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
@@ -916,12 +922,12 @@ Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
 does it, in a folder that takes team steps. `levels=N` (1 to 3): how many levels down it \
 may go. It has no `verify=`, `attempts=`, `apply=`, `base=`, `mcp=`, `agent=`, `model=`, \
-`effort=` or `context=max|default`.
+`effort=`, `context=max|default` or `os=`.
 - `id [after x] @workiq [agent=id] [save=topic] question`: asks Microsoft 365 through Work \
 IQ (it must be signed in), with the results of the steps it runs after; `agent=` names a \
 Work IQ agent. Its answer is context for the steps after it, never proof: it has no folder, \
 `approve`, `team`, `claims=`, `verify=`, `attempts=`, `base=`, `mcp=`, `skill=`, `context=`, \
-`workiq=`, `model=` or `effort=`.
+`workiq=`, `model=`, `effort=` or `os=`.
 - `id after ok @workiq apply=STEP`: makes the Microsoft 365 changes step STEP's result \
 proposes, with your account, once you signed them off: it runs after STEP through your own \
 sign-off (`ok after STEP approve @me Make these changes?`), the profile must allow changes, \
@@ -1234,6 +1240,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut changes: Option<u32> = None;
     let mut base: Option<String> = None;
     let mut pin = Pin::default();
+    let mut os: Vec<String> = Vec::new();
     let mut once = std::collections::HashSet::new();
     loop {
         match words.peek().copied() {
@@ -1359,6 +1366,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                     }
                     "skill" | "skills" => add(&mut skills, value),
                     "workiq" => add_workiq(&mut workiq, value)?,
+                    "os" => add_os(&mut os, value)?,
                     "mcp" => {
                         add(&mut mcp, value);
                         if let Some(bad) = mcp.iter().find(|m| validate_name(m).is_err()) {
@@ -1531,6 +1539,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             ("model=", model.is_some()),
             ("effort=", effort.is_some()),
             ("levels=", levels.is_some()),
+            ("os=", !os.is_empty()),
         ];
         if let Some((what, _)) = given.iter().find(|(_, present)| *present) {
             bail!(
@@ -1628,6 +1637,8 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             "move-after= is for a step a model runs pinned to a peer (@peer:folder move-after=N, or @peer:folder or #squad move-after=N): how many minutes it waits on its peer before it moves to its squad"
         );
     }
+    // Options only a step a model runs takes: its model, effort and context window, and the
+    // systems its runs need (`os=`).
     let model_option = if model.is_some() {
         Some("model=".to_owned())
     } else if effort.is_some() {
@@ -1636,6 +1647,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         context_window
             .as_ref()
             .map(|window| format!("context={window}"))
+            .or_else(|| (!os.is_empty()).then(|| "os=".to_owned()))
     };
     if let Some(option) = model_option
         && (approve || team || target == Target::Workiq)
@@ -1695,6 +1707,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         base,
         fallback,
         pin,
+        os,
     };
     if let Some(why) = step.workiq_refusal() {
         bail!("{why}");
@@ -1809,6 +1822,25 @@ pub(super) fn add_workiq(list: &mut Vec<String>, value: &str) -> Result<()> {
 fn workiq_sources_text() -> String {
     let names: Vec<&str> = WORKIQ_SOURCES.iter().map(|(name, _)| *name).collect();
     format!("all or a list of {}", names.join(", "))
+}
+
+/// Adds the systems of an `os=` value to `list` (see [`Step::os`]): names from
+/// [`super::os_runs::SYSTEMS`], in any case. Others are refused.
+fn add_os(list: &mut Vec<String>, value: &str) -> Result<()> {
+    let systems = super::os_runs::SYSTEMS.join(", ");
+    let mut given = Vec::new();
+    add(&mut given, &value.to_ascii_lowercase());
+    if given.is_empty() {
+        bail!("os= needs a system: {systems}, or a list a,b");
+    }
+    if let Some(bad) = given
+        .iter()
+        .find(|os| !super::os_runs::SYSTEMS.contains(&os.as_str()))
+    {
+        bail!("os= takes {systems}, or a list a,b; got {bad:?}");
+    }
+    add(list, &given.join(","));
+    Ok(())
 }
 
 /// `first`, then those of `then` that aren't in it.

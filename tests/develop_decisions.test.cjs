@@ -3,9 +3,10 @@
 // words, the message of theirs they came from (Show your message goes to it), the decision it
 // changes or forgets and any earlier one it goes against, each with when and where it was said,
 // every word set as text; then Approve, Reject… with a note and, to remember or change one,
-// Edit decision…, which approves the decision as the owner words it. The page is ui/index.html's
-// markup and app.js's own helpers on the small fake page of tests/fake-page.cjs, with the agent
-// played by a fake fetch.
+// Edit decision…, which approves the decision as the owner words it; and, after a change that
+// failed, Try again, which approves it again as the owner did (#2349). The page is
+// ui/index.html's markup and app.js's own helpers on the small fake page of tests/fake-page.cjs,
+// with the agent played by a fake fetch.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -59,7 +60,7 @@ Object.assign(sandbox, {
 for (const file of ["models.js", "develop.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
-const D = vm.runInContext("({ developShow, initDevelop })", sandbox);
+const D = vm.runInContext("({ developShow, developState, initDevelop })", sandbox);
 
 mount(index, "div", 'class="segmented" role="radiogroup" aria-label="Send as"');
 mount(index, "section", 'id="develop-pane"');
@@ -274,6 +275,97 @@ async function forgetCases() {
   assert.equal(toasts.at(-1), "Rejected: the lead is told, with your note");
 }
 
+async function retryCases() {
+  // Approved as the owner worded it, the agent making the change on its own (#2349), which
+  // fails: the card shows the agent's error and Try again, which approves it again in the
+  // owner's words, as the card says and Edit decision…'s field keeps.
+  const said = owner("Remember: heavy steps run on #devboxes.", 900);
+  const words = "heavy steps run on #devboxes";
+  const request = {
+    id: "r5", tool: "remember", state: "waiting", summary: `remember the decision "${words}"`,
+    arguments: { decision: words, said_ms: 900 },
+  };
+  const asking = asked(request, [said]);
+  const at = (approval) => view({ messages: [said, { ...asking, approval }], waiting: approval });
+  const approving = { ...request, approving: true };
+  const mine = "Heavy steps run on #devboxes, never on laptops";
+  await fire(button(card(), "Edit decision…"), "click");
+  card().querySelector(".develop-reword input").value = mine;
+  routes = {
+    "POST /api/develop/approvals/r5": (r) => {
+      assert.deepEqual(r.body, { approve: true, decision: mine });
+      return { body: { approving: true, session: at(approving) } };
+    },
+  };
+  await fire(card().querySelector(".develop-reword"), "submit");
+  assert.ok(button(card(), "Approving…").disabled);
+  assert.equal(toasts.at(-1), "Approving: the change is being made, and the lead is told what came of it");
+  const already = "the owner decided that already";
+  const failed = { ...request, error: already };
+  D.developShow(at(failed));
+  assert.equal(card().querySelector(".form-error").textContent, `Approving it failed: ${already}`);
+  let again = button(card(), "Try again");
+  assert.deepEqual(card().querySelectorAll(".develop-actions").at(-1).children.map((b) => b.textContent),
+    ["Reject…", "Edit decision…", "Try again"]);
+  const [, hint] = again.getAttribute("aria-describedby").split(" ");
+  assert.equal($(`#${hint}`).textContent, `Try again approves it as you edited it: “${mine}”`);
+  assert.equal(card().querySelector(".develop-reword input").value, mine, "Edit decision… holds your words");
+  routes = {
+    "POST /api/develop/approvals/r5": (r) => {
+      assert.deepEqual(r.body, { approve: true, decision: mine }, "the same approval");
+      return { body: { approving: true, session: at({ ...failed, approving: true }) } };
+    },
+  };
+  await fire(again, "click");
+  assert.equal(card().querySelector(".form-error").textContent, "", "no stale failure while it runs again");
+  assert.ok(button(card(), "Approving…").disabled);
+
+  // A page that didn't send that approval (opened since) doesn't know the owner's words: the
+  // card offers Approve, as the lead proposed it, and Edit decision… with the lead's words.
+  D.developShow(at(failed));
+  assert.ok(button(card(), "Try again"));
+  D.developState.approvedAs.clear();
+  D.developShow(at(failed));
+  assert.equal(card().querySelector(".form-error").textContent, `Approving it failed: ${already}`);
+  assert.deepEqual(card().querySelectorAll(".develop-actions").at(-1).children.map((b) => b.textContent),
+    ["Reject…", "Edit decision…", "Approve"]);
+  assert.equal(card().querySelector(".develop-reword input").value, words);
+  assert.equal(button(card(), "Approve").getAttribute("aria-describedby"), "develop-approval-r5-h");
+  // Approved so, it fails again: Try again approves it as the lead proposed it.
+  routes = {
+    "POST /api/develop/approvals/r5": (r) => {
+      assert.deepEqual(r.body, { approve: true });
+      return { body: { approving: true, session: at({ ...failed, approving: true }) } };
+    },
+  };
+  await fire(button(card(), "Approve"), "click");
+  D.developShow(at(failed));
+  again = button(card(), "Try again");
+  assert.equal(again.getAttribute("aria-describedby"), "develop-approval-r5-h", "no words of yours to say");
+  assert.equal(card().querySelector(".develop-reword input").value, words);
+  await fire(again, "click");
+  assert.ok(button(card(), "Approving…").disabled);
+
+  // A request with no words to edit is approved again as it is, whichever page sent it.
+  const forget = {
+    id: "r6", tool: "forget", state: "waiting", summary: "forget the decision \"Run heavy steps anywhere.\"",
+    arguments: { decision: anywhere, because: "Forget it", said_ms: 900 }, error: "the decision file is locked",
+  };
+  asked(forget, [said]);
+  assert.equal(card().querySelector(".form-error").textContent, "Approving it failed: the decision file is locked");
+  assert.deepEqual(card().querySelectorAll(".develop-actions").at(-1).children.map((b) => b.textContent), ["Reject…", "Try again"]);
+  const forgetting = { ...forget, approving: true };
+  routes = {
+    "POST /api/develop/approvals/r6": (r) => {
+      assert.deepEqual(r.body, { approve: true });
+      const asking6 = lead("I'd like to, if you approve.", 400, { approval: forgetting });
+      return { body: { approving: true, session: view({ messages: [said, asking6], waiting: forgetting }) } };
+    },
+  };
+  await fire(button(card(), "Try again"), "click");
+  assert.ok(button(card(), "Approving…").disabled);
+}
+
 function textCases() {
   // Every word is set as text, never as markup: a decision's own, an earlier one's, where it
   // was said, and a line that isn't a decision's (all words, no date).
@@ -297,9 +389,10 @@ function textCases() {
   await rememberCases();
   await updateCases();
   await forgetCases();
+  await retryCases();
   textCases();
   assert.equal(toasts.filter((t) => t.startsWith("error")).length, 0, `${toasts}`);
-  console.log("ok: the lead's proposals to remember, change or forget a decision show the owner's words, the message they came from and the decision they go against, and take Approve, Edit decision… and Reject…");
+  console.log("ok: the lead's proposals to remember, change or forget a decision show the owner's words, the message they came from and the decision they go against, and take Approve, Edit decision… and Reject…; Try again after a failed change approves it as the owner did");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

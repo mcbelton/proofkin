@@ -3033,6 +3033,13 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
 .pg-icon[data-status="held"] { color: var(--warn); }
 .pv-svg .pv-held { fill: var(--warn); }
 .pv-node[data-kind="peer"] .pg-box { fill: var(--surface-2); }
+/* A peer offline (#2332): its card outlined dashed, its stripe muted, beside its power sign and
+   its words; one whose machine is at its task budget: its stripe in the warning color, as its
+   words say it is full, and the legend's swatch of that stripe. */
+.pv-node[data-kind="peer"][data-status="offline"] .pg-box { stroke-dasharray: 5 4; }
+.pg-node[data-status="offline"] .pg-bar { fill: var(--muted); }
+.pv-node[data-full="true"] .pg-bar { fill: var(--warn); }
+.pv-full-swatch { display: inline-block; width: 6px; height: 12px; border-radius: 3px; background: var(--warn); }
 .pv-node:focus-visible .pg-box, .pv-node:focus .pg-box { stroke: var(--focus); stroke-width: 3; stroke-dasharray: none; }
 .pv-edge { stroke-width: 2; }
 .pv-edge[data-state="met"] { stroke-dasharray: 1 5; stroke-linecap: round; }
@@ -3116,6 +3123,7 @@ dialog.editor-dialog { width: min(1240px, calc(100vw - 32px)); height: calc(100v
   .pv-badge { fill: Canvas; stroke: CanvasText; }
   .pv-svg .pv-priority[data-priority] { fill: CanvasText; }
   .pv-badge-swatch { border-color: CanvasText; }
+  .pv-full-swatch { forced-color-adjust: none; background: CanvasText; }
   .pv-act-box { fill: ButtonFace; stroke: ButtonText; }
   .pv-svg .pv-act-text { fill: ButtonText; }
   .pv-act:focus .pv-act-box { stroke: Highlight; }

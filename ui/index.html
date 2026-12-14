@@ -488,10 +488,12 @@
                 </div>
                 <div class="develop-field">
                   <label for="develop-watch-turns">Turns a day</label>
-                  <input id="develop-watch-turns" type="number" class="develop-watch-turns" min="1" step="1" inputmode="numeric" autocomplete="off" aria-describedby="develop-watch-turns-hint develop-scope-error">
+                  <input id="develop-watch-turns" type="number" class="develop-watch-turns" min="1" step="1" inputmode="numeric" autocomplete="off" aria-describedby="develop-watch-turns-hint develop-watch-cost develop-scope-error">
                   <p class="muted small" id="develop-watch-turns-hint">Its own, a share of the lead's turns a day.</p>
                 </div>
               </div>
+              <p class="small" id="develop-watch-cost" hidden></p>
+              <p class="muted small" id="develop-watch-lighter" hidden></p>
               <p class="form-error" id="develop-scope-error" role="alert"></p>
               <div class="develop-actions">
                 <button type="button" class="btn small" id="develop-scope-watching" hidden>Open the session keeping watch</button>
