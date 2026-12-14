@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 use crate::agent::{Agent, AgentConfig};
 use crate::llm::Provider;
 use crate::llm::copilot::find_copilot_cli;
+use crate::mcp_preset::devbox::Install;
+use crate::mcp_preset::{AzAccount, McpPreset};
 use crate::profile::{Profile, SecretStore, data_root};
 use crate::protocol::{ShareTool, ShareToolchain, ToolchainOrigin};
 use crate::shares::Share;
@@ -307,34 +309,127 @@ async fn merge_rules_lines(
     lines
 }
 
-/// Reports whether the built-in Azure Data Explorer MCP server can start here: Node.js 18+
-/// with npx, and an Azure sign-in (`az account show`, if the Azure CLI is installed). Only
-/// the account's user and subscription names are printed, never a token. Optional unless a
-/// profile offers the server.
-async fn azure_data_explorer_ready() {
-    use crate::mcp_preset::{AzAccount, any_preset, npx_ready};
-    let offered = Profile::list().unwrap_or_default().iter().any(|name| {
-        Profile::open(name)
-            .and_then(|p| p.shares())
-            .is_ok_and(|store| any_preset(store.shares.iter().flat_map(|s| s.mcp.values())))
-    });
-    let note = |ok: bool, detail: String| {
-        if ok || offered {
+/// The built-in MCP servers the profiles here offer or run (see [`presets_of`]).
+fn offered_presets() -> Vec<(String, McpPreset)> {
+    Profile::list()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| Profile::open(name).ok())
+        .flat_map(|profile| presets_of(&profile))
+        .collect()
+}
+
+/// The built-in MCP servers `profile` offers, each with its profile, folder and name: "alice's
+/// app/devbox". Also its agent's Dev Box waker, once its owner turned waking a member's Dev Box
+/// on (#886, see [`crate::devbox_wake`]): "boss's Dev Box waker", which runs the Dev Box server
+/// of the tested version with the owner's Azure sign-in.
+fn presets_of(profile: &Profile) -> Vec<(String, McpPreset)> {
+    let name = &profile.name;
+    let mut offered = Vec::new();
+    if let Ok(shares) = profile.shares() {
+        for share in &shares.shares {
+            for (server, mcp) in &share.mcp {
+                if let Some(preset) = &mcp.preset {
+                    offered.push((format!("{name}'s {}/{server}", share.name), preset.clone()));
+                }
+            }
+        }
+    }
+    if profile
+        .trust()
+        .is_ok_and(|trust| !trust.devbox_wake.is_empty())
+        && let Ok(waker) = McpPreset::devbox(None)
+    {
+        offered.push((format!("{name}'s Dev Box waker"), waker));
+    }
+    offered
+}
+
+/// Doctor's lines on the built-in MCP servers (#886): whether npx can start Azure Data
+/// Explorer's (`node` and `npx` are what their `--version` says; none: not found), the Azure
+/// sign-in it and Microsoft Dev Box's run with, as the Dev Box waker does (`account`, which keeps
+/// only the user's and the subscription's names, never a token), and Dev Box's installs
+/// ([`devbox_lines`]). Each is optional unless one of the servers `offered`
+/// ([`offered_presets`]) needs it.
+async fn built_in_mcp_lines(
+    offered: &[(String, McpPreset)],
+    node: Option<&str>,
+    npx: Option<&str>,
+    account: &AzAccount,
+    install: impl Fn(&str) -> Result<Install>,
+) -> Vec<String> {
+    let adx = offered
+        .iter()
+        .any(|(_, preset)| matches!(preset, McpPreset::AzureDataExplorer { .. }));
+    let line = |what: &str, needed: bool, flags: &str, (ok, detail): (bool, String)| {
+        let detail = if ok || needed {
             detail
         } else {
-            format!("optional; for --azure-data-explorer: {detail}")
+            format!("optional; for {flags}: {detail}")
+        };
+        report_line(ok, what, &detail)
+    };
+    let mut lines = vec![
+        line(
+            "npx (Data Explorer)",
+            adx,
+            "--azure-data-explorer",
+            crate::mcp_preset::npx_ready(node, npx),
+        ),
+        // Both built-in servers sign in with it, and so does the Dev Box waker.
+        line(
+            "Azure sign-in",
+            !offered.is_empty(),
+            "--azure-data-explorer or --devbox",
+            account.report(),
+        ),
+    ];
+    lines.extend(devbox_lines(offered, install, node).await);
+    lines
+}
+
+/// Doctor's lines on the built-in Microsoft Dev Box MCP server (#886): for each version of its
+/// package that servers `offered` run, with those servers, what the check its install gets
+/// before Proofkin uses it finds, changing nothing ([`Install::check`]): Node.js 18 or later
+/// runs it, it is installed in Proofkin's own folder, and its server answers and lists the
+/// tools of the tested version (`tools/list`). `install` gives a version's install. With none
+/// offered, optional: whether `node` (what `node --version` says; none: not found) can run one.
+async fn devbox_lines(
+    offered: &[(String, McpPreset)],
+    install: impl Fn(&str) -> Result<Install>,
+    node: Option<&str>,
+) -> Vec<String> {
+    const WHAT: &str = "Dev Box MCP server";
+    let mut versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (server, preset) in offered {
+        if let McpPreset::DevBox { version } = preset {
+            versions.entry(version).or_default().push(server);
         }
-    };
-    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
-    let npx = on_path("npx").and_then(|npx| tool_version(&npx, "--version"));
-    let (ok, detail) = npx_ready(node.as_deref(), npx.as_deref());
-    report(ok, "npx (Data Explorer)", note(ok, detail));
-    let account = match on_path("az") {
-        Some(az) => AzAccount::check(&az).await,
-        None => AzAccount::NoCli,
-    };
-    let (ok, detail) = account.report();
-    report(ok, "Azure sign-in", note(ok, detail));
+    }
+    if versions.is_empty() {
+        let line = match crate::mcp_preset::devbox::node_ready(node) {
+            Ok(node) => report_line(true, WHAT, &format!("none offered; node {node} can run it")),
+            Err(why) => report_line(false, WHAT, &format!("optional; for --devbox: {why}")),
+        };
+        return vec![line];
+    }
+    let mut lines = Vec::new();
+    for (version, servers) in versions {
+        let what = format!(
+            "{} {version} ({})",
+            crate::mcp_preset::DEVBOX_PACKAGE,
+            servers.join(", ")
+        );
+        lines.push(match install(version) {
+            Ok(install) => {
+                let found = install.check().await;
+                let status = install.status(&found);
+                report_line(found.is_ok(), WHAT, &format!("{what}: {status}"))
+            }
+            Err(e) => report_line(false, WHAT, &format!("{what}: {e:#}")),
+        });
+    }
+    lines
 }
 
 /// Why a program [`RustTools::run`] started didn't answer.
@@ -1272,9 +1367,10 @@ fn machine_lines(
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
 /// uses its self-hosted relays and lookup, and asks GitHub about its linked repositories. It
-/// says for each profile whether this machine is company-managed and its Dev Box (see
-/// [`machine_lines`]), and checks the work folders of `profile`, else of each profile, for this
-/// OS (see [`work_folder_lines`]).
+/// checks what the built-in MCP servers the profiles offer need, the Dev Box server's installs
+/// too (see [`built_in_mcp_lines`]), says for each profile whether this machine is
+/// company-managed and its Dev Box (see [`machine_lines`]), and checks the work folders of
+/// `profile`, else of each profile, for this OS (see [`work_folder_lines`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1330,7 +1426,25 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         denied.extend(RustToolchain::from_env().cargo_credentials());
         println!("{}", model_linking_line(&BuildTools::from_env(), &denied).1);
     }
-    azure_data_explorer_ready().await;
+    // The built-in MCP servers: Azure Data Explorer's npx, the Azure sign-in, and the installs
+    // of the Dev Box server (#886).
+    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
+    let npx = on_path("npx").and_then(|npx| tool_version(&npx, "--version"));
+    let account = match on_path("az") {
+        Some(az) => AzAccount::check(&az).await,
+        None => AzAccount::NoCli,
+    };
+    let offered = offered_presets();
+    let built_in = built_in_mcp_lines(
+        &offered,
+        node.as_deref(),
+        npx.as_deref(),
+        &account,
+        Install::of,
+    );
+    for line in built_in.await {
+        println!("{line}");
+    }
     ready &= e2e_ready(profile.as_ref());
     let bridge_ok = bridge.is_file()
         && bridge
@@ -1810,6 +1924,221 @@ mod tests {
                 format!("  devbox  builder        {named}"),
             ]
         );
+    }
+
+    /// #886: doctor checks the built-in Microsoft Dev Box MCP server with the check its install
+    /// gets before a task uses it: for each version the profiles' servers run, with those
+    /// servers, that Node.js 18 or later runs it, that it is installed in Proofkin's own folder
+    /// and that its server lists the tools of the tested version (tools/list). Other tools, a
+    /// broken or missing install and no node are MISS, and doctor changes nothing. With none
+    /// offered, whether node can run one is optional. A Dev Box server needs the Azure sign-in,
+    /// not Azure Data Explorer's npx.
+    #[tokio::test]
+    async fn doctor_checks_devbox_install() {
+        use crate::mcp_preset::devbox::Npm;
+        use crate::mcp_preset::{DEVBOX_LISTED, DEVBOX_VERSION};
+        // The fake npm (tests/fixtures/fake_npm.cjs), which installs the fake server.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("npm");
+        std::fs::create_dir(&fake).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures");
+        for file in ["fake_npm.cjs", "devbox_mcp.mjs", "fake_mcp.mjs"] {
+            std::fs::copy(fixtures.join(file), fake.join(file)).unwrap();
+        }
+        let npm = Npm::with_program("node", vec![fake.join("fake_npm.cjs").into()]);
+        let npm_runs = || {
+            let calls = std::fs::read_to_string(fake.join("calls.jsonl")).unwrap_or_default();
+            calls.lines().count()
+        };
+        let home = dir.path().join("home");
+        let tested = Install::in_home(&home, DEVBOX_VERSION).unwrap();
+        tested.ensure(&npm).await.unwrap();
+        let checked_with = tested.check().await.unwrap().node;
+        let devbox = |version| McpPreset::devbox(Some(version)).unwrap();
+        let offered = [
+            ("alice's app/devbox".to_owned(), devbox(DEVBOX_VERSION)),
+            ("bob's ops/boxes".to_owned(), devbox(DEVBOX_VERSION)),
+            ("alice's web/next".to_owned(), devbox("0.0.4-beta.1")),
+        ];
+        let doctor = async |offered: &[(String, McpPreset)], node: Option<&str>| {
+            let install = |version: &str| Install::in_home(&home, version);
+            built_in_mcp_lines(offered, node, None, &AzAccount::SignedOut, install).await
+        };
+        let what = "Dev Box MCP server";
+        let tested_line = |ok: bool, status: &str| {
+            let servers = "alice's app/devbox, bob's ops/boxes";
+            let detail = format!("@microsoft/devbox-mcp 0.0.3-alpha.4 ({servers}): {status}");
+            report_line(ok, what, &detail)
+        };
+        let installed = tested.dir().display().to_string();
+
+        // Each version the servers run, checked: installed and listing the tested version's
+        // tools, or not installed. Neither is installed now. A Dev Box server needs the Azure
+        // sign-in, but not npx.
+        let next = Install::in_home(&home, "0.0.4-beta.1").unwrap();
+        assert_eq!(
+            doctor(&offered[..], Some("v24.19.0")).await,
+            [
+                report_line(
+                    false,
+                    "npx (Data Explorer)",
+                    "optional; for --azure-data-explorer: npx not found: install Node.js 18 or \
+                     later (it comes with npx)",
+                ),
+                report_line(
+                    false,
+                    "Azure sign-in",
+                    "the Azure CLI isn't signed in: run az login (or sign in with VS Code, Azure \
+                     PowerShell or Windows SSO)",
+                ),
+                tested_line(
+                    true,
+                    &format!(
+                        "installed and checked in {installed} (node {checked_with}; it lists the \
+                         tools of 0.0.3-alpha.4)"
+                    ),
+                ),
+                report_line(
+                    false,
+                    what,
+                    &format!(
+                        "@microsoft/devbox-mcp 0.0.4-beta.1 (alice's web/next): not installed in \
+                         {}: Proofkin installs it with npm before it uses the server",
+                        next.dir().display()
+                    ),
+                ),
+            ]
+        );
+        assert!(!next.dir().exists());
+
+        // Its server lists other tools: MISS, naming them.
+        let manifest = tested
+            .dir()
+            .join("node_modules")
+            .join("@microsoft")
+            .join("devbox-mcp")
+            .join("package.json");
+        let saved = std::fs::read_to_string(&manifest).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let mut tools: Vec<&str> = DEVBOX_LISTED
+            .into_iter()
+            .filter(|tool| *tool != "search_doc")
+            .collect();
+        tools.push("devbox_create");
+        changed["fakeTools"] = serde_json::json!(tools);
+        std::fs::write(&manifest, changed.to_string()).unwrap();
+        let one = &offered[..2];
+        assert_eq!(
+            doctor(one, None).await[2],
+            tested_line(
+                false,
+                &format!(
+                    "installed in {installed}, but its tools aren't those of 0.0.3-alpha.4, the \
+                     version Proofkin is tested with (missing: search_doc; new: devbox_create): \
+                     tasks don't get the server while it fails its check"
+                )
+            )
+        );
+        std::fs::write(&manifest, saved).unwrap();
+
+        // Broken: MISS, and it stays as it is until Proofkin uses the server.
+        std::fs::remove_file(tested.script()).unwrap();
+        assert_eq!(
+            doctor(one, None).await[2],
+            tested_line(
+                false,
+                &format!(
+                    "installed in {installed}, but broken (dist/devbox-mcp-server.mjs is \
+                     missing): Proofkin installs it again from scratch before it uses the server"
+                )
+            )
+        );
+        assert!(!tested.script().exists());
+
+        // Without Node.js 18 or later, it isn't checked: it says what to do.
+        let no_node = dir.path().join("no-node");
+        let install = |version: &str| Ok(Install::in_home(&home, version)?.with_node(&no_node));
+        let lines = built_in_mcp_lines(one, None, None, &AzAccount::SignedOut, install).await;
+        assert_eq!(
+            lines[2],
+            tested_line(
+                false,
+                "not checked: node not found: install Node.js 18 or later"
+            )
+        );
+
+        // With none offered, it is optional: whether node can run one.
+        assert_eq!(
+            doctor(&[], Some("v16.20.0")).await[2],
+            report_line(
+                false,
+                what,
+                "optional; for --devbox: node v16.20.0 is too old: install Node.js 18 or later"
+            )
+        );
+        assert_eq!(
+            doctor(&[], Some("v20.11.1")).await[2],
+            report_line(true, what, "none offered; node v20.11.1 can run it")
+        );
+
+        // npm ran only for the install above.
+        assert_eq!(npm_runs(), 1);
+    }
+
+    /// #886: a profile whose owner turned waking a member's Dev Box on runs the Dev Box server of
+    /// the tested version, as its agent's Dev Box waker does, though none of its folders offers
+    /// one: doctor checks that install, naming the waker, and needs the Azure sign-in the waker
+    /// starts Dev Boxes with, rather than call it optional. Turned off again, it doesn't.
+    #[tokio::test]
+    async fn doctor_checks_the_devbox_wakers_install_and_sign_in() {
+        use crate::mcp_preset::DEVBOX_VERSION;
+        let dir = tempfile::tempdir().unwrap();
+        let boss = Profile::open_in(&dir.path().join("profiles"), "boss").unwrap();
+        let id = iroh::SecretKey::generate().public();
+        let entry = serde_json::json!({ "name": "belton-devbox", "id": id });
+        boss.update_trust(|trust| {
+            trust.allow(serde_json::from_value(entry).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert!(presets_of(&boss).is_empty());
+        crate::devbox_wake::set_waking(&boss, "belton-devbox", true).unwrap();
+        let waker = (
+            "boss's Dev Box waker".to_owned(),
+            McpPreset::devbox(None).unwrap(),
+        );
+        assert_eq!(presets_of(&boss), std::slice::from_ref(&waker));
+
+        let home = dir.path().join("home");
+        let install = |version: &str| Install::in_home(&home, version);
+        let account = AzAccount::SignedOut;
+        let lines = built_in_mcp_lines(&[waker], None, None, &account, install).await;
+        let installs = Install::in_home(&home, DEVBOX_VERSION).unwrap();
+        assert_eq!(
+            lines[1..],
+            [
+                report_line(
+                    false,
+                    "Azure sign-in",
+                    "the Azure CLI isn't signed in: run az login (or sign in with VS Code, Azure \
+                     PowerShell or Windows SSO)",
+                ),
+                report_line(
+                    false,
+                    "Dev Box MCP server",
+                    &format!(
+                        "@microsoft/devbox-mcp 0.0.3-alpha.4 (boss's Dev Box waker): not \
+                         installed in {}: Proofkin installs it with npm before it uses the server",
+                        installs.dir().display()
+                    ),
+                ),
+            ]
+        );
+
+        crate::devbox_wake::set_waking(&boss, "belton-devbox", false).unwrap();
+        assert!(presets_of(&boss).is_empty());
     }
 
     /// Issue #1319: on a Windows worker, doctor says whether a model step can link Rust code

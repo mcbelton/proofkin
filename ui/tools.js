@@ -568,7 +568,7 @@ function buildOfferForm() {
   f.share = el("select", { id: "offer-share" });
   f.name = el("input", { type: "text", id: "offer-name", maxlength: "64", spellcheck: "false", autocomplete: "off", placeholder: "e.g. browser…" });
   f.from = el("div", { class: "segmented", role: "radiogroup", "aria-label": "Where the server comes from" },
-    ...[["plugin", "From a plugin"], ["config", "From an MCP configuration"], ["hand", "By hand"], ["workiq", "Work IQ"], ["adx", "Azure Data Explorer"]].map(([value, label]) =>
+    ...[["plugin", "From a plugin"], ["config", "From an MCP configuration"], ["hand", "By hand"], ["workiq", "Work IQ"], ["adx", "Azure Data Explorer"], ["devbox", "Microsoft Dev Box"]].map(([value, label]) =>
       el("button", { type: "button", role: "radio", "data-from": value, "aria-checked": String(value === tools.from), tabindex: value === tools.from ? "0" : "-1" }, label)));
   radioGroup(f.from, (btn) => {
     tools.from = btn.dataset.from;
@@ -636,10 +636,24 @@ function buildOfferForm() {
     field("Cluster", f.clusterUri, "Its https:// address. Tasks may then use only this cluster; leave blank to allow any cluster your sign-in can read."),
     field("@azure/mcp version", f.adxVersion, "Leave blank for the tested version."));
 
+  // The built-in Microsoft Dev Box server (#886): its version, what tasks may do with it and what
+  // they never may.
+  f.devboxVersion = el("input", { type: "text", class: "mono", spellcheck: "false", autocomplete: "off" });
+  f.devboxTested = el("li", { text: "Version: the one Proofkin is tested with, unless you give another below." });
+  f.devboxBox = el("div", { class: "offer-from", hidden: true },
+    el("p", { class: "muted small", text: "Runs Microsoft's Dev Box MCP server (@microsoft/devbox-mcp) here with node (Node.js 18 or later). Offering it installs that version in Proofkin's own folder with npm and checks it, which can take a few minutes; Proofkin installs it again if it is ever missing or broken. Calls run with your Azure sign-in on this machine, so tasks get your access to your dev boxes. Results reach the model as untrusted content. Claude and Copilot tasks can use it; Codex tasks can't." }),
+    el("ul", { class: "plain-list" },
+      f.devboxTested,
+      el("li", { text: "Tasks may read dev boxes, projects, pools and schedules, and start, stop or restart a dev box." }),
+      el("li", { text: "Tasks may never create, delete or repair a dev box, whatever tools or argument rules you add." })),
+    field("@microsoft/devbox-mcp version", f.devboxVersion, "Leave blank for the tested version. Give an exact version, not latest or a range: Proofkin pins it."));
+
   f.access = accessSelect("full");
   f.tools = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: "all of its tools…" });
   f.nameField = field("Name tasks use", f.name);
   f.toolField = field("Tools tasks may call", f.tools, "Separate with commas; blank allows all of its tools.");
+  f.rules = el("textarea", { rows: "2", class: "mono", spellcheck: "false", autocomplete: "off", placeholder: "e.g. --allow-arg devbox_action:action=start…" });
+  f.rulesField = field("Argument rules", f.rules, "Optional, one a line, as proofkin mcp add takes them: --allow-arg TOOL:ARG=VALUE[,VALUE…], --deny-arg-prefix TOOL:ARG=PREFIX or --deny-arg TOOL:ARG. A call that breaks a rule is refused before it reaches the server. A built-in server keeps its own rules.");
   f.workiqBox = el("div", { class: "offer-from", hidden: true });
   f.description = el("input", { type: "text", maxlength: "200", autocomplete: "off", placeholder: "e.g. A headless browser for checking pages…" });
   f.peers = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: "none: your own peers only…" });
@@ -650,10 +664,10 @@ function buildOfferForm() {
       field("Folder", f.share),
       f.nameField),
     el("div", { class: "field" }, el("span", { text: "Where it comes from" }), f.from),
-    f.pluginBox, f.configBox, f.handBox, f.adxBox,
+    f.pluginBox, f.configBox, f.handBox, f.adxBox, f.devboxBox,
     field("Least access a peer's task needs to use it", f.access,
       "A server runs with your rights and may reach the network: Full lets only the tasks you trust most use it."),
-    f.toolField, f.workiqBox,
+    f.toolField, f.rulesField, f.workiqBox,
     field("What it is for", f.description, "One line. Peers see it next to the name."),
     field("Other people's peers that may use it as you", f.peers, PEERS_HINT),
     f.error,
@@ -677,8 +691,18 @@ function syncOfferFrom() {
   if (adx) {
     const catalog = tools.mcp?.azure_data_explorer;
     if (catalog) f.adxVersion.placeholder = `default: ${catalog.version}…`;
-    if (!f.name.value) f.name.value = "adx";
   }
+  const devbox = tools.from === "devbox";
+  f.devboxBox.hidden = !devbox;
+  const tested = tools.mcp?.devbox?.version;
+  if (devbox && tested) {
+    f.devboxVersion.placeholder = `default: ${tested}…`;
+    f.devboxTested.textContent = `Version: ${tested}, the one Proofkin is tested with, unless you give another below.`;
+  }
+  // A built-in server's name, unless you typed another: switching between them renames it.
+  const builtInNames = { adx: "adx", devbox: "devbox" };
+  const builtInName = builtInNames[tools.from];
+  if (builtInName && (!f.name.value || Object.values(builtInNames).includes(f.name.value))) f.name.value = builtInName;
   const workiq = tools.from === "workiq";
   if (workiq && f.otherAccess === undefined) {
     f.otherAccess = f.access.value;
@@ -688,7 +712,7 @@ function syncOfferFrom() {
     f.access.value = f.otherAccess;
     f.otherAccess = undefined;
   }
-  f.nameField.hidden = f.toolField.hidden = workiq;
+  f.nameField.hidden = f.toolField.hidden = f.rulesField.hidden = workiq;
   f.workiqBox.hidden = !workiq;
   if (workiq && (!f.workiqPicker || (!f.workiqCatalog && tools.mcp.workiq))) {
     f.workiqCatalog = tools.mcp.workiq;
@@ -834,6 +858,8 @@ async function submitOffer(e) {
     name: tools.from === "workiq" ? "workiq" : f.name.value.trim(),
     access: f.access.value,
     tools: splitList(f.tools.value),
+    // One a line: a rule's values may have spaces after their commas.
+    rules: tools.from === "workiq" ? [] : f.rules.value.split(/\r?\n/).map((rule) => rule.trim()).filter(Boolean),
     description: f.description.value.trim(),
     peers: splitList(f.peers.value),
   };
@@ -848,6 +874,8 @@ async function submitOffer(e) {
       Object.assign(body, { workiq: true, ...f.workiqPicker.selection() });
     } else if (tools.from === "adx") {
       Object.assign(body, { azure_data_explorer: true, cluster_uri: f.clusterUri.value.trim(), version: f.adxVersion.value.trim() });
+    } else if (tools.from === "devbox") {
+      Object.assign(body, { devbox: true, version: f.devboxVersion.value.trim() });
     } else if (tools.from === "plugin") {
       const [plugin, server] = f.template.value.split("/");
       if (!plugin) return fail("Import a plugin with MCP servers first, or pick another source.");
@@ -867,13 +895,14 @@ async function submitOffer(e) {
     return;
   }
   f.submit.disabled = true;
-  f.submit.textContent = "Offering…";
+  // A Dev Box server is installed and checked before it is offered.
+  f.submit.textContent = body.devbox ? "Installing…" : "Offering…";
   try {
     const offered = await confirmAsYou((confirm) => api("/api/mcp", { method: "POST", body: JSON.stringify({ ...body, confirm }) }));
     if (!offered) return;
     toast(body.workiq ? `${body.share} offers the selected Work IQ tools` : `${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
     if (body.workiq) f.workiqPicker = null;
-    for (const field of [f.name, f.tools, f.description, f.peers, f.command, f.url, f.clusterUri, f.adxVersion]) field.value = "";
+    for (const field of [f.name, f.tools, f.rules, f.description, f.peers, f.command, f.url, f.clusterUri, f.adxVersion, f.devboxVersion]) field.value = "";
     f.pairs.replaceChildren();
     addPairRow(false);
     for (const box of [f.pluginInputs, f.configInputs]) for (const input of box.querySelectorAll("input")) input.value = "";

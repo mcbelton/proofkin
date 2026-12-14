@@ -1117,6 +1117,7 @@ pub(crate) async fn run_plan_reporting(
             branch_holder(&pr_routes, pull, step, states),
             pr_branch(plan, pull, step, states),
             true,
+            true,
             &carries,
             |peer| {
                 let refusal = if let Some(pull) = pull {
@@ -2350,6 +2351,9 @@ pub(crate) async fn run_plan_reporting(
                                 Target::Peer(peer) => peer.as_str(),
                                 _ => "its peer",
                             };
+                            // Its Dev Box is woken while it waits, its card saying how that
+                            // goes (#886).
+                            let error = super::devbox_waits::pinned_wait(agent, peer, error);
                             let text = super::away::waiting_text(&error, peer, &away[&step.id]);
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
                             continue;

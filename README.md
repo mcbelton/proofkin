@@ -254,7 +254,7 @@ repository are built in the tests with test keys.
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
@@ -2031,7 +2031,9 @@ rule; this is what to know and what to run.
   managed|personal --profile P` sets it, `proofkin agent device --profile P` shows what the
   agent tells and how it knows, and `--clear` goes back to what the agent finds out. A Dev Box
   doesn't say on the machine which one it is, so its owner names it: `proofkin agent devbox
-  --dev-center NAME --project NAME --name NAME --profile P` (`--clear` forgets it). A running
+  --dev-center NAME --project NAME --name NAME --profile P` (`--clear` forgets it). Naming it
+  lets a boss [wake it](#waking-a-members-dev-box) when work waits for the member, if its owner
+  turns that on. A running
   agent tells its bosses when it starts again, and a digital worker goes by its owner's settings
   where it sets none.
 - **What the boss learns.** Every boss learns whether the machine is managed or personal, and
@@ -2070,6 +2072,90 @@ proofkin github work alice-contoso --profile boss   # the repositories this GitH
 Each skip and refusal says why and what to do
 ([the messages](docs/troubleshooting.md#what-the-messages-mean)); the tests that check them are
 listed in [docs/work-repositories.md](docs/work-repositories.md#tests).
+
+### Waking a member's Dev Box
+
+A member that is a Microsoft Dev Box goes away when the Dev Box stops (auto-stop, hibernation or
+its owner). The boss can start it again and follow the start until it runs, so work that waits
+for the member isn't stuck until someone does it by hand
+([#886](https://github.com/mcbelton/proofkin/issues/886)). It is **off by default**, and the
+owner of the boss turns it on for each member:
+
+```powershell
+proofkin peers devbox-wake belton-devbox on --profile boss
+proofkin peers devbox-wake belton-devbox off --profile boss
+```
+
+`proofkin peers list` shows *may start its Dev Box* for a member that has it on. It needs the
+boss to know which Dev Box the member is: its owner names it on the member
+(`proofkin agent devbox`, see [Company-managed machines and work
+repositories](#company-managed-machines-and-work-repositories)), and the boss learns it as
+there: always from your own members, from another person's only once they share their machine's
+readings with you. Until then the command says so, and nothing is started. A member with no Dev
+Box is never woken, whatever the setting.
+
+- **What it uses.** **Your** Azure sign-in on the boss's machine, and the pinned [Dev Box MCP
+  server](#microsoft-dev-box---devbox), which the boss installs on first use and checks before
+  each use. It needs Node.js 18 or later and the Dev Box User role on the member's project. If
+  node or the sign-in is missing, or the sign-in doesn't have the Dev Box, the wake fails and its
+  card says why. The server it runs is its own, not a folder's: tasks never get it from this
+  setting. Once waking is on for a member, `proofkin doctor` on the boss checks that install and
+  needs the sign-in, as it does for a folder's Dev Box server.
+- **When the boss wakes a Dev Box**, only while the member isn't connected:
+  - a plan step the member was running waits for it to come back, in its reconnect grace;
+  - a plan step pinned to the member waits for it;
+  - squad work the member could take is queued on another member or waits at the boss for one,
+    and every other member of the squad that could take it is full (no free slot, machine
+    budget, queue, hourly limit or folder). Only the members squad placement would put the work
+    on count: a personal or unknown member isn't woken for a work repository's steps or
+    Microsoft 365 content, and doesn't count as a member that could take them. A squad step
+    that fails at once, as no member of its squad is connected, wakes nothing.
+- **How it wakes.** It reads the signed-in user's dev boxes, starts the member's only if it
+  isn't running, and asks how the start goes every 15 seconds, for up to 30 minutes, until it
+  runs or fails. It starts a Dev Box **at most once every 15 minutes**, counted per Dev Box, so
+  two members that share one, and every profile and agent on the machine, count together (the
+  last starts are kept in `mcp/devbox-starts.json` in Proofkin's own folder). Members that are
+  the same Dev Box, as agents of one machine are, share one wake: the steps of each follow it. A
+  start that fails isn't tried again before the 15 minutes pass. A member that comes back while
+  its Dev Box is being woken has it read again the next time it is away.
+- **It never stops, restarts or hibernates a Dev Box.** The waker makes three calls only: the
+  read (`devbox_resource` with `operation=read`), the start (`devbox_action` with
+  `action=start`) and `get_operation_status`; any other call is refused before it reaches the
+  server.
+- **The step's card follows the wake.** A step pinned to the member says *belton-devbox is not
+  connected; waking belton-devbox's Dev Box `beltoalb` (checking it…)*, then *(starting…)*, then
+  *belton-devbox's Dev Box `beltoalb` is running*. A step the member was running says *lost the
+  connection to belton-devbox; waking belton-devbox's Dev Box `beltoalb` (starting…); its 900 s
+  wait for it to come back starts once it runs*. A squad step queued on a full member adds the
+  wake to its placement line (*…; waking belton-devbox's Dev Box `beltoalb` (checking it…)*),
+  and one that waits at the boss adds it to its waiting line, which follows the wake as a pinned
+  step's does (*waiting: every member of #devs that can run it has a full queue: w1's queue is
+  full, 2 of 2; waking belton-devbox's Dev Box `beltoalb` (starting…)*).
+  When the start fails, the card says why: *couldn't wake belton-devbox's Dev Box `beltoalb`:
+  its start failed: …*, or that it was started less than 15 minutes ago and when it may be
+  again, that it wasn't running 30 minutes after it was asked to start, or what is missing (the
+  Azure sign-in, Node.js 18 or later).
+- **The reconnect grace starts once the Dev Box is running.** The 900 s a step waits for its
+  member to come back (15 minutes of awake time, see [a step's reconnect
+  grace](#plan-step-reconnect)) doesn't count the time spent waking the Dev Box: it starts when
+  the Dev Box runs, and the card says how much is left (*waiting up to 900 s for belton-devbox to
+  come back*). If the start fails, that time counts after all, so the grace runs from the drop
+  as it does without waking, and the card says how much is left of it.
+
+Waking doesn't change who runs the work: when the Dev Box runs, the member's agent connects
+and the step goes on there.
+
+The tests that check it are `devbox_woken_when_step_waits_for_away_member`,
+`devbox_woken_when_squad_work_queued_and_others_full`,
+`devbox_woken_while_squad_work_waits_and_its_card_says_so`, `devbox_not_woken_when_wake_off`,
+`member_without_devbox_never_woken`, `step_card_says_waking_devbox`,
+`reconnect_grace_starts_when_devbox_running`, `devbox_shared_by_members_woken_once_for_both`
+and `devbox_woken_again_after_its_member_came_back` for the boss, `devbox_wake_off_by_default`,
+`devbox_waker_starts_and_follows_until_running`, `devbox_started_at_most_once_per_15_minutes` and
+`devbox_waker_never_stops_or_hibernates` for the waker, and
+`doctor_checks_the_devbox_wakers_install_and_sign_in` for doctor (claims in
+`evidence/claims/886-devbox-wake.json`, `evidence/claims/886-devbox-wait.json` and
+`evidence/claims/886-devbox-ui-doctor.json`).
 
 ### Unusual delegation
 
@@ -2683,6 +2769,10 @@ report after api,tests @helper Write a one-paragraph status report
   last reported, nor to an agent on a machine that another member there last reported at its
   budget.
   It also moves when its member leaves the squad (*moved here: worker3: it left #devboxes*).
+  **Squad work queued while every member that could take it is full** can wake the Dev Box
+  of a member of the squad that is away, if its owner turned that on
+  ([more](#waking-a-members-dev-box)): the card adds *waking worker4's Dev Box `box-1`
+  (starting…)*.
   **A queued step leaves a peer that disconnects:** when its member's connection drops
   before its model starts, it moves at once to another connected member that can run it,
   even one that can't start it now (*moved here: worker3: its connection dropped before the
@@ -13786,9 +13876,11 @@ Changes take effect for a running agent's peers within seconds, also when made f
 command line. In the web UI, **Plugins & tools › MCP servers** does the same: offer a
 server by hand, from a pasted (or loaded) MCP configuration, from a
 [plugin](#plugins-skills-agents-and-mcp-servers-packaged-together) or built in (Work IQ,
-[Azure Data Explorer](#azure-data-explorer---azure-data-explorer)), type the values it needs
-(secrets in hidden fields; they are never shown again), and pause, edit or remove offered
-servers. It warns when a server needs more access than its folder ever gives.
+[Azure Data Explorer](#azure-data-explorer---azure-data-explorer), Microsoft Dev Box), type
+the values it needs (secrets in hidden fields; they are never shown again), its tools and its
+[argument rules](#argument-rules-tools-allowed-only-for-some-argument-values), and pause, edit
+or remove offered servers. It warns when a server needs more access than its folder ever
+gives, and shows a refused offer in the agent's words.
 
 A plan step asks for servers by name with `mcp=` (or ticks them under **MCP** when
 running a task in the web UI):
@@ -13851,13 +13943,11 @@ proofkin mcp peers app tickets --none --profile alice             # your own pee
 
 Some servers put safe and unsafe actions behind one tool, chosen by an argument: a Dev Box
 server's `devbox_resource` takes `operation=read|create|delete`, so allowing it to list dev
-boxes would also allow deleting one. Argument rules narrow such a tool:
+boxes would also allow deleting one. Argument rules narrow such a tool. The built-in
+[Microsoft Dev Box server](#microsoft-dev-box---devbox) has the rules it needs already; for
+other servers, give them:
 
 ```powershell
-# devbox_resource only to read, devbox_action only to start and stop
-proofkin mcp add app devbox --tool devbox_resource --tool devbox_action `
-  --allow-arg devbox_resource:operation=read --allow-arg devbox_action:action=start,stop `
-  --profile alice -- npx -y @microsoft/devbox-mcp
 # queries, but no KQL management commands that start with .drop or .set
 proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:query=.drop `
   --deny-arg-prefix kusto_query:query=.set --profile alice -- node kusto-server.js
@@ -13886,8 +13976,10 @@ proofkin mcp add app kusto --tool kusto_query `
 
 The rules are saved with the server in the folder's configuration and apply wherever its
 tools are offered: plan steps with `mcp=`, chat questions and stand-in topics.
-`proofkin mcp add` and `proofkin mcp list` print them (`rule: --allow-arg …`), and editing
-the server in the web UI keeps them. An MCP configuration file can carry them as `argRules`
+`proofkin mcp add` and `proofkin mcp list` print them (`rule: --allow-arg …`). The web UI's
+offer form takes them under **Argument rules**, one a line as you'd give them here
+(`--allow-arg devbox_action:action=start`), and editing the server in the web UI keeps them.
+An MCP configuration file can carry them as `argRules`
 (`[{"rule": "allow", "tool": …, "arg": …, "values": […]}, {"rule": "deny_prefix", "tool": …,
 "arg": …, "prefix": …}, {"rule": "deny", "tool": …, "arg": …}]`); `proofkin mcp import` keeps
 the rules it can express and notes each one it leaves out.
@@ -13946,6 +14038,78 @@ come back to the model as untrusted content, inside the `<external_content>` env
 needs Node.js 18 or later for `npx`. `proofkin doctor` checks Node.js and `npx`, and whether
 an Azure sign-in is available (`az account show`, when the Azure CLI is installed), and says
 what to do. It prints only the account's user and subscription names, never a token.
+
+#### Microsoft Dev Box (`--devbox`)
+
+A folder can offer Microsoft's Dev Box MCP server (`@microsoft/devbox-mcp`) to its tasks with
+one command, so a task can list the owner's dev boxes and start, stop or restart one
+([#886](https://github.com/mcbelton/proofkin/issues/886)):
+
+```powershell
+proofkin mcp add app devbox --devbox --profile alice
+# another version of the package, which must be exact
+proofkin mcp add app devbox --devbox --version 0.0.3-alpha.4 --profile alice
+```
+
+- **The version it pins.** `V` is `0.0.3-alpha.4`, the one Proofkin is tested with, unless
+  `--version` gives another. It must be an exact version: a tag such as `latest` or a range is
+  refused, as `V` also names the install's folder. The package is in alpha, so its tools may
+  change from one version to the next.
+- **Installed once, run with node.** `mcp add` installs `@microsoft/devbox-mcp@V` with `npm
+  install --prefix` into Proofkin's own folder, `<Proofkin home>/mcp/devbox/<V>`, and checks
+  it; the server's command is `node` on that install's script, never `npx -y …@latest`, which
+  would resolve and install the package again at each start. The install is made in a temporary
+  folder and moved into place only once it passes the check, so an install that is killed
+  midway never leaves a broken one in use. Whenever Proofkin finds the install missing or
+  broken before it uses the server, it installs it again from scratch. The check wants Node.js
+  18 or later, `V` in the package's `package.json`, its script, an answer to `initialize`, and
+  the tools of the tested version in `tools/list`; a server that lists others (a missing or a
+  new tool) fails it, and tasks don't get the server until it passes. If the install fails, the
+  server isn't added.
+- **What it needs.** Node.js 18 or later; **your** Azure sign-in on this machine, which the
+  server takes with `DefaultAzureCredential` (the Azure CLI, VS Code, Azure PowerShell or
+  Windows SSO); and the **Dev Box User** role on the projects whose dev boxes tasks should reach.
+  Calls run as you, so tasks get your access to your dev boxes: grant the folder to peers with
+  that in mind. Results come back to the model as untrusted content, inside the
+  `<external_content>` envelope. Claude and Copilot tasks can use the server and Codex tasks
+  can't, as for any server with [argument
+  rules](#argument-rules-tools-allowed-only-for-some-argument-values).
+- **What it allows.** Tasks may call the server's nine tools: `devbox_resource`,
+  `project_resource`, `pool_resource` and `schedule_resource` to read dev boxes, projects,
+  pools and schedules (`operation=read`, `schedule_resource action=listAll`),
+  `devbox_action` with `action=start`, `stop` or `restart`, and `get_operation_status`,
+  `devbox_entra_id_check`, `devbox_think` and `search_doc`. Argument rules let through only
+  those calls, so `--tool` narrows the tools and an `--allow-arg` of your own can only narrow
+  the values, never widen them.
+- **Never allowed.** Creating a dev box (`devbox_resource operation=create`), deleting one
+  (`operation=delete`) and repairing one (`devbox_action action=repair`) are never allowed, even
+  with `--tool` or `--allow-arg`: `mcp add` refuses a rule that names them (in any letter case)
+  with *creating, deleting and repairing dev boxes are never allowed* and saves nothing, a
+  call that asks for one is refused before it reaches the server, and a folder whose rules were
+  edited by hand to allow them gets the preset's rules back when it loads.
+- **Left out for now.** `devbox_action getRemoteConnection` (a connection link),
+  `schedule_resource delayAll` and `skipAll` (changing the auto-shutdown schedule), and the
+  `task_resource` tool (its runTasks runs commands on a dev box) are refused until the owner
+  decides on them. `--tool task_resource` says why it isn't offered.
+- **What `mcp list` and `doctor` show.** `proofkin mcp list` prints the preset and its version
+  (`preset: Microsoft Dev Box (--devbox), @microsoft/devbox-mcp 0.0.3-alpha.4, reads and start,
+  stop or restart; never create, delete or repair`), the install's status (`install: installed and checked in … (node v22…; it
+  lists the tools of 0.0.3-alpha.4)`, or that it is missing, broken or lists other tools, and
+  that Proofkin installs it before it uses the server), what is `never` allowed, and the
+  rules. `proofkin doctor` checks, for each version the profiles offer, Node.js 18+, the install
+  and its `tools/list` with the same check, changing nothing, and the Azure sign-in, which is
+  required once a profile offers a Dev Box (or Azure Data Explorer) server; a profile that
+  [wakes a member's Dev Box](#waking-a-members-dev-box) counts as running the tested version,
+  named as its *Dev Box waker*. With none offered or woken, it says only whether `node` could run
+  one, marked optional. Offering a Dev Box server doesn't make doctor require `npx`.
+- In the web UI, pick **Microsoft Dev Box** under **Where it comes from**: the form shows the
+  version, what tasks may do and that they may never create, delete or repair a dev box, and
+  offering it installs and checks the server first (the button says *Installing…*). A tool or
+  **Argument rules** line that would allow those, or `task_resource`, is refused in the agent's
+  words, in the form, with what you typed kept.
+
+The same server can wake a member's Dev Box when work waits for it:
+[Waking a member's Dev Box](#waking-a-members-dev-box).
 
 #### Work IQ as a tool for tasks (`mcp=workiq`)
 

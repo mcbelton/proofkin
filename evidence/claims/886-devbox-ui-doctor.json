@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "DEVBOX-UI-886-1",
+      "area": "web ui",
+      "claim": "Plugins & tools › MCP servers offers the built-in Microsoft Dev Box server under Where it comes from (Microsoft Dev Box). Its box says it runs @microsoft/devbox-mcp with node (Node.js 18 or later), installed in Proofkin's own folder with npm and checked when it is offered; its version, 0.0.3-alpha.4 (the tested one) unless its version field gives another; that tasks may read dev boxes, projects, pools and schedules and start, stop or restart a dev box; and that they never create, delete or repair one, whatever tools or argument rules are added. Its tool field and the form's Argument rules field (one rule a line, as proofkin mcp add takes them) can't add a tool it leaves out or doesn't have, nor a rule that allows creating, deleting or repairing a dev box: the agent refuses the offer, and the form shows its refusal inline in its words and keeps what was typed, as it does for a rule it can't read, a version it can't pin and a version npm can't install. Nothing refused is saved or installed. While the agent checks, installs and offers it, Offer server is disabled and says Installing…. Offered, the server is installed once, pinned, in the agent's Proofkin home, saved with its preset's rules and the narrower rule typed in the form, and listed with them. The API refuses a Dev Box server sent with another built-in server, a cluster or a command, and a version for a server that isn't built in (issue #886).",
+      "tests": [
+        "ui::ui_mcp_form_offers_devbox_preset"
+      ]
+    },
+    {
+      "id": "DEVBOX-UI-886-2",
+      "area": "security",
+      "claim": "An MCP server's argument rule reads back as it shows and as proofkin mcp add takes it (--allow-arg TOOL:ARG=VALUE[,VALUE…], --deny-arg-prefix TOOL:ARG=PREFIX or --deny-arg TOOL:ARG, the option and its value apart or joined by =), which is how the web UI's offer form takes rules. A line that starts otherwise is refused, saying how a rule starts, and a rule that doesn't look like one says what it must look like (issue #886).",
+      "tests": [
+        "lib::mcp::argument_rules_read_back_as_they_show"
+      ]
+    },
+    {
+      "id": "DEVBOX-DOCTOR-886-1",
+      "area": "setup",
+      "claim": "proofkin doctor checks the built-in Microsoft Dev Box MCP server with the check its install gets before a task uses it: for each version of @microsoft/devbox-mcp that the profiles' Dev Box servers run, naming those servers, whether Node.js 18 or later runs it, whether it is installed in Proofkin's own folder, and whether its server answers and lists the tools of the tested version, 0.0.3-alpha.4 (tools/list). Installed and checked is OK. A version that isn't installed, a broken install, one whose server lists other tools (naming those missing and those new) and a missing node are MISS, each saying what Proofkin does about it; doctor runs no npm and leaves the install as it was. With no Dev Box server offered, its line is optional: whether node can run one. A Dev Box server needs the Azure sign-in line, which it signs in with, but not Azure Data Explorer's npx line. A profile whose owner turned waking a member's Dev Box on counts as running the tested version, as its Dev Box waker does, though no folder offers the server: doctor checks that install, naming the waker, and the Azure sign-in is required, not optional; turned off again, it isn't (issue #886).",
+      "tests": [
+        "lib::setup::doctor_checks_devbox_install",
+        "lib::setup::doctor_checks_the_devbox_wakers_install_and_sign_in"
+      ]
+    }
+  ]
+}
