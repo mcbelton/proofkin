@@ -256,7 +256,7 @@ repository are built in the tests with test keys.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, each folder's git hook setup (pre-commit, husky, lefthook or a committed core.hooksPath folder, or none) with the hook tools and pre-commit hook environments it needs that this machine lacks and how to install them, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
@@ -6492,7 +6492,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 
 | Step option | What it does |
 | --- | --- |
-| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). |
+| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). `verify=hooks` runs the repository's own pre-commit and commit-msg hooks on the step's changes, from the base branch's hook config (see [the `hooks` check](#the-hooks-check)). |
 | `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. A Copilot run that reaches that limit on the step's last attempt, having changed files, goes on once more from where it stopped (*going on past the 1 h limit (once)*), and the step's checks then decide as usual; a second time-out fails the step ([a model run that stops](#model-run-stops)). |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` or `apply=a,b` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The step must run after each step it applies (`after`), and the earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). A change in that work to a file in the repository's `.proofkin/` applies only if this step's own words name the file as one it changes ([What tasks may do](#what-tasks-may-do)). Needs edit access in a `--worktrees` folder. Several steps (`apply=a,b`) make a [fan-in](#fan-in-steps): it runs after all of them, starts from the first one's commit, merges the others' patches onto it in the order given, and leaves any conflict for its model. |
@@ -6629,6 +6629,53 @@ the change adds or edits no Rust test, and changes no source file with unit test
 needs full access in the folder and a worker on v0.56.0 or later, which the plan check
 says; it isn't run on demand, nor by a merge round. Its output names the tests it ran.
 
+<a id="the-hooks-check"></a>
+
+**The `hooks` check: the repository's own commit hooks** (issue #2523). Proofkin's own git
+operations never run a repository's hooks: its worktrees commit with them off, and its clone
+updates and pushes run git with them off too, since a hook is the repository's code and a
+step's change could rewrite one. A step that should still pass the
+repository's pre-commit and commit-msg hooks names the built-in `hooks` check:
+`fix @alice:app verify=fmt,clippy,hooks ...`. After the model finishes, the worker's runtime
+runs it as it runs the other checks: in a check slot, without the agent's credentials, and
+within the checks' time limit, its failure going back to the model while attempts are left.
+It:
+
+- finds the hook setups of the commit the step started from, the way Connect and
+  `proofkin doctor` find them (below): pre-commit's `.pre-commit-config.yaml`, hook files in
+  husky's `.husky/`, lefthook's config, and a hooks folder committed to the repository that
+  `core.hooksPath` names. Scripts only in a clone's `.git/hooks` never run;
+- takes their config and scripts from that commit's tree, never from the step's worktree,
+  so a hook config or script the step changed is not what runs. That includes the scripts a
+  pre-commit config's local `language: script` hooks run;
+- first checks that what they need is installed on the member, as Connect and doctor check
+  it: pre-commit and the hook environments its config needs (`pre-commit install-hooks`
+  fetches them), lefthook, Node for husky, and the scripts' shell. Checks have no network, so
+  if one is missing it fails without running a hook, saying what is missing, on which member,
+  and how to install it;
+- runs them on a scratch copy of the repository with the step's change staged, never in the
+  step's folder: pre-commit hooks on the files the step changed, and commit-msg hooks on the
+  message the step's commit gets.
+
+With no hook setup, or no change, it passes, saying "Nothing to run". It needs full access in
+the folder. It isn't run on demand, nor in a pull request's review, CI-fix or merge rounds,
+which have no commit on the base branch to take the hooks from.
+
+**Which hook setup a repository has.** Connect a repository and `proofkin doctor` say which
+one it has, among the stack its checks use:
+
+- **pre-commit**: a `.pre-commit-config.yaml`;
+- **husky**: hook files in a `.husky/` folder;
+- **lefthook**: a lefthook configuration (`lefthook.yml`, `.lefthook.yml`, or another name
+  lefthook reads);
+- **a hooks folder**: a folder committed to the repository that `core.hooksPath` names.
+
+Plain scripts in a clone's `.git/hooks` are **no hook setup**: they differ per clone and can't
+come from the base branch. Nor does the `core.hooksPath` Proofkin sets for its own worktrees
+count. Connect and `proofkin doctor` also report a **hook tool or hook environment the setup
+needs and the worker lacks**, with its fix, so you can install it or drop `hooks` from
+`verify:` before a step fails on it ([Connect a repository](docs/connect-repository.md#git-hooks)).
+
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options
 go before the task text (the plan check warns about one typed after it, but not text in
 backticks, which is taken as an example). The plan check also warns, without refusing the
@@ -6683,7 +6730,8 @@ review @alice:app verify=test Check the change:
 - <a id="worktrees"></a>**Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
   its own branch `p2p/<peer>/<task>-<time>` in its own worktree under
   `~/.proofkin-worktrees/<profile>` (in the profile's [work folder](docs/work-folder.md) when it
-  has one), with git hooks disabled. The work is committed there and
+  has one), with git hooks disabled (the repository's own hooks never run as git hooks; `verify=hooks`
+  [runs them as a check](#the-hooks-check)). The work is committed there and
   returned as a patch whose hash is signed. Your checkout is never touched and the tasks'
   checkouts stay separate. Review or merge the branch (`git log p2p/boss/...`) when you're
   happy. Removed worktrees keep their branch, until the agent's housekeeping deletes it once
@@ -7907,6 +7955,12 @@ missing, why (*Merge rules: 2 required reviewers: pull requests wait for people*
 fix, with a link to the setting or the doc. It reads only what Connect a repository and
 `proofkin doctor` read already, and changes nothing. See
 [How well Proofkin fits it](docs/connect-repository.md#how-well-proofkin-fits-it).
+
+Connect and `proofkin doctor` also say which **git hook setup** the repository has
+(pre-commit, husky, lefthook, or a committed hooks folder that `core.hooksPath` names), and
+whether the worker has the hook tool or environment it needs, so you can install it or leave
+`hooks` out of `verify:` ([the `hooks` check](#the-hooks-check),
+[Git hooks](docs/connect-repository.md#git-hooks)).
 
 #### Repositories without CI
 
@@ -15123,6 +15177,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`, and the developer prompt's MSVC environment its model's shell gets on Windows), with per-access tool allowlists and the path-checking permission handler
 - [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, Proofkin's profile folders, the files of a repository's `.proofkin/` a step may change (and the plan check's rule for a file a step asks to change, and the paths no task may touch that the plan drafter is told), shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker and C compiler with their developer prompt's environment, the Windows SDK and Node.js, and the model's temp folder
 - [src/changed_tests.rs](src/changed_tests.rs): the built-in [`changed` check](#the-changed-check): the Rust tests a change adds or edits and the unit tests of the source files it changes, each run by name, and checked again on the commit the step started from when they fail
+- [src/hooks_check.rs](src/hooks_check.rs): the built-in [`hooks` check](#the-hooks-check): the base branch's pre-commit, husky, lefthook and committed `core.hooksPath` hooks, taken from the commit the step started from and run on a scratch copy of its change, after checking the tools they need are installed
+- [src/hook_setup.rs](src/hook_setup.rs): the git hook setups a repository has (pre-commit, husky, lefthook, a committed `core.hooksPath` folder), read from a working tree or a commit's tree, and the hook tools and pre-commit hook environments they need that the machine lacks: what Connect, `proofkin doctor` and the `hooks` check say
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach
 - [src/auth.rs](src/auth.rs): `auth login/status/logout` for Copilot, Claude and Codex

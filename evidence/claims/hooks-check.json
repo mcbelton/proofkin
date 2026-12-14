@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "HOOKS-CHECK-RUNS-BASE-HOOKS",
+      "area": "checks",
+      "claim": "The built-in hooks check runs the pre-commit and commit-msg hooks of the hook setups (pre-commit, husky, lefthook, or a hooks folder committed to the repository that core.hooksPath names) of the commit a step started from on a scratch copy of the step's change: a failing hook fails the check with its output, a passing one passes, the step's folder is left as it was and the scratch folder is removed. Commit-msg hooks get the message the step's commit gets.",
+      "tests": [
+        "lib::hooks_check::a_failing_pre_commit_hook_fails_the_check_with_its_output_and_a_passing_one_passes",
+        "lib::hooks_check::a_commit_msg_hook_gets_the_steps_commit_message"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-BASE-BRANCH-ONLY",
+      "area": "checks",
+      "claim": "The hooks check takes the hooks' config and scripts from the commit the step started from, never from the step's worktree, so a hook config or script the step changed is not what runs, including the script a pre-commit config's local script hook runs; scripts only in a clone's .git/hooks are never run.",
+      "tests": [
+        "lib::hooks_check::a_hook_config_or_script_the_step_changed_is_not_used_but_the_base_branchs_is",
+        "lib::hooks_check::a_pre_commit_script_hook_runs_the_base_commits_script",
+        "lib::hooks_check::scripts_only_in_a_clones_git_hooks_are_not_run"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-RUNS-LIKE-CHECKS",
+      "area": "checks",
+      "claim": "The hooks check runs its hooks without credentials in their environment and stops them at the checks' time limit, as it stops the other checks.",
+      "tests": [
+        "lib::hooks_check::a_hook_that_runs_too_long_is_stopped_by_the_time_limit",
+        "lib::hooks_check::a_hook_runs_without_the_credentials_in_its_environment"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-TOOLS-FIRST",
+      "area": "checks",
+      "claim": "Before any hook runs, the hooks check confirms, as Connect and proofkin doctor do, that the tools the hooks need are installed, such as pre-commit and the hook environments its config needs. If one is missing, it fails without running a hook, saying what is missing, on which member and how to install it.",
+      "tests": [
+        "lib::hooks_check::a_missing_hook_tool_fails_the_check_without_running_hooks"
+      ]
+    },
+    {
+      "id": "HOOKS-OFF-IN-PROOFKIN-GIT",
+      "area": "checks",
+      "claim": "Proofkin's own git operations run none of the repository's hooks, neither those in the clone's .git/hooks nor those in the folder its core.hooksPath names: on a worktree (creating it, committing in it, a clean checkout for a check), and in git run with the account's token (a clone's fast-forward, a push).",
+      "tests": [
+        "lib::hooks_check::proofkins_own_worktree_commits_run_no_repository_hook",
+        "lib::github::git::git_with_the_accounts_token_runs_no_repository_hook"
+      ]
+    }
+  ]
+}

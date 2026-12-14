@@ -34,11 +34,19 @@ pub const DEPS: &str = "deps";
 /// tests of the source files it changes (see [`crate::changed_tests`]).
 pub const CHANGED: &str = "changed";
 
-/// Every built-in check: the Cargo lockfile check, the check of a change's tests and the
-/// read-only spec, design, review and agent-as-code checks.
+/// The runtime check that runs the repository's own pre-commit and commit-msg hooks, as the
+/// base branch has them, on a copy of a step's change (see [`crate::hooks_check`]).
+pub const HOOKS: &str = "hooks";
+
+/// The first release whose agents run check [`HOOKS`]: an older one refuses it as unknown.
+pub const HOOKS_SINCE: &str = "0.56.19";
+
+/// Every built-in check: the Cargo lockfile check, the check of a change's tests, the
+/// repository's commit hooks and the read-only spec, design, review and agent-as-code checks.
 pub const BUILT_IN_CHECKS: &[&str] = &[
     DEPS,
     CHANGED,
+    HOOKS,
     "spec:spec",
     "spec:api",
     "spec:ux",
@@ -98,6 +106,10 @@ pub fn about(check: &str) -> &'static str {
         DEPS => "updates Cargo.lock for changed Rust dependencies before other checks",
         CHANGED => {
             "runs the tests a change adds or edits and the unit tests of the Rust files it changes"
+        }
+        HOOKS => {
+            "runs the repository's pre-commit and commit-msg hooks from the base branch in the \
+             checks sandbox; fails if a hook tool is missing"
         }
         "spec:spec" => "spec/SPEC.md has user stories with testable acceptance criteria",
         "spec:api" => {
@@ -167,8 +179,8 @@ impl Report {
     }
 }
 
-/// Runs a read-only built-in check on folder `dir`; `deps` and `changed` are run by the
-/// worker runtime.
+/// Runs a read-only built-in check on folder `dir`; `deps`, `changed` and `hooks` are run by
+/// the worker runtime.
 pub fn run(name: &str, dir: &Path) -> Report {
     match name {
         "spec:spec" => check_spec(dir),

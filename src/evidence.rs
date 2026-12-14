@@ -702,6 +702,10 @@ pub(crate) async fn run_built_in_reporting(
         // It needs the commit its step started from, which only the step's runtime has.
         return crate::changed_tests::run(dir, None, timeout, &[], progress).await;
     }
+    if name == crate::spec::HOOKS {
+        // So does hooks, which takes the hooks from that commit.
+        return crate::hooks_check::run(dir, None, None, "", timeout, &[], progress).await;
+    }
     progress(CheckProgress::Starting);
     let started = Instant::now();
     let (check, folder) = (name.to_owned(), dir.to_path_buf());

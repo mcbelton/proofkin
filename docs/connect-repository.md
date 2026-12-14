@@ -50,7 +50,8 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
    docs, build and CI files, and its layout. The task runs read-only in an empty folder. It
    says what it found, and proposes checks of its own, each with why. You keep, edit or drop
    each proposed check. Only the checks you keep are saved on each worker's folder. Without a
-   model, the checks come from the build files only.
+   model, the checks come from the build files only. The stage also says which
+   [git hook setup](#git-hooks) the repository has.
 3. **Draft its skill.** Learn this repository drafts the folder's skill. The draft is kept for
    review and never used. Your OK saves it as you edited it, for every model task in the folder.
 4. **Find its CI.** Proofkin lists its GitHub Actions workflows and whether each runs on pull
@@ -242,6 +243,46 @@ with its fixes, such as `track: off`), and again when a run starts or resumes. W
 the workers that hold the repository's folder is online, it checks the repository Connect
 recorded for that folder: your digital workers' clones, or the copy Connect reads when only
 your own peers have it.
+
+## Git hooks
+
+Connect a repository and `proofkin doctor` say which hook setup the repository has, so you
+know whether its own hooks (lint, format, secret scans) are part of how it is built
+([#2523](https://github.com/mcbelton/proofkin/issues/2523)):
+
+| Setup | What Proofkin looks for |
+| --- | --- |
+| pre-commit | `.pre-commit-config.yaml` |
+| husky | hook files in a `.husky/` folder |
+| lefthook | a lefthook configuration (`lefthook.yml`, `.lefthook.yml`, or another name lefthook reads) |
+| a hooks folder | a folder committed to the repository that its `core.hooksPath` names |
+
+What doesn't count:
+
+- Plain scripts in a clone's `.git/hooks` are **no hook setup**. They differ per clone and
+  can't come from the base branch, so no one else's clone, nor a worker's, has them.
+- Proofkin's own `core.hooksPath` for its worktrees never counts. It points at a folder of
+  Proofkin's that holds no repository hook.
+
+Connect and `proofkin doctor` also report what the setup needs that the worker lacks: a hook
+tool (`pre-commit` for pre-commit, `lefthook` for lefthook, Node for husky) or a hook
+environment that isn't installed. Each line says what is missing and how to install it. Install
+it on that worker, or leave `hooks` out of `verify:`.
+
+The hooks run only as the `hooks` check, never as git hooks. `verify=hooks` runs the
+repository's pre-commit and commit-msg hooks on a step's changes in the checks sandbox,
+without credentials and with a time limit, using the hook config and scripts on the base
+branch, never the copies the step changed. It finds the setup and checks its tools the same
+way as Connect and `proofkin doctor`. A missing tool or hook environment fails the check
+without running the hooks, and says what is missing, on which member and how to install it; it
+never passes with a warning. Its failures go back to the model like other checks', and a folder's
+[plan conventions](plan-conventions.md) can add it with `verify: fmt, clippy, hooks`
+([the `hooks` check](../README.md#the-hooks-check)).
+
+Proofkin's own git operations still run no repository hook: worktrees run git with
+`core.hooksPath` set to Proofkin's own folder and commit with `--no-verify`, and the clone
+updates and pushes made with the account's token run git with hooks off too. Hook code is the
+repository's, and a model's change could rewrite a hook to run with git's credentials.
 
 ## How well Proofkin fits it
 
