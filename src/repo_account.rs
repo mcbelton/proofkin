@@ -224,6 +224,45 @@ impl AzureRepo {
         format!("{}/pullrequest/{number}", self.web_url())
     }
 
+    /// Fails unless pull request `pr`, as Azure DevOps reports it (`az repos pr show`), is in
+    /// this repository: of its organization, its project and its name, saying where it is
+    /// instead. A pull request's ID is unique in its organization only, so another project's
+    /// repository of the same name holds others (#2384). Azure DevOps names a pull request's
+    /// repository and its project; the organization is compared where its URLs name one.
+    pub fn holds_pull_request(&self, pr: &Value) -> Result<(), String> {
+        let repository = &pr["repository"];
+        let named = |value: &Value, ours: &str| {
+            value
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(ours))
+        };
+        let organization_of = |url: &Value| -> Option<String> {
+            let url = url.as_str()?;
+            let host = remote_host(url)?;
+            if let Some(organization) = host.strip_suffix(".visualstudio.com") {
+                return Some(organization.to_owned());
+            }
+            if host != AZURE_HOST {
+                return Some(host);
+            }
+            let path = url.split_once("://")?.1.split_once('/')?.1;
+            path.split('/').next().map(str::to_owned)
+        };
+        let urls = [&pr["url"], &repository["url"], &repository["webUrl"]];
+        let mut organizations = urls.into_iter().filter_map(organization_of);
+        if organizations.any(|organization| !organization.eq_ignore_ascii_case(&self.organization))
+        {
+            return Err("it is in another organization".to_owned());
+        }
+        if !named(&repository["project"]["name"], &self.project) {
+            return Err("it is in another project".to_owned());
+        }
+        if !named(&repository["name"], &self.repository) {
+            return Err("it is in another repository".to_owned());
+        }
+        Ok(())
+    }
+
     /// The web URL of its project's Azure Pipelines pipeline `id`.
     pub fn pipeline_url(&self, id: u64) -> String {
         format!(
@@ -1553,6 +1592,48 @@ mod tests {
         assert!(RepoAccount::AzureToken.validate(&on_azure).is_ok());
         assert!(az.validate(&app()).is_err());
         assert!(RepoAccount::AzureToken.validate(&app()).is_err());
+    }
+
+    /// ADO-1 (#2384): a pull request's ID is unique in its organization only, so `az repos pr
+    /// show` can answer with another project's pull request: one in a same-named repository
+    /// of another project, or in another organization, isn't this repository's, nor is one
+    /// whose project Azure DevOps didn't name; one of its own organization, project and
+    /// repository, named in any case, is.
+    #[test]
+    fn a_pull_request_in_another_project_with_a_same_named_repository_doesnt_match() {
+        let azure = AzureRepo::of_linked(AZURE_HOST, "acme/app/app").unwrap();
+        let pr = |organization: &str, project: &str, repository: &str| {
+            serde_json::json!({
+                "pullRequestId": 7,
+                "url": format!(
+                    "https://dev.azure.com/{organization}/0b7b/_apis/git/repositories/9f2c\
+                     /pullRequests/7"
+                ),
+                "repository": { "name": repository, "project": { "name": project } },
+            })
+        };
+        assert_eq!(azure.holds_pull_request(&pr("acme", "app", "app")), Ok(()));
+        assert_eq!(azure.holds_pull_request(&pr("Acme", "APP", "App")), Ok(()));
+        let mut old_url = pr("acme", "app", "app");
+        old_url["url"] = "https://acme.visualstudio.com/0b7b/_apis/git/pullRequests/7".into();
+        assert_eq!(azure.holds_pull_request(&old_url), Ok(()));
+
+        let another = |pr: Value| azure.holds_pull_request(&pr).unwrap_err();
+        assert_eq!(
+            another(pr("acme", "web", "app")),
+            "it is in another project"
+        );
+        assert_eq!(
+            another(pr("acme", "app", "api")),
+            "it is in another repository"
+        );
+        assert_eq!(
+            another(pr("contoso", "app", "app")),
+            "it is in another organization"
+        );
+        let mut unnamed = pr("acme", "app", "app");
+        unnamed["repository"]["project"] = Value::Null;
+        assert_eq!(another(unnamed), "it is in another project");
     }
 
     #[test]

@@ -144,7 +144,7 @@ fn cancelled(tasks: &[TaskView], id: u64) -> Vec<&TaskView> {
 /// How `change` would answer a sign-off, if it would: cancelling a task or plan while one of
 /// its steps waits for a sign-off ends that sign-off unanswered by its person.
 fn signoff_answered(s: &Shared, change: &Change) -> Option<String> {
-    let Change::CancelTask(id) = change else {
+    let Change::CancelTask(id, _) = change else {
         return None;
     };
     let tasks = s.tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,7 +168,7 @@ fn others_acted_on(s: &Shared, change: &Change, steps: &[Step]) -> Vec<String> {
         Change::Release(release::Release::Upgrade { peers, .. }) => {
             targets.extend(peers.iter().cloned().map(Target::Peer));
         }
-        Change::CancelTask(id) => {
+        Change::CancelTask(id, _) => {
             let tasks = s.tasks.lock().unwrap_or_else(|e| e.into_inner());
             targets.extend(cancelled(&tasks, *id).into_iter().filter_map(|t| {
                 crate::ui::plan_controls::target_peer(&t.target)
@@ -244,9 +244,10 @@ mod tests {
                     None => tokio::time::sleep(Duration::from_millis(20)).await,
                 }
             };
-            let Json(cancelled) = crate::ui::cancel_task(State(s.clone()), Path(id))
-                .await
-                .unwrap();
+            let Json(cancelled) =
+                crate::ui::cancel_task(State(s.clone()), Path(id), Default::default())
+                    .await
+                    .unwrap();
             let run = cancelled["run"].as_str().unwrap().to_owned();
             let runs = s.info.profile.runs_dir();
             while !runs.join(&run).join("run.json").is_file() || kept.is_file() {

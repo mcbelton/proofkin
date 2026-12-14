@@ -3289,6 +3289,11 @@ struct PlanProgress {
     /// record carries that origin, as it does across restarts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     by_watch: bool,
+    /// Where it was started, when not by its owner here, as its steps' cards say (#2435): over
+    /// MCP or A2A, by a chat, a lead session or the inbox, or by Fix main first
+    /// ([`crate::fix_main::VIA`]). Its record carries it, and so does a run that resumes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<String>,
 }
 
 /// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see

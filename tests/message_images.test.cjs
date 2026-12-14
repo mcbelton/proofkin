@@ -393,7 +393,7 @@ async function shownCases() {
 function wiringCases() {
   // app.js syncs the box with the composer, guards the full-size view and closes it with Close.
   assert.match(take("updateComposer"), /syncComposerImages\(\);/);
-  assert.match(app, /"#image-view-dialog"\]\) guardDialog\(\$\(id\)\);/);
+  assert.match(app, /for \(const id of \[[^\]]*"#image-view-dialog"[^\]]*\]\) guardDialog\(\$\(id\)\);/);
   assert.match(app, /\$\("#image-view-close"\)\.addEventListener\("click", \(\) => \$\("#image-view-dialog"\)\.close\(\)\);/);
   // Every box whose message a model answers has one, and sends its images.
   for (const slot of ["composer-images", "plan-draft-images", "idea-images", "standin-try-images"]) {

@@ -128,7 +128,7 @@ commands:
   /ask-standin <question>               ask your connected peers' stand-ins in chat: each that answers replies to you alone
   /delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] [--context max|default] <prompt>  run a task on a peer, in a folder it shares with you (default: data), on a model it allows (default: its default); @#squad: the squad's least busy member that can run it; @#any: the least busy peer on your allowlist that can run it
   /tasks                                list your running tasks
-  /cancel <n>                           cancel your running task n (the peer stops it too)
+  /cancel <n> [why]                     cancel your running task n (the peer stops it too)
   /plan <file>                          run a plan: steps on peers (@name) or squads (#squad, or #any: any peer on your allowlist), in dependency order
   /runs                                 list saved evidence runs (proofkin runs show <id> for a report)
   /approvals                            list approval requests waiting for you

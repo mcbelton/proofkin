@@ -1206,7 +1206,7 @@
             <div class="card-head"><h3 id="setting-fix-main-first-h">Fix main first</h3></div>
             <div class="setting-about"></div>
             <button type="button" class="btn small" id="plan-fix-main-first" aria-describedby="plan-fix-main-first-hint" disabled>Loading...</button>
-            <p class="muted small setting-what" id="plan-fix-main-first-hint">On by default for an agent that runs plans (it has squads, workers or plan runs of its own), off for a worker. The boss takes the open issues labeled P0 of the repositories it links as urgent work: it tells a flaky test from a real break and starts the plan that fixes it. One of your agents acts on each issue. While main is really failing, it merges no other pull request there but the fix; you can still choose Merge anyway on a held pull request's card. If no fix merged within 2 hours, it asks you before reverting the pull request that broke main. To change that limit, run <code>proofkin plans fix-main-first on --revert-after MINUTES --profile {{profile}}</code> on this computer.</p>
+            <p class="muted small setting-what" id="plan-fix-main-first-hint">On by default for a boss, off for a worker. The agent counts as a boss when it has squads, when it has peers on its allowlist and none of them can delegate to it, or when it has plan runs of its own; runs that Fix main first started don't count. The boss takes the open issues labeled P0 of the repositories it links as urgent work: it tells a flaky test from a real break and starts the plan that fixes it. One of your agents acts on each issue. While main is really failing, it merges no other pull request there but the fix; you can still choose Merge anyway on a held pull request's card. If no fix merged within 2 hours, it asks you before reverting the pull request that broke main. To change that limit, run <code>proofkin plans fix-main-first on --revert-after MINUTES --profile {{profile}}</code> on this computer.</p>
             <p class="form-error" id="plan-fix-main-first-error" role="alert"></p>
           </section>
         </section>
@@ -1679,6 +1679,27 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="confirm-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="confirm-ok" value="ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="cancel-plan-dialog" aria-labelledby="cancel-plan-h" aria-describedby="cancel-plan-impact cancel-plan-waiting">
+    <form method="dialog" id="cancel-plan-form">
+      <h2 id="cancel-plan-h">Cancel plan?</h2>
+      <p id="cancel-plan-impact"></p>
+      <p id="cancel-plan-waiting"></p>
+      <p id="cancel-plan-pulls"></p>
+      <label class="field">
+        <span>Why? <span class="muted">(optional)</span></span>
+        <input id="cancel-plan-why" type="text" maxlength="300" autocomplete="off" aria-describedby="cancel-plan-hint">
+        <span class="muted small" id="cancel-plan-hint">Up to 300 characters. The run and its plan record keep this reason.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="cancel-plan-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="cancel-plan-back">Cancel</button>
+          <button type="submit" class="btn danger-fill" id="cancel-plan-submit">Cancel plan</button>
+        </div>
       </div>
     </form>
   </dialog>

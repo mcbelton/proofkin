@@ -50,6 +50,9 @@ impl Transport for Posting {
 /// each.
 pub(super) struct Plans {
     pub(super) drafted: Mutex<Vec<(String, Option<String>)>>,
+    /// What the handler's model asked each plan it drafted to do, in order, which went apart
+    /// from the goal.
+    pub(super) asked: Mutex<Vec<Option<String>>>,
     /// What it was given of the issue or work item of each plan it drafted, in order.
     pub(super) read: Mutex<Vec<Option<ItemText>>>,
     /// The plan it drafts, when a test gives one.
@@ -64,6 +67,7 @@ impl Default for Plans {
     fn default() -> Self {
         Self {
             drafted: Mutex::default(),
+            asked: Mutex::default(),
             read: Mutex::default(),
             drafts: Mutex::default(),
             works_in: Mutex::new(WorkRepos {
@@ -81,11 +85,13 @@ impl Planner for Plans {
     async fn draft(
         &self,
         goal: &str,
+        asked: Option<&str>,
         issue: Option<&str>,
         read: Option<&ItemText>,
     ) -> std::result::Result<String, String> {
         let mut drafted = self.drafted.lock().unwrap();
         drafted.push((goal.to_owned(), issue.map(str::to_owned)));
+        self.asked.lock().unwrap().push(asked.map(str::to_owned));
         self.read.lock().unwrap().push(read.cloned());
         if let Some(plan) = self.drafts.lock().unwrap().clone() {
             return Ok(plan);
@@ -572,9 +578,9 @@ async fn each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_au
         teams(&format!("t{n}"), ADA, CHAT, &text, alice.now())
     };
     // The drafted plan, as its change keeps it: trimmed. Its model was asked for a plan that
-    // works in the repository alone.
-    let plan = |goal: &str| {
-        let goal = goal_in(goal, WIDGETS);
+    // works in the repository alone, in Proofkin's own words, with the handler's goal apart.
+    let plan = {
+        let goal = goal_in(WIDGETS);
         format!("kind: task\nabout: {goal}\n\nstep fix @widgets: {goal} (no issue)")
     };
     let goal = "Make the cache test deterministic.";
@@ -610,9 +616,10 @@ async fn each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_au
             ),
         ]
     );
-    assert_eq!(acts.change(&run, 4).text, plan(goal));
-    let drafted_for = vec![(goal_in(goal, WIDGETS), None)];
+    assert_eq!(acts.change(&run, 4).text, plan);
+    let drafted_for = vec![(goal_in(WIDGETS), None)];
     assert_eq!(*acts.plans.drafted.lock().unwrap(), drafted_for);
+    assert_eq!(*acts.plans.asked.lock().unwrap(), [Some(goal.to_owned())]);
     assert!(acts.gh_writes().is_empty() && acts.plans.started.lock().unwrap().is_empty());
 
     // ask: each waits, and is made once signed off, with the repository's account.
@@ -684,7 +691,7 @@ async fn each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_au
     );
     let started = acts.did(&run, 4).ended.unwrap().made;
     assert_eq!(started, json!({ "plan": 7, "run": "run-7" }));
-    assert_eq!(*acts.plans.started.lock().unwrap(), [plan(goal)]);
+    assert_eq!(*acts.plans.started.lock().unwrap(), [plan]);
 
     // auto: each made at once, approving only where Alice opted in, saying it is automated.
     let actions = on_repos(Policy::Auto, WIDGETS);
@@ -878,8 +885,8 @@ async fn each_action_on_azure_devops_drafts_by_practice_waits_by_ask_and_is_made
     assert_eq!(links, [pull.clone(), pull, item(22), None, item(25)]);
     let planned = acts.plans.drafted.lock().unwrap().clone();
     let for_items = [
-        (goal_in(goal, APP), Some("ado:acme/app#21".to_owned())),
-        (goal_in(goal, APP), Some("ado:acme/app#22".to_owned())),
+        (goal_in(APP), Some("ado:acme/app#21".to_owned())),
+        (goal_in(APP), Some("ado:acme/app#22".to_owned())),
     ];
     assert_eq!(planned, for_items);
     assert_eq!(acts.plans.started.lock().unwrap().len(), 1);
@@ -1032,6 +1039,43 @@ async fn an_action_posts_nothing_for_an_asker_outside_the_organization_or_where_
     assert!(acts.gh_writes().is_empty(), "{:?}", acts.gh_writes());
 }
 
+/// ADO-1 (#2384): a pull request's ID is unique in its Azure DevOps organization only, so `az
+/// repos pr show` can answer with another project's pull request of that number, in a
+/// repository named as this one. An approval of app's pull request 7 that reads it there isn't
+/// drafted, says the pull request is in another project, and votes on nothing.
+#[tokio::test]
+async fn an_azure_approval_of_another_projects_pull_request_isnt_drafted() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    alice.connect(APP, ada());
+    let elsewhere = json!({
+        "pullRequestId": 7, "status": "active", "reviewers": [],
+        "lastMergeSourceCommit": { "commitId": head(7, false) },
+        "repository": { "name": "app", "project": { "name": "web" } },
+    });
+    alice.azure(json!({ "user": "ada@contoso.com", "prs": [elsewhere] }));
+    let approves = handler("work", &[ActionKind::Approve], Policy::Practice);
+    handlers::add(&alice.profile, approves, &[]).unwrap();
+    let model = Model::new(vec![proposing(json!([propose(
+        "approve",
+        "T1",
+        None,
+        "Looks good."
+    )]))]);
+    let asked = azure_pull(7, "ben@contoso.com", alice.now());
+    let run = acts.ask(&model, asked, "work", Some(APP)).await;
+    let acted = did(&run, 1);
+    assert_eq!(acted.status, Status::Failed, "{acted:?}");
+    let why = acted.why.clone();
+    assert!(
+        why.contains(&format!(
+            "pull request 7 isn't in {APP}: it is in another project"
+        )),
+        "{why}"
+    );
+    assert!(acts.az_lines("votes.jsonl").is_empty());
+}
+
 /// A plan for a repository works there alone: in the repository Proofkin's rules checked. Its
 /// model is asked for a plan that works in that repository alone, and a drafted plan whose
 /// folders the members report in another repository too, or that no member reports, isn't
@@ -1085,11 +1129,16 @@ async fn a_plan_starts_only_where_it_works_in_its_private_repository_alone() {
     );
     assert_eq!(not_drafted(&run), unreported);
     let asked = acts.plans.drafted.lock().unwrap().clone();
-    assert_eq!(asked, vec![(goal_in(goal, WIDGETS), None); 2]);
-    assert!(goal_in(goal, WIDGETS).ends_with(&format!(
-        "Work in the repository {WIDGETS} alone: each step that works in a folder works in a \
-         folder of {WIDGETS}."
-    )));
+    assert_eq!(asked, vec![(goal_in(WIDGETS), None); 2]);
+    assert_eq!(
+        goal_in(WIDGETS),
+        format!(
+            "Work in the repository {WIDGETS} alone: each step that works in a folder works in a \
+             folder of {WIDGETS}."
+        )
+    );
+    let theirs = acts.plans.asked.lock().unwrap().clone();
+    assert_eq!(theirs, vec![Some(goal.to_owned()); 2]);
 
     // One that works there alone waits for Alice's sign-off. Signed off once the members report
     // its folder in another repository, it doesn't start.

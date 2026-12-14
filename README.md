@@ -2307,7 +2307,7 @@ In terminal 2, once `+ worker` appears:
 | `/approvals` | Show approval requests waiting for you |
 | `/approve <n> [note]`, `/reject <n> <why>`, `/changes <n> <what>` | Answer approval request `n` (signed with your key); `/changes` asks for changes, where the request offers it |
 | `/tasks` | List your running tasks with their numbers |
-| `/cancel <n>` | Cancel your running task `n`; the peer stops the model run and frees the slot |
+| `/cancel <n> [why]` | Cancel your running task `n`; the peer stops the model run and frees the slot. A cancelled plan keeps the optional reason. |
 | `/peers` | List connected peers, their Proofkin versions and providers, and who paused them |
 | `/pause`, `/resume` | Stop accepting new work from peers, or start accepting it again |
 | `proofkin pause --profile P`, `proofkin resume --profile P` | Save the same setting from another terminal or while the agent is stopped |
@@ -3065,10 +3065,11 @@ report after api,tests @helper Write a one-paragraph status report
 Run it with `/plan plan.txt`, or in the web UI's **Plan** mode. The web UI shows the plan as
 one card: a bar of its steps (done, running, failed), the steps in the order they can run
 (each column waits for the one before), and each step as a task that waits, runs, finishes
-or is skipped. Cancel on the plan or any of its steps stops the whole plan. On the
-terminal, use `/cancel <n>` (see `/tasks`). The cancelled run is saved under `runs/`:
-steps that ended keep their results, signed evidence and patches, and unfinished steps
-are marked **cancelled**. Its report says the run was cancelled and by whom.
+or is skipped. **Cancel plan** asks first, listing the running steps and their peers and
+the pull requests it leaves open. You can give a [reason](docs/plan-view-data.md#cancelling-a-plan)
+in the dialog or with `/cancel <n> [why]` at the terminal (see `/tasks`). The cancelled run
+is saved under `runs/`: steps that ended keep their results, signed evidence and patches.
+Unfinished steps are marked **cancelled**, with who cancelled and why.
 
 <a id="plan-resume"></a>
 
@@ -3227,21 +3228,25 @@ fix @alice:app verify=test Build the settings form on the new page
 
 **Plans that change the same files are shown before they conflict.** When a plan is
 checked or started, the boss lists the files its steps change (paths such as
-`ui/app.js` or `src/plan.rs` in the step text) and compares them with those of the
-plans running here and the open pull requests of the same repository (when the profile
-is signed in to its GitHub host). A path counts only in a sentence that says the step
+`ui/app.js` or `src/plan.rs` in the step text, and names of files no task may change, such
+as `.env` or `.git/hooks/pre-commit`, with or without an extension) and compares them with
+those of the plans running here and the open pull requests of the same repository (when the
+profile is signed in to its GitHub host). A path counts only in a sentence that says the step
 changes it: after a word such as *Change*, *Add … to*, *Edit*, *Remove … from*, *Create*,
-*Fix* or *Update* given as an instruction (not *the change in X*, nor *don't change X*),
-before a colon that starts such a sentence (*`src/x.rs`: add …*) or the comma after the
-place it starts with (*In src/x.rs, add …*), and in the list under a line that ends such a
-sentence with a colon (*Change these files:*). A path the sentence only cites as context or
-cause, or names as what reads or runs something, doesn't count, for example *the claims file
+*Fix* or *Update* given as an instruction (not *the change in X*), before a colon that starts
+such a sentence (*`src/x.rs`: add …*) or the comma after the place it starts with (*In
+src/x.rs, add …*) when that word applies to it (not *`X`: follow it, and add …*), and in the
+list under a line that ends such a sentence with a colon (*Change these files:*). A path the
+step says it doesn't change doesn't count: *don't change X*, *never touch X*, *avoid changing
+X*, *leave X as it is*, *keep X unchanged* (#2443). Nor does a path the sentence only cites
+as context or cause, or names as what reads or runs something, for example *the claims file
 that scripts/evidence.py reads*, *the server in src/mcp.rs is built …* or *the lead's tools
 MCP server is built with `timeout_secs: None` (`src/mcp.rs`)*. Nor does a path a step names
-only to read: after *Read first*, *Follow*, *see* or *following*, between *as* and *does*
-(*as ui/plan.js does*), and the list under a `Read first:` line. Once a step has a commit,
-the files it changed replace the guess from its text, on both sides; a step with an open
-pull request, and an open pull request of the repository, count that pull request's diff.
+only to read or follow: after *Read first*, *Follow*, *see* or *following*, in a clause that
+starts with *as*, to its comma (*as ui/plan.js does*, *as .proofkin/plan-conventions.md
+asks*, but not *as well as X*), and the list under a `Read first:` line. Once a step has a
+commit, the files it changed replace the guess from its text, on both sides; a step with an
+open pull request, and an open pull request of the repository, count that pull request's diff.
 A plan that waits for one of a running plan's open pull requests (`wait: #1082`) doesn't
 count the files that pull request changes as shared with that plan, even where that plan's
 commits changed them, unless the text of that plan's steps names them, as those steps may
@@ -3927,7 +3932,8 @@ while, for example during a release (#1125):
   `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
   start it held. While held, the step keeps the pull request up to date and ready: conflicts,
   CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
-  you since 20:58**, or that it isn't ready yet and its progress says why. **Release hold…**
+  you since 20:58. The boss merges it once the hold is released and CI is green.**, or that it
+  isn't ready yet and its progress says why. **Release hold…**
   in that notice, **Release…** in Settings › Merging › Held pull requests, or
   `proofkin pr release <number|url> --profile boss` lets the boss merge it once ready,
   through the merge queue. In the web UI a release asks first (**Release the hold on #1190?
@@ -4002,7 +4008,11 @@ the plan that fixes it, and holds other merges until main passes. The details:
   a hidden marker naming the agent's endpoint id. An agent leaves an issue another of your
   agents took to that one, posting no take comment of its own, and takes it over only once that
   agent hasn't acted on it for an hour (the one that took it refreshes its marker every 20
-  minutes). [More](docs/fix-main-first.md#one-agent-per-issue).
+  minutes). Once that agent finds the issue real (its **Real** comment or its marker says so),
+  the agent that left it holds the repository's merges too. Each agent reads who holds the
+  issue again right before it re-runs, comments a verdict or starts a plan, so of two takes
+  GitHub listed late, only the first acts.
+  [More](docs/fix-main-first.md#one-agent-per-issue).
 - **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
   links a run of the repository that failed on main: if another of your agents or a person
   already re-ran that run, its newer attempt answers it, and the boss re-runs nothing and waits
@@ -4010,7 +4020,9 @@ the plan that fixes it, and holds other merges until main passes. The details:
   passed. Without one, it re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
   waits for the result; if GitHub refuses because a re-run already runs (HTTP 403, *This
   workflow is already running*), it waits for that one. Neither is a verdict by itself: the
-  issue is judged from that attempt's result, flaky if it passed and real if it failed.
+  issue is judged from that attempt's result, flaky if it passed and real if it failed. Nor is
+  a server error, a rate limit or a timeout: the next look tries again, and finds the attempt
+  if GitHub started it.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
@@ -4054,8 +4066,9 @@ the plan that fixes it, and holds other merges until main passes. The details:
   issue links it first on its card, as *P0 issue #7*.
 - **The setting.** Only a boss runs Fix main first by default. An agent is a boss when it runs
   plans for you: it has squads, workers on its allowlist that it delegates to (peers it doesn't
-  let delegate to it), or plan runs of its own. A worker, which only runs the tasks its boss
-  delegates to it, has it off by default and leaves `P0` issues to its boss. Your choice
+  let delegate to it, while no peer may delegate to it), or plan runs of its own, not those Fix
+  main first started. A worker, which only runs the tasks its boss delegates to it, has it off
+  by default and leaves `P0` issues to its boss. Your choice
   overrides the default, for a boss or a worker: `proofkin plans fix-main-first on|off
   --profile NAME`, **Settings › GitHub and the tracker › Fix main first** (it shows *On* or
   *Off* as it stands for the agent, set or by default, as `proofkin plans fix-main-first
@@ -12069,7 +12082,7 @@ kept plans change.
   - `run_plan_after`: keeps a plan, checked as `run_plan` checks it, to run once an issue
     closes as completed or a pull request merges (see
     [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)).
-  - `cancel_task`: cancels a running task.
+  - `cancel_task`: cancels a running task or plan, with an optional `why` (up to 300 characters).
   - `resume_run`: resumes a stopped run, as **Resume…** does.
   - `cancel_retry`: cancels the automatic resume a stopped run has coming.
   - `hold_merge`: holds the merge of an open pull request a step of a plan running here
@@ -13810,7 +13823,9 @@ Always enforced, at every level and for local tasks too:
   read the plan conventions and skills there, which tell every later step what to do, and may
   change a file there only when its plan step names that file as one it changes, counted as
   for the [overlap warnings](#squads-and-plans) (in a sentence that says the step changes it:
-  not a path after *Read first*, *Follow* or *see*, nor one a sentence only cites). Earlier
+  not a path after *Read first*, *Follow* or *see*, nor one a sentence only cites, such as
+  *as .proofkin/plan-conventions.md asks*, nor one it says not to change, such as *don't
+  change X* or *leave X as it is*, #2443). Earlier
   work a step applies (`apply=`, `base=`) follows the same rule, so a review step that
   applies such a change names the file too. In a `--worktrees` folder, so does all
   of a task's work before it is committed, however its model made it (its file tools, a shell
@@ -13833,7 +13848,9 @@ Always enforced, at every level and for local tasks too:
   that asks to change a path no task may change, a credential file or tool configuration
   above, or a path outside its folder, with an error for each that names the path and the
   reason its task would get ([Plan check messages](docs/troubleshooting.md#plan-check-messages)).
-  It counts the files a step changes as the
+  It finds them with or without an extension (`.env`, `id_ed25519`, `.git/hooks/pre-commit`,
+  #2443), but for a name of letters alone without a folder (`credentials`), which it reads as
+  a word. It counts the files a step changes as the
   [overlap warnings](#squads-and-plans) do, so name a path the step only reads or mentions
   (a test that `.proofkin/x.pem` stays refused) after *Read first*, *Follow* or *see*. A
   step that names the `.proofkin/` files it changes passes. The

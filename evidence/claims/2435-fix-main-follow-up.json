@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-WORKER-STAYS-OFF",
+      "area": "fix main first",
+      "claim": "Issue #2435: a worker whose allowlist lets its boss delegate to it isn't a boss for another of the owner's agents on that allowlist that may not delegate to it, nor for the plans Fix main first starts on it. Such a plan's run says it came via Fix main first, while it is kept for a restart and in its saved record, and neither counts. Nor do runs saved before runs said how they came: the run of a plan fix-main.json keeps, and a run that resumes it. Fix main first stays off by default on that worker, until a plan its owner starts there makes it a boss.",
+      "tests": [
+        "lib::ui::fix_main::a_worker_with_a_fix_main_first_run_and_a_peer_that_may_not_delegate_is_off_by_default"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-LEFT-ISSUE-HOLDS",
+      "area": "fix main first",
+      "claim": "Issue #2435: an agent that left a P0 issue to another agent of the owner holds the repository's merges once that agent found the issue real. Of two bosses, the one that left the issue holds no merge while the triage runs; once the other posts Real, its next look reads that comment and holds every pull request of the repository but one whose Closes names the issue, its Health card says main is failing and another agent took the issue, and its feed says why, once. It re-runs, comments and drafts nothing, and reads the issue no more. The marker the taker refreshes says what its triage found, so an agent that leaves the issue afterwards holds the merges with no Real comment. Only comments of the account the agents share count. An agent taken over keeps holding the merges of an issue it found real. Once the issue closes, the hold ends.",
+      "tests": [
+        "fix_main::with_two_bosses_the_one_that_left_the_issue_holds_merges_after_the_other_posts_real",
+        "fix_main::a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it",
+        "lib::fix_main::takers::only_a_marker_ending_a_comment_of_the_agents_own_account_counts"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-READ-LAG-RACE",
+      "area": "fix main first",
+      "claim": "Issue #2435: two bosses of one owner that take a P0 issue at the same moment, while GitHub's list of its comments lags so that each reads its own take holding the issue, end with one taker and one take comment. Each reads the comments again right before each act it can't take back (re-running the failed jobs, the verdict comment, a plan's start) and when it refreshes its marker: the one whose take came second deletes its take comment and leaves the issue, its feed saying so, and re-runs, comments and drafts nothing. The other re-runs the failed jobs once, posts the one verdict and starts the one plan, and the one that left holds the merges once it posted Real. An agent taken over, whose take held the issue first, keeps its take comment.",
+      "tests": [
+        "fix_main::a_race_with_read_lag_ends_with_one_taker_and_one_take_comment",
+        "fix_main::a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-RERUN-TRIED-AGAIN",
+      "area": "fix main first",
+      "claim": "Issue #2435: only a definitive refusal of the re-run of a P0 issue's failed jobs makes the issue real: an HTTP 4xx other than a rate limit's, such as a missing permission. A server error, a rate limit, a timeout or a failed connection is no verdict: the boss posts none, the look reports the failure, and the next look tries again. GitHub answering the re-run with HTTP 502 though it started the attempt, the next look finds that attempt, asks for no other re-run and waits for it, saying so in the feed, and the issue is judged from its result: flaky once it passed.",
+      "tests": [
+        "fix_main::a_502_on_the_rerun_posts_no_verdict_and_the_next_look_finds_the_attempt",
+        "lib::fix_main::only_a_4xx_other_than_a_rate_limit_refuses_a_rerun_for_good"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-OLD-TAKE-MARKED",
+      "area": "fix main first",
+      "claim": "Issue #2435: a P0 issue an agent took on a release before the markers, which its fix-main.json keeps with no take comment's id, gets the agent's marker at its next look, which reads the issue's comments all the same: its take comment, which had none, ends with the marker and keeps its words, or, when that comment is gone, a take comment with the marker is posted. The feed and the audit log say no new take, another agent of the owner then leaves the issue to it, and the marker is added once.",
+      "tests": [
+        "fix_main::an_old_format_state_with_a_taken_issue_gets_a_marker_on_the_next_look"
+      ]
+    }
+  ]
+}

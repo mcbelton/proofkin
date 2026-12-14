@@ -447,6 +447,7 @@ async fn failed_skipped_and_cancelled_steps_go_back_to_new_and_microsoft_365_con
             StepState::Cancelled {
                 peer: None,
                 by: "alice".into(),
+                why: None,
             },
         ),
     ]);

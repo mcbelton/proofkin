@@ -1335,7 +1335,7 @@ const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 /// Runs `child`, which started suspended: resumes its one thread.
 #[cfg(windows)]
-fn resume(child: &Child) -> std::io::Result<()> {
+pub(crate) fn resume(child: &Child) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 

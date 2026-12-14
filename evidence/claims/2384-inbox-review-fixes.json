@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-4",
+      "area": "inbox",
+      "claim": "The From the Inbox part of a plan drafted for the Inbox is in the plan the drafter checks, before it goes back to the model (src/plan_draft.rs, #2384): an indented description gets the part under its own indentation, not a second about: line, and a description the part takes over the longest one goes back to the model with that error, so a draft that passed doesn't fail once the part is added.",
+      "tests": [
+        "lib::plan_draft::a_plan_for_the_inbox_is_checked_with_the_part_that_says_so"
+      ]
+    },
+    {
+      "id": "INBOX-5",
+      "area": "inbox",
+      "claim": "The planner the web UI gives the Inbox's handlers (Plans in src/ui/inbox.rs, #2384) drafts with the profile's own model as a plan from the Inbox: the prompt has the Inbox section, with what the handler's model asked for only in the external-content envelope, which its text can't close, and the plan it gives back has the From the Inbox part in its description.",
+      "tests": [
+        "lib::ui::inbox::a_handlers_plan_is_drafted_as_one_from_the_inbox"
+      ]
+    }
+  ]
+}

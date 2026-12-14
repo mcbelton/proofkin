@@ -4079,7 +4079,7 @@ pub(crate) async fn run_plan_reporting(
     let cancelled_by = ctx.cancellation.0.borrow().clone();
     // Stopped with this agent, it goes on after its next start with the work it waits for.
     let stops_with_agent = cancelled_by.is_none() && (interruption.stopped() || agent.standby());
-    if let Some(by) = cancelled_by {
+    if let Some(cancel) = cancelled_by {
         // Drop the outstanding delegations (sending TaskCancel or withdrawing sign-offs).
         // Results not yet taken by the runner cannot change the run after this point.
         running.shutdown().await;
@@ -4091,7 +4091,8 @@ pub(crate) async fn run_plan_reporting(
                 };
                 *state = StepState::Cancelled {
                     peer,
-                    by: by.clone(),
+                    by: cancel.by.clone(),
+                    why: cancel.why.clone(),
                 };
                 on_update(id, state, None);
             }

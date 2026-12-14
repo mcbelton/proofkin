@@ -314,10 +314,9 @@ async fn azure_pull(
         "json",
     ];
     let pull = repository.az(&args).await?;
-    let named = pull["repository"]["name"].as_str();
-    if named.is_some_and(|name| !name.eq_ignore_ascii_case(&azure.repository)) {
+    if let Err(why) = azure.holds_pull_request(&pull) {
         return Err(format!(
-            "pull request {number} isn't in {}: it is in another repository",
+            "pull request {number} isn't in {}: {why}",
             repository.repo()
         ));
     }

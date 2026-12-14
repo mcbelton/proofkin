@@ -1632,7 +1632,7 @@ function developApprovalNode(approval, session) {
       what.push(box);
     }
   } else if (approval.tool === "cancel_task") {
-    what.push(el("p", {}, `Cancel task ${args.task_id}`,
+    what.push(el("p", {}, `Cancel task ${args.task_id}${args.why ? `: ${args.why}` : ""}`,
       document.querySelector(`[data-task="${args.task_id}"]`)
         ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => showStep(args.task_id) }, "Show it in Tasks")] : null));
   } else if (approval.tool === "run_plan_after") {
