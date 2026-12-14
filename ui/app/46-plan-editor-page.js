@@ -43,6 +43,17 @@ function planEditorDepth(win) {
   return Number.isInteger(n) && n > 0 ? n : 0;
 }
 
+/// Marks the history's entry the page opens over (`state` with planEditorBase, at `url`), so
+/// Keep editing (planDraftRouted) knows when the browser's Back went there from the page.
+function planEditorMarkBase(win, state, url) {
+  win.history.replaceState({ ...(state && typeof state === "object" ? state : {}), planEditorBase: true }, "", url);
+}
+
+/// Whether the history's entry shown is the one the page opened over (planEditorMarkBase).
+function planEditorAtBase(win) {
+  return win?.history.state?.planEditorBase === true && !planEditorDepth(win);
+}
+
 /// The page's header for `kind`: what it edits, and what Back does with it.
 function planEditorHeader(kind) {
   const lead = kind === "lead";
@@ -67,7 +78,9 @@ function planEditorShow(view, { kind = "new", opener = null, push = true } = {})
   if (was) return;
   page.opener = opener ?? document.activeElement;
   const win = planEditorWindow();
-  if (push && win) win.history.pushState({ planEditor: 1 }, "", planEditorHash(view));
+  if (!push || !win) return;
+  planEditorMarkBase(win, win.history.state, `${win.location.pathname}${win.location.search}${win.location.hash}`);
+  win.history.pushState({ planEditor: 1 }, "", planEditorHash(view));
 }
 
 /// The editor shows `view` (planBuilder.setView): while the page shows, the history gets an
@@ -127,7 +140,7 @@ function planEditorApply(hash) {
   const shown = planEditorShown();
   const view = route.view ?? (shown ? planEditorView() : planDraftResumeView() ?? planBuilder.view());
   if (win && !planEditorDepth(win)) {
-    win.history.replaceState(null, "", `${win.location.pathname}${win.location.search}`);
+    planEditorMarkBase(win, null, `${win.location.pathname}${win.location.search}`);
     win.history.pushState({ planEditor: 1 }, "", planEditorHash(view));
   } else if (win && !route.view) {
     win.history.replaceState(win.history.state, "", planEditorHash(view));

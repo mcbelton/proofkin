@@ -15,7 +15,8 @@
 //   has started or been scheduled, and a run that fails keeps them, the page staying;
 // - `discard`: leaving the editor's page with unsaved changes (its Back, the browser's Back or
 //   another screen's address) asks "Discard your changes to the plan?" first, the page showing
-//   meanwhile: Keep editing stays (goes back to the editor's address), Discard puts the plan
+//   meanwhile: Keep editing stays (goes back to the editor's history entry, leaving the screen's
+//   own as it was), Discard puts the plan
 //   back as it opened and forgets it; leaving with none asks nothing, and Escape does nothing.
 "use strict";
 const assert = require("node:assert/strict");
@@ -514,7 +515,8 @@ async function discardCases() {
   assert.deepEqual([editor.open, tab.asked.length, editor.unsaved, asksBeforeUnload(tab)], [true, 2, "", false]);
 
   // The browser's Back, or a link to another screen, with unsaved changes asks, the page
-  // showing meanwhile; Keep editing goes back to the editor's address, with the changes.
+  // showing meanwhile; Keep editing goes forward again to the editor's entry, with the changes,
+  // the one Back went to left as it was.
   const routed = openTab(shared);
   const page = editorOf(routed);
   routed.$("#composer-input").value = PLAN;
@@ -525,7 +527,8 @@ async function discardCases() {
   routed.back();
   await settle();
   assert.deepEqual(routed.asked, [DISCARD]);
-  assert.deepEqual(routed.replaced, ["#plan/edit/text"]);
+  assert.deepEqual(routed.replaced, []);
+  assert.deepEqual(routed.trail(), ["", "", "*#plan/edit/text"]);
   assert.deepEqual([routed.location.hash, page.open, page.text, page.unsaved], ["#plan/edit/text", true, EDITED, UNSAVED]);
   // While it asks, the page stays.
   let answer;
@@ -549,7 +552,39 @@ async function discardCases() {
   assert.equal(page.open, true);
   routed.back();
   await settle();
-  assert.deepEqual([page.open, routed.asked.length, routed.replaced.length], [false, 2, 1]);
+  assert.deepEqual([page.open, routed.asked.length, routed.replaced.length], [false, 2, 0]);
+
+  // Opened from another screen (a Settings page): Back and Keep editing leave that screen's
+  // entry as it was, so a second Back and Discard go back to it, and Forward to the editor.
+  const deep = openTab(shared, { hash: "#settings/agents" });
+  const there = editorOf(deep);
+  there.start(PLAN);
+  await settle();
+  await there.type(EDITED);
+  deep.answers.push(false);
+  deep.back();
+  await settle();
+  assert.deepEqual(deep.asked, [DISCARD]);
+  assert.deepEqual(deep.trail(), ["#settings/agents", "*#plan/edit/builder"]);
+  assert.deepEqual([there.open, there.text], [true, EDITED]);
+  deep.answers.push(true);
+  deep.back();
+  await settle();
+  assert.deepEqual(deep.asked, [DISCARD, DISCARD]);
+  assert.deepEqual(deep.trail(), ["*#settings/agents", "#plan/edit/builder"]);
+  assert.deepEqual([deep.location.hash, there.open, deep.$("#composer-input").value], ["#settings/agents", false, PLAN]);
+  deep.window.history.go(1);
+  await settle();
+  assert.deepEqual([deep.location.hash, there.open, there.text], ["#plan/edit/builder", true, PLAN]);
+  assert.deepEqual(deep.replaced, []);
+
+  // A link away, then Keep editing: Back to the editor's entry, the link's left after it.
+  await there.type(EDITED);
+  deep.answers.push(false);
+  deep.go("#runs");
+  await settle();
+  assert.deepEqual(deep.trail(), ["#settings/agents", "*#plan/edit/builder", "#runs"]);
+  assert.deepEqual([there.open, there.text], [true, EDITED]);
 }
 
 const sections = { reload: reloadCases, tabs: tabsCases, unsaved: unsavedCases, discard: discardCases };

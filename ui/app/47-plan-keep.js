@@ -351,8 +351,9 @@ function planDraftCloseClicked(e) {
 
 /** The page's route changed. Moving between the editor's views keeps it; leaving it for
  * another route, or by the browser's Back, with unsaved changes asks first, the page still
- * showing (planEditorApply leaves it to this): Keep editing goes back to the editor's address,
- * where it was; Discard changes closes it. */
+ * showing (planEditorApply leaves it to this): Keep editing goes back to the editor's entry in
+ * the history, leaving the one it went to as it was (Forward after the browser's Back from the
+ * page's first entry, else Back); Discard changes closes it. */
 async function planDraftRouted() {
   const s = planDraftState();
   const hash = planDraftHash();
@@ -368,7 +369,9 @@ async function planDraftRouted() {
     planDraftLeft();
     return;
   }
-  location.replace(left);
+  const win = planEditorWindow();
+  if (!win) location.replace(left);
+  else win.history.go(planEditorAtBase(win) ? 1 : -1);
 }
 
 /** Another tab changed the kept work: the open editor takes it up, so it doesn't write its
