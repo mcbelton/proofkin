@@ -403,7 +403,9 @@ impl StandIn {
     }
 
     /// The flow's topic in the place `listed` names: the one Subject picked or made, while
-    /// the stand-in has it; else the place's own topic, when it answers from exactly one.
+    /// the stand-in has it; else the place's own topic, when its pick of topics leaves exactly
+    /// one. A place that answers from all topics has no one topic of its own, even while the
+    /// stand-in has only one.
     pub fn setup_topic(&self, listed: &Listed) -> Option<&Topic> {
         let picked = self
             .setup_of(listed)
@@ -415,6 +417,9 @@ impl StandIn {
             return picked;
         }
         let place = self.listed_place(listed).ok()?;
+        if place.topics == PlaceTopics::All {
+            return None;
+        }
         match self.topics_in(&place).as_slice() {
             [only] => Some(only),
             _ => None,
@@ -736,6 +741,12 @@ mod tests {
         assert!(
             standin.setup_topic(&chat).is_none(),
             "all topics: no one topic"
+        );
+        let mut one = standin.clone();
+        one.topics.truncate(1);
+        assert!(
+            one.setup_topic(&chat).is_none(),
+            "all topics, though the stand-in has only one: no one topic of its own"
         );
         let why = standin.setup_topic_needed(&chat).unwrap_err().to_string();
         assert!(
