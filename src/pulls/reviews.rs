@@ -128,6 +128,23 @@ impl ReviewThread {
         )
     }
 
+    /// Whether accounts the worker trusts wrote every comment of the thread but Proofkin's own
+    /// replies (#2462): GitHub's Copilot code review, or one of `trusted`, the logins its owner
+    /// and trusted peers proved. A comment whose author GitHub doesn't name isn't trusted.
+    pub(crate) fn written_by_trusted(&self, trusted: &[String]) -> bool {
+        self.comments
+            .iter()
+            .filter(|comment| !comment.body.trim_end().ends_with(REPLY_MARKER))
+            .all(|comment| {
+                comment.author.as_ref().is_some_and(|author| {
+                    author.copilot()
+                        || trusted
+                            .iter()
+                            .any(|login| login.eq_ignore_ascii_case(&author.login))
+                })
+            })
+    }
+
     pub(crate) fn worker_decline(&self) -> Option<DeclinedReview> {
         let last = self.decline()?;
         self.latest_from_worker.then(|| DeclinedReview {
@@ -1221,6 +1238,29 @@ mod tests {
         );
         // Held threads stay unresolved: the pull request waits for a person.
         assert_eq!(reviews.unresolved, 8);
+    }
+
+    /// Issue #2462: a review thread's lesson counts as the owner's or a trusted peer's only
+    /// when they, or Copilot, wrote each of its comments but Proofkin's own replies.
+    #[test]
+    fn a_review_thread_counts_as_trusted_only_when_trusted_accounts_wrote_every_comment() {
+        let copilot = Some("copilot-pull-request-reviewer[bot]");
+        let trusted = ["owner".to_owned(), "Peer".to_owned()];
+        for (logins, written) in [
+            (&[Some("Owner"), copilot, Some("peer")][..], true),
+            (&[Some("owner"), Some("stranger")][..], false),
+            (&[None][..], false),
+        ] {
+            assert_eq!(
+                thread_by("t", logins).written_by_trusted(&trusted),
+                written,
+                "{logins:?}"
+            );
+        }
+        let mut replied = thread_by("t", &[Some("owner")]);
+        let reply = format!("Fixed in `abc1234`: Done.\n\n{REPLY_MARKER}");
+        replied.comments.push(comment(Some("worker"), &reply));
+        assert!(replied.written_by_trusted(&trusted));
     }
 
     /// Issue #1588: a later try of a review round tells what became of each of its threads

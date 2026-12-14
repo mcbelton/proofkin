@@ -2479,6 +2479,15 @@ async fn start_inner(
             get(repo_lessons::get_lessons).put(repo_lessons::set_lessons),
         )
         .route(
+            "/api/repos/{name}/lessons/approve",
+            post(repo_lessons::approve_lessons),
+        )
+        .route(
+            "/api/repos/{name}/lessons/hold",
+            put(repo_lessons::hold_lessons),
+        )
+        .route("/api/lessons/pulls", get(repo_lessons::lessons_pulls))
+        .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),
         )

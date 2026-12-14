@@ -563,7 +563,8 @@ impl McpPreset {
                      schedules, and start, stop or restart a dev box; {DEVBOX_NEVER_WHY}. It runs \
                      node (Node.js 18+) on {DEVBOX_PACKAGE} {version}, installed with npm in \
                      {install} and checked; Proofkin installs it again from scratch whenever it \
-                     finds it missing or broken before it uses the server. {providers}"
+                     finds it missing or broken before it uses the server. `proofkin doctor` \
+                     checks the install and the sign-in too. {providers}"
                 )
             }
         }
@@ -707,7 +708,7 @@ impl AzAccount {
                 true,
                 format!(
                     "Azure CLI signed in as {user} (subscription {subscription}); Data Explorer \
-                     calls run with this identity's access"
+                     and Dev Box calls run with this identity's access"
                 ),
             ),
             AzAccount::SignedOut => (
@@ -717,9 +718,9 @@ impl AzAccount {
             AzAccount::NoCli => (
                 false,
                 format!(
-                    "Azure CLI not found, so not checked: the Data Explorer server signs in with \
-                     the Azure CLI, {others}; install the Azure CLI and run az login, or sign in \
-                     with one of the others"
+                    "Azure CLI not found, so not checked: the Data Explorer and Dev Box servers \
+                     sign in with the Azure CLI, {others}; install the Azure CLI and run az \
+                     login, or sign in with one of the others"
                 ),
             ),
             AzAccount::Unknown(why) => (
@@ -731,11 +732,6 @@ impl AzAccount {
             ),
         }
     }
-}
-
-/// Whether any of `servers` is made from a preset.
-pub fn any_preset<'a>(mut servers: impl Iterator<Item = &'a McpServer>) -> bool {
-    servers.any(|s| s.preset.is_some())
 }
 
 #[cfg(test)]

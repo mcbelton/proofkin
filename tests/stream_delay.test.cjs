@@ -112,7 +112,7 @@ function page({ hidden = false } = {}) {
     syncAskTurns: noop, loadChats: noop, loadChatSettings: noop,
     renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
-    loadMergeFreezeSetting: noop, loadCancelCiSetting: noop,
+    loadMergeFreezeSetting: noop, loadLessonsPulls: noop, loadCancelCiSetting: noop,
     loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadAgentLimits: noop, loadPeerReviews: noop, loadTools: noop, loadWorkers: noop,
     loadConnect: noop, loadFactory: noop, loadInvites: noop, loadPlaybooks: async () => {},
     loadSkills: async () => { seen.skills++; }, loadGithub: async () => {}, loadWorkiq: async () => {},

@@ -4065,6 +4065,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         },
     )]
     .into_iter()
@@ -8196,6 +8197,15 @@ fn plan_draft_shows_the_drafts_questions_and_sends_the_answers_with_the_redraft(
 #[test]
 fn plan_draft_with_no_questions_works_as_before() {
     plan_draft_questions_case("none");
+}
+
+/// Issue #2459: the plan editor's Run plan starts the plan with the message box in Chat (new),
+/// as it is after a page reload, or in Run task: it puts the box in Plan, then sends the plan.
+/// A plan it can't run now (none, or the box still sending) keeps the editor open, saying why,
+/// and sends nothing.
+#[test]
+fn run_plan_in_the_plan_editor_starts_the_plan_when_the_composer_is_in_chat_mode() {
+    plan_draft_questions_case("run");
 }
 
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
@@ -15375,6 +15385,206 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
     );
 }
 
+/// Issue #886: the MCP server form offers the built-in Microsoft Dev Box server, with its version
+/// (0.0.3-alpha.4 unless another is given), what tasks may do with it (read, and start, stop or
+/// restart a dev box) and that they never create, delete or repair one; its tool and argument
+/// rule fields can't add those, and the form shows the agent's refusal, as it shows a version
+/// npm can't install (tests/mcp_form.test.cjs, on the page's own scripts against an agent of its
+/// own whose npm is the fake one). Nothing refused is saved or installed. Offered, the server is
+/// installed once, pinned, in the agent's Proofkin home and checked, and saved with its rules
+/// and the narrower one typed in the form. The API refuses a Dev Box server with another
+/// built-in server, a cluster or a command, and a version for a server that isn't built in.
+#[tokio::test]
+async fn ui_mcp_form_offers_devbox_preset() {
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+    profile.save().unwrap();
+    let mut shares = profile.shares().unwrap();
+    shares.add("app", app.path(), Access::Full).unwrap();
+    shares.save(&profile.shares_path()).unwrap();
+    // The fake npm (tests/fixtures/fake_npm.cjs), which installs the fake Dev Box server, but has
+    // no version 0.0.5.
+    let npm = home.path().join("fake-npm");
+    std::fs::create_dir_all(&npm).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for file in ["fake_npm.cjs", "devbox_mcp.mjs", "fake_mcp.mjs"] {
+        std::fs::copy(fixtures.join(file), npm.join(file)).unwrap();
+    }
+    std::fs::write(npm.join("registry.json"), r#"{"0.0.5": {"missing": true}}"#).unwrap();
+    let script = npm.join("fake_npm.cjs");
+    let script = script.display();
+    let (launcher, text) = if cfg!(windows) {
+        ("npm.cmd", format!("@echo off\r\nnode \"{script}\" %*\r\n"))
+    } else {
+        ("npm", format!("#!/bin/sh\nexec node '{script}' \"$@\"\n"))
+    };
+    let launcher = npm.join(launcher);
+    std::fs::write(&launcher, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut agent = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args([
+            "--name",
+            "boss",
+            "--network",
+            "local",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .args(["--ui", "--no-open"])
+        .env("PROOFKIN_HOME", home.path())
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .env("PROOFKIN_NPM", &launcher)
+        // Not a sign-in service's agent, even when the tests run under one.
+        .env_remove(proofkin::service::SERVICE_ENV)
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // What the agent prints, for when a case fails.
+    let said = Arc::new(Mutex::new(String::new()));
+    let mut errors = BufReader::new(agent.stderr.take().unwrap()).lines();
+    let kept = said.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = errors.next_line().await {
+            kept.lock().unwrap().push_str(&format!("{line}\n"));
+        }
+    });
+    let mut printed = BufReader::new(agent.stdout.take().unwrap()).lines();
+    web_ui_ready(&mut printed).await;
+    let kept = said.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = printed.next_line().await {
+            kept.lock().unwrap().push_str(&format!("{line}\n"));
+        }
+    });
+    let link = std::fs::read_to_string(profile.ui_link_path()).unwrap();
+    let (port, token) = link
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .split_once("/#t=")
+        .unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+
+    for (body, error) in [
+        (
+            json!({"share": "app", "name": "devbox", "devbox": true, "azure_data_explorer": true}),
+            "Pick one built-in server: Work IQ, Azure Data Explorer or Microsoft Dev Box",
+        ),
+        (
+            json!({"share": "app", "name": "devbox", "devbox": true,
+                   "cluster_uri": "https://help.kusto.windows.net"}),
+            "A cluster URI is only for the built-in Azure Data Explorer server",
+        ),
+        (
+            json!({"share": "app", "name": "devbox", "devbox": true,
+                   "command_line": "npx -y @microsoft/devbox-mcp"}),
+            "The Microsoft Dev Box server starts with its own command",
+        ),
+        (
+            json!({"share": "app", "name": "box", "command_line": "node box.js",
+                   "version": "0.0.3-alpha.4"}),
+            "A version is only for the built-in Azure Data Explorer and Microsoft Dev Box servers",
+        ),
+    ] {
+        let body = body.to_string();
+        let refused = request(port, "POST", "/api/mcp", &host, Some(token), Some(&body)).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains(error), "{}", refused.body);
+    }
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_form.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(token)
+        .output()
+        .await
+        .expect("node must be installed to run the MCP server form tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let agent_said = said.lock().unwrap().clone();
+    assert!(
+        out.status.success(),
+        "{stdout}{stderr}\nthe agent said:\n{agent_said}"
+    );
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+
+    // npm ran for 0.0.5, which it doesn't have, then once for 0.0.3-alpha.4: exactly that
+    // version, into a folder beside the install, which took its place once checked.
+    let runs: Vec<Vec<String>> = std::fs::read_to_string(npm.join("calls.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let run: Value = serde_json::from_str(line).unwrap();
+            serde_json::from_value(run["args"].clone()).unwrap()
+        })
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(
+        runs[0].last().map(String::as_str),
+        Some("@microsoft/devbox-mcp@0.0.5")
+    );
+    assert_eq!(runs[1][..2], ["install", "--prefix"]);
+    assert_eq!(
+        runs[1].last().map(String::as_str),
+        Some("@microsoft/devbox-mcp@0.0.3-alpha.4")
+    );
+    let installs = home.path().join("mcp").join("devbox");
+    let mut installed: Vec<String> = std::fs::read_dir(&installs)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".lock-"))
+        .collect();
+    installed.sort();
+    assert_eq!(installed, ["0.0.3-alpha.4"]);
+
+    // Saved with its preset, run with node on that install, with its rules and the narrower one.
+    let saved = profile.shares().unwrap().get("app").unwrap().mcp["devbox"].clone();
+    assert_eq!(
+        saved.preset,
+        Some(proofkin::mcp_preset::McpPreset::devbox(None).unwrap())
+    );
+    assert_eq!(saved.command.as_deref(), Some("node"));
+    let server = installs
+        .join("0.0.3-alpha.4")
+        .join("node_modules")
+        .join("@microsoft")
+        .join("devbox-mcp")
+        .join("dist")
+        .join("devbox-mcp-server.mjs");
+    assert_eq!(saved.args.len(), 1);
+    assert_eq!(
+        std::path::absolute(&saved.args[0]).unwrap(),
+        std::path::absolute(&server).unwrap()
+    );
+    assert!(server.is_file());
+    let rules: Vec<String> = saved.arg_rules.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        rules,
+        [
+            "--allow-arg devbox_resource:operation=read",
+            "--allow-arg project_resource:operation=read",
+            "--allow-arg pool_resource:operation=read",
+            "--allow-arg schedule_resource:action=listAll",
+            "--allow-arg devbox_action:action=start,stop,restart",
+            "--allow-arg devbox_action:action=start",
+        ]
+    );
+    agent.kill().await.unwrap();
+}
+
 #[tokio::test]
 async fn ui_imports_plugins_and_configures_mcp_servers_and_skills() {
     let home = tempfile::tempdir().unwrap();
@@ -20080,6 +20290,16 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
     settings_cases("fix-main");
 }
 
+/// Issue #2462: the Merging card lists each linked repository's open lessons pull request,
+/// linked, with who merges it and why it waits. Approve merge… shows only where the boss asks
+/// for it, asks first, says "Approving…" while it sends, and shows a refusal under the list in
+/// the agent's words; Hold holds one at once and Release… asks first; the empty list says none
+/// is open (tests/settings.test.cjs lessons).
+#[test]
+fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
+    settings_cases("lessons");
+}
+
 /// This agent › Your name (#1889), after Name and identity: empty, it shows the name the
 /// stand-in falls back to (the Work IQ display name) and says where that comes from; it saves
 /// through `PUT /api/profile/name` only once changed, saying "Saving…", the stand-in's card
@@ -20863,6 +21083,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         patch: None,
         model: None,
         note: None,
+        built_on: None,
     };
     let states = std::collections::BTreeMap::from([("fix".to_owned(), state)]);
     let run = proofkin::runs::RunRecord::new("solo", "id", text, &plan, &states, 0);
@@ -33738,7 +33959,10 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// sends PUT with the other state, says "Saving…" while disabled, shows a refusal inline in
 /// the server's words keeping its state, and a toast once the dialog is closed. Loading says
 /// so, a failed load shows the server's words, an empty list says what fills it, and Escape
-/// or Close goes back to the button (tests/repo_lessons.test.cjs, run in node).
+/// or Close goes back to the button. Issue #2462: its merge setting, labeled above with its
+/// hint below, sends PUT with the mode picked, says "Saving…" while disabled, and shows a
+/// refusal inline going back to what is saved; the open pull request says why its merge waits
+/// (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
     let cases =
@@ -34740,6 +34964,7 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
             "name": "app",
             "repository": "acme/app",
             "on": on,
+            "merge": "ask",
             "skills": false,
             "pull_request": null,
             "lessons": [],
@@ -34802,6 +35027,133 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
     };
     assert_eq!(audited, [by("off"), by("on")]);
     page.agent.shutdown().await;
+}
+
+/// Issue #2462: a linked repository's lessons merge setting is ask by default, and its owner
+/// sets it through the web API and the command line, each change audited with who made it and
+/// where. A body that says neither on nor merge, or a mode that isn't one, is refused in the
+/// server's words; approving a merge the boss hasn't asked for, or holding a lessons pull
+/// request that isn't open, is refused too; and the Merging card's list of open lessons pull
+/// requests answers empty when none is open.
+#[tokio::test]
+async fn a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_the_command_line() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("profiles");
+    let clone = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(&home, "owner").await;
+    let profile = Profile::open_in(&home, "owner").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+
+    let shown = page.call("GET", "/api/repos/app/lessons", None).await;
+    assert_eq!(shown.json()["merge"], "ask", "{}", shown.body);
+    for body in [json!({}), json!({ "merge": "sometimes" })] {
+        let bad = page.call("PUT", "/api/repos/app/lessons", Some(body)).await;
+        assert_eq!(bad.status, 400, "{}", bad.body);
+        assert!(bad.json()["error"].is_string(), "{}", bad.body);
+    }
+    let off = page
+        .call(
+            "PUT",
+            "/api/repos/app/lessons",
+            Some(json!({ "merge": "off" })),
+        )
+        .await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json()["merge"], "off", "{}", off.body);
+    assert_eq!(off.json()["on"], true, "{}", off.body);
+    let approve = page
+        .call(
+            "POST",
+            "/api/repos/app/lessons/approve",
+            Some(json!({ "head": "a1".repeat(20) })),
+        )
+        .await;
+    assert_eq!(approve.status, 409, "{}", approve.body);
+    assert_eq!(
+        approve.json()["error"],
+        "no lessons pull request of acme/app asks for its merge to be approved"
+    );
+    let hold = page
+        .call(
+            "PUT",
+            "/api/repos/app/lessons/hold",
+            Some(json!({ "held": true })),
+        )
+        .await;
+    assert_eq!(hold.status, 409, "{}", hold.body);
+    assert_eq!(
+        hold.json()["error"],
+        "acme/app has no lessons pull request open"
+    );
+    let pulls = page.call("GET", "/api/lessons/pulls", None).await;
+    assert_eq!(pulls.status, 200, "{}", pulls.body);
+    assert_eq!(pulls.json(), json!({ "pulls": [] }));
+    page.agent.shutdown().await;
+
+    let proofkin = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args)
+            .args(["--repo", "app", "--profile", "owner"])
+            .env("PROOFKIN_HOME", root.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said, err)
+    };
+    let (ok, said, err) = proofkin(&["repo", "lessons", "merge", "auto"]);
+    assert!(ok, "{said}{err}");
+    assert_eq!(
+        said.trim(),
+        "profile 'owner': development lessons merge of acme/app is auto: the boss merges a ready \
+         lessons pull request once it has been ready for an hour, unless you hold or close it"
+    );
+    let (ok, said, err) = proofkin(&["repo", "lessons"]);
+    assert!(ok, "{said}{err}");
+    assert!(
+        said.starts_with("development lessons of acme/app: on, merge auto\n"),
+        "{said}"
+    );
+    let (ok, _, err) = proofkin(&["repo", "lessons", "merge"]);
+    assert!(!ok && err.contains("<MODE>"), "{err}");
+    let (ok, _, err) = proofkin(&["repo", "lessons", "on", "ask"]);
+    assert!(
+        !ok && err.contains("only merge takes auto, ask or off"),
+        "{err}"
+    );
+
+    let set: Vec<String> = AuditLog::read(&profile.audit_path(), 10)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| entry.origin)
+        .collect();
+    assert_eq!(
+        set,
+        [
+            "development lessons merge of acme/app set to off by owner from the web UI",
+            "development lessons merge of acme/app set to auto by owner from the command line",
+        ]
+    );
 }
 
 /// Runs one part of tests/repo_settings.test.cjs (#2197) in node: Settings' Repository accounts

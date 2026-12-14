@@ -143,6 +143,46 @@ impl GithubCredentials {
         Ok(())
     }
 
+    /// Whether a review of pull request `number` asks for changes (#2462): GitHub's review
+    /// decision, or, where the repository requires no reviews and GitHub decides none, a
+    /// latest review by someone with write access (see [`asks_for_changes`]).
+    pub(crate) async fn changes_requested(&self, slug: &str, number: u64) -> Result<bool> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let data = reviews::confirmed(
+            GhApi::new(self.clone())
+                .graphql(
+                    "query PullRequestReviewDecision($owner: String!, $name: String!, $number: Int!) {
+                        repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                            reviewDecision
+                            latestOpinionatedReviews(first: 100, writersOnly: true) {
+                                nodes { state }
+                            }
+                        } }
+                    }",
+                    serde_json::json!({ "owner": owner, "name": name, "number": number }),
+                )
+                .await?,
+        )?;
+        Ok(asks_for_changes(&data["repository"]["pullRequest"]))
+    }
+
+    /// Closes the pull request whose node ID is `id` without merging it (#2462).
+    pub(crate) async fn close_pull_request(&self, id: &str) -> Result<()> {
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "mutation ClosePullRequest($id: ID!) { closePullRequest(input: {pullRequestId: $id}) { pullRequest { state } } }",
+                serde_json::json!({ "id": id }),
+            )
+            .await?;
+        let data = reviews::confirmed(reply)?;
+        if data["closePullRequest"]["pullRequest"]["state"].as_str() != Some("CLOSED") {
+            bail!("GitHub didn't confirm that it closed the pull request");
+        }
+        Ok(())
+    }
+
     /// Reads an adopted PR without relying on a connected worker's readiness report. `seen`
     /// is what the caller saw of it last (see [`UnattendedSeen`]): this sets how CI stands
     /// on its head once GitHub reports it open, though it then finds the PR isn't ready.
@@ -1128,9 +1168,52 @@ fn reviewer_refusal(said: &str, slug: &str) -> String {
     }
 }
 
+/// Whether pull request `pr`, as GitHub's API gives its `reviewDecision` and
+/// `latestOpinionatedReviews`, has a review that asks for changes: GitHub decides none where
+/// the repository requires no reviews, so a writer's latest review asking for changes counts
+/// too.
+fn asks_for_changes(pr: &serde_json::Value) -> bool {
+    pr["reviewDecision"].as_str() == Some("CHANGES_REQUESTED")
+        || pr["latestOpinionatedReviews"]["nodes"]
+            .as_array()
+            .is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|node| node["state"].as_str() == Some("CHANGES_REQUESTED"))
+            })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writers_review_asking_for_changes_counts_where_github_decides_no_review() {
+        let pr = |decision: serde_json::Value, states: &[&str]| {
+            let nodes: Vec<serde_json::Value> = states
+                .iter()
+                .map(|state| serde_json::json!({ "state": state }))
+                .collect();
+            serde_json::json!({
+                "reviewDecision": decision,
+                "latestOpinionatedReviews": { "nodes": nodes },
+            })
+        };
+        let null = serde_json::Value::Null;
+        assert!(asks_for_changes(&pr("CHANGES_REQUESTED".into(), &[])));
+        assert!(asks_for_changes(&pr(
+            null.clone(),
+            &["APPROVED", "CHANGES_REQUESTED"]
+        )));
+        assert!(!asks_for_changes(&pr(
+            null.clone(),
+            &["APPROVED", "COMMENTED"]
+        )));
+        assert!(!asks_for_changes(&pr("APPROVED".into(), &["APPROVED"])));
+        assert!(!asks_for_changes(
+            &serde_json::json!({ "reviewDecision": null })
+        ));
+    }
 
     /// How CI stands on a pull request the boss follows itself, for its step's card (#1399):
     /// from GitHub's rollup of its head's checks, a failure first, and Proofkin's own status

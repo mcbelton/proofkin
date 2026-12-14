@@ -821,6 +821,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             }
         };
         let mut states: BTreeMap<String, StepState> = [

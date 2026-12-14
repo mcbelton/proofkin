@@ -36,10 +36,11 @@ calls get your access to the clusters; it needs Node.js 18+, and `proofkin docto
 both. A `--devbox` server runs `node` (Node.js 18+) on @microsoft/devbox-mcp <V>, never npx:
 Proofkin installs it in its own folder with npm and checks it when you add the server, and
 installs it again whenever it finds it missing or broken before it uses the server
-(`proofkin mcp list` shows whether it is installed and checked). It runs with your Azure
-sign-in here, so calls get your access to your dev boxes: tasks may read dev boxes,
-projects, pools and schedules, and start, stop or restart a dev box. Creating, deleting
-and repairing dev boxes are never allowed, and no --allow-arg can allow them.")]
+(`proofkin mcp list` and `proofkin doctor` show whether it is installed and checked). It
+runs with your Azure sign-in here, so calls get your access to your dev boxes: tasks may
+read dev boxes, projects, pools and schedules, and start, stop or restart a dev box.
+Creating, deleting and repairing dev boxes are never allowed, and no --allow-arg can allow
+them.")]
     Add(Box<McpAddArgs>),
     /// Offer the servers of an MCP configuration file (mcp.json, .mcp.json,
     /// .vscode/mcp.json) in a shared folder.

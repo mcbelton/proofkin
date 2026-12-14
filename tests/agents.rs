@@ -3638,6 +3638,7 @@ async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
                 origin,
                 handoff: None,
             },
+            built_on: None,
         },
     );
     ctx.restarts = Some(RestartNotes({
@@ -7609,6 +7610,30 @@ async fn a_fan_in_step_waits_for_each_step_it_applies_and_merges_their_work_in_o
         );
     }
     assert_eq!(tasked(&mut we), ["core", "docs", "ground", "join", "tests"]);
+    // Issue #2480: each step's result keeps the version of each earlier step's work it was
+    // built on, by the SHA-256 of its patch, so a fan-in after a restart decides alike.
+    let built_on = |id: &str| match &states[id] {
+        StepState::Done { built_on, .. } => built_on.clone(),
+        other => panic!("{id}: {other:?}"),
+    };
+    let version = |id: &str| match &states[id] {
+        StepState::Done {
+            patch: Some(patch), ..
+        } => proofkin::evidence::sha256_hex(patch.as_bytes()),
+        other => panic!("{id}: {other:?}"),
+    };
+    let ground = std::collections::BTreeMap::from([("ground".to_owned(), version("ground"))]);
+    assert_eq!(built_on("core"), Some(ground.clone()));
+    assert_eq!(built_on("docs"), Some(ground));
+    assert_eq!(built_on("tests"), Some(Default::default()));
+    let joined = built_on("join").unwrap();
+    assert_eq!(
+        joined.keys().collect::<Vec<_>>(),
+        ["core", "docs", "ground", "tests"]
+    );
+    for step in ["core", "docs", "ground", "tests"] {
+        assert_eq!(joined[step], version(step), "{step}");
+    }
 }
 
 /// Issue #2309: when the work of the steps a fan-in applies conflicts (both changed the same
@@ -13987,6 +14012,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
                 superseded: false,
                 sent_back: Vec::new(),
             },
+            built_on: None,
         },
     );
     let review = async {
@@ -17745,6 +17771,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         }
     } else {
         StepState::Failed {

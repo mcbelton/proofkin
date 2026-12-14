@@ -207,6 +207,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.role = profile.config.role.clone();
         config.display_name = profile.chosen_name();
         config.device = machine_facts.await?;
+        // It wakes its members' Dev Boxes when work waits for them, where its owner turned
+        // that on for a member (#886).
+        config.devbox_waker = Some(Arc::new(proofkin::devbox_wake::Waker::new()?));
         config.models = profile.models();
         config.worktrees_dir = profile.worktrees_dir();
         // It cleans what its tasks leave by itself, by its owner's limits (#1614).

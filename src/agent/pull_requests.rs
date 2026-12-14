@@ -106,6 +106,9 @@ async fn shown_fixed(
 /// A review round's checked work `result` on the pull request's head `tip`, kept for the
 /// round's later tries until it ends (#1588): its commit if it fixed a thread, built on
 /// `merged` (the base merged in first) or the head, and its reply to each of `threads`.
+/// `trusted`: the GitHub logins of this agent and its trusted peers, which its development
+/// fact says wrote its fixed threads, or not (#2462).
+#[allow(clippy::too_many_arguments)]
 async fn kept_review(
     wt: &Worktree,
     tip: &PullHead,
@@ -114,6 +117,7 @@ async fn kept_review(
     merged: Option<String>,
     result: VerifiedPullTask,
     access: Access,
+    trusted: &[String],
 ) -> Result<KeptRound> {
     let fixed_count = result
         .answers
@@ -154,14 +158,18 @@ async fn kept_review(
     // The threads its fix fixed, a development fact for the boss once it is pushed (#1550).
     let fact = match &commit {
         Some(commit) => {
-            let fixed = threads
+            let fixed: Vec<&ReviewThread> = threads
                 .iter()
                 .zip(&result.answers)
                 .filter(|(_, answer)| answer.answer == Decision::Fixed)
-                .map(|(thread, _)| thread.lesson_thread())
+                .map(|(thread, _)| *thread)
                 .collect();
+            let by_trusted = fixed
+                .iter()
+                .all(|thread| thread.written_by_trusted(trusted));
+            let fixed = fixed.iter().map(|thread| thread.lesson_thread()).collect();
             let files = wt.pull_changed_files(commit).await.unwrap_or_default();
-            Some(crate::repo_lessons::Observed::review(fixed, commit, &files))
+            Some(crate::repo_lessons::Observed::review(fixed, commit, &files).trusted(by_trusted))
         }
         None => None,
     };
@@ -2085,6 +2093,22 @@ impl Inner {
         logins
     }
 
+    /// The GitHub logins whose review threads a lesson may come from without its owner's
+    /// approval (#2462): `own`, this agent's account, and each account its trusted peers
+    /// proved, while they aren't held.
+    fn trusted_review_logins(&self, own: &str) -> Vec<String> {
+        let trust = self.trust.lock().unwrap();
+        let mut logins = vec![own.to_owned()];
+        logins.extend(
+            trust
+                .peers
+                .iter()
+                .filter_map(|peer| trust.review_login(&peer.id, None))
+                .map(str::to_owned),
+        );
+        logins
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn poll_pull_reviews(
         &self,
@@ -2440,7 +2464,9 @@ impl Inner {
                 )
                 .await
                 .map_err(WorkFailed::hold)?;
-            retry.kept = Some(kept_review(&wt, tip, base, threads, merged, result, access).await?);
+            let trusted = self.trusted_review_logins(&creds.user);
+            retry.kept =
+                Some(kept_review(&wt, tip, base, threads, merged, result, access, &trusted).await?);
         }
         let kept = retry
             .kept

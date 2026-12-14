@@ -6,11 +6,12 @@
 // the dependency that server loads at startup. Anything else fails.
 //
 // Beside it, it appends each run's arguments to calls.jsonl as {args}, and has the installed
-// server log its starts and calls to starts.jsonl. registry.json, if there, says what a version
-// holds, by version: {"tools": [...]}, the tools its server lists (default: those of
-// 0.0.3-alpha.4); {"missing": true}, not in the registry; {"killed": true}, an install killed
-// midway, which leaves the dependency without its dist/ and the package without its server;
-// {"broken": true}, one that finishes so but for the dependency's dist/.
+// server log its starts and calls to starts.jsonl and keep its dev boxes in devboxes.json (see
+// devbox_mcp.mjs). registry.json, if there, says what a version holds, by version:
+// {"tools": [...]}, the tools its server lists (default: those of 0.0.3-alpha.4);
+// {"missing": true}, not in the registry; {"killed": true}, an install killed midway, which
+// leaves the dependency without its dist/ and the package without its server; {"broken": true},
+// one that finishes so but for the dependency's dist/.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -58,6 +59,7 @@ write(
     version,
     type: "module",
     fakeLog: path.join(here, "starts.jsonl"),
+    fakeDevBoxes: path.join(here, "devboxes.json"),
     ...(held.tools ? { fakeTools: held.tools } : {}),
   }),
 );

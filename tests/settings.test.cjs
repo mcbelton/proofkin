@@ -51,6 +51,10 @@
 //   default for an agent that runs plans and off for a worker (#2347), it says a revert asks
 //   first and how to change its limit, and turns off and on through its own API, saying
 //   "Saving…" and showing a refusal inline.
+// lessons:  the Merging card's lessons pull requests (#2462): each linked repository's open one,
+//   linked, with who merges it and why it waits; Approve merge… shows only where the boss asks,
+//   asks first, says "Approving…" meanwhile, and shows a refusal under the list in the agent's
+//   words; Hold holds one at once and Release… asks first; the empty list says none is open.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -59,7 +63,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main", "lessons"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -371,7 +375,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "inbox.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadLessonsPulls, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -1722,10 +1726,130 @@ async function fixMainCases() {
   assert.equal(nowValue("fix-main-first"), "On");
 }
 
+// ---------- lessons pull requests ----------
+async function lessonsCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  const list = $("#lessons-pulls");
+  assert.ok($('[data-setting="merge"]').contains(list), "the list is on the Merging card");
+  assert.equal(list.getAttribute("aria-labelledby"), "lessons-pulls-h");
+  assert.equal(words($("#lessons-pulls-h")), "Lessons pull requests");
+  assert.match($("#lessons-pulls-hint").className, /\bmuted\b.*\bsmall\b/);
+  assert.equal($("#lessons-pulls-error").getAttribute("role"), "alert");
+  // The page loads them with the card's settings, and again when the agent says they changed.
+  assert.ok(app.includes("loadMergeFreezeSetting(), loadLessonsPulls(),"), "app.js loads them");
+  assert.ok(app.includes('msg.type === "lessons") loadLessonsPulls();'), "and again when they change");
+
+  // None open.
+  answer("GET /api/lessons/pulls", { pulls: [] });
+  await S.loadLessonsPulls();
+  assert.equal(words(list), "None open.");
+
+  // Each: linked, its repository, who merges it and why it waits; Approve merge… only where the
+  // boss asks for it.
+  const open = (number, repository, more) => ({
+    number, url: `https://github.com/${repository}/pull/${number}`, branch: `proofkin/lessons-${number}`,
+    file: ".proofkin/skills/dev.md", at_unix: 1000, asking: false, ...more,
+  });
+  let pulls = [
+    { name: "app", repository: "ada/app", merge: "ask", pull_request: open(40, "ada/app", { asking: true, asked: "a1".repeat(20), waiting: "ready: waiting for you to approve its merge" }) },
+    { name: "site", repository: "ada/site", merge: "auto", pull_request: open(7, "ada/site", { held: "you" }) },
+    { name: "docs", repository: "ada/docs", merge: "off", pull_request: open(3, "ada/docs", { waiting: "left to you: the boss doesn't merge this repository's lessons pull requests (merge off)" }) },
+  ];
+  answer("GET /api/lessons/pulls", () => ({ pulls }));
+  await S.loadLessonsPulls();
+  const rows = () => list.querySelectorAll("li.merge-hold");
+  assert.deepEqual(rows().map(words), [
+    "#40 · ada/app Merged by the boss, once you approve · ready: waiting for you to approve its merge · at commit a1a1a1a1a1a1 Approve merge… Hold",
+    "#7 · ada/site Merged by the boss, after an hour ready · held by you Release…",
+    "#3 · ada/docs Merged by you, on GitHub · left to you: the boss doesn't merge this repository's lessons pull requests (merge off)",
+  ]);
+  const link = rows()[0].querySelector("a");
+  assert.equal(link.getAttribute("href"), "https://github.com/ada/app/pull/40");
+  assert.equal(link.getAttribute("aria-label"), "Lessons pull request #40 of ada/app (opens a new tab)");
+  const approve = () => list.querySelector('[data-approve-lessons="app"]');
+  assert.equal(approve().getAttribute("aria-label"), "Approve merge of #40 of ada/app");
+
+  // Approve merge… asks first; Cancel approves nothing.
+  approve().focus();
+  const cancelled = writes(() => fire(approve(), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Approve the merge of lessons pull request #40 of ada/app?");
+  assert.match(words($("#confirm-body")), /^The boss merges it at commit a1a1a1a1a1a1 if it is still ready there/);
+  assert.equal(words($("#confirm-ok")), "Approve merge");
+  confirmWith(false);
+  assert.deepEqual(await cancelled, [], "Cancel approves nothing");
+
+  // Confirmed, it approves that one, saying "Approving…" meanwhile; then the list shows it
+  // approved, without the button.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  sandbox.api = async (p, options) => {
+    await gate;
+    return api(p, options);
+  };
+  answer("POST /api/repos/app/lessons/approve", {});
+  const approving = writes(() => fire(approve(), "click"));
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.equal(words(approve()), "Approving…");
+  assert.equal(approve().disabled, true);
+  assert.equal(approve().getAttribute("aria-label"), "Approving the merge of #40 of ada/app");
+  pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, asking: false } }, ...pulls.slice(1)];
+  sandbox.api = api;
+  release();
+  assert.deepEqual(await approving, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head: "a1".repeat(20) } }]);
+  assert.equal(toasts.at(-1).text, "Approved: the boss merges lessons pull request #40 of ada/app once it is still ready");
+  assert.equal(approve(), null);
+  assert.equal(document.activeElement, $("#lessons-pulls-h"));
+
+  // A refusal shows under the list in the agent's words.
+  pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, asking: true } }];
+  await S.loadLessonsPulls();
+  answer("POST /api/repos/app/lessons/approve", () => {
+    throw new Error("no lessons pull request of ada/app asks for its merge to be approved");
+  });
+  const refused = writes(() => fire(approve(), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await refused, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head: "a1".repeat(20) } }]);
+  assert.equal(words($("#lessons-pulls-error")), "no lessons pull request of ada/app asks for its merge to be approved");
+
+  // Hold holds it at once; Release… asks first, saying how it then merges.
+  pulls = [{ name: "site", repository: "ada/site", merge: "auto", pull_request: open(7, "ada/site") }];
+  await S.loadLessonsPulls();
+  const hold = () => list.querySelector('[data-hold-lessons="site"]');
+  assert.equal(hold().getAttribute("aria-label"), "Hold #7 of ada/site");
+  answer("PUT /api/repos/site/lessons/hold", (body) => {
+    pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, held: body.held ? "you" : undefined } }];
+    return {};
+  });
+  hold().focus();
+  assert.deepEqual(await writes(() => fire(hold(), "click")),
+    [{ method: "PUT", path: "/api/repos/site/lessons/hold", body: { held: true } }]);
+  assert.equal(toasts.at(-1).text, "Held lessons pull request #7 of ada/site: the boss doesn't merge it until you release it");
+  assert.equal(words(hold()), "Release…");
+  assert.equal(hold().getAttribute("aria-label"), "Release #7 of ada/site");
+  assert.equal(document.activeElement, hold(), "focus stays on its button");
+  const kept = writes(() => fire(hold(), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Release lessons pull request #7 of ada/site?");
+  assert.equal(words($("#confirm-body")), "The boss merges it once it's ready, as its repository's merge setting says: the boss, after an hour ready.");
+  confirmWith(false);
+  assert.deepEqual(await kept, [], "Cancel releases nothing");
+  const released = writes(() => fire(hold(), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await released, [{ method: "PUT", path: "/api/repos/site/lessons/hold", body: { held: false } }]);
+  assert.equal(words(hold()), "Hold");
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
-  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases,
+  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, lessons: lessonsCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

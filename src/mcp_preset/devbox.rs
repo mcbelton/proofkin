@@ -143,6 +143,8 @@ pub struct Install {
     dir: PathBuf,
     /// How long its server may take to answer each request of the check.
     wait: Duration,
+    /// The node that runs its server and its check: `node` on the PATH.
+    node: PathBuf,
 }
 
 impl Install {
@@ -155,18 +157,28 @@ impl Install {
             version,
             dir,
             wait: LIST_WAIT,
+            node: PathBuf::from("node"),
         })
     }
 
     /// The install of `version` in Proofkin home `home`.
-    #[cfg(test)]
-    fn in_home(home: &Path, version: &str) -> Result<Self> {
+    pub fn in_home(home: &Path, version: &str) -> Result<Self> {
         let version = parse_exact_version(version)?;
         Ok(Self {
             dir: super::devbox_root(home).join(&version),
             version,
             wait: LIST_WAIT,
+            node: PathBuf::from("node"),
         })
+    }
+
+    /// The same install, run and checked with `node` instead.
+    #[cfg(test)]
+    pub(crate) fn with_node(self, node: impl Into<PathBuf>) -> Self {
+        Self {
+            node: node.into(),
+            ..self
+        }
     }
 
     pub fn version(&self) -> &str {
@@ -175,6 +187,16 @@ impl Install {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The node that runs its server.
+    pub fn node(&self) -> &Path {
+        &self.node
+    }
+
+    /// Its server's script, which node runs.
+    pub fn script(&self) -> PathBuf {
+        script_in(&self.dir)
     }
 
     /// The folder that holds the versions' installs.
@@ -192,8 +214,8 @@ impl Install {
     /// Checks the install (see the module's documentation), changing nothing: what it runs
     /// with, or what is wrong.
     pub async fn check(&self) -> Result<Checked, Problem> {
-        let node = node_version().await.map_err(Problem::Node)?;
-        let tools = check_in(&self.dir, &self.version, self.wait).await?;
+        let node = node_version(&self.node).await.map_err(Problem::Node)?;
+        let tools = check_in(&self.node, &self.dir, &self.version, self.wait).await?;
         Ok(Checked { node, tools })
     }
 
@@ -208,10 +230,10 @@ impl Install {
         let root = self.root();
         std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
         let _lock = lock(&root.join(format!(".lock-{}", self.version))).await?;
-        let node = node_version()
+        let node = node_version(&self.node)
             .await
             .map_err(|why| anyhow!("{} can't run here: {why}", self.what()))?;
-        let found = match check_in(&self.dir, &self.version, self.wait).await {
+        let found = match check_in(&self.node, &self.dir, &self.version, self.wait).await {
             Ok(tools) => {
                 return Ok(Ensured {
                     fixed: None,
@@ -227,7 +249,7 @@ impl Install {
             std::fs::create_dir_all(&partial)
                 .with_context(|| format!("creating {}", partial.display()))?;
             npm.install(&partial, &self.version).await?;
-            check_in(&partial, &self.version, self.wait)
+            check_in(&self.node, &partial, &self.version, self.wait)
                 .await
                 .map_err(|problem| anyhow!("the new install failed its check: {problem}"))
         }
@@ -417,8 +439,8 @@ impl Npm {
 }
 
 /// What `node --version` says, if it is Node.js 18 or later; else what to do.
-async fn node_version() -> Result<String, String> {
-    let run = Command::new("node")
+async fn node_version(node: &Path) -> Result<String, String> {
+    let run = Command::new(node)
         .arg("--version")
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -477,9 +499,14 @@ fn script_in(dir: &Path) -> PathBuf {
     script
 }
 
-/// Checks the install of `version` in `dir`, but for Node.js, giving its server `wait` to
-/// answer each request: the tools its server lists.
-async fn check_in(dir: &Path, version: &str, wait: Duration) -> Result<Vec<String>, Problem> {
+/// Checks the install of `version` in `dir`, but for Node.js, giving its server, which `node`
+/// runs, `wait` to answer each request: the tools its server lists.
+async fn check_in(
+    node: &Path,
+    dir: &Path,
+    version: &str,
+    wait: Duration,
+) -> Result<Vec<String>, Problem> {
     let package = dir
         .join("node_modules")
         .join("@microsoft")
@@ -521,7 +548,7 @@ async fn check_in(dir: &Path, version: &str, wait: Duration) -> Result<Vec<Strin
             DEVBOX_SCRIPT[3..].join("/")
         )));
     }
-    let tools = probe(&script, wait).await?;
+    let tools = probe(node, &script, wait).await?;
     compare(&tools)?;
     Ok(tools)
 }
@@ -546,12 +573,12 @@ fn compare(tools: &[String]) -> Result<(), Problem> {
     Err(Problem::Tools { missing, new })
 }
 
-/// Runs the server at `script` with node, as tasks run it, until it answers `initialize` and
+/// Runs the server at `script` with `node`, as tasks run it, until it answers `initialize` and
 /// lists its tools, each within `wait`: their names, or why it didn't, with the gist of what it
 /// wrote to its standard error (a module it couldn't load, say). It runs without the
 /// credentials this process inherited, and ends before this returns.
-async fn probe(script: &Path, wait: Duration) -> Result<Vec<String>, Problem> {
-    let mut command = Command::new("node");
+async fn probe(node: &Path, script: &Path, wait: Duration) -> Result<Vec<String>, Problem> {
+    let mut command = Command::new(node);
     command
         .arg(script)
         .stdin(Stdio::piped())

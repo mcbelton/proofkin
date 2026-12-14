@@ -1212,6 +1212,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         let states = BTreeMap::from([
             ("make".to_owned(), done("Added it.")),

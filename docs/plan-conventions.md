@@ -555,9 +555,10 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   one that names the `.proofkin/` files it changes
   ([Plan check messages](troubleshooting.md#plan-check-messages)). The drafter is told those
   paths too, and that a step changes `.proofkin/` files only by naming each one.
-- **A person merges the pull request.** The boss leaves it to you, as it does the
-  [lessons pull requests](skills.md#development-lessons), with automatic merges on too
-  ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+- **A person merges the pull request.** The boss leaves it to you, with automatic merges on
+  too ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+  Only [lessons pull requests](skills.md#the-boss-merges-lessons) that change nothing but the
+  development skill's lessons does the boss merge itself.
 
 ## This repository's conventions
 
@@ -586,6 +587,10 @@ The drafter lays out steps that need nothing of each other's work, such as areas
 depend on each other, in parallel, and joins their work in a
 [fan-in step](../README.md#fan-in-steps) before the review; steps that build on each other's
 work stay in order. The pull request after the review opens one pull request with all of it.
+The fan-in keeps, with the run, which version of each earlier step's work each step started
+from, so after a sign-off asks for changes and the boss restarts, is upgraded or resumes the
+run, the join keeps the rework or shows conflicts, never undoes it. A run saved before this
+was kept merges the earlier work in full.
 
 Like skills, plan conventions are trusted like code. A peer never approves a pull request
 that touches `.proofkin/**` on its own, the boss never merges one on its own, and a model's

@@ -875,6 +875,7 @@ impl World {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             },
         );
         let mut said = Vec::new();

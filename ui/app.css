@@ -3304,6 +3304,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .share-block + .share-block { margin-top: 8px; }
 .share-block .path { overflow-wrap: anywhere; }
 .offer-from { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--radius); }
+/* Where an offered server comes from: its choices wrap in a narrow dialog. */
+#offer-form .segmented { flex-wrap: wrap; }
 .offer-inputs { display: flex; flex-direction: column; gap: 8px; }
 .offer-inputs:empty { display: none; }
 .template-desc { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
@@ -3339,6 +3341,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .merge-hold { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .merge-hold p { margin: 0; }
 .merge-hold .btn { margin-left: auto; }
+.merge-hold .row-actions { margin-left: auto; }
+.merge-hold .row-actions .btn { margin-left: 0; }
 .merge-held .btn { margin-left: 8px; }
 /* A pull request held while main is failing (#1879): Merge anyway… on its held line. */
 .merge-queue .btn, .merge-queue .merge-anyway-done { margin-left: 8px; }

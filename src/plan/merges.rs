@@ -3463,6 +3463,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                built_on: None,
             }
         };
         let mut states: BTreeMap<String, StepState> = plan
@@ -3521,6 +3522,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            built_on: None,
         };
         states.insert("along".into(), approval);
         send_approved(&approvals, &plan, &states);

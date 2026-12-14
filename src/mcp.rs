@@ -332,6 +332,30 @@ impl std::fmt::Display for ArgRule {
     }
 }
 
+impl std::str::FromStr for ArgRule {
+    type Err = anyhow::Error;
+
+    /// A rule as it shows, and as its owner gives it on the command line: `--allow-arg
+    /// TOOL:ARG=VALUE[,VALUE…]`, `--deny-arg-prefix TOOL:ARG=PREFIX` or `--deny-arg TOOL:ARG`,
+    /// the option and its value apart or joined by `=`.
+    fn from_str(text: &str) -> Result<Self> {
+        let text = text.trim();
+        let (flag, def) = text
+            .split_once(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or((text, ""));
+        let def = def.trim();
+        match flag {
+            "--allow-arg" => Self::parse_allow(def),
+            "--deny-arg-prefix" => Self::parse_deny_prefix(def),
+            "--deny-arg" => Self::parse_deny(def),
+            _ => bail!(
+                "{text:?} isn't an argument rule: start it with --allow-arg, --deny-arg-prefix \
+                 or --deny-arg"
+            ),
+        }
+    }
+}
+
 fn split_rule(def: &str, flag: &str, shape: &str) -> Result<(String, String, String)> {
     let parts = def.split_once(':').and_then(|(tool, rest)| {
         rest.split_once('=')
@@ -1696,6 +1720,40 @@ mod tests {
             sneaky.validate("devbox").is_err(),
             "a value is kept trimmed"
         );
+    }
+
+    /// #886: a rule reads back as it shows, as the web UI's offer form takes it: each kind,
+    /// its option apart from its value or joined to it by `=`. Anything else is refused, saying
+    /// how a rule starts or what it must look like.
+    #[test]
+    fn argument_rules_read_back_as_they_show() {
+        let mut rules = devbox().arg_rules;
+        rules.push(ArgRule::parse_deny("kusto_query:cluster").unwrap());
+        for rule in &rules {
+            assert_eq!(&rule.to_string().parse::<ArgRule>().unwrap(), rule);
+        }
+        assert_eq!(
+            " --allow-arg=devbox_action:action=start "
+                .parse::<ArgRule>()
+                .unwrap(),
+            ArgRule::parse_allow("devbox_action:action=start").unwrap()
+        );
+        for bad in [
+            "devbox_action:action=start",
+            "--allow devbox_action:action=start",
+            "--allow-args devbox_action:action=start",
+        ] {
+            let err = bad.parse::<ArgRule>().unwrap_err().to_string();
+            assert!(
+                err.ends_with("start it with --allow-arg, --deny-arg-prefix or --deny-arg"),
+                "{err}"
+            );
+        }
+        let err = "--allow-arg devbox_action"
+            .parse::<ArgRule>()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must look like TOOL:ARG=VALUE"), "{err}");
     }
 
     #[test]
