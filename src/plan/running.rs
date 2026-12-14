@@ -1077,13 +1077,15 @@ pub(crate) async fn run_plan_reporting(
             .and_then(|route| route.kept.as_ref())
             .map(|kept| kept.labels.clone())
             .unwrap_or_default();
+        let recipients = fresh_recipients(agent, ctx);
         let carries = super::managed::Carries {
             m365: sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
-            work: super::managed::work_before(
+            work: super::managed::work_given(
                 plan,
                 step,
                 &agent.peers(),
-                &fresh_recipients(agent, ctx),
+                &recipients,
+                ctx.issue_texts.get(&step.id).map_or(&[], Vec::as_slice),
             ),
         };
         let squads = live.now();
@@ -1822,11 +1824,14 @@ pub(crate) async fn run_plan_reporting(
                                         let carries = super::managed::Carries {
                                             m365: sent_labels(ctx, plan, &states, step, &[])
                                                 .is_some(),
-                                            work: super::managed::work_before(
+                                            work: super::managed::work_given(
                                                 plan,
                                                 step,
                                                 &agent.peers(),
                                                 &recipients,
+                                                ctx.issue_texts
+                                                    .get(&step.id)
+                                                    .map_or(&[], Vec::as_slice),
                                             ),
                                         };
                                         super::managed::sign_off_refusal(

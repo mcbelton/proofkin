@@ -184,6 +184,12 @@ the plan check refuses it pinned to one (*…, and the step is given the results
 in folder 'app', a work repository's (…): work repositories stay on managed machines*), and a
 sign-off asked of one fails, saying why.
 
+**Its issues stay there too.** A step or sign-off whose task gets the text of a work
+repository's issue, the one it works on (`issue=#N`) or one of the plan's issues its words only
+name (`#N`), with that issue's comments, is held back the same way: placement skips such members
+for it, and one pinned to such a member, or a sign-off asked of one, fails, saying why. The plan
+check can't tell this beforehand, as the issues' text is read when the run starts.
+
 **Pull request reviews and approvals.** A work repository's pull request is reviewed and
 approved only by peers on managed machines: the boss asks no other peer, though it offers
 reviews or approvals of the repository, whether the boss would have picked it by itself or the

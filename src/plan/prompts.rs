@@ -35,6 +35,9 @@ pub fn step_prompt(step: &Step, deps: &[Earlier]) -> String {
 pub struct IssueText {
     /// The issue, as `owner/repo#N`.
     pub issue: String,
+    /// The host of its repository: its text stays on managed machines when that repository is
+    /// a work one (#2311).
+    pub host: String,
     /// Whether the step works on it (`issue=`), rather than naming it in its own words.
     pub works_on: bool,
     /// Its title, body and the comments people wrote on it, redacted and cut.
@@ -42,10 +45,11 @@ pub struct IssueText {
 }
 
 impl IssueText {
-    /// The text of `issue` (`owner/repo#N`), which the step works on (`issue=`).
+    /// The text of `issue` (`owner/repo#N`) on github.com, which the step works on (`issue=`).
     pub fn works_on(issue: &str, text: &str) -> Self {
         Self {
             issue: issue.to_owned(),
+            host: crate::github::default_host().to_owned(),
             works_on: true,
             text: text.to_owned(),
         }

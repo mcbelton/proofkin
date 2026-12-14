@@ -6448,8 +6448,9 @@ review @alice:app verify=test Check the change:
   top-level cache folders, such as `target/`, `node_modules/` and `.venv/`, are moved to
   `.cache/<number>/` beside it. They move back into the next checkout at that number,
   unless it tracks that name, in which case the saved cache is set aside for cleanup.
-  If a cache still can't be moved after three brief retries, the task builds from scratch
-  for that cache and says why in its progress and result. Housekeeping removes
+  If a cache still can't be moved after three brief retries, the worktree builds from scratch
+  for that cache. A task says why in its progress and result; a pull request round (fixing
+  CI, a conflict or review comments) says so only in its agent's log. Housekeeping removes
   them once no task used that number for 48 hours, and clears the largest once they pass
   40 GiB ([Housekeeping](docs/housekeeping.md#what-it-removes)). Different peers
   don't share caches. If a stopped agent left a worktree behind, Proofkin skips that

@@ -2924,6 +2924,64 @@ async fn work_results_not_sent_to_personal_member() {
     );
 }
 
+/// The text of a work repository's issue stays on managed machines too (#2311, #2460), here
+/// one on a GHE.com host that a step without a folder, after nothing, only names: as a squad
+/// step it skips a member whose machine is personal, its card saying why, and goes to the
+/// member on a managed machine; a sign-off given it, asked of the personal member, fails,
+/// saying why. A step given the text of a github.com issue no work account reaches still goes
+/// to the personal member, first by name.
+#[tokio::test]
+async fn work_issue_text_not_sent_to_personal_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let squad = squad_on_two_machines(dir.path(), "github.com", "acme/app").await;
+    let issue = |host: &str| IssueText {
+        issue: "acme/app#12".into(),
+        host: host.into(),
+        works_on: false,
+        text: "acme/app#12 Keep held merges\n\nHold the merge.".into(),
+    };
+    let ctx = RunContext {
+        issue_texts: [
+            ("brief".to_owned(), vec![issue("contoso.ghe.com")]),
+            ("ok".to_owned(), vec![issue("contoso.ghe.com")]),
+            ("note".to_owned(), vec![issue("github.com")]),
+        ]
+        .into(),
+        ..RunContext::default()
+    };
+    let plan = "brief #devs Summarize what #12 asks for\n\
+                ok approve @belton-devbox-ai Does #12 ask for it?\n\
+                note #devs Summarize what #12 asks for";
+    let (states, cards) = run_with_cards(&squad.boss, &squad.squads, plan, &ctx).await;
+    assert!(
+        matches!(&states["brief"], StepState::Done { peer, .. } if peer == "devbox2"),
+        "{:?}",
+        states["brief"]
+    );
+    let why = "on devbox2: belton-devbox-ai skipped: a personal machine; work repositories stay \
+               on managed machines";
+    assert!(
+        cards
+            .iter()
+            .any(|(step, text)| step == "brief" && text.contains(why)),
+        "{cards:?}"
+    );
+    let StepState::Failed { error, .. } = &states["ok"] else {
+        panic!("{:?}", states["ok"]);
+    };
+    assert!(
+        error.contains(
+            "belton-devbox-ai is a personal machine; work repositories stay on managed machines"
+        ),
+        "{error}"
+    );
+    assert!(
+        matches!(&states["note"], StepState::Done { peer, .. } if peer == "belton-devbox-ai"),
+        "{:?}",
+        states["note"]
+    );
+}
+
 /// A task sent by hand in a work repository's folder, here a clone of a repository on a GHE.com
 /// host, never runs on a member whose machine isn't company-managed (#2311), as squad placement
 /// holds it: the boss refuses it for such a member, saying why and what to do, as the web UI,
