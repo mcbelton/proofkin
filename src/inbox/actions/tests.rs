@@ -780,7 +780,7 @@ fn a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_
                 }),
                 ..HandlerChange::default()
             },
-            "follow",
+            "follow.every_mins",
             "a follow looks every 5 to 1440 minutes, not 1",
         ),
         (
@@ -791,7 +791,7 @@ fn a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_
                 }),
                 ..HandlerChange::default()
             },
-            "follow",
+            "follow.for_hours",
             "a follow lasts 1 hour to 14 days, not 360 hours",
         ),
         (
@@ -799,7 +799,7 @@ fn a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_
                 follow: follow(Follow::new(Until::Custom(" ".into()))),
                 ..HandlerChange::default()
             },
-            "follow",
+            "follow.until",
             "say when the follow is done, in a line",
         ),
         (
@@ -811,8 +811,30 @@ fn a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_
                 }),
                 ..HandlerChange::default()
             },
-            "budget",
+            "budget.model_calls_per_day",
             "a handler makes 1 to 1000 model calls a day, not 0",
+        ),
+        (
+            HandlerChange {
+                budget: Some(Budget {
+                    workiq_calls_per_day: 601,
+                    ..Budget::default()
+                }),
+                ..HandlerChange::default()
+            },
+            "budget.workiq_calls_per_day",
+            "a handler makes at most 600 Work IQ calls a day, not 601",
+        ),
+        (
+            HandlerChange {
+                budget: Some(Budget {
+                    looks_per_day: 0,
+                    ..Budget::default()
+                }),
+                ..HandlerChange::default()
+            },
+            "budget.looks_per_day",
+            "a handler's follows make 1 to 5000 looks a day, not 0",
         ),
     ];
     for (change, field, said) in wrong {
@@ -847,7 +869,7 @@ fn a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_
         ..HandlerChange::default()
     };
     let (field, _) = handlers::set(&alice.profile, "review", wrong, &[]).unwrap_err();
-    assert_eq!(field, "follow");
+    assert_eq!(field, "follow.max_runs");
     assert_eq!(kept(), std::slice::from_ref(&set));
     let missing = handlers::set(&alice.profile, "deploy", HandlerChange::default(), &[]);
     assert_eq!(missing.unwrap_err().0, "kind");

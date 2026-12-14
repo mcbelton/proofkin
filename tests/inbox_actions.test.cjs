@@ -239,10 +239,15 @@ const PR_REVIEW = {
   const skillRows = () => $("#inbox-handler-skills-list").querySelectorAll("label.check");
   assert.deepEqual(skillRows().map((row) => row.hidden), [true, true]);
   assert.equal(words($("#inbox-handler-skill-all")), "Show all 2 skills");
-  assert.equal(words($("#inbox-handler-skill-status")), "It has no skills: search for one, or show all skills.");
+  // That it has none yet is a muted hint, not a status read out (#2564).
+  assert.equal(words($("#inbox-handler-skill-status")), "");
+  assert.equal($("#inbox-handler-skill-none").hidden, false);
+  assert.match($("#inbox-handler-skill-none").getAttribute("class"), /\bmuted\b/);
+  assert.equal($("#inbox-handler-skill-none").hasAttribute("role"), false);
   await type($("#inbox-handler-skill-search"), "release");
   assert.deepEqual(skillRows().map((row) => row.hidden), [true, false]);
   assert.equal(words($("#inbox-handler-skill-status")), '1 skill matches "release".');
+  assert.equal($("#inbox-handler-skill-none").hidden, true);
   assert.deepEqual($("#inbox-handler-mcp-list").querySelectorAll("legend").map(words), ["wiki", "tracker"]);
   assert.deepEqual($("#inbox-handler-mcp-list").querySelectorAll("input.inbox-handler-tool").map((i) => i.value), ["search_pages", "get_page"]);
   // A kind not named is said inline, and nothing is sent.
@@ -253,6 +258,13 @@ const PR_REVIEW = {
   assert.equal(document.activeElement, $("#inbox-handler-kind"));
   await type($("#inbox-handler-kind"), "release-question");
   assert.equal($("#inbox-handler-kind").hasAttribute("aria-invalid"), false);
+  // What a kind of the owner's own covers, missing, is said inline before it is sent (#2564).
+  await fire(form, "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-handler-about-error")), "Say what this kind covers, in a line: triage reads it.");
+  assert.equal($("#inbox-handler-about").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, $("#inbox-handler-about"));
+  await type($("#inbox-handler-about"), "Someone asks when a release ships");
   // Where it takes requests: none ticked is said inline, and nothing is sent.
   for (const box of placeBoxes()) await tick_(box, false);
   await fire(form, "submit");
@@ -266,9 +278,21 @@ const PR_REVIEW = {
   await tick_($("#inbox-handler-skills-list").querySelector('input[value="release-notes"]'));
   await tick_($("#inbox-handler-mcp-list").querySelector('input[value="get_page"]'));
   await type($("#inbox-handler-mcp-list").querySelector("input.inbox-handler-tools"), "find_issue, read_issue");
+  // A kind of the owner's own with no action ticked is said under the actions, each box marked
+  // and described by it, focus on the first, and nothing is sent (#2564); ticking one clears
+  // the marks.
+  await fire(form, "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-handler-actions-error")), "Tick at least one action it may take.");
+  assert.equal(document.activeElement, $("#inbox-handler-action-reply-take"));
+  const takeBoxes = () => $("#inbox-handler-actions").querySelectorAll("input.inbox-handler-take");
+  assert.ok(takeBoxes().length > 1);
+  assert.ok(takeBoxes().every((box) => box.getAttribute("aria-invalid") === "true"), "each action's box is marked");
+  assert.equal($("#inbox-handler-action-reply-take").getAttribute("aria-describedby"), "inbox-handler-actions-error");
   // Ticking an action shows its policy; approving gets a repository's own, where it may act on
   // its own, and picking that says an organization may require a human reviewer.
   await tick_($("#inbox-handler-action-reply-take"));
+  assert.ok(takeBoxes().every((box) => !box.hasAttribute("aria-invalid")), "ticked, none is marked");
   assert.equal($("#inbox-handler-action-reply-body").hidden, false);
   await tick_($("#inbox-handler-action-approve-take"));
   await fire($("#inbox-handler-action-approve-add"), "click");
@@ -295,7 +319,25 @@ const PR_REVIEW = {
   await pick($("#inbox-handler-until"), "custom");
   assert.equal($("#inbox-handler-condition-field").hidden, false);
   await type($("#inbox-handler-condition"), "Ada says the release date is set");
+  // A number out of its input's bounds is said under that input, in its label's words, and
+  // nothing is sent (#2564).
+  await type($("#inbox-handler-every"), "3");
+  await fire(form, "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-handler-every-error")), "Give Every (minutes) as a whole number from 5 to 1440.");
+  assert.equal($("#inbox-handler-every").getAttribute("aria-invalid"), "true");
+  assert.match($("#inbox-handler-every").getAttribute("aria-describedby"), /\binbox-handler-every-error\b/);
+  assert.equal(document.activeElement, $("#inbox-handler-every"));
+  assert.equal(words($("#inbox-handler-follow-error")), "", "not under the whole follow");
+  await type($("#inbox-handler-looks"), "5001");
   await type($("#inbox-handler-every"), "30");
+  await fire(form, "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-handler-every-error")), "");
+  assert.equal(words($("#inbox-handler-looks-error")), "Give Follows' looks a day as a whole number from 1 to 5000.");
+  assert.equal(document.activeElement, $("#inbox-handler-looks"));
+  await type($("#inbox-handler-looks"), "300");
+  assert.equal($("#inbox-handler-looks").hasAttribute("aria-invalid"), false);
   await choose($('input[name="inbox-handler-auto"][value="always"]'));
   // Saved: it says so meanwhile; a refusal shows under the field the agent names, in its
   // words, keeping what was typed.
@@ -315,13 +357,39 @@ const PR_REVIEW = {
   assert.equal($("#inbox-handler-save").disabled, true);
   release({ status: 400, body: { error: "what a kind covers is one line of text", field: "about" } });
   await submitted;
-  assert.equal(words($("#inbox-handler-about-error")), "what a kind covers is one line of text");
+  assert.equal(words($("#inbox-handler-about-error")), "What a kind covers is one line of text.", "said as a sentence");
   assert.equal($("#inbox-handler-about").getAttribute("aria-invalid"), "true");
   assert.equal(document.activeElement, $("#inbox-handler-about"));
   assert.equal(dialog.open, true);
   assert.equal($("#inbox-handler-kind").value, "release-question");
   assert.equal(words($("#inbox-handler-save")), "Add handler");
   assert.equal($("#inbox-handler-save").disabled, false);
+  // A refusal of one of a follow's or a budget's numbers shows under that number's own input,
+  // which it marks, describes and goes to, not under the whole section (#2564).
+  for (const [field, id, error, said] of [
+    ["follow.every_mins", "every", "a follow looks every 5 to 1440 minutes, not 30", "A follow looks every 5 to 1440 minutes, not 30."],
+    ["follow.until", "condition", "a follow's own condition is one line", "A follow's own condition is one line."],
+    ["budget.looks_per_day", "looks", "a handler's follows make 1 to 5000 looks a day, not 300", "A handler's follows make 1 to 5000 looks a day, not 300."],
+  ]) {
+    answer = () => ({ status: 400, body: { error, field } });
+    await fire(form, "submit");
+    requests.length = 0;
+    const input = $(`#inbox-handler-${id}`);
+    assert.equal(words($(`#inbox-handler-${id}-error`)), said, field);
+    assert.equal(input.getAttribute("aria-invalid"), "true", field);
+    assert.match(input.getAttribute("aria-describedby"), new RegExp(`\\binbox-handler-${id}-error\\b`), field);
+    assert.equal(document.activeElement, input, field);
+    assert.equal(words($("#inbox-handler-follow-error")) + words($("#inbox-handler-budget-error")), "", field);
+  }
+  // The actions the agent lists by their names are said as the dialog's boxes say them, and
+  // each box is marked.
+  answer = () => ({ status: 400, body: { error: "give the handler the actions it may take (reply, approve), each with its policy", field: "actions" } });
+  await fire(form, "submit");
+  requests.length = 0;
+  assert.equal(words($("#inbox-handler-actions-error")),
+    'Give the handler the actions it may take ("Reply in the Teams thread it was asked in", "Approve a pull request, in your name"), each with its policy.');
+  assert.equal(document.activeElement, $("#inbox-handler-action-reply-take"));
+  assert.ok(takeBoxes().every((box) => box.getAttribute("aria-invalid") === "true"), "each action's box is marked");
   // A field the dialog doesn't have shows under the form.
   answer = () => ({ status: 400, body: { error: "handler has no field 'colour'", field: "handler.colour" } });
   await fire(form, "submit");
@@ -477,7 +545,19 @@ const PR_REVIEW = {
   assert.equal($("#inbox-handler-builtin-field").hidden, false);
   assert.deepEqual(options($("#inbox-handler-builtin")), ["", "pr-review"]);
   assert.equal($("#inbox-handler-pr-review").hidden, true);
+  // What it covers comes with it, unless the owner typed their own (#2564); a kind of the
+  // owner's own empties what came with a built-in.
+  const aboutInput = $("#inbox-handler-about");
+  await type(aboutInput, "Reviews for my team");
   await pick($("#inbox-handler-builtin"), "pr-review");
+  assert.equal(aboutInput.value, "Reviews for my team", "what the owner typed stays");
+  await type(aboutInput, "");
+  await pick($("#inbox-handler-builtin"), "pr-review");
+  assert.equal(aboutInput.value, PR_REVIEW.about);
+  await pick($("#inbox-handler-builtin"), "");
+  assert.equal(aboutInput.value, "");
+  await pick($("#inbox-handler-builtin"), "pr-review");
+  assert.equal(aboutInput.value, PR_REVIEW.about, "filled again; sent empty below, so that it stays the built-in's");
   assert.equal($("#inbox-handler-kind").value, "pr-review");
   assert.equal($("#inbox-handler-kind").hasAttribute("readonly"), true);
   assert.equal($('input[name="inbox-handler-mode"][value="practice"]').checked, true);
@@ -489,11 +569,12 @@ const PR_REVIEW = {
   const settingFields = () => ["max-lines", "max-files", "reviews", "tone", "squad"].map((id) => $(`#inbox-handler-${id}`).value);
   assert.deepEqual(settingFields(), ["1500", "60", "3", "", ""]);
   assert.deepEqual($("#inbox-handler-tone").querySelectorAll("option").map(words), ["Each place's own", "Professional", "Friendly", "Brief"]);
-  // A number missing is said under the section, and nothing is sent.
+  // A number missing is said under its own input, and nothing is sent.
   await type($("#inbox-handler-max-files"), "");
   await fire(form, "submit");
   assert.deepEqual(requests, []);
-  assert.equal(words($("#inbox-handler-settings-error")), "Give the most files it reviews as a whole number.");
+  assert.equal(words($("#inbox-handler-max-files-error")), "Give Most files as a whole number from 1 to 300.");
+  assert.equal(words($("#inbox-handler-settings-error")), "");
   assert.equal($("#inbox-handler-max-files").getAttribute("aria-invalid"), "true");
   assert.equal(document.activeElement, $("#inbox-handler-max-files"));
   await type($("#inbox-handler-max-files"), "60");
@@ -502,7 +583,8 @@ const PR_REVIEW = {
   await pick($("#inbox-handler-tone"), "friendly");
   await type($("#inbox-handler-squad"), "dev boxes");
   // Sent with its built-in's settings, each at its default as null so that it stays the
-  // default; the agent's refusal of one shows under the section, keeping what was typed.
+  // default; the agent's refusal of one shows under its own input, keeping what was typed, and
+  // one of the settings as a whole under the section.
   const made = {
     kind: "pr-review", builtin: "pr-review", about: "", on: true, mode: "practice", places: null, instructions: "", skills: [], mcp: {},
     actions: { reply: "auto", review: "auto", approve: "ask" }, auto: "away",
@@ -510,12 +592,19 @@ const PR_REVIEW = {
     budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 },
     settings: { max_lines: 800, max_files: null, max_reviews_per_day: null, tone: "friendly", squad: "dev boxes" },
   };
-  answer = () => ({ status: 400, body: { error: "squad: \"dev boxes\" isn't a squad's name", field: "settings" } });
+  answer = () => ({ status: 400, body: { error: "squad: \"dev boxes\" isn't a squad's name", field: "settings.squad" } });
   await fire(form, "submit");
   assert.deepEqual(requests.splice(0), [`POST /api/inbox/actions ${JSON.stringify(made)}`]);
-  assert.equal(words($("#inbox-handler-settings-error")), "squad: \"dev boxes\" isn't a squad's name");
-  assert.equal(document.activeElement, $("#inbox-handler-max-lines"));
+  assert.equal(words($("#inbox-handler-squad-error")), "Squad: \"dev boxes\" isn't a squad's name.");
+  assert.equal($("#inbox-handler-squad").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, $("#inbox-handler-squad"));
   assert.equal($("#inbox-handler-squad").value, "dev boxes");
+  answer = () => ({ status: 400, body: { error: "max_lines and max_files are whole numbers", field: "settings" } });
+  await fire(form, "submit");
+  requests.length = 0;
+  assert.equal(words($("#inbox-handler-squad-error")), "");
+  assert.equal(words($("#inbox-handler-settings-error")), "Max_lines and max_files are whole numbers.");
+  assert.equal(document.activeElement, $("#inbox-handler-max-lines"));
   await type($("#inbox-handler-squad"), "devboxes");
   // Added: its card says it practices, and its own settings in the agent's words.
   const reviewing = {

@@ -149,6 +149,7 @@ fn grade_json(grade: &Grade) -> Value {
         "repo": grade.repo,
         "kind_right": grade.kind_right,
         "repo_right": grade.repo_right,
+        "right_kind": grade.right_kind,
     })
 }
 
@@ -175,7 +176,7 @@ fn item_json(item: &Item) -> Value {
         "id": item.id,
         "at_ms": ms(item.at),
         "sender": { "id": item.sender.id, "name": item.sender.name },
-        "where": item.place,
+        "where": item.place_shown(),
         "link": item.link.as_deref().and_then(safe_link),
         "subject": item.subject,
         "text": item.text,
@@ -194,7 +195,7 @@ pub fn request_json(request: &Request, full: bool) -> Value {
             json!({
                 "source": place.source,
                 "source_name": place.source.name(),
-                "where": place.place,
+                "where": place.shown(),
                 "link": place.link.and_then(safe_link),
                 "at_ms": ms(place.at),
             })
@@ -428,10 +429,10 @@ fn verdict_words(request: &Request) -> String {
     words
 }
 
-/// Where `request` was last asked: `Teams: 19:abc@thread.v2`.
+/// Where `request` was last asked: `Teams: your chat with Ana`.
 fn last_place(request: &Request) -> String {
     match request.places().into_iter().max_by_key(|place| place.at) {
-        Some(place) => format!("{}: {}", place.source.name(), plain(place.place, 80)),
+        Some(place) => format!("{}: {}", place.source.name(), plain(&place.shown(), 80)),
         None => String::new(),
     }
 }
@@ -485,7 +486,7 @@ where
             "  {}  {} in {}",
             when(place.at, tz),
             place.source.name(),
-            plain(place.place, LINE_CHARS)
+            plain(&place.shown(), LINE_CHARS)
         ));
         if let Some(link) = place.link.and_then(safe_link) {
             text.push_str(&format!("  {link}"));
@@ -551,7 +552,7 @@ where
             when(item.at, tz),
             plain(&item.sender.name, LINE_CHARS),
             plain(&item.sender.id, LINE_CHARS),
-            plain(&item.place, LINE_CHARS),
+            plain(&item.place_shown(), LINE_CHARS),
             if item.answered {
                 ", you answered it"
             } else {

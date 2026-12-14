@@ -668,9 +668,14 @@
           <h2 id="inbox-h" tabindex="-1">Inbox</h2>
           <span class="count" id="inbox-count"></span>
         </div>
-        <p class="muted small">What people asked you for in Teams, mail, GitHub and Azure Boards, sorted by triage: Proofkin's rules first, then your model. Only your <a href="#settings/inbox">Inbox actions</a> act on a request, each action by its policy: under the request, you grade what they drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
+        <p class="muted small">What people asked you for, sorted by triage. Only your <a href="#settings/inbox">Inbox actions</a> act on a request.</p>
+        <details class="inbox-how" id="inbox-how">
+          <summary>How the Inbox works</summary>
+          <p class="muted small">Requests come from Teams, mail, GitHub and Azure Boards. Proofkin's rules triage them first, then your model. Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
+        </details>
         <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
         <p class="form-error" id="inbox-error" role="alert"></p>
+        <p class="small" id="inbox-triage-error" hidden></p>
         <p class="muted small" id="inbox-empty" hidden>Nothing asked of you yet. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.</p>
         <div class="task-filter-host" id="inbox-filter-host" hidden></div>
         <ol class="task-list" id="inbox-list"></ol>
@@ -1265,7 +1270,11 @@
               </span>
             </div>
             <div class="setting-about"></div>
-            <p class="muted small" id="inbox-actions-about">A handler acts on the requests triage gives its kind, each action by its policy in the request's repository: off; practice, which drafts it for you to grade; ask, which waits for your sign-off; or auto, which acts on its own. A handler in practice drafts every change for you to grade. Its drafts and sign-offs wait for you on their requests in the Inbox, in the Tasks pane. Under each handler, what it follows now: Extend… gives a follow more time or runs, and Stop ends it. Which repositories the Inbox reads: their Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+            <p class="muted small" id="inbox-actions-about">Handlers act on what people ask you for, each on the requests triage gives its kind.</p>
+            <details class="inbox-actions-how" id="inbox-actions-how">
+              <summary>How the Inbox's handlers work</summary>
+              <p class="muted small">A handler acts on the requests triage gives its kind, each action by its policy in the request's repository: off; practice, which drafts it for you to grade; ask, which waits for your sign-off; or auto, which acts on its own. A handler in practice drafts every change for you to grade. Its drafts and sign-offs wait for you on their requests in the Inbox, in the Tasks pane. Under each handler, what it follows now: Extend… gives a follow more time or runs, and Stop ends it. Which repositories the Inbox reads: their Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+            </details>
             <p class="small warn-text inbox-actions-notice" id="inbox-actions-notice" role="status"></p>
             <p class="form-error" id="inbox-actions-error" role="alert"></p>
             <ul class="inbox-handlers" id="inbox-handlers" role="list" aria-labelledby="inbox-actions-h"><li class="empty muted small">Loading…</li></ul>
@@ -1276,7 +1285,12 @@
               </div>
               <p class="muted small inbox-assigned-about">The settings of the built-in assigned-work handler, which plans the issues and Azure Boards work items assigned to you: where it takes them, your own names, and the members that may run each repository's plans. A handler made from it follows each plan it starts until its pull request merges, reporting progress on the issue or work item.</p>
               <p class="form-error" id="inbox-assigned-error" role="alert"></p>
+              <div class="inbox-assigned-none" id="inbox-assigned-none" hidden>
+                <p class="small warn-text" id="inbox-assigned-none-text">No handler is made from these settings yet, so nothing plans the work assigned to you: add the assigned-work handler to start.</p>
+                <button type="button" class="btn small" id="inbox-assigned-add" data-icon="add" aria-describedby="inbox-assigned-none-text">Add the assigned-work handler…</button>
+              </div>
               <dl class="facts inbox-handler-facts" id="inbox-assigned-settings"></dl>
+              <div class="inbox-assigned-warnings" id="inbox-assigned-warnings"></div>
               <p class="inbox-assigned-follows-h" id="inbox-assigned-follows-h">What it follows through</p>
               <ul class="inbox-follows" id="inbox-assigned-follows" role="list" aria-labelledby="inbox-assigned-follows-h"></ul>
             </section>
@@ -3695,8 +3709,11 @@
 
   <dialog id="inbox-repo-dialog" aria-labelledby="inbox-repo-h">
     <form id="inbox-repo-form" novalidate>
+      <div class="inbox-repo-head">
       <h2 id="inbox-repo-h">Inbox settings</h2>
       <p class="muted small">Whether the Inbox reads what people ask you about this repository, and what its triage knows of it. Only your Inbox actions act on a request, each by its policy in this repository.</p>
+      </div>
+      <div class="inbox-repo-body" id="inbox-repo-body">
       <label class="check"><input type="checkbox" id="inbox-repo-on" aria-describedby="inbox-repo-on-hint"><span>Read requests for this repository</span></label>
       <p class="muted small" id="inbox-repo-on-hint">On: the Inbox looks for what people ask you about it, in Teams, your mail, its GitHub notifications and its Azure Boards, with its account, and triage may name it. The Inbox looks only while a repository is on. Off: nothing new comes in for it; what came stays.</p>
       <label class="check"><input type="checkbox" id="inbox-repo-work" aria-describedby="inbox-repo-work-hint"><span>A work repository</span></label>
@@ -3723,22 +3740,32 @@
         <legend>Teams channels</legend>
         <div class="pair-rows" id="inbox-repo-channels"></div>
         <button type="button" class="btn small" id="inbox-repo-add-channel" data-icon="add">Add a channel</button>
-        <p class="muted small" id="inbox-repo-channels-hint">Channels where people ask about it: triage takes a request there as this repository's. The Inbox reads a channel once the stand-in has looked it up: add it there too with <code>proofkin standin channel add</code>.</p>
+        <p class="muted small" id="inbox-repo-channels-hint">Channels where people ask about it: triage takes a request there as this repository's. The Inbox reads a channel once the stand-in has looked it up: Add to the stand-in looks it up in Teams and adds it there.</p>
       </fieldset>
       <label class="field"><span>Keywords</span><input id="inbox-repo-keywords" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. sign-in, passkeys…" aria-describedby="inbox-repo-keywords-hint"></label>
       <p class="muted small" id="inbox-repo-keywords-hint">Words that name it, separated by commas.</p>
-      <p class="form-error" id="inbox-repo-error" role="alert"></p>
-      <div class="dialog-actions">
-        <button type="button" class="btn" id="inbox-repo-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="inbox-repo-save" data-icon="save" disabled>Save changes</button>
+      </div>
+      <div class="form-footer inbox-repo-foot">
+        <p class="form-error" id="inbox-repo-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="inbox-repo-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="inbox-repo-save" data-icon="save" disabled>Save changes</button>
+        </div>
       </div>
     </form>
   </dialog>
 
   <dialog id="inbox-handler-dialog" class="wide" aria-labelledby="inbox-handler-h" data-discard="this handler">
     <form id="inbox-handler-form" class="tool-form inbox-handler-form" novalidate>
-      <h2 id="inbox-handler-h">Add a handler</h2>
-      <p class="muted small">While the agent runs, it runs every 2 minutes on the requests waiting for you that triage gives its kind, from any source: Proofkin's rules first, then your stand-in's model, which may propose only the actions you give it here. Everything it posts carries the AI label.</p>
+      <div class="inbox-handler-dialog-head" id="inbox-handler-dialog-head">
+        <h2 id="inbox-handler-h">Add a handler</h2>
+        <p class="muted small" id="inbox-handler-intro">It acts on the requests triage gives its kind, only with the actions you give it here.</p>
+        <details class="inbox-handler-how" id="inbox-handler-how">
+          <summary>How a handler works</summary>
+          <p class="muted small">While the agent runs, it runs every 2 minutes on the requests waiting for you that triage gives its kind, from any source: Proofkin's rules first, then your stand-in's model, which may propose only the actions you give it here. Everything it posts carries the AI label.</p>
+        </details>
+      </div>
+      <div class="inbox-handler-dialog-body" id="inbox-handler-body">
       <section class="form-section" aria-labelledby="inbox-handler-kind-h">
         <div class="form-section-head">
           <h3 id="inbox-handler-kind-h">The kind of request</h3>
@@ -3798,6 +3825,7 @@
           </div>
           <div class="share-checks" id="inbox-handler-skills-list"></div>
           <p class="small inbox-handler-skill-status" id="inbox-handler-skill-status" role="status"></p>
+          <p class="muted small inbox-handler-skill-none" id="inbox-handler-skill-none" hidden>It has no skills yet: search for one, or show all skills.</p>
           <button type="button" class="btn small" id="inbox-handler-skill-all" aria-controls="inbox-handler-skills-list" aria-expanded="false">Show all skills</button>
           <span class="muted small" id="inbox-handler-skills-hint">The skills it has stay shown.</span>
           <p class="form-error field-error" id="inbox-handler-skills-error" role="alert"></p>
@@ -3840,18 +3868,21 @@
         <div class="form-grid">
           <div class="field">
             <label for="inbox-handler-max-lines">Most lines</label>
-            <input id="inbox-handler-max-lines" type="number" min="1" max="20000" step="1" inputmode="numeric" aria-describedby="inbox-handler-max-lines-hint">
+            <input id="inbox-handler-max-lines" type="number" min="1" max="20000" step="1" inputmode="numeric" aria-describedby="inbox-handler-max-lines-hint inbox-handler-max-lines-error">
             <span class="muted small" id="inbox-handler-max-lines-hint">The lines a pull request changes, added and deleted: 1 to 20000. A bigger one gets a polite reply and waits for you.</span>
+            <p class="form-error field-error" id="inbox-handler-max-lines-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-max-files">Most files</label>
-            <input id="inbox-handler-max-files" type="number" min="1" max="300" step="1" inputmode="numeric" aria-describedby="inbox-handler-max-files-hint">
+            <input id="inbox-handler-max-files" type="number" min="1" max="300" step="1" inputmode="numeric" aria-describedby="inbox-handler-max-files-hint inbox-handler-max-files-error">
             <span class="muted small" id="inbox-handler-max-files-hint">The files it changes: 1 to 300.</span>
+            <p class="form-error field-error" id="inbox-handler-max-files-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-reviews">Reviews a day</label>
-            <input id="inbox-handler-reviews" type="number" min="1" max="20" step="1" inputmode="numeric" aria-describedby="inbox-handler-reviews-hint">
+            <input id="inbox-handler-reviews" type="number" min="1" max="20" step="1" inputmode="numeric" aria-describedby="inbox-handler-reviews-hint inbox-handler-reviews-error">
             <span class="muted small" id="inbox-handler-reviews-hint">Of each pull request, a review of each new head: 1 to 20. After that, a new head waits for midnight.</span>
+            <p class="form-error field-error" id="inbox-handler-reviews-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-tone">Reply's tone</label>
@@ -3865,8 +3896,9 @@
           </div>
           <div class="field">
             <label for="inbox-handler-squad">Squad <span class="muted">(optional)</span></label>
-            <input id="inbox-handler-squad" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. devboxes…" aria-describedby="inbox-handler-squad-hint">
+            <input id="inbox-handler-squad" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. devboxes…" aria-describedby="inbox-handler-squad-hint inbox-handler-squad-error">
             <span class="muted small" id="inbox-handler-squad-hint">The squad whose members review. Empty: the one each repository's plan conventions name.</span>
+            <p class="form-error field-error" id="inbox-handler-squad-error" role="alert"></p>
           </div>
         </div>
         <p class="form-error field-error" id="inbox-handler-settings-error" role="alert"></p>
@@ -3883,7 +3915,7 @@
         <div class="form-grid" id="inbox-handler-follow-fields" hidden>
           <div class="field">
             <label for="inbox-handler-until">Until</label>
-            <select id="inbox-handler-until" aria-describedby="inbox-handler-until-hint">
+            <select id="inbox-handler-until" aria-describedby="inbox-handler-until-hint inbox-handler-until-error">
               <option value="pull-request-approved">Its pull request is approved</option>
               <option value="pull-request-merged">Its pull request is merged</option>
               <option value="pull-request-closed">Its pull request is closed</option>
@@ -3892,26 +3924,31 @@
               <option value="custom">A condition of your own</option>
             </select>
             <span class="muted small" id="inbox-handler-until-hint">Read from what each look reads, with no model. Its model checks a condition of your own, with evidence.</span>
+            <p class="form-error field-error" id="inbox-handler-until-error" role="alert"></p>
           </div>
           <div class="field" id="inbox-handler-condition-field" hidden>
             <label for="inbox-handler-condition">The condition</label>
-            <input id="inbox-handler-condition" type="text" maxlength="300" autocomplete="off" placeholder="e.g. Ada says the fix works…" aria-describedby="inbox-handler-condition-hint">
+            <input id="inbox-handler-condition" type="text" maxlength="300" autocomplete="off" placeholder="e.g. Ada says the fix works…" aria-describedby="inbox-handler-condition-hint inbox-handler-condition-error">
             <span class="muted small" id="inbox-handler-condition-hint">One line, at most 300 characters.</span>
+            <p class="form-error field-error" id="inbox-handler-condition-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-every">Every (minutes)</label>
-            <input id="inbox-handler-every" type="number" min="5" max="1440" step="1" inputmode="numeric" aria-describedby="inbox-handler-every-hint">
+            <input id="inbox-handler-every" type="number" min="5" max="1440" step="1" inputmode="numeric" aria-describedby="inbox-handler-every-hint inbox-handler-every-error">
             <span class="muted small" id="inbox-handler-every-hint">How often it looks: 5 minutes to a day (1440). A pull request on github.com is listened to instead.</span>
+            <p class="form-error field-error" id="inbox-handler-every-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-for">For (hours)</label>
-            <input id="inbox-handler-for" type="number" min="1" max="336" step="1" inputmode="numeric" aria-describedby="inbox-handler-for-hint">
+            <input id="inbox-handler-for" type="number" min="1" max="336" step="1" inputmode="numeric" aria-describedby="inbox-handler-for-hint inbox-handler-for-error">
             <span class="muted small" id="inbox-handler-for-hint">At most 14 days (336 hours).</span>
+            <p class="form-error field-error" id="inbox-handler-for-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-runs">Most runs</label>
-            <input id="inbox-handler-runs" type="number" min="1" max="100" step="1" inputmode="numeric" aria-describedby="inbox-handler-runs-hint">
+            <input id="inbox-handler-runs" type="number" min="1" max="100" step="1" inputmode="numeric" aria-describedby="inbox-handler-runs-hint inbox-handler-runs-error">
             <span class="muted small" id="inbox-handler-runs-hint">1 to 100.</span>
+            <p class="form-error field-error" id="inbox-handler-runs-error" role="alert"></p>
           </div>
         </div>
         <p class="form-error field-error" id="inbox-handler-follow-error" role="alert"></p>
@@ -3924,20 +3961,27 @@
         <div class="form-grid">
           <div class="field">
             <label for="inbox-handler-model-calls">Model calls a day</label>
-            <input id="inbox-handler-model-calls" type="number" min="1" max="1000" step="1" inputmode="numeric">
+            <input id="inbox-handler-model-calls" type="number" min="1" max="1000" step="1" inputmode="numeric" aria-describedby="inbox-handler-model-calls-hint inbox-handler-model-calls-error">
+            <span class="muted small" id="inbox-handler-model-calls-hint">1 to 1000.</span>
+            <p class="form-error field-error" id="inbox-handler-model-calls-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-workiq-calls">Work IQ calls a day</label>
-            <input id="inbox-handler-workiq-calls" type="number" min="0" max="600" step="1" inputmode="numeric">
+            <input id="inbox-handler-workiq-calls" type="number" min="0" max="600" step="1" inputmode="numeric" aria-describedby="inbox-handler-workiq-calls-hint inbox-handler-workiq-calls-error">
+            <span class="muted small" id="inbox-handler-workiq-calls-hint">0 to 600.</span>
+            <p class="form-error field-error" id="inbox-handler-workiq-calls-error" role="alert"></p>
           </div>
           <div class="field">
             <label for="inbox-handler-looks">Follows' looks a day</label>
-            <input id="inbox-handler-looks" type="number" min="1" max="5000" step="1" inputmode="numeric">
+            <input id="inbox-handler-looks" type="number" min="1" max="5000" step="1" inputmode="numeric" aria-describedby="inbox-handler-looks-hint inbox-handler-looks-error">
+            <span class="muted small" id="inbox-handler-looks-hint">1 to 5000.</span>
+            <p class="form-error field-error" id="inbox-handler-looks-error" role="alert"></p>
           </div>
         </div>
         <p class="form-error field-error" id="inbox-handler-budget-error" role="alert"></p>
       </section>
-      <div class="dialog-footer">
+      </div>
+      <div class="dialog-footer inbox-handler-dialog-foot">
         <p class="form-error" id="inbox-handler-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="inbox-handler-cancel">Cancel</button>
@@ -3957,7 +4001,7 @@
       <p class="muted small" id="inbox-assigned-me-hint">One host a line, a colon, then your names there, separated by commas: GitHub logins, or Azure DevOps user names on dev.azure.com. Work assigned to one of them is yours too, as is work assigned to the accounts your repositories are connected with.</p>
       <p class="form-error field-error" id="inbox-assigned-me-error" role="alert"></p>
       <label class="field"><span>Members</span><textarea id="inbox-assigned-members" rows="3" spellcheck="false" placeholder="e.g. github.com/acme/web: devbox1, #builders…" aria-describedby="inbox-assigned-members-hint inbox-assigned-members-error"></textarea></label>
-      <p class="muted small" id="inbox-assigned-members-hint">One repository a line, as the Inbox names it or by its URL, a colon, then the members that may run its plans: peers by name, squads as #squad, and #any for every peer. No plan is drafted for a repository without members.</p>
+      <p class="muted small" id="inbox-assigned-members-hint">One repository a line, as the Inbox names it or by its URL, a colon, then the members that may run its plans: peers by name, squads as #squad, and #any for every peer. No plan is drafted for a repository without members. A name no peer on your allowlist or squad of yours has is saved all the same, with a warning on the card.</p>
       <p class="form-error field-error" id="inbox-assigned-members-error" role="alert"></p>
       <p class="form-error" id="inbox-assigned-dialog-error" role="alert"></p>
       <div class="dialog-actions">

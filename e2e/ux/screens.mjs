@@ -20,6 +20,7 @@ import { boardItemsFlow } from "./board-items.mjs";
 import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
 import { PAGED, servePages } from "./pages.mjs";
 import { IDEA_SIZES, ideaLayout, openIdeaFilled } from "./idea.mjs";
+import { handlerLayout, openHandlerChecked, openHandlerRefused } from "./inbox-handler.mjs";
 
 /** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
 async function showPane(page, tab, pane) {
@@ -660,6 +661,22 @@ export const SCREENS = [
     },
   },
   {
+    name: "Inbox from its address",
+    root: "#inbox-panel",
+    sizes: [{ width: 390, height: 844 }, { width: 1024, height: 768 }],
+    open: async (page) => {
+      // #2564: the address #inbox brings the panel into view at any width, on a phone through
+      // the Tasks tab, its heading focused; How the Inbox works stays folded, and a Teams chat
+      // shows by its name or kind, never its id.
+      await goTo(page, "#inbox");
+      const panel = page.locator("#inbox-panel");
+      await expect(panel).toBeVisible();
+      await expect(page.locator("#inbox-h")).toBeFocused();
+      await expect(page.locator("#inbox-how")).not.toHaveAttribute("open", /.*/);
+      await expect(panel).not.toContainText("19:");
+    },
+  },
+  {
     name: "Inbox settings",
     root: "#inbox-repo-dialog",
     open: async (page) => {
@@ -694,6 +711,7 @@ export const SCREENS = [
   {
     name: "Inbox handler",
     root: "#inbox-handler-dialog",
+    measure: handlerLayout,
     open: async (page) => {
       // Settings › Inbox › Inbox actions: review's Change… opens its dialog, its pickers filled;
       // approving gets acme/app's own policy, auto, which says an organization may require a
@@ -726,6 +744,20 @@ export const SCREENS = [
       await repo.locator("select").nth(1).selectOption("auto");
       await expect(repo.locator(".inbox-handler-warn")).toBeVisible();
     },
+  },
+  {
+    // A built-in picked fills What it covers; a number it checks says what is wrong under its own
+    // input (e2e/ux/inbox-handler.mjs, #2564), the title and buttons in view.
+    name: "Inbox handler: a field it checks",
+    root: "#inbox-handler-dialog",
+    measure: handlerLayout,
+    open: openHandlerChecked,
+  },
+  {
+    name: "Inbox handler: the agent's refusal under its field",
+    root: "#inbox-handler-dialog",
+    measure: handlerLayout,
+    open: openHandlerRefused,
   },
   {
     name: "Plan graph",

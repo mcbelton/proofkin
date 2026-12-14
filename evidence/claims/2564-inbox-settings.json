@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-REPO-SETTINGS-DIALOG",
+      "area": "inbox",
+      "claim": "A repository's Inbox settings dialog keeps its title, its error and its Cancel and Save changes in view while only its fields scroll (#2564, item 16): its form is a head, a body that scrolls and a footer that holds the error and the buttons. An area path that isn't one of the project's is refused as typed, its backslashes as they are (“Sign-in\\Team”, not Rust's escaped form), naming the field work_items.area_paths, and the dialog marks and focuses Area paths, not Organization (item 17); a refusal naming the description, keywords, organization, project or GitHub repository goes to that field the same way. Each channel's row has Add to the stand-in (item 18), which sends POST /api/standin/channels, the agent looking the channel up and saving it as `proofkin standin channel add` does (one function both use, saving it once and saying whether it replaced one), and shows under the row what it did, or why it couldn't; a row without its team or channel says so there and sends nothing. The dialog's hint no longer sends the owner to the command line.",
+      "tests": [
+        "lib::inbox::repos::a_wrong_area_path_is_refused_as_typed_naming_the_area_paths_field",
+        "lib::standin::channels::adding_a_channel_looks_it_up_saves_it_once_and_says_whether_it_replaced_one",
+        "ui::the_inbox_settings_add_a_channel_to_the_stand_in_as_channel_add_does",
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    },
+    {
+      "id": "INBOX-ASSIGNED-WORK-CARD",
+      "area": "inbox",
+      "claim": "Settings › Inbox's Assigned work says when no handler is made from its settings (#2564, item 19): GET /api/inbox/assigned-work and `proofkin inbox assigned-work show --json` answer whether one is (handler), and the card then says nothing plans the work assigned to the owner, with Add the assigned-work handler…, which opens Add a handler with the assigned-work handler picked and focused; once one is added, the message goes. Members that no peer on the owner's allowlist or squad of theirs matches are saved all the same (item 20), and the answer lists each under unknown_members with a warning naming it and its repository, a peer and a squad each in their own words, while allowed peers, squads and #any are not listed; the card shows each warning and the toast says how many there are.",
+      "tests": [
+        "lib::inbox::actions::assigned_work::members_no_allowed_peer_or_squad_matches_are_warned_of_and_the_rest_are_not",
+        "inbox::the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alone",
+        "inbox::the_assigned_work_commands_show_and_change_its_settings_and_its_follows",
+        "ui::inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs"
+      ]
+    }
+  ]
+}

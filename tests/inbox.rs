@@ -10,6 +10,7 @@ use proofkin::inbox::actions::{
     ActionKind, ActionPolicy, AutoWhen, Budget, Follow, FollowStatus, Followed, Follows, Handler,
     Handlers, Mode, Policy, Run, Runs, Until, Where, assigned_work, builtin,
 };
+use proofkin::inbox::triage::status::TriageStatus;
 use proofkin::inbox::{
     Arrived, Item, RepoChange, Requests, Sender, Source, State, Triage, Verdict, repos,
 };
@@ -182,7 +183,11 @@ fn the_inbox_commands_list_show_ignore_retriage_the_digest_and_repository_settin
     assert!(lines[0].starts_with(&seeded.waiting), "{listed}");
     assert!(lines[0].contains("waiting"), "{listed}");
     assert!(lines[0].contains(&format!("act in {WIDGETS}")), "{listed}");
-    assert!(lines[0].contains("Teams: 19:widgets@thread.v2"), "{listed}");
+    assert!(lines[0].contains("Teams: a group chat "), "{listed}");
+    assert!(
+        !lines[0].contains("19:widgets"),
+        "never the chat's ID: {listed}"
+    );
     assert!(lines[0].ends_with("Ada asks for a review"), "{listed}");
     assert!(lines[1].starts_with(&seeded.new), "{listed}");
     assert!(lines[1].contains("not triaged"), "{listed}");
@@ -1156,6 +1161,7 @@ fn the_assigned_work_commands_show_and_change_its_settings_and_its_follows() {
         json!(["devbox1", "#work"])
     );
     assert_eq!(json["error"], Value::Null);
+    assert_eq!(json["handler"], true, "{json}");
     let listed: Vec<&Value> = json["follows"].as_array().unwrap().iter().collect();
     assert_eq!(listed.len(), 1, "{json}");
     assert_eq!(listed[0]["through"]["pull"], 12);
@@ -1313,8 +1319,10 @@ async fn call(port: u16, token: Option<&str>, method: &str, path: &str, body: Va
 /// on a digital worker's agent each is forbidden. The owner gets her requests, those waiting
 /// first, each with where it was asked and its https link (a script link is none), its triage
 /// and why, and how many are in each state; one request in full; she grades a triage, which
-/// counts in how often triage was right per kind, and can't grade one not triaged yet; she
-/// ignores a request and has it triaged again; she changes a connected repository's Inbox
+/// counts in how often triage was right per kind, and can't grade one not triaged yet; a wrong
+/// kind's grade names the right kind, one the list offers, and a right kind's or an unknown one
+/// is refused (#2564); the list says why requests wait for triage when its last look failed;
+/// she ignores a request and has it triaged again; she changes a connected repository's Inbox
 /// settings, refused for one not connected; and she turns the daily digest off.
 #[tokio::test]
 async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox() {
@@ -1383,7 +1391,7 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
     assert_eq!(waiting["state"], "waiting");
     assert_eq!(waiting["link"], WIDGETS_PR);
     assert_eq!(waiting["places"][0]["source"], "teams");
-    assert_eq!(waiting["places"][0]["where"], "19:widgets@thread.v2");
+    assert_eq!(waiting["places"][0]["where"], "a group chat");
     assert_eq!(waiting["triage"]["verdict"], "act");
     assert_eq!(waiting["triage"]["repo"], WIDGETS);
     assert_eq!(waiting["triage"]["why"], "Ada asks Alice by name");
@@ -1392,6 +1400,29 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
     assert!(waiting.get("items").is_none(), "{waiting}");
     assert_eq!(listed.body["requests"][1]["link"], Value::Null);
     assert_eq!(listed.body["requests"][1]["triage"], Value::Null);
+    // Triage hasn't failed: nothing says why a request isn't triaged. The kinds a grade can
+    // name as right end with the verdicts no kind fits.
+    assert_eq!(listed.body["untriaged"], Value::Null);
+    assert_eq!(listed.body["triage_error"], Value::Null);
+    let kinds = listed.body["kinds"].as_array().unwrap();
+    assert_eq!(
+        kinds[kinds.len() - 3..],
+        [json!("act"), json!("fyi"), json!("none")]
+    );
+    // Its last look failed, the model being signed out: the list says so, and why.
+    let signed_out = "Copilot isn't signed in: run proofkin login";
+    TriageStatus::record(&profile, 1_700_000_000, Some(signed_out)).unwrap();
+    let listed = call(port, owner, "GET", "/api/inbox", Value::Null).await;
+    let untriaged = listed.body["untriaged"].as_str().unwrap();
+    assert!(untriaged.starts_with("Triage can't run: "), "{untriaged}");
+    assert!(untriaged.ends_with("signed in."), "{untriaged}");
+    assert_eq!(
+        listed.body["triage_error"],
+        json!({ "error": signed_out, "at_ms": 1_700_000_000_000u64 })
+    );
+    TriageStatus::record(&profile, 1_700_000_060, None).unwrap();
+    let listed = call(port, owner, "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.body["triage_error"], Value::Null);
 
     let full = call(
         port,
@@ -1429,6 +1460,32 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
         (refused.status, &refused.body["field"]),
         (400, &json!("kind_right"))
     );
+    // A wrong kind can name the right one, from those the agent lists; a right kind can't.
+    let right = json!({ "kind_right": false, "repo_right": true, "right_kind": "FYI" });
+    let regraded = call(port, owner, "POST", &format!("{one}/grade"), right).await;
+    assert_eq!(regraded.status, 200, "{}", regraded.body);
+    assert_eq!(regraded.body["request"]["graded"]["right_kind"], "fyi");
+    for body in [
+        json!({ "kind_right": false, "repo_right": true, "right_kind": "no-such-kind" }),
+        json!({ "kind_right": true, "repo_right": true, "right_kind": "fyi" }),
+        json!({ "kind_right": false, "repo_right": true, "right_kind": 3 }),
+    ] {
+        let refused = call(port, owner, "POST", &format!("{one}/grade"), body).await;
+        assert_eq!(
+            (refused.status, &refused.body["field"]),
+            (400, &json!("right_kind")),
+            "{}",
+            refused.body
+        );
+    }
+    let kept = Requests::load(&profile).unwrap();
+    let grades = &kept.get(&seeded.waiting).unwrap().grades;
+    let right_kinds: Vec<_> = grades.iter().map(|g| g.right_kind.as_deref()).collect();
+    assert_eq!(
+        right_kinds,
+        [Some("fyi")],
+        "a refused grade changes nothing"
+    );
     let untriaged = format!("/api/inbox/requests/{}/grade", seeded.new);
     let both = json!({ "kind_right": true, "repo_right": true });
     let refused = call(port, owner, "POST", &untriaged, both).await;
@@ -1464,7 +1521,7 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
         ),
         (
             json!({ "repo": WIDGETS, "description": "two\nlines" }),
-            "repo",
+            "description",
         ),
         (json!({ "repo": WIDGETS, "colour": "blue" }), "repo.colour"),
     ] {
@@ -1654,7 +1711,11 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
         (deploy(json!({ "mcp": { "workiq": ["search"] } })), "mcp"),
         (
             deploy(json!({ "follow": { "until": "mail-answered", "every_mins": 1 } })),
-            "follow",
+            "follow.every_mins",
+        ),
+        (
+            deploy(json!({ "budget": { "looks_per_day": 0 } })),
+            "budget.looks_per_day",
         ),
         (deploy(json!({ "colour": "blue" })), "handler.colour"),
     ] {
@@ -1674,7 +1735,7 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
     let wrong = call(port, owner, "PUT", "/api/inbox/actions/review", budget).await;
     assert_eq!(
         (wrong.status, &wrong.body["field"]),
-        (400, &json!("budget"))
+        (400, &json!("budget.model_calls_per_day"))
     );
     let none = json!({ "on": true });
     let missing = call(port, owner, "PUT", "/api/inbox/actions/deploy", none).await;
@@ -1915,7 +1976,10 @@ async fn the_pr_review_handlers_settings_and_follows_are_changed_through_the_api
         (json!({ "mode": "sometimes" }), "mode"),
         (json!({ "places": [] }), "places"),
         (json!({ "places": ["chats"] }), "places"),
-        (json!({ "settings": { "max_lines": 0 } }), "settings"),
+        (
+            json!({ "settings": { "max_lines": 0 } }),
+            "settings.max_lines",
+        ),
         (json!({ "settings": { "tone": "loud" } }), "settings"),
         (json!({ "settings": "friendly" }), "settings"),
     ] {
@@ -2002,7 +2066,8 @@ async fn the_pr_review_handlers_settings_and_follows_are_changed_through_the_api
 /// through, not other handlers' follows, each with its plan's pull request and its times in
 /// milliseconds. PUT replaces them whole, keeping a repository named by its URL as the Inbox
 /// names it and its members once, without their @, and answers them as GET does: what each run
-/// then reads. A repository that isn't connected, a member or a name that isn't one, a value of
+/// then reads, with a warning for each member no peer or squad matches, saved all the same. A
+/// repository that isn't connected, a member or a name that isn't one, a value of
 /// the wrong shape and a field it doesn't take are refused (400, naming the field) and change
 /// nothing. Settings that aren't valid are answered with why, and PUT can replace them.
 #[tokio::test]
@@ -2034,7 +2099,13 @@ async fn the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alo
     let shown = call(port, owner, "GET", route, Value::Null).await;
     assert_eq!(shown.status, 200, "{}", shown.body);
     let none = json!({ "work_repositories_only": false, "me": {}, "members": {} });
-    let expected = json!({ "settings": none, "error": null, "follows": [] });
+    let expected = json!({
+        "settings": none,
+        "error": null,
+        "handler": false,
+        "unknown_members": [],
+        "follows": [],
+    });
     assert_eq!(shown.body, expected);
 
     let set = call(port, owner, "PUT", route, change).await;
@@ -2045,6 +2116,15 @@ async fn the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alo
         "members": { WIDGETS: ["devbox1", "#work"] },
     });
     assert_eq!(set.body["settings"], saved);
+    // Saved all the same, each member no peer on the allowlist or squad matches is warned of.
+    let unknown: Vec<(&Value, &Value)> = set.body["unknown_members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (&m["repo"], &m["member"]))
+        .collect();
+    let (repo, devbox, work) = (json!(WIDGETS), json!("devbox1"), json!("#work"));
+    assert_eq!(unknown, [(&repo, &devbox), (&repo, &work)], "{}", set.body);
     let loaded = assigned_work::Settings::load(&profile).unwrap();
     assert_eq!(serde_json::to_value(loaded).unwrap(), saved);
 
@@ -2124,6 +2204,7 @@ async fn the_assigned_work_api_shows_and_replaces_its_settings_for_the_owner_alo
     assert_eq!(fixed.status, 200, "{}", fixed.body);
     let members = &fixed.body["settings"]["members"];
     assert_eq!(members, &json!({ WIDGETS: ["#any"] }));
+    assert_eq!(fixed.body["unknown_members"], json!([]), "{}", fixed.body);
     agent.shutdown().await;
 
     let mut helper = Profile::open_in(home.path(), "helper").unwrap();

@@ -1336,7 +1336,7 @@ fn follow_changed(
 
 /// A refusal of a handler or its change, naming the option it is about.
 fn refused((field, e): actions::Refused) -> anyhow::Error {
-    let option = match field {
+    let option = match field.split('.').next().unwrap_or(field) {
         "about" => "--about",
         "builtin" => "--builtin",
         "instructions" => "--instructions",

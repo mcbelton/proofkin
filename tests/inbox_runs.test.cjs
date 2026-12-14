@@ -316,7 +316,7 @@ const kept = (changed, n) => {
   assert.equal(words(drafted.querySelector(".inbox-proposal-said")), `Your grade: small edits, at 12000; as you edited it: ${edited}`);
   assert.equal(document.activeElement, control("0c1d2e3f-1-grade"));
   assert.equal(control("0c1d2e3f-1-grade").getAttribute("aria-expanded"), "false");
-  assert.deepEqual(toasts.splice(0), [{ text: "Graded the draft small edits", kind: undefined }]);
+  assert.deepEqual(toasts.splice(0), [{ text: "Graded the draft: small edits", kind: undefined }]);
   assert.equal(words($("#inbox-count")), "2 waiting · 2 to sign off");
   // Grade… again opens it with that grade; Escape closes it, sending nothing.
   await fire(control("0c1d2e3f-1-grade"), "click");
@@ -366,6 +366,7 @@ const kept = (changed, n) => {
   await fire(control("0c1d2e3f-2-sign"), "click");
   assert.deepEqual(requests.splice(0), ['POST /api/inbox/runs/0c1d2e3f/proposals/2/sign-off {"digest":"d2b"}', "GET /api/inbox/runs"]);
   assert.equal(words($("#inbox-p-0c1d2e3f-2-error")), changed);
+  assert.equal(control("0c1d2e3f-2-retry"), null, "no Retry of a sign-off whose change changed");
   assert.equal(card("0c1d2e3f-2").querySelector("pre.inbox-proposal-text").textContent, "I'll review it tomorrow.");
   assert.equal(document.activeElement, control("0c1d2e3f-2-sign"));
   // Signed off as shown: the button says so while the change is made, once; then the card says
@@ -398,9 +399,25 @@ const kept = (changed, n) => {
   assert.equal($("#inbox-p-0c1d2e3f-5-edit"), null);
   const declined = actedAs(posting, 5, { ...issue.acted, status: "declined", ended: { at: 14, text: "Declined by you: nothing was made" } });
   control("0c1d2e3f-5-decline").focus();
-  answer = () => kept(declined, 5);
+  // One that fails, the agent being busy, says why and offers Retry, which sends the same
+  // answer again and says so meanwhile.
+  answer = (call) => (call.startsWith("POST") ? { status: 503, body: { error: "the agent is busy: try again in a minute" } } : listing(call));
   await fire(control("0c1d2e3f-5-decline"), "click");
+  assert.deepEqual(requests.splice(0), ["POST /api/inbox/runs/0c1d2e3f/proposals/5/decline", "GET /api/inbox/runs"]);
+  assert.equal(words($("#inbox-p-0c1d2e3f-5-error")), "the agent is busy: try again in a minute");
+  assert.equal(words(control("0c1d2e3f-5-retry")), "Retry");
+  assert.equal(control("0c1d2e3f-5-retry").getAttribute("aria-describedby"), "inbox-p-0c1d2e3f-5-error");
+  control("0c1d2e3f-5-retry").focus();
+  release = deferred();
+  const retried = fire(control("0c1d2e3f-5-retry"), "click");
+  await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/runs/0c1d2e3f/proposals/5/decline"]);
+  assert.equal(words(control("0c1d2e3f-5-retry")), "Retrying…");
+  assert.equal(control("0c1d2e3f-5-retry").disabled, true);
+  assert.equal(words($("#inbox-p-0c1d2e3f-5-error")), "");
+  release(kept(declined, 5));
+  await retried;
+  assert.equal(control("0c1d2e3f-5-retry"), null);
   assert.equal(chip(card("0c1d2e3f-5")), "Declined");
   assert.equal(words(card("0c1d2e3f-5").querySelector(".inbox-proposal-said")), "Declined by you: nothing was made.");
   assert.deepEqual(buttons(card("0c1d2e3f-5")), []);
@@ -438,23 +455,39 @@ const kept = (changed, n) => {
   assert.equal(document.activeElement, $("#inbox-f-5e6f7a8b-hours"));
   assert.deepEqual(extend().querySelectorAll("label").map(words), ["More hours", "More runs"]);
   assert.deepEqual(extend().querySelectorAll(".field .muted").map(words), [
-    "Never past at 1209601000, 14 days after it started.", "It has 10; never more than 100.",
+    "At most 335: never past at 1209601000, 14 days after it started.",
+    "At most 90: it has 10, and a follow runs 100 times at most.",
   ]);
+  assert.equal($("#inbox-f-5e6f7a8b-hours").getAttribute("max"), "335");
+  assert.equal($("#inbox-f-5e6f7a8b-runs").getAttribute("max"), "90");
   // Nothing to add: said inline, and nothing is sent.
   await fire(extend(), "submit");
   assert.deepEqual(requests, []);
   assert.equal(words($("#inbox-f-5e6f7a8b-extend-error")), "Give the hours or the runs to add.");
-  // Sent: a refusal shows in the form, in the agent's words, keeping what was typed.
+  // More than it can have: said as it is typed, on the field, and again on submit, sending
+  // nothing; a value within it clears that at once.
   await type($("#inbox-f-5e6f7a8b-hours"), "24");
+  assert.equal(words($("#inbox-f-5e6f7a8b-extend-error")), "", "typing, no value asked for yet");
   await type($("#inbox-f-5e6f7a8b-runs"), "95");
+  assert.equal(words($("#inbox-f-5e6f7a8b-extend-error")), "It can have 90 more runs at most.");
+  assert.equal($("#inbox-f-5e6f7a8b-runs").getAttribute("aria-invalid"), "true");
+  assert.equal($("#inbox-f-5e6f7a8b-hours").hasAttribute("aria-invalid"), false);
+  await fire(extend(), "submit");
+  assert.deepEqual(requests, []);
+  assert.equal(words($("#inbox-f-5e6f7a8b-extend-error")), "It can have 90 more runs at most.");
+  assert.equal(document.activeElement, $("#inbox-f-5e6f7a8b-runs"));
+  await type($("#inbox-f-5e6f7a8b-runs"), "9");
+  assert.equal(words($("#inbox-f-5e6f7a8b-extend-error")), "");
+  assert.equal($("#inbox-f-5e6f7a8b-runs").hasAttribute("aria-invalid"), false);
+  // Sent: a refusal shows in the form, in the agent's words, keeping what was typed.
   release = deferred();
   submitted = fire(extend(), "submit");
   await tick();
-  assert.deepEqual(requests.splice(0), ['POST /api/inbox/follows/5e6f7a8b/extend {"hours":24,"runs":95}']);
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/follows/5e6f7a8b/extend {"hours":24,"runs":9}']);
   assert.equal(words(extend().querySelector('button[type="submit"]')), "Extending…");
-  release({ status: 400, body: { error: "a follow runs at most 100 times: it can have 90 more runs at most", field: "runs" } });
+  release({ status: 400, body: { error: "a follow runs at most 100 times: it can have 5 more runs at most", field: "runs" } });
   await submitted;
-  assert.equal(words($("#inbox-f-5e6f7a8b-extend-error")), "a follow runs at most 100 times: it can have 90 more runs at most");
+  assert.equal(words($("#inbox-f-5e6f7a8b-extend-error")), "a follow runs at most 100 times: it can have 5 more runs at most");
   assert.equal($("#inbox-f-5e6f7a8b-hours").value, "24");
   assert.equal(document.activeElement, $("#inbox-f-5e6f7a8b-runs"));
   // Extended: the card shows its new runs and deadline.

@@ -61,7 +61,7 @@
 
 mod addressed;
 mod deciding;
-mod names;
+pub(crate) mod names;
 #[cfg(test)]
 mod readers;
 mod watcher;

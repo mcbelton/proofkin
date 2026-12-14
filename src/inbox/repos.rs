@@ -50,6 +50,42 @@ pub enum WorkItems {
     Github { repo: String },
 }
 
+/// Settings that aren't valid: why, in words that show what was typed as it was typed, and the
+/// field they are in, as the web UI's API names it (`work_items.area_paths`), so the page can
+/// mark and focus that field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalid {
+    pub field: &'static str,
+    pub why: String,
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+impl Invalid {
+    /// The settings' field an error names, if it is one of these.
+    pub fn field_of(error: &anyhow::Error) -> Option<&'static str> {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Self>())
+            .map(|invalid| invalid.field)
+    }
+}
+
+/// An [`Invalid`] error in `field`.
+fn invalid(field: &'static str, why: impl Into<String>) -> anyhow::Error {
+    Invalid {
+        field,
+        why: why.into(),
+    }
+    .into()
+}
+
 impl WorkItems {
     fn validate(&self) -> Result<()> {
         match self {
@@ -58,23 +94,37 @@ impl WorkItems {
                 project,
                 area_paths,
             } => {
-                crate::repo_account::check_azure_project(organization, project)?;
+                // The organization alone first, with a project name that is one, so the error
+                // names the field that is wrong.
+                crate::repo_account::check_azure_project(organization, "Project")
+                    .map_err(|e| invalid("work_items.organization", format!("{e:#}")))?;
+                crate::repo_account::check_azure_project(organization, project)
+                    .map_err(|e| invalid("work_items.project", format!("{e:#}")))?;
                 if area_paths.len() > MAX_AREA_PATHS {
-                    bail!("a repository has at most {MAX_AREA_PATHS} area paths");
+                    return Err(invalid(
+                        "work_items.area_paths",
+                        format!("a repository has at most {MAX_AREA_PATHS} area paths"),
+                    ));
                 }
                 for path in area_paths {
                     let root = path.split('\\').next().unwrap_or_default();
                     if !root.eq_ignore_ascii_case(project) || !name_ok(path) {
-                        bail!(
-                            "{path:?} isn't an area path of the project {project}: an area path \
-                             starts with its project's name, like {project}\\Team"
-                        );
+                        return Err(invalid(
+                            "work_items.area_paths",
+                            format!(
+                                "“{path}” isn't an area path of the project {project}: an area \
+                                 path starts with its project's name, like {project}\\Team"
+                            ),
+                        ));
                     }
                 }
             }
             Self::Github { repo } => {
                 if !crate::github::valid_repo_slug(repo) {
-                    bail!("{repo:?} isn't a GitHub repository (owner/repo)");
+                    return Err(invalid(
+                        "work_items.repo",
+                        format!("“{repo}” isn't a GitHub repository (owner/repo)"),
+                    ));
                 }
             }
         }
@@ -98,7 +148,10 @@ pub struct ChannelRef {
 impl ChannelRef {
     fn validate(&self) -> Result<()> {
         if self.channel.is_empty() && self.channel_id.is_none() {
-            bail!("a Teams channel needs its name or its ID");
+            return Err(invalid(
+                "channels",
+                "a Teams channel needs its name or its ID",
+            ));
         }
         let names = [&self.team, &self.channel]
             .into_iter()
@@ -106,7 +159,10 @@ impl ChannelRef {
             .chain(self.channel_id.as_ref());
         for name in names {
             if !name.is_empty() && !name_ok(name) {
-                bail!("{name:?} isn't a Teams team's or channel's name or ID");
+                return Err(invalid(
+                    "channels",
+                    format!("“{name}” isn't a Teams team's or channel's name or ID"),
+                ));
             }
         }
         Ok(())
@@ -282,27 +338,39 @@ impl RepoSettings {
         if self.description.chars().count() > MAX_DESCRIPTION_CHARS
             || self.description.chars().any(char::is_control)
         {
-            bail!(
-                "a repository's Inbox description is one line of at most \
-                 {MAX_DESCRIPTION_CHARS} characters"
-            );
+            return Err(invalid(
+                "description",
+                format!(
+                    "a repository's Inbox description is one line of at most \
+                     {MAX_DESCRIPTION_CHARS} characters"
+                ),
+            ));
         }
         if let Some(work_items) = &self.work_items {
             work_items.validate()?;
         }
         if self.channels.len() > MAX_CHANNELS {
-            bail!("a repository has at most {MAX_CHANNELS} Teams channels");
+            return Err(invalid(
+                "channels",
+                format!("a repository has at most {MAX_CHANNELS} Teams channels"),
+            ));
         }
         for channel in &self.channels {
             channel.validate()?;
         }
         if self.keywords.len() > MAX_KEYWORDS {
-            bail!("a repository has at most {MAX_KEYWORDS} keywords");
+            return Err(invalid(
+                "keywords",
+                format!("a repository has at most {MAX_KEYWORDS} keywords"),
+            ));
         }
         for keyword in &self.keywords {
             if keyword.chars().count() > MAX_KEYWORD_CHARS || keyword.chars().any(char::is_control)
             {
-                bail!("a keyword is one line of at most {MAX_KEYWORD_CHARS} characters");
+                return Err(invalid(
+                    "keywords",
+                    format!("a keyword is one line of at most {MAX_KEYWORD_CHARS} characters"),
+                ));
             }
         }
         Ok(())
@@ -577,6 +645,67 @@ mod tests {
         };
         repos.set(&connected, &widgets(), off).unwrap();
         assert!(repos.on(&connected).is_empty());
+    }
+
+    /// An area path outside its project is refused in words that show it as it was typed, with
+    /// one backslash and no quotes escaped, and the refusal names the area paths as its field,
+    /// not the organization or the project; a wrong organization, project or GitHub repository
+    /// names its own field.
+    #[test]
+    fn a_wrong_area_path_is_refused_as_typed_naming_the_area_paths_field() {
+        let mut repos = InboxRepos::default();
+        let connected = accounts(&[widgets()]);
+        let boards = |organization: &str, project: &str, path: &str| RepoChange {
+            work_items: Some(Some(WorkItems::AzureBoards {
+                organization: organization.into(),
+                project: project.into(),
+                area_paths: vec![path.into()],
+            })),
+            ..RepoChange::default()
+        };
+        let error = repos
+            .set(
+                &connected,
+                &widgets(),
+                boards("fabrikam-dev", "Gadgets", "Other\\Team \"A\""),
+            )
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "“Other\\Team \"A\"” isn't an area path of the project Gadgets: an area path starts \
+             with its project's name, like Gadgets\\Team"
+        );
+        assert_eq!(
+            format!("{error:#}").matches('\\').count(),
+            2,
+            "one backslash each, as typed"
+        );
+        assert_eq!(Invalid::field_of(&error), Some("work_items.area_paths"));
+
+        let mut field = |change: RepoChange| {
+            let error = repos.set(&connected, &widgets(), change).unwrap_err();
+            Invalid::field_of(&error)
+        };
+        assert_eq!(
+            field(boards("-bad", "Gadgets", "Gadgets")),
+            Some("work_items.organization")
+        );
+        assert_eq!(
+            field(boards("fabrikam-dev", "Bad/Project", "Bad/Project")),
+            Some("work_items.project")
+        );
+        let github = RepoChange {
+            work_items: Some(Some(WorkItems::Github {
+                repo: "not a repo".into(),
+            })),
+            ..RepoChange::default()
+        };
+        assert_eq!(field(github), Some("work_items.repo"));
+        let unconnected = repos
+            .set(&connected, &gadgets(), RepoChange::default())
+            .unwrap_err();
+        assert_eq!(Invalid::field_of(&unconnected), None);
+        assert!(repos.repos.is_empty());
     }
 
     /// A repository's Teams channel named without its IDs takes them from the channel the

@@ -1463,6 +1463,9 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-grade legend { overflow-wrap: anywhere; }
 .inbox-grade-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .inbox-ignored { margin-top: 10px; }
+.inbox-how { margin: 0 0 8px; }
+.inbox-how > summary { min-height: 24px; cursor: pointer; font-size: 13px; }
+.inbox-how > p { margin: 4px 0 0; }
 .inbox-ignored > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
 .inbox-ignored > .task-list { margin-top: 8px; }
 .inbox-tallies { margin-top: 12px; }
@@ -1484,6 +1487,27 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .pair-row.inbox-channel { align-items: end; }
 .inbox-channel .field { min-width: 0; }
 .inbox-channel .btn { align-self: end; }
+/* A channel's row: its fields and buttons, then what adding it to the stand-in did (#2564). */
+.inbox-channel-item { display: flex; flex-direction: column; gap: 4px; }
+.inbox-channel-said { margin: 0; overflow-wrap: anywhere; }
+.inbox-channel-said:empty { display: none; }
+/* Inbox settings (#2564): its title and intro stay at the top, and its error and buttons at the
+   bottom, on any window height; only the fields between them scroll, as New from an idea's. */
+#inbox-repo-dialog { overflow: hidden; }
+#inbox-repo-dialog[open] { display: flex; flex-direction: column; }
+#inbox-repo-form { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
+.inbox-repo-head {
+  flex: none; display: flex; flex-direction: column; gap: 6px;
+  padding: 20px 20px 12px; border-bottom: 1px solid var(--border);
+}
+.inbox-repo-head h2, .inbox-repo-head p { margin: 0; }
+.inbox-repo-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px 20px;
+  display: flex; flex-direction: column; gap: 12px;
+  scroll-padding-top: 16px; scroll-padding-bottom: 48px;
+}
+#inbox-repo-form > .inbox-repo-foot { flex: none; position: static; padding: 10px 20px 16px; }
+#inbox-repo-error { flex: 1 1 16rem; }
 /* What the handlers did with a request (#2188), under its own buttons: its follows, then the
    runs, each proposal a card as Chat's actions are, its left edge in the colour of where it
    stands; a practice draft's grade, a change's edit and a follow's extension open under it. */
@@ -1519,6 +1543,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-request .inbox-run-notes { margin-top: 0; font-size: 12.5px; }
 .inbox-run-notes ul { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .inbox-answer-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.inbox-retry { margin: 0 0 8px; }
 .inbox-request .inbox-handled .btn.small { margin-top: 0; align-self: center; }
 .inbox-sign-off { margin-inline-start: auto; }
 .inbox-answer-form { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
@@ -1528,7 +1553,12 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-answer-form textarea.mono { font-family: var(--mono); font-size: 12.5px; }
 /* Settings › Inbox › Inbox actions: each handler a card, its kind and whether it is on, what it
    covers and does, then its buttons; the notice of the last change only while there is one. */
-#inbox-actions-about { margin: 0 0 8px; }
+#inbox-actions-about { margin: 0 0 4px; }
+/* How the handlers work folds under the card's one-line intro (#2564), closed at first. */
+.inbox-actions-how { margin: 0 0 8px; font-size: 13px; }
+.inbox-actions-how summary { width: fit-content; cursor: pointer; color: var(--muted); }
+.inbox-actions-how p { margin: 4px 0 0; }
+.inbox-actions-how a { color: var(--accent); }
 .inbox-actions-notice:empty, #inbox-actions-error:empty { display: none; }
 .inbox-handlers { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .inbox-handler { gap: 6px; padding: 12px 14px; }
@@ -1548,14 +1578,46 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-assigned-follows-h { font-size: 12.5px; font-weight: 600; }
 .inbox-assigned .btn.small { margin-top: 0; }
 #inbox-assigned-error:empty { display: none; }
-/* The handler dialog: its sections, an action's policies under its box once it is ticked, each
-   repository's own policy a row with Remove level with the fields. */
+/* No handler made from it yet, then Add the assigned-work handler…; and each member no peer or
+   squad matches, a warning under its settings (#2564). */
+.inbox-assigned-none { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.inbox-assigned-none[hidden] { display: none; }
+.inbox-assigned-none > p { flex: 1 1 16rem; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.inbox-assigned-none > .btn { flex: none; }
+.inbox-assigned-warnings { display: flex; flex-direction: column; gap: 4px; }
+.inbox-assigned-warnings:empty { display: none; }
+.inbox-assigned-warnings p { margin: 0; overflow-wrap: anywhere; }
+.inbox-channel-standin { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.inbox-channel-standin > .btn { flex: none; }
+.inbox-channel-standin > p { flex: 1 1 12rem; min-width: 0; }
+/* The handler dialog: its title, intro and How a handler works stay at the top, and its error and
+   buttons at the bottom, on any window height (#2564); only its sections between them scroll.
+   Its sections, an action's policies under its box once it is ticked, each repository's own
+   policy a row with Remove level with the fields. */
+#inbox-handler-dialog { overflow: hidden; }
+#inbox-handler-dialog[open] { display: flex; flex-direction: column; }
+#inbox-handler-form { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
+.inbox-handler-dialog-head {
+  flex: none; display: flex; flex-direction: column; gap: 6px;
+  padding: 20px 20px 12px; border-bottom: 1px solid var(--border);
+}
+.inbox-handler-dialog-head h2, .inbox-handler-dialog-head p { margin: 0; }
+.inbox-handler-how summary { width: fit-content; cursor: pointer; font-size: 13px; color: var(--muted); }
+.inbox-handler-how[open] summary { margin-bottom: 4px; }
+.inbox-handler-dialog-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 12px; padding: 16px 20px;
+  /* A field focused near the body's end, such as one the agent refused, scrolls clear of the
+     footer's edge, its error under it in view too. */
+  scroll-padding-top: 16px; scroll-padding-bottom: 48px;
+}
+#inbox-handler-form > .inbox-handler-dialog-foot { flex: none; position: static; margin: 0; padding: 10px 20px 16px; border-top: 1px solid var(--border); }
 #inbox-handler-dialog fieldset { min-width: 0; }
 .inbox-handler-form .check { font-weight: 400; }
 .inbox-handler-skill-find { margin-bottom: 8px; }
 #inbox-handler-skill-search { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
-.inbox-handler-skill-status { margin: 0 0 6px; }
-.inbox-handler-skill-status:empty { display: none; }
+.inbox-handler-skill-status, .inbox-handler-skill-none { margin: 0 0 6px; }
+.inbox-handler-skill-status:empty, .inbox-handler-skill-none[hidden] { display: none; }
 #inbox-handler-skill-all { margin-bottom: 6px; }
 .inbox-handler-actions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .inbox-handler-action { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }

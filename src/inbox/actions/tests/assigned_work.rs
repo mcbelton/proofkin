@@ -225,7 +225,7 @@ fn the_assigned_work_handler_is_built_in_and_triage_names_its_kind() {
         ..handler.clone()
     };
     let (field, why) = mail.check_fields(&alice.profile, &builtins).unwrap_err();
-    assert_eq!(field, "follow");
+    assert_eq!(field, "follow.until");
     assert!(
         format!("{why:#}").ends_with("it follows no mail"),
         "{why:#}"
@@ -1664,4 +1664,66 @@ async fn instructions_in_an_assigned_issue_change_nothing_its_plan_or_reply_does
         "body": { "body": format!("{LABEL}: {}", replied(WIDGETS)) },
     });
     assert_eq!(acts.gh_writes(), [reply]);
+}
+
+/// The settings' members that no peer on the owner's allowlist and no squad of theirs matches
+/// (#2564), each with its repository and a warning, in the settings' order: a peer's name matches
+/// exactly, a squad as `#squad`, and `#any` is built in; the rest are warned of, as the card shows
+/// them, while they stay saved.
+#[test]
+fn members_no_allowed_peer_or_squad_matches_are_warned_of_and_the_rest_are_not() {
+    let mut trust = crate::trust::TrustStore::default();
+    let id = iroh::SecretKey::generate().public();
+    let peer = json!({ "name": "devbox1", "id": id });
+    trust.peers.push(serde_json::from_value(peer).unwrap());
+    let mut squads = crate::plan::SquadStore::default();
+    squads.set("builders", vec!["devbox1".into()]).unwrap();
+    let settings = Settings {
+        members: BTreeMap::from([
+            (
+                "github.com/acme/app".to_owned(),
+                vec![
+                    "devbox1".into(),
+                    "#builders".into(),
+                    "#any".into(),
+                    "DevBox1".into(),
+                    "#nosuch".into(),
+                ],
+            ),
+            ("github.com/acme/web".to_owned(), vec!["laptop".into()]),
+        ]),
+        ..Settings::default()
+    };
+    let unknown = assigned_work::unknown_members(&settings, &trust, &squads);
+    let named: Vec<(&str, &str)> = unknown
+        .iter()
+        .map(|m| (m.repo.as_str(), m.member.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("github.com/acme/app", "DevBox1"),
+            ("github.com/acme/app", "#nosuch"),
+            ("github.com/acme/web", "laptop"),
+        ]
+    );
+    assert_eq!(
+        unknown[0].warning,
+        "DevBox1, a member of github.com/acme/app, matches no peer on your allowlist: plans for \
+         its work run there only once you allow a peer by that name, or fix the name"
+    );
+    assert_eq!(
+        unknown[1].warning,
+        "#nosuch, a member of github.com/acme/app, matches no squad of yours: plans for its work \
+         run there only once you make the squad nosuch (Settings › Peers and allowlist › Squads), \
+         or fix the name"
+    );
+    // Allowed and made, they are warned of no more.
+    let id = iroh::SecretKey::generate().public();
+    let peer = json!({ "name": "laptop", "id": id });
+    trust.peers.push(serde_json::from_value(peer).unwrap());
+    squads.set("nosuch", vec!["laptop".into()]).unwrap();
+    let unknown = assigned_work::unknown_members(&settings, &trust, &squads);
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    assert_eq!(unknown[0].member, "DevBox1");
 }

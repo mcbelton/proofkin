@@ -176,6 +176,7 @@ fn mail(message: &Value, domain: Option<&str>, owner: Option<&str>, at: i64) -> 
             name: text_of(from, "name").to_owned(),
         },
         place: PLACE.to_owned(),
+        place_name: None,
         link,
         subject: text_of(message, "subject").to_owned(),
         text,

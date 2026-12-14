@@ -40,5 +40,9 @@ export default defineConfig({
     // tests add places and topics the screens' tests would count.
     { name: "standin-setup-light", testMatch: /standin-setup\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "standin-setup-dark", testMatch: /standin-setup\.spec\.mjs/, use: { colorScheme: "dark" } },
+    // A repository's Inbox settings and Settings › Inbox's Assigned work (#2564): on agents of
+    // their own, as its tests save assigned-work members the screens' tests would show.
+    { name: "inbox-settings-light", testMatch: /inbox-settings\.spec\.mjs/, use: { colorScheme: "light" } },
+    { name: "inbox-settings-dark", testMatch: /inbox-settings\.spec\.mjs/, use: { colorScheme: "dark" } },
   ],
 });

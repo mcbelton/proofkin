@@ -477,6 +477,17 @@ async fn teams_mentions_one_on_one_chats_and_listed_places_from_the_organization
         .filter(|request| request.items[0].place == CHANNEL)
         .count();
     assert_eq!(in_channel, 2);
+    // Each place has its name, as the stand-in names it, never only its ID (#2564).
+    let named = |place: &str| {
+        let mut items = requests.iter().flat_map(|request| &request.items);
+        let item = items.find(|item| item.place == place).unwrap();
+        item.place_name.clone().unwrap_or_default()
+    };
+    assert_eq!(named(ONE), "your chat with Ada Lovelace");
+    assert_eq!(named(GROUP), "the group chat \"Release chat\"");
+    assert_eq!(named(LISTED), "the group chat \"Design review\"");
+    let general = "the channel \"General\" in the team \"Widgets\"";
+    assert_eq!(named(CHANNEL), general);
     assert!(requests.iter().all(|r| r.items[0].source == Source::Teams));
     let batches = alice.work_iq.batches();
     assert_eq!(batches[1], [teams::CHATS]);

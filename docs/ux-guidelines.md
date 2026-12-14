@@ -100,7 +100,9 @@ not from a standard; where a number is WCAG's, it says so.
 - Large editing (plans) gets a dedicated full-size editor dialog with the tools for
   the job beside it, instead of a cramped text box.
 - Dialogs are at most `100vw - 32px` wide and `100vh - 64px` tall; their body
-  scrolls (`overscroll-behavior: contain`), their actions stay visible.
+  scrolls (`overscroll-behavior: contain`), their title and actions stay visible, pinned
+  above and below it, even in a dialog with many fields (a handler's form, a repository's
+  Inbox settings at 1366×768 and 390×844).
 - Long values (host names, paths, ids) wrap anywhere (`overflow-wrap: anywhere`) so
   they never widen a pane. Buttons never break inside a word: `.btn` sets
   `overflow-wrap: normal`, so a label wraps between words at most. In a row that pairs
@@ -638,6 +640,23 @@ risk is a queue that hides what matters or looks emptier than it is.
 - Labels above fields; hints below in `.muted.small`; examples in placeholders end
   with `…` ("e.g. nightly-learn…").
 - Validate on submit, show errors inline, and focus the first field in error.
+- Check a form on the client first, before any request: required fields and ranges, in the
+  dialog's own words (a form with `novalidate` still checks what its inputs' `min`, `max` and
+  `required` say), and a number with a range gets `min` and `max` so a value out of range is
+  caught as it is typed, not after a round trip. An error the server still answers is mapped
+  to its own field, never to the first or the nearest one: that field gets `aria-invalid`
+  and focus, and its error (`.form-error`, `role="alert"`) is its `aria-describedby`; an
+  error about a part with no field of its own, such as a list of choices, marks each of its
+  choices. Write each error as a sentence that uses the UI's labels, with a capital and a
+  final period ("Give Follows' looks a day as a whole number from 1 to 5000."), not the
+  server's field names, the CLI's words or an escaped string; show a value as typed. What
+  was typed stays.
+- A screen's help is one line. The rest goes in a disclosure, closed by default, titled for
+  what it explains ("How the Inbox works"), never a paragraph above the content that
+  the screen is for.
+- A control that fails says so next to itself and offers **Retry** beside the error, which
+  tries the same thing again with what it had (a sign-off that failed keeps its change as it
+  was).
 - Use the right control: `type="time"` for times, toggles for days, `select` for
   closed sets, `type="password"` with `autocomplete="off"` for secrets,
   `spellcheck="false"` for identifiers and commands.
@@ -869,7 +888,12 @@ The care it asks, when a screen moves onto it:
 The Stand-in dialog is on it, every tab ([docs/stand-in.md](stand-in.md#the-stand-in-dialog)),
 and so is the Lead pane's **About**. So is **New from an idea**
 ([docs/from-an-idea.md](from-an-idea.md)), whose title, intro and step stay at the top and whose
-buttons stay at the bottom while only its section cards scroll. Not yet on it: Settings'
+buttons stay at the bottom while only its section cards scroll. A repository's **Inbox
+settings** ([docs/inbox.md](inbox.md#a-repositorys-inbox-settings)) pins its title and its
+footer the same way, so **Save changes** stays in view at 1366 × 768 and on a phone while only
+its fields scroll. The Inbox's handler dialog ([docs/inbox.md](inbox.md#handlers)) keeps its
+title, one-line intro and buttons in view the same way, and says what is wrong under each field.
+Not yet on it: Settings'
 sections, Plugins & tools, Digital workers and the peers' Machine limits dialog. A follow-up
 moves them onto it.
 
@@ -895,8 +919,10 @@ moves them onto it.
 - Every control is reachable and usable by keyboard, in a logical order; focus is
   visible (`:focus-visible` outline) and moves into a dialog when it opens and
   back to its opener when it closes. When the opener is gone (it removed its own
-  row, or cleared the last item), focus goes to its panel's main action or heading,
-  never back to the page.
+  row, or cleared the last item), focus goes to the next item of its list (the Inbox's
+  next request after **Ignore**), else to the list's fold or its panel's main action or
+  heading, never back to the page (WCAG 2.4.3). A field's error is cleared once the field
+  is answered.
 - Targets are at least 24 × 24 px (WCAG 2.5.8), including checkbox chips. On a phone, aim for
   44 px (our judgement, from Apple's guidance, not WCAG's number) for what is pressed often.
 - A sticky head or footer never hides a control Tab moves to (WCAG 2.4.11): the box that

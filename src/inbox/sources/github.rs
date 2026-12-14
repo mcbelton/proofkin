@@ -401,6 +401,7 @@ fn notification(thread: &Value, login: &Login<'_>, updated: u64) -> Option<Arriv
             name: "GitHub".to_owned(),
         },
         place: named,
+        place_name: None,
         link: Some(link),
         subject: title.to_owned(),
         text: format!("On GitHub, {what} on the {kind} {title:?}"),

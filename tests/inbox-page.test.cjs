@@ -738,6 +738,8 @@ async function openSettings(section) {
     assert.equal($("#inbox-handler-kind").readOnly, false, "a kind of your own is typed");
     await type($("#inbox-handler-kind"), "release-question");
     await type($("#inbox-handler-about"), "Someone asks when a release ships");
+    // A kind of your own takes at least one action, ticked before it is sent (#2564).
+    await click($("#inbox-handler-action-reply-take"));
     // Follow shows its fields only while ticked; Until's own condition shows its line.
     await click($("#inbox-handler-follow"));
     assert.equal($("#inbox-handler-follow").checked, false);
@@ -764,6 +766,7 @@ async function openSettings(section) {
   assert.equal("builtin" in sent[0].body, false, "a kind of your own, not the built-in");
   assert.deepEqual(sent[0].body.follow, { until: { custom: "Ada says it shipped" }, every_mins: 30, for_hours: 168, max_runs: 10 });
   assert.deepEqual(sent[0].body.skills, ["release-notes"]);
+  assert.deepEqual(sent[0].body.actions, { reply: "practice" });
   assert.equal(dialog.open, false, "the dialog closes once saved");
 
   // A handler's Change…: Save sends the change.

@@ -81,6 +81,40 @@ pub const HUMAN_REVIEWER: &str = "Your organization may require a human reviewer
 /// A field of a handler that is wrong, and why.
 pub type Refused = (&'static str, anyhow::Error);
 
+/// An error about one field of a handler, such as one of a built-in's own settings
+/// (`settings.max_lines`), for checks that answer an [`anyhow::Error`]: it reads as the error
+/// it wraps, and [`Handler::check_fields`] refuses under its field.
+#[derive(Debug)]
+pub struct FieldError {
+    /// The field, as the API names it.
+    pub field: &'static str,
+    error: anyhow::Error,
+}
+
+impl FieldError {
+    /// `error`, about the field `field`.
+    pub fn wrap(field: &'static str, error: anyhow::Error) -> anyhow::Error {
+        anyhow::Error::new(Self { field, error })
+    }
+
+    /// The field `error` is about, if it says.
+    pub fn field_of(error: &anyhow::Error) -> Option<&'static str> {
+        error.downcast_ref::<Self>().map(|e| e.field)
+    }
+}
+
+impl std::fmt::Display for FieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for FieldError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
 /// An action a handler may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -453,30 +487,48 @@ impl Follow {
         }
     }
 
-    fn check(&self) -> Result<()> {
+    /// Fails, naming the field that is wrong (`follow.until`, `follow.every_mins`,
+    /// `follow.for_hours` or `follow.max_runs`) and why, unless the follow is within its
+    /// bounds.
+    fn check(&self) -> std::result::Result<(), Refused> {
         if let Until::Custom(condition) = &self.until {
-            ensure!(
-                !condition.trim().is_empty(),
-                "say when the follow is done, in a line"
-            );
-            one_line(condition, MAX_UNTIL_CHARS, "a follow's own condition")?;
+            if condition.trim().is_empty() {
+                return Err((
+                    "follow.until",
+                    anyhow!("say when the follow is done, in a line"),
+                ));
+            }
+            one_line(condition, MAX_UNTIL_CHARS, "a follow's own condition")
+                .map_err(|e| ("follow.until", e))?;
         }
-        ensure!(
-            (MIN_EVERY_MINS..=MAX_EVERY_MINS).contains(&self.every_mins),
-            "a follow looks every {MIN_EVERY_MINS} to {MAX_EVERY_MINS} minutes, not {}",
-            self.every_mins
-        );
-        ensure!(
-            (1..=MAX_FOR_HOURS).contains(&self.for_hours),
-            "a follow lasts 1 hour to {} days, not {} hours",
-            MAX_FOR_HOURS / 24,
-            self.for_hours
-        );
-        ensure!(
-            (1..=MAX_FOLLOW_RUNS).contains(&self.max_runs),
-            "a follow runs 1 to {MAX_FOLLOW_RUNS} times, not {}",
-            self.max_runs
-        );
+        if !(MIN_EVERY_MINS..=MAX_EVERY_MINS).contains(&self.every_mins) {
+            return Err((
+                "follow.every_mins",
+                anyhow!(
+                    "a follow looks every {MIN_EVERY_MINS} to {MAX_EVERY_MINS} minutes, not {}",
+                    self.every_mins
+                ),
+            ));
+        }
+        if !(1..=MAX_FOR_HOURS).contains(&self.for_hours) {
+            return Err((
+                "follow.for_hours",
+                anyhow!(
+                    "a follow lasts 1 hour to {} days, not {} hours",
+                    MAX_FOR_HOURS / 24,
+                    self.for_hours
+                ),
+            ));
+        }
+        if !(1..=MAX_FOLLOW_RUNS).contains(&self.max_runs) {
+            return Err((
+                "follow.max_runs",
+                anyhow!(
+                    "a follow runs 1 to {MAX_FOLLOW_RUNS} times, not {}",
+                    self.max_runs
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -521,22 +573,37 @@ impl Default for Budget {
 }
 
 impl Budget {
-    fn check(&self) -> Result<()> {
-        ensure!(
-            (1..=MAX_MODEL_CALLS_PER_DAY).contains(&self.model_calls_per_day),
-            "a handler makes 1 to {MAX_MODEL_CALLS_PER_DAY} model calls a day, not {}",
-            self.model_calls_per_day
-        );
-        ensure!(
-            self.workiq_calls_per_day <= MAX_WORKIQ_CALLS_PER_DAY,
-            "a handler makes at most {MAX_WORKIQ_CALLS_PER_DAY} Work IQ calls a day, not {}",
-            self.workiq_calls_per_day
-        );
-        ensure!(
-            (1..=MAX_LOOKS_PER_DAY).contains(&self.looks_per_day),
-            "a handler's follows make 1 to {MAX_LOOKS_PER_DAY} looks a day, not {}",
-            self.looks_per_day
-        );
+    /// Fails, naming the number that is wrong (`budget.model_calls_per_day`,
+    /// `budget.workiq_calls_per_day` or `budget.looks_per_day`) and why, unless each is within
+    /// its bounds.
+    fn check(&self) -> std::result::Result<(), Refused> {
+        if !(1..=MAX_MODEL_CALLS_PER_DAY).contains(&self.model_calls_per_day) {
+            return Err((
+                "budget.model_calls_per_day",
+                anyhow!(
+                    "a handler makes 1 to {MAX_MODEL_CALLS_PER_DAY} model calls a day, not {}",
+                    self.model_calls_per_day
+                ),
+            ));
+        }
+        if self.workiq_calls_per_day > MAX_WORKIQ_CALLS_PER_DAY {
+            return Err((
+                "budget.workiq_calls_per_day",
+                anyhow!(
+                    "a handler makes at most {MAX_WORKIQ_CALLS_PER_DAY} Work IQ calls a day, not {}",
+                    self.workiq_calls_per_day
+                ),
+            ));
+        }
+        if !(1..=MAX_LOOKS_PER_DAY).contains(&self.looks_per_day) {
+            return Err((
+                "budget.looks_per_day",
+                anyhow!(
+                    "a handler's follows make 1 to {MAX_LOOKS_PER_DAY} looks a day, not {}",
+                    self.looks_per_day
+                ),
+            ));
+        }
         Ok(())
     }
 }
@@ -733,7 +800,9 @@ impl Handler {
     }
 
     /// Fails, saying which field is wrong (`kind`, `about`, `builtin`, `instructions`,
-    /// `skills`, `mcp`, `actions`, `follow`, `budget` or `settings`) and why, unless the handler
+    /// `skills`, `mcp`, `actions`, `follow.*`, `budget.*` or `settings`, each of a follow's and
+    /// a budget's numbers by its own name, and a built-in's own setting too when it says which,
+    /// such as `settings.max_lines`) and why, unless the handler
     /// can work with `profile` and the built-in handlers `builtins`: its kind is a name a
     /// profile could have, not one triage keeps for itself (see [`RESERVED_KINDS`]); a custom
     /// kind says what it covers in a line, and a built-in handler's kind is its built-in's; its
@@ -760,13 +829,16 @@ impl Handler {
         crate::standin::check_mcp(profile, &self.mcp, "handler").map_err(|e| ("mcp", e))?;
         self.check_actions().map_err(|e| ("actions", e))?;
         if let Some(follow) = &self.follow {
-            follow.check().map_err(|e| ("follow", e))?;
+            follow.check()?;
             if let Some(builtin) = self.builtin_in(builtins) {
-                builtin.check_follow(follow).map_err(|e| ("follow", e))?;
+                builtin
+                    .check_follow(follow)
+                    .map_err(|e| ("follow.until", e))?;
             }
         }
-        self.budget.check().map_err(|e| ("budget", e))?;
-        self.check_settings(builtins).map_err(|e| ("settings", e))
+        self.budget.check()?;
+        self.check_settings(builtins)
+            .map_err(|e| (FieldError::field_of(&e).unwrap_or("settings"), e))
     }
 
     /// Fails unless its settings are its built-in's, and valid: a kind of the owner's own has

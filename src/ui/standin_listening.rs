@@ -774,6 +774,51 @@ fn client_of(profile: &Profile) -> Result<Client, ApiError> {
     channels::connect(profile).map_err(|e| bad_request(format!("{e:#}")))
 }
 
+/// Watches the Teams channel `channel` of the team `team` (each a name, as Teams shows it, or
+/// an ID), as `proofkin standin channel add` does (see [`channels::add`]), with the topics it
+/// has or else the stand-in's default: looked up through Work IQ on the stand-in's own budget.
+/// Answers the channel as saved (`channel`: `team`, `team_id`, `channel` and `channel_id`),
+/// whether it replaced one the stand-in watched (`replaced`), the channel in words (`shown`)
+/// and `take_messages_only`, as [`channels`] answers it. Refuses, saying why, when Work IQ
+/// isn't signed in or the channel can't be found, changing nothing.
+pub(super) async fn add_channel(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("channel", &body)?;
+    only("channel", body, &["team", "channel"])?;
+    let given = |field: &str| match body.get(field) {
+        Some(value) => text(field, value),
+        None => Ok(String::new()),
+    };
+    let (team, channel) = (given("team")?, given("channel")?);
+    for (field, value) in [("team", &team), ("channel", &channel)] {
+        if value.trim().is_empty() {
+            return Err(refused(
+                field,
+                format!("give the {field}'s name, as Teams shows it, or its ID"),
+            ));
+        }
+    }
+    let profile = s.profile_now();
+    let client = client_of(&profile)?;
+    let added = channels::add(&profile, &client, &team, &channel, None)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let saved = &added.channel;
+    Ok(Json(json!({
+        "channel": {
+            "team": saved.team,
+            "team_id": saved.team_id,
+            "channel": saved.channel,
+            "channel_id": saved.channel_id,
+        },
+        "replaced": added.replaced,
+        "shown": added.shown,
+        "take_messages_only": added.take_messages_only,
+    })))
+}
+
 /// The owner's group and meeting chats the search (`?search=`) keeps, through Work IQ on the
 /// stand-in's own budget: each one's `id`, `name` and `kind`, and whether pages were left
 /// unread (`more`). Refuses, saying why, when Work IQ isn't signed in or can't list them.

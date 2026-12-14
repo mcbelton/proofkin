@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-HANDLER-FIELD-ERRORS",
+      "area": "inbox",
+      "claim": "A handler's follow, budget and built-in settings are refused naming the field of their own that is wrong (#2564): follow.until, follow.every_mins, follow.for_hours and follow.max_runs; budget.model_calls_per_day, budget.workiq_calls_per_day and budget.looks_per_day; settings.max_lines, settings.max_files, settings.max_reviews_per_day and settings.squad, each with the agent's words as before. A follow, budget or settings that isn't an object is still named as a whole. The web UI's API answers these names in its 400's field, and proofkin inbox action names the command line's option for the whole.",
+      "tests": [
+        "lib::inbox::actions::a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_restarts",
+        "lib::inbox::actions::reviewing::a_pull_request_too_big_to_review_is_refused_with_a_polite_reply_and_waits_for_the_owner",
+        "lib::inbox::actions::assigned_work::the_assigned_work_handler_is_built_in_and_triage_names_its_kind",
+        "inbox::the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_across_restarts",
+        "inbox::the_pr_review_handlers_settings_and_follows_are_changed_through_the_api"
+      ]
+    },
+    {
+      "id": "INBOX-HANDLER-DIALOG-CHECKS",
+      "area": "inbox",
+      "claim": "The handler dialog checks before sending what it can (#2564): what a kind of the owner's own covers, an action ticked unless a built-in gives its own, and each number a whole one within its input's bounds, said under that input, which gets the focus, with nothing sent. The agent's refusal of a follow's, a budget's or a built-in setting's own field shows under that input as a sentence, action names as their boxes say them, keeping what was typed; the rest under their section, an error of the actions marking each action's box until one is ticked. Start from a built-in fills What it covers unless the owner typed their own, and sends it empty while it is the built-in's. A handler with no skills says so in a muted hint, not in the skill search's status.",
+      "tests": [
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows",
+        "ui::the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order",
+        "ui::inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs"
+      ]
+    }
+  ]
+}

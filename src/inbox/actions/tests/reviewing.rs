@@ -489,7 +489,8 @@ async fn triage_recognizes_a_review_or_approval_request_by_its_pull_request_link
 /// and is handed over to Alice: it waits for her, and a new message on it runs no handler until
 /// she has it triaged again. The size limit is the handler's own setting, 1,500 lines and 60
 /// files unless she says otherwise, which `proofkin inbox action list` shows; a setting out of
-/// bounds is refused, naming it, as are settings on a handler of her own kind.
+/// bounds is refused, naming it by its own name (`settings.max_lines`, `settings.squad`), the
+/// reason a squad's name isn't one kept, as are settings on a handler of her own kind.
 #[tokio::test]
 async fn a_pull_request_too_big_to_review_is_refused_with_a_polite_reply_and_waits_for_the_owner() {
     let alice = reviewing(json!({}));
@@ -516,7 +517,35 @@ async fn a_pull_request_too_big_to_review_is_refused_with_a_polite_reply_and_wai
     )
     .unwrap_err();
     let bounds = "the handler reviews pull requests of 1 to 20,000 lines at most, not 0";
-    assert_eq!((field, format!("{e:#}")), ("settings", bounds.to_owned()));
+    assert_eq!(
+        (field, format!("{e:#}")),
+        ("settings.max_lines", bounds.to_owned())
+    );
+    let (field, e) = handlers::set(
+        &alice.profile,
+        "pr-review",
+        setting(json!({ "max_reviews_per_day": 21 })),
+        &builtins,
+    )
+    .unwrap_err();
+    let reviews = "the handler reviews a pull request 1 to 20 times a day, not 21";
+    assert_eq!(
+        (field, format!("{e:#}")),
+        ("settings.max_reviews_per_day", reviews.to_owned())
+    );
+    let (field, e) = handlers::set(
+        &alice.profile,
+        "pr-review",
+        setting(json!({ "squad": "not a squad" })),
+        &builtins,
+    )
+    .unwrap_err();
+    assert_eq!(field, "settings.squad");
+    let said = format!("{e:#}");
+    assert!(
+        said.starts_with("squad: \"not a squad\" isn't a squad's name: "),
+        "the reason the name isn't one is kept: {said}"
+    );
     let (field, e) = handlers::set(
         &alice.profile,
         "pr-review",

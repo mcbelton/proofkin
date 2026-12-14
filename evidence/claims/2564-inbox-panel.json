@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PLACE-NAMES",
+      "area": "inbox",
+      "claim": "A request's places show by name, never by a Teams ID (#2564): a one-on-one chat as your chat with its other member, a group chat or meeting by its topic, a channel by its name and team, and a Teams chat with no name by what kind of chat it is. The Teams source saves each item's place name as the stand-in names it, and the panel, the CLI and the daily digest show it.",
+      "tests": [
+        "lib::inbox::requests::a_place_shows_its_name_or_what_kind_of_teams_chat_it_is_never_its_id",
+        "lib::inbox::sources::teams_mentions_one_on_one_chats_and_listed_places_from_the_organization_become_items",
+        "lib::inbox::digest::the_daily_digest_goes_once_each_morning_in_full_by_mail_and_only_counts_to_teams",
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    },
+    {
+      "id": "INBOX-GRADE-THE-RIGHT-KIND",
+      "area": "inbox",
+      "claim": "Grading a triage's kind as wrong can name the right kind (#2564): one the owner's handlers handle, or act, fyi or none. The grade route takes it as right_kind, refuses with 400 naming right_kind a kind outside those, one given with a kind graded right, or one that isn't text, and saves it with the grade. The next triage of that request reads it in the prompt as the owner's correction, until a later triage's kind is graded wrong without it, and the panel's Grade… form offers it only while the kind is graded wrong.",
+      "tests": [
+        "lib::inbox::triage::a_kind_the_owner_names_as_right_reaches_the_next_triage_of_the_request",
+        "lib::inbox::triage::an_answer_not_in_the_shape_or_naming_what_isnt_in_the_catalogs_is_none",
+        "inbox::the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox",
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    },
+    {
+      "id": "INBOX-WHY-NOT-TRIAGED",
+      "area": "inbox",
+      "claim": "The panel says why requests aren't triaged (#2564). Each look of triage saves whether it failed, when and why; a good look clears it. The requests listing answers untriaged, a line saying why the next look can't triage (the Inbox is off, or the model triage runs on isn't signed in), and triage_error, the last look's failure with its time; the panel shows both, and hides them once they clear.",
+      "tests": [
+        "lib::inbox::triage::status::a_request_not_triaged_says_why_when_triage_cant_run",
+        "lib::inbox::triage::status::a_failed_look_is_saved_and_a_good_one_clears_it",
+        "inbox::the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox",
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    },
+    {
+      "id": "INBOX-PANEL-UX-PASS",
+      "area": "inbox",
+      "claim": "The Inbox panel's UX pass (#2564): its intro is one line with How the Inbox works folded under it; after Ignore, focus goes on to the next request; Extend… says the most hours and runs a follow can have, sets them as each field's max, and says a number past it as it is typed, marking that field, and again on submit, sending nothing; the grade toast reads 'Graded the draft: small edits'; an answer to a proposal that fails (not a 409 refusal) offers Retry, which says 'Retrying…' while it sends the same answer again and goes once it succeeds, a sign-off retried only while the change is still the one shown; and the address #inbox brings the panel into view at any width, opening the Tasks tab on a phone, expanding the pane and panel, and focusing its heading, once the panel shows if it was still loading.",
+      "tests": [
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade",
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo"
+      ]
+    }
+  ]
+}
