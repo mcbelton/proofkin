@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-UNCHANGED-NAMES-2443",
+      "area": "security",
+      "claim": "A file in a repository's .proofkin/ that a plan step says not to change isn't one the step names as a file it changes, so its task may not change it: \"Fix tests/net.rs. Don't change .proofkin/plan-conventions.md.\" counts only tests/net.rs. No negated clause counts: never touch, leave ... as it is, keep ... unchanged, avoid changing, nor a file named before a comma to make no changes (issue #2443).",
+      "tests": [
+        "lib::plan::waits::a_proofkin_file_a_step_says_not_to_change_is_not_one_its_task_may_change"
+      ]
+    },
+    {
+      "id": "PROOFKIN-CITED-NAMES-2443",
+      "area": "security",
+      "claim": "A file in a repository's .proofkin/ that a plan step only cites, in a clause that starts with as (as X asks, as described in X), or names before a colon when what follows reads it first (X: follow it, and add ...), isn't one the step changes, so its task may not change it: \"Add a test in src/parse.rs, as .proofkin/plan-conventions.md asks.\" counts only src/parse.rs. One that the step's change word applies to still counts, before such a clause or after as well as (issue #2443).",
+      "tests": [
+        "lib::plan::waits::a_proofkin_file_a_step_cites_as_what_it_follows_is_not_one_its_task_may_change"
+      ]
+    },
+    {
+      "id": "PLAN-CHECK-OFF-LIMITS-NAMES-2443",
+      "area": "plans",
+      "claim": "The plan check refuses a model step that asks to change a file no task may change for its name, with or without an extension, with the reason its task would be given: .git/hooks/pre-commit as tool configuration that could run code, .env as a file that may contain credentials. A step passes that names such a file only to read it, that changes a template (.env.example), or whose words name no file: a word of letters alone (credentials), or a call (.env(\"HOME\", home)) (issue #2443).",
+      "tests": [
+        "lib::plan::checking::the_plan_check_refuses_a_step_that_asks_to_change_a_git_hook",
+        "lib::plan::checking::the_plan_check_refuses_a_step_that_asks_to_change_a_dot_env_file"
+      ]
+    },
+    {
+      "id": "PLAN-PROTECTED-FOLDER-NAMES-2443",
+      "area": "plans",
+      "claim": "A protected folder's bare name that a plan step names to say what a rule or a scan covers isn't a file the step changes: \"Change src/llm/policy.rs to also protect .cursor\" names only src/llm/policy.rs, and \"Fix the scanner in src/scan.rs to skip .git and .vscode\" only src/scan.rs. A bare name counts only as a credential file's, an SSH key's or a protected file's (.gitmodules), so \"Add .env to .gitignore\" still names .env, which the plan check refuses, and a protected folder counts only with a path past it (.git/hooks/x) (issue #2443).",
+      "tests": [
+        "lib::plan::waits::a_protected_folders_bare_name_is_no_file_a_step_changes"
+      ]
+    },
+    {
+      "id": "PLAN-AS-OBJECT-NAMES-2443",
+      "area": "plans",
+      "claim": "An \"as\" right after what a change word changes names what that becomes, not what the step follows, so the path after it is a file the step changes: \"Add the parser fixture as tests/fixtures/parse.json\" names tests/fixtures/parse.json and \"Save the output as tests/fixtures/out.json\" names tests/fixtures/out.json, while \"Add a test as .proofkin/plan-conventions.md asks\" and \"as described in X\" still only cite X (issue #2443).",
+      "tests": [
+        "lib::plan::waits::a_path_after_as_that_names_what_a_change_makes_is_one_the_step_changes"
+      ]
+    }
+  ]
+}

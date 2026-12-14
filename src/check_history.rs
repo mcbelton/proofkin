@@ -756,6 +756,7 @@ pub(crate) mod testing {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             }
         } else {
             StepState::Failed {

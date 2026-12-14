@@ -3,7 +3,7 @@
     {
       "id": "PLAN-FAN-IN-VERSIONS-2309",
       "area": "plans",
-      "claim": "A fan-in counts earlier work as shared, or as there already, only in the version its steps were built on: the boss records what the work each step it sent started from was made on, so a step done in parallel before a sign-off's rework, built on the reworked step's earlier version, is merged whole, and what the rework changed reaches the fan-in's model as conflicts instead of being undone; a reworked step it applies after it is merged too. Work built on the version there is still merged once, and a step sent before the boss started is taken to have started from what the plan says.",
+      "claim": "A fan-in counts earlier work as shared, or as there already, only in the version its steps were built on: the boss records what the work each step it sent started from was made on, so a step done in parallel before a sign-off's rework, built on the reworked step's earlier version, is merged whole, and what the rework changed reaches the fan-in's model as conflicts instead of being undone; a reworked step it applies after it is merged too. Work built on the version there is still merged once, and a step whose result doesn't say what it was built on is merged whole.",
       "tests": [
         "lib::plan::fan_in::a_fan_in_shares_only_the_version_of_earlier_work_its_steps_were_built_on"
       ]

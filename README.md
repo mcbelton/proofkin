@@ -254,7 +254,7 @@ repository are built in the tests with test keys.
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
@@ -2031,7 +2031,9 @@ rule; this is what to know and what to run.
   managed|personal --profile P` sets it, `proofkin agent device --profile P` shows what the
   agent tells and how it knows, and `--clear` goes back to what the agent finds out. A Dev Box
   doesn't say on the machine which one it is, so its owner names it: `proofkin agent devbox
-  --dev-center NAME --project NAME --name NAME --profile P` (`--clear` forgets it). A running
+  --dev-center NAME --project NAME --name NAME --profile P` (`--clear` forgets it). Naming it
+  lets a boss [wake it](#waking-a-members-dev-box) when work waits for the member, if its owner
+  turns that on. A running
   agent tells its bosses when it starts again, and a digital worker goes by its owner's settings
   where it sets none.
 - **What the boss learns.** Every boss learns whether the machine is managed or personal, and
@@ -2070,6 +2072,90 @@ proofkin github work alice-contoso --profile boss   # the repositories this GitH
 Each skip and refusal says why and what to do
 ([the messages](docs/troubleshooting.md#what-the-messages-mean)); the tests that check them are
 listed in [docs/work-repositories.md](docs/work-repositories.md#tests).
+
+### Waking a member's Dev Box
+
+A member that is a Microsoft Dev Box goes away when the Dev Box stops (auto-stop, hibernation or
+its owner). The boss can start it again and follow the start until it runs, so work that waits
+for the member isn't stuck until someone does it by hand
+([#886](https://github.com/mcbelton/proofkin/issues/886)). It is **off by default**, and the
+owner of the boss turns it on for each member:
+
+```powershell
+proofkin peers devbox-wake belton-devbox on --profile boss
+proofkin peers devbox-wake belton-devbox off --profile boss
+```
+
+`proofkin peers list` shows *may start its Dev Box* for a member that has it on. It needs the
+boss to know which Dev Box the member is: its owner names it on the member
+(`proofkin agent devbox`, see [Company-managed machines and work
+repositories](#company-managed-machines-and-work-repositories)), and the boss learns it as
+there: always from your own members, from another person's only once they share their machine's
+readings with you. Until then the command says so, and nothing is started. A member with no Dev
+Box is never woken, whatever the setting.
+
+- **What it uses.** **Your** Azure sign-in on the boss's machine, and the pinned [Dev Box MCP
+  server](#microsoft-dev-box---devbox), which the boss installs on first use and checks before
+  each use. It needs Node.js 18 or later and the Dev Box User role on the member's project. If
+  node or the sign-in is missing, or the sign-in doesn't have the Dev Box, the wake fails and its
+  card says why. The server it runs is its own, not a folder's: tasks never get it from this
+  setting. Once waking is on for a member, `proofkin doctor` on the boss checks that install and
+  needs the sign-in, as it does for a folder's Dev Box server.
+- **When the boss wakes a Dev Box**, only while the member isn't connected:
+  - a plan step the member was running waits for it to come back, in its reconnect grace;
+  - a plan step pinned to the member waits for it;
+  - squad work the member could take is queued on another member or waits at the boss for one,
+    and every other member of the squad that could take it is full (no free slot, machine
+    budget, queue, hourly limit or folder). Only the members squad placement would put the work
+    on count: a personal or unknown member isn't woken for a work repository's steps or
+    Microsoft 365 content, and doesn't count as a member that could take them. A squad step
+    that fails at once, as no member of its squad is connected, wakes nothing.
+- **How it wakes.** It reads the signed-in user's dev boxes, starts the member's only if it
+  isn't running, and asks how the start goes every 15 seconds, for up to 30 minutes, until it
+  runs or fails. It starts a Dev Box **at most once every 15 minutes**, counted per Dev Box, so
+  two members that share one, and every profile and agent on the machine, count together (the
+  last starts are kept in `mcp/devbox-starts.json` in Proofkin's own folder). Members that are
+  the same Dev Box, as agents of one machine are, share one wake: the steps of each follow it. A
+  start that fails isn't tried again before the 15 minutes pass. A member that comes back while
+  its Dev Box is being woken has it read again the next time it is away.
+- **It never stops, restarts or hibernates a Dev Box.** The waker makes three calls only: the
+  read (`devbox_resource` with `operation=read`), the start (`devbox_action` with
+  `action=start`) and `get_operation_status`; any other call is refused before it reaches the
+  server.
+- **The step's card follows the wake.** A step pinned to the member says *belton-devbox is not
+  connected; waking belton-devbox's Dev Box `beltoalb` (checking it…)*, then *(starting…)*, then
+  *belton-devbox's Dev Box `beltoalb` is running*. A step the member was running says *lost the
+  connection to belton-devbox; waking belton-devbox's Dev Box `beltoalb` (starting…); its 900 s
+  wait for it to come back starts once it runs*. A squad step queued on a full member adds the
+  wake to its placement line (*…; waking belton-devbox's Dev Box `beltoalb` (checking it…)*),
+  and one that waits at the boss adds it to its waiting line, which follows the wake as a pinned
+  step's does (*waiting: every member of #devs that can run it has a full queue: w1's queue is
+  full, 2 of 2; waking belton-devbox's Dev Box `beltoalb` (starting…)*).
+  When the start fails, the card says why: *couldn't wake belton-devbox's Dev Box `beltoalb`:
+  its start failed: …*, or that it was started less than 15 minutes ago and when it may be
+  again, that it wasn't running 30 minutes after it was asked to start, or what is missing (the
+  Azure sign-in, Node.js 18 or later).
+- **The reconnect grace starts once the Dev Box is running.** The 900 s a step waits for its
+  member to come back (15 minutes of awake time, see [a step's reconnect
+  grace](#plan-step-reconnect)) doesn't count the time spent waking the Dev Box: it starts when
+  the Dev Box runs, and the card says how much is left (*waiting up to 900 s for belton-devbox to
+  come back*). If the start fails, that time counts after all, so the grace runs from the drop
+  as it does without waking, and the card says how much is left of it.
+
+Waking doesn't change who runs the work: when the Dev Box runs, the member's agent connects
+and the step goes on there.
+
+The tests that check it are `devbox_woken_when_step_waits_for_away_member`,
+`devbox_woken_when_squad_work_queued_and_others_full`,
+`devbox_woken_while_squad_work_waits_and_its_card_says_so`, `devbox_not_woken_when_wake_off`,
+`member_without_devbox_never_woken`, `step_card_says_waking_devbox`,
+`reconnect_grace_starts_when_devbox_running`, `devbox_shared_by_members_woken_once_for_both`
+and `devbox_woken_again_after_its_member_came_back` for the boss, `devbox_wake_off_by_default`,
+`devbox_waker_starts_and_follows_until_running`, `devbox_started_at_most_once_per_15_minutes` and
+`devbox_waker_never_stops_or_hibernates` for the waker, and
+`doctor_checks_the_devbox_wakers_install_and_sign_in` for doctor (claims in
+`evidence/claims/886-devbox-wake.json`, `evidence/claims/886-devbox-wait.json` and
+`evidence/claims/886-devbox-ui-doctor.json`).
 
 ### Unusual delegation
 
@@ -2214,13 +2300,14 @@ In terminal 2, once `+ worker` appears:
 | `proofkin kb lesson add <words> --profile P` | Add a planning lesson in your own words (one line, at most 300 characters) |
 | `proofkin kb lesson useful\|not-useful\|unmark ID --profile P` | Mark a planning lesson useful (read even when contradicted) or not useful (no longer read), or take that back |
 | `proofkin kb lesson pin\|unpin ID --profile P` | Pin a planning lesson (always read, first), or unpin it |
-| `proofkin repo lessons [on\|off] --repo R --profile P` | Turn [development lessons](docs/skills.md#development-lessons) on (the default) or off for linked repository `R` (its folder name or `owner/name`); without `on` or `off`, show whether they are on and its lessons, with their evidence and state |
+| `proofkin repo lessons [on\|off] --repo R --profile P` | Turn [development lessons](docs/skills.md#development-lessons) on (the default) or off for linked repository `R` (its folder name or `owner/name`); without `on` or `off`, show whether they are on, how they merge and its lessons, with their evidence and state |
+| `proofkin repo lessons merge auto\|ask\|off --repo R --profile P` | Set who [merges](docs/skills.md#the-boss-merges-lessons) linked repository `R`'s lessons pull requests: `auto`, the boss once one has been ready for an hour; `ask` (the default), the boss once you approve it in the web UI; `off`, you |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
 | `/approve <n> [note]`, `/reject <n> <why>`, `/changes <n> <what>` | Answer approval request `n` (signed with your key); `/changes` asks for changes, where the request offers it |
 | `/tasks` | List your running tasks with their numbers |
-| `/cancel <n>` | Cancel your running task `n`; the peer stops the model run and frees the slot |
+| `/cancel <n> [why]` | Cancel your running task `n`; the peer stops the model run and frees the slot. A cancelled plan keeps the optional reason. |
 | `/peers` | List connected peers, their Proofkin versions and providers, and who paused them |
 | `/pause`, `/resume` | Stop accepting new work from peers, or start accepting it again |
 | `proofkin pause --profile P`, `proofkin resume --profile P` | Save the same setting from another terminal or while the agent is stopped |
@@ -2682,6 +2769,10 @@ report after api,tests @helper Write a one-paragraph status report
   last reported, nor to an agent on a machine that another member there last reported at its
   budget.
   It also moves when its member leaves the squad (*moved here: worker3: it left #devboxes*).
+  **Squad work queued while every member that could take it is full** can wake the Dev Box
+  of a member of the squad that is away, if its owner turned that on
+  ([more](#waking-a-members-dev-box)): the card adds *waking worker4's Dev Box `box-1`
+  (starting…)*.
   **A queued step leaves a peer that disconnects:** when its member's connection drops
   before its model starts, it moves at once to another connected member that can run it,
   even one that can't start it now (*moved here: worker3: its connection dropped before the
@@ -2974,10 +3065,11 @@ report after api,tests @helper Write a one-paragraph status report
 Run it with `/plan plan.txt`, or in the web UI's **Plan** mode. The web UI shows the plan as
 one card: a bar of its steps (done, running, failed), the steps in the order they can run
 (each column waits for the one before), and each step as a task that waits, runs, finishes
-or is skipped. Cancel on the plan or any of its steps stops the whole plan. On the
-terminal, use `/cancel <n>` (see `/tasks`). The cancelled run is saved under `runs/`:
-steps that ended keep their results, signed evidence and patches, and unfinished steps
-are marked **cancelled**. Its report says the run was cancelled and by whom.
+or is skipped. **Cancel plan** asks first, listing the running steps and their peers and
+the pull requests it leaves open. You can give a [reason](docs/plan-view-data.md#cancelling-a-plan)
+in the dialog or with `/cancel <n> [why]` at the terminal (see `/tasks`). The cancelled run
+is saved under `runs/`: steps that ended keep their results, signed evidence and patches.
+Unfinished steps are marked **cancelled**, with who cancelled and why.
 
 <a id="plan-resume"></a>
 
@@ -3136,21 +3228,25 @@ fix @alice:app verify=test Build the settings form on the new page
 
 **Plans that change the same files are shown before they conflict.** When a plan is
 checked or started, the boss lists the files its steps change (paths such as
-`ui/app.js` or `src/plan.rs` in the step text) and compares them with those of the
-plans running here and the open pull requests of the same repository (when the profile
-is signed in to its GitHub host). A path counts only in a sentence that says the step
+`ui/app.js` or `src/plan.rs` in the step text, and names of files no task may change, such
+as `.env` or `.git/hooks/pre-commit`, with or without an extension) and compares them with
+those of the plans running here and the open pull requests of the same repository (when the
+profile is signed in to its GitHub host). A path counts only in a sentence that says the step
 changes it: after a word such as *Change*, *Add … to*, *Edit*, *Remove … from*, *Create*,
-*Fix* or *Update* given as an instruction (not *the change in X*, nor *don't change X*),
-before a colon that starts such a sentence (*`src/x.rs`: add …*) or the comma after the
-place it starts with (*In src/x.rs, add …*), and in the list under a line that ends such a
-sentence with a colon (*Change these files:*). A path the sentence only cites as context or
-cause, or names as what reads or runs something, doesn't count, for example *the claims file
+*Fix* or *Update* given as an instruction (not *the change in X*), before a colon that starts
+such a sentence (*`src/x.rs`: add …*) or the comma after the place it starts with (*In
+src/x.rs, add …*) when that word applies to it (not *`X`: follow it, and add …*), and in the
+list under a line that ends such a sentence with a colon (*Change these files:*). A path the
+step says it doesn't change doesn't count: *don't change X*, *never touch X*, *avoid changing
+X*, *leave X as it is*, *keep X unchanged* (#2443). Nor does a path the sentence only cites
+as context or cause, or names as what reads or runs something, for example *the claims file
 that scripts/evidence.py reads*, *the server in src/mcp.rs is built …* or *the lead's tools
 MCP server is built with `timeout_secs: None` (`src/mcp.rs`)*. Nor does a path a step names
-only to read: after *Read first*, *Follow*, *see* or *following*, between *as* and *does*
-(*as ui/plan.js does*), and the list under a `Read first:` line. Once a step has a commit,
-the files it changed replace the guess from its text, on both sides; a step with an open
-pull request, and an open pull request of the repository, count that pull request's diff.
+only to read or follow: after *Read first*, *Follow*, *see* or *following*, in a clause that
+starts with *as*, to its comma (*as ui/plan.js does*, *as .proofkin/plan-conventions.md
+asks*, but not *as well as X*), and the list under a `Read first:` line. Once a step has a
+commit, the files it changed replace the guess from its text, on both sides; a step with an
+open pull request, and an open pull request of the repository, count that pull request's diff.
 A plan that waits for one of a running plan's open pull requests (`wait: #1082`) doesn't
 count the files that pull request changes as shared with that plan, even where that plan's
 commits changed them, unless the text of that plan's steps names them, as those steps may
@@ -3679,6 +3775,12 @@ do under them, and the pull requests held one by one.
 - **Held pull requests**: each pull request held one by one, linked, with its plan and step,
   who held it and when, and **Release…**. With none held it says to use **Hold merge** on a
   step's card in Tasks.
+- **Lessons pull requests** (#2462): each linked repository's open
+  [development lessons](docs/skills.md#the-boss-merges-lessons) pull request, linked, with who
+  merges it (`auto`, `ask` or `off`) and why it waits. **Approve merge…** shows when the boss
+  asks for your approval (the default); **Hold** stops the boss merging it until you
+  **Release…** it. It is separate from the plan switches above: a lessons pull request needs
+  neither **Merge pull requests automatically** nor a plan.
 
 With automatic merges on, the boss
 uses its own GitHub account for the repository (the one it connected the repository to, else
@@ -3694,9 +3796,11 @@ It comments on automatic merges and records them in the feed and audit log.
 **Changes to `.proofkin/` wait for you** (#2300). The boss never merges on its own a pull
 request that changes the repository's `.proofkin/` (its skills and plan conventions: a file in
 it, or one moved out of it), whoever started the run and though its step doesn't say
-`merge=owner`. A person merges it, as one merges the boss's
-[lessons pull requests](docs/skills.md#development-lessons). Before a ready pull request joins
-its merge queue or is merged, the boss reads the files its ready head changes, on GitHub or
+`merge=owner`. A person merges it. The boss's
+[lessons pull requests](docs/skills.md#the-boss-merges-lessons) are the one exception: the boss
+merges one only when it changes nothing but the development skill's lessons. Before a ready
+pull request joins its merge queue or is merged, the boss reads the files its ready head
+changes, on GitHub or
 Azure DevOps, again within a minute when the host fails for a moment. When one is in
 `.proofkin/`, or it can't read them all, it leaves the merge to you: the step's card says *the
 boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own*,
@@ -3828,7 +3932,8 @@ while, for example during a release (#1125):
   `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
   start it held. While held, the step keeps the pull request up to date and ready: conflicts,
   CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
-  you since 20:58**, or that it isn't ready yet and its progress says why. **Release hold…**
+  you since 20:58. The boss merges it once the hold is released and CI is green.**, or that it
+  isn't ready yet and its progress says why. **Release hold…**
   in that notice, **Release…** in Settings › Merging › Held pull requests, or
   `proofkin pr release <number|url> --profile boss` lets the boss merge it once ready,
   through the merge queue. In the web UI a release asks first (**Release the hold on #1190?
@@ -3903,7 +4008,11 @@ the plan that fixes it, and holds other merges until main passes. The details:
   a hidden marker naming the agent's endpoint id. An agent leaves an issue another of your
   agents took to that one, posting no take comment of its own, and takes it over only once that
   agent hasn't acted on it for an hour (the one that took it refreshes its marker every 20
-  minutes). [More](docs/fix-main-first.md#one-agent-per-issue).
+  minutes). Once that agent finds the issue real (its **Real** comment or its marker says so),
+  the agent that left it holds the repository's merges too. Each agent reads who holds the
+  issue again right before it re-runs, comments a verdict or starts a plan, so of two takes
+  GitHub listed late, only the first acts.
+  [More](docs/fix-main-first.md#one-agent-per-issue).
 - **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
   links a run of the repository that failed on main: if another of your agents or a person
   already re-ran that run, its newer attempt answers it, and the boss re-runs nothing and waits
@@ -3911,7 +4020,9 @@ the plan that fixes it, and holds other merges until main passes. The details:
   passed. Without one, it re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
   waits for the result; if GitHub refuses because a re-run already runs (HTTP 403, *This
   workflow is already running*), it waits for that one. Neither is a verdict by itself: the
-  issue is judged from that attempt's result, flaky if it passed and real if it failed.
+  issue is judged from that attempt's result, flaky if it passed and real if it failed. Nor is
+  a server error, a rate limit or a timeout: the next look tries again, and finds the attempt
+  if GitHub started it.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
@@ -3955,8 +4066,9 @@ the plan that fixes it, and holds other merges until main passes. The details:
   issue links it first on its card, as *P0 issue #7*.
 - **The setting.** Only a boss runs Fix main first by default. An agent is a boss when it runs
   plans for you: it has squads, workers on its allowlist that it delegates to (peers it doesn't
-  let delegate to it), or plan runs of its own. A worker, which only runs the tasks its boss
-  delegates to it, has it off by default and leaves `P0` issues to its boss. Your choice
+  let delegate to it, while no peer may delegate to it), or plan runs of its own, not those Fix
+  main first started. A worker, which only runs the tasks its boss delegates to it, has it off
+  by default and leaves `P0` issues to its boss. Your choice
   overrides the default, for a boss or a worker: `proofkin plans fix-main-first on|off
   --profile NAME`, **Settings › GitHub and the tracker › Fix main first** (it shows *On* or
   *Off* as it stands for the agent, set or by default, as `proofkin plans fix-main-first
@@ -4088,7 +4200,8 @@ by a pull request a person reviews and merges. The model is told each is one lin
 sentences that fit when they still say it (at least half of it), and otherwise is refused as
 `TOO_LONG`, with that reason in the gathering's [audit](#audit-log), as is one whose first
 sentence alone is over 300. They are on by default and turned on or off per
-repository with `proofkin repo lessons on|off --repo R`; `retro: off` and
+repository with `proofkin repo lessons on|off --repo R`, and who merges their lessons pull
+requests with `proofkin repo lessons merge auto|ask|off --repo R`; `retro: off` and
 `proofkin plans retro off` don't change them. How they are gathered, redacted and proposed,
 and how they differ from planning lessons:
 [Development lessons](docs/skills.md#development-lessons).
@@ -4225,7 +4338,10 @@ makes no wait), like plan 1381 ...*).
     draft. Opening the editor on another plan drops the questions.
   - **Run plan** stays your click, with the editor's check and tracking choice.
     The model leaves tracking to you; if a draft says `track: off`, **Describe** tells
-    you.
+    you. It starts the plan whatever mode the message box is in, as after a page reload
+    brings it back in **Chat** (#2459): the box switches to **Plan** and the plan goes. When
+    the plan is empty, the page is signed out or the box is still sending, the editor stays
+    open and says why beside its buttons.
   - An issue or work item the agent can't read is refused before any model is asked:
     **Describe** says why next to its field (*Couldn't read work item 42 of acme/shop: …*)
     and keeps what you typed.
@@ -6315,7 +6431,12 @@ ship after ok pr @alice:shop
   doesn't run after each step it applies, as it does for a step that applies one.
 - It starts from the commit of the first step it applies (`core`) and merges the others'
   patches onto it, in the order `apply=` names them (here `docs`). Work they share from an
-  earlier step is merged once.
+  earlier step is merged once, but only in the version that is there: work built on an
+  earlier version of a step done again since (after a sign-off asked for changes) is merged
+  whole, so what changed shows as conflicts rather than being undone. Each step's result
+  keeps the SHA-256 of each earlier patch it started from, with the run, so this holds after
+  the boss restarts or is upgraded, and when the run is resumed. A step whose result doesn't
+  say, as in runs saved before it was kept, is merged whole.
 - A conflict between their work is left in its worktree, as for *Earlier work on a
   repository that moved on* below. Its model is told which files have conflicts and how the
   work came together, resolves them, then does its task, so a light model is enough for a
@@ -7479,6 +7600,7 @@ proofkin repo sync shop --profile alice                # fetch + fast-forward
 proofkin repo branches shop --profile alice            # p2p/... branches agents' tasks committed
 proofkin repo pr shop p2p/boss/12-1794781234 --title "Add CSV export" --profile alice
 proofkin repo lessons off --repo shop --profile alice  # no development lessons for it (on by default)
+proofkin repo lessons merge auto --repo shop --profile alice  # the boss merges its lessons pull requests
 ```
 
 Before a task starts in a linked repository's folder, its agent brings the clone up to date: it
@@ -11973,7 +12095,7 @@ kept plans change.
   - `run_plan_after`: keeps a plan, checked as `run_plan` checks it, to run once an issue
     closes as completed or a pull request merges (see
     [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)).
-  - `cancel_task`: cancels a running task.
+  - `cancel_task`: cancels a running task or plan, with an optional `why` (up to 300 characters).
   - `resume_run`: resumes a stopped run, as **Resume…** does.
   - `cancel_retry`: cancels the automatic resume a stopped run has coming.
   - `hold_merge`: holds the merge of an open pull request a step of a plan running here
@@ -13697,7 +13819,9 @@ Always enforced, at every level and for local tasks too:
   read the plan conventions and skills there, which tell every later step what to do, and may
   change a file there only when its plan step names that file as one it changes, counted as
   for the [overlap warnings](#squads-and-plans) (in a sentence that says the step changes it:
-  not a path after *Read first*, *Follow* or *see*, nor one a sentence only cites). Earlier
+  not a path after *Read first*, *Follow* or *see*, nor one a sentence only cites, such as
+  *as .proofkin/plan-conventions.md asks*, nor one it says not to change, such as *don't
+  change X* or *leave X as it is*, #2443). Earlier
   work a step applies (`apply=`, `base=`) follows the same rule, so a review step that
   applies such a change names the file too. In a `--worktrees` folder, so does all
   of a task's work before it is committed, however its model made it (its file tools, a shell
@@ -13720,7 +13844,9 @@ Always enforced, at every level and for local tasks too:
   that asks to change a path no task may change, a credential file or tool configuration
   above, or a path outside its folder, with an error for each that names the path and the
   reason its task would get ([Plan check messages](docs/troubleshooting.md#plan-check-messages)).
-  It counts the files a step changes as the
+  It finds them with or without an extension (`.env`, `id_ed25519`, `.git/hooks/pre-commit`,
+  #2443), but for a name of letters alone without a folder (`credentials`), which it reads as
+  a word. It counts the files a step changes as the
   [overlap warnings](#squads-and-plans) do, so name a path the step only reads or mentions
   (a test that `.proofkin/x.pem` stays refused) after *Read first*, *Follow* or *see*. A
   step that names the `.proofkin/` files it changes passes. The
@@ -13780,9 +13906,11 @@ Changes take effect for a running agent's peers within seconds, also when made f
 command line. In the web UI, **Plugins & tools › MCP servers** does the same: offer a
 server by hand, from a pasted (or loaded) MCP configuration, from a
 [plugin](#plugins-skills-agents-and-mcp-servers-packaged-together) or built in (Work IQ,
-[Azure Data Explorer](#azure-data-explorer---azure-data-explorer)), type the values it needs
-(secrets in hidden fields; they are never shown again), and pause, edit or remove offered
-servers. It warns when a server needs more access than its folder ever gives.
+[Azure Data Explorer](#azure-data-explorer---azure-data-explorer), Microsoft Dev Box), type
+the values it needs (secrets in hidden fields; they are never shown again), its tools and its
+[argument rules](#argument-rules-tools-allowed-only-for-some-argument-values), and pause, edit
+or remove offered servers. It warns when a server needs more access than its folder ever
+gives, and shows a refused offer in the agent's words.
 
 A plan step asks for servers by name with `mcp=` (or ticks them under **MCP** when
 running a task in the web UI):
@@ -13845,13 +13973,11 @@ proofkin mcp peers app tickets --none --profile alice             # your own pee
 
 Some servers put safe and unsafe actions behind one tool, chosen by an argument: a Dev Box
 server's `devbox_resource` takes `operation=read|create|delete`, so allowing it to list dev
-boxes would also allow deleting one. Argument rules narrow such a tool:
+boxes would also allow deleting one. Argument rules narrow such a tool. The built-in
+[Microsoft Dev Box server](#microsoft-dev-box---devbox) has the rules it needs already; for
+other servers, give them:
 
 ```powershell
-# devbox_resource only to read, devbox_action only to start and stop
-proofkin mcp add app devbox --tool devbox_resource --tool devbox_action `
-  --allow-arg devbox_resource:operation=read --allow-arg devbox_action:action=start,stop `
-  --profile alice -- npx -y @microsoft/devbox-mcp
 # queries, but no KQL management commands that start with .drop or .set
 proofkin mcp add app kusto --tool kusto_query --deny-arg-prefix kusto_query:query=.drop `
   --deny-arg-prefix kusto_query:query=.set --profile alice -- node kusto-server.js
@@ -13880,8 +14006,10 @@ proofkin mcp add app kusto --tool kusto_query `
 
 The rules are saved with the server in the folder's configuration and apply wherever its
 tools are offered: plan steps with `mcp=`, chat questions and stand-in topics.
-`proofkin mcp add` and `proofkin mcp list` print them (`rule: --allow-arg …`), and editing
-the server in the web UI keeps them. An MCP configuration file can carry them as `argRules`
+`proofkin mcp add` and `proofkin mcp list` print them (`rule: --allow-arg …`). The web UI's
+offer form takes them under **Argument rules**, one a line as you'd give them here
+(`--allow-arg devbox_action:action=start`), and editing the server in the web UI keeps them.
+An MCP configuration file can carry them as `argRules`
 (`[{"rule": "allow", "tool": …, "arg": …, "values": […]}, {"rule": "deny_prefix", "tool": …,
 "arg": …, "prefix": …}, {"rule": "deny", "tool": …, "arg": …}]`); `proofkin mcp import` keeps
 the rules it can express and notes each one it leaves out.
@@ -13940,6 +14068,78 @@ come back to the model as untrusted content, inside the `<external_content>` env
 needs Node.js 18 or later for `npx`. `proofkin doctor` checks Node.js and `npx`, and whether
 an Azure sign-in is available (`az account show`, when the Azure CLI is installed), and says
 what to do. It prints only the account's user and subscription names, never a token.
+
+#### Microsoft Dev Box (`--devbox`)
+
+A folder can offer Microsoft's Dev Box MCP server (`@microsoft/devbox-mcp`) to its tasks with
+one command, so a task can list the owner's dev boxes and start, stop or restart one
+([#886](https://github.com/mcbelton/proofkin/issues/886)):
+
+```powershell
+proofkin mcp add app devbox --devbox --profile alice
+# another version of the package, which must be exact
+proofkin mcp add app devbox --devbox --version 0.0.3-alpha.4 --profile alice
+```
+
+- **The version it pins.** `V` is `0.0.3-alpha.4`, the one Proofkin is tested with, unless
+  `--version` gives another. It must be an exact version: a tag such as `latest` or a range is
+  refused, as `V` also names the install's folder. The package is in alpha, so its tools may
+  change from one version to the next.
+- **Installed once, run with node.** `mcp add` installs `@microsoft/devbox-mcp@V` with `npm
+  install --prefix` into Proofkin's own folder, `<Proofkin home>/mcp/devbox/<V>`, and checks
+  it; the server's command is `node` on that install's script, never `npx -y …@latest`, which
+  would resolve and install the package again at each start. The install is made in a temporary
+  folder and moved into place only once it passes the check, so an install that is killed
+  midway never leaves a broken one in use. Whenever Proofkin finds the install missing or
+  broken before it uses the server, it installs it again from scratch. The check wants Node.js
+  18 or later, `V` in the package's `package.json`, its script, an answer to `initialize`, and
+  the tools of the tested version in `tools/list`; a server that lists others (a missing or a
+  new tool) fails it, and tasks don't get the server until it passes. If the install fails, the
+  server isn't added.
+- **What it needs.** Node.js 18 or later; **your** Azure sign-in on this machine, which the
+  server takes with `DefaultAzureCredential` (the Azure CLI, VS Code, Azure PowerShell or
+  Windows SSO); and the **Dev Box User** role on the projects whose dev boxes tasks should reach.
+  Calls run as you, so tasks get your access to your dev boxes: grant the folder to peers with
+  that in mind. Results come back to the model as untrusted content, inside the
+  `<external_content>` envelope. Claude and Copilot tasks can use the server and Codex tasks
+  can't, as for any server with [argument
+  rules](#argument-rules-tools-allowed-only-for-some-argument-values).
+- **What it allows.** Tasks may call the server's nine tools: `devbox_resource`,
+  `project_resource`, `pool_resource` and `schedule_resource` to read dev boxes, projects,
+  pools and schedules (`operation=read`, `schedule_resource action=listAll`),
+  `devbox_action` with `action=start`, `stop` or `restart`, and `get_operation_status`,
+  `devbox_entra_id_check`, `devbox_think` and `search_doc`. Argument rules let through only
+  those calls, so `--tool` narrows the tools and an `--allow-arg` of your own can only narrow
+  the values, never widen them.
+- **Never allowed.** Creating a dev box (`devbox_resource operation=create`), deleting one
+  (`operation=delete`) and repairing one (`devbox_action action=repair`) are never allowed, even
+  with `--tool` or `--allow-arg`: `mcp add` refuses a rule that names them (in any letter case)
+  with *creating, deleting and repairing dev boxes are never allowed* and saves nothing, a
+  call that asks for one is refused before it reaches the server, and a folder whose rules were
+  edited by hand to allow them gets the preset's rules back when it loads.
+- **Left out for now.** `devbox_action getRemoteConnection` (a connection link),
+  `schedule_resource delayAll` and `skipAll` (changing the auto-shutdown schedule), and the
+  `task_resource` tool (its runTasks runs commands on a dev box) are refused until the owner
+  decides on them. `--tool task_resource` says why it isn't offered.
+- **What `mcp list` and `doctor` show.** `proofkin mcp list` prints the preset and its version
+  (`preset: Microsoft Dev Box (--devbox), @microsoft/devbox-mcp 0.0.3-alpha.4, reads and start,
+  stop or restart; never create, delete or repair`), the install's status (`install: installed and checked in … (node v22…; it
+  lists the tools of 0.0.3-alpha.4)`, or that it is missing, broken or lists other tools, and
+  that Proofkin installs it before it uses the server), what is `never` allowed, and the
+  rules. `proofkin doctor` checks, for each version the profiles offer, Node.js 18+, the install
+  and its `tools/list` with the same check, changing nothing, and the Azure sign-in, which is
+  required once a profile offers a Dev Box (or Azure Data Explorer) server; a profile that
+  [wakes a member's Dev Box](#waking-a-members-dev-box) counts as running the tested version,
+  named as its *Dev Box waker*. With none offered or woken, it says only whether `node` could run
+  one, marked optional. Offering a Dev Box server doesn't make doctor require `npx`.
+- In the web UI, pick **Microsoft Dev Box** under **Where it comes from**: the form shows the
+  version, what tasks may do and that they may never create, delete or repair a dev box, and
+  offering it installs and checks the server first (the button says *Installing…*). A tool or
+  **Argument rules** line that would allow those, or `task_resource`, is refused in the agent's
+  words, in the form, with what you typed kept.
+
+The same server can wake a member's Dev Box when work waits for it:
+[Waking a member's Dev Box](#waking-a-members-dev-box).
 
 #### Work IQ as a tool for tasks (`mcp=workiq`)
 

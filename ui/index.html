@@ -1190,6 +1190,10 @@
             <h4 class="merge-holds-h" id="plan-merge-holds-h" tabindex="-1">Held pull requests</h4>
             <ul class="merge-holds" id="plan-merge-holds" aria-labelledby="plan-merge-holds-h"></ul>
             <p class="form-error" id="plan-merge-holds-error" role="alert"></p>
+            <h4 class="merge-holds-h" id="lessons-pulls-h" tabindex="-1">Lessons pull requests</h4>
+            <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. Who merges it is set in its repository's Lessons, on the GitHub card.</p>
+            <ul class="merge-holds" id="lessons-pulls" aria-labelledby="lessons-pulls-h" aria-describedby="lessons-pulls-hint"></ul>
+            <p class="form-error" id="lessons-pulls-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-cancel-ci-h" data-setting="cancel-ci">
             <div class="card-head"><h3 id="setting-cancel-ci-h">Cancel CI on conflicts</h3></div>
@@ -1202,7 +1206,7 @@
             <div class="card-head"><h3 id="setting-fix-main-first-h">Fix main first</h3></div>
             <div class="setting-about"></div>
             <button type="button" class="btn small" id="plan-fix-main-first" aria-describedby="plan-fix-main-first-hint" disabled>Loading...</button>
-            <p class="muted small setting-what" id="plan-fix-main-first-hint">On by default for an agent that runs plans (it has squads, workers or plan runs of its own), off for a worker. The boss takes the open issues labeled P0 of the repositories it links as urgent work: it tells a flaky test from a real break and starts the plan that fixes it. One of your agents acts on each issue. While main is really failing, it merges no other pull request there but the fix; you can still choose Merge anyway on a held pull request's card. If no fix merged within 2 hours, it asks you before reverting the pull request that broke main. To change that limit, run <code>proofkin plans fix-main-first on --revert-after MINUTES --profile {{profile}}</code> on this computer.</p>
+            <p class="muted small setting-what" id="plan-fix-main-first-hint">On by default for a boss, off for a worker. The agent counts as a boss when it has squads, when it has peers on its allowlist and none of them can delegate to it, or when it has plan runs of its own; runs that Fix main first started don't count. The boss takes the open issues labeled P0 of the repositories it links as urgent work: it tells a flaky test from a real break and starts the plan that fixes it. One of your agents acts on each issue. While main is really failing, it merges no other pull request there but the fix; you can still choose Merge anyway on a held pull request's card. If no fix merged within 2 hours, it asks you before reverting the pull request that broke main. To change that limit, run <code>proofkin plans fix-main-first on --revert-after MINUTES --profile {{profile}}</code> on this computer.</p>
             <p class="form-error" id="plan-fix-main-first-error" role="alert"></p>
           </section>
         </section>
@@ -1679,6 +1683,27 @@
     </form>
   </dialog>
 
+  <dialog id="cancel-plan-dialog" aria-labelledby="cancel-plan-h" aria-describedby="cancel-plan-impact cancel-plan-waiting">
+    <form method="dialog" id="cancel-plan-form">
+      <h2 id="cancel-plan-h">Cancel plan?</h2>
+      <p id="cancel-plan-impact"></p>
+      <p id="cancel-plan-waiting"></p>
+      <p id="cancel-plan-pulls"></p>
+      <label class="field">
+        <span>Why? <span class="muted">(optional)</span></span>
+        <input id="cancel-plan-why" type="text" maxlength="300" autocomplete="off" aria-describedby="cancel-plan-hint">
+        <span class="muted small" id="cancel-plan-hint">Up to 300 characters. The run and its plan record keep this reason.</span>
+      </label>
+      <div class="dialog-footer">
+        <p class="form-error" id="cancel-plan-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="cancel-plan-back">Cancel</button>
+          <button type="submit" class="btn danger-fill" id="cancel-plan-submit">Cancel plan</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="plan-editor" class="editor-dialog" aria-labelledby="plan-editor-h">
     <div class="editor-shell">
       <div class="editor-head">
@@ -1782,6 +1807,7 @@
           <p class="small">Running this plan approves the lead's request, with your changes: the lead is told what you ran.</p>
           <p class="form-error" id="plan-editor-develop-error" role="alert"></p>
         </div>
+        <p class="form-error" id="plan-editor-error" role="alert"></p>
         <button type="button" class="btn" id="plan-editor-schedule" data-icon="schedule">Schedule…</button>
         <button type="button" class="btn primary" id="plan-editor-run" data-icon="run">Run plan</button>
       </div>
@@ -3575,6 +3601,17 @@
         <p class="small merge-state" id="repo-lessons-on-why"></p>
         <p class="muted small" id="repo-lessons-on-hint">On: once one of its pull requests merges, your model reads what had to be fixed in it (its CI-fix and review rounds, and checks fixed between attempts, redacted) and keeps the lessons here. The repository gets them only by a pull request you merge. Off: its merged pull requests aren't gathered or sent to a model, and nothing is proposed. The lessons kept stay.</p>
         <p class="form-error" id="repo-lessons-error" role="alert"></p>
+      </div>
+      <div class="field merge-part">
+        <label for="repo-lessons-merge">Who merges its lessons pull requests</label>
+        <select id="repo-lessons-merge" aria-describedby="repo-lessons-merge-state repo-lessons-merge-hint repo-lessons-merge-error" disabled>
+          <option value="ask">The boss, once I approve</option>
+          <option value="auto">The boss, after an hour ready</option>
+          <option value="off">I do, on GitHub</option>
+        </select>
+        <p class="small merge-state" id="repo-lessons-merge-state" aria-live="polite"></p>
+        <p class="muted small" id="repo-lessons-merge-hint">The boss merges a lessons pull request only once its checks pass, it can merge, no review asks for changes and nothing holds it, and only if it changes nothing but lessons: anything else is left to you. Once I approve: the boss asks you on Settings › Merging. After an hour ready: it merges unless you close it first; a lesson whose evidence is a review by someone you don't trust still asks you.</p>
+        <p class="form-error" id="repo-lessons-merge-error" role="alert"></p>
       </div>
       <div class="repo-lessons-body" id="repo-lessons-list" role="region" aria-label="Lessons" tabindex="0"></div>
     </div>

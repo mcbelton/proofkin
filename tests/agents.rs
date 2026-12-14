@@ -3704,6 +3704,7 @@ async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
                 origin,
                 handoff: None,
             },
+            built_on: None,
         },
     );
     ctx.restarts = Some(RestartNotes({
@@ -7675,6 +7676,30 @@ async fn a_fan_in_step_waits_for_each_step_it_applies_and_merges_their_work_in_o
         );
     }
     assert_eq!(tasked(&mut we), ["core", "docs", "ground", "join", "tests"]);
+    // Issue #2480: each step's result keeps the version of each earlier step's work it was
+    // built on, by the SHA-256 of its patch, so a fan-in after a restart decides alike.
+    let built_on = |id: &str| match &states[id] {
+        StepState::Done { built_on, .. } => built_on.clone(),
+        other => panic!("{id}: {other:?}"),
+    };
+    let version = |id: &str| match &states[id] {
+        StepState::Done {
+            patch: Some(patch), ..
+        } => proofkin::evidence::sha256_hex(patch.as_bytes()),
+        other => panic!("{id}: {other:?}"),
+    };
+    let ground = std::collections::BTreeMap::from([("ground".to_owned(), version("ground"))]);
+    assert_eq!(built_on("core"), Some(ground.clone()));
+    assert_eq!(built_on("docs"), Some(ground));
+    assert_eq!(built_on("tests"), Some(Default::default()));
+    let joined = built_on("join").unwrap();
+    assert_eq!(
+        joined.keys().collect::<Vec<_>>(),
+        ["core", "docs", "ground", "tests"]
+    );
+    for step in ["core", "docs", "ground", "tests"] {
+        assert_eq!(joined[step], version(step), "{step}");
+    }
 }
 
 /// Issue #2309: when the work of the steps a fan-in applies conflicts (both changed the same
@@ -10387,7 +10412,10 @@ async fn the_cli_saves_a_cancelled_plan_and_resumes_only_its_cancelled_step() {
         .unwrap();
     let second = line_starting_with(&mut lines, prefix).await;
     assert_ne!(second.split_once(' ').unwrap().0, first);
-    stdin.write_all(b"/cancel 1\n").await.unwrap();
+    stdin
+        .write_all(b"/cancel 1 replaced by plan 1942\n")
+        .await
+        .unwrap();
     line_starting_with(&mut lines, "=== plan two.plan (2 steps) cancelled (task 1)").await;
     stop_join_agent(&mut boss).await;
 
@@ -10409,7 +10437,10 @@ async fn the_cli_saves_a_cancelled_plan_and_resumes_only_its_cancelled_step() {
     ));
     let report = std::fs::read_to_string(runs.join(&run.id).join("report.md")).unwrap();
     assert!(report.contains("Verdict: CANCELLED"), "{report}");
-    assert!(report.contains("Cancelled by boss."), "{report}");
+    assert!(
+        report.contains("Cancelled by boss: replaced by plan 1942"),
+        "{report}"
+    );
     let checks = run.verify(Some(&runs.join(&run.id)));
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0].0, "first");
@@ -14193,6 +14224,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
                 superseded: false,
                 sent_back: Vec::new(),
             },
+            built_on: None,
         },
     );
     let review = async {
@@ -17952,6 +17984,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         }
     } else {
         StepState::Failed {

@@ -1081,6 +1081,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         }
     }
 
@@ -1101,6 +1102,7 @@ mod tests {
                         model: None,
                         note: None,
                         pull: None,
+                        built_on: None,
                     },
                 )
             })
@@ -1454,6 +1456,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             },
         )]
         .into();

@@ -30,7 +30,9 @@
 // last one again once they run out), counted in <log>.forwards.json: `fail` fails as gh without
 // its webhook extension does; else it prints each of its `events` on a line of its own, once the
 // file <log>.<after> exists when it names one, then waits to be killed if it should `stay`, or
-// else ends, as a dropped connection does.
+// else ends, as a dropped connection does. With `extension`, it first runs the extension as gh
+// does, a process of its own that shares its output and stays until killed, whose process ID it
+// adds to <log>.extensions.json.
 //
 // The assigned-work handler (#2193) reads an issue's `title`, `body`, `assignees` (logins),
 // `labels` (names) and its discussion: its own `comments` (each `{ user: { login }, body,
@@ -153,6 +155,18 @@ function forward() {
     return;
   }
   console.error(`Forwarding Webhook events from GitHub...`);
+  if (connection.extension) {
+    // As Go's exec runs it: on Windows outside the job node puts its children in, which would
+    // end it with node.
+    const extension = require("node:child_process").spawn(
+      process.execPath,
+      ["-e", "setInterval(() => {}, 1 << 30)"],
+      { stdio: ["ignore", "inherit", "inherit"], detached: process.platform === "win32" },
+    );
+    const pidsFile = `${log}.extensions.json`;
+    const pids = fs.existsSync(pidsFile) ? JSON.parse(fs.readFileSync(pidsFile, "utf8")) : [];
+    fs.writeFileSync(pidsFile, JSON.stringify([...pids, extension.pid]));
+  }
   const emit = () => {
     for (const event of connection.events || []) process.stdout.write(`${JSON.stringify(event)}\n`);
     if (connection.stay) {

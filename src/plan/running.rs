@@ -668,6 +668,23 @@ fn quota_refused(result: &Result<Delivered>) -> bool {
         .is_ok_and(|delivered| delivered.refused && delivered.quota_refused)
 }
 
+/// Whether the peer running a step in `state` is this agent or one of its owner's own: only
+/// their development facts' word that a review round's threads were written by accounts the
+/// owner trusts counts (#2462). Another person's peer judges them by whom it trusts.
+fn reported_by_own(agent: &Agent, ctx: &RunContext, state: Option<&StepState>) -> bool {
+    let Some(StepState::Running { peer, .. }) = state else {
+        return false;
+    };
+    if peer == agent.name() {
+        return true;
+    }
+    let recipients = fresh_recipients(agent, ctx);
+    let trust = &recipients.trust;
+    trust
+        .get_by_name(peer)
+        .is_some_and(|found| trust.owns(&recipients.own, &found.id))
+}
+
 /// How a step's task on `peer` ended, for the run's ledger (#2267): `taken` says whether its
 /// owner (true) or the boss (false) took it back from its peer to move it, and `approve` whether
 /// the step is a sign-off, which finishes once it is answered, whatever the answer.
@@ -1102,6 +1119,7 @@ pub(crate) async fn run_plan_reporting(
             branch_holder(&pr_routes, pull, step, states),
             pr_branch(plan, pull, step, states),
             true,
+            true,
             &carries,
             |peer| {
                 let refusal = if let Some(pull) = pull {
@@ -1251,9 +1269,10 @@ pub(crate) async fn run_plan_reporting(
     let mut holder_waits = Box::new(HolderWaits::new(agent.branch_holds(ctx.plan)));
     // What a running step's card and result say about where it runs (see [`Choice`]).
     let mut notes: Box<HashMap<String, String>> = Box::default();
-    // What the work each step this run sent started from was made on (#2309): a fan-in merges
-    // only work made on the versions there.
-    let mut built_on: Box<HashMap<String, fan_in::BuiltOn>> = Box::default();
+    // What the work each step this run sent started from was made on (#2309), until its state
+    // keeps it once it is done (#2480): a fan-in merges only work made on the versions there.
+    // A restarted or resumed run's steps keep what they had (see [`fan_in::kept`]).
+    let mut built_on: Box<HashMap<String, fan_in::BuiltOn>> = Box::new(fan_in::kept(&ctx.resume));
     // Even an unsaved run of a parsed plan needs an id for the peer's audit trail.
     let control_run = ctx.run_id.clone().or_else(|| {
         plan.steps
@@ -1546,6 +1565,7 @@ pub(crate) async fn run_plan_reporting(
                         pr_note: None,
                         merge_attempts: BTreeMap::new(),
                         reviewed_declines: BTreeMap::new(),
+                        built_on: None,
                         work: SentWork::PullWatch,
                     });
                     let watching = match &step.target {
@@ -1915,6 +1935,7 @@ pub(crate) async fn run_plan_reporting(
                                         pr_note: None,
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
+                                        built_on: None,
                                         work: SentWork::Approval {
                                             title: title.clone(),
                                             text: text.clone(),
@@ -2030,6 +2051,7 @@ pub(crate) async fn run_plan_reporting(
                                         pr_note: None,
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
+                                        built_on: None,
                                         work: SentWork::Changes,
                                     },
                                 );
@@ -2335,6 +2357,9 @@ pub(crate) async fn run_plan_reporting(
                                 Target::Peer(peer) => peer.as_str(),
                                 _ => "its peer",
                             };
+                            // Its Dev Box is woken while it waits, its card saying how that
+                            // goes (#886).
+                            let error = super::devbox_waits::pinned_wait(agent, peer, error);
                             let text = super::away::waiting_text(&error, peer, &away[&step.id]);
                             wait_for_peer(&step.id, &mut states, text, &mut on_update);
                             continue;
@@ -2606,7 +2631,7 @@ pub(crate) async fn run_plan_reporting(
                     let earlier_run =
                         |base: &str| runs_dir.and_then(|dir| base_patch(dir, base).ok());
                     let mut started_from = None;
-                    match fan_in::applied_work(plan, step, &states, earlier_run, &built_on) {
+                    match fan_in::applied_work(plan, step, &states, earlier_run) {
                         Ok((patch, fan_in, from)) => {
                             task.patch = patch;
                             task.fan_in = fan_in;
@@ -2894,6 +2919,7 @@ pub(crate) async fn run_plan_reporting(
                             pr_note: note.clone().filter(|_| step.pr),
                             merge_attempts: BTreeMap::new(),
                             reviewed_declines: BTreeMap::new(),
+                            built_on: built_on.get(&step.id).cloned(),
                             work: SentWork::Task {
                                 task: Box::new(task),
                                 origin: Some(origin),
@@ -3833,6 +3859,7 @@ pub(crate) async fn run_plan_reporting(
                                         labels: labels.unwrap_or_default(),
                                         previous_answer: answer,
                                         found: Vec::new(),
+                                        built_on: states[step_id].built_on().cloned(),
                                     };
                                     reworks.insert(step_id.clone(), rework);
                                 }
@@ -3890,6 +3917,9 @@ pub(crate) async fn run_plan_reporting(
                     (made, note) => made.or(note),
                 };
                 let state = state.noted(note);
+                // Its result keeps what the work it started from was made on, for the fan-ins
+                // after it (#2480).
+                let state = state.built_on_with(built_on.get(&id).cloned());
                 // Made again from its kept work, it ends as it did before unless it is done:
                 // its pull request step fails, saying why (#2176).
                 let (state, failed) = holder_waits.remakes.ended(&id, state);
@@ -3942,7 +3972,12 @@ pub(crate) async fn run_plan_reporting(
             }
             Woke::Progress(id, mut progress) => {
                 // A development fact goes to the run's lessons, never on the step's card.
-                ctx.lessons.observe(&id, &mut progress);
+                let own = progress
+                    .lesson_fact
+                    .as_ref()
+                    .is_some_and(|fact| fact.trusted)
+                    && reported_by_own(agent, ctx, states.get(&id));
+                ctx.lessons.observe(&id, &mut progress, own);
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }
@@ -4063,7 +4098,7 @@ pub(crate) async fn run_plan_reporting(
     let cancelled_by = ctx.cancellation.0.borrow().clone();
     // Stopped with this agent, it goes on after its next start with the work it waits for.
     let stops_with_agent = cancelled_by.is_none() && (interruption.stopped() || agent.standby());
-    if let Some(by) = cancelled_by {
+    if let Some(cancel) = cancelled_by {
         // Drop the outstanding delegations (sending TaskCancel or withdrawing sign-offs).
         // Results not yet taken by the runner cannot change the run after this point.
         running.shutdown().await;
@@ -4075,7 +4110,8 @@ pub(crate) async fn run_plan_reporting(
                 };
                 *state = StepState::Cancelled {
                     peer,
-                    by: by.clone(),
+                    by: cancel.by.clone(),
+                    why: cancel.why.clone(),
                 };
                 on_update(id, state, None);
             }
@@ -4563,6 +4599,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             }
         };
         let mut states = BTreeMap::from([

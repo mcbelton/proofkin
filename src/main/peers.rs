@@ -195,6 +195,25 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Let this agent start an allowlisted member's Microsoft Dev Box, or stop (default: off).
+    /// It starts the Dev Box the member told it it is (`proofkin agent devbox` there) when work
+    /// waits for the member while it is away: a plan step it was running or that is pinned to
+    /// it, or squad work it could take while the squad's other members that could are full. It
+    /// uses your Azure sign-in on this machine and Microsoft's Dev Box MCP server (Node.js 18 or
+    /// later), starts it at most once every 15 minutes, and never stops, restarts or hibernates
+    /// it.
+    #[command(after_help = "\
+examples:
+  proofkin peers devbox-wake belton-devbox on --profile boss
+  proofkin peers devbox-wake belton-devbox off --profile boss")]
+    DevboxWake {
+        /// Peer name or endpoint id.
+        peer: String,
+        #[arg(value_enum)]
+        setting: Switch,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Ask a connected older peer to upgrade to this agent's release.
     Upgrade {
         peer: String,
@@ -768,8 +787,13 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     (true, false) => "; another person's peer",
                     (false, _) => "",
                 };
+                let wake = if trust.devbox_wake.contains(&p.id) {
+                    "; may start its Dev Box"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{proven}{typed}{agents}{own}{pause}{held}{person}",
+                    "  {:<16} {}  {rights}; upgrades {upgrades}; control {control}{m365}{proven}{typed}{agents}{own}{pause}{held}{person}{wake}",
                     p.name, p.id
                 );
             }
@@ -924,6 +948,15 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             println!(
                 "A running agent uses it once it restarts (the web UI's Change… sets it at once)."
             );
+        }
+        PeersCommand::DevboxWake {
+            peer,
+            setting,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let said = proofkin::devbox_wake::set_waking(&profile, &peer, setting == Switch::On)?;
+            println!("profile '{}': {said}", profile.name);
         }
         PeersCommand::Upgrade { peer, profile } => {
             let profile = Profile::open(&profile.name)?;

@@ -298,6 +298,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             },
         )]
         .into_iter()
@@ -359,6 +360,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             }
         };
         let approved = |by: &iroh::SecretKey, name: &str| {
@@ -374,6 +376,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             }
         };
         let states: BTreeMap<String, StepState> = [
@@ -486,6 +489,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             },
         );
         let run = crate::runs::RunRecord::new(

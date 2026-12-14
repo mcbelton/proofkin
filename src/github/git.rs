@@ -353,6 +353,39 @@ impl GithubCredentials {
         self.push_refs(&repo.path, &args).await
     }
 
+    /// Pushes `commit`, made on `head`, to lessons pull request branch `branch`
+    /// (`proofkin/lessons-...`, #2462), but only while that branch is still at `head`: it
+    /// overwrites no commit pushed meanwhile.
+    pub(crate) async fn push_lessons_commit(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        head: &str,
+        commit: &str,
+    ) -> Result<()> {
+        if !branch.starts_with("proofkin/lessons-") {
+            bail!("only lessons pull requests' branches (proofkin/lessons-...) are pushed here");
+        }
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        let dir = Some(repo.path.as_path());
+        let parent = self
+            .git(dir, &["rev-parse", &format!("{commit}^1")])
+            .await?;
+        if parent != head {
+            bail!("the commit doesn't build on the pull request's head");
+        }
+        let target = format!("refs/heads/{branch}");
+        let lease = format!("--force-with-lease={target}:{head}");
+        let refspec = format!("{commit}:{target}");
+        self.push_refs(
+            &repo.path,
+            &["push", "-q", "--no-verify", &lease, "origin", &refspec],
+        )
+        .await
+    }
+
     /// Fetches the actual tip of a pull request's base or head branch.
     pub(crate) async fn fetch_pr_branch(&self, repo: &Repo, branch: &str) -> Result<String> {
         let source = format!("refs/heads/{branch}");

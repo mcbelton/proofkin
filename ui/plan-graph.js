@@ -417,13 +417,19 @@ const planGraph = (() => {
   /// waits for what its card's last wait (or its progress) says, and a sign-off for its
   /// approver's answer, or for the steps it sent back to be redone. One that hasn't started
   /// waits for its owner, who paused it or its plan, else for the plan's wait: lines that
-  /// still hold it, else for the steps before it that haven't ended.
+  /// still hold it, else for the steps before it that haven't ended. One whose merge is held
+  /// says who held it, since when, and what then merges it (`then`, #2424).
   function waitOf(t, status, statuses) {
     if (status !== "waiting") return null;
     if (t.approval_wait?.kind === "redo" && t.approval_wait.text) return { text: `Waiting: it ${t.approval_wait.text}`, since: null };
     const last = t.card?.waits?.at(-1);
     const open = last && last.until_ms == null ? last : null;
     const kind = open?.kind ?? waitKindOf(t);
+    const hold = kind === "merge" ? t.paused?.merge : null;
+    if (hold) {
+      return { text: `Merge held by ${hold.by}`, since: hold.at_ms ?? null,
+        then: "the boss merges it once the hold is released and CI is green" };
+    }
     if (kind) return { text: (hasOwn(WAITS, kind) ? WAITS[kind] : WAITS.other)(t), since: open?.since_ms ?? t.waiting_since_ms ?? null };
     const held = t.paused?.step ? `${t.paused.step.by} paused it` : t.paused?.plan ? `${t.paused.plan.by} paused the plan` : null;
     if (held) return { text: `Waiting: ${held}`, since: null };
@@ -504,7 +510,7 @@ const planGraph = (() => {
     if (n.status === "failed" && n.failure) return { text: `${word}: ${n.failure}`, timed: false };
     if (n.status === "waiting" && n.wait) {
       const since = n.wait.since != null ? ` for ${elapsed(now - n.wait.since)}` : "";
-      return { text: `${n.wait.text}${since}`, timed: Boolean(since) };
+      return { text: `${n.wait.text}${since}${n.wait.then ? `: ${n.wait.then}` : ""}`, timed: Boolean(since) };
     }
     return { text: word, timed: false };
   }

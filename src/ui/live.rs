@@ -149,7 +149,9 @@ mod tests {
         .await
         .expect("an open sign-off");
         let task = task.as_u64().unwrap();
-        let Json(cancelled) = cancel_task(State(s.clone()), Path(task)).await.unwrap();
+        let Json(cancelled) = cancel_task(State(s.clone()), Path(task), Default::default())
+            .await
+            .unwrap();
         cancelled["run"].as_str().unwrap().to_owned()
     }
 

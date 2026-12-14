@@ -106,9 +106,10 @@ struct Pull {
     /// approved, but for any that runs after it, directly or through other steps, as that
     /// one starts only once the pull request step ended (#1510).
     signoffs: Vec<String>,
-    /// While they hold its ready pull request: what its card shows in place of the folder's
-    /// agent's ready note, and that note.
-    signoffs_shown: Option<(String, String)>,
+    /// Who holds this merge (its own hold or a freeze of all merges).
+    held_by: Option<String>,
+    /// The boss's reason a ready pull request waits, and the peer's note to restore on release.
+    ready_shown: Option<(String, String)>,
     /// The ready head whose stuck check the boss re-ran, and what its card says of it
     /// (#1623).
     rerun_note: Option<(String, String)>,
@@ -461,7 +462,8 @@ impl Merges {
                     landing: None,
                     released: None,
                     signoffs: Vec::new(),
-                    signoffs_shown: None,
+                    held_by: None,
+                    ready_shown: None,
                     rerun_note: None,
                     labeled_note: None,
                     cleared: None,
@@ -625,23 +627,27 @@ impl Merges {
             .map(|(step, _)| step.as_str())
             .collect();
         self.queue.refresh(&queued);
-        // The sign-offs each pull request's merge waits for (#1510): a ready one's card
-        // names them.
+        let freeze = profile
+            .reload()
+            .ok()
+            .and_then(|p| p.config.plan_merge_freeze);
         let approved = approved_signoffs(plan, states);
         for (id, pull) in &mut self.pulls {
             let signoffs = holding_signoffs(plan, &approved, id);
-            if pull.signoffs != signoffs {
+            let held_by = ctx
+                .pauses
+                .merge_hold(id)
+                .or_else(|| freeze.clone())
+                .map(|h| h.by);
+            if pull.signoffs != signoffs || pull.held_by != held_by {
                 pull.signoffs = signoffs;
+                pull.held_by = held_by;
                 if states.get(id).and_then(ready_in).is_some() {
                     changed.push(id.clone());
                 }
             }
         }
         // Every merge held (#1125): ready pull requests leave their queues and wait.
-        let freeze = profile
-            .reload()
-            .ok()
-            .and_then(|p| p.config.plan_merge_freeze);
         self.frozen_waiting = false;
         self.main_waiting = false;
         // A project's pull requests merge in its order (#1158): what each repository's
@@ -1125,7 +1131,7 @@ impl Merges {
         let Some(pull) = self.pulls.get_mut(step) else {
             return;
         };
-        show_signoffs(pull, progress);
+        show_ready_note(pull, progress);
         // The boss's own word on the queue, whatever the folder's agent sent; while it waits
         // for pull requests in repositories that land before its own, why (#1158); while main
         // is failing, that it is held (#1879).
@@ -1768,11 +1774,24 @@ fn signoffs_words(ids: &[String]) -> String {
     format!("ready to merge once {noun} {named} {verb} approved")
 }
 
-/// While sign-offs hold its ready pull request's merge, its card names them in place of the
-/// folder's agent's ready note, which says the boss merges it once it's green; that note
-/// comes back once they are approved (#1510).
-fn show_signoffs(pull: &mut Pull, progress: &mut Progress) {
-    let shown = pull.signoffs_shown.take();
+/// What a ready pull request's step says while a merge hold by `by` holds it (#2424): when the
+/// boss merges it (`boss_merges`), not that it merges it once it's green, but once the hold is
+/// released and CI is green; when its owner does, that it's ready for them, held until released.
+fn merge_held_words(by: &str, boss_merges: bool) -> String {
+    if boss_merges {
+        format!(
+            "ready to merge; merge held by {by}: the boss merges it once the hold is released \
+             and CI is green"
+        )
+    } else {
+        format!("ready for you to merge; merge held by {by} until released")
+    }
+}
+
+/// While the boss holds a ready pull request, show why instead of promising a merge on green.
+/// Restore the peer's words on release without dropping the link or later progress notes.
+fn show_ready_note(pull: &mut Pull, progress: &mut Progress) {
+    let shown = pull.ready_shown.take();
     let Some(at) = ready(progress).and_then(|ready| ready_note(&progress.text, ready)) else {
         return;
     };
@@ -1783,12 +1802,22 @@ fn show_signoffs(pull: &mut Pull, progress: &mut Progress) {
     {
         note = before;
     }
-    let words = (boss_merges(&pull.sent) && !pull.signoffs.is_empty())
-        .then(|| signoffs_words(&pull.signoffs));
+    let words = if let Some(by) = &pull.held_by {
+        Some(merge_held_words(by, boss_merges(&pull.sent)))
+    } else if boss_merges(&pull.sent) && !pull.signoffs.is_empty() {
+        Some(signoffs_words(&pull.signoffs))
+    } else {
+        pull.main_failing.map(|issue| {
+            format!(
+                "ready to merge; {}",
+                crate::fix_main::hold::held_words(issue)
+            )
+        })
+    };
     progress
         .text
         .replace_range(at, words.as_deref().unwrap_or(&note));
-    pull.signoffs_shown = words.map(|words| (words, note));
+    pull.ready_shown = words.map(|words| (words, note));
 }
 
 /// Where the folder's agent's note is in the text of a progress that reports `ready`:
@@ -3167,8 +3196,9 @@ pub(super) async fn watch_without_peer(
                         None,
                     );
                 } else if let Some(hold) = ctx.pauses.merge_hold(&step.id).or(freeze) {
+                    let boss = !step.merge_owner && mode != PlanMerge::Owner;
                     waiting(
-                        format!("ready to merge; held by {} until released", hold.by),
+                        merge_held_words(&hold.by, boss),
                         Waiting::Merge,
                         false,
                         None,
@@ -3464,6 +3494,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             }
         };
         let mut states: BTreeMap<String, StepState> = plan
@@ -3487,6 +3518,19 @@ mod tests {
         );
         states.insert("beside".into(), approved());
         assert!(held(&states).is_empty(), "{:?}", held(&states));
+    }
+
+    /// A held ready pull request's card promises the boss's merge only when the boss merges
+    /// it: one its owner merges (`merge=owner`, or `plan_merge` not auto) says it's ready for
+    /// them, held until released.
+    #[test]
+    fn a_held_pull_request_its_owner_merges_promises_no_merge_by_the_boss() {
+        let owner = merge_held_words("the release freeze", false);
+        assert_eq!(
+            owner,
+            "ready for you to merge; merge held by the release freeze until released"
+        );
+        assert!(merge_held_words("you", true).contains("the boss merges it"));
     }
 
     /// Issue #1517: a pull request the boss watches without its peer is told which sign-offs
@@ -3523,6 +3567,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         states.insert("along".into(), approval);
         send_approved(&approvals, &plan, &states);

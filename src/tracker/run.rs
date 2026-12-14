@@ -749,7 +749,7 @@ impl Run {
                 )));
                 (Status::Todo, self.planned_agent(step), issue.open)
             }
-            StepState::Cancelled { peer, by } => {
+            StepState::Cancelled { peer, by, why } => {
                 let who = peer
                     .as_deref()
                     .map(|p| self.person(p))
@@ -758,7 +758,7 @@ impl Run {
                     "Step `{}` of {} was cancelled by {}. This issue is back to do.",
                     step.id,
                     run_name(self.record.info.plan, &self.run_id),
-                    safe(by, 100)
+                    comments::cancellation_actor(by, why.as_deref())
                 )));
                 (Status::Todo, who, issue.open)
             }

@@ -326,6 +326,8 @@ struct FakeBoss {
     /// answer to them, none while they wait.
     asked: Mutex<Vec<(String, String, String)>>,
     answer: Mutex<Option<bool>>,
+    /// Runs once, as the next draft is written.
+    on_draft: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeBoss {
@@ -358,6 +360,9 @@ impl Boss for FakeBoss {
             .lock()
             .unwrap()
             .push((ask.goal.unwrap_or_default(), issue.clone()));
+        if let Some(drafted) = self.on_draft.lock().unwrap().take() {
+            drafted();
+        }
         Ok(format!(
             "// Drafted by copilot (planner-1): issue {issue}\n\
              fix @alice:app issue={issue} Fix it\nship after fix pr @alice:app\n"
@@ -1372,6 +1377,103 @@ fn a_p0_issue_gets_one_take_comment_across_repeated_looks() {
     );
 }
 
+/// Issue #2435: the boss took P0 issues #7 and #9 on a release before the markers: its
+/// fix-main.json keeps them with no take comment's id, and no other agent of the owner would
+/// find them taken. #7's take comment has no marker; #9's is gone. The next look reads their
+/// comments all the same: #7's take comment ends with the boss's marker, keeping its words, and
+/// #9 gets a take comment with it, while the feed and the audit log say no new take. Another
+/// boss then leaves both issues to it, and the boss's next look adds no marker again.
+#[test]
+fn an_old_format_state_with_a_taken_issue_gets_a_marker_on_the_next_look() {
+    with_fake_gh(
+        "an_old_format_state_with_a_taken_issue_gets_a_marker_on_the_next_look",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let person = json!({
+                "number": 9, "title": "The boss is blocked", "author": "alice",
+                "labels": ["P0"], "body": "It starts no plan since the upgrade.",
+            });
+            seed(
+                gh,
+                json!([ci_issue(), person]),
+                json!({ "conclusion": "failure" }),
+            );
+            rerun_by_another(gh, "in_progress", None);
+            let long_ago = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+            let took = "Proofkin's boss took this issue (Fix main first): it re-runs the failed \
+                        jobs of run 100 once, to tell a flaky test from a real break.";
+            change_state(gh, |state| {
+                state["comments"] = json!([{
+                    "id": 1, "issue": 7, "author": "alice", "created_at": long_ago,
+                    "updated_at": long_ago, "body": took,
+                }]);
+            });
+            // As a release before the markers kept them: no take comment's id, no last act.
+            let ci = json!({
+                "title": "CI is failing on main", "url": "https://github.com/acme/app/issues/7",
+                "taken_ms": 1, "source": { "by": "workflow", "run": 100 }, "open": true,
+                "labels": ["P0"], "commented": true, "told": false, "labeled": false,
+                "rerun": 1,
+            });
+            let urgent = json!({
+                "title": "The boss is blocked", "url": "https://github.com/acme/app/issues/9",
+                "taken_ms": 1, "source": { "by": "person", "login": "alice" }, "open": true,
+                "labels": ["P0"], "commented": true, "verdict": "urgent", "told": true,
+                "labeled": false, "plan": { "plan": 9, "run": "run-9", "priority": "urgent" },
+            });
+            let old = json!({ "repos": { "acme/app": { "issues": { "7": ci, "9": urgent } } } });
+            fs::write(State::path(&profile), old.to_string()).unwrap();
+
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let on_7 = comments(gh, 7);
+            assert_eq!(on_7.len(), 1, "{on_7:?}");
+            assert!(
+                on_7[0].starts_with(took) && marked_by(&on_7[0], &profile),
+                "{}",
+                on_7[0]
+            );
+            assert!(calls(gh).contains(&"PATCH repos/acme/app/issues/comments/1".to_owned()));
+            let on_9 = comments(gh, 9);
+            assert_eq!(on_9.len(), 1, "{on_9:?}");
+            assert!(
+                on_9[0].starts_with(
+                    "Proofkin's boss took this issue (Fix main first): a person opened it with P0"
+                ) && marked_by(&on_9[0], &profile),
+                "{}",
+                on_9[0]
+            );
+            assert!(fake.feed().is_empty(), "{:?}", fake.feed());
+            assert!(audited(&profile).is_empty());
+            let kept = State::load(&profile).unwrap();
+            let issues = &kept.repos["acme/app"].issues;
+            assert_eq!(issues[&7].comment, Some(1));
+            assert!(issues[&7].acted_ms.is_some(), "{:?}", issues[&7]);
+            assert!(
+                issues[&9].comment.is_some() && issues[&9].acted_ms.is_some(),
+                "{:?}",
+                issues[&9]
+            );
+
+            let second = with_squad(agent(home.path(), "office"));
+            let looked = fix_main::look(&second, &FakeBoss::default()).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let left = State::load(&second).unwrap();
+            let others = &left.repos["acme/app"].others;
+            assert_eq!((others[&7].by, others[&9].by), (id(&profile), id(&profile)));
+
+            let edits = |made: Vec<String>| made.iter().filter(|c| c.starts_with("PATCH ")).count();
+            let edited = edits(calls(gh));
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(edits(calls(gh)), edited, "the marker is added once");
+            assert_eq!((comments(gh, 7).len(), comments(gh, 9).len()), (1, 1));
+        },
+    );
+}
+
 /// Issue #2347: another agent of the owner takes P0 issue #7 at the same moment as the boss, its
 /// take comment landing just before the boss's. Reading the comments again, the boss finds that
 /// the first take holds the issue: it deletes its own take comment and leaves the issue to that
@@ -1428,6 +1530,100 @@ fn of_two_takes_at_the_same_moment_the_later_deletes_its_comment_and_leaves_the_
                 other.acted_ms >= before,
                 "left for an hour from now at least"
             );
+        },
+    );
+}
+
+/// Issue #2435: two bosses of one owner take P0 issue #7 at the same moment, while run 100's
+/// attempt 1 still runs, and GitHub lists the issue's comments late: the second's two reads miss
+/// the first's take comment, so each boss reads its own take holding the issue, which gets two
+/// take comments. Once the run failed, the second reads the comments again right before it
+/// re-runs the failed jobs: the first's take came first, so it deletes its own take comment and
+/// leaves the issue, re-running nothing, and its feed says so. The first re-runs them once, posts
+/// the verdict and starts the plan: one taker and one take comment. The second drafts nothing,
+/// and holds the merges once the first posted Real.
+#[test]
+fn a_race_with_read_lag_ends_with_one_taker_and_one_take_comment() {
+    with_fake_gh(
+        "a_race_with_read_lag_ends_with_one_taker_and_one_take_comment",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let first = boss(home.path());
+            let second = with_squad(agent(home.path(), "office"));
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            change_state(gh, |state| {
+                let run = run_100(state);
+                run["status"] = json!("in_progress");
+                run["conclusion"] = Value::Null;
+            });
+            let (one, two) = (FakeBoss::default(), FakeBoss::default());
+            fix_main::look(&first, &one).await.unwrap();
+            change_state(gh, |state| {
+                state["lag"] = json!({ "7": { "hide": [1], "reads": 2 } });
+            });
+            let looked = fix_main::look(&second, &two).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let took = comments(gh, 7);
+            assert_eq!(took.len(), 2, "{took:?}");
+            assert!(
+                marked_by(&took[0], &first) && marked_by(&took[1], &second),
+                "{took:?}"
+            );
+            assert!(
+                two.said("Fix main first: took P0 issue acme/app#7"),
+                "{:?}",
+                two.feed()
+            );
+
+            attempt_ends(gh, "failure");
+            let looked = fix_main::look(&second, &two).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 0, "the second re-runs nothing");
+            assert!(
+                calls(gh).contains(&"DELETE repos/acme/app/issues/comments/2".to_owned()),
+                "{:?}",
+                calls(gh)
+            );
+            assert!(
+                two.said(&format!(
+                    "Fix main first: leaving P0 issue acme/app#7 (CI is failing on main) to \
+                     agent {}, which took it first",
+                    id(&first).fmt_short()
+                )),
+                "{:?}",
+                two.feed()
+            );
+            let kept = State::load(&second).unwrap();
+            assert!(kept.repos["acme/app"].issues.is_empty());
+            assert_eq!(kept.repos["acme/app"].others[&7].by, id(&first));
+
+            for _ in 0..2 {
+                for (profile, fake) in [(&first, &one), (&second, &two)] {
+                    let looked = fix_main::look(profile, fake).await.unwrap();
+                    assert!(
+                        looked.problems.is_empty(),
+                        "{}: {:?}",
+                        profile.name,
+                        looked.problems
+                    );
+                }
+            }
+            let said = comments(gh, 7);
+            let takes: Vec<&String> = said
+                .iter()
+                .filter(|c| c.contains("proofkin-fix-main-taken-by"))
+                .collect();
+            assert_eq!(takes.len(), 1, "{said:?}");
+            assert!(marked_by(takes[0], &first), "{}", takes[0]);
+            assert_eq!(
+                said.iter().filter(|c| c.starts_with(FAILED)).count(),
+                1,
+                "{said:?}"
+            );
+            assert_eq!(reruns(gh), 1);
+            assert_eq!(one.started().len(), 1);
+            assert!(two.drafts().is_empty(), "{:?}", two.drafts());
+            assert_eq!(holding(&second, "acme/app", &[]), Some(7));
         },
     );
 }
@@ -1525,8 +1721,9 @@ fn a_taker_idle_for_less_than_an_hour_is_not_taken_over() {
 /// Issue #2347: the boss that took P0 issue #7 and started plan 41 for it refreshes its take
 /// comment's marker once 20 minutes passed since it last acted, keeping one take comment. Once
 /// another agent of the owner took the issue over (the boss's marker unchanged for two hours),
-/// the boss's next refresh sees it: it leaves the issue to that agent, holds no merge for it
-/// any more, and its feed says so, and that plan 41 goes on until the owner stops it.
+/// the boss's next refresh sees it: it leaves the issue to that agent, and its feed says so, and
+/// that plan 41 goes on until the owner stops it. Issue #2435: the boss found the issue real,
+/// so it still holds the merges of acme/app.
 #[test]
 fn a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it() {
     with_fake_gh(
@@ -1589,7 +1786,7 @@ fn a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it() {
             let kept = State::load(&profile).unwrap();
             assert!(kept.repos["acme/app"].issues.is_empty());
             assert_eq!(kept.repos["acme/app"].others[&7].by, over);
-            assert_eq!(holding(&profile, "acme/app", &[]), None);
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(7));
             assert!(
                 fake.said(&format!(
                     "Fix main first: agent {} took P0 issue acme/app#7 (CI is failing on main) \
@@ -1600,6 +1797,91 @@ fn a_taker_refreshes_its_marker_and_leaves_an_issue_taken_over_from_it() {
                 "{:?}",
                 fake.feed()
             );
+        },
+    );
+}
+
+/// Issue #2435: two bosses of one owner link acme/app. The first takes P0 issue #7 and re-runs
+/// its failed jobs; the second leaves the issue to it, holding no merge while the triage runs.
+/// The re-run fails again, and the first posts **Real**. At its next look, the second reads it
+/// and holds the merges of acme/app too, all but the fix's: its Health card says main is
+/// failing, and its feed says why, once. It re-runs, comments and drafts nothing, and reads the
+/// issue no more. The first's marker, refreshed, says the issue is real too: with no **Real**
+/// comment, a third boss that leaves the issue to it holds the merges from that. Once the issue
+/// closes, the second holds nothing.
+#[test]
+fn with_two_bosses_the_one_that_left_the_issue_holds_merges_after_the_other_posts_real() {
+    with_fake_gh(
+        "with_two_bosses_the_one_that_left_the_issue_holds_merges_after_the_other_posts_real",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let first = boss(home.path());
+            let second = with_squad(agent(home.path(), "office"));
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            let (one, two) = (FakeBoss::default(), FakeBoss::default());
+            fix_main::look(&first, &one).await.unwrap();
+            fix_main::look(&second, &two).await.unwrap();
+            assert_eq!(reruns(gh), 1);
+            assert_eq!(holding(&second, "acme/app", &[]), None, "no verdict yet");
+
+            fix_main::look(&first, &one).await.unwrap();
+            let posted = comments(gh, 7);
+            assert!(posted.iter().any(|c| c.starts_with(FAILED)), "{posted:?}");
+            assert_eq!(holding(&first, "acme/app", &[]), Some(7));
+            let looked = fix_main::look(&second, &two).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(holding(&second, "acme/app", &[]), Some(7));
+            assert_eq!(holding(&second, "acme/app", &["acme/app#7".into()]), None);
+            assert_eq!(holding(&second, "acme/lib", &[]), None);
+            assert_eq!(
+                health_texts(&second, &[], 2),
+                ["main is failing (#7): another agent took it, 2 pull requests held"]
+            );
+            let read = calls(gh).len();
+            fix_main::look(&second, &two).await.unwrap();
+            let since = &calls(gh)[read..];
+            assert!(!since.iter().any(|c| c.contains("/comments")), "{since:?}");
+            let by = id(&first).fmt_short();
+            let issue = "P0 issue acme/app#7 (CI is failing on main)";
+            assert_eq!(
+                two.feed(),
+                [
+                    format!("Fix main first: leaving {issue} to agent {by}, which took it first"),
+                    format!(
+                        "Fix main first: {issue}, which agent {by} acts on, is a real break of \
+                         main, so this agent merges no other pull request of acme/app until it \
+                         closes"
+                    ),
+                ]
+            );
+            assert_eq!(comments(gh, 7), posted);
+            assert_eq!(reruns(gh), 1);
+            assert!(two.drafts().is_empty() && audited(&second).is_empty());
+
+            // Its marker's refresh, 20 minutes on, says what the first found.
+            let mut kept = State::load(&first).unwrap();
+            let taken = kept.repos.get_mut("acme/app").unwrap().issues.get_mut(&7);
+            let taken = taken.unwrap();
+            taken.acted_ms = taken.acted_ms.map(|ms| ms - 25 * 60_000);
+            fs::write(State::path(&first), serde_json::to_vec(&kept).unwrap()).unwrap();
+            fix_main::look(&first, &one).await.unwrap();
+            let took = comments(gh, 7)[0].clone();
+            assert!(
+                marked_by(&took, &first) && took.ends_with(" real -->"),
+                "{took}"
+            );
+            change_state(gh, |state| {
+                let comments = state["comments"].as_array_mut().unwrap();
+                comments.retain(|c| !c["body"].as_str().unwrap().starts_with("**Real**"));
+            });
+            let third = with_squad(agent(home.path(), "laptop"));
+            fix_main::look(&third, &FakeBoss::default()).await.unwrap();
+            assert_eq!(holding(&third, "acme/app", &[]), Some(7));
+
+            change_state(gh, |state| state["issues"][0]["state"] = json!("closed"));
+            fix_main::look(&second, &two).await.unwrap();
+            assert_eq!(holding(&second, "acme/app", &[]), None);
+            assert!(health_texts(&second, &[], 2).is_empty());
         },
     );
 }
@@ -1677,6 +1959,121 @@ fn a_rerun_refused_as_already_running_waits_for_that_attempt_and_its_failure_is_
             assert_eq!(State::load(&profile).unwrap().failing("acme/app"), Some(7));
             let plan = Plan::parse(&fake.started()[0]).unwrap();
             assert_eq!(plan.priority, Some(Priority::Urgent));
+        },
+    );
+}
+
+/// Issue #2435: GitHub answers the boss's re-run of the failed jobs of run 100, issue #7's, with
+/// HTTP 502, though it started attempt 2. That is no definitive refusal: the boss posts no
+/// verdict, and the look reports the failure. Its next look finds attempt 2, asks for no other
+/// re-run and waits for it, saying so in the feed; once it passed, the issue is flaky, not real.
+#[test]
+fn a_502_on_the_rerun_posts_no_verdict_and_the_next_look_finds_the_attempt() {
+    with_fake_gh(
+        "a_502_on_the_rerun_posts_no_verdict_and_the_next_look_finds_the_attempt",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(
+                gh,
+                json!([ci_issue()]),
+                json!({ "status": "in_progress", "conclusion": null }),
+            );
+            change_state(gh, |state| {
+                state["fail"] = json!({
+                    "POST repos/acme/app/actions/runs/100/rerun-failed-jobs": {
+                        "status": 502, "message": "Bad Gateway", "done": true,
+                    },
+                });
+            });
+
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(looked.problems.len(), 1, "{:?}", looked.problems);
+            assert!(
+                looked.problems[0].contains("(HTTP 502)"),
+                "{:?}",
+                looked.problems
+            );
+            assert_eq!(reruns(gh), 1);
+            assert_eq!(
+                comments(gh, 7).len(),
+                1,
+                "no verdict: {:?}",
+                comments(gh, 7)
+            );
+            assert!(!fake.said("is a real break of main"), "{:?}", fake.feed());
+            let kept = State::load(&profile).unwrap();
+            let taken = &kept.repos["acme/app"].issues[&7];
+            assert_eq!((taken.verdict, taken.rerun), (None, None));
+
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert!(looked.soon, "it looks again soon for that attempt's result");
+            assert_eq!(reruns(gh), 1, "attempt 2 answers: no other re-run");
+            assert!(fake.said(WAITS), "{:?}", fake.feed());
+            assert_eq!(comments(gh, 7).len(), 1, "{:?}", comments(gh, 7));
+
+            attempt_ends(gh, "success");
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 1);
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(PASSED), "{said:?}");
+            assert!(!said.iter().any(|c| c.starts_with("**Real**")), "{said:?}");
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::Flaky)
+            );
+        },
+    );
+}
+
+/// GitHub answers the read of issue #9's comments right after the boss drafted its plan with
+/// HTTP 502. That costs no 30-minute wait: the look reports the failure but keeps no problem,
+/// says nothing of a plan it couldn't start, and the next look drafts again and starts it.
+#[test]
+fn a_failed_read_of_who_holds_the_issue_after_drafting_is_tried_again_on_the_next_look() {
+    with_fake_gh(
+        "a_failed_read_of_who_holds_the_issue_after_drafting_is_tried_again_on_the_next_look",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let issue = json!({
+                "number": 9, "title": "The boss is blocked", "author": "alice",
+                "labels": ["P0"], "body": "It starts no plan since the upgrade.",
+            });
+            seed(gh, json!([issue]), json!({}));
+            let fake = FakeBoss::default();
+            let path = gh.to_path_buf();
+            *fake.on_draft.lock().unwrap() = Some(Box::new(move || {
+                change_state(&path, |state| {
+                    state["fail"] = json!({
+                        "GET repos/acme/app/issues/9/comments?per_page=100&page=1": {
+                            "status": 502, "message": "Bad Gateway",
+                        },
+                    });
+                });
+            }));
+
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(looked.problems.len(), 1, "{:?}", looked.problems);
+            assert!(
+                looked.problems[0].contains("(HTTP 502)"),
+                "{:?}",
+                looked.problems
+            );
+            assert_eq!(fake.drafts().len(), 1);
+            assert!(fake.started().is_empty());
+            assert!(!fake.said("couldn't start its plan"), "{:?}", fake.feed());
+            let kept = State::load(&profile).unwrap();
+            assert!(kept.repos["acme/app"].issues[&9].problem.is_none());
+
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(fake.drafts().len(), 2);
+            assert_eq!(fake.started().len(), 1);
         },
     );
 }

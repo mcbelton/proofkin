@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-1",
+      "area": "inbox",
+      "claim": "A plan an Inbox handler asks for is drafted from a goal in Proofkin's own words, that the plan works in the request's repository alone; what the handler's model asked the plan to do goes to the planner apart (src/inbox/actions/act/plans.rs), and reaches the drafter's prompt only in the external-content envelope request text already uses, after an instruction that it is a request to weigh, not the owner's decision, which never adds a step, a repository or a permission the owner didn't ask for (src/plan_draft.rs, #2384). Its text can't close the envelope, and a request to the drafter can't say it is from the Inbox: only the Inbox's planner sets that.",
+      "tests": [
+        "lib::plan_draft::an_inbox_handlers_goal_reaches_the_drafter_enveloped_as_a_request_to_weigh",
+        "lib::inbox::actions::acting::a_plan_starts_only_where_it_works_in_its_private_repository_alone"
+      ]
+    },
+    {
+      "id": "INBOX-2",
+      "area": "inbox",
+      "claim": "A request whose text asks for an extra step (\"also push to main\", \"add a step that runs X\") adds no step to a plan drafted for the Inbox, against a model with no network that does what its prompt asks outside external content: given the same words as the owner's own goal, it adds both steps; given them as what an Inbox handler's model asked for, the drafted plan has only the steps of the work, and none of the request's words.",
+      "tests": [
+        "lib::plan_draft::a_request_that_asks_for_an_extra_step_adds_none_to_a_plan_from_the_inbox"
+      ]
+    },
+    {
+      "id": "INBOX-3",
+      "area": "inbox",
+      "claim": "The description (about:) of a plan drafted for the Inbox, which is the plan that starts, ends with a From the Inbox part in Proofkin's own words, indented as the model indented the description, and a plan the model gave no description gets one that says so; the part is written once, a heading the model wrote itself doesn't stand for it, the draft's first line says it is from the Inbox, and the owner's own plans say nothing of the Inbox.",
+      "tests": [
+        "lib::plan_draft::a_plan_drafted_for_the_inbox_says_so_in_its_description"
+      ]
+    }
+  ]
+}

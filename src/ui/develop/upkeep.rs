@@ -96,7 +96,7 @@ impl PullNamed {
 }
 
 /// An optional text argument, trimmed; refused when it is given but isn't text.
-fn optional(args: &Value, name: &str) -> Result<Option<String>> {
+pub(super) fn optional(args: &Value, name: &str) -> Result<Option<String>> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.trim())
@@ -1193,6 +1193,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let merged = "Pull request #12 was merged: https://github.com/acme/app/pull/12";
         let states = BTreeMap::from([

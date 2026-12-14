@@ -312,6 +312,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         }
     }
 
@@ -466,6 +467,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         states.insert("ok".into(), signed);
         assert_eq!(taking(&states, &none, ""), hold);

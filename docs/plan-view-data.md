@@ -18,6 +18,26 @@ as a live message, `{ "type": "task", "task": … }`. A step's task has `plan` (
 
 Times are milliseconds since 1970 by the agent's clock. Fields that would be empty are left out.
 
+## Cancelling a plan
+
+**Cancel plan** shows the steps running now and their peers, the waiting steps that won't run
+with their pull requests, and the known open pull requests.
+Cancel or Escape closes the dialog without stopping anything. Confirming stops the plan,
+not the pull requests; completed steps keep their results.
+
+The optional **Why?** has the same 300-character limit as **Move to…**. The plan card,
+cancelled steps, saved run report and GitHub plan record show the reason. A reference such
+as `replaced by plan 1942` links to that plan on the card. The terminal's `/cancel <n> [why]`
+and a lead's `cancel_task` (`task_id`, optional `why`) can record the same reason.
+`DELETE /api/tasks/{id}` accepts an optional JSON body, for example
+`{"why":"replaced by plan 1942"}`. An overlong reason returns HTTP 400 without stopping
+the plan. An empty request still cancels it without a reason.
+
+When a ready pull request's merge is held, its progress says who held it and that the boss
+merges it once the hold is released and CI is green, not that it merges on green. Its card says
+since when, and its plan view card for how long. Releasing a hold does not skip reviews,
+sign-offs or checks.
+
 ## Each step
 
 | What the view shows | Where it is |

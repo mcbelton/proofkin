@@ -51,6 +51,10 @@
 //   default for an agent that runs plans and off for a worker (#2347), it says a revert asks
 //   first and how to change its limit, and turns off and on through its own API, saying
 //   "Saving…" and showing a refusal inline.
+// lessons:  the Merging card's lessons pull requests (#2462): each linked repository's open one,
+//   linked, with who merges it and why it waits; Approve merge… shows only where the boss asks,
+//   asks first, says "Approving…" meanwhile, and shows a refusal under the list in the agent's
+//   words; Hold holds one at once and Release… asks first; the empty list says none is open.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -59,7 +63,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "knowledge", "name", "fix-main", "cancel-plan", "lessons"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -100,7 +104,7 @@ mount(index, "header", 'class="topbar"');
 mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page"');
 const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog",
-  "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog"];
+  "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "cancel-plan-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
@@ -366,12 +370,12 @@ run(statement("const repoSettings ="), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
   "plan-work-off", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
-  "share-tasks-", "workiq-budget-", "confirm-cancel"]).join(eol), "app.js");
+  "share-tasks-", "workiq-budget-", "confirm-cancel", "cancel-plan-"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "inbox.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadLessonsPulls, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -1464,6 +1468,51 @@ async function mergingCases() {
 }
 
 // ---------- held ----------
+async function cancelPlanCases() {
+  const steps = [
+    { plan: 7, id: 8, step: "build", target: "builder:app", status: "running" },
+    { plan: 7, id: 9, step: "review", target: "reader", status: "running", pull_request: true,
+      pull: { number: 12, url: "https://github.com/acme/app/pull/12" }, card: { pull: { state: "open" } } },
+    { plan: 8, id: 10, step: "unrelated", target: "other", status: "running" },
+    { plan: 7, id: 11, step: "merged", status: "done", pull: { number: 11 }, card: { pull: { state: "merged" } } },
+    { plan: 7, id: 13, step: "docs", target: "writer:app", status: "waiting" },
+    { plan: 7, id: 14, step: "ship", target: "shipper:app", status: "waiting", pull_request: true,
+      pull: { number: 15, url: "https://github.com/acme/app/pull/15" }, card: { pull: { state: "open" } } },
+  ];
+  sandbox.state.tasks = steps;
+  const opener = document.createElement("button");
+  const open = () => sandbox.cancelTask(steps[0], opener);
+  const dialog = $("#cancel-plan-dialog");
+  await open();
+  assert.ok(dialog.open);
+  assert.match(words(dialog), /build.*builder:app/);
+  assert.match(words(dialog), /review.*reader/);
+  assert.match(words(dialog), /#12/);
+  assert.doesNotMatch(words(dialog), /unrelated|#11\b/);
+  // The waiting steps that won't run, each with its pull request (#2424).
+  assert.equal(words($("#cancel-plan-waiting")),
+    "These waiting steps won't run: docs on writer:app, ship on shipper:app (pull request #15).");
+  assert.match(words($("#cancel-plan-pulls")), /#15 \(ship\)/);
+  $("#cancel-plan-why").value = "not sure";
+  await fire(dialog, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  assert.ok(!requests.some((r) => r.method === "DELETE"));
+  await open();
+  assert.equal($("#cancel-plan-why").value, "");
+  const why = "replaced by plan 1942";
+  $("#cancel-plan-why").value = why;
+  const path = "/api/tasks/8";
+  answer(`DELETE ${path}`, () => { throw new Error("could not save the run"); });
+  await fire($("#cancel-plan-form"), "submit");
+  assert.ok(dialog.open);
+  assert.equal($("#cancel-plan-why").value, why);
+  assert.equal(words($("#cancel-plan-error")), "could not save the run");
+  answer(`DELETE ${path}`, {});
+  assert.deepEqual(await writes(() => fire($("#cancel-plan-form"), "submit")),
+    [{ method: "DELETE", path, body: { why } }]);
+  assert.ok(!dialog.open);
+}
+
 async function heldCases() {
   sandbox.renderTasks = () => sandbox.renderMergeCard();
   S.initSettings(win);
@@ -1682,16 +1731,17 @@ async function fixMainCases() {
   S.initSettings(win);
   await loadAll();
   go("#settings/github");
-  // In GitHub and the tracker, after Cancel CI on conflicts: on by default for an agent that runs
-  // plans, off for a worker, and it says what it does, that a revert asks first, and how to
-  // change the revert's limit.
+  // In GitHub and the tracker, after Cancel CI on conflicts: on by default for a boss, off for a
+  // worker, with the rule Fix main first applies (#2435), and it says what it does, that a
+  // revert asks first, and how to change the revert's limit.
   const box = $('[data-setting="fix-main-first"]');
   assert.ok($("#settings-github").contains(box));
   assert.equal(box.previousElementSibling, $('[data-setting="cancel-ci"]'), "after Cancel CI on conflicts");
   assert.equal(words($("#setting-fix-main-first-h")), "Fix main first");
   const button = $("#plan-fix-main-first");
   const hint = words($("#plan-fix-main-first-hint"));
-  assert.ok(hint.startsWith("On by default for an agent that runs plans (it has squads, workers or plan runs of its own), off for a worker."), hint);
+  assert.ok(hint.startsWith("On by default for a boss, off for a worker. The agent counts as a boss when it has squads, when it has peers on its allowlist and none of them can delegate to it, or when it has plan runs of its own; runs that Fix main first started don't count."), hint);
+  assert.ok(!hint.includes("workers or plan runs of its own"), hint);
   assert.ok(hint.includes("you can still choose Merge anyway on a held pull request's card"), hint);
   assert.ok(hint.includes("it asks you before reverting the pull request that broke main"), hint);
   assert.ok(hint.includes("proofkin plans fix-main-first on --revert-after MINUTES --profile"), hint);
@@ -1722,10 +1772,131 @@ async function fixMainCases() {
   assert.equal(nowValue("fix-main-first"), "On");
 }
 
+// ---------- lessons pull requests ----------
+async function lessonsCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  const list = $("#lessons-pulls");
+  assert.ok($('[data-setting="merge"]').contains(list), "the list is on the Merging card");
+  assert.equal(list.getAttribute("aria-labelledby"), "lessons-pulls-h");
+  assert.equal(words($("#lessons-pulls-h")), "Lessons pull requests");
+  assert.match($("#lessons-pulls-hint").className, /\bmuted\b.*\bsmall\b/);
+  assert.equal($("#lessons-pulls-error").getAttribute("role"), "alert");
+  // The page loads them with the card's settings, and again when the agent says they changed.
+  assert.ok(app.includes("loadMergeFreezeSetting(), loadLessonsPulls(),"), "app.js loads them");
+  assert.ok(app.includes('msg.type === "lessons") loadLessonsPulls();'), "and again when they change");
+
+  // None open.
+  answer("GET /api/lessons/pulls", { pulls: [] });
+  await S.loadLessonsPulls();
+  assert.equal(words(list), "None open.");
+
+  // Each: linked, its repository, who merges it and why it waits; Approve merge… only where the
+  // boss asks for it.
+  const open = (number, repository, more) => ({
+    number, url: `https://github.com/${repository}/pull/${number}`, branch: `proofkin/lessons-${number}`,
+    file: ".proofkin/skills/dev.md", at_unix: 1000, asking: false, ...more,
+  });
+  let pulls = [
+    { name: "app", repository: "ada/app", merge: "ask", pull_request: open(40, "ada/app", { asking: true, asked: "a1".repeat(20), waiting: "ready: waiting for you to approve its merge" }) },
+    { name: "site", repository: "ada/site", merge: "auto", pull_request: open(7, "ada/site", { held: "you" }) },
+    { name: "docs", repository: "ada/docs", merge: "off", pull_request: open(3, "ada/docs", { waiting: "left to you: the boss doesn't merge this repository's lessons pull requests (merge off)" }) },
+  ];
+  answer("GET /api/lessons/pulls", () => ({ pulls }));
+  await S.loadLessonsPulls();
+  const rows = () => list.querySelectorAll("li.merge-hold");
+  assert.deepEqual(rows().map(words), [
+    "#40 · ada/app Merged by the boss, once you approve · ready: waiting for you to approve its merge · at commit a1a1a1a1a1a1 Approve merge… Hold",
+    "#7 · ada/site Merged by the boss, after an hour ready · held by you Release…",
+    "#3 · ada/docs Merged by you, on GitHub · left to you: the boss doesn't merge this repository's lessons pull requests (merge off)",
+  ]);
+  const link = rows()[0].querySelector("a");
+  assert.equal(link.getAttribute("href"), "https://github.com/ada/app/pull/40");
+  assert.equal(link.getAttribute("aria-label"), "Lessons pull request #40 of ada/app (opens a new tab)");
+  const approve = () => list.querySelector('[data-approve-lessons="app"]');
+  assert.equal(approve().getAttribute("aria-label"), "Approve merge of #40 of ada/app");
+
+  // Approve merge… asks first; Cancel approves nothing.
+  approve().focus();
+  const cancelled = writes(() => fire(approve(), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Approve the merge of lessons pull request #40 of ada/app?");
+  assert.match(words($("#confirm-body")), /^The boss merges it at commit a1a1a1a1a1a1 if it is still ready there/);
+  assert.equal(words($("#confirm-ok")), "Approve merge");
+  confirmWith(false);
+  assert.deepEqual(await cancelled, [], "Cancel approves nothing");
+
+  // Confirmed, it approves that one, saying "Approving…" meanwhile; then the list shows it
+  // approved, without the button.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  sandbox.api = async (p, options) => {
+    await gate;
+    return api(p, options);
+  };
+  answer("POST /api/repos/app/lessons/approve", {});
+  const approving = writes(() => fire(approve(), "click"));
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.equal(words(approve()), "Approving…");
+  assert.equal(approve().disabled, true);
+  assert.equal(approve().getAttribute("aria-label"), "Approving the merge of #40 of ada/app");
+  pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, asking: false } }, ...pulls.slice(1)];
+  sandbox.api = api;
+  release();
+  assert.deepEqual(await approving, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head: "a1".repeat(20) } }]);
+  assert.equal(toasts.at(-1).text, "Approved: the boss merges lessons pull request #40 of ada/app once it is still ready");
+  assert.equal(approve(), null);
+  assert.equal(document.activeElement, $("#lessons-pulls-h"));
+
+  // A refusal shows under the list in the agent's words.
+  pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, asking: true } }];
+  await S.loadLessonsPulls();
+  answer("POST /api/repos/app/lessons/approve", () => {
+    throw new Error("no lessons pull request of ada/app asks for its merge to be approved");
+  });
+  const refused = writes(() => fire(approve(), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await refused, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head: "a1".repeat(20) } }]);
+  assert.equal(words($("#lessons-pulls-error")), "no lessons pull request of ada/app asks for its merge to be approved");
+
+  // Hold holds it at once; Release… asks first, saying how it then merges.
+  pulls = [{ name: "site", repository: "ada/site", merge: "auto", pull_request: open(7, "ada/site") }];
+  await S.loadLessonsPulls();
+  const hold = () => list.querySelector('[data-hold-lessons="site"]');
+  assert.equal(hold().getAttribute("aria-label"), "Hold #7 of ada/site");
+  answer("PUT /api/repos/site/lessons/hold", (body) => {
+    pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, held: body.held ? "you" : undefined } }];
+    return {};
+  });
+  hold().focus();
+  assert.deepEqual(await writes(() => fire(hold(), "click")),
+    [{ method: "PUT", path: "/api/repos/site/lessons/hold", body: { held: true } }]);
+  assert.equal(toasts.at(-1).text, "Held lessons pull request #7 of ada/site: the boss doesn't merge it until you release it");
+  assert.equal(words(hold()), "Release…");
+  assert.equal(hold().getAttribute("aria-label"), "Release #7 of ada/site");
+  assert.equal(document.activeElement, hold(), "focus stays on its button");
+  const kept = writes(() => fire(hold(), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Release lessons pull request #7 of ada/site?");
+  assert.equal(words($("#confirm-body")), "The boss merges it once it's ready, as its repository's merge setting says: the boss, after an hour ready.");
+  confirmWith(false);
+  assert.deepEqual(await kept, [], "Cancel releases nothing");
+  const released = writes(() => fire(hold(), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(await released, [{ method: "PUT", path: "/api/repos/site/lessons/hold", body: { held: false } }]);
+  assert.equal(words(hold()), "Hold");
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
-  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases,
+  held: heldCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
+  lessons: lessonsCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

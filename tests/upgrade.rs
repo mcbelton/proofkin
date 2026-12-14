@@ -2250,6 +2250,7 @@ fn reviewed(boss: &Agent, key: &SecretKey, kept: bool) -> StepState {
         model: None,
         note: None,
         pull: None,
+        built_on: None,
     }
 }
 

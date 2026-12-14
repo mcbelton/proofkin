@@ -570,6 +570,11 @@ pub struct TrustStore {
     /// an older peer's, has none: it is unknown, with no Dev Box.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub devices: BTreeMap<String, crate::device::Facts>,
+    /// Peers whose Microsoft Dev Box this agent may start (#886, see [`crate::devbox_wake`]):
+    /// the owner turned waking on for each (`proofkin peers devbox-wake NAME on`). It is off
+    /// for every other peer.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub devbox_wake: BTreeSet<EndpointId>,
     /// Keys a successor statement replaced, by endpoint ID: each works as its successor's
     /// entry until its grace period ends (see [`Self::apply_successors`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -632,6 +637,7 @@ impl Default for TrustStore {
             recovery: BTreeMap::new(),
             os: BTreeMap::new(),
             devices: BTreeMap::new(),
+            devbox_wake: BTreeSet::new(),
             retiring: BTreeMap::new(),
             own_limits_raised: Some(true),
             own_marks: OwnMarks::default(),
@@ -939,6 +945,23 @@ impl TrustStore {
         self.device_facts(name)?.devbox()
     }
 
+    /// Whether this agent may start the allowlisted peer `id`'s Microsoft Dev Box (#886): only
+    /// once the owner turned that on for it. A key a successor statement replaced goes as its
+    /// successor.
+    pub fn wakes_devbox(&self, id: &EndpointId) -> bool {
+        self.get(id)
+            .is_some_and(|peer| self.devbox_wake.contains(&peer.id))
+    }
+
+    /// Lets this agent start peer `id`'s Microsoft Dev Box, or takes that back.
+    pub fn set_devbox_wake(&mut self, id: EndpointId, wake: bool) {
+        if wake {
+            self.devbox_wake.insert(id);
+        } else {
+            self.devbox_wake.remove(&id);
+        }
+    }
+
     /// Moves the trust and grants of each key the successor statements in `chain` replace
     /// to its successor, at `now` (Unix seconds); the old key works as the new one until the
     /// statement's grace period ends. Every statement must be signed by its old key, and
@@ -985,6 +1008,7 @@ impl TrustStore {
             let moved_own = self.own_marks.own_moved.remove(&old);
             let readings = self.machine_readings.remove(&old);
             let carry = !self.follow_ups_without_turns.remove(&old);
+            let wake = self.devbox_wake.remove(&old);
             if let Some(entry) = self.peers.iter().find(|p| p.id == new) {
                 // The new key's own entry stays as its owner set it.
                 moved.push(entry.name.clone());
@@ -1020,6 +1044,7 @@ impl TrustStore {
                 }
                 self.set_machine_readings(new, readings);
                 self.set_follow_ups_carry_turns(new, carry);
+                self.set_devbox_wake(new, wake);
             }
             for retiring in self.retiring.values_mut() {
                 if retiring.successor == old {
@@ -1277,6 +1302,7 @@ impl TrustStore {
         self.own_marks.own_moved.remove(id);
         self.machine_readings.remove(id);
         self.follow_ups_without_turns.remove(id);
+        self.devbox_wake.remove(id);
     }
 
     /// Removes the peer with this name or id; returns whether one was removed.

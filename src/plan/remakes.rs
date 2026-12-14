@@ -128,7 +128,9 @@ impl Remakes {
                 ..
             } => (peer.clone(), error.clone(), machine_stop.clone()),
             StepState::Skipped { reason } => (None, reason.clone(), None),
-            StepState::Cancelled { peer, by } => (peer.clone(), format!("{by} cancelled it"), None),
+            StepState::Cancelled { peer, by, .. } => {
+                (peer.clone(), format!("{by} cancelled it"), None)
+            }
             StepState::Waiting | StepState::WaitingForPeer { .. } | StepState::Running { .. } => {
                 (None, "it didn't end".to_owned(), None)
             }
@@ -229,6 +231,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         }
     }
 

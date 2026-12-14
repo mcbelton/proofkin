@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CANCEL-REASON-2424",
+      "area": "plans",
+      "claim": "Cancel plan names the running steps and their peers, the waiting steps that won't run with their pull requests, and the open pull requests before asking for confirmation. Dismissing sends nothing. A confirmed reason is kept on the cancelled steps, the plan card, the saved run and the redacted GitHub plan record. The card links a named replacement plan. The API refuses a reason over 300 characters without cancelling; without a reason it works as before. The CLI and lead tool can give a reason too.",
+      "tests": [
+        "ui::cancelling_a_plan_asks_what_will_stop_and_sends_only_the_confirmed_reason",
+        "ui::cancelling_a_plan_keeps_why_on_its_steps_and_in_its_saved_report",
+        "lib::tracker::record::a_cancelled_plans_github_record_keeps_its_reason_redacted",
+        "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume",
+        "ui::a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api",
+        "agents::the_cli_saves_a_cancelled_plan_and_resumes_only_its_cancelled_step",
+        "lib::ui::develop::changes::a_step_a_lead_cancels_says_its_lead_session_cancelled_it"
+      ]
+    },
+    {
+      "id": "PLAN-HELD-MERGE-TEXT-2424",
+      "area": "plans",
+      "claim": "A ready pull request's progress names the merge hold or main's failing issue instead of promising an automatic merge on green: while a merge hold is on, it says who held the merge and that the boss merges it once the hold is released and CI is green, never that the boss merges it once it's green. Its task card says who held it and since when, and its plan view card says who held it, for how long, and that the boss merges it once the hold is released and CI is green.",
+      "tests": [
+        "ui::a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking",
+        "ui::a_waiting_plan_graph_card_says_what_it_waits_for",
+        "pull_reviews::during_a_real_break_a_ready_pull_request_waits_while_the_fix_merges_until_the_issue_closes",
+        "pull_reviews::merge_hold_in_plan_text_starts_held_survives_a_restart_and_is_audited_and_commented_once"
+      ]
+    }
+  ]
+}

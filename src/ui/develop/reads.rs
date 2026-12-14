@@ -977,6 +977,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         }
     }
 
@@ -1085,6 +1086,7 @@ mod tests {
                     StepState::Cancelled {
                         peer: None,
                         by: "you".to_owned(),
+                        why: None,
                     },
                 ),
             ],

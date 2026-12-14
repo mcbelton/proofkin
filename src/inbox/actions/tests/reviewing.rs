@@ -62,6 +62,7 @@ impl Planner for WebUi {
     async fn draft(
         &self,
         _goal: &str,
+        _asked: Option<&str>,
         _issue: Option<&str>,
         _read: Option<&ItemText>,
     ) -> std::result::Result<String, String> {
@@ -137,6 +138,7 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         model: Some("claude-opus-5.5".into()),
         note: None,
         pull: None,
+        built_on: None,
     };
     let record = RunRecord {
         id: format!("run-{}", 6 + n),
@@ -160,6 +162,7 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         resumes_plan: None,
         by_watch: false,
         holds: None,
+        via: None,
     };
     record.save(&alice.profile.runs_dir()).unwrap();
 }

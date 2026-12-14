@@ -66,6 +66,14 @@ pub(super) fn safe(text: &str, max: usize) -> String {
     clip(&scrub(text), max)
 }
 
+pub(super) fn cancellation_actor(by: &str, why: Option<&str>) -> String {
+    let by = safe(by, 100);
+    match why {
+        Some(why) => format!("{by}: `{}`", safe(why, 300).replace('`', "'")),
+        None => by,
+    }
+}
+
 /// Local paths (`C:\Users\…`, `\\host\share`, `/home/…`, `~/…`) and endpoint IDs (64
 /// hexadecimal digits) in text, with what comes before them.
 static LOCAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -519,7 +527,9 @@ pub(super) fn run_comment(
             StepState::Done { peer, .. } => format!("done by {peer}"),
             StepState::Failed { .. } => "failed".to_owned(),
             StepState::Skipped { .. } => "skipped".to_owned(),
-            StepState::Cancelled { by, .. } => format!("cancelled by {}", safe(by, 100)),
+            StepState::Cancelled { by, why, .. } => {
+                format!("cancelled by {}", cancellation_actor(by, why.as_deref()))
+            }
             _ => "unfinished".to_owned(),
         };
         md += &format!(
@@ -597,6 +607,7 @@ mod tests {
             model: None,
             note: Some(note.into()),
             pull: None,
+            built_on: None,
         };
         let broke = StepState::Failed {
             peer: Some("worker".into()),

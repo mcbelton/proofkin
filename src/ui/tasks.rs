@@ -943,8 +943,21 @@ fn save_task_run(
 pub(super) async fn cancel_task(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    if !cancel_running(&s, id, s.agent.name())
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Cancel {
+        why: Option<String>,
+    }
+    let why = if body.trim_ascii().is_empty() {
+        None
+    } else {
+        let cancel: Cancel = serde_json::from_slice(&body)
+            .map_err(|e| bad_request(format!("the reason to cancel: {e}")))?;
+        crate::plan::control_reason(cancel.why.as_deref()).map_err(bad_request)?
+    };
+    if !cancel_running(&s, id, s.agent.name(), why.as_deref())
         .await
         .map_err(internal)?
     {
@@ -968,14 +981,19 @@ pub(super) async fn cancel_task(
 }
 
 /// Stops a task or plan. A peer's answer can win the race with a cancellation request.
-pub(super) async fn cancel_running(shared: &Shared, id: u64, by: &str) -> Result<bool, String> {
+pub(super) async fn cancel_running(
+    shared: &Shared,
+    id: u64,
+    by: &str,
+    why: Option<&str>,
+) -> Result<bool, String> {
     let saved = {
         let mut running = shared.running.lock().unwrap();
         match running.get(&id) {
             Some(TaskControl::Plan {
                 cancellation,
                 saved,
-            }) if cancellation.request(by) => Some(saved.clone()),
+            }) if cancellation.request_with_reason(by, why) => Some(saved.clone()),
             Some(TaskControl::Standalone(handle)) => {
                 handle.abort();
                 running.remove(&id);
@@ -1000,10 +1018,10 @@ pub(super) async fn cancel_running(shared: &Shared, id: u64, by: &str) -> Result
     shared.update_task(id, |t| {
         t.finished_ms = Some(now_ms());
         t.status = "cancelled";
-        t.output = Some(if t.workiq {
+        t.output = Some(if t.workiq && why.is_none() {
             chat::workiq_stopped(shared, by)
         } else {
-            cancelled_by(shared, by)
+            cancelled_by(shared, by, why)
         });
         t.progress = None;
         t.clear_review();
@@ -1011,9 +1029,9 @@ pub(super) async fn cancel_running(shared: &Shared, id: u64, by: &str) -> Result
     Ok(true)
 }
 
-pub(super) fn cancelled_by(shared: &Shared, by: &str) -> String {
+pub(super) fn cancelled_by(shared: &Shared, by: &str, why: Option<&str>) -> String {
     let who = if by == shared.agent.name() { "you" } else { by };
-    format!("Cancelled by {who}.")
+    crate::plan::cancellation_text(who, why)
 }
 
 /// The finished plans and tasks `DELETE /api/tasks` clears, by ID: a plan with all its

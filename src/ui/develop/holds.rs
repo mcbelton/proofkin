@@ -1157,6 +1157,7 @@ mod tests {
         let cancelled = StepState::Cancelled {
             peer: None,
             by: "the owner".to_owned(),
+            why: None,
         };
         follow::step_changed(&s, "run-5", 5, "ship", &cancelled);
         assert!(kept(&f).is_empty(), "a step that ended holds nothing");

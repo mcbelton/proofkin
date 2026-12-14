@@ -469,6 +469,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         // A failed step's output holds what its evidence names too.
         let failed = StepState::Failed {

@@ -160,7 +160,7 @@ pub(super) fn options_in_backticks(text: &str) -> String {
 
 /// The steps and the description of plan `lines`, as the parser reads them: each line that
 /// starts one (a step's, or `about:`), and the index of the first line after those under it.
-fn blocks(lines: &[&str]) -> Vec<(usize, usize)> {
+pub(super) fn blocks(lines: &[&str]) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     let mut n = 0;
     while n < lines.len() {

@@ -602,7 +602,7 @@ fn facts(run: &RunRecord, plan: &Plan, trace: &Trace) -> (Value, Option<Vec<Stri
                     trace.and_then(|t| t.unsent_failure.clone()),
                 ),
                 StepState::Skipped { reason } => ("skipped", None, None, Some(clean(reason))),
-                StepState::Cancelled { peer, by } => (
+                StepState::Cancelled { peer, by, .. } => (
                     "cancelled",
                     peer.as_ref(),
                     None,
@@ -1549,6 +1549,7 @@ mod tests {
                     model: None,
                     note: None,
                     pull: None,
+                    built_on: None,
                 },
             ),
             (
@@ -1903,6 +1904,7 @@ mod tests {
             model: model.map(str::to_owned),
             note: None,
             pull: None,
+            built_on: None,
         };
         let states = BTreeMap::from([
             (build.id.clone(), done("RAW-BUILD-OUTPUT", Some(model))),
@@ -1990,6 +1992,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let states = BTreeMap::from([
             ("build".to_owned(), done("RAW-BUILD-OUTPUT")),

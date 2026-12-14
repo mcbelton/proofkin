@@ -22,7 +22,7 @@ pub(super) enum Change {
     RunPlan(String),
     /// A plan kept until an issue or pull request closes (see [`after`]).
     RunPlanAfter(String, after::Trigger),
-    CancelTask(u64),
+    CancelTask(u64, Option<String>),
     /// A stopped run resumed as Resume… does.
     ResumeRun {
         run: String,
@@ -234,11 +234,17 @@ impl Change {
                     after::Trigger { kind, repo, number },
                 ))
             }
-            "cancel_task" => args
-                .get("task_id")
-                .and_then(number_value)
-                .map(Self::CancelTask)
-                .context("give the task's id, as in {\"task_id\": 12}"),
+            "cancel_task" => {
+                let id = args
+                    .get("task_id")
+                    .and_then(number_value)
+                    .context("give the task's id, as in {\"task_id\": 12}")?;
+                let why = upkeep::optional(args, "why")?;
+                Ok(Self::CancelTask(
+                    id,
+                    crate::plan::control_reason(why.as_deref()).map_err(anyhow::Error::msg)?,
+                ))
+            }
             "resume_run" => {
                 let run = run_arg(args)?;
                 let steps = args
@@ -317,7 +323,10 @@ impl Change {
             Self::RunPlanAfter(text, trigger) => {
                 format!("{} once {}", plan_summary(text), trigger.describe())
             }
-            Self::CancelTask(id) => format!("cancel task {id}"),
+            Self::CancelTask(id, why) => match why {
+                Some(why) => format!("cancel task {id}: {why}"),
+                None => format!("cancel task {id}"),
+            },
             Self::ResumeRun { run, ask } => {
                 let mut how: Vec<String> = ask
                     .steps
@@ -560,7 +569,7 @@ fn tool_of(change: &Change) -> &'static str {
         Change::FileIssue(_) => "file_issue",
         Change::RunPlan(_) => "run_plan",
         Change::RunPlanAfter(..) => "run_plan_after",
-        Change::CancelTask(_) => "cancel_task",
+        Change::CancelTask(..) => "cancel_task",
         Change::ResumeRun { .. } => "resume_run",
         Change::CancelRetry(_) => "cancel_retry",
         Change::HoldMerge(_) => holds::TOOL,
@@ -653,8 +662,8 @@ pub(super) async fn carry_out(
                 Err(e) => (None, Err(anyhow!(e))),
             }
         }
-        Change::CancelTask(id) => {
-            let outcome = match super::cancel_running(s, *id, &origin.by()).await {
+        Change::CancelTask(id, why) => {
+            let outcome = match super::cancel_running(s, *id, &origin.by(), why.as_deref()).await {
                 Ok(true) => Ok(Done {
                     text: format!("cancelled task {id}"),
                     result: json!({ "cancelled": id }),
@@ -1275,9 +1284,10 @@ mod tests {
     /// Starts plan `text` as the owner does, and cancels it at its sign-off; the run saved.
     async fn stopped_run(s: &AppState, text: &str) -> String {
         let task = signing_off(s, text).await;
-        let Json(cancelled) = crate::ui::cancel_task(State(s.clone()), Path(task))
-            .await
-            .unwrap();
+        let Json(cancelled) =
+            crate::ui::cancel_task(State(s.clone()), Path(task), Default::default())
+                .await
+                .unwrap();
         let run = cancelled["run"].as_str().unwrap().to_owned();
         let saved = s.info.profile.runs_dir().join(&run).join("run.json");
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1504,7 +1514,10 @@ mod tests {
         let id = f.session_in(Mode::OnItsOwn).await;
         let task = signing_off(&s, "retro: off\nok approve @me Approve the release").await;
         f.script(vec![
-            vec![("cancel_task", json!({ "task_id": task }))],
+            vec![(
+                "cancel_task",
+                json!({ "task_id": task, "why": "release deferred" }),
+            )],
             vec![],
         ]);
         let _ = f.ask(&id, "Stop the release").await.unwrap();
@@ -1520,7 +1533,7 @@ mod tests {
                 .find(|t| t.id == task)
                 .and_then(|t| t.output.clone())
         };
-        let said = format!("Cancelled by lead session \"{title}\".");
+        let said = format!("Cancelled by lead session \"{title}\": release deferred");
         let _ = tokio::time::timeout(Duration::from_secs(10), async {
             while output().as_deref() != Some(said.as_str()) {
                 tokio::time::sleep(Duration::from_millis(20)).await;

@@ -312,9 +312,10 @@ names that ends with it, such as `ui/app/70-live.js`: an overlap names it once.
 Before a step has a commit, the files it changes are a guess from its text: a path counts
 only in a *Change*, *Add … to*, *Edit*, *Remove … from* or *Create* sentence, or a list under
 one, such as *Change src/mcp.rs: …*. A path a sentence only cites, such as *the claims file
-that scripts/evidence.py reads*, makes no overlap at all, so no wait. Once a step has a
-commit, the files that commit's diff changed replace the guess, and a step with an open pull
-request counts that pull request's diff
+that scripts/evidence.py reads* or *as src/x.rs does*, or says not to change, such as *don't
+change src/x.rs*, makes no overlap at all, so no wait. Once a step has a commit, the files
+that commit's diff changed replace the guess, and a step with an open pull request counts
+that pull request's diff
 ([which paths count](../README.md#plans-that-wait-and-plans-that-touch-the-same-files)).
 
 **With a plan that hasn't started.** A plan running here none of whose steps has started,
@@ -545,19 +546,23 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   one it changes (`Add a rule to .proofkin/plan-conventions.md`), counted as for the plan's
   [overlap warnings](../README.md#squads-and-plans): in a sentence that says the step changes
   it, so a path after *Read first*, *Follow* or *see* is only read, and one a sentence only
-  cites doesn't count. Its file tools, and the earlier work it applies (`apply=`, `base=`),
-  are refused any other file there, saying why, so a review step that applies such a
-  change names the file too. Other tasks, such as a pull request step's review and CI-fix
-  rounds, change nothing there, and a credential file there stays refused even when named
-  ([What tasks may do](../README.md#what-tasks-may-do)).
+  cites (*as .proofkin/plan-conventions.md asks*) or says not to change (*don't change X*,
+  *never touch X*, *leave X as it is*) doesn't count
+  ([#2443](https://github.com/mcbelton/proofkin/issues/2443)). Its file tools, and the
+  earlier work it applies (`apply=`, `base=`), are refused any other file there, saying why,
+  so a review step that applies such a change names the file too. Other tasks, such as a pull
+  request step's review and CI-fix rounds, change nothing there, and a credential file there
+  stays refused even when named ([What tasks may do](../README.md#what-tasks-may-do)).
 - **The plan check and the drafter know it.** The plan check refuses a model step that asks
-  to change a path no task may change, with the reason its task would be given, and passes
-  one that names the `.proofkin/` files it changes
-  ([Plan check messages](troubleshooting.md#plan-check-messages)). The drafter is told those
-  paths too, and that a step changes `.proofkin/` files only by naming each one.
-- **A person merges the pull request.** The boss leaves it to you, as it does the
-  [lessons pull requests](skills.md#development-lessons), with automatic merges on too
-  ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+  to change a path no task may change, with the reason its task would be given, with or
+  without an extension (`.env`, `.git/hooks/pre-commit`), and passes one that names the
+  `.proofkin/` files it changes ([Plan check messages](troubleshooting.md#plan-check-messages)).
+  The drafter is told those paths too, and that a step changes `.proofkin/` files only by
+  naming each one.
+- **A person merges the pull request.** The boss leaves it to you, with automatic merges on
+  too ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+  Only [lessons pull requests](skills.md#the-boss-merges-lessons) that change nothing but the
+  development skill's lessons does the boss merge itself.
 
 ## This repository's conventions
 
@@ -586,6 +591,10 @@ The drafter lays out steps that need nothing of each other's work, such as areas
 depend on each other, in parallel, and joins their work in a
 [fan-in step](../README.md#fan-in-steps) before the review; steps that build on each other's
 work stay in order. The pull request after the review opens one pull request with all of it.
+The fan-in keeps, with the run, which version of each earlier step's work each step started
+from, so after a sign-off asks for changes and the boss restarts, is upgraded or resumes the
+run, the join keeps the rework or shows conflicts, never undoes it. A run saved before this
+was kept merges the earlier work in full.
 
 Like skills, plan conventions are trusted like code. A peer never approves a pull request
 that touches `.proofkin/**` on its own, the boss never merges one on its own, and a model's

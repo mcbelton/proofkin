@@ -13,7 +13,10 @@
 //! - **One agent per issue.** The owner's agents share the owner's GitHub account, so the take
 //!   comment ends with a hidden marker naming the agent's endpoint id. An agent leaves an issue
 //!   another agent took to that one, posting no take comment of its own, and takes it over only
-//!   once that agent hasn't acted on it for [`TAKE_OVER_AFTER`] (see [`takers`]).
+//!   once that agent hasn't acted on it for [`TAKE_OVER_AFTER`] (see [`takers`]). Once that
+//!   agent found the issue real, the one that left it holds its merges too. Right before it
+//!   re-runs, comments a verdict or starts a plan, an agent reads again that it still holds the
+//!   issue: of agents whose takes GitHub listed late, only the first acts.
 //! - **Triage.** An issue a workflow opened about a failed run (its author is a bot and its text
 //!   names the run) is triaged, and so is a person's issue that names a run of the repository
 //!   that failed on its default branch. An attempt of the run later than the one it failed on
@@ -21,13 +24,16 @@
 //!   newer run of that workflow on the same branch that passed answers it; else the boss
 //!   re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and waits for the result.
 //!   GitHub refusing that re-run because another already runs (HTTP 403, "This workflow is
-//!   already running") is no verdict: the boss waits for that one. Passed, the issue is
-//!   **flaky**: the boss says so on it with the run, labels it `flaky`, removes `P0`, and drafts
-//!   a plan at priority high that makes each failing test deterministic, finding why it fails
-//!   without a change, never raising a timeout or adding a retry. Failed again, it is a **real**
-//!   break: the boss drafts an urgent plan that names the failing tests, the failing commit, the
-//!   last commit main passed on and the pull requests merged between; its first step finds the
-//!   merge that broke main by testing the merges in that range, then it fixes the break forward.
+//!   already running") is no verdict: the boss waits for that one. Nor is a failure that may
+//!   pass (a server error, a rate limit, a timeout): the next look tries again, and finds the
+//!   attempt if GitHub started it. Only a definitive refusal makes the issue real. Passed, the
+//!   issue is **flaky**: the boss says so on it with the run, labels it `flaky`, removes `P0`,
+//!   and drafts a plan at priority high that makes each failing test deterministic, finding why
+//!   it fails without a change, never raising a timeout or adding a retry. Failed again, it is a
+//!   **real** break: the boss drafts an urgent plan that names the failing tests, the failing
+//!   commit, the last commit main passed on and the pull requests merged between; its first step
+//!   finds the merge that broke main by testing the merges in that range, then it fixes the
+//!   break forward.
 //!   A person's issue that names no failed run on the default branch skips the triage: it is
 //!   **urgent** work, its plan is urgent, and it holds no merge, since `P0` also means a release
 //!   or the boss is blocked.
@@ -53,9 +59,10 @@
 //! The profile setting Fix main first (`proofkin plans fix-main-first on|off`,
 //! `PUT /api/plans/fix-main-first`) lets the boss act on its own for the triage and the plan;
 //! off, it takes no issue and does none of it. Unset, it is on only for an agent that runs plans
-//! for its owner ([`on`]): a worker leaves `P0` issues to its boss.
+//! for its owner ([`on`]): a worker leaves `P0` issues to its boss. The plans Fix main first
+//! starts say they came [`VIA`] it, so they don't make a worker count as one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -94,8 +101,12 @@ pub const TAKE_OVER_AFTER: Duration = Duration::from_secs(60 * 60);
 const RETRY_MS: u64 = 30 * 60 * 1000;
 /// Who drafts and starts the plans, as the activity and the audit say.
 pub const BY: &str = "the boss (Fix main first)";
-/// How the plans it starts say they came.
+/// How the plans it starts say they came, on their steps' cards and in their runs' progress
+/// and records (see [`on`]).
 pub const VIA: &str = "Fix main first";
+/// How the comment that says the triage found an issue real starts: an agent the issue was
+/// left to reads it (see [`takers`]).
+const REAL: &str = "**Real**: ";
 /// The most failing tests and merged pull requests a plan's goal names, and the most characters
 /// of failing tests, which keeps the goal within [`crate::plan_draft::MAX_GOAL`].
 const MAX_TESTS: usize = 20;
@@ -257,7 +268,7 @@ pub struct Taken {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_told: bool,
     /// Its take comment, whose marker names this agent (see [`takers`]): none before it is
-    /// posted, and for an issue taken before the markers.
+    /// posted, and for an issue taken before the markers, until the next look marks its take.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<u64>,
     /// When this agent last showed on the issue that it acts on it (Unix milliseconds): it
@@ -334,19 +345,34 @@ impl State {
             .map(|(number, _)| number)
     }
 
-    /// Stops watching the issues taken, with Fix main first off: they hold no merge and the
-    /// Health card shows none, until a look with it on reads them again. True when that
-    /// changed anything.
+    /// Stops watching the issues taken, and forgets what the agents it left issues to found,
+    /// with Fix main first off: they hold no merge and the Health card shows none, until a look
+    /// with it on reads them again. True when that changed anything.
     fn unwatch(&mut self) -> bool {
         let mut changed = false;
-        for taken in self
-            .repos
-            .values_mut()
-            .flat_map(|issues| issues.issues.values_mut())
-        {
-            changed |= std::mem::replace(&mut taken.open, false);
+        for issues in self.repos.values_mut() {
+            for taken in issues.issues.values_mut() {
+                changed |= std::mem::replace(&mut taken.open, false);
+            }
+            for other in issues.others.values_mut() {
+                changed |= other.verdict.take().is_some();
+            }
         }
         changed
+    }
+
+    /// The runs of the plans the boss started for the issues it took, reverts' included.
+    fn plan_runs(&self) -> BTreeSet<String> {
+        self.repos
+            .values()
+            .flat_map(|issues| issues.issues.values())
+            .flat_map(|taken| {
+                let revert = taken.revert.as_ref().and_then(|r| r.plan.as_ref());
+                [taken.plan.as_ref(), revert]
+            })
+            .flatten()
+            .map(|plan| plan.run.clone())
+            .collect()
     }
 }
 
@@ -444,8 +470,8 @@ pub fn on(profile: &Profile) -> bool {
 }
 
 /// Whether `profile`'s agent runs plans for its owner, as a boss does: it has squads, workers on
-/// its allowlist that it delegates to, or plan runs of its own. A worker has none of these. What
-/// can't be read counts as none.
+/// its allowlist that it delegates to, or plan runs of its own, which those Fix main first
+/// started aren't. A worker has none of these. What can't be read counts as none.
 pub fn runs_plans(profile: &Profile) -> bool {
     let squads = crate::plan::SquadStore::load(&profile.squads_path())
         .is_ok_and(|squads| !squads.squads.is_empty());
@@ -453,36 +479,87 @@ pub fn runs_plans(profile: &Profile) -> bool {
 }
 
 /// Whether `profile`'s allowlist has a worker it delegates to: a peer it doesn't let delegate to
-/// it, by the grants its owner gave it (also while the peer is held). A boss allowlists its
-/// workers so, while a worker's allowlist lets its boss delegate to it.
+/// it, by the grants its owner gave it (also while the peer is held), while no peer may delegate
+/// to it. A boss allowlists its workers so, while a worker's allowlist lets its boss delegate to
+/// it: a worker isn't a boss for the other peers it allowlists that may not delegate to it, as
+/// `proofkin peers allow` adds them without `--delegate` (#2435).
 fn delegates(profile: &Profile) -> bool {
     profile.trust().is_ok_and(|trust| {
-        trust.peers.iter().any(|peer| {
-            trust
-                .unheld(&peer.id)
-                .is_some_and(|peer| !peer.can_delegate)
-        })
+        let peers: Vec<_> = trust
+            .peers
+            .iter()
+            .filter_map(|peer| trust.unheld(&peer.id))
+            .collect();
+        !peers.is_empty() && peers.iter().all(|peer| !peer.can_delegate)
     })
 }
 
 /// Whether `profile` has plan runs of its own: one that waits or runs (kept for a restart), or
 /// one saved with its plan's id (see [`crate::runs::RunRecord::plan`]), which a team run a lead
-/// ran for another agent doesn't have.
+/// ran for another agent doesn't have. A run Fix main first started isn't one (#2435): its
+/// progress and record say it came [`VIA`] it. Of the runs saved before they said so, those of
+/// the plans `fix-main.json` keeps aren't either, nor the runs that resume them.
 fn ran_plans(profile: &Profile) -> bool {
     #[derive(Deserialize)]
     struct Saved {
         #[serde(default)]
         plan: Option<u64>,
+        #[serde(default)]
+        via: Option<String>,
+        #[serde(default)]
+        resumes: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Going {
+        #[serde(default)]
+        run_id: String,
+        #[serde(default)]
+        via: Option<String>,
+        #[serde(default)]
+        resumes: Option<Resuming>,
+    }
+    #[derive(Deserialize)]
+    struct Resuming {
+        run: String,
     }
     let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let going = entries(profile.runs_in_progress_dir())
-        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"));
-    going
-        || entries(profile.runs_dir()).any(|entry| {
-            std::fs::read(entry.path().join("run.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-                .is_some_and(|run| run.plan.is_some())
+    let read = |path: PathBuf| std::fs::read(path).ok();
+    // The runs Fix main first started, by id.
+    let mut fixing = State::load(profile)
+        .map(|state| state.plan_runs())
+        .unwrap_or_default();
+    // Oldest first: a run comes after the run it resumes.
+    let mut saved: Vec<(String, PathBuf)> = entries(profile.runs_dir())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect();
+    saved.sort();
+    for (id, dir) in saved {
+        let Some(run) = read(dir.join("run.json"))
+            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
+            .filter(|run| run.plan.is_some())
+        else {
+            continue;
+        };
+        let resumes_fix = run.resumes.is_some_and(|earlier| fixing.contains(&earlier));
+        if !(run.via.as_deref() == Some(VIA) || resumes_fix || fixing.contains(&id)) {
+            return true;
+        }
+        fixing.insert(id);
+    }
+    entries(profile.runs_in_progress_dir())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| read(entry.path()))
+        .filter_map(|bytes| serde_json::from_slice::<Going>(&bytes).ok())
+        .any(|run| {
+            let resumes_fix = run
+                .resumes
+                .is_some_and(|earlier| fixing.contains(&earlier.run));
+            !(run.via.as_deref() == Some(VIA) || resumes_fix || fixing.contains(&run.run_id))
         })
 }
 
@@ -657,10 +734,12 @@ impl Intake<'_> {
     /// on it (see [`takers`]): kept before anything else, then commented on, said in the feed and
     /// kept in the audit log. A person's issue is taken only when its author can push to `repo`
     /// (else it is left alone, and looked at again next time); it is triaged when it names a run
-    /// of `repo` that failed on `branch`, the default branch, else it is urgent.
+    /// of `repo` that failed on `branch`, the default branch, else it is urgent. An issue left to
+    /// another agent is read until this agent knows what that agent found (see
+    /// [`Intake::follow`]).
     async fn take(&mut self, repo: &str, branch: &str, issue: &OpenIssue) -> Result<()> {
         if self.left(repo, issue.number) {
-            return Ok(());
+            return self.follow(repo, issue).await;
         }
         let source = match run_named(&issue.body) {
             Some(run) if issue.bot => Source::Workflow { run },
@@ -675,7 +754,9 @@ impl Intake<'_> {
             }
         };
         let (mine, over) = match self.claim(repo, issue.number).await? {
-            Claim::Other(other) => return self.leave(repo, issue.number, &issue.title, other),
+            Claim::Other(other) => {
+                return self.leave(repo, issue.number, &issue.title, &issue.url, other, false);
+            }
             Claim::Mine(mark) => (Some(mark), None),
             Claim::Idle(other) => (None, Some(other)),
             Claim::Free => (None, None),
@@ -739,7 +820,9 @@ impl Intake<'_> {
     }
 
     /// Takes taken issue `number` of `repo` as far as it can go now, while this agent acts on it
-    /// (see [`takers`]): its triage, its verdict told, and its plan drafted and started.
+    /// (see [`takers`]): its triage, its verdict told, and its plan drafted and started. Right
+    /// before each act it can't take back, it reads again that it still holds the issue (see
+    /// [`Intake::still_holds`]).
     async fn advance(&mut self, repo: &str, number: u64) -> Result<()> {
         if !self.holds(repo, number).await? {
             return Ok(());
@@ -770,6 +853,10 @@ impl Intake<'_> {
         };
         if !taken.told {
             self.tell_verdict(repo, number, verdict).await?;
+            if self.taken(repo, number).is_none() {
+                // Another agent's take came first: the issue is left to that one.
+                return Ok(());
+            }
         }
         match verdict {
             Verdict::Flaky => {
@@ -871,16 +958,22 @@ impl Intake<'_> {
         Ok(run.failed().then_some(run.attempt))
     }
 
-    /// Re-runs the failed jobs of `run`, which failed on its latest attempt, for issue
-    /// `number`: its next attempt answers the triage once it ends, also when GitHub refuses
-    /// the re-run because one that another agent or a person started already runs. Any other
-    /// refusal answers it now: a real break.
+    /// Re-runs the failed jobs of `run`, which failed on its latest attempt, for issue `number`,
+    /// while this agent still holds it (see [`Intake::still_holds`]): its next attempt answers
+    /// the triage once it ends, also when GitHub refuses the re-run because one that another
+    /// agent or a person started already runs. A definitive refusal ([`refused`]) answers it
+    /// now: a real break. Any other failure (a server error, a rate limit, a timeout, no
+    /// connection) fails: the next look tries again, unless it finds the attempt GitHub started
+    /// though its answer was lost.
     async fn rerun_once(
         &mut self,
         repo: &str,
         number: u64,
         run: &Run,
     ) -> Result<Option<(Verdict, String)>> {
+        if !self.still_holds(repo, number).await? {
+            return Ok(None);
+        }
         match self.gh.rerun_failed(repo, run.id).await {
             Ok(Rerun::Started) => {
                 self.change(repo, number, |t| t.rerun = Some(run.attempt))?;
@@ -898,7 +991,7 @@ impl Intake<'_> {
                 self.rerun_elsewhere(repo, number, run, run.attempt)?;
                 Ok(None)
             }
-            Err(e) => Ok(Some((
+            Err(e) if refused(&format!("{e:#}")) => Ok(Some((
                 Verdict::Real,
                 format!(
                     "GitHub didn't re-run the failed jobs of [run {}]({}) ({}), so the boss takes \
@@ -907,6 +1000,11 @@ impl Intake<'_> {
                     run.url,
                     crate::runs::one_line(&format!("{e:#}"))
                 ),
+            ))),
+            Err(e) => Err(e.context(format!(
+                "re-running the failed jobs of run {} (the next look tries again, unless that \
+                 attempt started)",
+                run.id
             ))),
         }
     }
@@ -969,7 +1067,7 @@ impl Intake<'_> {
     }
 
     /// Says what the triage of issue `number` found: on the issue, in the feed and in the
-    /// audit log.
+    /// audit log, while this agent still holds the issue (see [`Intake::still_holds`]).
     async fn tell_verdict(&mut self, repo: &str, number: u64, verdict: Verdict) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -987,7 +1085,7 @@ impl Intake<'_> {
             ),
             Verdict::Real => (
                 format!(
-                    "**Real**: {answer}. Main is broken. The boss drafts an urgent plan: its first \
+                    "{REAL}{answer}. Main is broken. The boss drafts an urgent plan: its first \
                      step finds which merge broke main{}, then it fixes the break forward.",
                     taken.facts.as_ref().map(range_words).unwrap_or_default()
                 ),
@@ -997,6 +1095,10 @@ impl Intake<'_> {
             // Said as it was taken (see [`will_do`]).
             Verdict::Urgent => return self.change(repo, number, |t| t.told = true),
         };
+        // Another agent's take may have come first, listed late: that one tells.
+        if !self.still_holds(repo, number).await? {
+            return Ok(());
+        }
         self.gh.comment(repo, number, &body).await?;
         self.change(repo, number, |t| t.told = true)?;
         self.boss.tell("info", &said);
@@ -1081,8 +1183,10 @@ impl Intake<'_> {
         Ok(true)
     }
 
-    /// Drafts and starts the plan of issue `number`, at its verdict's priority; a draft or
-    /// start that fails is said once, and tried again [`RETRY_MS`] later.
+    /// Drafts and starts the plan of issue `number`, at its verdict's priority, while this agent
+    /// still holds the issue (see [`Intake::still_holds`]); a draft or start that fails is said
+    /// once, and tried again [`RETRY_MS`] later, but a failed read of who holds the issue fails
+    /// the look, and the next one tries again.
     async fn plan(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -1109,6 +1213,9 @@ impl Intake<'_> {
             Ok(text) => crate::plan::with_priority(&text, priority),
             Err(e) => return self.failed(repo, number, "draft its plan", &e),
         };
+        if !self.still_holds(repo, number).await? {
+            return Ok(());
+        }
         let (plan, run) = match self.boss.start(text).await {
             Ok(started) => started,
             Err(e) => return self.failed(repo, number, "start its plan", &e),
@@ -1246,6 +1353,20 @@ fn rerun_answer(run: &Run) -> (Verdict, String) {
     (verdict, answer)
 }
 
+/// Whether `said`, why GitHub didn't re-run a run's failed jobs as the GitHub CLI reports it, is
+/// a definitive refusal: GitHub answered with an HTTP 4xx status ("… (HTTP 422)") other than a
+/// rate limit's or a timeout's, as for a missing permission or a run too old to re-run. A failed
+/// connection, a timeout, a server error (5xx) or a rate limit isn't one: the re-run may pass
+/// later, and GitHub may even have started it though its answer was lost.
+fn refused(said: &str) -> bool {
+    let status = said
+        .rsplit_once("(HTTP ")
+        .and_then(|(_, rest)| rest.get(..3)?.parse::<u16>().ok());
+    let limited = crate::github::secondary_rate_limit(said)
+        || said.to_ascii_lowercase().contains("rate limit");
+    !limited && status.is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 429))
+}
+
 /// What the boss says it will do with `taken`, as it takes it.
 fn will_do(taken: &Taken) -> String {
     let triage = |run: u64| {
@@ -1375,6 +1496,44 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
                 ),
                 Priority::Urgent,
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #2435: of GitHub's failures of a re-run, as the GitHub CLI reports them, only an
+    /// HTTP 4xx other than a rate limit's refuses it for good. A server error, a rate limit, a
+    /// timeout or a failed connection may pass, or hide a re-run GitHub started.
+    #[test]
+    fn only_a_4xx_other_than_a_rate_limit_refuses_a_rerun_for_good() {
+        let said = |message: &str, status: u16| {
+            format!(
+                "POST repos/acme/app/actions/runs/100/rerun-failed-jobs: {message} ({message} \
+                 (HTTP {status}))"
+            )
+        };
+        for refusal in [
+            said("Resource not accessible by integration", 403),
+            said("Not Found", 404),
+            said("Unable to retry this workflow run", 422),
+        ] {
+            assert!(refused(&refusal), "{refusal}");
+        }
+        for passing in [
+            said("Bad Gateway", 502),
+            said("Server Error", 500),
+            said("API rate limit exceeded for user ID 1.", 403),
+            said("You have exceeded a secondary rate limit.", 403),
+            said("Too Many Requests", 429),
+            "GitHub didn't answer within 30s".to_owned(),
+            "POST repos/acme/app/actions/runs/100/rerun-failed-jobs: the GitHub CLI failed: error \
+             connecting to api.github.com"
+                .to_owned(),
+        ] {
+            assert!(!refused(&passing), "{passing}");
         }
     }
 }

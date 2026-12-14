@@ -412,7 +412,9 @@ impl ContinuedPull {
             {
                 (peer, machine_stop.as_ref().unwrap_or(error).clone())
             }
-            StepState::Cancelled { peer, by } => (peer, format!("the step was cancelled by {by}")),
+            StepState::Cancelled { peer, by, .. } => {
+                (peer, format!("the step was cancelled by {by}"))
+            }
             _ => return None,
         };
         receipt.pull.repository()?;
@@ -706,6 +708,7 @@ fn signed_work(
             model: _,
             note: _,
             pull: _,
+            built_on: _,
         } = states.get(&id)?
         else {
             return None;
@@ -887,6 +890,12 @@ fn prepare_with(
                 &result_labels(&states[&target]).unwrap_or_default(),
                 &found_labels,
             );
+            // Done again from that work, it keeps what that started from (#2480).
+            let built_on = patch
+                .as_ref()
+                .and(states.get(&target))
+                .and_then(StepState::built_on)
+                .cloned();
             let rework = redo.entry(target).or_insert_with(|| Rework {
                 signoff: name.clone(),
                 by: peer.to_owned(),
@@ -895,6 +904,7 @@ fn prepare_with(
                 labels: Vec::new(),
                 previous_answer: None,
                 found: Vec::new(),
+                built_on,
             });
             rework.labels = union_labels(&rework.labels, &labels);
             rework.found.push(Found {
@@ -1036,7 +1046,7 @@ fn can_retarget(step: &Step, state: Option<&StepState>) -> bool {
     step.runs_model()
         || step.team.is_some()
         // A step cancelled while waiting on pause hasn't opened a pull request.
-        || (step.pr && matches!(state, Some(StepState::Cancelled { peer: None, by: _ })))
+        || (step.pr && matches!(state, Some(StepState::Cancelled { peer: None, .. })))
 }
 
 /// Whether `state` is a done step's that committed work.
@@ -1571,12 +1581,16 @@ impl Resumed {
 /// Marks `run` as the run that resumes `earlier`: it says so, naming that run's plan, it
 /// starts when that one did (so the reused steps' evidence falls within it), and it knows the
 /// keys of the peers that did the reused steps, as that run knew them. It carries the session
-/// keeping watch as its origin when `earlier` did (#1814, see [`RunRecord::by_watch`]).
+/// keeping watch as its origin when `earlier` did (#1814, see [`RunRecord::by_watch`]), and
+/// where `earlier` was started, unless it says where it was (#2435, see [`RunRecord::via`]).
 pub fn mark(run: &mut RunRecord, earlier: &RunRecord) {
     run.resumes = Some(earlier.id.clone());
     run.resumes_plan = earlier.plan;
     run.started_unix = earlier.started_unix;
     run.by_watch |= earlier.by_watch;
+    if run.via.is_none() {
+        run.via.clone_from(&earlier.via);
+    }
     let reused: BTreeSet<&str> = earlier
         .steps
         .iter()
@@ -2172,6 +2186,7 @@ mod tests {
                     model: None,
                     note: None,
                     pull: None,
+                    built_on: None,
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
@@ -2375,6 +2390,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let stopped = StepState::failed(Some("w".into()), "w stopped".into());
         let skipped = StepState::Skipped {
@@ -2577,6 +2593,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let failed = StepState::failed(Some("w".into()), "broke".into());
         let skipped = StepState::Skipped {
@@ -2670,6 +2687,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             };
             // Older runs marked the model step done even though the boss had no work to send.
             let failed = StepState::failed(None, "step impl left no work to use".into());
@@ -2751,6 +2769,7 @@ review after impl @w:app apply=impl check it";
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             };
             (id.to_owned(), state)
         };
@@ -2773,6 +2792,7 @@ review after impl @w:app apply=impl check it";
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let missing = StepState::failed(None, "step docs left no patch to apply".into());
         let states = BTreeMap::from([
@@ -2798,6 +2818,7 @@ review after impl @w:app apply=impl check it";
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let failed = StepState::failed(Some("w3".into()), "broke".into());
         saved(
@@ -2949,6 +2970,7 @@ review after impl @w:app apply=impl check it";
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             }
         };
         let failed = StepState::failed(None, "worker holds the branch from step review".into());
@@ -2967,5 +2989,68 @@ review after impl @w:app apply=impl check it";
             BTreeSet::from(["ship".to_owned()])
         );
         assert!(kept(reviewed(None)).is_empty());
+    }
+
+    /// Issue #2480: a step a resumed run's failed step sends its work back to is done again
+    /// from that work, and keeps what the work started from as the stopped run kept it, after
+    /// the resuming run restarts too.
+    #[test]
+    fn a_step_sent_back_keeps_what_its_earlier_work_was_built_on() {
+        let (worker, boss) = (
+            iroh::SecretKey::generate(),
+            iroh::SecretKey::generate().public(),
+        );
+        let text = "core @worker:app Write it\n\
+                    docs after core @worker:app apply=core Document it\n\
+                    check after docs @worker:app apply=docs Check it";
+        let made = |id: &str, task: u64, patch: &str, from: BTreeMap<String, String>| {
+            let mut evidence = crate::evidence::Evidence::new(
+                EvidenceKind::Task,
+                "worker",
+                worker.public(),
+                boss,
+                task,
+            );
+            evidence.git = Some(GitCommit {
+                branch: format!("p2p/boss/{task}-1"),
+                base: "base".into(),
+                commit: Some(format!("c{task}")),
+                files: vec![format!("{id}.rs")],
+                patch_sha256: Some(crate::evidence::sha256_hex(patch.as_bytes())),
+                merged: None,
+                left_out: Vec::new(),
+            });
+            StepState::Done {
+                peer: "worker".into(),
+                output: format!("did {id}"),
+                evidence: Some(evidence.sign(&format!("did {id}"), &worker)),
+                verified: true,
+                patch: Some(patch.into()),
+                model: None,
+                note: None,
+                built_on: Some(from),
+            }
+        };
+        let core_from = BTreeMap::from([("core".to_owned(), crate::evidence::sha256_hex(b"C"))]);
+        let runs = tempfile::tempdir().unwrap();
+        let ended = [
+            ("core", made("core", 1, "C", BTreeMap::new())),
+            ("docs", made("docs", 2, "C+D", core_from.clone())),
+            (
+                "check",
+                StepState::failed(Some("worker".into()), "it is wrong".into()),
+            ),
+        ];
+        saved(runs.path(), &boss.to_string(), text, &ended);
+        let ask = Ask::of_cli(&["check".into()], &[], Some("fix it".into())).unwrap();
+        let resumed = prepare(runs.path(), "run-1", &boss.to_string(), &ask).unwrap();
+        assert_eq!(resumed.runs, ["docs", "check"]);
+        let redo = &resumed.resume().redo["docs"];
+        assert_eq!(redo.patch.as_deref(), Some("C+D"));
+        assert_eq!(redo.built_on.as_ref(), Some(&core_from));
+        // Kept for a restart with the run that resumes it.
+        let kept = serde_json::to_string(&resumed.resuming()).unwrap();
+        let kept: Resuming = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept.redo["docs"].built_on.as_ref(), Some(&core_from));
     }
 }

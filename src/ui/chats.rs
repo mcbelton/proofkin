@@ -810,7 +810,7 @@ pub(super) async fn delete(
         .collect();
     for task in coming {
         // One that ends meanwhile has nothing left to stop.
-        let _ = super::tasks::cancel_running(&s, task, s.agent.name()).await;
+        let _ = super::tasks::cancel_running(&s, task, s.agent.name(), None).await;
     }
     let at = now();
     if !Conversations::of(&s.info.profile)

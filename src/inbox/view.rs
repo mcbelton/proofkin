@@ -330,6 +330,7 @@ pub fn follow_json(follow: &Followed) -> Value {
     value["what"] = json!(follow.thing.describe());
     value["until_shown"] = json!(follow.until.describe());
     value["shown"] = json!(follow.describe());
+    value["looks_instead"] = json!(follow.looks_instead());
     value["started_ms"] = ms(follow.started);
     value["deadline_ms"] = ms(follow.deadline);
     value["next_ms"] = follow.next.map_or(Value::Null, ms);
@@ -381,6 +382,9 @@ where
             (_, None) => "at the agent's next look".to_owned(),
         };
         rows.push(("next look", next));
+        if let Some(instead) = follow.looks_instead() {
+            rows.push(("listening", plain(&instead, super::MAX_TEXT_CHARS)));
+        }
         rows.push(("deadline", when(follow.deadline, tz)));
         if follow.failures > 0 {
             let missed = follow.missed.as_deref().unwrap_or_default();

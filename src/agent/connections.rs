@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::approvals::ApprovalAsk;
+use super::devbox_wakes::Hold;
 use super::tasks::clean_stop_reason;
 use super::{
     DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, Inner, Outage,
@@ -205,6 +206,8 @@ impl Inner {
         self.departed.lock().unwrap().remove(&id);
         // So is one that restarted onto an upgrade (#2111).
         self.upgrades.holds.connected(id);
+        // Its Dev Box runs (#886).
+        self.wakes.connected(&id);
         // A peer back within the disconnect grace was never reported gone, so it
         // isn't reported as joining again either.
         if self.announced.lock().unwrap().insert(id) {
@@ -224,7 +227,11 @@ impl Inner {
         outcome
     }
 
-    fn unregister(self: &Arc<Self>, id: EndpointId, conn_id: u64) -> Option<oneshot::Receiver<()>> {
+    pub(super) fn unregister(
+        self: &Arc<Self>,
+        id: EndpointId,
+        conn_id: u64,
+    ) -> Option<oneshot::Receiver<()>> {
         let mut peers = self.peers.lock().unwrap();
         peers.get(&id).filter(|p| p.conn_id == conn_id)?;
         let handle = peers.remove(&id).expect("connection is still registered");
@@ -282,7 +289,7 @@ impl Inner {
         true
     }
 
-    async fn watch_disconnect(
+    pub(super) async fn watch_disconnect(
         self: Arc<Self>,
         id: EndpointId,
         conn_id: u64,
@@ -290,6 +297,8 @@ impl Inner {
         reconnected: oneshot::Receiver<()>,
     ) {
         let mut shutdown = self.shutdown.subscribe();
+        // A plan step it ran waits for it: its Dev Box is woken, if it is one to wake (#886).
+        self.wake_for_steps(id);
         tokio::select! {
             _ = shutdown.wait_for(|stopping| *stopping) => {},
             _ = reconnected => {},
@@ -334,6 +343,8 @@ impl Inner {
     /// the outage, not what it used of the grace, until its peer stays back the whole grace
     /// (see [`Self::renew_grace`]): a peer that drops and comes back over and over doesn't hold
     /// a step forever, but one back that long that drops again gets the whole grace again.
+    /// While its Dev Box is being woken (#886), its time away doesn't count until it runs, and
+    /// counts after all if its start fails (see [`super::devbox_wakes`]).
     /// Ends once no step waits for `peer`, or with the outage.
     async fn wait_out_steps(&self, peer: EndpointId, conn_id: u64) {
         loop {
@@ -357,6 +368,8 @@ impl Inner {
             return false;
         }
         let grace = self.step_task_grace;
+        // While its Dev Box is woken, its away time waits to count until the start ends (#886).
+        let hold = self.wakes.hold(&peer);
         let mut waiting = false;
         let over: Vec<(u64, super::PendingTask)> = self
             .pending
@@ -365,6 +378,15 @@ impl Inner {
             .extract_if(|_, task| {
                 if task.peer != peer || !task.is_plan_step() {
                     return false;
+                }
+                match hold {
+                    Hold::Waking => {
+                        task.outages.held += awake;
+                        waiting = true;
+                        return false;
+                    }
+                    Hold::Failed => task.outages.away += std::mem::take(&mut task.outages.held),
+                    Hold::None => task.outages.held = Duration::ZERO,
                 }
                 task.outages.away += awake;
                 let over = task.outages.away >= grace;
@@ -398,6 +420,7 @@ impl Inner {
                     task.outages.back_on = None;
                     task.outages.count = 0;
                     task.outages.away = Duration::ZERO;
+                    task.outages.held = Duration::ZERO;
                 }
             }
         });
@@ -1049,6 +1072,8 @@ impl Inner {
     /// Tells the tasks waiting for `peer` that it dropped and they wait for it: a plan step
     /// for what is left of its grace, after its peer's earlier outages (#2260).
     fn report_reconnecting(&self, peer: &EndpointId, name: &str) {
+        // Its Dev Box is being woken, or was (#886).
+        let wake = self.wakes.current(peer);
         for task in self.pending.lock().unwrap().values() {
             if &task.peer == peer
                 && let Some(progress) = &task.progress
@@ -1058,7 +1083,9 @@ impl Inner {
                 } else {
                     self.task_grace
                 };
-                let text = if task.outages.count > 1 {
+                let text = if let Some(wake) = wake.as_ref().filter(|_| task.is_plan_step()) {
+                    self.waking_text(name, task, wake)
+                } else if task.outages.count > 1 {
                     let left = grace.saturating_sub(task.outages.away);
                     format!(
                         "lost the connection to {name} again; waiting up to {} s more for it to \

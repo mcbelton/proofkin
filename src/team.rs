@@ -653,10 +653,13 @@ impl TeamRunner {
         record.workiq.clear();
         record.lessons = None;
         // So do the pull requests its steps ended with (#2468): a requester that doesn't know
-        // them would drop them and find the signed record changed.
+        // them would drop them and find the signed record changed. So does what each step's
+        // work was made on (#2480): a requester on an older release would drop it, and so not
+        // check the signature of the evidence it goes in.
         for s in &mut record.steps {
-            if let StepState::Done { pull, .. } = &mut s.state {
+            if let StepState::Done { pull, built_on, .. } = &mut s.state {
                 *pull = None;
+                *built_on = None;
             }
         }
 
@@ -838,12 +841,12 @@ pub fn sub_step(step: &Step, state: &StepState) -> SubStep {
             sub.status = "skipped".into();
             sub.text = reason.clone();
         }
-        StepState::Cancelled { peer, by } => {
+        StepState::Cancelled { peer, by, why } => {
             sub.status = "cancelled".into();
             if let Some(peer) = peer {
                 sub.target = peer.clone();
             }
-            sub.text = format!("Cancelled by {by}.");
+            sub.text = crate::plan::cancellation_text(by, why.as_deref());
         }
     }
     sub

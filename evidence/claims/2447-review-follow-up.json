@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-AS-DOES-NAMES-2447",
+      "area": "plans",
+      "claim": "A path a plan step cites as what it does likewise, with as before it and does, do or did after it, isn't a file the step changes, also right after what a change word changes and with an adverb or another path between: \"Add retries as src/github.rs already does.\" and \"Add tests as src/a.rs and src/b.rs do.\" name no file the step changes, so they make no overlap, grant no write and aren't refused.",
+      "tests": [
+        "lib::plan::waits::a_path_cited_as_doing_likewise_is_not_one_the_step_changes"
+      ]
+    },
+    {
+      "id": "PLAN-CHECK-GITMODULES-2447",
+      "area": "plans",
+      "claim": "The plan check refuses a model step that asks to change .gitmodules, a protected file named bare, with the reason its task would be given (tool configuration that could run code), before the run; a step that names it only to read passes.",
+      "tests": [
+        "lib::plan::checking::the_plan_check_refuses_a_step_that_asks_to_change_gitmodules"
+      ]
+    },
+    {
+      "id": "MERGE-HOLD-OWNER-WORDS-2447",
+      "area": "plans",
+      "claim": "A held ready pull request's card promises the boss's merge only when the boss merges it: one its owner merges (merge=owner, or plan_merge not auto) says \"ready for you to merge; merge held by X until released\".",
+      "tests": [
+        "lib::plan::merges::a_held_pull_request_its_owner_merges_promises_no_merge_by_the_boss"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-HOLD-READ-RETRY-2447",
+      "area": "fix main first",
+      "claim": "Fix main first: a failed read of who holds an issue right after its plan was drafted records no problem and costs no 30-minute wait: the look reports it, says nothing of a plan it couldn't start, and the next look drafts again and starts the plan.",
+      "tests": [
+        "fix_main::a_failed_read_of_who_holds_the_issue_after_drafting_is_tried_again_on_the_next_look"
+      ]
+    }
+  ]
+}

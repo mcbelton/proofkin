@@ -630,7 +630,10 @@ pub(crate) fn check_resume_members(
 /// can take it (#1943). A pull request step follows `branch`, where a member counts its rounds
 /// once (#2205). Work in a work repository's folder, or carrying Microsoft 365 content or the
 /// results of a step in such a folder (`carries`), goes only to a company-managed machine
-/// (#2311, see [`super::managed`]).
+/// (#2311, see [`super::managed`]). With `wakes`, for work placed to be sent, not only checked:
+/// while every member that could take a squad step is full, the Dev Box of another member that
+/// could is woken, the step's card saying so, whether its work is queued on a member or waits
+/// here for one (#886, see [`super::devbox_waits`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_peer(
     agent: &Agent,
@@ -644,6 +647,7 @@ pub(super) fn pick_peer(
     holder: Option<&str>,
     branch: Option<&str>,
     gate_folders: bool,
+    wakes: bool,
     carries: &super::managed::Carries,
     route_refusal: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Result<Choice> {
@@ -718,9 +722,9 @@ pub(super) fn pick_peer(
     );
     // Never on a member whose machine isn't company-managed, for work that stays on managed
     // machines (#2311).
-    let kept_off =
-        super::managed::kept_off(step, &peers, squads, &fresh_recipients(agent, ctx), carries);
-    super::managed::around(step, &peers, squads, &kept_off, |peers| {
+    let recipients = fresh_recipients(agent, ctx);
+    let kept_off = super::managed::kept_off(step, &peers, squads, &recipients, carries);
+    let chosen = super::managed::around(step, &peers, squads, &kept_off, |peers| {
         super::absences::around(peers, &leaving, |peers| {
             choose_peer_with(
                 step,
@@ -739,6 +743,25 @@ pub(super) fn pick_peer(
                 &route_refusal,
             )
         })
+    });
+    // Every member that could take it is full: another member's Dev Box is woken, while its
+    // work waits for a member, not for a step that fails now (#886), nor for a check.
+    if !wakes {
+        return chosen;
+    }
+    super::devbox_waits::with_squad_wake(chosen, || {
+        super::devbox_waits::squad_wake(
+            agent,
+            step,
+            squads,
+            &peers,
+            &kept_off,
+            folders.as_ref(),
+            route.map(|route| &route.tried),
+            &recipients,
+            carries,
+            &route_refusal,
+        )
     })
 }
 
@@ -881,7 +904,9 @@ pub fn squad_member(
 /// A standalone squad task's member and the reason when machine load changes the pick. A task
 /// with images goes only to a member that takes them (see [`squad_choice_with`]). One in a work
 /// repository's folder, by the owner's work accounts too, or with Microsoft 365 content or Work
-/// IQ (`mcp=workiq`) goes only to a member on a company-managed machine (#2311).
+/// IQ (`mcp=workiq`) goes only to a member on a company-managed machine (#2311). It is for a
+/// task being sent: while every member that could take it is full, it wakes another member's
+/// Dev Box (#886).
 pub fn squad_choice(
     agent: &Agent,
     squads: &SquadStore,
@@ -889,11 +914,20 @@ pub fn squad_choice(
     task: &LlmTask,
     tried: &HashSet<String>,
 ) -> Result<Choice> {
-    squad_choice_with(agent, squads, squad, task, tried, !task.images.is_empty())
+    squad_pick(
+        agent,
+        squads,
+        squad,
+        task,
+        tried,
+        !task.images.is_empty(),
+        true,
+    )
 }
 
-/// [`squad_choice`], among the members that take images with `task` (its provider and model,
-/// see [`Agent::takes_images`]) when `images`: the others refuse it, saying why.
+/// [`squad_choice`] as a check of where the task could go, which wakes no Dev Box: among the
+/// members that take images with `task` (its provider and model, see [`Agent::takes_images`])
+/// when `images`, the others refusing it, saying why.
 pub fn squad_choice_with(
     agent: &Agent,
     squads: &SquadStore,
@@ -901,6 +935,20 @@ pub fn squad_choice_with(
     task: &LlmTask,
     tried: &HashSet<String>,
     images: bool,
+) -> Result<Choice> {
+    squad_pick(agent, squads, squad, task, tried, images, false)
+}
+
+/// [`squad_choice`], among the members that take images with `task` when `images`, waking a
+/// member's Dev Box only when `wakes`.
+fn squad_pick(
+    agent: &Agent,
+    squads: &SquadStore,
+    squad: &str,
+    task: &LlmTask,
+    tried: &HashSet<String>,
+    images: bool,
+    wakes: bool,
 ) -> Result<Choice> {
     let mut step = Plan::parse(&format!("task #{squad} using {} the task", task.provider))?
         .steps
@@ -945,6 +993,7 @@ pub fn squad_choice_with(
         None,
         None,
         false,
+        wakes,
         // Work IQ is Microsoft 365 content, which its model reads there (#2311).
         &super::managed::Carries {
             m365: !task.m365.is_empty() || step.uses_workiq_tools(),
@@ -1021,6 +1070,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let w = |name: &str| Target::Peer(name.into());
         let mut states = BTreeMap::new();
@@ -1071,6 +1121,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
                 false,
                 &crate::plan::managed::Carries::default(),
                 |_| None,

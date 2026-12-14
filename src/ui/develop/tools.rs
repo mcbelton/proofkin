@@ -495,6 +495,7 @@ pub(super) fn tools_list() -> Vec<Value> {
                         "minimum": 1,
                         "description": "The task's or plan's id.",
                     },
+                    "why": { "type": "string", "maxLength": 300, "description": "Optional reason kept with the cancelled work." },
                 },
                 "required": ["task_id"],
             },

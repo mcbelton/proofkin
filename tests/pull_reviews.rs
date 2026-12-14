@@ -1782,6 +1782,7 @@ impl Fixture {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             },
         );
         let updates = Arc::new(Mutex::new(Vec::new()));
@@ -1865,6 +1866,7 @@ fn no_claims_runs_report_passing_merged_pr_checks_or_warn() {
                         model: None,
                         note: None,
                         pull: None,
+                        built_on: None,
                     },
                 )]);
                 let mut earlier = RunRecord::new(
@@ -4745,6 +4747,7 @@ fn the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card() 
                     model: None,
                     note: None,
                     pull: None,
+                    built_on: None,
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -4916,6 +4919,7 @@ fn a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again() {
                     model: None,
                     note: None,
                     pull: None,
+                    built_on: None,
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -5430,6 +5434,16 @@ fn during_a_real_break_a_ready_pull_request_waits_while_the_fix_merges_until_the
                 .cloned()
                 .unwrap();
             assert_eq!(held.main_failing.as_deref(), Some(&3));
+            assert!(
+                held.text.contains("held: main is failing (#3)"),
+                "{}",
+                held.text
+            );
+            assert!(
+                !held.text.contains("merges it once it's green"),
+                "{}",
+                held.text
+            );
             // The fix became ready after it: it goes first, #7 keeping its place.
             queue_other(&profile, 9, "fix");
             f.wait_polls(3).await;
@@ -5539,7 +5553,11 @@ fn merge_hold_in_plan_text_starts_held_survives_a_restart_and_is_audited_and_com
             let (journal, sent) = decline_journal();
             let options = "update=off ci=off merge=hold";
             let run = f.held_plan(&profile, options, pauses.clone(), journal.clone(), None);
-            run.says("ready to merge").await;
+            run.says(
+                "ready to merge; merge held by you (merge=hold): the boss merges it once the \
+                 hold is released and CI is green",
+            )
+            .await;
             f.hold_commented(1).await;
             f.wait_polls(3).await;
             assert!(f.calls("MergeAttempt").is_empty(), "merge=hold starts held");

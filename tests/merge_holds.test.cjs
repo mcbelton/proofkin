@@ -104,11 +104,14 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.equal(shared.toasts.at(-1).text, "Held the merge of step ship of plan 3");
 
   // Held and ready: who held it and since when, and Release hold… in that notice (#1198), not
-  // in Hold merge's place next to Pause step.
+  // in Hold merge's place next to Pause step. It says the boss merges it once the hold is
+  // released and CI is green, never that it merges it once it's green (#2424).
   const ready = card.taskNode(step({ paused: holdBy }), true);
+  assert.match(ready.textContent, /Waiting for the merge hold to be released/);
+  assert.doesNotMatch(ready.textContent, /merges it once it's green/);
   const [line] = held(ready);
   assert.equal(line.textContent,
-    "Merge held Ready, held by you since at 1000. The boss merges it once you release the hold.Release hold…");
+    "Merge held Ready, held by you since at 1000. The boss merges it once the hold is released and CI is green.Release hold…");
   assert.equal(button(ready, "Hold merge"), undefined);
   const release = button(line, "Release hold…");
   assert.ok(release, "the notice of the hold offers Release hold…");

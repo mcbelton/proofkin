@@ -858,6 +858,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         // A worker's memory put labeled knowledge in its task: its signed evidence says so.
         let mut labeled = evidence(None);
@@ -1242,6 +1243,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         resumed.update("api", &work());
         resumed.update("ui", &running("worker"));
@@ -1503,6 +1505,7 @@ mod tests {
                 model: None,
                 note: None,
                 pull: None,
+                built_on: None,
             };
             resumed.update("api", &work);
             resumed.update("ship", &pull);
@@ -1556,6 +1559,7 @@ mod tests {
             model: None,
             note: None,
             pull: None,
+            built_on: None,
         };
         let held = HashSet::new();
         let holds = |id: &str| {

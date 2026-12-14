@@ -27,26 +27,43 @@ it took, whether each is real, flaky or urgent, and its plan. Taking one, it:
 
 Your agents share your GitHub account, and each boss that links a repository looks at its `P0`
 issues. So that one of them acts on each issue, the comment that takes it ends with a hidden
-marker naming the agent's endpoint id (`<!-- proofkin-fix-main-taken-by: … -->`). Only markers
-in comments of your account count.
+marker naming the agent's endpoint id (`<!-- proofkin-fix-main-taken-by: … -->`), and what it
+found the issue to be, once it knows. Only markers in comments of your account count.
 
 - Before it takes an issue, an agent reads the issue's comments. If another of your agents took
   it, it leaves the issue to that one, keeps who took it in its `fix-main.json`, and says so in
   its feed once (*Fix main first: leaving P0 issue acme/app#7 (CI is failing on main) to
-  belton-devbox, which took it first*). For that issue it re-runs, comments and drafts nothing,
-  and holds no merge: only the agent that took it holds its plans' merges while main is failing.
+  belton-devbox, which took it first*). For that issue it re-runs, comments and drafts nothing.
+- Until it knows what the agent that took the issue found, the agent that left it reads the
+  issue's comments at each look. Once that agent's **Real** comment, or its refreshed marker,
+  says the issue is real, the agent that left it holds the repository's merges too (see [The
+  merge hold](#the-merge-hold)), and its feed says so once (*Fix main first: P0 issue acme/app#7
+  (CI is failing on main), which belton-devbox acts on, is a real break of main, so this agent
+  merges no other pull request of acme/app until it closes*).
 - While an agent acts on an issue, no other agent posts a take comment on it, and the agent
   never posts a second one itself.
 - While the issue is open, the agent that took it refreshes its marker every 20 minutes, so the
-  others see it still acts on it, also while its plan runs for hours.
+  others see it still acts on it, also while its plan runs for hours. Once it knows what the
+  issue is, the marker says so too (`real`, `flaky` or `urgent`).
 - An agent that hasn't acted on an issue for an hour (it stopped, or Fix main first is off
   there) may be taken over by another, whose comment says so (*Proofkin's boss took this issue
   over (Fix main first) from agent `…`, which hadn't acted on it for 75 minutes: …*). The agent
   taken over sees it when it next refreshes its marker, and leaves the issue; a plan it started
-  for it goes on until you stop it.
+  for it goes on until you stop it. If it found the issue real, it still holds the merges.
 - Two agents that take an issue at the same moment each read its comments again: the first take
   holds it, and the other deletes its comment and leaves the issue, its feed and audit log
   saying no take.
+- GitHub's lists of comments may lag behind a comment just posted, so two agents that take an
+  issue at once may each still read their own take holding it. Each reads the comments again
+  right before it does what it can't take back (re-running the failed jobs, commenting its
+  verdict, starting a plan) and when it refreshes its marker. The one whose take came second
+  then deletes its take comment and leaves the issue, re-running, commenting and starting
+  nothing (*Fix main first: leaving P0 issue acme/app#7 (CI is failing on main) to
+  belton-devbox, which took it first*).
+- An agent that took an issue on a release before the markers has a take comment with none.
+  Once upgraded, it reads the issue's comments at its next look and, unless another agent holds
+  the issue, adds its marker once: to that take comment, or, if it is gone, in a new take
+  comment. Its feed and audit log say no new take.
 
 ## The triage
 
@@ -64,7 +81,10 @@ issue that links a run of the repository that failed on its default branch:
    waits for the result. It re-runs only a run whose latest attempt failed: never one that
    passed or still runs. If GitHub refuses because a re-run already runs (HTTP 403, *This
    workflow is already running*), that is no verdict: the boss waits for that re-run, as in 1.
-   Any other refusal makes the issue real.
+   Nor is a failure that may pass: a server error (5xx), a rate limit, a timeout or a failed
+   connection. The boss tries again at its next look, which finds the attempt if GitHub started
+   it though its answer was lost. Only a definitive refusal (another HTTP 4xx, such as a missing
+   permission or a run too old to re-run) makes the issue real.
 
 **Flaky** (the re-run, whoever started it, or the newer run, passed):
 
@@ -110,8 +130,10 @@ why once, and the boss tries again 30 minutes later.
 
 While a real break's issue is open in a repository (a `P0` issue the triage found real: a
 workflow's, or a person's that links a run that failed on main), the boss merges no other pull
-request there. A flaky issue holds nothing: the triage removed its `P0`. Nor does a person's
-urgent issue, which links no failed run on main.
+request there. So does each of your agents that left the issue to the one that took it, once
+that one found it real (see [One agent per issue](#one-agent-per-issue)). A flaky issue holds
+nothing: the triage removed its `P0`. Nor does a person's urgent issue, which links no failed
+run on main.
 
 - **Held.** A ready pull request's card says *held: main is failing (#7)*, and the boss doesn't
   merge it. With the strict merge queue it keeps its place in the queue, and the pull requests
@@ -148,7 +170,8 @@ proofkin plans fix-main-first on --revert-after 60 --profile boss
 ## In the web UI
 
 - **Health card**: a line for each repository whose main is failing, *main is failing (#7):
-  plan 41, 2 pull requests held*, and one for each flaky issue whose plan hasn't ended,
+  plan 41, 2 pull requests held* (*another agent took it* in place of the plan on an agent that
+  left the issue to another), and one for each flaky issue whose plan hasn't ended,
   *flaky: #8*, each with a link to its issue. `GET /api/ops` gives them as `fix_main`, each
   with its repository, issue, page, plan and count.
 - **Held pull requests**: a held step's card says *held: main is failing (#7)* and offers you
@@ -165,9 +188,12 @@ proofkin plans fix-main-first on --revert-after 60 --profile boss
 
 **Fix main first** is on by default only for a boss: an agent that runs plans for you, with
 squads, with workers on its allowlist that it delegates to (peers it doesn't let delegate to
-it), or with plan runs of its own. It is off by default for a worker, which runs the tasks its
-boss delegates to it: the boss takes the `P0` issues. Off, the agent takes no issue, re-runs
-nothing and drafts no plan for one, and no longer watches the issues it took: they hold no merge.
+it, while no peer may delegate to it), or with plan runs of its own. It is off by default for a
+worker, which runs the tasks its boss delegates to it: the boss takes the `P0` issues. The
+other peers on a worker's allowlist that may not delegate to it don't make it a boss, nor do
+the plans Fix main first started on it, whose runs say they came via Fix main first. Off, the
+agent takes no issue, re-runs nothing and drafts no plan for one, and no longer watches the
+issues it took or left to another agent: they hold no merge.
 `proofkin plans fix-main-first on|off` overrides that default, for a boss or a worker, and the
 choice stays until you change it. **Settings › GitHub and the tracker › Fix main
 first** shows it as it stands for the agent, set or by default, and so does

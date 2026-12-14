@@ -207,8 +207,9 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Development lessons from verified work: turn them on or off for a linked repository,
-    /// or, without on or off, show whether they are on and the repository's lessons.
+    /// Development lessons from verified work: turn them on or off for a linked repository, set
+    /// who merges its lessons pull requests (merge auto|ask|off), or, with neither, show
+    /// whether they are on and the repository's lessons.
     #[command(after_help = "\
 When a plan's pull request merges in a linked repository that keeps skills in
 .proofkin/skills/, the boss's model draws development lessons from its CI-fix rounds, its
@@ -220,19 +221,57 @@ lessons pull request closed without merging, is never proposed again. Lessons ar
 default; while they are off, the repository's merged pull requests aren't gathered, sent to a
 model or proposed.
 
+merge says who merges a ready lessons pull request that changes only lessons: auto, the boss
+once it has been ready for an hour, unless you hold or close it; ask (the default), the boss
+once you approve its merge in the web UI; off, you.
+
 examples:
   proofkin repo lessons --repo shop --profile alice
-  proofkin repo lessons off --repo acme/shop --profile alice")]
+  proofkin repo lessons off --repo acme/shop --profile alice
+  proofkin repo lessons merge auto --repo shop --profile alice")]
     Lessons {
-        /// on or off; without it, shows whether they are on and the lessons.
+        /// on, off, or merge; without it, shows whether they are on and the lessons.
         #[arg(value_enum)]
-        setting: Option<Switch>,
+        setting: Option<LessonsSetting>,
+        /// With merge: auto, ask or off.
+        #[arg(value_enum, required_if_eq("setting", "merge"))]
+        mode: Option<LessonsMerge>,
         /// The linked repository: its folder name, or owner/name.
         #[arg(long)]
         repo: String,
         #[command(flatten)]
         profile: ProfileArg,
     },
+}
+
+/// What `proofkin repo lessons` changes.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum LessonsSetting {
+    On,
+    Off,
+    /// Who merges its lessons pull requests.
+    Merge,
+}
+
+/// Who merges a repository's lessons pull requests (`proofkin repo lessons merge`).
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum LessonsMerge {
+    /// The boss, once one has been ready for an hour.
+    Auto,
+    /// The boss, once you approve it in the web UI.
+    Ask,
+    /// You.
+    Off,
+}
+
+impl From<LessonsMerge> for proofkin::repo_lessons::MergeMode {
+    fn from(mode: LessonsMerge) -> Self {
+        match mode {
+            LessonsMerge::Auto => Self::Auto,
+            LessonsMerge::Ask => Self::Ask,
+            LessonsMerge::Off => Self::Off,
+        }
+    }
 }
 
 /// `proofkin repo connect`'s arguments.
@@ -907,14 +946,21 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
         }
         RepoCommand::Lessons {
             setting,
+            mode,
             repo,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
             let repo = linked_repo(&profile, &repo)?;
-            match setting {
-                Some(setting) => switch_lessons(&profile, &repo, setting == Switch::On)?,
-                None => print_lessons(&profile, &repo)?,
+            match (setting, mode) {
+                (Some(LessonsSetting::Merge), Some(mode)) => {
+                    set_lessons_merge(&profile, &repo, mode.into())?
+                }
+                (Some(_), Some(_)) => bail!("only merge takes auto, ask or off"),
+                (Some(setting), None) => {
+                    switch_lessons(&profile, &repo, setting == LessonsSetting::On)?
+                }
+                (None, _) => print_lessons(&profile, &repo)?,
             }
         }
     }
@@ -980,13 +1026,50 @@ fn switch_lessons(profile: &Profile, repo: &proofkin::github::Repo, on: bool) ->
     Ok(())
 }
 
+/// Sets who merges linked repository `repo`'s lessons pull requests to `mode`, as its owner
+/// asked from the command line: audited.
+fn set_lessons_merge(
+    profile: &Profile,
+    repo: &proofkin::github::Repo,
+    mode: proofkin::repo_lessons::MergeMode,
+) -> Result<()> {
+    use proofkin::repo_lessons::{By, MergeMode, set_mode};
+    let by = By {
+        name: profile.name.clone(),
+        id: profile.identity()?.public().to_string(),
+    };
+    let changed = set_mode(profile, repo, mode, &by, "the command line")?;
+    let what = match mode {
+        MergeMode::Auto => {
+            "the boss merges a ready lessons pull request once it has been ready for an hour, \
+             unless you hold or close it"
+        }
+        MergeMode::Ask => {
+            "the boss asks you to approve the merge of a ready lessons pull request in the web UI"
+        }
+        MergeMode::Off => "you merge its lessons pull requests yourself",
+    };
+    let was = if changed { "" } else { " (it was already)" };
+    println!(
+        "profile '{}': development lessons merge of {} is {}{was}: {what}",
+        profile.name,
+        repo.slug,
+        mode.name()
+    );
+    Ok(())
+}
+
 /// Says whether development lessons are on for linked repository `repo`, and lists its lessons
 /// with their evidence and state.
 fn print_lessons(profile: &Profile, repo: &proofkin::github::Repo) -> Result<()> {
     use proofkin::repo_lessons::{LessonState, listing};
     let listed = listing(profile, repo)?;
     let on = if listed.on { "on" } else { "off" };
-    println!("development lessons of {}: {on}", listed.repository);
+    println!(
+        "development lessons of {}: {on}, merge {}",
+        listed.repository,
+        listed.merge.name()
+    );
     if !listed.skills {
         println!(
             "its clone keeps no skills in .proofkin/skills/: lessons need a development skill \
@@ -995,6 +1078,9 @@ fn print_lessons(profile: &Profile, repo: &proofkin::github::Repo) -> Result<()>
     }
     if let Some(pull) = &listed.pull_request {
         println!("lessons pull request open: {} ({})", pull.url, pull.file);
+        if let Some(why) = &pull.waiting {
+            println!("  {why}");
+        }
     }
     if listed.lessons.is_empty() {
         println!("no lessons yet");

@@ -72,7 +72,7 @@ async function loadState() {
   syncAskTurns();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadLessonsPulls(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     loadChats(), loadChatSettings(), loadChatMemory(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
@@ -276,6 +276,7 @@ function applyEvent(msg) {
     loadMergeSetting();
     loadMergeQueueSetting();
     loadMergeFreezeSetting();
+    loadLessonsPulls();
     loadCancelCiSetting();
     loadChecksSetting();
     loadUpgradeSettings();
@@ -288,6 +289,7 @@ function applyEvent(msg) {
     loadSkills().then(schedulePlanCheck).catch(() => {});
   }
   else if (msg.type === "ops") loadOps().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "lessons") loadLessonsPulls();
   else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
   else if (msg.type === "invites") loadInvites();
   else if (msg.type === "factory") onFactoryEvent(msg);
@@ -662,6 +664,7 @@ function init() {
   for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
   $("#when-days").addEventListener("change", previewWhen);
   $("#confirm-cancel").addEventListener("click", () => $("#confirm-dialog").close(""));
+  $("#cancel-plan-back").addEventListener("click", () => $("#cancel-plan-dialog").close());
   $("#tools-open").addEventListener("click", () => openTools());
   $("#plan-expand").addEventListener("click", openPlanEditor);
   $("#plan-draft-open").addEventListener("click", openPlanDraft);
@@ -689,17 +692,7 @@ function init() {
     renderPlanExplain();
     schedulePlanCheck();
   });
-  $("#plan-editor-run").addEventListener("click", () => {
-    if (!planBuilder.ready() || !editorTrack.ready()) return;
-    // A lead's plan opened from its approval card: running it approves the request.
-    if (developState.editing) {
-      developRunEdited();
-      return;
-    }
-    editorToComposer();
-    $("#plan-editor").close();
-    submitComposer();
-  });
+  $("#plan-editor-run").addEventListener("click", runPlanEditor);
   $("#plan-editor-schedule").addEventListener("click", () => {
     if (!planBuilder.ready() || !editorTrack.ready()) return;
     editorToComposer();
@@ -714,7 +707,7 @@ function init() {
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog",
     "#standin-answer-dialog", "#standin-gap-dialog", "#standin-draft-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
-    "#image-view-dialog"]) guardDialog($(id));
+    "#image-view-dialog", "#cancel-plan-dialog"]) guardDialog($(id));
   initDevelop();
   initChatList();
   initChatMemory();

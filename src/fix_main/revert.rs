@@ -223,8 +223,10 @@ impl Intake<'_> {
     }
 
     /// Drafts and starts the urgent plan that reverts pull request `pull`, which broke main as
-    /// open issue `number` of `repo` says, as its owner approved: a draft or start that fails
-    /// is said once, and tried again [`RETRY_MS`] later.
+    /// open issue `number` of `repo` says, as its owner approved, while this agent still holds
+    /// the issue (see [`Intake::still_holds`]): a draft or start that fails is said once, and
+    /// tried again [`RETRY_MS`] later, but a failed read of who holds the issue fails the look,
+    /// and the next one tries again.
     async fn start_revert(&mut self, repo: &str, number: u64, pull: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -257,6 +259,9 @@ impl Intake<'_> {
             Ok(text) => crate::plan::with_priority(&text, Priority::Urgent),
             Err(e) => return self.failed(repo, number, "draft the revert's plan", &e),
         };
+        if !self.still_holds(repo, number).await? {
+            return Ok(());
+        }
         let (plan, run) = match self.boss.start(text).await {
             Ok(started) => started,
             Err(e) => return self.failed(repo, number, "start the revert's plan", &e),
