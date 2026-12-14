@@ -1652,6 +1652,12 @@ impl Skills {
         self.found(name)?.ok_or_else(|| missing(name, ""))
     }
 
+    /// Whether a built-in, profile or plugin skill has `name`: [`Skills::text`] without the
+    /// error that names the command listing them. A plugin's skill that can't be read fails.
+    pub fn has(&self, name: &str) -> Result<bool> {
+        Ok(self.found(name)?.is_some())
+    }
+
     /// [`Skills::text`], or None when no built-in, profile or plugin skill has `name`.
     fn found(&self, name: &str) -> Result<Option<String>> {
         if let Some(text) = self.own(name) {

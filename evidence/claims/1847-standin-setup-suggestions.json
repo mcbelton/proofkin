@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "SETUP-4",
+      "area": "stand-in",
+      "claim": "Setting up answering in a place suggests subjects and questions only from the place the flow was opened from, never from another place (POST /api/standin/setup/{step}/suggest): Work IQ is asked only for who the owner is and that place's messages, a chat's, a channel's, or those of a team's channels but those the owner listed on their own, which are places of their own; a message Work IQ gives there from another chat or channel is dropped, and the owner's own messages, a bot's and another stand-in's replies are never suggested. A place the owner hasn't listed is refused before anything is read. The web UI's flow asks only for the place it was opened from and shows only that place's suggestions: an answer for a place it was left in, or for another place, never shows in it, and opening it in another place reads that place's anew.",
+      "tests": [
+        "lib::standin::setup::suggestions::suggestions_come_only_from_the_place_the_flow_was_opened_from",
+        "ui::the_standin_setup_flow_suggests_from_its_place_only_on_the_standins_budget",
+        "ui::the_standin_setup_dialog_shows_only_the_suggestions_of_its_place"
+      ]
+    },
+    {
+      "id": "SETUP-5",
+      "area": "stand-in",
+      "claim": "Each Work IQ read the flow's suggestions make is a call on the stand-in's own daily Work IQ budget, recorded in the Work IQ audit log as the stand-in's (purpose stand-in), and, as Learn from this place does, is made only while the stand-in keeps half of that budget for answering: a read stops there, suggesting from what it read, and a read once nothing is left of the other half is refused (field budget) before Work IQ is asked. Nothing a read returns is kept: it is used for the suggestions, then dropped, so standin.json, the topics, the knowledge base and the logs don't hold it, and only the audit log's entries for the calls are written.",
+      "tests": [
+        "lib::standin::setup::suggestions::each_read_counts_on_the_standins_budget_and_nothing_it_read_is_kept",
+        "ui::the_standin_setup_flow_suggests_from_its_place_only_on_the_standins_budget"
+      ]
+    },
+    {
+      "id": "SETUP-9",
+      "area": "stand-in",
+      "claim": "Subject suggests the place's name, then the subjects its recent questions (the last 30 days) ask about most, each in a few of a question's own words as Try it names a question's subject, never one of the owner's names, for the owner to edit into the place's brief. Skills and read-only tools suggests, for the flow's subject (the place's brief and its topic), the profile's skills and the MCP tools that share words with it, a tool only when its server says now that it only reads and lets tasks call it, never one that can change anything, nor Work IQ's or a paused server's, and needs the flow's topic. Try it suggests five of the place's recent questions, the newest on each subject first, each once. Sources, Rules and Practice, then go live suggest nothing. The web UI shows each in its step: Subject the subject, what the questions ask about most and what the read did, with Use in the brief, which adds it to what the brief says; Skills and read-only tools the subject's words, the skills and tools suggested, ticked (one unticked stays so when it suggests again), and the servers that didn't list their tools; Try it the five questions, filled in, keeping any typed.",
+      "tests": [
+        "lib::standin::setup::suggestions::the_subject_is_suggested_from_the_places_name_and_its_recent_questions",
+        "lib::standin::setup::suggestions::skills_and_read_only_tools_are_suggested_for_the_subject_never_one_that_changes",
+        "lib::standin::setup::suggestions::five_of_the_places_recent_questions_are_suggested_to_try",
+        "ui::the_standin_setup_flow_suggests_from_its_place_only_on_the_standins_budget",
+        "ui::the_standin_setup_dialog_shows_each_steps_suggestions"
+      ]
+    }
+  ]
+}

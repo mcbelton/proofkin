@@ -1223,6 +1223,28 @@ its score lets it go live; a topic change re-runs the place's graded questions a
 it back to Practice. See
 [Practicing in a place before going live](docs/stand-in.md#practicing-in-a-place-before-going-live).
 
+**Set up answering here**: after you **Add** a chat, team or channel in the dialog's Where it
+listens tab, its row has **Set up answering here**, which guides you through what the tabs set,
+in six steps, each saved as the tab that sets it would save it: **Subject** (a subject
+suggested from the place's name and its recent questions, which you edit into the place's
+brief, and the place's topic, picked or made before it has any sources), **Sources** (files, a
+link, a Microsoft 365 search, or learning from the place), **Skills and read-only tools**
+(suggested for the subject from your skills and your read-only MCP tools), **Rules** (the mode,
+when it answers, what it does off the subject, who to contact and who knows the topic),
+**Try it** (five questions suggested from the place's recent ones, judged in a batch), then
+**Practice, then go live**. **Skip this step** leaves what a step sets as it is; **Cancel**
+leaves the flow, and **Continue set-up** in the place's row reopens it where you left it.
+Suggestions come only from the place you opened it from. Its Work IQ reads count on the
+stand-in's own budget, keeping half of it each day for answering, and nothing read is kept.
+See [Set up answering here](docs/stand-in.md#set-up-answering-here).
+
+A topic for a new subject is added in the Topics tab with no knowledge ticked and no sources:
+its card says it only takes messages until it has knowledge or sources, and **Change** on it
+adds files, links and Microsoft 365 searches under **Its sources**. When no knowledge base
+topic fits, the knowledge field offers **Import from Microsoft 365…** with the topic's name
+filled in. See
+[A topic for a new subject](docs/stand-in.md#the-topics-tab-a-topic-for-a-new-subject).
+
 **Learn from this place** reads a group chat, meeting chat, team or channel you listed (the last
 7, 30 or 90 days) and drafts an FAQ entry from each question there that you, or up to 20 people
 you name, answered. It refuses, before reading anything, a place people outside your
@@ -11356,6 +11378,15 @@ alertdialog named by its title, whose first focus is Cancel exactly when it can'
 merge held. Rule 9 opens each form dialog: unchanged, Escape and its Cancel close it at once;
 changed, each asks "Discard …?" with **Keep editing** focused, Keep editing goes back to the
 field with the edit kept, and **Discard** closes it.
+The `standin-setup-light` and `standin-setup-dark` projects
+(`e2e/tests/standin-setup.spec.mjs`) walk the stand-in's
+[Set up answering here](docs/stand-in.md) (#1847) with the keyboard alone, at the three widths
+in both themes, on agents of their own: Add on a chat in Where it listens, then each step from
+Subject (refused once, with no topic named) to Practice, then go live, with Skip on one, and a
+flow left with Escape at Sources and reopened there from the place's row. Each step passes the
+checks above and axe. The test agent has no Work IQ and no model, so the chat a search finds,
+the suggested subject and questions, and Try it's judged batch come from routes of the check's
+own ([e2e/ux/standin-setup.mjs](e2e/ux/standin-setup.mjs)), in the shape the agent's API gives.
 The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
 that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
@@ -11378,6 +11409,7 @@ npx playwright test                 # all: the self-test and every screen in bot
 npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
+npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project light -g "Plan table"
 npx playwright show-report ux-report/html
 node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C
@@ -15092,7 +15124,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/task-ask-again.js](ui/task-ask-again.js) **Ask again** on a chat question's card in Tasks, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/standin-setup.js](ui/standin-setup.js) Set up answering here, the Stand-in's guided flow for a place it listens in, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/task-ask-again.js](ui/task-ask-again.js) **Ask again** on a chat question's card in Tasks, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`, in a build with the `test-peers` feature) for its stand-in peers
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing

@@ -55,6 +55,11 @@ Modes:
                 shared with: see TEAMS_PAGES) and chats with their members
                 (/me/chats?$expand=members: a group chat, a meeting chat, a 1:1 chat and a
                 group chat without a topic), as the stand-in lists them
+  setup         like teams, but also answers who alice is (/me) and the recent messages of the
+                group chats Design review and Lunch, as setting up answering in a place reads
+                them (#1847): in Design review, three questions (one asked twice), alice's own
+                message, a bot's, a message of Lunch and a question of 41 days ago (see
+                SETUP_PAGES)
 
 Before every response it sends a notification and a line that is not JSON, which a client
 has to skip. Every start and every message's method is appended to <state dir>/log.txt.
@@ -115,7 +120,7 @@ elif MODE == "chat-actions":
     TOOL_NAMES = ("ask", "fetch", "create_entity", "update_entity", "do_action")
 elif MODE in ("owner", "owner-sticky"):
     TOOL_NAMES = ("fetch", "do_action", "create_entity", "delete_entity")
-elif MODE == "teams":
+elif MODE in ("teams", "setup"):
     TOOL_NAMES = ("fetch",)
 else:
     TOOL_NAMES = ("retrieve", "send_mail", "inspect")
@@ -483,14 +488,61 @@ TEAMS_ENTITIES = {
 }
 
 
+ALICE = "a11ce000-0000-4000-8000-00000000a11c"
+ADELE = "ade1e000-0000-4000-8000-00000000ade1"
+MEGAN = "3e6a0000-0000-4000-8000-000000003e6a"
+DESIGN = "19:design@thread.v2"
+LUNCH = "19:lunch@thread.v2"
+
+
+def said(mid, chat, uid, name, hours_ago, text, app=False):
+    """A message of the chat `chat`, sent `hours_ago` hours ago, as Microsoft Graph gives it."""
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours_ago * 3600))
+    who = {"id": uid, "displayName": name}
+    if app:
+        sender = {"application": who, "user": None}
+    else:
+        who.update({"userIdentityType": "aadUser", "tenantId": TENANT})
+        sender = {"application": None, "user": who}
+    return {"id": mid, "messageType": "message", "createdDateTime": at,
+            "lastModifiedDateTime": at, "deletedDateTime": None, "chatId": chat,
+            "channelIdentity": None, "from": sender,
+            "body": {"contentType": "html", "content": "<p>%s</p>" % text}}
+
+
+# The `setup` mode's recent messages, newest first.
+SETUP_PAGES = {
+    "/chats/%s/messages" % DESIGN: [
+        said("d6", DESIGN, MEGAN, "Megan Bowen", 2, "When does the payments release ship?"),
+        said("x1", LUNCH, ADELE, "Adele Vance", 3, "Where shall we have lunch?"),
+        said("d5", DESIGN, "b07", "Build bot", 4, "Build failed: retry?", app=True),
+        said("d4", DESIGN, ALICE, "Alice Smith", 5, "Can someone review the mockups?"),
+        said("d3", DESIGN, ADELE, "Adele Vance", 26, "Where are the design docs and pages?"),
+        said("d2", DESIGN, MEGAN, "Megan Bowen", 50, "Who is the backup IC this week?"),
+        said("d1", DESIGN, ADELE, "Adele Vance", 74, "When does the payments release ship?"),
+        said("d0", DESIGN, ADELE, "Adele Vance", 1000, "When is the offsite?"),
+    ],
+    "/chats/%s/messages" % LUNCH: [
+        said("l1", LUNCH, ADELE, "Adele Vance", 6, "Is the canteen open?"),
+    ],
+}
+
+SETUP_ENTITIES = {"/me": {"id": ALICE, "displayName": "Alice Smith"}}
+
+
 def teams_result(arguments):
-    """What the `teams` mode answers to `fetch`: each path's items or entity, or Graph's 404."""
+    """What the `teams` and `setup` modes answer to `fetch`: each path's items or entity, or
+    Graph's 404."""
+    pages, entities = TEAMS_PAGES, TEAMS_ENTITIES
+    if MODE == "setup":
+        pages = dict(TEAMS_PAGES, **SETUP_PAGES)
+        entities = dict(TEAMS_ENTITIES, **SETUP_ENTITIES)
     results = []
     for path in arguments.get("entityUrls", []):
-        if path in TEAMS_PAGES:
-            results.append(entity(200, {"value": TEAMS_PAGES[path]}))
-        elif path in TEAMS_ENTITIES:
-            results.append(entity(200, TEAMS_ENTITIES[path]))
+        if path in pages:
+            results.append(entity(200, {"value": pages[path]}))
+        elif path in entities:
+            results.append(entity(200, entities[path]))
         else:
             results.append(entity(404, {"error": {"code": "NotFound", "message": "Not found."}}))
     answer = {"results": results}
@@ -536,7 +588,7 @@ for line in sys.stdin:
             result = chat_actions_result(params.get("name"), arguments)
         elif MODE in ("owner", "owner-sticky"):
             result = owner_result(params.get("name"), arguments)
-        elif MODE == "teams":
+        elif MODE in ("teams", "setup"):
             result = teams_result(arguments)
         elif MODE == "full":
             result = full_result(params.get("name"), arguments)

@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "SETUP-6",
+      "area": "stand-in",
+      "claim": "Set up answering here (#1847, ui/standin-setup.js) can be used from start to end with the keyboard alone and with a screen reader, as the Stand-in dialog's tabs are: its dialog is named by its heading and lists its steps, the one it is on marked aria-current; focus moves to each new step's heading, and a polite status line says what became of the step left, which step it is on, what was suggested and how the questions tried went; each control is named and reached in order, the step's fields first, then Skip this step, Cancel and the step's main button; each field and group is tied to where its refusal shows, an alert in the server's words, and a refusal marks its field invalid and moves focus to it; Escape, as Cancel, leaves the flow and gives focus back to the place's row.",
+      "tests": [
+        "ui::the_standin_setup_dialog_works_with_the_keyboard_and_a_screen_reader"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/standin-setup.spec.mjs Set up answering here*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

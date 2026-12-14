@@ -128,28 +128,37 @@ pub(super) async fn add(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("source", &body)?;
+    Ok(Json(add_to(&s.profile_now(), &topic, body).await?))
+}
+
+/// What [`add`] does to the topic `topic` of `profile`'s stand-in with the request `body`, and
+/// answers: the Sources step of setting up answering in a place adds a source with it too.
+pub(super) async fn add_to(
+    profile: &Profile,
+    topic: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, ApiError> {
     only("source", body, &["file", "link", "search", "weekly"])?;
     let weekly = weekly_of(body.get("weekly"))?;
     let (field, new) = new_source(body)?;
-    let profile = s.profile_now();
-    let standin = load(&profile)?;
+    let standin = load(profile)?;
     standin
-        .topic_named(&topic)
+        .topic_named(topic)
         .map_err(|e| refused("topic", format!("{e:#}")))?;
     standin
-        .check_new_source(&topic, &new, false)
+        .check_new_source(topic, &new, false)
         .map_err(|e| refused(field, format!("{e:#}")))?;
     standin
-        .check_new_source(&topic, &new, weekly)
+        .check_new_source(topic, &new, weekly)
         .map_err(|e| refused("weekly", format!("{e:#}")))?;
     let now = chrono::Utc::now().timestamp();
-    let reader = Web::new(&profile);
-    let source = sources::add(&profile, &topic, &new, weekly, &reader, now)
+    let reader = Web::new(profile);
+    let source = sources::add(profile, topic, &new, weekly, &reader, now)
         .await
         .map_err(|e| refused(field, format!("{e:#}")))?;
-    let mut answer = view(&profile, &load(&profile)?, &topic)?;
+    let mut answer = view(profile, &load(profile)?, topic)?;
     answer["added"] = source_view(&source);
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// Reads source `id` of the topic `topic` again, as `proofkin standin source refresh` does: a

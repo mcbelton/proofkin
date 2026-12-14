@@ -108,8 +108,9 @@ Object.defineProperty(document, "activeElement", {
 mount(index, "header", 'class="topbar"');
 mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page"');
-const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog",
-  "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "cancel-plan-dialog"];
+const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog", "standin-setup-dialog",
+  "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog",
+  "cancel-plan-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
