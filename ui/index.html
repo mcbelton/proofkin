@@ -4228,9 +4228,9 @@
         </div>
       </section>
       <details class="form-section" id="idea-more">
-        <summary><h3 id="idea-new-more-h">Reviewers and checks</h3></summary>
+        <summary><h3 id="idea-new-more-h">Reviewers, checks and knowledge</h3></summary>
         <div class="form-section-body">
-          <p class="form-section-about muted small">The squad that reviews the implementation, and the folder's checks it runs.</p>
+          <p class="form-section-about muted small">The squad that reviews the implementation, the folder's checks it runs, and the knowledge topics its steps read.</p>
           <div class="form-grid">
             <label class="field form-grid-full">
               <span>Reviewers</span>
@@ -4249,6 +4249,11 @@
             </label>
             <datalist id="idea-checks-list"></datalist>
             <p class="muted small form-grid-full" id="idea-checks-hint">The checks the implementation runs: the folder's own, or a built-in one such as changed. Empty: test and lint.</p>
+            <fieldset class="field form-grid-full idea-knowledge" id="idea-knowledge-field" aria-describedby="idea-knowledge-hint">
+              <legend>Knowledge <span class="muted">(optional)</span></legend>
+              <div id="idea-knowledge"></div>
+              <p class="muted small" id="idea-knowledge-hint">The knowledge topics the spec, design and implementation steps read. None by default. A Microsoft 365 topic goes only to members whose grant covers its labels.</p>
+            </fieldset>
           </div>
         </div>
       </details>

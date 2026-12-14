@@ -35,6 +35,9 @@ pub(super) struct PreviewBody {
     test: Option<String>,
     #[serde(default)]
     lint: Option<String>,
+    /// The knowledge topics the owner picked for the stages that write and build.
+    #[serde(default)]
+    knowledge: Vec<String>,
     /// The first stage's plan as the owner edited it: previewed and checked in place of the
     /// playbook's.
     #[serde(default)]
@@ -99,6 +102,7 @@ pub(super) async fn route(
         reviewers: Some(reviewers),
         test: body.test,
         lint: body.lint,
+        knowledge: body.knowledge,
         first_plan: body.plan,
     };
     let preview = crate::idea::preview::preview(&s.ideas, new, &IdeaHost(s.clone()), new_repo)

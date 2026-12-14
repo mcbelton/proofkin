@@ -195,6 +195,7 @@ impl Destination {
             code: None,
             error: false,
             info: false,
+            details: Vec::new(),
             message,
             fixes: Vec::new(),
         })
@@ -264,6 +265,7 @@ pub fn work_repo_warning(
         code: Some("tracker_work_repo"),
         error: false,
         info: false,
+        details: Vec::new(),
         message,
         fixes: vec![Fix { label, edits }],
     })
@@ -335,6 +337,7 @@ pub async fn check(profile: &Profile, plan: &Plan, repos: &WorkRepos) -> Option<
             code: None,
             error: true,
             info: false,
+            details: Vec::new(),
             message: format!("{err:#}"),
             fixes: Vec::new(),
         });

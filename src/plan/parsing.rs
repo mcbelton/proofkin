@@ -137,6 +137,7 @@ impl Plan {
         let mut about = None;
         let mut checks = None;
         let mut waits = Vec::new();
+        let mut wait_off = false;
         let mut priority = None;
         let mut errors = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
@@ -256,7 +257,19 @@ impl Plan {
                         })
                 }
             } else if let Some(rest) = line.strip_prefix("wait:") {
-                waits::parse_line(rest, &mut waits)
+                let off = rest.trim().eq_ignore_ascii_case("off");
+                if off && wait_off {
+                    Err(anyhow!("wait: off is given twice"))
+                } else if (off && !waits.is_empty()) || (!off && wait_off) {
+                    Err(anyhow!(
+                        "wait: off has the plan wait for nothing: leave out its other wait: lines"
+                    ))
+                } else if off {
+                    wait_off = true;
+                    Ok(())
+                } else {
+                    waits::parse_line(rest, &mut waits)
+                }
             } else if let Some(rest) = line.strip_prefix("priority:") {
                 if priority.is_some() {
                     Err(anyhow!("priority: is given twice; a plan has one"))
@@ -300,6 +313,7 @@ impl Plan {
             about,
             checks,
             waits,
+            wait_off,
             priority,
         };
         (plan.validate().map(|()| plan), untracked)

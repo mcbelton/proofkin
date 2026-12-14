@@ -25,6 +25,9 @@ const ideaState = {
   /// What New from an idea filled in Test and Lint for the folder: a value other than these is
   /// one the owner named.
   checkDefaults: { test: "", lint: "" },
+  /// The knowledge topics the owner checked (true) or unchecked (false) in New from an idea, by
+  /// name: the others are unchecked.
+  knowledgeByHand: new Map(),
   /// The last check of New from an idea's choices: only its answer is shown.
   checkSeq: 0,
   /// The preview Next built: the first stage's plan as its playbook gives it (`original`) and
@@ -150,7 +153,7 @@ function ideaDescribedBy(field, on) {
  * documents with the problem, or the first stage's plan as they edited it. */
 function ideaTyped() {
   const fields = ["#idea-problem", "#idea-users", "#idea-constraints", "#idea-repo", "#idea-repo-owner"];
-  if (fields.some((id) => $(id).value.trim()) || ideaNamedChecks().length) return true;
+  if (fields.some((id) => $(id).value.trim()) || ideaNamedChecks().length || ideaKnowledgeChanged()) return true;
   const images = ideaImages();
   if (images && (images.count() || images.attachments())) return true;
   const p = ideaState.preview;
@@ -434,6 +437,37 @@ function ideaFillChecks() {
     ? " Tests are left to the pull request's CI (checks: ci): the worker doesn't run the checks CI runs."
     : "";
   $("#idea-checks-hint").textContent = `The checks the implementation runs: the folder's own, or a built-in one such as changed. Empty: test and lint.${from}${ci}`;
+  ideaFillKnowledge();
+}
+
+/** Knowledge: a box for each of your knowledge topics, saying where it came from. None is
+ * checked until the owner checks it (#2562), and their checks stay as the folder changes. */
+function ideaFillKnowledge() {
+  const topics = state.knowledge ?? [];
+  $("#idea-knowledge").replaceChildren(...(topics.length ? topics.map((k) => {
+    const origin = k.workiq ? knowledgeOrigin(k.workiq) : null;
+    const about = [origin?.text, k.tsg ? "TSG" : k.chars != null ? `${k.chars} chars` : null].filter(Boolean).join(" · ");
+    return el("label", { class: "check", title: origin?.title },
+      el("input", {
+        type: "checkbox",
+        value: k.name,
+        checked: ideaState.knowledgeByHand.get(k.name) ?? false,
+        onchange: (e) => ideaState.knowledgeByHand.set(k.name, e.currentTarget.checked),
+      }),
+      ` ${k.name}`, about ? el("span", { class: "muted small", text: ` (${about})` }) : null);
+  }) : [el("p", { class: "muted small", text: "You have no knowledge topics yet." })]));
+}
+
+/** The knowledge topics checked, for the stages' spec, design and implementation steps. */
+function ideaPickedKnowledge() {
+  return [...$("#idea-knowledge").querySelectorAll('input[type="checkbox"]')]
+    .filter((input) => input.checked)
+    .map((input) => input.value);
+}
+
+/** Whether the owner checked a knowledge topic. */
+function ideaKnowledgeChanged() {
+  return [...ideaState.knowledgeByHand.values()].some(Boolean);
 }
 
 /** The checks the owner named in Test and Lint: those they typed, not the defaults filled in. */
@@ -623,7 +657,7 @@ function ideaReady() {
   if (!$("#idea-reviewers").value) {
     $("#idea-more").open = true;
     return stop($("#idea-reviewers").querySelector("optgroup")
-      ? "Pick the squad that reviews the implementation, under Reviewers and checks."
+      ? "Pick the squad that reviews the implementation, under Reviewers, checks and knowledge."
       : `No squad can review the implementation: ${IDEA_SQUAD_HOW}`, "#idea-reviewers");
   }
   return true;
@@ -656,7 +690,36 @@ function ideaFlowBody() {
     reviewers: $("#idea-reviewers").value,
     test: $("#idea-test").value.trim() || null,
     lint: $("#idea-lint").value.trim() || null,
+    knowledge: ideaPickedKnowledge(),
   };
+}
+
+/** Runs without the Microsoft 365 content the plan check refused (#2562): unchecks the topics
+ * `fix` takes off the steps and previews the stages again; a plan the owner edited keeps their
+ * edit, less those topics. */
+async function ideaRunWithout(fix) {
+  await ideaBusy(async (submit) => {
+    submit.textContent = "Previewing…";
+    clearTimeout(ideaState.planTimer);
+    ++ideaState.previewSeq;
+    const dropped = fix.edits
+      .filter((e) => e.do === "remove" && e.option?.startsWith("context="))
+      .flatMap((e) => e.option.slice("context=".length).split(","));
+    for (const name of dropped) {
+      if (name !== "all") ideaState.knowledgeByHand.set(name, false);
+    }
+    ideaFillKnowledge();
+    const before = ideaState.preview;
+    const text = $("#idea-preview-plan").value;
+    const edited = before && text !== before.original ? planText.applyFix(text, fix.edits) : null;
+    const answer = await ideaAskPreview(edited);
+    const original = answer.preview.playbook_first;
+    const now = edited ?? original;
+    ideaState.preview = { original, text: now, checked: now, ok: answer.check?.ok !== false };
+    $("#idea-preview-plan").value = now;
+    ideaRenderPreview(answer);
+    $("#idea-preview-plan").focus();
+  });
 }
 
 /** Runs `work(submit, images)` with the dialog's buttons disabled, saying what failed inline
@@ -794,6 +857,16 @@ function ideaPreviewStep(s) {
   return el("li", {}, el("span", { class: "mono whole-word", text: s.id }), ...wholeWords(`: ${parts.join(" · ")}`));
 }
 
+/** The fix the preview offers for Microsoft 365 content its check refused (#2562): Run without
+ * that content, first, before the members and commands a grant would take. The plan's other
+ * fixes are made in its text, like any plan's. */
+function ideaPlanCheckFixes(p) {
+  if (p.code !== "m365-content" || !p.fixes?.length) return null;
+  return el("span", { class: "fixes plan-check-fixes" }, ...p.fixes.map((f) => el("button", {
+    type: "button", class: "btn small", onclick: () => ideaRunWithout(f),
+  }, f.label)));
+}
+
 /** The check of the first stage's plan, as the plan editor shows a plan's. */
 function ideaShowPlanCheck(check) {
   const box = $("#idea-preview-check");
@@ -812,7 +885,8 @@ function ideaShowPlanCheck(check) {
         ? el("p", { class: check.ok ? "warn" : "bad", text: check.ok ? "Ready to run, with warnings:" : "Can't run yet:" })
         : el("p", { class: "ok", text: "✓ Its check found no problems." }),
       el("ul", {}, ...problems.map((p) => el("li", { class: p.error ? "bad" : "warn" },
-        el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), ...wholeWords(p.message))),
+        el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), ...wholeWords(p.message),
+        ideaPlanCheckFixes(p), planCheckDetails(p))),
       ...notes.map(planCheckInfo)),
       ...estimate);
   }
@@ -879,6 +953,7 @@ async function ideaStart() {
     });
     $("#idea-new-form").reset();
     ideaState.checkDefaults = { test: "", lint: "" };
+    ideaState.knowledgeByHand.clear();
     images?.sent();
     ideaState.preview = null;
     ideaShowPane(false);

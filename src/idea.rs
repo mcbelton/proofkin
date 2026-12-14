@@ -92,10 +92,21 @@ pub struct NewFlow {
     /// The folder's checks the implementation runs (default `test` and `lint`).
     pub test: Option<String>,
     pub lint: Option<String>,
+    /// The knowledge topics the stages that write and build put in their prompts
+    /// (`context=`, see [`KNOWLEDGE_STEPS`]): none unless the owner picks them.
+    pub knowledge: Vec<String>,
     /// The first stage's plan as the owner edited it in the preview (see [`preview`]): its
     /// first attempt runs it in place of the playbook's.
     pub first_plan: Option<String>,
 }
+
+/// The steps of the flow's playbooks that get the owner's knowledge topics, by playbook:
+/// those that write the spec, the design and the implementation.
+pub const KNOWLEDGE_STEPS: [(&str, &str); 3] = [
+    ("spec", "spec"),
+    ("design", "arch"),
+    ("implement-spec", "impl"),
+];
 
 /// Where a stage is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +196,9 @@ pub struct Flow {
     pub test: String,
     #[serde(default = "default_lint")]
     pub lint: String,
+    /// The knowledge topics the owner picked (see [`NewFlow::knowledge`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge: Vec<String>,
     /// The first stage's plan as the owner edited it before Start: the stage's first attempt
     /// runs it; doing the stage again plans it from the playbook, with the owner's note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +219,17 @@ fn default_lint() -> String {
 /// `text` on one line: its words, one space apart.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` on one line as one sentence: ending in one period unless it ends with another mark.
+fn sentence(text: &str) -> String {
+    let line = one_line(text);
+    let line = line.trim_end_matches('.').trim_end();
+    if line.ends_with(['?', '!']) {
+        line.to_owned()
+    } else {
+        format!("{line}.")
+    }
 }
 
 /// The first sentence of `text` (at most 80 characters), for a title.
@@ -233,6 +258,35 @@ fn check_word(what: &str, value: &str) -> Result<()> {
     }
     crate::profile::validate_name(value)
         .map_err(|_| anyhow!("{what} may only use letters, digits, '-', '_' and '.' (at most 64)"))
+}
+
+/// `text`, a plan of `playbook`, with `topics` in the `context=` of its steps that write and
+/// build (see [`KNOWLEDGE_STEPS`]), right after each one's peer or squad.
+fn with_knowledge(text: &str, playbook: &str, topics: &[String]) -> String {
+    let steps: Vec<&str> = KNOWLEDGE_STEPS
+        .iter()
+        .filter(|(p, _)| *p == playbook)
+        .map(|(_, step)| *step)
+        .collect();
+    let option = format!("context={}", topics.join(","));
+    let mut out = String::with_capacity(text.len() + option.len() + 1);
+    for line in text.split_inclusive('\n') {
+        let (body, end) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        let mut words: Vec<&str> = body.split(' ').collect();
+        let target = words.iter().position(|w| w.starts_with(['@', '#']));
+        match target {
+            Some(at) if steps.contains(&words[0]) => {
+                words.insert(at + 1, &option);
+                out.push_str(&words.join(" "));
+                out.push_str(end);
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
 }
 
 impl Flow {
@@ -274,6 +328,16 @@ impl Flow {
         check_word("the reviewers' squad", &reviewers)?;
         check_word("the test check", &test)?;
         check_word("the lint check", &lint)?;
+        let mut knowledge: Vec<String> = Vec::new();
+        for topic in new.knowledge.iter().map(|t| t.trim()) {
+            if topic == "all" {
+                bail!("pick the knowledge topics the flow needs, not all of them");
+            }
+            check_word("a knowledge topic", topic)?;
+            if !knowledge.iter().any(|t| t == topic) {
+                knowledge.push(topic.to_owned());
+            }
+        }
         let first_plan = match new.first_plan {
             Some(text) if text.trim().is_empty() => {
                 bail!(
@@ -312,6 +376,7 @@ impl Flow {
             reviewers,
             test,
             lint,
+            knowledge,
             first_plan,
             paused: None,
             stages,
@@ -330,24 +395,26 @@ impl Flow {
     }
 
     /// What the flow's plans are asked to build for stage `at`: the idea on one line, and
-    /// the owner's note on the last attempt.
+    /// the owner's note on the last attempt. Each part is a sentence; the last one's period is
+    /// left to the playbook, which follows it with its own.
     pub fn change(&self, at: usize) -> String {
-        let mut change = one_line(&self.idea.problem);
+        let mut change = sentence(&self.idea.problem);
         if !self.idea.users.is_empty() {
-            change.push_str(&format!(" Its users: {}.", one_line(&self.idea.users)));
+            change.push_str(&format!(" Its users: {}", sentence(&self.idea.users)));
         }
         if !self.idea.constraints.is_empty() {
             change.push_str(&format!(
-                " Its constraints: {}.",
-                one_line(&self.idea.constraints)
+                " Its constraints: {}",
+                sentence(&self.idea.constraints)
             ));
         }
         if let Some(note) = self.stages.get(at).and_then(|s| s.note.as_deref()) {
             change.push_str(&format!(
                 " The owner's note on the last attempt: {}",
-                one_line(note)
+                sentence(note)
             ));
         }
+        let change = change.trim_end_matches('.').trim_end();
         // Not a placeholder of the playbook.
         change.replace("{{", "{ {").replace("}}", "} }")
     }
@@ -404,6 +471,10 @@ impl Flow {
         } else {
             crate::playbooks::render(playbook, &vars)?
         };
+        if !self.knowledge.is_empty() {
+            text = with_knowledge(&text, playbook, &self.knowledge);
+            crate::plan::Plan::parse(&text)?;
+        }
         if lands {
             let plan = crate::plan::Plan::parse(&text)?;
             let leaves: Vec<&str> = plan
@@ -1186,6 +1257,7 @@ mod tests {
             reviewers: None,
             test: None,
             lint: None,
+            knowledge: Vec::new(),
             first_plan: None,
         }
     }
@@ -1592,6 +1664,90 @@ mod tests {
         let mut new = idea();
         new.peer = "#dev boxes".to_owned();
         assert!(Flow::new("idea-1".to_owned(), new).is_err());
+    }
+
+    /// A flow's plans take no knowledge unless the owner picks it (#2562): no step of any
+    /// stage has `context=`, so Microsoft 365 topics in the knowledge base don't stop a
+    /// personal repository's flow. The topics the owner picks go to the steps that write the
+    /// spec, the design and the implementation, right after their peer or squad; `all` is
+    /// refused.
+    #[test]
+    fn a_flows_plans_take_only_the_knowledge_the_owner_picks() {
+        let parts = [(0, 0), (1, 0), (2, 0), (2, 1)];
+        let mut flow = Flow::new("idea-1".to_owned(), idea()).unwrap();
+        for (at, part) in parts {
+            flow.stages[at].part = part;
+            let text = flow.plan_text(at, true).unwrap();
+            assert!(!text.contains("context="), "{text}");
+        }
+
+        for peer in ["alice", "#devboxes"] {
+            let mut new = idea();
+            new.peer = peer.to_owned();
+            new.knowledge = vec![
+                " notes".to_owned(),
+                "glossary".to_owned(),
+                "notes".to_owned(),
+            ];
+            let mut flow = Flow::new("idea-1".to_owned(), new).unwrap();
+            assert_eq!(flow.knowledge, ["notes", "glossary"]);
+            let target = flow.target();
+            let mut taking = Vec::new();
+            for (at, part) in parts {
+                flow.stages[at].part = part;
+                let text = flow.plan_text(at, true).unwrap();
+                let plan = crate::plan::Plan::parse(&text).unwrap();
+                for step in &plan.steps {
+                    if !step.context.is_empty() {
+                        assert_eq!(step.context, ["notes", "glossary"], "{text}");
+                        taking.push(step.id.clone());
+                    }
+                }
+                for (_, id) in KNOWLEDGE_STEPS
+                    .iter()
+                    .filter(|(p, _)| STAGES[at].playbooks[part] == *p)
+                {
+                    let line = format!("{id} {target}:app context=notes,glossary ");
+                    assert!(text.contains(&line), "{line}: {text}");
+                }
+            }
+            assert_eq!(taking, ["spec", "arch", "impl"]);
+        }
+
+        let mut new = idea();
+        new.knowledge = vec!["all".to_owned()];
+        assert!(Flow::new("idea-1".to_owned(), new).is_err());
+        let mut new = idea();
+        new.knowledge = vec!["two words".to_owned()];
+        assert!(Flow::new("idea-1".to_owned(), new).is_err());
+    }
+
+    /// The idea's parts end in one period each in the plans, however the owner ended them
+    /// (#2562): the playbook's own period follows the last one, never a second.
+    #[test]
+    fn a_flows_plans_have_no_doubled_periods() {
+        let mut new = idea();
+        new.idea.problem = "Shoppers can't find their past orders.".to_owned();
+        new.idea.users = "Shoppers on the web store.".to_owned();
+        new.idea.constraints = "No new database..".to_owned();
+        let mut flow = Flow::new("idea-1".to_owned(), new).unwrap();
+        flow.stages[0].note = Some("Keep it short.".to_owned());
+        let text = flow.playbook_plan(0, 0, false).unwrap();
+        assert!(!text.contains(".."), "{text}");
+        assert!(
+            text.contains(
+                "spec/SPEC.md: Shoppers can't find their past orders. Its users: Shoppers on the \
+                 web store. Its constraints: No new database. The owner's note on the last \
+                 attempt: Keep it short. List the user stories"
+            ),
+            "{text}"
+        );
+        let mut new = idea();
+        new.idea.problem = "Why can't shoppers find their orders?".to_owned();
+        new.idea.users = String::new();
+        new.idea.constraints = String::new();
+        let flow = Flow::new("idea-1".to_owned(), new).unwrap();
+        assert_eq!(flow.change(0), "Why can't shoppers find their orders?");
     }
 
     /// The images sent with an idea's problem are kept beside its flow, and go when it is

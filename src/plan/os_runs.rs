@@ -553,6 +553,7 @@ pub(super) fn warnings(
             code: None,
             error: false,
             info: false,
+            details: Vec::new(),
             message: format!(
                 "it asks for runs on {}, and {who} runs {}: {}",
                 missing.join(" and "),

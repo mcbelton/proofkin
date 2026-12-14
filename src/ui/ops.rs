@@ -243,6 +243,7 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
                 code: Some("plan_wait"),
                 error: true,
                 info: false,
+                details: Vec::new(),
                 message,
                 fixes: Vec::new(),
             }),

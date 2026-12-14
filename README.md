@@ -3333,9 +3333,21 @@ after it**:
   with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
   or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
   it has already).
+- In the plan check, **Run without waiting** sits beside **Run after it** on the overlap
+  warning. It starts the plan without the overlap waits, whatever its priority. Without it,
+  the conventions' `wait: overlapping` adds the waits when the plan starts, even when you
+  deleted every `wait:` line and set `priority: urgent`: the warning says so, and
+  [priority](#plan-priority) only orders plans that reach their start together. A plan that
+  waits anyway says so in its card's first line, with **Start without waiting**.
 - It is a warning only: plans that overlap both run side by side, unless one waits for the
   other. A repository's [plan conventions](#drafting-a-plan-with-a-model) can add those
-  waits (`wait: overlapping`).
+  waits (`wait: overlapping`), when the plan is checked and again when it starts. They add
+  them even without a `wait:` line, so deleting its `wait:` lines doesn't stop them; the
+  warning says so, and offers
+  **Run without waiting** beside **Run after it**. It replaces the plan's `wait:` lines with
+  `wait: off`: the plan waits for nothing, overlaps included, and runs beside them, so their
+  pull requests may conflict. `wait: off` goes with no other `wait:` line, and stays with the
+  plan through restarts and resumes ([#2577](https://github.com/mcbelton/proofkin/issues/2577)).
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text`, which
 names the files that make the plan wait while it waits, *...: both change ui/app.js*,
@@ -3397,6 +3409,10 @@ hand, then first come, first served:
   their start at once and change the same files start by priority, then the order you set
   by hand, then the one you ran first: the plan ahead starts, and the other waits for it
   (*Plan 12 doesn't start yet: it changes the same files as plan 11 (wait: overlapping)*).
+  Priority doesn't skip a wait for a plan that has started: an urgent plan waits for
+  overlapping work too, and its card says so in the line under its title, with **Start
+  without waiting**. A plan with `wait: off` waits for nothing, overlaps included
+  ([below](#plans-that-wait-and-plans-that-touch-the-same-files)).
 
 Priority never stops a step that runs, nor moves it: it only decides which waiting work takes
 room as it frees up, so a step whose model has started goes on, whatever its plan's priority
@@ -4328,7 +4344,9 @@ In a draft from the Plan box (`POST /api/plans/draft`), the drafter is also told
 tracker's other open issues that no plan running here works on (at most 50, with their
 labels, as the board shows them). It takes into the plan those that change the same area or
 files as its work, or that build on it or it on theirs, each with `issue=` on the step that
-does its work, so the pull request closes it, and leaves the others out. When it is unsure
+does its work, so the pull request closes it, and leaves the others out. A plan's pull request
+closes every issue its steps name, so each issue it takes in needs its own step with `issue=`.
+When it is unsure
 whether an issue belongs, it leaves it out and asks you about it, naming it
 ([questions](#draft-questions)).
 
@@ -5319,7 +5337,8 @@ ship after ok pr @alice:shop
   request with its owner's GitHub account: the one its owner connected the repository to,
   else the profile's ([Repository accounts](docs/repository-accounts.md#after-it-is-connected)).
   The pull request closes the issues the work is
-  for (`Closes #N`, on a [tracked run](#tracked-work)), carries the commit's
+  for (`Closes #N`: on a [tracked run](#tracked-work), and the `issue=` of each step whose
+  work it holds on any run), carries the commit's
   [proof](#pull-request-proof), and says who asked for it and who did the work (#1208):
   - **who asked**: the asking agent, by the name the folder's allowlist has for it, with the
     name its owner gave themselves beside it only as code, if its agent said one (#1890), and
@@ -8375,7 +8394,8 @@ When a run is tracked:
 - each step's task carries its issue (and those of the steps whose work it applies; a pull
   request step's carries those of the work it opens too). The worker's commit references
   them (`Refs: acme/shop#15` trailers), `repo branches` and the
-  web UI show them, and a pull request from the branch **closes** them (`Closes #15` in
+  web UI show them, and a pull request from the branch **closes** them, every one a step of
+  the plan names with `issue=` (`Closes #15` in
   its own repository or `Closes acme/shop#15` in another). GitHub links the pull request
   to the issues and closes them when it merges. The run's
   issue waits *In review* until then (or, if it has other open sub-issues, where it was)
@@ -8433,8 +8453,14 @@ repository isn't linked.
 
 In plan text, `track:` says what the run works on, and `issue=` what a step works on.
 For a plan that does one issue's work, put `issue=#N` on the step that does the work.
+A plan that does several issues puts `issue=` on the step that does each one: its pull
+request closes every issue its steps name, not only the first.
 The step gets the issue's title, body and the comments people wrote on it, and its pull
-request closes the issue on merge. Each other step whose text names that issue (`#N`,
+request closes the issue on merge. For a plan that does several issues, put each one's
+`issue=` on the step that does it: the pull request that holds their work closes every one,
+including the issues of the steps a fan-in (`apply=a,b`) joins, whichever member did them,
+and on an untracked run too (`#N` is then in the plan's `tracker:`, else in the folder's
+repository) (#2561). Each other step whose text names that issue (`#N`,
 `owner/repo#N` or its address) gets them too. Don't tell a step to run `gh issue view` or
 any other command that needs the network: its sandbox can't run them.
 Use `track:` to name its parent if it has one; otherwise leave `track:` out for a new run
@@ -8958,11 +8984,33 @@ makes anything. `POST /api/ideas/check` takes the dialog's choices and answers `
 the reason for each field (`peer`, `folder`, `repo`, `reviewers`, `checks`), and
 `blocking`, the first that stops Start.
 
-Under **Reviewers and checks** you pick the squad that reviews the implementation, one of
-yours that can (when none can, the dialog says how to make one; `proofkin idea new` without
+Under **Reviewers, checks and knowledge** you pick the squad that reviews the implementation,
+one of yours that can (when none can, the dialog says how to make one; `proofkin idea new` without
 `--reviewers` takes `qa` if you have it, else `#any`), and name the folder's checks it runs
 (defaults `test` and `lint`). The plans are asked to build the idea, and you are the approver
 of their approval steps.
+
+**Knowledge.** A flow's stage plans take no knowledge base topics by default: the spec
+playbook doesn't give its steps `context=all`, which would pull in every topic of the profile,
+the stand-in's Microsoft 365 topics included. The dialog's **Knowledge** field is empty; pick
+topics in it (`--knowledge TOPIC` on the command line), each shown with what it holds and its
+labels, and the spec, design and implementation steps get only those (`context=a,b`) (#2562).
+A flow for a folder that isn't a [work repository](docs/work-repositories.md) never takes
+Microsoft 365 content unless you add such a topic on purpose; such a topic goes only to members
+whose grant covers its labels.
+
+When a stage's plan still can't run in the preview because a member may not receive some
+Microsoft 365 content (it has no grant, its grant doesn't cover the labels, or its machine is
+personal), the check says so once for each cause, not once for each member, for example
+*steps 'spec' and 'api' get Microsoft 365 content (labels: General) that office, laptop and
+lab may not receive: none of them has a Microsoft 365 grant. …*. The plan editor's check does
+the same. The members and the grant command each would take are folded under **Members and
+commands** (`details` in the check's answer). The first choice is **Run without that
+content**: the stage's plans leave the topics that hold it out. A grant
+(`proofkin peers allow … --m365 <labels>`) is explained as your own decision, never as the
+default fix, and is never suggested for a member on a personal machine, which gets no Microsoft
+365 content whatever its grant ([work stays on managed
+machines](docs/work-repositories.md#microsoft-365-content)).
 
 **Next** previews what Start runs before anything does: the three stages, each stage's plans
 (built as Start builds them) and their steps, where each step runs (`@peer:folder`,
@@ -8976,7 +9024,8 @@ it on the stage's first attempt (doing the stage again plans it from the playboo
 note). Start stops on its errors, and `POST /api/ideas` refuses them too. **Back** goes to
 the choices, keeping your edit while they give the same plan. `POST /api/ideas/preview`
 takes the dialog's choices, with `plan` for an edited first plan, and answers `preview` (its
-`stages`, each with `plans`, `model_runs`, `most_model_runs` and `took`) and `check`.
+`stages`, each with `plans`, `model_runs`, `most_model_runs` and `took`) and `check`. Both
+take `knowledge`, the topics picked.
 
 **In Git.** When the folder takes pull request steps, each stage's plans end with a pull
 request step that lands the stage's work in the folder, so its history is in Git. The stage
@@ -11986,7 +12035,7 @@ Work IQ CLI says its EULA is not accepted`, with the fix below.
 | A billing or spending policy error | Step 4. |
 | `sign in again` after a while | The refresh token expired or was revoked: `proofkin auth login workiq ...` again. |
 | `the daily Work IQ budget ... is used up` | Wait for tomorrow, or raise it: `proofkin workiq budget --per-day N --profile P`. |
-| A step for a peer is refused for its Microsoft 365 content | The peer's grant doesn't cover those labels: `peers allow <peer> --m365 <labels>`, or send the step to your own worker on a managed machine. |
+| A step for a peer is refused for its Microsoft 365 content | The peer's grant doesn't cover those labels: `peers allow <peer> --m365 <labels>`, or send the step to your own worker on a managed machine. In a [flow from an idea](#from-an-idea), pick **Run without that content** instead, and leave the Knowledge field empty. |
 | A step, sign-off or attachment is refused with *Microsoft 365 content stays on managed machines* | The member's machine is personal or not known to be managed, so it gets no Microsoft 365 content, grant or not. Send it to a member on a managed machine, or, if its machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again ([more](docs/work-repositories.md#microsoft-365-content), [the messages](docs/troubleshooting.md#what-the-messages-mean)). |
 | `kb import workiq` writes nothing | Every result was withheld because Work IQ didn't mark it `allowed`; try another query. |
 | `the retrieve tool reported an error: An error occurred invoking 'retrieve'` | If a step or import used Work IQ's `copilot` search (`all` or a list with `connectors`), Proofkin tries `grounding` once without connectors, unless `connectors` was the only source. If it still fails, follow the `grounding` error. For connectors alone, try rewording the query; for a query that doesn't need connectors, name the other sources to search (`workiq=email,files`, or `--from email,files`). |

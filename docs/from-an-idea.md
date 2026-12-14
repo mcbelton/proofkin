@@ -12,7 +12,7 @@ The dialog keeps its title, a one-line intro and where you are (**1. The idea**,
 **2. Preview the stages**) at the top, and **Cancel**, **Back** and its main button at the
 bottom, on any window height; only what is between them scrolls. Its fields are in section
 cards that follow the parts below: **The idea**, **Who does the work**, **Where it goes**, and
-**Reviewers and checks**, folded until you open it.
+**Reviewers, checks and knowledge**, folded until you open it.
 
 It opens on the problem's field. When Next or Start stops on a problem, the focus goes to the
 first field that has one, which a screen reader says is invalid and why. Errors and warnings
@@ -75,13 +75,13 @@ refused before anything is made, and a squad's member on one is left out and nam
 
 Nothing is made before you confirm its name, visibility and owner (**Create and start**).
 
-## 4. Reviewers
+## 4. Reviewers, checks and knowledge
 
-Under **Reviewers and checks**, **Reviewers** is one of your existing squads with a connected
-member that can do the work: it reviews the implementation. Each squad shows how many members
-it has and how many are connected; their names are in its tooltip and, for the one picked,
-under the field. Your last pick comes first, then `qa` when you have it. When none fits, the
-field says how to make one: **New squad** under
+Under **Reviewers, checks and knowledge**, **Reviewers** is one of your existing squads with a
+connected member that can do the work: it reviews the implementation. Each squad shows how many
+members it has and how many are connected; their names are in its tooltip and, for the one
+picked, under the field. Your last pick comes first, then `qa` when you have it. When none fits,
+the field says how to make one: **New squad** under
 **Settings › Peers and allowlist**, or `proofkin squad create NAME --member PEER`, and Start
 refuses until you do. The **Test check** and **Lint check** name the checks the
 implementation runs: the folder's own, or a built-in one such as `changed`, both offered as
@@ -89,6 +89,16 @@ you type (`test` and `lint` when empty). When the folder's plan conventions have
 its first check fills Test and its second Lint, and the hint says so; with `checks: ci`, it
 also says tests are left to the pull request's CI. Picking another folder replaces only the
 checks you didn't change.
+
+**Knowledge** lists your [knowledge topics](knowledge-sharing.md), each with what it holds and
+its labels; the ones you check go to the spec, design and implementation steps (`context=` on
+those steps), and no others do (#2562). It is empty by default: a flow's stage plans take no
+topics, not even through `context=all`, so a folder that isn't a [work
+repository](work-repositories.md) never takes Microsoft 365 content, such as the stand-in's
+topics, unless you pick such a topic on purpose. A topic imported from Microsoft 365 goes only
+to members whose Microsoft 365 grant covers its labels, so pick it only when the members doing
+the work may have it. Picking another folder keeps what you checked.
+`proofkin idea new --knowledge TOPIC` picks them on the command line.
 
 ## 5. Choices that can't work are flagged as you make them
 
@@ -124,6 +134,17 @@ stops on its errors. Start runs it as you left it on the stage's first attempt; 
 stage again plans it from the playbook, with your note. **Back** returns to the choices and
 keeps your edit while they give the same plan; if they give a different one, the plan is
 rebuilt and a note says so.
+
+When a step would get Microsoft 365 content that a member doing it may not receive, the check
+says so once for each cause, naming the members, not once for each member (*steps 'spec' and
+'api' get Microsoft 365 content (labels: …) that office, laptop and lab may not receive: none of
+them has a Microsoft 365 grant. …*). **Run without that content** comes first: it unchecks
+those topics and previews the stages again. Granting the content to a member (`proofkin peers
+allow … --m365`) is your decision, explained as one: the members and the command a grant would
+take are folded under **Members and commands**. A member on a personal machine is never offered
+a grant, since Microsoft 365 content stays on managed machines whatever its grant ([Microsoft
+365 content](work-repositories.md#microsoft-365-content)): run without the content, or give the
+work to a member on a managed machine.
 
 ## 7. Start, each stage's pull request, and Approve
 
