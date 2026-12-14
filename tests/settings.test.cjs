@@ -1753,7 +1753,7 @@ async function lessonsCases() {
     file: ".proofkin/skills/dev.md", at_unix: 1000, asking: false, ...more,
   });
   let pulls = [
-    { name: "app", repository: "ada/app", merge: "ask", pull_request: open(40, "ada/app", { asking: true, waiting: "ready: waiting for you to approve its merge" }) },
+    { name: "app", repository: "ada/app", merge: "ask", pull_request: open(40, "ada/app", { asking: true, asked: "a1".repeat(20), waiting: "ready: waiting for you to approve its merge" }) },
     { name: "site", repository: "ada/site", merge: "auto", pull_request: open(7, "ada/site", { held: "you" }) },
     { name: "docs", repository: "ada/docs", merge: "off", pull_request: open(3, "ada/docs", { waiting: "left to you: the boss doesn't merge this repository's lessons pull requests (merge off)" }) },
   ];
@@ -1761,7 +1761,7 @@ async function lessonsCases() {
   await S.loadLessonsPulls();
   const rows = () => list.querySelectorAll("li.merge-hold");
   assert.deepEqual(rows().map(words), [
-    "#40 · ada/app Merged by the boss, once you approve · ready: waiting for you to approve its merge Approve merge… Hold",
+    "#40 · ada/app Merged by the boss, once you approve · ready: waiting for you to approve its merge · at commit a1a1a1a1a1a1 Approve merge… Hold",
     "#7 · ada/site Merged by the boss, after an hour ready · held by you Release…",
     "#3 · ada/docs Merged by you, on GitHub · left to you: the boss doesn't merge this repository's lessons pull requests (merge off)",
   ]);
@@ -1776,7 +1776,7 @@ async function lessonsCases() {
   const cancelled = writes(() => fire(approve(), "click"));
   await tick();
   assert.equal(words($("#confirm-h")), "Approve the merge of lessons pull request #40 of ada/app?");
-  assert.match(words($("#confirm-body")), /^The boss merges it if it is still ready at the commit it asked about/);
+  assert.match(words($("#confirm-body")), /^The boss merges it at commit a1a1a1a1a1a1 if it is still ready there/);
   assert.equal(words($("#confirm-ok")), "Approve merge");
   confirmWith(false);
   assert.deepEqual(await cancelled, [], "Cancel approves nothing");
@@ -1800,7 +1800,7 @@ async function lessonsCases() {
   pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, asking: false } }, ...pulls.slice(1)];
   sandbox.api = api;
   release();
-  assert.deepEqual(await approving, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: undefined }]);
+  assert.deepEqual(await approving, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head: "a1".repeat(20) } }]);
   assert.equal(toasts.at(-1).text, "Approved: the boss merges lessons pull request #40 of ada/app once it is still ready");
   assert.equal(approve(), null);
   assert.equal(document.activeElement, $("#lessons-pulls-h"));
@@ -1814,7 +1814,7 @@ async function lessonsCases() {
   const refused = writes(() => fire(approve(), "click"));
   await tick();
   confirmWith(true);
-  assert.deepEqual(await refused, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: undefined }]);
+  assert.deepEqual(await refused, [{ method: "POST", path: "/api/repos/app/lessons/approve", body: { head: "a1".repeat(20) } }]);
   assert.equal(words($("#lessons-pulls-error")), "no lessons pull request of ada/app asks for its merge to be approved");
 
   // Hold holds it at once; Release… asks first, saying how it then merges.

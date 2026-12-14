@@ -114,16 +114,26 @@ fn owner(s: &Shared) -> By {
     }
 }
 
+#[derive(Deserialize)]
+struct ApproveBody {
+    /// The commit whose merge its owner approves, as the Merging card showed it.
+    head: String,
+}
+
 /// Approves the merge the boss asks for of linked repository `name`'s open lessons pull
-/// request, as its owner asked here (#2462): audited. The boss then follows it at once, and
-/// merges it if it is still ready at the head it asked about.
+/// request at `head`, the commit its card showed, as its owner asked here (#2462): audited.
+/// It is refused when the boss asks about another commit now. The boss then follows it at
+/// once, and merges it if it is still ready at that commit.
 pub(super) async fn approve_lessons(
     State(s): State<AppState>,
     Path(name): Path<String>,
+    Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let body: ApproveBody =
+        serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     let profile = s.profile_now();
     let repo = super::repo_skill::linked(&profile, &name)?;
-    repo_lessons::approve(&profile, &repo, &owner(&s), "the web UI").map_err(|e| {
+    repo_lessons::approve(&profile, &repo, &body.head, &owner(&s), "the web UI").map_err(|e| {
         (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("{e:#}") })),

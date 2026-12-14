@@ -431,15 +431,17 @@ request, the round and the commit) and when each was kept:
 
 **Settings › GitHub and the tracker › Merging** lists each linked repository's open lessons
 pull request under **Lessons pull requests**, with who merges it and why it waits. **Approve
-merge…** shows when the boss asks for your approval; **Hold** stops the boss merging one until
-you **Release…** it.
+merge…** shows when the boss asks for your approval, with the commit it asks about: your
+approval is for that commit, and is refused once the boss asks about another. **Hold** stops
+the boss merging one until you **Release…** it, even while it is following it.
 
 It says so when the repository keeps no skills yet. Lessons and their evidence show as plain
 text, never as Markdown. The feed (or the terminal, for a plan run there) says what a run's
 gatherings kept or why one couldn't gather, and when a lessons pull request opens, merges or
 closes. The page uses
 `GET /api/repos/{name}/lessons` and `PUT /api/repos/{name}/lessons` with `{"on": true}`,
-`{"on": false}` or `{"merge": "auto"}` (`ask`, `off`), `POST /api/repos/{name}/lessons/approve`,
+`{"on": false}` or `{"merge": "auto"}` (`ask`, `off`), `POST /api/repos/{name}/lessons/approve`
+with `{"head": "<the commit asked about>"}`,
 `PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`, and
 `GET /api/lessons/pulls`.
 

@@ -29,7 +29,7 @@
     {
       "id": "LESSONS-MERGE-MODE",
       "area": "development lessons",
-      "claim": "With the merge mode ask, the boss asks its owner once to approve the merge of a ready lessons pull request and merges the head they approve; with off it leaves the pull request to its owner. Under auto, a lesson whose evidence includes a review thread not written only by the owner, Copilot or trusted peers' proven accounts       makes the boss ask, and an owner's hold stops the merge until it is released. The recorded fact says only whether a thread's authors were trusted, and the boss takes that word only from itself or its owner's own peers: from another person's peer, a review round's lesson counts as from untrusted threads.",
+      "claim": "With the merge mode ask, the boss asks its owner once to approve the merge of a ready lessons pull request and merges the head they approve; with off it leaves the pull request to its owner. Under auto, a lesson learned from rounds that include a review thread, cited or not, not written only by the owner, Copilot or trusted peers' proven accounts       makes the boss ask, and an owner's hold stops the merge until it is released. The recorded fact says only whether a thread's authors were trusted, and the boss takes that word only from itself or its owner's own peers: from another person's peer, a review round's lesson counts as from untrusted threads.",
       "tests": [
         "lib::repo_lessons::merge::with_ask_the_boss_asks_its_owner_to_approve_the_merge_and_with_off_it_leaves_it",
         "lib::repo_lessons::merge::under_auto_a_lesson_from_an_untrusted_review_thread_asks_and_a_hold_stops_the_merge",

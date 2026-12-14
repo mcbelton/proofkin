@@ -34709,7 +34709,11 @@ async fn a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_t
     assert_eq!(off.json()["merge"], "off", "{}", off.body);
     assert_eq!(off.json()["on"], true, "{}", off.body);
     let approve = page
-        .call("POST", "/api/repos/app/lessons/approve", None)
+        .call(
+            "POST",
+            "/api/repos/app/lessons/approve",
+            Some(json!({ "head": "a1".repeat(20) })),
+        )
         .await;
     assert_eq!(approve.status, 409, "{}", approve.body);
     assert_eq!(

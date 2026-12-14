@@ -152,6 +152,10 @@ pub struct OpenPull {
     pub held: Option<String>,
     /// The boss asks its owner to approve its merge, and they haven't yet.
     pub asking: bool,
+    /// The commit whose merge the boss asks its owner to approve, while it asks: their
+    /// approval names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
 }
 
 /// What the boss keeps of a linked repository's development lessons, for its owner.
@@ -246,16 +250,20 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
         on: !store.off,
         merge: store.merge,
         skills: keeps_skills(&repo.path),
-        pull_request: store.pull.as_ref().map(|pull| OpenPull {
-            number: pull.number,
-            url: pull.url.clone(),
-            branch: pull.branch.clone(),
-            file: pull.file.clone(),
-            at_unix: pull.at_unix,
-            waiting: pull.following.waiting.clone(),
-            held: pull.following.held.clone(),
-            asking: pull.following.asking.is_some()
-                && pull.following.approved != pull.following.asking,
+        pull_request: store.pull.as_ref().map(|pull| {
+            let following = &pull.following;
+            let asking = following.asking.is_some() && following.approved != following.asking;
+            OpenPull {
+                number: pull.number,
+                url: pull.url.clone(),
+                branch: pull.branch.clone(),
+                file: pull.file.clone(),
+                at_unix: pull.at_unix,
+                waiting: following.waiting.clone(),
+                held: following.held.clone(),
+                asking,
+                asked: following.asking.clone().filter(|_| asking),
+            }
         }),
         lessons,
     })

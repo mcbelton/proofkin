@@ -1254,16 +1254,18 @@ pub struct Lesson {
     /// The run whose pull request taught it, and when it was kept.
     pub run: String,
     pub at_unix: u64,
-    /// For a lesson whose evidence includes a review round: whether accounts the worker
-    /// trusts wrote all that round's threads (#2462). Not who wrote them.
+    /// For a lesson learned from rounds that include a review round, cited or not: whether
+    /// accounts the worker trusts wrote all those rounds' threads, which the model read as it
+    /// proposed it (#2462). Not who wrote them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_trusted: Option<bool>,
 }
 
 impl Lesson {
-    /// Whether its evidence includes a review thread that someone other than the owner or
-    /// one of their trusted peers may have written: the boss asks its owner before merging
-    /// its line (#2462). One kept before it was recorded counts as such.
+    /// Whether a review thread that someone other than the owner or one of their trusted
+    /// peers may have written was among what the model read as it proposed it, cited or not:
+    /// the boss asks its owner before merging its line (#2462). One kept before it was
+    /// recorded counts as such when its evidence includes a review round.
     pub fn from_untrusted_review(&self) -> bool {
         match self.review_trusted {
             Some(trusted) => !trusted,
@@ -1341,6 +1343,15 @@ fn judge(
         .flat_map(|thread| &thread.comments)
         .map(String::as_str)
         .collect();
+    // The model read every round in `used`, whichever its lessons cite: a review thread
+    // someone untrusted wrote could have steered any of them.
+    let reviews: Vec<&Round> = used
+        .iter()
+        .copied()
+        .filter(|round| round.fact.kind == Kind::Review)
+        .collect();
+    let review_trusted =
+        (!reviews.is_empty()).then(|| reviews.iter().all(|round| round.fact.trusted));
     let mut known: Vec<String> = store.known().map(|lesson| lesson.text.clone()).collect();
     let number = pull.pull.number;
     let mut judged = Judged::default();
@@ -1385,16 +1396,6 @@ fn judge(
             None => {
                 known.push(text.clone());
                 let evidence = evidence.unwrap_or_default();
-                let reviews: Vec<&Round> = used
-                    .iter()
-                    .copied()
-                    .filter(|round| {
-                        round.fact.kind == Kind::Review
-                            && evidence.iter().any(|cited| cited.round == round.id)
-                    })
-                    .collect();
-                let review_trusted =
-                    (!reviews.is_empty()).then(|| reviews.iter().all(|round| round.fact.trusted));
                 judged.kept.push(Lesson {
                     id,
                     text,
@@ -1858,6 +1859,9 @@ mod tests {
         readiness: Mutex<BTreeMap<u64, &'static str>>,
         /// It refuses pushes on a pull request's branch.
         refuses_updates: Mutex<bool>,
+        /// What happens, once, while it reads a pull request's readiness: what its owner does
+        /// while the boss follows it.
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     /// A pull request [`FakeGithub`] opened, with the commit its branch was pushed at.
@@ -1927,6 +1931,11 @@ mod tests {
         pub(super) fn refuse_updates(&self) {
             *self.refuses_updates.lock().unwrap() = true;
         }
+
+        /// `act` happens as it next reads a pull request's readiness.
+        pub(super) fn meanwhile(&self, act: impl FnOnce() + Send + 'static) {
+            *self.meanwhile.lock().unwrap() = Some(Box::new(act));
+        }
     }
 
     #[async_trait::async_trait]
@@ -1991,6 +2000,10 @@ mod tests {
         }
 
         async fn readiness(&self, _repo: &Repo, pull: &LessonsPull) -> Result<Readiness> {
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            if let Some(act) = meanwhile {
+                act();
+            }
             let state = self.readiness.lock().unwrap().get(&pull.number).copied();
             Ok(match state {
                 Some("ready") => Readiness::Ready {
@@ -2437,6 +2450,36 @@ mod tests {
             );
             assert_eq!(lesson.from_untrusted_review(), review_trusted != Some(true));
         }
+    }
+
+    #[tokio::test]
+    async fn a_lesson_citing_only_a_ci_round_counts_as_from_an_untrusted_review_the_model_read() {
+        let g = gathering().await;
+        let fixed = ["src/lib.rs".to_owned()];
+        told(
+            &g.trace,
+            "ship",
+            Some(12),
+            Observed::ci_fix("test", LOG, &g.fix, &fixed),
+        );
+        let thread = Thread::new("src/report.rs:40", ["The fixture is stale."]);
+        let review = Observed::review(vec![thread], &g.fix, &fixed).trusted(false);
+        told(&g.trace, "ship", Some(12), review);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let text = "Sum totals in integer cents: floats round, and tests::totals_add_up compares \
+                    exact amounts.";
+        let cites = json!([{ "pull_request": 12, "round": "ci-1", "commit": &g.fix[..7] }]);
+        let model = Scripted::new(&[answer(json!([{ "text": text, "evidence": cites }]))]);
+        g.gather(&model, "MERGED", &run).await;
+        let prompt = &model.asked()[0].0.prompt;
+        assert!(prompt.contains("The fixture is stale."), "{prompt}");
+        let kept = lessons(&g.profile, &g.repo).unwrap();
+        let [lesson] = kept.as_slice() else {
+            panic!("one lesson: {kept:?}")
+        };
+        assert_eq!(lesson.evidence[0].round, "ci-1");
+        assert_eq!(lesson.review_trusted, Some(false));
+        assert!(lesson.from_untrusted_review());
     }
 
     #[tokio::test]

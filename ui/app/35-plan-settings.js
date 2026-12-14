@@ -379,6 +379,8 @@ function lessonsPullRow(p) {
   // What the boss last said it waits for covers a hold; before it looks, the hold shows.
   if (pull.waiting) why.push(pull.waiting);
   else if (pull.held) why.push(`held by ${pull.held}`);
+  // The commit whose merge the boss asks to approve: the one to review on GitHub.
+  if (pull.asking && pull.asked) why.push(`at commit ${pull.asked.slice(0, 12)}`);
   const approving = acting === "approve";
   const holding = acting === "hold" || acting === "release";
   const held = Boolean(pull.held);
@@ -445,19 +447,21 @@ async function lessonsPullAct(p, act, { ask, request, done, mark }) {
   }
 }
 
-/** Approves the merge the boss asks for of lessons pull request `p`, after asking: the boss
- * merges it if it is still ready at the commit it asked about. */
+/** Approves the merge the boss asks for of lessons pull request `p` at the commit its row
+ * shows, after asking: the boss merges it if it is still ready at that commit, and the agent
+ * refuses when the boss asks about another one now. */
 function approveLessonsMerge(p) {
   const name = `#${p.pull_request.number} of ${p.repository}`;
+  const head = p.pull_request.asked ?? "";
   return lessonsPullAct(p, "approve", {
     mark: "data-approve-lessons",
     ask: (focusFallback) => confirmDialog({
       title: `Approve the merge of lessons pull request ${name}?`,
-      body: "The boss merges it if it is still ready at the commit it asked about: its checks passed, nothing holds it and it changes only lessons. A lesson line that fails the lesson checks is removed first.",
+      body: `The boss merges it at commit ${head.slice(0, 12)} if it is still ready there: its checks passed, nothing holds it and it changes only lessons. A lesson line that fails the lesson checks is removed first.`,
       confirm: "Approve merge",
       focusFallback,
     }),
-    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/approve`, { method: "POST" }],
+    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/approve`, { method: "POST", body: JSON.stringify({ head }) }],
     done: `Approved: the boss merges lessons pull request ${name} once it is still ready`,
   });
 }
