@@ -47,9 +47,11 @@
 //! `verify=` checks, and the plan its `checks:` and `wait:` lines. The model writes each
 //! step's `model=` and `effort=` from its `models:`, as it is told them. The plan check warns
 //! where a plan written by hand departs from them ([`Linked::departures`],
-//! [`Linked::overlap_problems`]), and runs it anyway. Their `pr_labels:` hold for every plan:
-//! the boss gives them to each pull request step of the repository's folders as it sends it,
-//! after the step's own labels ([`Linked::pr_labels`]).
+//! [`Linked::overlap_problems`]), or has a step change a shared doc its repository's branch
+//! doesn't have, unless the step, or one it runs after, is told to create it
+//! ([`Linked::missing_doc_notes`], #2487), and runs it anyway. Their `pr_labels:` hold for
+//! every plan: the boss gives them to each pull request step of the repository's folders as
+//! it sends it, after the step's own labels ([`Linked::pr_labels`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -60,7 +62,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::parsing::{check_labels, continuation_after, with_agent};
 use super::waits::{self, OpenPull, Overlap, Running, Wait, WaitOn};
-use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target};
+use super::{Edit, Fix, Plan, Problem, SquadStore, Step, Target, ancestors};
 use crate::agent::PeerInfo;
 use crate::github::RepoStore;
 use crate::models::policy::Work;
@@ -465,6 +467,58 @@ fn missing_docs(conventions: &Conventions, files: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The shared docs of `conventions` (see [`missing_docs`]) that `repo`'s branch doesn't have
+/// at `commit`; none where its files can't be listed: the drafter and the plan check then
+/// take them all for files the branch has.
+async fn missing_at(
+    repo: &crate::github::Repo,
+    conventions: &Conventions,
+    commit: &str,
+) -> Vec<String> {
+    let args = ["ls-tree", "-r", "-z", "--name-only", commit];
+    match git(&repo.path, &args).await {
+        Ok(listed) => {
+            let files: Vec<&str> = listed.split('\0').filter(|f| !f.is_empty()).collect();
+            missing_docs(conventions, &files)
+        }
+        Err(e) => {
+            eprintln!(
+                "could not list the files of {} at {commit}: {e:#}",
+                repo.slug
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Whether `sentence`, which says a step changes `file`, tells it to create the file (#2487):
+/// the change word nearest before the file is "create" (`Create CHANGELOG.md`, `create a
+/// CHANGELOG.md and add …`), or "add" or "start" right before it, but for an article or "new"
+/// (`Add CHANGELOG.md`, `Start a new CHANGELOG.md`), not `Add an entry to CHANGELOG.md`.
+fn creates(sentence: &str, file: &str) -> bool {
+    let words: Vec<&str> = sentence.split_whitespace().collect();
+    let Some(at) = words
+        .iter()
+        .position(|word| waits::files_named(word).contains(file))
+    else {
+        return false;
+    };
+    let mut right_before = true;
+    for word in words[..at].iter().rev() {
+        let word = word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        match word.as_str() {
+            "create" | "creates" | "creating" => return true,
+            "add" | "adds" | "adding" | "start" | "starts" | "starting" => return right_before,
+            "a" | "an" | "the" | "new" => {}
+            _ if waits::CHANGE_WORDS.contains(&word.as_str()) => return false,
+            _ => right_before = false,
+        }
+    }
+    false
+}
+
 /// Where the drafter read a linked repository's plan conventions (#2277): at a commit of the
 /// repository's branch, which a draft's first lines name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,22 +618,10 @@ impl Linked {
             };
             match read {
                 Ok(Some(conventions)) => {
-                    let mut missing = Vec::new();
-                    if let Some((_, commit)) = &at {
-                        let args = ["ls-tree", "-r", "-z", "--name-only", commit.as_str()];
-                        match git(&repo.path, &args).await {
-                            Ok(listed) => {
-                                let files: Vec<&str> =
-                                    listed.split('\0').filter(|f| !f.is_empty()).collect();
-                                missing = missing_docs(&conventions, &files);
-                            }
-                            // Unknown, the drafter takes them all for files the branch has.
-                            Err(e) => eprintln!(
-                                "could not list the files of {} at {commit}: {e:#}",
-                                repo.slug
-                            ),
-                        }
-                    }
+                    let missing = match &at {
+                        Some((_, commit)) => missing_at(repo, &conventions, commit).await,
+                        None => Vec::new(),
+                    };
                     if let Some((branch, commit)) = at {
                         linked.read_at.push(ReadAt {
                             repo: repo.slug.clone(),
@@ -602,6 +644,25 @@ impl Linked {
             }
         }
         linked
+    }
+
+    /// Reads [`RepoConventions::missing_docs`] for [`Self::repos`] where [`Self::load`] left
+    /// them unread (#2487): the shared docs of each that its repository's branch, linked in
+    /// `store`, doesn't have, at its commit as [`Self::load_fetched`] reads it. A repository
+    /// whose clone has no such branch keeps none.
+    pub async fn read_missing_docs(&mut self, store: &RepoStore) {
+        for linked in &mut self.repos {
+            let Some(repo) = store
+                .repos
+                .iter()
+                .find(|r| r.name == linked.folder && r.slug == linked.repo)
+            else {
+                continue;
+            };
+            if let Some((_, commit)) = branch_head(repo).await {
+                linked.missing_docs = missing_at(repo, &linked.conventions, &commit).await;
+            }
+        }
     }
 
     /// Reads the open pull requests of the repositories whose plans wait on overlapping
@@ -725,6 +786,63 @@ impl Linked {
             }
         }
         problems
+    }
+
+    /// The plan check's warnings (it runs anyway) for steps of `plan` that change a shared doc
+    /// their folder's repository doesn't have ([`RepoConventions::missing_docs`], read by
+    /// [`Self::read_missing_docs`], #2487): such a step would create it. Not for a step told to
+    /// create it ([`creates`]), nor for one that runs after a step told to.
+    pub fn missing_doc_notes(
+        &self,
+        plan: &Plan,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+    ) -> Vec<Problem> {
+        // Each step's changes to a missing doc: the file, the doc, its repository, and
+        // whether the step is told to create it.
+        let mut changes = Vec::new();
+        for step in &plan.steps {
+            let Some(repo) = self.of_step(step, peers, squads) else {
+                continue;
+            };
+            for (file, sentence) in waits::changes_named(&step.prompt) {
+                if let Some(doc) = repo.missing_docs.iter().find(|d| path_matches(d, &file)) {
+                    let told = creates(&sentence, &file);
+                    changes.push((step, repo, file, doc, told));
+                }
+            }
+        }
+        let created = |id: &str, repo: &str, doc: &str| {
+            changes
+                .iter()
+                .any(|(s, r, _, d, told)| *told && s.id == id && r.repo == repo && *d == doc)
+        };
+        let mut notes = Vec::new();
+        for (step, repo, file, doc, told) in &changes {
+            if *told
+                || ancestors(plan, &step.id)
+                    .iter()
+                    .any(|before| created(before, &repo.repo, doc))
+            {
+                continue;
+            }
+            notes.push(Problem {
+                step: Some(step.id.clone()),
+                claim: None,
+                code: Some(CODE),
+                error: false,
+                info: false,
+                message: format!(
+                    "changes {file}, which {}'s branch doesn't have: this step would create \
+                     it. The plan conventions of {} name {doc} as shared docs; tell the step \
+                     to create it if the change needs it, else leave it out",
+                    repo.repo, repo.folder
+                ),
+                fixes: Vec::new(),
+                details: Vec::new(),
+            });
+        }
+        notes
     }
 
     /// What the drafting model is told of them; empty when no linked repository has any.
@@ -2269,6 +2387,76 @@ mod tests {
             Plan::parse("wait: off\nwait: OFF\na @w1:app x").unwrap_err()
         );
         assert!(twice.contains("wait: off is given twice"), "{twice}");
+    }
+
+    /// Issue #2487: acme/app's plan conventions have no `shared:` line, so its shared docs are
+    /// README.md and CHANGELOG.md, but its branch has no CHANGELOG.md. The plan check reads
+    /// that from the branch and warns, without refusing the plan, of a step that adds an entry
+    /// to CHANGELOG.md there. A step told to create it, or to add it, and one that runs after
+    /// such a step, aren't warned; nor is a step in a folder without conventions, nor one that
+    /// changes README.md.
+    #[tokio::test]
+    async fn the_plan_check_warns_of_a_step_changing_a_shared_doc_its_branch_doesnt_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("app");
+        std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+        std::fs::write(clone.join(FILE), "Each step changes one area.\n").unwrap();
+        std::fs::write(clone.join("README.md"), "# App\n").unwrap();
+        let config = [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
+        ];
+        for args in [
+            &["init", "-q"][..],
+            &["symbolic-ref", "HEAD", "refs/heads/main"],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "App"],
+        ] {
+            git(&clone, &[&config[..], args].concat()).await.unwrap();
+        }
+        let store = RepoStore {
+            repos: vec![crate::github::Repo {
+                name: "app".into(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: clone,
+                branch: "main".into(),
+            }],
+        };
+        let plan = Plan::parse(
+            "docs @w1:app Change README.md: describe the export. Add an entry for it to \
+             CHANGELOG.md.\n\
+             start @w1:app Create CHANGELOG.md with a first entry.\n\
+             later after start @w1:app Add an entry for the export to CHANGELOG.md.\n\
+             init @w1:app Add a new CHANGELOG.md.\n\
+             web @w1:web Add an entry to CHANGELOG.md.",
+        )
+        .unwrap();
+        let squads = SquadStore::default();
+        let mut linked = Linked::load(&store);
+        assert_eq!(linked.missing_doc_notes(&plan, &[], &squads), Vec::new());
+        linked.read_missing_docs(&store).await;
+        assert_eq!(linked.repos[0].missing_docs, ["CHANGELOG.md"]);
+        let notes = linked.missing_doc_notes(&plan, &[], &squads);
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert_eq!(
+            (notes[0].step.as_deref(), notes[0].error, notes[0].code),
+            (Some("docs"), false, Some(CODE))
+        );
+        assert_eq!(
+            notes[0].message,
+            "changes CHANGELOG.md, which acme/app's branch doesn't have: this step would create \
+             it. The plan conventions of app name CHANGELOG.md as shared docs; tell the step to \
+             create it if the change needs it, else leave it out"
+        );
     }
 
     /// Folder app's repository, acme/app, with plan conventions `text`, and the plans

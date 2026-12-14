@@ -261,6 +261,11 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
         &skills,
         profile.config.plan_checks,
     ));
+    // Its steps that change a shared doc their repository's branch doesn't have (#2487).
+    if let Ok(store) = crate::github::RepoStore::load(&profile.repos_path()) {
+        conventions.read_missing_docs(&store).await;
+    }
+    problems.extend(conventions.missing_doc_notes(&plan, &peers, &squads));
     let overlaps = plan_overlaps(s, &plan, None, tracker_repo.as_deref()).await;
     problems.extend(conventions.overlap_problems(&plan, &peers, &squads, &overlaps));
     // Each clone it reads as it is: once, however many of its steps use it.
