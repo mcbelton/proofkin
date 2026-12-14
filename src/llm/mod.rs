@@ -461,8 +461,9 @@ impl TaskContext {
     }
 }
 
+/// A model run its provider stopped at its time limit (Copilot's hour).
 #[derive(Debug)]
-pub(crate) struct ModelTimeout(pub String);
+pub struct ModelTimeout(pub String);
 
 impl std::fmt::Display for ModelTimeout {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

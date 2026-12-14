@@ -1695,7 +1695,9 @@ impl StoppedPull<'_> {
         let ask = Ask::default();
         let prepared =
             resume::prepare_profile(self.profile, RUN, &self.boss.id().to_string(), &ask).unwrap();
-        let preview = prepared.preview(&self.boss.peers(), &SquadStore::default(), |_| Vec::new());
+        let preview = prepared.preview(&self.boss.peers(), &SquadStore::default(), None, |_| {
+            Vec::new()
+        });
         let ship = &preview["failed"][0];
         assert_eq!(ship["step"], "ship");
         assert_eq!(ship["pull_request"], 7);
@@ -2650,7 +2652,8 @@ impl StoppedPull<'_> {
             no_prs.name = "no-prs".into();
             no_prs.pull_requests = false;
             candidates[0].shares.extend([wrong_repo, read_only, no_prs]);
-            let preview = resumed.preview(&candidates, &SquadStore::default(), |_| Vec::new());
+            let preview =
+                resumed.preview(&candidates, &SquadStore::default(), None, |_| Vec::new());
             let ship = &preview["failed"][0];
             assert_eq!(ship["step"], "ship");
             assert_eq!(ship["pull_request"], 7);

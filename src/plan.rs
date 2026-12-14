@@ -102,6 +102,7 @@ mod prompts;
 mod pull_requests;
 mod remakes;
 mod restarts;
+mod review_fixes;
 mod rework;
 mod round_moves;
 mod routing;
@@ -139,6 +140,8 @@ pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_wi
 pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
+pub use review_fixes::FIX_ROUNDS;
+pub(crate) use review_fixes::{changes_nothing, findings};
 pub(crate) use rework::applied_only;
 pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;
@@ -609,6 +612,25 @@ impl Step {
     /// Whether this is a `@workiq` step.
     pub fn is_workiq(&self) -> bool {
         self.target == Target::Workiq
+    }
+
+    /// Whether this is a model step that reviews the work (#2490): its name is `review`, or
+    /// starts or ends with it (`review-a`, `code-review`), or its own text starts with the
+    /// word "Review".
+    pub(crate) fn is_review(&self) -> bool {
+        let id = self.id.to_ascii_lowercase();
+        let named = ["review", "reviews"].iter().any(|word| {
+            id == *word
+                || ['-', '_', '.'].iter().any(|sep| {
+                    id.starts_with(&format!("{word}{sep}")) || id.ends_with(&format!("{sep}{word}"))
+                })
+        });
+        let said = self
+            .own_text()
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("review"));
+        self.runs_model() && (named || said)
     }
 
     /// The availability step as plan text, including its target and dependencies.

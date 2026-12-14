@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-FIX-ROUNDS",
+      "area": "plans",
+      "claim": "A model step whose words tell it to change nothing (change nothing, make no changes, report-only, do not modify any file; not change nothing else, but, except or outside) and that applies model steps' work (apply=) doesn't end the plan when its checks (verify=) fail on that work, unless a check fails without the change too: the steps whose work it applied are done again from their work, told what the review found with the end of each failing check's output, then the review runs again on the new work. It sends the work back at most 2 times; then it fails, saying its checks still fail after 2 rounds and that the owner chooses by resuming the run, whose send-back gives the review's findings with the failing checks' output.",
+      "tests": [
+        "lib::plan::review_fixes::a_review_told_to_change_nothing_is_told_apart_from_one_that_changes_some_files",
+        "lib::plan::review_fixes::a_review_that_changes_nothing_sends_the_work_its_failed_check_ran_on_back_with_its_output",
+        "lib::plan::review_fixes::only_a_review_that_changes_nothing_whose_checks_failed_on_made_work_sends_it_back",
+        "lib::plan::review_fixes::after_its_last_round_the_review_fails_saying_the_owner_chooses",
+        "agents::a_review_that_changes_nothing_sends_work_its_checks_fail_on_back_and_reviews_the_fix",
+        "agents::a_review_that_changes_nothing_fails_once_its_fix_rounds_are_used"
+      ]
+    },
+    {
+      "id": "REVIEW-FIX-WITH-FINDINGS-BUTTON",
+      "area": "web ui",
+      "claim": "In Tasks, a failed step of a review told to change nothing that applies model steps' work (its task's shape says `changes_nothing`) offers Fix with these findings beside Try again: it resumes the run with that step sent back (POST /api/runs/RUN/resume with {\"steps\":{\"STEP\":{\"how\":\"send_back\"}}}), so the steps whose work it reviewed are done again with its findings; Try again's title says it only runs the same review again. While the request runs, both buttons are disabled and only the one clicked says Resuming…. A cancelled step, or a step of another kind, has only Try again.",
+      "tests": [
+        "ui::step_cards_offer_the_right_retry_or_link_to_the_resumed_run",
+        "lib::ui::kept_tasks::a_review_that_changes_nothing_says_so_on_its_card_and_keeps_it_saved"
+      ]
+    },
+    {
+      "id": "REVIEW-CHANGES-NOTHING-PLAN-NOTE",
+      "area": "plans",
+      "claim": "The plan check notes, as information, a review told to change nothing that has checks (verify=) and one attempt: when its checks fail on the work, that work is sent back to be fixed with its findings.",
+      "tests": [
+        "lib::plan::review_fixes::the_plan_check_notes_a_review_that_changes_nothing_with_checks_and_one_attempt"
+      ]
+    }
+  ]
+}

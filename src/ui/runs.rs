@@ -319,7 +319,8 @@ fn run_resume_json(s: &Shared, id: &str) -> Value {
             let profile = s.profile_now();
             let (kb, skills) = (profile.knowledge(), profile.skills());
             let recipients = crate::plan::Recipients::of(&s.agent, &profile);
-            resumed.preview(&peers, &squads, |plan| {
+            let ledger = crate::run_ledger::RunLedger::load(&profile.runs_dir(), id);
+            resumed.preview(&peers, &squads, ledger.as_ref(), |plan| {
                 crate::plan::preflight(plan, &peers, &squads, &kb, &skills, &recipients)
             })
         }

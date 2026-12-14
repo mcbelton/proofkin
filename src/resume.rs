@@ -26,13 +26,13 @@ use crate::evidence::{EvidenceKind, GitCommit};
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::llm::Access;
 use crate::plan::{
-    self, ANY_SQUAD, Found, MAX_DEP_CHARS, Plan, Problem, Recipients, Resume, Rework,
-    RunCancellation, RunContext, SquadStore, Step, StepState, Target, TimedOut, WorkLog,
-    WorkRecord, cut_text, result_labels,
+    self, ANY_SQUAD, Found, Plan, Problem, Recipients, Resume, Rework, RunCancellation, RunContext,
+    SquadStore, Step, StepState, Target, TimedOut, WorkLog, WorkRecord, result_labels,
 };
 use crate::profile::{InstanceLock, Profile, name_ok};
 use crate::pulls::retry::{self, PullRepo, Receipt};
 use crate::pulls::{PullRequestAsk, PullTakeover};
+use crate::run_ledger::RunLedger;
 use crate::runs::{RunRecord, context_path};
 use crate::shares::ShareInfo;
 use crate::tracker::TrackedRun;
@@ -861,9 +861,9 @@ fn prepare_with(
                 "step {name} can't send its work back: no model step before it made any work (run it again instead)"
             );
         }
-        let (peer, error) = match &states[name] {
-            StepState::Failed { peer, error, .. } => (peer.as_deref(), error),
-            StepState::Skipped { reason } => (None, reason),
+        let peer = match &states[name] {
+            StepState::Failed { peer, .. } => peer.as_deref(),
+            StepState::Skipped { .. } => None,
             _ => continue,
         };
         if peer.is_none() && targets.iter().any(|target| committed(states.get(target))) {
@@ -910,7 +910,7 @@ fn prepare_with(
             rework.found.push(Found {
                 step: name.clone(),
                 peer: peer.to_owned(),
-                result: cut_text(error, MAX_DEP_CHARS),
+                result: plan::findings(&states[name]),
             });
         }
     }
@@ -1040,6 +1040,27 @@ fn timeout_of(step: &Step, timeout: &str) -> Result<u64> {
         bail!("an availability step takes no timeout=");
     }
     plan::parse_timeout(timeout)
+}
+
+/// What step `id` took the last time it was placed on a member, as run ledger `ledger` kept it
+/// (#2535): that member, its wall time there, its model's time and its checks' time (in
+/// seconds), and its attempts. Null when the ledger has no placement of it.
+fn last_run(ledger: Option<&RunLedger>, id: &str) -> Value {
+    let Some(execution) = ledger
+        .and_then(|ledger| ledger.steps.get(id))
+        .and_then(|step| step.executions.last())
+    else {
+        return Value::Null;
+    };
+    let secs = |ms: u64| ms.saturating_add(500) / 1000;
+    let split = &execution.split;
+    json!({
+        "member": execution.member,
+        "took_secs": secs(split.wall_ms),
+        "model_secs": secs(split.model_ms),
+        "checks_secs": secs(split.checks_ms),
+        "attempts": execution.all_attempts().count(),
+    })
 }
 
 fn can_retarget(step: &Step, state: Option<&StepState>) -> bool {
@@ -1400,13 +1421,16 @@ impl Resumed {
     /// to (none: it can only run again) and every step that would run then, and, for a model
     /// or team step, the other places of `peers` and `squads` it could run on that `check`,
     /// the plan check, accepts (see [`Resumed::places`]). Each failed step says its timeout as
-    /// it ran (`timeout_secs`) and, when its timeout cancelled it, how long it ran and had
-    /// waited at its member (`timed_out`, in seconds; null where its run didn't say), for the
-    /// dialog to offer it more time (#1629).
+    /// it ran (`timeout_secs`), whether it takes one (`takes_timeout`: an availability step
+    /// doesn't), when its timeout cancelled it, how long it ran and had waited at its member
+    /// (`timed_out`, in seconds; null where its run didn't say), and what it took the last time
+    /// it ran, from the run's ledger `ledger` (`last_run`, see [`last_run`]), for the dialog to
+    /// offer it another timeout (#1629, #2535).
     pub fn preview(
         &self,
         peers: &[PeerInfo],
         squads: &SquadStore,
+        ledger: Option<&RunLedger>,
         check: impl Fn(&Plan) -> Vec<Problem>,
     ) -> Value {
         let ended = |id: &str| {
@@ -1494,9 +1518,11 @@ impl Resumed {
                     "movable": movable,
                     "places": places,
                     "timeout_secs": step.timeout,
+                    "takes_timeout": step.availability.is_none(),
                     "timed_out": timed_out.map(|t| {
                         json!({ "ran_secs": t.ran, "waited_secs": t.waited })
                     }),
+                    "last_run": last_run(ledger, &step.id),
                 }))
             })
             .collect();
@@ -2852,7 +2878,7 @@ review after impl @w:app apply=impl check it";
             refusals: Vec::new(),
         };
         let peers = [peer("w1"), peer("w2"), peer("w3")];
-        let preview = resumed.preview(&peers, &SquadStore::default(), |_| Vec::new());
+        let preview = resumed.preview(&peers, &SquadStore::default(), None, |_| Vec::new());
         assert_eq!(
             preview["failed"][0]["places"],
             json!(["@w1:app", "@w3:app", "@w2:app"]),
@@ -2880,7 +2906,7 @@ review after impl @w:app apply=impl check it";
         let ended = [("docs", failed), ("ship", skipped)];
         saved(runs.path(), "boss-id", text, &ended);
         let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
-        let preview = plain.preview(&[], &SquadStore::default(), |_| Vec::new());
+        let preview = plain.preview(&[], &SquadStore::default(), None, |_| Vec::new());
         let docs = &preview["failed"][0];
         assert_eq!(docs["step"], "docs");
         assert_eq!(docs["timeout_secs"], 3600);
@@ -2930,6 +2956,99 @@ review after impl @w:app apply=impl check it";
                 "{refused}"
             );
         }
+    }
+
+    /// Issue #2535: a step its owner cancelled, and one that failed for another reason than its
+    /// timeout, each run again with the timeout their resume gives. The Resume… dialog learns
+    /// each one's timeout as it ran, that it takes one, and what it took the last time it ran,
+    /// from the run's ledger: its member, its time there, its model's and its checks' time and
+    /// its attempts (of its latest placement, not an earlier one); none where it has none.
+    #[test]
+    fn a_cancelled_step_and_a_failed_step_run_again_with_the_timeout_their_resume_gives() {
+        use crate::run_ledger::{Attempt, Execution, Split, StepLedger};
+        let runs = tempfile::tempdir().unwrap();
+        let text = "fix @w:app timeout=150m Fix it\ndocs @w:app timeout=30m Write the docs";
+        let cancelled = StepState::Cancelled {
+            peer: Some("w".into()),
+            by: "you".into(),
+            why: None,
+        };
+        let failed = StepState::failed(Some("w".into()), "the tests fail".into());
+        saved(
+            runs.path(),
+            "boss-id",
+            text,
+            &[("fix", cancelled), ("docs", failed)],
+        );
+        let placed = |member: &str, split: Split, attempts: u32| Execution {
+            member: member.into(),
+            split,
+            attempts: (1..=attempts)
+                .map(|n| Attempt {
+                    n,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let earlier = Split {
+            wall_ms: 60_000,
+            model_ms: 60_000,
+            ..Default::default()
+        };
+        let latest = Split {
+            wall_ms: 8_400_200,
+            model_ms: 6_000_000,
+            checks_ms: 2_399_600,
+            other_ms: 600,
+            ..Default::default()
+        };
+        let mut ledger = RunLedger::default();
+        ledger.steps.insert(
+            "fix".into(),
+            StepLedger {
+                executions: vec![placed("w0", earlier, 1), placed("w", latest, 2)],
+                ..Default::default()
+            },
+        );
+        let plain = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
+        let preview = plain.preview(&[], &SquadStore::default(), Some(&ledger), |_| Vec::new());
+        let (fix, docs) = (&preview["failed"][0], &preview["failed"][1]);
+        assert_eq!(
+            (&fix["step"], &fix["cancelled"], &fix["timeout_secs"]),
+            (&json!("fix"), &json!(true), &json!(9000))
+        );
+        assert_eq!(fix["takes_timeout"], true);
+        assert_eq!(fix["timed_out"], Value::Null);
+        assert_eq!(
+            fix["last_run"],
+            json!({
+                "member": "w", "took_secs": 8400, "model_secs": 6000, "checks_secs": 2400,
+                "attempts": 2,
+            })
+        );
+        assert_eq!(
+            (&docs["step"], &docs["cancelled"], &docs["timeout_secs"]),
+            (&json!("docs"), &json!(false), &json!(1800))
+        );
+        assert_eq!(docs["takes_timeout"], true);
+        assert_eq!(docs["last_run"], Value::Null);
+
+        let ask: Ask = serde_json::from_value(json!({
+            "steps": {
+                "fix": { "how": "again", "timeout": "4h" },
+                "docs": { "how": "again", "timeout": "1h" },
+            },
+        }))
+        .unwrap();
+        let resumed = prepare(runs.path(), "run-1", "boss-id", &ask).unwrap();
+        assert_eq!(resumed.runs, ["fix", "docs"]);
+        let timeouts: Vec<Option<u64>> = resumed.plan.steps.iter().map(|s| s.timeout).collect();
+        assert_eq!(timeouts, [Some(14_400), Some(3600)]);
+        assert_eq!(
+            resumed.resuming().timeouts,
+            BTreeMap::from([("docs".to_owned(), 3600), ("fix".to_owned(), 14_400)])
+        );
     }
 
     /// Issue #2176: a resumed pull request step whose branch a reused step committed, and whose

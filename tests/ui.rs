@@ -8838,6 +8838,25 @@ fn a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2540: a plan card's step buttons say "step" once in their accessible names ("Hold
+/// step review", "Pause step ship", "Stop step fix", "Resume step docs"), and Hold merge stays
+/// "Hold merge step ship" (tests/step_button_names.test.cjs, run in node).
+#[test]
+fn the_plan_cards_step_buttons_say_step_once_in_their_accessible_names() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_button_names.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step button name tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 #[tokio::test]
 async fn the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_audit() {
     use proofkin::plan::StepState;
@@ -16832,6 +16851,25 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2534: a plan that builds on a run's work, started with base= or with Build on it…,
+/// shows on the run's card as "Continued in plan N" with its state and a link, its own card
+/// says which run it builds on, linked back, and while it runs Resume… and Try again on the
+/// run's card ask first, and Clear finished keeps the run's family until it ends
+/// (tests/plan_builds_on.test.cjs, run in node).
+#[test]
+fn a_plan_built_on_a_runs_work_shows_on_the_runs_card_linked_both_ways() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_builds_on.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan builds-on tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The composer's Develop tab (ui/develop.js): after Plan in its radio group, where choosing a
 /// mode checks it alone and makes it the one tab stop, never the message box itself (a form,
 /// whose data-mode is for its layout) nor the factory's Form and JSON (#1676); a new session
@@ -19694,12 +19732,14 @@ fn the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on()
 /// A step's timeout in the web UI, now that only the time its task runs counts (#1629): a
 /// running step's card says how much of its timeout it has used ("ran 16 min of its 1 h"), and
 /// still does queued again; a step its timeout cancelled says how long it ran and had waited.
-/// The Resume… dialog says that of such a step, and offers it a new timeout written as the
-/// plan's timeout=, beside the one it ran with: resuming with one asks
-/// {"how":"again","timeout":…} (with its new place too), without one as before. Sending its
-/// work back takes none, a refusal shows in the agent's words keeping what was typed, and
-/// other failures are offered none. The cases (tests/step_timeout.test.cjs) run in node on
-/// the small fake page of tests/fake-page.cjs.
+/// The Resume… dialog says that of such a step, and offers it a timeout written as the
+/// plan's timeout=, filled in with twice the one it ran with, beside it: resuming with one asks
+/// {"how":"again","timeout":…} (with its new place too), emptied as before. Sending its
+/// work back takes none, and a refusal shows in the agent's words keeping what was typed. A
+/// cancelled step and a failed one are offered one too (#2535), filled in with the timeout
+/// each ran with, and say what they took last time; an availability step is offered none.
+/// The cases (tests/step_timeout.test.cjs) run in node on the small fake page of
+/// tests/fake-page.cjs.
 #[test]
 fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used() {
     let cases =

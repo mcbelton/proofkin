@@ -2,8 +2,8 @@
 // and runs as each failed step goes on, the request that asks for it, and what a plan's card
 // in Tasks and the evidence run dialog say of it: the run it resumes, the run that resumes
 // it, and Resume… while it can be resumed. And the Resume… dialog. The pure helpers at the
-// top are tested in node (tests/resume.test.cjs), and so is the dialog for a step its timeout
-// cancelled, on a fake page (tests/step_timeout.test.cjs); the rest uses app.js helpers ($,
+// top are tested in node (tests/resume.test.cjs), and so is the dialog's timeout for each step
+// that runs again, on a fake page (tests/step_timeout.test.cjs); the rest uses app.js helpers ($,
 // el, api, toast, openRun) when it runs.
 "use strict";
 
@@ -42,11 +42,36 @@ function resumeTimedOutText(f) {
     : `${timeout} cancelled it: it ran ${resumeSpan(ran)} and had waited ${resumeSpan(waited)}.`;
 }
 
+/** What the dialog says failed step `f` took the last time it ran, from its run's ledger
+ * (#2535): on which peer, how long, and its model's and its checks' time, so a timeout can be
+ * chosen to fit. Null when the ledger has none. */
+function resumeLastRunText(f) {
+  const last = f.last_run;
+  if (!last) return null;
+  const attempts = last.attempts ? `, in ${last.attempts} attempt${last.attempts === 1 ? "" : "s"}` : "";
+  return `Last time it took ${resumeSpan(last.took_secs)} on ${last.member}: `
+    + `${resumeSpan(last.model_secs)} of model time and ${resumeSpan(last.checks_secs)} of checks${attempts}.`;
+}
+
+/** Whether failed step `f` can run again with a new timeout: every step but an availability
+ * step (#2535). */
+function resumeTakesTimeout(f) {
+  return f.takes_timeout !== false;
+}
+
+/** The timeout the dialog fills in for failed step `f` (#2535): the one it ran with, or for a
+ * step its timeout cancelled, twice that (at most 7d). Empty for a step that has none. */
+function resumeTimeoutFill(f) {
+  if (f.timeout_secs == null) return "";
+  return resumeTimeoutText(f.timed_out ? Math.min(f.timeout_secs * 2, 7 * 86400) : f.timeout_secs);
+}
+
 /** How failed step `step` goes on, from `choices` (by step): { how: "again" | "send_back",
- * on, timeout }, `on` empty where it ran and `timeout` empty to keep the one it ran with.
- * Unchosen, it runs again where it ran. */
+ * on, timeout }, `on` empty where it ran, and `timeout` as typed: unset, the one the dialog
+ * filled in (resumeTimeoutFill); empty, the one it ran with. Unchosen, it runs again where it
+ * ran. */
 function resumeChoice(choices, step) {
-  return { how: "again", on: "", timeout: "", ...(choices?.[step] ?? {}) };
+  return { how: "again", on: "", ...(choices?.[step] ?? {}) };
 }
 
 /** The failed steps of `preview` that `choices` send their work back from (one with no
@@ -101,9 +126,10 @@ function resumeSendsBack(preview, choices = {}) {
 }
 
 /** The body of POST /api/runs/ID/resume for `choices`: each failed step that sends its work
- * back, or that runs again on another peer or folder than where it ran, or with a new timeout
- * (only a step its timeout cancelled is given one, #1629); one that runs again where it ran,
- * with the timeout it had, isn't named. And `note` while some step sends its work back. */
+ * back, or that runs again on another peer or folder than where it ran, or with another
+ * timeout than it ran with (any step but an availability step, #1629, #2535); one that runs
+ * again where it ran, with the timeout it had, isn't named. And `note` while some step sends
+ * its work back. */
 function resumeAsk(preview, choices = {}, note = "") {
   const steps = {};
   for (const f of preview.failed) {
@@ -113,7 +139,8 @@ function resumeAsk(preview, choices = {}, note = "") {
       continue;
     }
     const on = f.movable && choice.on && choice.on !== f.on ? choice.on : "";
-    const timeout = f.timed_out ? (choice.timeout ?? "").trim() : "";
+    const typed = resumeTakesTimeout(f) ? (choice.timeout ?? resumeTimeoutFill(f)).trim() : "";
+    const timeout = f.timeout_secs != null && typed === resumeTimeoutText(f.timeout_secs) ? "" : typed;
     if (on || timeout) steps[f.step] = { how: "again", ...(on ? { on } : {}), ...(timeout ? { timeout } : {}) };
   }
   const text = note.trim();
@@ -209,13 +236,19 @@ function resumeCardLine(r) {
   return parts.length ? el("p", { class: "task-meta plan-resume" }, ...parts) : null;
 }
 
-/** The Resume… button of a stopped run (`runId`); `details`, its run's details if known. */
-function resumeButton(runId, details = null) {
+/** The Resume… button of a stopped run (`runId`); `details`, its run's details if known;
+ * `continuedBy`, a plan going on that builds on the run's work (see planContinuedBy), which
+ * it names and asks about first. */
+function resumeButton(runId, details = null, continuedBy = null) {
   return el("button", {
     "data-icon": "run",
     type: "button", class: "btn small", "aria-label": `Resume evidence run ${runId}`,
     title: "A new run of the same plan: what finished is reused, the rest runs",
-    onclick: (e) => openResumeDialog(runId, e.currentTarget, details),
+    onclick: async (e) => {
+      const opener = e.currentTarget;
+      if (continuedBy != null && !await planContinuedConfirm(continuedBy, runId)) return;
+      openResumeDialog(runId, opener, details);
+    },
   }, "Resume…");
 }
 
@@ -288,7 +321,8 @@ async function openResumeDialog(runId, opener, details = null) {
 
 /** Each failed step's choice: Run it again, on where it ran or another place the plan check
  * accepts, or Send its work back when a model step before it made work. A step its timeout
- * cancelled says how long it ran and had waited, and may run again with a new timeout. */
+ * cancelled says how long it ran and had waited; each says what it took the last time it ran,
+ * and runs again with the timeout it is given (#2535). */
 function renderResumeSteps() {
   const preview = resumeDialog.preview;
   const box = $("#resume-failed");
@@ -310,8 +344,12 @@ function renderResumeSteps() {
       }))
       : el("p", { class: "muted small", text: resumeStaysText(f) });
     const timedOut = resumeTimedOutText(f);
-    const why = timedOut ? el("p", { class: "resume-timed-out", text: timedOut }) : null;
-    const timeout = timedOut ? resumeTimeoutField(f) : null;
+    const lastRun = resumeLastRunText(f);
+    const why = [
+      timedOut ? el("p", { class: "resume-timed-out", text: timedOut }) : null,
+      lastRun ? el("p", { class: "muted small resume-last-run", text: lastRun }) : null,
+    ];
+    const timeout = resumeTakesTimeout(f) ? resumeTimeoutField(f) : null;
     const status = f.cancelled ? "was cancelled" : "failed";
     const legend = el("legend", { text: `Step ${f.step} ${status}${f.peer ? ` on ${f.peer}` : ""}` });
     if (!f.send_back.length) {
@@ -333,23 +371,25 @@ function renderResumeSteps() {
   box.hidden = !box.childElementCount;
 }
 
-/** The new timeout of failed step `f`, which its timeout cancelled (#1629): optional, written
- * as the plan's timeout=, next to the timeout it ran with. Empty, it keeps that one. */
+/** The timeout failed step `f` runs again with (#1629, #2535), written as the plan's timeout=:
+ * filled in with the one it ran with, or for a step its timeout cancelled with twice that,
+ * beside the one it ran with. Empty, it keeps the one it ran with. */
 function resumeTimeoutField(f) {
   const id = `resume-timeout-${f.step}`;
   const now = f.timeout_secs == null ? null : resumeTimeoutText(f.timeout_secs);
+  const fill = resumeTimeoutFill(f);
   return el("label", { class: "field narrow" },
-    el("span", {}, "New timeout ", el("span", { class: "muted", text: "(optional)" })),
+    el("span", {}, "Timeout ", el("span", { class: "muted", text: "(optional)" })),
     el("span", { class: "resume-timeout" },
       el("input", {
-        type: "text", id, "data-step": f.step, autocomplete: "off", spellcheck: "false",
+        type: "text", id, value: fill, "data-step": f.step, autocomplete: "off", spellcheck: "false",
         "aria-describedby": `${id}-hint`,
       }),
-      now ? el("span", { class: "muted", text: `instead of ${now}` }) : null),
+      now && fill !== now ? el("span", { class: "muted", text: `instead of ${now}` }) : null),
     el("span", {
       class: "muted small", id: `${id}-hint`,
       text: "Written as in the plan, such as 90m, 2h or 1d (s, m, h or d; at most 7d). Only the time it runs counts. "
-        + `Leave it empty to keep ${now ?? "its timeout"}.`,
+        + (now ? `Leave it empty to keep ${now}.` : "Leave it empty for no timeout."),
     }));
 }
 
@@ -395,7 +435,7 @@ function onResumeChoice(e) {
   renderResumeLists();
 }
 
-/** A failed step's new timeout, as it is typed (#1629). The lists don't change with it. */
+/** A failed step's timeout, as it is typed (#1629, #2535). The lists don't change with it. */
 function onResumeTimeout(e) {
   const step = e.target.dataset.step;
   if (!step || !resumeDialog.preview || e.target.id !== `resume-timeout-${step}`) return;

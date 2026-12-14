@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "TASKS-BUILDS-ON-RUN-2534",
+      "area": "web ui",
+      "claim": "A plan whose step starts from an earlier run's work (base=RUN:STEP, typed or written by a run's Build on it…) is linked with that run in Tasks (issue #2534): each step's task in GET /api/state names the work in its shape (`base`), kept across restarts; the run's card, inside its family's card too, says \"Continued in plan N\" with that plan's family's newest state (running, done or stopped) as a link to its card, a resume of plan N named once; plan N's card says \"Builds on plan M's run\", linked back, or \"Builds on run R\", opening the run, when plan M isn't listed. While plan N runs or waits, Resume… and a step's Try again on the run's card first ask (\"Plan N already builds on this run's work\"), and send nothing unless the owner goes on.",
+      "tests": [
+        "ui::a_plan_built_on_a_runs_work_shows_on_the_runs_card_linked_both_ways",
+        "lib::ui::kept_tasks::a_step_built_on_a_runs_work_names_that_work_on_its_card_and_keeps_it_saved"
+      ]
+    },
+    {
+      "id": "TASKS-CLEAR-KEEPS-BUILT-ON-RUN-2534",
+      "area": "web ui",
+      "claim": "Clear finished, in Tasks and through DELETE /api/tasks without a body, keeps a finished plan and the runs that resume it while a plan that builds on one of its runs' work (base=RUN:STEP) runs or waits, and the Clear selected bar says \"Plan M is continued in plan N: it stays while that plan runs.\"; once plan N ends, Clear finished clears both.",
+      "tests": [
+        "lib::ui::tasks::clear_finished_keeps_a_family_while_a_plan_that_builds_on_its_run_goes_on",
+        "ui::a_plan_built_on_a_runs_work_shows_on_the_runs_card_linked_both_ways"
+      ]
+    }
+  ]
+}

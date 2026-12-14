@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PAST-LIMIT-ONCE-2490",
+      "area": "agents",
+      "claim": "When a task's last attempt has its Copilot run stop at its time limit (ModelTimeout) while still at work, having changed files or been working in its last 5 minutes, the task goes on once from where it stopped, its progress saying \"going on past the 1 h limit (once)\", and is done if its checks then pass (issue #2490). It goes on only once: a second time-out fails it with \"the model's run stopped: ...\". A provider failure, a refused model, or a time-out with no change fails the last attempt at once, as before.",
+      "tests": [
+        "agents::a_last_attempt_that_times_out_at_work_goes_on_once_past_the_limit"
+      ]
+    },
+    {
+      "id": "REVIEW-ATTEMPTS-2490",
+      "area": "plans",
+      "claim": "Drafted plans give review steps (named review, code-review, review-a and the like, or whose text starts with \"Review\") that have verify= checks and no attempts= the option attempts=2, keeping any attempts= the draft set, and the drafter's prompt says so. The plan check notes such a step with attempts=1, as an info note (review-attempts) with the fix \"Give it attempts=2\" (issue #2490).",
+      "tests": [
+        "lib::plan_draft::drafts_give_review_steps_two_attempts",
+        "lib::plan::checking::the_plan_check_notes_a_review_step_with_one_attempt"
+      ]
+    }
+  ]
+}

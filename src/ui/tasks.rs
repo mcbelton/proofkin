@@ -1081,8 +1081,10 @@ pub(super) async fn clear_tasks(
 /// The IDs of every finished task but failed work (see [`failed_work`]: a failed task on its
 /// own, and a plan family whose newest run failed, which stay until the owner clears them by
 /// name) and the steps of a plan that goes on, or that a plan going on resumes, directly or
-/// through other resumes: a plan and its resumes go together. A family whose newest run is
-/// done or cancelled goes whole, its earlier failed runs with it.
+/// through other resumes: a plan and its resumes go together. A plan going on that builds on a
+/// run's work (`base=RUN:STEP`) keeps that run's family too, its later resumes included
+/// (#2534). A family whose newest run is done or cancelled goes whole, its earlier failed runs
+/// with it.
 fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
     let failed = failed_work(tasks);
     let mut going: HashSet<u64> = tasks
@@ -1094,17 +1096,30 @@ fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
         .iter()
         .filter_map(|t| Some((t.run.as_deref()?, t.plan?)))
         .collect();
+    let built_on: Vec<u64> = tasks
+        .iter()
+        .filter(|t| t.plan.is_some_and(|p| going.contains(&p)))
+        .filter_map(|t| t.shape.base.as_deref()?.split_once(':'))
+        .filter_map(|(run, _)| plan_of_run.get(run).copied())
+        .collect();
+    going.extend(built_on);
     loop {
-        let earlier: Vec<u64> = tasks
+        // A kept plan keeps the run it resumes, and a run that resumes it.
+        let linked: Vec<u64> = tasks
             .iter()
-            .filter(|t| t.plan.is_some_and(|p| going.contains(&p)))
-            .filter_map(|t| plan_of_run.get(t.resumes.as_deref()?).copied())
-            .filter(|p| !going.contains(p))
+            .filter_map(|t| {
+                let (plan, resumed) = (t.plan?, *plan_of_run.get(t.resumes.as_deref()?)?);
+                match (going.contains(&plan), going.contains(&resumed)) {
+                    (true, false) => Some(resumed),
+                    (false, true) => Some(plan),
+                    _ => None,
+                }
+            })
             .collect();
-        if earlier.is_empty() {
+        if linked.is_empty() {
             break;
         }
-        going.extend(earlier);
+        going.extend(linked);
     }
     tasks
         .iter()
@@ -1332,5 +1347,43 @@ mod tests {
         let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
         gone.sort_unstable();
         assert_eq!(gone, [7, 8, 9]);
+    }
+
+    /// Issue #2534: while a plan that builds on a run's work (`base=RUN:STEP`) goes on, Clear
+    /// finished keeps that run's whole family, its earlier runs and the cancelled run that
+    /// resumed it, though the family's newest run was cancelled. Once the plan ends, it goes.
+    #[test]
+    fn clear_finished_keeps_a_family_while_a_plan_that_builds_on_its_run_goes_on() {
+        let step = resume_step;
+        let building = |id, status, base: &str| TaskView {
+            shape: crate::ui::StepShape {
+                base: Some(base.to_owned()),
+                ..Default::default()
+            },
+            ..step(id, status, 91, None, None)
+        };
+        let family = [
+            // Plan 10 failed, plan 20 resumed it and failed, and plan 30 resumed that and was
+            // cancelled.
+            step(1, "failed", 10, Some("r1"), None),
+            step(2, "failed", 20, Some("r2"), Some("r1")),
+            step(3, "cancelled", 30, Some("r3"), Some("r2")),
+            // Plan 40 is done, and nothing builds on it.
+            step(4, "done", 40, Some("r4"), None),
+        ];
+        let mut tasks = family.to_vec();
+        tasks.push(building(5, "running", "r2:docs"));
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [4]);
+
+        let mut tasks = family.to_vec();
+        tasks.push(TaskView {
+            run: Some("r91".into()),
+            ..building(5, "done", "r2:docs")
+        });
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [1, 2, 3, 4, 5]);
     }
 }

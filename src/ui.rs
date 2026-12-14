@@ -509,6 +509,14 @@ struct StepShape {
     project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
+    /// The earlier run's work the step starts from (`base=RUN:STEP`, as Build on it… writes
+    /// it), by which Tasks links the run's card and this plan's (#2534).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    /// A review told to change nothing that checks other steps' work (`apply=`): failed, its
+    /// card offers Fix with these findings beside Try again (#2531).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    changes_nothing: bool,
 }
 
 impl StepShape {
@@ -525,6 +533,8 @@ impl StepShape {
             named_issue: step.issue.is_some(),
             project: None,
             repo: None,
+            base: step.base.clone(),
+            changes_nothing: !step.apply.is_empty() && crate::plan::changes_nothing(step),
         }
     }
 

@@ -25,6 +25,14 @@ use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::{DATA_SHARE, Share, effective_access};
 use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
 
+/// What a step's progress says while its last attempt goes on past its model's time limit
+/// (#2490).
+const PAST_LIMIT: &str = "going on past the 1 h limit (once)";
+
+/// How recently a model stopped at its time limit last did something to count as still at
+/// work (#2490).
+const STILL_WORKING: Duration = Duration::from_secs(5 * 60);
+
 impl Inner {
     /// Why no task runs in `share` here (#2311), if none does: it holds the clone of a work
     /// repository (by its host, or this agent's owner's work accounts), and this machine isn't
@@ -1806,21 +1814,29 @@ Your task:
         }
         let mut resolving_update = false;
         let mut fallback_progress = None;
+        // A last attempt whose run stopped at its provider's time limit while still at work
+        // goes on once more (#2490): `going_past` runs it, `went_past` keeps it to once.
+        let (mut going_past, mut went_past) = (false, false);
         // What each attempt's model runs spent their time on, for the run ledger (#2470).
         let mut timings = crate::llm::timing::Attempts::default();
-        while used < attempts || resolving_update || fallback_progress.is_some() {
+        while used < attempts || resolving_update || fallback_progress.is_some() || going_past {
             let resolving = std::mem::take(&mut resolving_update);
             let switching = fallback_progress.take();
-            if !resolving && switching.is_none() {
+            let past = std::mem::take(&mut going_past);
+            if !resolving && switching.is_none() && !past {
                 used += 1;
             }
             // Its first attempt's work is the kept work as it was: no model runs (#2176).
-            let kept = kept_as_is && used == 1 && !resolving && switching.is_none();
+            let kept = kept_as_is && used == 1 && !resolving && switching.is_none() && !past;
             let text = match (switching, attempts, used) {
                 _ if kept => "committing its kept work as it was, without the model".to_owned(),
                 (Some(text), _, _) => text,
                 _ if resolving => {
                     "the model is resolving conflicts from the repository update".to_owned()
+                }
+                (_, 1, _) if past => format!("the model is working, {PAST_LIMIT}"),
+                (_, n, k) if past => {
+                    format!("attempt {k} of {n}: the model is working, {PAST_LIMIT}")
                 }
                 (_, 1, _) => "the model is working".to_owned(),
                 (_, n, 1) => format!("attempt 1 of {n}: the model is working"),
@@ -1958,6 +1974,7 @@ Your task:
                 Err(error)
                     if used == 1
                         && !resolving
+                        && !past
                         && tried.len() == 1
                         && error.is::<crate::model_refusals::ModelRefused>() =>
                 {
@@ -2001,6 +2018,33 @@ Your task:
                             reason: AttemptEnd::stopped(&e),
                         },
                     );
+                    // Its last attempt's run stopped at its provider's time limit while still at
+                    // work: it goes on once more from where it stopped, and its checks decide it
+                    // as usual (#2490).
+                    if !went_past
+                        && e.is::<crate::llm::ModelTimeout>()
+                        && self
+                            .still_at_work(task_id, worktree.as_ref(), activity.as_ref())
+                            .await
+                    {
+                        (going_past, went_past, stopped_before) = (true, true, true);
+                        let why = format!("{e:#}");
+                        reports.push(format!("The model's run stopped before it finished: {why}"));
+                        reports.push(format!(
+                            "Attempt {used} of {attempts}, {PAST_LIMIT}, after the model's run \
+                             stopped at its time limit while still at work"
+                        ));
+                        prompt.prompt = self
+                            .resume_after_stop(
+                                task_id,
+                                &asked,
+                                &why,
+                                worktree.as_ref().filter(|_| activity.is_some()),
+                                activity.as_ref(),
+                            )
+                            .await;
+                        continue;
+                    }
                     stopped = Some(format!("the model's run stopped: {e:#}"));
                     reports.push(format!("{e:#}"));
                     results.clear();
@@ -2495,6 +2539,33 @@ Your task:
             usage,
             timing: timings.finish(),
         })
+    }
+
+    /// Whether a model run its provider stopped at its time limit was still at work: its
+    /// model's last event came within [`STILL_WORKING`] of the stop, or it changed files in
+    /// `worktree`.
+    async fn still_at_work(
+        &self,
+        task_id: u64,
+        worktree: Option<&Worktree>,
+        activity: Option<&ActivityReporter>,
+    ) -> bool {
+        if activity.is_some_and(|a| a.active_within(STILL_WORKING)) {
+            return true;
+        }
+        let Some(wt) = worktree else {
+            return false;
+        };
+        match wt.has_changes().await {
+            Ok(changed) => changed,
+            Err(error) => {
+                eprintln!(
+                    "{}: could not tell whether task {task_id}'s model changed files: {error:#}",
+                    self.name
+                );
+                false
+            }
+        }
     }
 
     async fn resume_after_stop(

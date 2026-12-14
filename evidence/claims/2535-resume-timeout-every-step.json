@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-TIMEOUT-2535-EVERY-STEP",
+      "area": "resume",
+      "claim": "Resume… offers a timeout to every failed or cancelled step it lists, not only to a step its timeout cancelled (issue #2535). A step its owner cancelled, and one that failed for another reason, show a Timeout field filled in with the timeout each ran with (a step its timeout cancelled, with twice that); a step with none shows it empty, and an availability step shows none. Each says what it took the last time it ran, from its run's ledger: its member, its time there, its model's and its checks' time and its attempts (\"Last time it took 2 h 20 min on w1: 1 h 40 min of model time and 40 min of checks, in 1 attempt.\"), from its latest placement. Left as filled in, or emptied, a step keeps its timeout and isn't named; a timeout typed for a cancelled or a failed step is sent as {\"how\":\"again\",\"timeout\":…}, and the resumed run gives each step that timeout and keeps it.",
+      "tests": [
+        "lib::resume::a_cancelled_step_and_a_failed_step_run_again_with_the_timeout_their_resume_gives",
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
+      ]
+    }
+  ]
+}
