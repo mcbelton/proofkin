@@ -592,6 +592,7 @@ mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         }
     }
 }

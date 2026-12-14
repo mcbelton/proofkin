@@ -283,6 +283,7 @@ pub(in crate::standin::digest) mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         };
         let (decision, off_subject, lacking) = match decided {
             Decided::Answered => (Decision::Answer, None, None),

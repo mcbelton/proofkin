@@ -404,7 +404,7 @@ function requestLimit(path) {
   const slow = [
     /^\/api\/plans(\/draft|\/improve|\/check)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
     /^\/api\/ideas(\/check|\/preview)?$/, /^\/api\/standin\/(try|chats|teams)(\/|$)/,
-    /^\/api\/standin\/queue\/[^/]+\/(answer|send)$/, /^\/api\/chat\/(ask|context-preview)$/,
+    /^\/api\/standin\/queue\/[^/]+\/(answer|send|draft)$/, /^\/api\/chat\/(ask|context-preview)$/,
     /^\/api\/standin\/topics\/[^/]+\/sources(\/[^/]+\/refresh)?$/,
     /^\/api\/chat\/conversations\/[^/]+\/actions\//, /^\/api\/factory\//, /^\/api\/develop\/sessions(\/[^/]+\/messages)?$/,
     /^\/api\/(repos|new-repo|repo-connect|repo-accounts|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,

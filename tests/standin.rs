@@ -247,6 +247,7 @@ fn logged(home: &Path, asker: &str, text: &str, age: u64) -> proofkin::standin::
         outsiders: None,
         before: Vec::new(),
         clarifies: None,
+        chat_name: None,
     };
     let mut stand_in = proofkin::standin::StandIn::load(&profile.standin_path()).unwrap();
     stand_in.enabled = true;

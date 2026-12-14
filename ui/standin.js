@@ -3043,6 +3043,18 @@ function standinAsker(entry) {
   return id && id !== name ? `${name} (${id})` : name || id;
 }
 
+/// Where `entry` was asked, as the owner reads it: its chat or channel's name, never its raw
+/// Teams ID (`chat_name`, #2488).
+function standinPlace(entry) {
+  return entry.chat_name || entry.where;
+}
+
+/// The question of `entry` as it reads, with one blank line at most between its paragraphs
+/// (`question_shown`, #2488).
+function standinQuestion(entry) {
+  return entry.question_shown ?? entry.question;
+}
+
 /// The queue's count, by the card's title: none when nothing waits.
 function renderStandinCount() {
   const n = standinState.queue?.length ?? 0;
@@ -3068,8 +3080,8 @@ function renderStandinQueue() {
     const goes = practice ? null : held ? standinDraftSendTo(entry) : standinSendTo(entry);
     return el("li", { class: "standin-entry", "data-id": entry.id },
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
-      el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
-      el("p", { text: entry.question }),
+      el("p", { class: "muted small", text: `Asked ${asked} in ${standinPlace(entry)}` }),
+      el("p", { text: standinQuestion(entry) }),
       practice ? standinPractice(entry) : null,
       held ? standinDraft(entry) : null,
       held && entry.confidence ? standinScoreDetails(`queue ${entry.id}`, entry.confidence, entry.thresholds) : null,
@@ -3172,8 +3184,8 @@ function openStandinGrade(entry, opener) {
   standinClearErrors($("#standin-grade-form"));
   $("#standin-grade-error").textContent = "";
   $("#standin-grade-h").textContent = `Grade the answer to ${entry.asker.name || entry.asker.id}`;
-  $("#standin-grade-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${entry.where}:`;
-  $("#standin-grade-question").textContent = entry.question;
+  $("#standin-grade-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${standinPlace(entry)}:`;
+  $("#standin-grade-question").textContent = standinQuestion(entry);
   $("#standin-grade-from").textContent = `The stand-in would have answered, from the topic ${practice.topic}:`;
   $("#standin-grade-answer").textContent = practice.answer;
   standinCheck("standin-grade", null);
@@ -3286,8 +3298,8 @@ function renderStandinReactions() {
     dismiss.addEventListener("click", () => standinDismissReaction(entry, dismiss));
     return el("li", { class: "standin-entry", "data-id": entry.id },
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
-      el("p", { class: "muted small", text: `Asked ${asked} in ${entry.where}` }),
-      el("p", { text: entry.question }),
+      el("p", { class: "muted small", text: `Asked ${asked} in ${standinPlace(entry)}` }),
+      el("p", { text: standinQuestion(entry) }),
       el("p", { class: "standin-reaction", text: `Suggested reaction: ${emoji} (${means}): ${entry.reaction.why}.` }),
       reacted.state === "not-added" ? el("p", { class: "muted small", text: `Not added: ${reacted.why}.` }) : null,
       el("div", { class: "standin-entry-actions" }, dismiss));
@@ -3403,12 +3415,19 @@ function standinDraftActions(entry, who, asked) {
     "aria-label": `Edit ${about}`, text: "Edit…",
   });
   edit.addEventListener("click", () => openStandinDraft(entry, edit));
+  // Answer… opens the answer dialog with the held draft in it, to redraft it with the model.
+  const answer = el("button", {
+    type: "button", class: "btn small standin-answer",
+    "aria-label": `Answer ${who}'s question, asked ${asked}`,
+    text: "Answer…",
+  });
+  answer.addEventListener("click", () => openStandinAnswer(entry, answer));
   const discard = el("button", {
     type: "button", class: "btn small danger standin-draft-discard", "data-icon": "trash",
     "aria-label": `Discard ${about}`, text: "Discard",
   });
   discard.addEventListener("click", () => standinDraftDiscard(entry, discard));
-  return [send, edit, discard];
+  return [send, edit, answer, discard];
 }
 
 /// What the digest covers, in words.
@@ -3633,12 +3652,12 @@ function standinLogItem(entry, data) {
     : STANDIN_LOGGED[entry.decision] ?? [entry.decision, "badge neutral"];
   const sources = entry.sources ?? [];
   const reasons = entry.reasons?.length > 1 ? entry.reasons : [entry.reason];
-  const meta = [`Asked ${stamp(entry.at_ms)} in ${entry.where}`, `rule ${entry.rule}`];
+  const meta = [`Asked ${stamp(entry.at_ms)} in ${standinPlace(entry)}`, `rule ${entry.rule}`];
   if (entry.topic) meta.push(`topic ${entry.topic}`);
   return el("li", { class: "standin-entry", "data-id": entry.id },
     el("div", { class: "standin-entry-head" }, el("span", { class: cls, text: word }), standinAsker(entry)),
     el("p", { class: "muted small", text: meta.join(" · ") }),
-    el("p", {}, el("span", { class: "muted", text: "Question: " }), entry.question),
+    el("p", {}, el("span", { class: "muted", text: "Question: " }), standinQuestion(entry)),
     entry.reply && entry.writing?.parts?.length
       ? el("div", {}, el("p", { class: "muted small", text: "Reply:" }), standinReplyShown(entry))
       : entry.reply
@@ -3787,16 +3806,19 @@ async function standinMark(where, entry, mark, value, button, error) {
 
 // ---------- answering a question from the queue ----------
 
-// The control each field the server names in an answer's error belongs to.
+// The control each field the server names in an answer's or a draft's error belongs to.
 const STANDIN_ANSWER_FIELDS = {
   text: "standin-answer-text",
   send: "standin-answer-send",
   topic: "standin-answer-topic",
+  note: "standin-answer-note",
 };
 
 // The question the answer dialog answers, the button that opened it, and where focus goes
-// once the dialog closes after answering.
-const standinAnswering = { entry: null, opener: null, after: null };
+// once the dialog closes after answering; whether Your answer is the stand-in's model's
+// draft (`drafted`, sent with its AI label), the sources the draft says it used, and what
+// Undo brings back (`before`: the text, `drafted` and sources before the last draft).
+const standinAnswering = { entry: null, opener: null, after: null, drafted: false, sources: [], leftOut: [], before: null, busy: false };
 
 /// Whether the owner's answer to `entry` can be sent where it was asked: its Teams chat,
 /// quoting it, or its watched channel's thread (the server decides, in `send_to`; this only
@@ -3813,38 +3835,148 @@ function standinSendTo(entry) {
   return shown ? `${shown.charAt(0).toUpperCase()}${shown.slice(1)}.` : "";
 }
 
+/// `text` as a sentence: its first letter capitalized, ending with a full stop.
+function standinSentence(text) {
+  const trimmed = text.trim().replace(/[.]$/, "");
+  return trimmed ? `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}.` : "";
+}
+
 /// Opens the answer dialog for `entry`, from `opener`: the question quoted, Send to asker
 /// ticked when it can be sent, and the topics to save to, the question's own topic first.
+/// A draft held for the owner fills Your answer, with its sources; a question the stand-in's
+/// model gives no draft says why in place of Draft and Redraft.
 function openStandinAnswer(entry, opener) {
   standinAnswering.entry = entry;
   standinAnswering.opener = opener;
   standinAnswering.after = null;
+  const held = entry.held_draft ?? null;
+  standinAnswering.drafted = Boolean(held);
+  standinAnswering.sources = held?.sources ?? [];
+  standinAnswering.leftOut = [];
+  standinAnswering.before = null;
   const form = $("#standin-answer-form");
   standinClearErrors(form);
   $("#standin-answer-error").textContent = "";
   $("#standin-answer-h").textContent = `Answer ${entry.asker.name || entry.asker.id}`;
-  $("#standin-answer-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${entry.where}:`;
-  $("#standin-answer-question").textContent = entry.question;
-  $("#standin-answer-text").value = "";
+  $("#standin-answer-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${standinPlace(entry)}:`;
+  $("#standin-answer-question").textContent = standinQuestion(entry);
+  $("#standin-answer-question").scrollTop = 0;
+  $("#standin-answer-text").value = held?.text ?? "";
+  $("#standin-answer-note").value = "";
+  const never = entry.no_draft ?? null;
+  $("#standin-answer-drafting").hidden = Boolean(never);
+  $("#standin-answer-never").hidden = !never;
+  $("#standin-answer-never").textContent = never ? `No draft: ${standinSentence(never)}` : "";
   const send = $("#standin-answer-send");
   const sendable = standinSendable(entry);
   send.checked = sendable;
   send.disabled = !sendable;
-  $("#standin-answer-send-hint").textContent = sendable
-    ? `Posts your answer as you in ${entry.send_to.shown}, without the stand-in's AI label.`
-    : standinSendTo(entry);
   const topics = (standinState.info?.topics ?? []).map((t) => t.name);
   const save = $("#standin-answer-save");
   save.checked = false;
   save.disabled = !topics.length;
-  $("#standin-answer-save-hint").textContent = topics.length
-    ? "Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time."
-    : "The stand-in has no topics yet: add one in Set up…, under Topics, to save answers to it.";
-  const first = topics.includes(entry.topic) ? entry.topic : topics[0];
+  const own = held?.topic ?? entry.topic;
+  const first = topics.includes(own) ? own : topics[0];
   $("#standin-answer-topic").replaceChildren(...topics.map((name) => el("option", { value: name, text: name })));
   if (first) $("#standin-answer-topic").value = first;
+  standinAnswerDrafted();
   standinAnswerShow();
   $("#standin-answer-dialog").showModal();
+  $("#standin-answer-text").focus();
+}
+
+/// Shows what the dialog knows of the draft in Your answer: its sources and what it was
+/// drafted without, Undo when there is something to bring back, and hints that say whether
+/// sending or saving it adds the stand-in's AI label.
+function standinAnswerDrafted() {
+  const { entry, drafted, sources, leftOut, before } = standinAnswering;
+  const list = $("#standin-answer-sources");
+  const shown = sources.map((s) => (s.shown ? el("li", { text: s.shown }) : standinSource(s)));
+  list.hidden = !drafted || (!shown.length && !leftOut.length);
+  list.replaceChildren(...[
+    shown.length ? el("p", { class: "muted", text: "The draft's sources:" }) : null,
+    shown.length ? el("ul", { class: "plain-list" }, ...shown) : null,
+    leftOut.length ? el("p", { class: "muted", text: "Drafted without:" }) : null,
+    leftOut.length ? el("ul", { class: "plain-list muted" }, ...leftOut.map((why) => el("li", { text: why }))) : null,
+  ].filter(Boolean));
+  $("#standin-answer-undo").hidden = !before;
+  const sendable = standinSendable(entry);
+  $("#standin-answer-send-hint").textContent = !sendable ? standinSendTo(entry)
+    : drafted
+      ? `Posts your answer as you in ${entry.send_to.shown}, with the stand-in's AI label and a line saying you reviewed it: the stand-in's model drafted it.`
+      : `Posts your answer as you in ${entry.send_to.shown}, without the stand-in's AI label.`;
+  const topics = standinState.info?.topics ?? [];
+  $("#standin-answer-save-hint").textContent = !topics.length
+    ? "The stand-in has no topics yet: add one in Set up…, under Topics, to save answers to it."
+    : drafted
+      ? "Adds the question and your answer to the topic's knowledge as an FAQ entry, with the AI label and a line saying you reviewed it, so the stand-in answers from it next time."
+      : "Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time.";
+}
+
+/// Drafts Your answer with the stand-in's model: a new draft (`redraft` false, as How should
+/// it change? says when it says something), or Your answer rewritten as it says. The draft
+/// replaces Your answer, which Undo brings back; a draft that fails keeps what was typed and
+/// says why, by the field the server names.
+async function standinAnswerDraft(redraft) {
+  const entry = standinAnswering.entry;
+  if (!entry || standinAnswering.busy) return;
+  const form = $("#standin-answer-form");
+  standinClearErrors(form);
+  $("#standin-answer-error").textContent = "";
+  const textarea = $("#standin-answer-text");
+  const note = $("#standin-answer-note").value.trim();
+  const body = redraft ? { note, text: textarea.value } : note ? { note } : {};
+  const button = $(redraft ? "#standin-answer-redraft" : "#standin-answer-draft");
+  const others = ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-undo", "#standin-answer-submit"]
+    .map((id) => $(id)).filter((b) => b !== button && !b.disabled);
+  standinAnswering.busy = true;
+  textarea.readOnly = true;
+  for (const b of others) b.disabled = true;
+  let drafted;
+  try {
+    drafted = await standinBusy(button, redraft ? "Redrafting…" : "Drafting…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/draft`, { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    if (err.body?.field === "never") {
+      entry.no_draft = err.message;
+      $("#standin-answer-drafting").hidden = true;
+      $("#standin-answer-never").hidden = false;
+      $("#standin-answer-never").textContent = `No draft: ${standinSentence(err.message)}`;
+    } else {
+      standinShowError(form, err, "#standin-answer-draft-error", STANDIN_ANSWER_FIELDS);
+    }
+    return;
+  } finally {
+    standinAnswering.busy = false;
+    textarea.readOnly = false;
+    for (const b of others) b.disabled = false;
+  }
+  // The dialog was closed, or opened for another question, while the model drafted.
+  if (standinAnswering.entry !== entry || !$("#standin-answer-dialog").open) return;
+  const { drafted: was, sources, leftOut } = standinAnswering;
+  standinAnswering.before = { text: textarea.value, drafted: was, sources, leftOut };
+  textarea.value = drafted.text;
+  standinAnswering.drafted = true;
+  // A redraft names no sources of its own: the text it rewrote keeps its draft's.
+  if (!drafted.redraft || !was) {
+    standinAnswering.sources = drafted.sources ?? [];
+    standinAnswering.leftOut = drafted.left_out ?? [];
+  }
+  standinAnswerDrafted();
+  textarea.focus();
+  toast(drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
+}
+
+/// Brings back Your answer as it was before the last draft, and whether it was drafted.
+function standinAnswerUndo() {
+  const before = standinAnswering.before;
+  if (!before || standinAnswering.busy) return;
+  $("#standin-answer-text").value = before.text;
+  standinAnswering.drafted = before.drafted;
+  standinAnswering.sources = before.sources;
+  standinAnswering.leftOut = before.leftOut;
+  standinAnswering.before = null;
+  standinAnswerDrafted();
   $("#standin-answer-text").focus();
 }
 
@@ -3861,13 +3993,16 @@ function standinAnswerShow() {
 /// the field the server names, keeping what was typed; a send that failed is in the log too.
 async function standinAnswer() {
   const entry = standinAnswering.entry;
-  if (!entry) return;
+  if (!entry || standinAnswering.busy) return;
   const form = $("#standin-answer-form");
   standinClearErrors(form);
   $("#standin-answer-error").textContent = "";
   const send = $("#standin-answer-send").checked;
   const save = $("#standin-answer-save").checked;
-  const body = { text: $("#standin-answer-text").value, send, topic: save ? $("#standin-answer-topic").value : null };
+  const body = {
+    text: $("#standin-answer-text").value, send, topic: save ? $("#standin-answer-topic").value : null,
+    drafted: standinAnswering.drafted,
+  };
   let answer;
   try {
     answer = await standinBusy($("#standin-answer-submit"), send ? "Sending…" : "Saving…", () =>
@@ -4090,8 +4225,8 @@ function openStandinDraft(entry, opener) {
   standinClearErrors(form);
   $("#standin-draft-error").textContent = "";
   $("#standin-draft-h").textContent = `Edit the answer to ${entry.asker.name || entry.asker.id}`;
-  $("#standin-draft-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${entry.where}:`;
-  $("#standin-draft-question").textContent = entry.question;
+  $("#standin-draft-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${standinPlace(entry)}:`;
+  $("#standin-draft-question").textContent = standinQuestion(entry);
   $("#standin-draft-text").value = entry.draft.answer;
   $("#standin-draft-text-hint").textContent = `The stand-in's answer from the topic ${entry.draft.topic}, at most 4000 characters. Its sources stay as they are.`;
   $("#standin-draft-send-to").textContent = standinDraftSendTo(entry);
@@ -4276,12 +4411,30 @@ async function standinToggle() {
   $("#standin-answer-cancel").addEventListener("click", () => $("#standin-answer-dialog").close());
   $("#standin-answer-send").addEventListener("change", standinAnswerShow);
   $("#standin-answer-save").addEventListener("change", standinAnswerShow);
+  $("#standin-answer-draft").addEventListener("click", () => standinAnswerDraft(false));
+  $("#standin-answer-redraft").addEventListener("click", () => standinAnswerDraft(true));
+  $("#standin-answer-undo").addEventListener("click", standinAnswerUndo);
+  // Your answer emptied is no longer the model's draft: what is typed next is the owner's own.
+  $("#standin-answer-text").addEventListener("input", (e) => {
+    if (e.target.value.trim() || !standinAnswering.drafted) return;
+    standinAnswering.drafted = false;
+    standinAnswering.sources = [];
+    standinAnswering.leftOut = [];
+    standinAnswerDrafted();
+  });
+  // Enter in How should it change? redrafts, rather than sending the answer.
+  $("#standin-answer-note").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    standinAnswerDraft(true);
+  });
   submit("#standin-answer-form", standinAnswer);
   answering.addEventListener("close", () => {
     (standinAnswering.after ?? standinAnswerOpener() ?? $("#standin-queue")).focus();
     standinAnswering.entry = null;
     standinAnswering.opener = null;
     standinAnswering.after = null;
+    standinAnswering.before = null;
   });
   const gapAnswering = $("#standin-gap-dialog");
   $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());

@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-QUESTION-READABLE-2488",
+      "area": "stand-in",
+      "claim": "A Teams question's text reads cleanly in the queue and the answer dialog (issue #2488): Teams' empty paragraphs, runs of line breaks and whitespace-only or invisible lines become one blank line between paragraphs, each list item is one line and the list stands apart from what follows, trailing spaces go, and plain text is tidied the same way. The web API's queue and log entries give the question so tidied as question_shown, also for entries logged before.",
+      "tests": [
+        "lib::standin::text::a_teams_message_with_empty_paragraphs_and_break_runs_reads_with_single_blank_lines",
+        "lib::standin::text::a_teams_list_reads_one_item_a_line_and_apart_from_what_follows",
+        "lib::standin::text::plain_text_keeps_one_blank_line_between_paragraphs_and_drops_trailing_spaces",
+        "lib::standin::log::an_entry_names_where_it_was_asked_never_by_its_raw_teams_id",
+        "ui::the_standin_api_lists_the_queue_and_the_log_and_marks_only_a_taken_message_done"
+      ]
+    },
+    {
+      "id": "STANDIN-CHAT-NAMED-2488",
+      "area": "stand-in",
+      "claim": "Where a question was asked is named, never shown by its raw Teams chat or channel ID (issue #2488): a chat or channel the owner listed by the name they gave it, any other chat by its asker and how many others are in it, never by the chat's topic or other members' names, which are never kept. The watcher keeps the name in the log entry (chat_name); an entry logged without one is named from its kind and asker. The queue's send line, the answer's sent and refused messages, the web API's queue entries (chat_name) and the digest (an in: line, and chat_name in its JSON) use the name.",
+      "tests": [
+        "lib::standin::chats::names::a_listed_chat_is_named_as_the_owner_listed_it_never_by_its_topic",
+        "lib::standin::chats::names::an_unlisted_chat_is_named_by_its_asker_and_how_many_others_are_in_it",
+        "lib::standin::chats::names::a_watched_channel_is_named_by_its_team_and_channel",
+        "lib::standin::chats::watcher::the_watcher_finds_exactly_the_questions_to_the_owner_and_skips_what_they_read",
+        "lib::standin::log::an_entry_names_where_it_was_asked_never_by_its_raw_teams_id",
+        "lib::standin::answers::send_posts_the_answer_in_the_askers_chat_quoting_the_question_without_a_label",
+        "lib::standin::answers::a_channel_question_logged_without_its_thread_is_refused_sending_but_can_be_saved",
+        "lib::standin::chats::deciding::a_channel_question_taken_while_away_is_answered_from_the_queue_in_its_thread",
+        "lib::standin::digest::the_digest_counts_each_decision_and_lists_what_happened_in_the_period",
+        "ui::the_standin_api_lists_the_queue_and_the_log_and_marks_only_a_taken_message_done"
+      ]
+    }
+  ]
+}

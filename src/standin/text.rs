@@ -90,6 +90,70 @@ pub(super) fn invisible(c: char) -> bool {
     )
 }
 
+/// A list item's start tag, `<li>` with or without attributes.
+static LIST_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<li(?:\s[^>]*)?>").expect("valid regex"));
+
+/// The end tag of a list item or of a list, `</li>`, `</ul>` or `</ol>`.
+static LIST_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</(li|ul|ol)\s*>").expect("valid regex"));
+
+/// The Teams message `html` as plain text that reads like the message (see
+/// [`crate::workiq::changes::html_text`] for the tags and entities): each list item on a line
+/// of its own, "- " first, and the list apart from what follows it; each line's trailing
+/// whitespace trimmed; and each run of blank lines, or lines of only whitespace or invisible
+/// characters, as Teams' empty paragraphs and runs of `<br>` make, one blank line. Trimmed.
+pub(super) fn message_text(html: &str) -> String {
+    let html = LIST_ITEM.replace_all(html, "<br>- ");
+    let html = LIST_END.replace_all(&html, |end: &regex::Captures| {
+        if end[1].eq_ignore_ascii_case("li") {
+            ""
+        } else {
+            "<br><br>"
+        }
+    });
+    readable_lines(&crate::workiq::changes::html_text(&html))
+}
+
+/// `text` with each line's trailing whitespace trimmed, a list item's marker ("- ") left alone
+/// on its line joined to the line after it, no blank line between two list items, and each run
+/// of blank lines, or lines of only whitespace or invisible characters, one blank line.
+/// Trimmed.
+pub(super) fn readable_lines(text: &str) -> String {
+    let blank = |line: &str| line.chars().all(|c| c.is_whitespace() || invisible(c));
+    let item = |line: &str| line.trim() == "-" || line.trim_start().starts_with("- ");
+    let mut lines: Vec<String> = Vec::new();
+    let mut marker = false;
+    for line in text.replace("\r\n", "\n").split('\n') {
+        if blank(line) {
+            if !marker && lines.last().is_some_and(|last| !last.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let line = line.trim_end();
+        if marker && let Some(last) = lines.last_mut() {
+            last.push_str(line.trim_start());
+            marker = false;
+            continue;
+        }
+        if item(line)
+            && lines.last().is_some_and(String::is_empty)
+            && lines.len() >= 2
+            && item(&lines[lines.len() - 2])
+        {
+            lines.pop();
+        }
+        marker = line.trim() == "-";
+        lines.push(if marker {
+            format!("{line} ")
+        } else {
+            line.to_owned()
+        });
+    }
+    lines.join("\n").trim().to_owned()
+}
+
 /// `text` on one line: its whitespace collapsed to single spaces, trimmed.
 pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -100,5 +164,38 @@ pub(super) fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_teams_message_with_empty_paragraphs_and_break_runs_reads_with_single_blank_lines() {
+        let html = "<p>Hi Alex,</p><p>&nbsp;</p><p>&nbsp;</p><p>When is the release?</p>\
+                    <br><br><br><br>\u{200b}<br><div>&nbsp; </div><p>Thanks   </p><p></p>";
+        assert_eq!(
+            message_text(html),
+            "Hi Alex,\n\nWhen is the release?\n\nThanks",
+        );
+    }
+
+    #[test]
+    fn a_teams_list_reads_one_item_a_line_and_apart_from_what_follows() {
+        let html = "<p>Two things:</p><ul><li><p>the date</p></li><li>the owner</li></ul>\
+                    <p>Thanks</p>";
+        assert_eq!(
+            message_text(html),
+            "Two things:\n\n- the date\n- the owner\n\nThanks",
+        );
+    }
+
+    #[test]
+    fn plain_text_keeps_one_blank_line_between_paragraphs_and_drops_trailing_spaces() {
+        assert_eq!(
+            readable_lines("\r\n  First  \r\n\r\n \r\n\r\nSecond\t\n\n\n"),
+            "First\n\nSecond",
+        );
     }
 }

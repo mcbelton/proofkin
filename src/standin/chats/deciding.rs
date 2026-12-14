@@ -499,8 +499,9 @@ fn plain(text: &str) -> Value {
 
 /// Posts the owner's own answer `text` where `to` says, as [`post_reply`] posts a reply: in a
 /// chat, quoting the question; in a watched channel, in the question's thread. But as a
-/// command the owner gives (on the profile's budget) and without the stand-in's label: these
-/// are the owner's words (see [`super::super::answers`]). It is sent once and never retried.
+/// command the owner gives (on the profile's budget), with `text` as it is: the owner's words
+/// carry no label, and one that started from the model's draft has it in `text` already (see
+/// [`super::super::answers`]). It is sent once and never retried.
 /// Returns the posted message's ID.
 pub(in crate::standin) async fn post_owner_answer(
     client: Option<&Client>,
@@ -509,12 +510,12 @@ pub(in crate::standin) async fn post_owner_answer(
 ) -> Result<String, NotPosted> {
     let context = CallContext::command();
     match to {
-        SendTo::Chat { chat, message } => {
+        SendTo::Chat { chat, message, .. } => {
             post_quoting(client, &context, chat, message, plain(text)).await
         }
-        SendTo::Thread { channel, thread } => {
-            post_in_thread(client, &context, channel, thread, plain(text)).await
-        }
+        SendTo::Thread {
+            channel, thread, ..
+        } => post_in_thread(client, &context, channel, thread, plain(text)).await,
     }
 }
 
@@ -1612,11 +1613,10 @@ mod tests {
         let queue = log::queue(&alice.profile, now).unwrap();
         assert_eq!(queue.len(), 1);
         let shown = log::describe_queue("alice", &queue);
-        let goes = format!(
-            "  send      posts your answer in their question's thread in the Teams channel \
-             {RELEASES} (team {TEAM}, first message 1001)\n"
-        );
-        assert!(shown.contains(&goes), "{shown}");
+        let goes = "  send      posts your answer in their question's thread in the channel \
+                    \"Releases\" in the team \"Payments\"\n";
+        assert!(shown.contains(goes), "{shown}");
+        assert!(!shown.contains("send      posts your answer in their question's thread in 19:"));
 
         let connect = || {
             let audit = Audit::for_profile(&alice.profile).with_clock(alice.clock.clone());
@@ -1631,6 +1631,7 @@ mod tests {
             text: words.to_owned(),
             send: true,
             save_to: None,
+            drafted: false,
         };
         let replied = answers::answer(&alice.profile, &entry.id, &sending, connect, now)
             .await
@@ -1661,10 +1662,10 @@ mod tests {
         assert_eq!(replied.answers[0].sent, Some(sent));
         assert_eq!(replied.done, Some(now));
         assert!(log::queue(&alice.profile, now).unwrap().is_empty());
-        assert!(answers::describe_answered(&replied).starts_with(&format!(
-            "Sent your answer to Guest in their question's thread in the Teams channel \
-             {RELEASES} (team {TEAM}, first message 1001) (message reply-1).\n"
-        )));
+        assert!(answers::describe_answered(&replied).starts_with(
+            "Sent your answer to Guest in their question's thread in the channel \"Releases\" \
+             in the team \"Payments\" (message reply-1).\n"
+        ));
 
         // It was sent once: answering again is refused, and nothing more is posted.
         let again = answers::answer(&alice.profile, &entry.id, &sending, connect, now);

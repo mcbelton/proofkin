@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-QUEUE-DRAFT-2489",
+      "area": "stand-in",
+      "claim": "The owner can have the stand-in's model draft the answer to a question waiting in the queue (issue #2489), with proofkin standin queue draft <id> [--note NOTE] [--text TEXT] or POST /api/standin/queue/{id}/draft {note?, text?}. One model call drafts it in the owner's voice from the question, the messages before it, the knowledge of the question's topic, the owner's earlier answers (FAQ entries and answers sent from the queue) and a Microsoft 365 search through Work IQ where a topic of the place has one, using only what the stand-in may use there, and returns the draft with the sources the model says it used; the call counts in the question's model use and nothing is sent. With a note and the current text, one call rewrites that text as the note asks, from nothing else, within the 4,000-character limit. A question on a never-answer subject gets no draft and no model call, with a reason naming the field never; a failed model call returns its error and changes nothing.",
+      "tests": [
+        "lib::standin::drafting::a_draft_returns_its_text_and_sources",
+        "lib::standin::drafting::a_redraft_sends_the_note_and_the_current_text",
+        "lib::standin::drafting::a_never_answer_question_gets_no_draft_and_no_model_call",
+        "lib::standin::drafting::a_failed_draft_returns_its_error_and_changes_nothing"
+      ]
+    },
+    {
+      "id": "STANDIN-QUEUE-DRAFTED-SEND-2489",
+      "area": "stand-in",
+      "claim": "An answer from the queue that started from the stand-in model's draft (drafted: true, or queue answer --drafted) is sent to the asker and saved to the topic with the stand-in's AI label and the line saying the owner reviewed it, as a held draft's send does, and the log records that it was drafted; an answer the owner wrote without a draft is posted and saved in their words alone, as before (issue #2489).",
+      "tests": [
+        "lib::standin::answers::a_sent_model_draft_carries_the_ai_label_and_reviewed_line_and_an_unassisted_answer_does_not"
+      ]
+    }
+  ]
+}

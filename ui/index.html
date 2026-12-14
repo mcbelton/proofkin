@@ -2446,13 +2446,32 @@
       <h2 id="standin-answer-h">Answer a question</h2>
       <p class="muted small" id="standin-answer-intro">Write your answer, then send it to the asker, save it to a topic, or both. Either marks the question done.</p>
       <p class="muted small" id="standin-answer-asked"></p>
-      <blockquote class="standin-quote" id="standin-answer-question"></blockquote>
+      <blockquote class="standin-quote standin-answer-quote" id="standin-answer-question" tabindex="0" aria-labelledby="standin-answer-asked"></blockquote>
       <div class="field">
         <label for="standin-answer-text">Your answer</label>
-        <textarea id="standin-answer-text" rows="5" maxlength="4000" aria-describedby="standin-answer-text-hint standin-answer-text-error"></textarea>
-        <span class="muted small" id="standin-answer-text-hint">In your own words, at most 4000 characters.</span>
+        <textarea id="standin-answer-text" rows="8" maxlength="4000" aria-describedby="standin-answer-text-hint standin-answer-text-error"></textarea>
+        <span class="muted small" id="standin-answer-text-hint">In your own words, at most 4000 characters. You can change a draft as you like before you send it.</span>
         <p class="form-error field-error" id="standin-answer-text-error" role="alert"></p>
       </div>
+      <div class="standin-answer-drafting" id="standin-answer-drafting">
+        <div class="standin-answer-row">
+          <button type="button" class="btn" id="standin-answer-draft" data-icon="sparkle" aria-describedby="standin-answer-draft-hint">Draft</button>
+          <button type="button" class="btn" id="standin-answer-undo" data-icon="reset" hidden>Undo</button>
+        </div>
+        <span class="muted small" id="standin-answer-draft-hint">Asks the stand-in's model for an answer in your voice, from the question, the messages before it, the topic's knowledge and your earlier answers. It replaces Your answer; Undo brings back what was there. Nothing is sent.</span>
+        <div class="standin-answer-sources small" id="standin-answer-sources" hidden></div>
+        <div class="field">
+          <label for="standin-answer-note">How should it change?</label>
+          <div class="standin-answer-row">
+            <input id="standin-answer-note" type="text" maxlength="500" aria-describedby="standin-answer-note-hint standin-answer-note-error">
+            <button type="button" class="btn" id="standin-answer-redraft" data-icon="refresh">Redraft</button>
+          </div>
+          <span class="muted small" id="standin-answer-note-hint">Like shorter, more formal or in Spanish. Redraft rewrites Your answer as it says, your edits included.</span>
+          <p class="form-error field-error" id="standin-answer-note-error" role="alert"></p>
+        </div>
+        <p class="form-error field-error" id="standin-answer-draft-error" role="alert"></p>
+      </div>
+      <p class="muted small" id="standin-answer-never" hidden></p>
       <div class="field">
         <label class="check">
           <input id="standin-answer-send" type="checkbox" aria-describedby="standin-answer-send-hint standin-answer-send-error">
@@ -2473,10 +2492,12 @@
         <select id="standin-answer-topic" aria-describedby="standin-answer-topic-error"></select>
         <p class="form-error field-error" id="standin-answer-topic-error" role="alert"></p>
       </div>
-      <p class="form-error field-error" id="standin-answer-error" role="alert"></p>
-      <div class="dialog-actions">
-        <button type="button" class="btn" id="standin-answer-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="standin-answer-submit" data-icon="send">Send to asker</button>
+      <div class="dialog-footer">
+        <p class="form-error field-error" id="standin-answer-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="standin-answer-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="standin-answer-submit" data-icon="send">Send to asker</button>
+        </div>
       </div>
     </form>
   </dialog>

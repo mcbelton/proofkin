@@ -81,6 +81,7 @@ pub mod chats;
 pub mod confidence;
 pub mod conversations;
 pub mod digest;
+pub mod drafting;
 pub mod drafts;
 pub mod going_live;
 mod judging;
@@ -2330,6 +2331,7 @@ mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         }
     }
 

@@ -259,7 +259,7 @@ pub fn describe_done(entry: &Entry) -> String {
     };
     let id = &entry.id;
     if let Some(Posting::Posted { id: message, .. }) = &draft.sent {
-        let place = answers::send_to(entry).map_or_else(|_| entry.chat.clone(), |to| to.describe());
+        let place = answers::send_to(entry).map_or_else(|_| entry.chat_shown(), |to| to.describe());
         return format!(
             "Sent the stand-in's answer to {} in {place} (message {message}).\nThe question \
              {id} is done: it no longer waits for you.\n",
@@ -310,6 +310,7 @@ mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         };
         let reason = "the confidence score 65 is below post-at 80".to_owned();
         let source = Source {

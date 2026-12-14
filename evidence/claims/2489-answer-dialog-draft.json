@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-ANSWER-DIALOG-DRAFT-2489",
+      "area": "stand-in",
+      "claim": "The stand-in's answer dialog (Waiting for you › Answer…) drafts the owner's answer with the stand-in's model (issue #2489): Draft puts the draft in Your answer, busy while the model works, with the sources it used (such as an earlier FAQ answer) as the server names them; Redraft sends the note in How should it change? and Your answer as it is, edits included, keeping the draft's sources; Undo brings back the text from before the last draft; a draft that fails keeps what was typed and shows the server's error, and a redraft without a note is refused next to the note. A question on a never-answer subject says why it gets no draft (the queue's no_draft, as the draft endpoint refuses it) with no Draft to press and nothing asked. Only an answer that started from a draft is sent and saved with drafted: true, the hints saying it goes with the AI label and a line saying the owner reviewed it, and the saved FAQ entry carries that line. A held draft's Answer… opens the dialog with the draft and its sources in it. The draft request waits for the model rather than the 15-second limit of other buttons.",
+      "tests": [
+        "ui::the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it",
+        "ui::the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held"
+      ]
+    },
+    {
+      "id": "STANDIN-ANSWER-DIALOG-READABLE-2488",
+      "area": "stand-in",
+      "claim": "The stand-in's web UI shows a queued question readably (issue #2488): the queue, the answer, draft and grade dialogs, the suggested reactions and the log name the chat by its name (chat_name), never by its raw Teams ID, and show the question as the owner reads it (question_shown). The answer dialog caps the quote's height so it scrolls on its own, as a named Tab stop, and keeps its error and buttons in the dialog's sticky footer, so Your answer and Send stay in view; the dialog stays labelled, keyboard usable and in order with its new controls.",
+      "tests": [
+        "ui::the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it",
+        "ui::the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count",
+        "ui::the_standin_queue_grades_what_it_would_have_answered_where_it_practices",
+        "ui::the_standin_sets_tones_and_reactions_and_shows_suggestions_and_written_replies",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    }
+  ]
+}

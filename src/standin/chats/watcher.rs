@@ -41,6 +41,8 @@ struct Candidate {
     pages: usize,
     /// Whether Work IQ gave a page of its messages.
     given: bool,
+    /// What the chat list says that names it (see [`names::chat`]).
+    naming: names::Naming,
 }
 
 /// What a poll found.
@@ -680,7 +682,23 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             if seen.insert(asked.id.clone()) {
                                 let read = candidate.read.is_some_and(|read| at <= read);
                                 polled.read += usize::from(read);
-                                polled.questions.push(Asked { read, ..asked });
+                                let listed = standin
+                                    .chats
+                                    .iter()
+                                    .find(|listed| channels::same_id(&listed.id, chat))
+                                    .map(|listed| listed.name.as_str());
+                                let chat_name = names::chat(
+                                    candidate.kind,
+                                    &candidate.naming,
+                                    owner,
+                                    &asked,
+                                    listed,
+                                );
+                                polled.questions.push(Asked {
+                                    read,
+                                    chat_name,
+                                    ..asked
+                                });
                             }
                         }
                         let next = if reached { None } else { next_link(data, url) };
@@ -738,6 +756,13 @@ impl<Tz: TimeZone> Watcher<Tz> {
         let checkpoints = &mut self.checkpoints.channels;
         let mut found =
             channels::read(client, &watched, checkpoints, &owner, &names, &awaited).await?;
+        for asked in &mut found.questions {
+            let team = asked
+                .thread
+                .as_ref()
+                .map_or("", |thread| thread.team.as_str());
+            asked.chat_name = names::channel(standin, team, &asked.chat);
+        }
         polled.questions.append(&mut found.questions);
         for (team, id) in std::mem::take(&mut found.read) {
             polled.places.push(polls::Read {
@@ -911,6 +936,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             newest: checkpoint,
             pages: 0,
             given: false,
+            naming: names::Naming::of(chat),
         };
         Some((id.to_owned(), candidate))
     }
@@ -1082,6 +1108,7 @@ mod tests {
                     text: PRIVATE.to_owned(),
                 }],
                 awaited: false,
+                chat_name: Some("your group chat with Megan Bowen and 1 other".to_owned()),
             }
         );
         let one = &found[0][1];
