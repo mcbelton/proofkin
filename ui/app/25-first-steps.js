@@ -344,7 +344,13 @@ function stepRetryChoice(task, progress, runs) {
   if (task.planGoing) return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
   if (!run) return { kind: "unavailable", reason: "This run has no saved record to resume." };
   if (task.pull_request) return { kind: "resume", url: "/api/pr/retry", body: { run: run.id } };
-  return { kind: "resume", url: `/api/runs/${encodeURIComponent(run.id)}/resume`, body: {} };
+  const url = `/api/runs/${encodeURIComponent(run.id)}/resume`;
+  // A failed review told to change nothing (#2531): Try again runs the same review, which its
+  // checks fail again while the work is as it is; Fix with these findings sends what it found
+  // back to the steps whose work it reviewed, then reviews again.
+  const findings = task.status === "failed" && task.shape?.changes_nothing === true
+    ? { kind: "resume", url, body: { steps: { [task.step]: { how: "send_back" } } }, fix: true } : null;
+  return { kind: "resume", url, body: {}, ...(findings ? { findings } : {}) };
 }
 
 /** Address review comments on a running pull request step whose handling of its review
@@ -392,14 +398,18 @@ function stepRetryNode(t, choice) {
   const ci = choice.kind === "ci";
   const reviews = choice.kind === "reviews";
   const busy = stepRetryRequests.has(stepRetryKey(t, choice));
+  // Which of a failed review's two buttons asked (see stepRetryChoice's findings).
+  const fixing = busy && stepRetryRequests.has(`fix:${stepRetryKey(t, choice)}`);
   const label = merge ? (busy ? "Merging…" : "Try the merge again")
     : ci ? (busy ? "Asking…" : "Run CI again")
     : reviews ? (busy ? "Asking…" : "Address review comments")
-    : round ? (busy ? "Asking…" : "Try another round") : (busy ? "Resuming…" : "Try again");
+    : round ? (busy ? "Asking…" : "Try another round") : (busy && !fixing ? "Resuming…" : "Try again");
   const title = merge ? "Ask the boss to check the pull request and merge it again"
     : ci ? "Push an empty commit with the head's tree so GitHub starts the pull request's CI again"
     : reviews ? "Run a review round on every open review thread, the declined ones included: it fixes each comment that holds, resolves those a commit on the branch already fixed, and answers the others with its reasons"
-    : round ? "Ask this pull request step to try another round" : "Resume the run this step is in";
+    : round ? "Ask this pull request step to try another round"
+    : choice.findings ? "Resume the run and run the same review again: it changes nothing, so its checks fail again while the work is as it is"
+    : "Resume the run this step is in";
   return el("div", { class: "task-actions" },
     el("button", {
       type: "button", class: "btn small", disabled: busy, title,
@@ -407,6 +417,11 @@ function stepRetryNode(t, choice) {
       "data-icon": reviews ? null : "refresh",
       onclick: () => retryStep(t, choice),
     }, label),
+    ...(choice.findings ? [el("button", {
+      type: "button", class: "btn small", disabled: busy, "data-icon": "refresh",
+      title: "Resume the run sending what the review found, with its failing checks' output, back to the steps whose work it reviewed; then it reviews their new work",
+      onclick: () => retryStep(t, choice.findings),
+    }, fixing ? "Resuming…" : "Fix with these findings")] : []),
     el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(stepRetryErrorKey(t, choice)) }));
 }
 
@@ -1124,6 +1139,7 @@ function planNode(planId, steps, plans = null) {
   },
     head, priority.error ?? null,
     el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
+    resumeParts.basis ?? null,
     cancellation ? cancellationLine(cancellation) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
@@ -1362,14 +1378,17 @@ const pauseRequests = new Map();
 function pauseButton(planId, step, { pause, label, busy, title, stop = false, merge = false, round = null }) {
   const key = `${planId}:${step ?? ""}${merge ? ":merge" : ""}`;
   const going = pauseRequests.get(key);
+  const said = going ?? label;
+  // "Hold step" names its step as "Hold step review", not "Hold step step review" (#2540).
+  const named = step == null ? `plan ${planId}` : said.endsWith(" step") ? step : `step ${step}`;
   return el("button", {
     type: "button", class: "btn small", "data-pause": key, title,
-    "aria-label": `${going ?? label} ${step == null ? `plan ${planId}` : `step ${step}`}`,
+    "aria-label": `${said} ${named}`,
     // Pause and Hold pause it, Resume runs it (#1874); Stop keeps its own stop icon.
     "data-icon": stop ? null : pause ? "pause" : "run",
     disabled: going ? true : undefined,
     onclick: () => setPause(planId, step, { pause, busy, stop, merge, round }),
-  }, stop ? icon(ICONS.stop) : null, going ?? label);
+  }, stop ? icon(ICONS.stop) : null, said);
 }
 
 /** Whether pull request step `t`'s peer runs a round on its open pull request now (#1309):

@@ -38,6 +38,7 @@ use super::pull_requests::{
 };
 use super::remakes;
 use super::restarts::Restarts;
+use super::review_fixes::{self, FIX_ROUNDS};
 use super::rework::{
     Rework, changes_asked, choose_approver, redoable, review_note, rework_progress, rework_targets,
     rework_text,
@@ -626,7 +627,8 @@ impl PinWaits {
     }
 }
 
-/// A sign-off sent these steps back. A worker only knows about its attempts within
+/// A sign-off sent these steps back, or a review that changes nothing sent the work it
+/// reviewed back to be fixed (`fix`, #2531). A worker only knows about its attempts within
 /// this round, so this is reported separately from worker progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewRound {
@@ -638,6 +640,8 @@ pub struct ReviewRound {
     /// What the boss's delegated judgment sent the sign-off back for so far, kept with the run
     /// (see [`SentWork::Approval`]).
     pub sent_back: Vec<String>,
+    /// A review's checks failed on the work, not a sign-off's answer.
+    pub fix: bool,
 }
 
 /// [`run_plan`] as part of `ctx`: each step's request says which run and step it is,
@@ -3825,6 +3829,7 @@ pub(crate) async fn run_plan_reporting(
                                 round: used + 1,
                                 allowed,
                                 sent_back: kept.clone(),
+                                fix: false,
                             };
                             let waiting = if legacy_review_progress {
                                 StepState::Running {
@@ -3884,6 +3889,54 @@ pub(crate) async fn run_plan_reporting(
                     Err(e) => StepState::from_error(Some(peer), &e),
                 };
                 let state = gave_up.unwrap_or(state);
+                // A review told to change nothing whose checks failed on the work it reviews
+                // doesn't end the plan: that work is fixed with what it found, then the review
+                // runs again, for at most FIX_ROUNDS rounds; then its owner chooses (#2531).
+                let state = match review_fixes::fix_round(plan, step, &state, &states) {
+                    Some(fix) if rounds.get(&id).copied().unwrap_or(0) < FIX_ROUNDS => {
+                        let round = rounds.get(&id).copied().unwrap_or(0) + 1;
+                        rounds.insert(id.clone(), round);
+                        let review = ReviewRound {
+                            signoff: id.clone(),
+                            steps: fix.again.iter().map(|step| step.id.clone()).collect(),
+                            note: format!("checks failed on the work: {}", fix.failed),
+                            round,
+                            allowed: FIX_ROUNDS,
+                            sent_back: Vec::new(),
+                            fix: true,
+                        };
+                        let waiting = if legacy_review_progress {
+                            StepState::Running {
+                                peer: fix.peer.clone(),
+                                progress: Some(Progress::new(
+                                    Phase::Running,
+                                    format!(
+                                        "{} failed on the work it reviews (fix round {round} of {FIX_ROUNDS}); reviews again once {} {} fixed",
+                                        fix.failed,
+                                        review.steps.join(", "),
+                                        if review.steps.len() == 1 { "is" } else { "are" }
+                                    ),
+                                )),
+                            }
+                        } else {
+                            StepState::Waiting
+                        };
+                        on_update(&id, &waiting, Some(&review));
+                        let mut fixes: HashMap<String, Rework> = fix.reworks.into_iter().collect();
+                        for source in fix.again {
+                            let step_id = &source.id;
+                            if let Some(rework) = fixes.remove(step_id) {
+                                reworks.insert(step_id.clone(), rework);
+                            }
+                            on_update(step_id, &StepState::Waiting, Some(&review));
+                            states.insert(step_id.clone(), StepState::Waiting);
+                        }
+                        states.insert(id, StepState::Waiting);
+                        continue;
+                    }
+                    Some(_) => review_fixes::out_of_rounds(state),
+                    None => state,
+                };
                 let note = notes.remove(&id);
                 let handoff = routes.get(&id).and_then(|route| route.handoff.as_ref());
                 let note = match (handoff, note) {

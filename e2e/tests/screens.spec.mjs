@@ -1,12 +1,12 @@
 // The UX check (issue #1395): every screen and dialog of the web UI, on the test agent, at
-// 390 (a phone, rule 15 of #2565), 1024, 1440 and 1920 px wide, in the light and dark themes
-// (the projects). Each test opens its screen as a person does, keeps a screenshot of it, and
-// fails on what the gating checks find (overflow, misaligned rows, text under 12 px, words
-// broken across lines, serious accessibility issues under WCAG 2.2 AA and best practice, targets
-// under 24 × 24 px, a focused control hidden whole, and the screen's own assertions), naming
-// the screen, width, theme, rule, check, element and measurement. A known finding (KNOWN in
-// ux/rules.mjs) and a report-only rule's finding are printed on every run, by rule and screen,
-// and don't fail it.
+// 390 (a phone, rule 15 of #2565), 1024, 1440 and 1920 px wide (or the window sizes a screen
+// names), in the light and dark themes (the projects). Each test opens its screen as a person
+// does, keeps a screenshot of it, and fails on what the gating checks find (overflow, misaligned
+// rows, text under 12 px, words broken across lines, serious accessibility issues under WCAG 2.2
+// AA and best practice, targets under 24 × 24 px, a focused control hidden whole, and the
+// screen's own assertions), naming the screen, width, theme, rule, check, element and
+// measurement. A known finding (KNOWN in ux/rules.mjs) and a report-only rule's finding are
+// printed on every run, by rule and screen, and don't fail it.
 import { test, expect } from "../ux/fixtures.mjs";
 import { SCREENS } from "../ux/screens.mjs";
 import { uxFailures, focusFailures, describeFailures } from "../ux/run.mjs";
@@ -22,7 +22,7 @@ const SIZES = [
 
 for (const screen of SCREENS) {
   test.describe(screen.name, () => {
-    for (const size of SIZES) {
+    for (const size of screen.sizes ?? SIZES) {
       test.describe(`${size.width} px`, () => {
         test.use({ viewport: size });
 

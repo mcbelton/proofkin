@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-STEP-BUTTON-NAMES-2540",
+      "area": "ui",
+      "claim": "A plan card's step buttons say \"step\" once in their accessible names: \"Hold step review\", \"Pause step ship\", \"Stop step fix\" and \"Resume step docs\", never \"Hold step step review\"; Hold merge stays \"Hold merge step ship\".",
+      "tests": [
+        "ui::the_plan_cards_step_buttons_say_step_once_in_their_accessible_names"
+      ]
+    }
+  ]
+}

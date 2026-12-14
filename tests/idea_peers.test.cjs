@@ -109,12 +109,15 @@ const peerOf = (name) => peers.find((p) => p.name === name);
   assert.equal($("#idea-peer-note").textContent, "");
 
   // Reviewers: only existing squads that can review, never a qa that doesn't exist. With no
-  // qa squad, the first of yours.
+  // qa squad, the first of yours. A squad's label stays short, however many members it has: how
+  // many, and how many are connected; its title and the hint name them.
   assert.deepEqual(options("#idea-reviewers"), [
     ["any", "#any (every peer on your allowlist)"],
-    ["devboxes", "#devboxes (office, laptop)"],
+    ["devboxes", "#devboxes (2 members, 2 connected)"],
   ]);
   assert.equal($("#idea-reviewers").value, "devboxes");
+  assert.equal($("#idea-reviewers").querySelectorAll("option")[1].getAttribute("title"), "office, laptop");
+  assert.match($("#idea-reviewers-hint").textContent, / Members of #devboxes: office, laptop\.$/);
   assert.equal($("#idea-reviewers-note").textContent, "");
 
   // A squad works in the folders its members may edit, and may have a new repository: the
@@ -162,23 +165,60 @@ const peerOf = (name) => peers.find((p) => p.name === name);
     ["#qa", "#qa (paused)"],
   ]);
   assert.equal($("#idea-peer").value, "");
-  assert.equal($("#idea-peer-note").textContent, "Every peer and squad that can do the work is paused or offline: pick one, and the work waits for it.");
+  assert.equal($("#idea-peer-note").textContent, "Warning: Every peer and squad that can do the work is paused or offline: pick one, and the work waits for it.");
   assert.equal($("#idea-reviewers").value, "");
   $("#idea-problem").value = "People forget what they want to buy";
   await fire($("#idea-new-form"), "submit");
-  assert.equal($("#idea-new-error").textContent, "Pick the peer or squad that does the work.");
+  assert.equal($("#idea-new-error").textContent, "Error: Pick the peer or squad that does the work.");
   assert.deepEqual(requests, []);
   peerOf("office").paused = false;
+
+  // The last peer, folder and reviewers picked are kept by the browser for the page's profile,
+  // and picked again when the dialog opens, after a reload too; another profile has its own.
+  const stored = new Map();
+  sandbox.localStorage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)) };
+  const profile = document.createElement("meta");
+  profile.setAttribute("name", "proofkin-profile");
+  profile.setAttribute("content", "work");
+  body.append(profile);
+  await open();
+  assert.equal($("#idea-reviewers").value, "qa");
+  await pick("#idea-peer", "#devboxes");
+  await pick("#idea-folder", "web");
+  await pick("#idea-reviewers", "devboxes");
+  assert.deepEqual(Object.fromEntries(stored), {
+    "proofkin-idea-pick:work:peer": "#devboxes",
+    "proofkin-idea-pick:work:folder": "web",
+    "proofkin-idea-pick:work:reviewers": "devboxes",
+  });
+  vm.runInContext("ideaState.unsaved.clear()", sandbox);
+  $("#idea-folder").replaceChildren();
+  await open();
+  assert.deepEqual([$("#idea-peer").value, $("#idea-folder").value, $("#idea-reviewers").value], ["#devboxes", "web", "devboxes"]);
+  profile.setAttribute("content", "home");
+  await open();
+  assert.deepEqual([$("#idea-peer").value, $("#idea-folder").value, $("#idea-reviewers").value], ["office", "app", "qa"]);
+
+  // A squad of many members keeps a short label.
+  const crew = ["office", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
+  state.squads = [any, qa, { name: "big", members: crew.map((name) => ({ name, online: name !== "c7" })) }];
+  await open();
+  await pick("#idea-reviewers", "big");
+  assert.deepEqual(options("#idea-reviewers").at(-1), ["big", "#big (8 members, 7 connected)"]);
+  assert.equal($("#idea-reviewers").querySelectorAll("option").at(-1).getAttribute("title"), crew.join(", "));
+  assert.match($("#idea-reviewers-hint").textContent, / Members of #big: office, c1, c2, c3, c4, c5, c6, c7\.$/);
+  profile.remove();
+  delete sandbox.localStorage;
 
   // No squad fits: the reviewers say how to make one, and Start refuses inline.
   state.squads = [m365];
   await open();
   assert.deepEqual(options("#idea-reviewers"), [["", "No squad can review"]]);
   const how = "make one with New squad under Settings › Peers and allowlist, or run proofkin squad create NAME --member PEER, with a peer that runs coding tasks and shares a folder you may edit.";
-  assert.equal($("#idea-reviewers-note").textContent, `No squad of yours has a connected member that can review the work: ${how}`);
+  assert.equal($("#idea-reviewers-note").textContent, `Warning: No squad of yours has a connected member that can review the work: ${how}`);
   $("#idea-problem").value = "People forget what they want to buy";
   await fire($("#idea-new-form"), "submit");
-  assert.equal($("#idea-new-error").textContent, `No squad can review the implementation: ${how}`);
+  assert.equal($("#idea-new-error").textContent, `Error: No squad can review the implementation: ${how}`);
   assert.equal($("#idea-more").open, true);
   assert.equal(document.activeElement, $("#idea-reviewers"));
   assert.deepEqual(requests, []);
@@ -187,9 +227,9 @@ const peerOf = (name) => peers.find((p) => p.name === name);
   state.peers = peers.filter((p) => !["office", "laptop", "standby"].includes(p.name));
   await open();
   assert.deepEqual(options("#idea-peer"), [["", "No peer or squad can do the work"]]);
-  assert.match($("#idea-peer-note").textContent, /^None of your connected peers can do the work: .*Microsoft 365 workers don't run coding steps\.$/);
+  assert.match($("#idea-peer-note").textContent, /^Warning: None of your connected peers can do the work: .*Microsoft 365 workers don't run coding steps\.$/);
 
-  console.log("ok: New from an idea offers coding peers and squads that can do the work, marks paused and offline ones without defaulting to them, and takes reviewers only from existing squads");
+  console.log("ok: New from an idea offers coding peers and squads that can do the work, marks paused and offline ones without defaulting to them, takes reviewers only from existing squads with short labels, and keeps the last picks for each profile");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

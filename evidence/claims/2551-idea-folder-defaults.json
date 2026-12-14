@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "IDEA-FOLDER-DEFAULTS",
+      "area": "from an idea",
+      "claim": "The web UI gets what New from an idea needs for a folder's defaults (#2551): each folder a peer shares, and each of the owner's linked folders, carries its repository's plan conventions' squad:, verify: and checks: as the plan check reads them (matched by the folder's repository, else its name), and nothing where the repository keeps no usable conventions, with the folder's other fields, its own checks among them, unchanged; and the built-in checks the page lists are exactly those the Test and Lint fields accept, changed among them.",
+      "tests": [
+        "lib::ui::folder_defaults::a_folder_whose_repository_keeps_conventions_gets_their_squad_verify_and_checks",
+        "lib::ui::folder_defaults::a_folder_without_conventions_gets_none_and_keeps_its_own_fields",
+        "lib::ui::folder_defaults::the_built_in_checks_listed_are_those_the_test_and_lint_fields_accept",
+        "ui::a_linked_folders_state_says_whether_its_repository_keeps_plan_conventions"
+      ]
+    }
+  ]
+}

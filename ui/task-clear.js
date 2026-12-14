@@ -47,6 +47,8 @@ function taskClearItems(tasks) {
     seen.add(root);
     const plans = planFamilyMembers(families, root);
     if (plans.some((id) => families.get(id).steps.some(taskClearGoing))) continue;
+    // A plan going on that builds on one of its runs' work (base=, #2534) keeps the family.
+    if (taskClearContinuedIn(families, plans) != null) continue;
     const steps = families.get(root).steps;
     items.push({
       key: `plan:${root}`, kind: "plan", id: root, status: taskClearStatus(planFamilyNewest(families, root).steps),
@@ -81,10 +83,30 @@ function taskClearResumed(tasks) {
   return found;
 }
 
-/** What the Clear selected bar says of the families taskClearResumed finds in `tasks`, which
- * have no checkbox: "Plan 80 is resumed in plan 90: clear it with that run." each. */
+/** A plan going on that builds on the work of a run of family `plans` (their ids, in
+ * `families`; see planFamilyContinued), or null. */
+function taskClearContinuedIn(families, plans) {
+  for (const id of plans) {
+    const going = planFamilyContinued(families.get(id), families).find((c) => c.going);
+    if (going) return going.plan;
+  }
+  return null;
+}
+
+/** What the Clear selected bar says of the families taskClearResumed finds in `tasks`, and of
+ * those a plan going on builds on (#2534), which have no checkbox: "Plan 80 is resumed in plan
+ * 90: clear it with that run.", "Plan 70 is continued in plan 95: it stays while that plan
+ * runs." each. */
 function taskClearKept(tasks) {
-  return [...taskClearResumed(tasks)].map(([plan, going]) => `Plan ${plan} is resumed in plan ${going}: clear it with that run.`);
+  const resumed = [...taskClearResumed(tasks)].map(([plan, going]) => `Plan ${plan} is resumed in plan ${going}: clear it with that run.`);
+  const families = planFamilies(tasks);
+  const continued = [...families.values()].filter((p) => p.id === p.root).flatMap((p) => {
+    const plans = planFamilyMembers(families, p.id);
+    if (plans.some((id) => families.get(id).steps.some(taskClearGoing))) return [];
+    const going = taskClearContinuedIn(families, plans);
+    return going == null ? [] : [`Plan ${p.id} is continued in plan ${going}: it stays while that plan runs.`];
+  });
+  return [...resumed, ...continued];
 }
 
 /** The Tasks head: Clear finished, disabled with the reason while nothing can be cleared, and

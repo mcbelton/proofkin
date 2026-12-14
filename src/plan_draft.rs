@@ -894,7 +894,10 @@ const PARALLEL: &str = "## Steps in parallel\n\n\
     mechanical pick in the Models section (the smallest capable model, at low effort), only to \
     merge their work and resolve any conflict. Then the review, which applies the fan-in's \
     work, and the pull request step after the review, which opens one pull request with all of \
-    it. Steps that build on each other's work stay in order (`after`, with `apply=`). For \
+    it. The review fixes what it finds: draft one told to change nothing only when the goal \
+    asks for a report-only review, since its findings then go back to the steps that made the \
+    work only when its checks fail. Steps that build on each other's work stay in order \
+    (`after`, with `apply=`). For \
     example:\n\n\
     ```plan\n\
     claim: C-1 The orders export as CSV\n\
@@ -906,6 +909,13 @@ const PARALLEL: &str = "## Steps in parallel\n\n\
     fix what it finds\n\
     ship after review pr @peer:folder\n\
     ```";
+
+/// What the prompt asks of review steps (#2490): a second attempt, as the drafter gives them
+/// anyway ([`tidy::review_attempts`]).
+const REVIEWS: &str = "## Review steps\n\n\
+    A review step, one that reviews the work (named `review`, or its text starting with \
+    \"Review\"), gets `attempts=2` with its `verify=`: a whole-change review often passes its \
+    model's hour, and its work then goes on in another attempt.";
 
 /// What the prompt asks of a plan's priority (#1839): a `priority:` line only when the owner's
 /// goal or the issue says how much the work matters.
@@ -1169,6 +1179,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         "```\n\n",
     );
     text += PARALLEL;
+    text += "\n\n";
+    text += REVIEWS;
     text += "\n\n";
     text += DESCRIBE;
     text += "\n\n";
@@ -1625,6 +1637,8 @@ pub(crate) async fn write(
             request.project.as_ref(),
         );
         let plan = available.with_conventions(plan, request).0;
+        // Its review steps get a second attempt before it is checked (#2490).
+        let plan = tidy::review_attempts(&plan);
         if plan.is_empty() {
             named.push(false);
             return Reading {
@@ -2885,6 +2899,88 @@ mod tests {
             assert!(asked.contains(said), "{said:?} in {asked}");
         }
         assert!(!asked.contains("## What the plan should do"), "{asked}");
+    }
+
+    /// Issue #2490: a draft's review steps with checks get `attempts=2` before their task text
+    /// (one whose text is all on the lines under it, at the end of its line), so a review that
+    /// passes its model's hour goes on in another attempt; the plan check then notes none. A
+    /// review that names its attempts, one without checks and a step that doesn't review stay
+    /// as the model wrote them, and the model is told to do the same.
+    #[tokio::test]
+    async fn drafts_give_review_steps_two_attempts() {
+        let f = checked();
+        let written = "claim: C-1 Empty lines are kept\n\
+                       fix @alice:app verify=test claims=C-1 Fix the parser\n\
+                       review after fix @alice:app apply=fix verify=test claims=C-1 Review the \
+                       whole change, and fix what it finds\n\
+                       code-review after fix @alice:app apply=fix verify=lint\n  \
+                       Check the parser's change\n\
+                       recheck after fix @alice:app apply=fix verify=test Review the tests\n\
+                       review-again after fix @alice:app apply=fix verify=test attempts=3 Go \
+                       over it again\n\
+                       review-docs after fix @alice:app Read the docs\n\
+                       ok after review approve @me claims=C-1 Are empty lines kept?";
+        let model = Scripted::new(&[fenced(written)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &goal("Fix the parser"),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (drafted.tries, drafted.errors()),
+            (1, 0),
+            "{:?}",
+            drafted.problems
+        );
+        assert!(
+            drafted.plan.ends_with(
+                "\nclaim: C-1 Empty lines are kept\n\
+                 fix @alice:app verify=test claims=C-1 Fix the parser\n\
+                 review after fix @alice:app apply=fix verify=test claims=C-1 attempts=2 Review \
+                 the whole change, and fix what it finds\n\
+                 code-review after fix @alice:app apply=fix verify=lint attempts=2\n  \
+                 Check the parser's change\n\
+                 recheck after fix @alice:app apply=fix verify=test attempts=2 Review the tests\n\
+                 review-again after fix @alice:app apply=fix verify=test attempts=3 Go over it \
+                 again\n\
+                 review-docs after fix @alice:app Read the docs\n\
+                 ok after review approve @me claims=C-1 Are empty lines kept?\n"
+            ),
+            "{}",
+            drafted.plan
+        );
+        let plan = Plan::parse(&drafted.plan).unwrap();
+        let attempts: Vec<(&str, Option<u32>)> = plan
+            .steps
+            .iter()
+            .map(|s| (s.id.as_str(), s.attempts))
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                ("fix", None),
+                ("review", Some(2)),
+                ("code-review", Some(2)),
+                ("recheck", Some(2)),
+                ("review-again", Some(3)),
+                ("review-docs", None),
+                ("ok", None),
+            ]
+        );
+        assert!(
+            !drafted
+                .problems
+                .iter()
+                .any(|p| p.code == Some("review-attempts")),
+            "{:?}",
+            drafted.problems
+        );
+        let asked = &model.asked()[0].0.prompt;
+        assert!(asked.contains(REVIEWS), "{asked}");
     }
 
     /// Issue #1879: a plan drafted for an issue labeled `P1` is high, whatever priority the

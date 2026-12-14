@@ -32,9 +32,10 @@ async function inPageAndFrame(page, root, frame, fn) {
 /**
  * The failures on `page` under `root` (and in the frame `frame` names, if any, and by the
  * screen's `measure` and `frameMeasure`), each { check, element, measurement } and its `rule`
- * if it is one of #2565's, and every issue axe found (for the report).
+ * if it is one of #2565's, and every issue axe found (for the report). With `axe: "all"`, every
+ * issue axe finds fails, not only the serious and critical ones.
  */
-export async function uxFailures(page, { root, frame = null, measure = null, frameMeasure = null }) {
+export async function uxFailures(page, { root, frame = null, measure = null, frameMeasure = null, axe: strict = null }) {
   await page.evaluate(() => document.fonts.ready.then(() => true));
   const failures = await page.evaluate(runChecks, { root });
   if (frame) {
@@ -52,7 +53,7 @@ export async function uxFailures(page, { root, frame = null, measure = null, fra
   // runChecks already says when the root isn't on the page.
   failures.push(...(await inPageAndFrame(page, root, frame, targetSize)).filter((f) => f.check !== "screen"));
   const axe = await new AxeBuilder({ page }).include(root).withTags(AXE_TAGS).analyze();
-  for (const v of axe.violations.filter((v) => FAILING_IMPACTS.includes(v.impact))) {
+  for (const v of axe.violations.filter((v) => strict === "all" || FAILING_IMPACTS.includes(v.impact))) {
     const rule = v.tags.some((t) => WCAG21_TAGS.includes(t)) ? {} : { rule: 1 };
     for (const node of v.nodes) {
       failures.push({

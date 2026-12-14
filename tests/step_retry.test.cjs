@@ -93,6 +93,34 @@ async function cases() {
   send({ message: "Asked the pull request step for #646 to run CI again." });
   await ran;
   assert.deepEqual(toasts, ["Asked the pull request step for #646 to run CI again."]);
+
+  // A failed review told to change nothing (#2531): beside Try again, which says it only runs
+  // the same review again, Fix with these findings resumes the run sending them back.
+  const review = { plan: 3, step: "review", status: "failed", run: "rv", shape: { changes_nothing: true } };
+  const runs = [{ id: "rv" }];
+  const url = "/api/runs/rv/resume";
+  const sendBack = { steps: { review: { how: "send_back" } } };
+  assert.deepEqual(choice(review, null, runs), {
+    kind: "resume", url, body: {}, findings: { kind: "resume", url, body: sendBack, fix: true },
+  });
+  assert.equal(choice({ ...review, status: "cancelled" }, null, runs).findings, undefined);
+  assert.equal(choice({ ...review, shape: {} }, null, runs).findings, undefined);
+  const fixable = stepRetryChoice(review, null, runs);
+  let [again, fix] = stepRetryNode(review, fixable).children;
+  assert.equal(again.children[0], "Try again");
+  assert.match(again.attrs.title, /same review again/);
+  assert.equal(fix.tag, "button");
+  assert.equal(fix.children[0], "Fix with these findings");
+  requests.length = 0;
+  const fixing = retryStep(review, fixable.findings);
+  assert.deepEqual(requests, [[url, "POST", sendBack]]);
+  [again, fix] = stepRetryNode(review, fixable).children;
+  assert.deepEqual([again.attrs.disabled, again.children[0]], [true, "Try again"]);
+  assert.deepEqual([fix.attrs.disabled, fix.children[0]], [true, "Resuming…"]);
+  send({ run: "rv2", plan: 4 });
+  await fixing;
+  assert.equal(scope.stepRetryRequests.size, 0);
+  assert.equal(stepRetryChoice(review, null, state.runs).kind, "resumed");
   console.log("ok: step retry choices, loading and resumed links follow the run's state");
 }
 cases().catch((err) => {

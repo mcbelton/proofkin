@@ -1572,8 +1572,30 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-warn:empty, #inbox-handler-approve-forbidden:empty { display: none; }
 #inbox-handler-approve-forbidden { margin: 0; overflow-wrap: anywhere; }
 .idea-where, .repo-new-choices { display: flex; flex-direction: column; gap: 4px; }
-.idea-more summary { cursor: pointer; font-size: 13px; color: var(--muted); }
-.idea-more[open] { display: flex; flex-direction: column; gap: 10px; }
+/* New from an idea (#2551): its title, intro and where you are stay at the top, and its error
+   and buttons at the bottom, on any window height; only the section cards between them scroll. */
+#idea-new-dialog { width: min(760px, calc(100vw - 32px)); overflow: hidden; }
+#idea-new-dialog[open] { display: flex; flex-direction: column; }
+#idea-new-form { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
+.idea-new-head {
+  flex: none; display: flex; flex-direction: column; gap: 6px;
+  padding: 20px 20px 12px; border-bottom: 1px solid var(--border);
+}
+.idea-new-head h2, .idea-new-head p { margin: 0; }
+.idea-new-steps { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; list-style: none; font-size: 13px; color: var(--muted); }
+.idea-new-steps li { padding-bottom: 2px; border-bottom: 2px solid transparent; }
+.idea-new-steps li[aria-current="step"] { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+.idea-new-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px 20px;
+  /* A field focused near the body's end (Next going to the first with a problem) scrolls clear of
+     the footer's edge, its error under it in view too. */
+  scroll-padding-top: 16px; scroll-padding-bottom: 48px;
+}
+.idea-new-sections { display: flex; flex-direction: column; gap: 12px; }
+#idea-new-form > .idea-new-foot { flex: none; position: static; padding: 10px 20px 16px; }
+#idea-new-error { flex: 1 1 16rem; }
+/* Its selects stay as wide as their field, however long a squad's or folder's name. */
+#idea-new-dialog .field select { min-width: 0; max-width: 100%; }
 .idea-fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 8px 0 0; font-size: 13px; }
 .idea-fields dt { font-weight: 600; }
 .idea-fields dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1598,7 +1620,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .idea-preview-steps { margin: 0; padding-left: 18px; font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
 .idea-preview-steps li { overflow-wrap: anywhere; }
 .idea-preview textarea { width: 100%; resize: vertical; }
-.idea-preview .plan-problems { margin: 0; }
+/* The preview's body scrolls: its plan check shows whole in it, never a second scrolling box. */
+.idea-preview .plan-problems { margin: 0; max-height: none; overflow: visible; }
 .task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
 .task.approval .md-box { margin-top: 8px; }
 /* Write / Preview (md-preview.js): Write | Preview at the top left of a Markdown text box, the
@@ -2339,9 +2362,9 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
 .resume-step { display: flex; flex-direction: column; gap: 6px; }
 .resume-step .check { font-weight: 400; }
 .resume-step p { margin: 0; }
-/* A step its timeout cancelled (#1629): how long it ran and had waited, and its new timeout
-   with the one it ran with beside it. */
-.resume-step .resume-timed-out { font-weight: 400; }
+/* A step that runs again (#1629, #2535): how long its timeout let it run and it had waited,
+   what it took last time, and its timeout with the one it ran with beside it. */
+.resume-step .resume-timed-out, .resume-step .resume-last-run { font-weight: 400; }
 .resume-timeout { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 400; }
 .run-resume { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 13px; }
 .run-resume[hidden] { display: none; }

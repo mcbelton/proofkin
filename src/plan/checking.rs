@@ -721,6 +721,32 @@ pub fn preflight(
             fixes: Vec::new(),
         })
         .collect();
+    // A review step with one attempt fails the plan when its model's run passes the provider's
+    // hour, which a whole-change review often does (#2490).
+    problems.extend(
+        marked
+            .steps
+            .iter()
+            .filter(|s| s.is_review() && !s.checks.is_empty() && s.attempts.unwrap_or(1) == 1)
+            .map(|step| Problem {
+                step: Some(step.id.clone()),
+                claim: None,
+                code: Some("review-attempts"),
+                error: false,
+                info: true,
+                message: "it reviews the work with attempts=1: a whole-change review often \
+                          passes its model's hour, and its run then goes on past it only once; \
+                          give it `attempts=2` so its work goes on in another attempt"
+                    .to_owned(),
+                fixes: vec![Fix {
+                    label: "Give it attempts=2".to_owned(),
+                    edits: vec![Edit::Add {
+                        step: step.id.clone(),
+                        option: "attempts=2".to_owned(),
+                    }],
+                }],
+            }),
+    );
     let mut report = |step: Option<&Step>, error: bool, message: String| {
         problems.push(Problem {
             step: step.map(|s| s.id.clone()),
@@ -1270,6 +1296,8 @@ pub fn preflight(
     problems.extend(machine_budget_warnings(plan, peers, squads));
     // Steps asking for runs on a system no peer they may run on runs (#1781).
     problems.extend(super::os_runs::warnings(plan, peers, squads, recipients));
+    // Reviews told to change nothing whose checks can fail (#2531).
+    problems.extend(super::review_fixes::plan_notes(plan));
     problems
 }
 
@@ -3570,6 +3598,40 @@ ship after build pr #any:app",
             "it asks to change a path no task may change: {path} {why}. If it only reads or \
              mentions the path, name it after \"Read first:\", \"Follow\" or \"see\""
         )
+    }
+
+    /// #2490: the plan check notes each review step with checks and one attempt (by its name or
+    /// its text, `attempts=1` or none), with a fix that gives it `attempts=2`; a review with more
+    /// attempts, one without checks, a step that doesn't review and a sign-off get no note.
+    #[test]
+    fn the_plan_check_notes_a_review_step_with_one_attempt() {
+        let text = "build @w:app verify=test Build it\n\
+                    review after build @w:app apply=build verify=test Check the whole change\n\
+                    review-a after build @w:app apply=build verify=test attempts=1 Check it\n\
+                    check after build @w:app apply=build verify=test Review the whole change\n\
+                    review-b after build @w:app apply=build verify=test attempts=2 Check it\n\
+                    review-c after build @w:app apply=build Check it\n\
+                    ok after review approve @me Review it";
+        let noted: Vec<Problem> = checked_on_w(text)
+            .into_iter()
+            .filter(|p| p.code == Some("review-attempts"))
+            .collect();
+        let steps: Vec<&str> = noted.iter().filter_map(|p| p.step.as_deref()).collect();
+        assert_eq!(steps, ["review", "review-a", "check"], "{noted:?}");
+        for note in &noted {
+            assert!(note.info && !note.error, "{note:?}");
+            assert!(note.message.contains("`attempts=2`"), "{note:?}");
+            assert_eq!(
+                note.fixes,
+                [Fix {
+                    label: "Give it attempts=2".into(),
+                    edits: vec![Edit::Add {
+                        step: note.step.clone().unwrap(),
+                        option: "attempts=2".into(),
+                    }],
+                }]
+            );
+        }
     }
 
     /// #2443: the plan check refuses a step that asks to change `.git/hooks/pre-commit`, tool

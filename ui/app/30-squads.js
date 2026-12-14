@@ -755,7 +755,12 @@ async function retryStep(t, choice) {
   const key = stepRetryKey(t, choice);
   const errorKey = stepRetryErrorKey(t, choice);
   if (stepRetryRequests.has(key)) return;
+  // Resuming a run a plan still builds on (base=, #2534) would do its work again: ask first.
+  const continuedBy = choice.kind === "resume" && typeof planContinuedBy === "function"
+    ? planContinuedBy(state.tasks ?? [], t.run) : null;
+  if (continuedBy != null && (!await planContinuedConfirm(continuedBy, t.run) || stepRetryRequests.has(key))) return;
   stepRetryRequests.add(key);
+  if (choice.fix) stepRetryRequests.add(`fix:${key}`);
   stepRetryErrors.delete(errorKey);
   renderTasks();
   try {
@@ -771,6 +776,7 @@ async function retryStep(t, choice) {
     stepRetryErrors.set(errorKey, err.message);
   } finally {
     stepRetryRequests.delete(key);
+    stepRetryRequests.delete(`fix:${key}`);
     renderTasks();
   }
 }

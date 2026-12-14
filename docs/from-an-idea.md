@@ -8,6 +8,19 @@ one starts. Open it with **New from an idea…** on the **From an idea** panel a
 run `proofkin idea new`. The README's [From an idea](../README.md#from-an-idea) has every
 detail; this page walks through it in order.
 
+The dialog keeps its title, a one-line intro and where you are (**1. The idea**, then
+**2. Preview the stages**) at the top, and **Cancel**, **Back** and its main button at the
+bottom, on any window height; only what is between them scrolls. Its fields are in section
+cards that follow the parts below: **The idea**, **Who does the work**, **Where it goes**, and
+**Reviewers and checks**, folded until you open it.
+
+It opens on the problem's field. When Next or Start stops on a problem, the focus goes to the
+first field that has one, which a screen reader says is invalid and why. Errors and warnings
+start with **Error:** or **Warning:**, not only a color. Escape or a click outside the dialog
+asks before closing it while it holds something you typed, attached or edited. What you typed
+stays in it while the tab is open, and shows again when you reopen it; reloading or closing
+the tab loses it.
+
 ## 1. The idea
 
 Write the problem it solves (its first sentence names the flow), and, if you like, its users
@@ -25,8 +38,13 @@ flow and go to the steps that plan from it, never to the tracker.
   through the squad.
 
 Paused and offline peers and squads are marked, and never picked for you, not even when you
-picked one last time. Microsoft 365 workers, such as `m365-reader` and `ux-m365`, don't run
+picked one last time. Otherwise the dialog picks again the peer or squad, folder and
+reviewers you picked last time: your browser keeps them for each profile, so they last a
+reload. Microsoft 365 workers, such as `m365-reader` and `ux-m365`, don't run
 coding steps and aren't offered. When nothing can be picked, the field says why.
+
+When the folder's repository keeps [plan conventions](plan-conventions.md), its `squad:`
+does the work unless you picked the peer or squad yourself since opening the dialog.
 
 **Where the work goes** is one of:
 
@@ -60,11 +78,17 @@ Nothing is made before you confirm its name, visibility and owner (**Create repo
 ## 4. Reviewers
 
 Under **Reviewers and checks**, **Reviewers** is one of your existing squads with a connected
-member that can do the work: it reviews the implementation. `qa` is picked first only when
-you have it. When none fits, the field says how to make one: **New squad** under
+member that can do the work: it reviews the implementation. Each squad shows how many members
+it has and how many are connected; their names are in its tooltip and, for the one picked,
+under the field. Your last pick comes first, then `qa` when you have it. When none fits, the
+field says how to make one: **New squad** under
 **Settings › Peers and allowlist**, or `proofkin squad create NAME --member PEER`, and Start
-refuses until you do. The **Test check** and **Lint check** name the folder's checks the
-implementation runs (`test` and `lint` when empty).
+refuses until you do. The **Test check** and **Lint check** name the checks the
+implementation runs: the folder's own, or a built-in one such as `changed`, both offered as
+you type (`test` and `lint` when empty). When the folder's plan conventions have `verify:`,
+its first check fills Test and its second Lint, and the hint says so; with `checks: ci`, it
+also says tests are left to the pull request's CI. Picking another folder replaces only the
+checks you didn't change.
 
 ## 5. Choices that can't work are flagged as you make them
 
@@ -78,8 +102,9 @@ Each time you change a choice, the dialog asks the agent whether it can work
 - a worker or squad that can't have the new repository: it isn't connected, its agent is too
   old, it doesn't let you control it, it isn't signed in to GitHub, or the name is taken;
 - a reviewers squad that no longer exists;
-- checks the folder or starter doesn't offer. These don't stop Start: add them before the
-  implementation runs.
+- a check you named that the folder or starter doesn't offer, with the folder's checks to
+  pick instead, or the access its checks need. A check filled in for you is never warned
+  about. These don't stop Start: add them before the implementation runs.
 
 Next and Start run the same check, and stop at the first field that can't work, so Start
 never fails for a reason the dialog could have shown. The agent's `POST /api/ideas` refuses

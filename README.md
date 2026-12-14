@@ -3667,9 +3667,10 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   a review that ran out of time. For a step with `apply=`, the places on peers other than
   the one that made that work are listed first.
 - **A new timeout**: a step that runs again can run with another timeout than the plan
-  gives it, written as the plan's `timeout=` (such as `2h`; at most 7 days), say a step its
-  timeout cancelled that needs more time. [**Resume…**](#web-ui-resume) offers one for such
-  a step, and the API takes one (below); `proofkin runs resume` doesn't. The step keeps it
+  gives it, written as the plan's `timeout=` (such as `2h`; at most 7 days), say a step that
+  needs more time, whether its timeout cancelled it, it was cancelled by hand or it failed.
+  [**Resume…**](#web-ui-resume) offers one for every step that runs again but an availability
+  step, and the API takes one (below); `proofkin runs resume` doesn't. The step keeps it
   after a restart, and a later resume of its run keeps it too.
 - **An open pull request** goes on without opening a new one. **Resume…** lists other
   connected peers whose folder is linked to the step folder's GitHub repository, takes
@@ -4276,7 +4277,10 @@ privacy reviews the strongest at max. A step runs on the normal context window, 
 long-context tier (`context=max`) only for a large context, such as big diffs or many files.
 A Copilot model run stops after an hour of work, so the drafter splits a step expected to
 need more than about an hour of its model's time into smaller steps, or gives it
-`attempts=3` with its `verify=`. A model or effort your goal names holds, and a repository's
+`attempts=3` with its `verify=`. A review step, which reads the whole change, often passes
+that hour, so the drafter gives it `attempts=2`; the plan check notes a review step with
+`attempts=1`. A review step fixes what it finds and reports what it changed, unless your goal
+asks for a report only ([a review that changes nothing](#review-that-changes-nothing)). A model or effort your goal names holds, and a repository's
 plan conventions can give kinds of work your own model and effort (`models:`), which hold
 over the picks. A plan's own `model:` and `effort:`, and a step's own `model=` and `effort=`,
 hold over `models:` in turn: Proofkin doesn't rewrite them. The plan check
@@ -6448,10 +6452,10 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | Step option | What it does |
 | --- | --- |
 | `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). |
-| `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. |
+| `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. A Copilot run that reaches that limit on the step's last attempt, having changed files, goes on once more from where it stopped (*going on past the 1 h limit (once)*), and the step's checks then decide as usual; a second time-out fails the step ([a model run that stops](#model-run-stops)). |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` or `apply=a,b` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The step must run after each step it applies (`after`), and the earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). A change in that work to a file in the repository's `.proofkin/` applies only if this step's own words name the file as one it changes ([What tasks may do](#what-tasks-may-do)). Needs edit access in a `--worktrees` folder. Several steps (`apply=a,b`) make a [fan-in](#fan-in-steps): it runs after all of them, starts from the first one's commit, merges the others' patches onto it in the order given, and leaves any conflict for its model. |
-| `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan. |
+| `base=RUN:STEP` | Starts from the commit step STEP of an earlier evidence run RUN made, merged or not: its patch, from the run's signed record (which must check out), is applied in this step's worktree first, merged onto the repository as it is now if the repository moved on since (its conflicts are left for this step's model). The plan check says when the run, its step or its patch isn't there. Not with `apply=`; needs edit access in a `--worktrees` folder. A run's card has **Build on it…**, which starts such a plan; the run's card then shows it as *Continued in plan N*, and plan N's card says which run it builds on. |
 | `skill=a,b` | Puts those skills (instructions: procedure, rules, output format) in the step's prompt; a skill of your own only within its [sharing scope](docs/knowledge-sharing.md). See [The lifecycle](#the-lifecycle-from-a-fresh-project-to-operations) |
 | `agent=name` | The step acts as that [agent](#agents): its instructions come first in the prompt, and its skills and MCP servers are added to the step's own (and its `model:`, unless the step or plan names one). Not on sign-offs. |
 | `model=name` | The model the step runs on, e.g. `model=claude-sonnet-5.5` (otherwise the plan's model, the named agent's, or the peer's default). The peer refuses a model its owner doesn't allow, so a squad step goes to another member; the plan check refuses the step when no peer it may go to offers the model: its owner doesn't allow it, or its Copilot model list doesn't have it (see [Models](#models)). Not on sign-offs, team steps or `@workiq` steps. |
@@ -6470,12 +6474,31 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `reviewers=me,carol,octocat` | On a `pr` step: who is asked to review the pull request, by GitHub account (`me`, a peer on your allowlist, a `#squad`'s members, or a GitHub login; `none` asks no one). Peers that review the repository are also sent a review request ([peers that review](#pull-request-steps-opening-the-pull-request-from-the-plan)). Without it, those who signed off before it are asked, and one reviewing peer, a code owner if any. |
 | `approvers=auto\|ask\|people\|none` | On a `pr` step: who is asked for the approvals its pull request still needs. `auto` (the default where a peer offers approving, else people): peers that approve automatically, code owners first, then those that ask their owners, then people; `ask`: only peers that ask their owners, then people; `people`: people only; `none`: no one ([peers that approve](#pull-request-steps-opening-the-pull-request-from-the-plan)). |
 | `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
-| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)), or the time its member runs its checks after its model, which keep their own limits ([check time and timeouts](docs/check-time.md)). A timeout while it merges, or while it runs its checks, runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give a step it cancelled a new one ([squads and plans](#squads-and-plans)). |
+| `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)), or the time its member runs its checks after its model, which keep their own limits ([check time and timeouts](docs/check-time.md)). A timeout while it merges, or while it runs its checks, runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give any step that runs again a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
 | `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), then the comments people wrote on it by the time the run starts or resumes, newest first (each redacted, 10,000 characters in all, saying how many older ones were left out), so the plan needn't repeat them. The run's own tracking comments and apps' comments are left out; those a person wrote from the same account are kept. Each other step whose text names the issue (`#15`, `owner/repo#15` or its address) gets the same text, after its own issue's; one issue is never given twice, and issues the plan doesn't work on aren't given. Its commit is titled with the issue's title. |
 | `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot, its [hourly limit](#plan-hourly-limit) or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
 | `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
 | `os=linux` / `os=linux,windows` | The operating systems the step's runs, tests or builds need: `linux`, `windows` or `macos`, in any case; repeat it to add more. The plan check warns when no member of its squad (or the peer it names) runs one, by the system each last told the boss ([the systems squads run](#plan-systems)); it doesn't change where the step runs. Give it when the step needs a system its words only name: the check also reads a clear request in them (*Run the tests on Linux*), not a mention (*fix the test that fails on Windows*). Not on sign-offs, pull request steps, team steps or `@workiq` steps. |
+
+<a id="review-fix-rounds"></a>
+<a id="review-that-changes-nothing"></a>
+**A review told to change nothing.** A model step whose words tell it to change nothing
+(*change nothing*, *make no changes*, *report-only*, *do not modify any file*; not *change
+nothing else*) and that applies other model steps' work (`apply=`) only reports what it
+finds. When its checks (`verify=`) fail on that work, the plan doesn't end there: the steps
+whose work it applied are done again from their work, told what the review found and the
+end of each failing check's output, then the review runs again on the new work (#2531). Its
+card says, for example, **reviews again once impl is fixed with what it found (fix round 1
+of 2)**. It sends the work back at most 2 times; if its checks still fail, it fails, saying
+so, and you choose: its card offers **Fix with these findings**, which resumes the run with
+the review sent back, so its findings and the failing checks' output go to the steps whose
+work it reviewed once more, next to **Try again**, which only runs the same review again, as
+its title says (**Resume…** offers both too). Findings it reports while its checks pass
+don't send the work back. The plan check notes such a review when it has checks and one
+attempt, since its own retries can't fix the work. A review that fixes what it finds is
+usually better: the planner drafts one that changes nothing only when the goal asks for a
+report-only review. Fix rounds aren't kept across a restart of the boss.
 
 <a id="fan-in-steps"></a>
 
@@ -6666,7 +6689,7 @@ review @alice:app verify=test Check the change:
   names the branch and commit. Files whose own lines look like markers (a heading underlined
   with exactly seven `=`) can be given a longer `conflict-marker-size` in your
   `.gitattributes`, which git's check follows.
-- **A model run that stops**: a Copilot model run may take up to an hour of awake time, not
+- <a id="model-run-stops"></a>**A model run that stops**: a Copilot model run may take up to an hour of awake time, not
   counting the time it waits for its own checks (`run_check`, below; time the machine sleeps
   doesn't count either; Claude and Codex runs have no limit of their own; a step's
   `timeout=`, which counts all the time its task runs except [merging its base
@@ -6680,7 +6703,12 @@ review @alice:app verify=test Check the change:
   work and inspect only what it needs to finish. The output says "The model's run stopped
   before it finished: …" then
   "Attempt 2 of 3, after the model's run stopped". If it was the last attempt, the task fails
-  with that error. The worker marks the result as stopped and, in a worktree, commits what
+  with that error, unless its run hit Copilot's hour while still at work (it changed files,
+  or was working in its last 5 minutes): then it goes on once from where it stopped, its
+  progress saying "going on past the 1 h limit (once)", and fails only if that run stops
+  too. A provider failure, a refused model or a time-out with no change fails at once.
+  Drafted plans give review steps `attempts=2`, and the plan check notes a review step with
+  `attempts=1`. The worker marks the result as stopped and, in a worktree, commits what
   the model changed to the task's branch if it can. The error names the branch and commit,
   and the result carries the patch when it can be sent, alongside the signed evidence.
   In a squad, another eligible member can take the step once and go on from that work
@@ -8831,6 +8859,11 @@ playbooks as plans, and waits for your approval before the next one starts:
 [docs/from-an-idea.md](docs/from-an-idea.md) walks through it in order, from the problem to
 the last stage's approval.
 
+The dialog opens on the problem's field. Next or Start stopping on a problem moves the focus to
+the first field that has one, which says why to a screen reader; errors and warnings start with
+**Error:** or **Warning:**. Escape or a click outside it asks before closing it with what you
+typed, attached or edited in it.
+
 You write the idea (the problem it solves, its users and its constraints; its first sentence
 names the flow), with any [images and attachments](#attachments-in-a-message) of the
 problem (kept with the flow,
@@ -8884,8 +8917,18 @@ and says why not next to its field, in the agent's words:
   it doesn't let you control it, it isn't signed in to GitHub, or the name is taken (the
   name is checked once you've typed it);
 - a reviewers squad that no longer exists;
-- the implementation's checks the folder or starter doesn't offer, or that need more access
-  than you have there. These don't stop Start: add them before the implementation runs.
+- checks you named for the implementation that the folder or starter doesn't offer (naming
+  the folder's checks to pick instead), or that need more access than you have there. A
+  check filled in for you is never warned about. These don't stop Start: add them before
+  the implementation runs.
+
+The dialog picks again the peer or squad, folder and reviewers you picked last time (your
+browser keeps them for each profile). When the folder's repository keeps
+[plan conventions](docs/plan-conventions.md), its `squad:` does the work unless you picked
+one yourself, and its `verify:` checks fill Test and Lint, which offer the folder's own
+checks and the built-in ones as you type; with `checks: ci`, the hint says tests are left to
+the pull request's CI. Each reviewers squad shows how many members it has and how many are
+connected, with their names in its tooltip.
 
 **Start** runs the same check first, and stops at the first field that can't work, saying
 why; `POST /api/ideas` (and so `proofkin idea new`) refuses for the same reasons before it
@@ -10195,7 +10238,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   has finished, and both **Clear finished** and **Clear selected** clear the whole family
   (the agent keeps a plan while a run resuming it goes on). **Clear finished** keeps a family
   whose newest run failed and clears one whose newest run is done or cancelled whole, its
-  earlier failed runs with it. When the list grows past 500 tasks (200 kept across restarts),
+  earlier failed runs with it. While a running plan builds on a family's run
+  (`base=RUN:STEP`), **Clear finished** keeps that family. When the list grows past 500 tasks (200 kept across restarts),
   the oldest done and cancelled plans and tasks go first; failed ones go, oldest first, only
   when that isn't enough.
   Each plan's card is titled with its plan ID (*Plan 7 · started 10:42*), the number its
@@ -10428,7 +10472,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   ([after the run](#pull-request-steps-opening-the-pull-request-from-the-plan)), or a new
   plan can start from it before it is merged (**Build on it…**, `base=RUN:STEP`), even once
   your repository moved on: its work is merged onto the repository as it is now, conflicts
-  left for the step's model. Results
+  left for the step's model. In **Tasks**, the run's card then says *Continued in plan N ·
+  running* (or *done*, *stopped*), a link to that plan's card, and the plan's card says
+  *Builds on plan M's run*, linked back. While that plan runs, **Resume…** and **Try again**
+  on the run's card ask first (*Plan N already builds on this run's work*), since they would
+  do the same work again. Results
   that carry valid signed evidence show **Signed ✓**. A step that searched Microsoft 365
   (`workiq=`) or asked it (`@workiq`) shows where its work context came from: how many
   results were kept, with their labels (*no label information* for those Work IQ gave
@@ -10447,9 +10495,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   Then the steps that made that work are done again first, and the steps after them run
   too; the lists follow your choice. While work is sent back, an optional note goes with
   it. A step its timeout cancelled says how long it ran and had waited (*Its timeout=1h
-  cancelled it: it ran 1 h and had waited 44 min.*), and under **Run it again** offers an
-  optional **New timeout**, written as in the plan (such as `90m`, `2h` or `1d`; at most
-  7d), beside the one it ran with (*instead of 1h*); left empty, the step keeps that one.
+  cancelled it: it ran 1 h and had waited 44 min.*). Each failed or cancelled step says what
+  it took the last time it ran, from the run's ledger (*Last time it took 2 h 20 min on w1:
+  1 h 40 min of model time and 40 min of checks, in 1 attempt.*), and under **Run it again**
+  offers an optional **Timeout**, written as in the plan (such as `90m`, `2h` or `1d`; at
+  most 7d), filled in with the one it ran with; for a step its timeout cancelled, with twice
+  that, beside the one it ran with (*instead of 1h*). Left empty, the step keeps the one it
+  ran with. An availability step takes none.
   **Resume run** starts the new run, whose steps show in **Tasks**. If resuming is
   refused (the run is being resumed already, say, a record it would reuse doesn't check
   out, or a new timeout is over 7 days), the dialog says why in the agent's words,
@@ -10462,7 +10514,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   71*), and a failed or cancelled step of an earlier run shows **resumed**, linking to the
   plan that took it up. Only the newest run offers **Resume…**, once it has stopped: an
   earlier run has no Resume…, and its title line links instead to the run that resumed it
-  (*Resumed in plan 71*, while that run goes on and after it ends). A stopped run the boss will resume by
+  (*Resumed in plan 71*, while that run goes on and after it ends). A plan that builds on a
+  run's work (`base=RUN:STEP`, or **Build on it…**) shows on that run's family card as
+  *Continued in plan N*, with its status and a link, as *Resumed in plan N* does; plan N's
+  card says which run it builds on. While such a plan is running, **Resume…** and the steps'
+  **Try again** say so first (*plan 2091 already builds on this run's work*), since either
+  would start a third copy of the work. A family that a running or waiting plan builds on
+  stays when you **Clear finished** (the Clear selected bar says *Plan M is continued in plan
+  N: it stays while that plan runs.*), and goes with the next **Clear finished** once that
+  plan ends. A cleared run can still be opened from the continuing plan's card (*Builds on
+  run R*). A stopped run the boss will resume by
   itself says so: *Resumes automatically at 12:10 (try 1 of 2): belton-devbox stopped before
   it finished the task*, with **Resume now**, which starts that resume at once as a manual
   resume, taking it over. Its button says **Resuming…** while the request runs, a second
@@ -10475,7 +10536,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   all this from `GET /api/state` and `GET /api/runs` (`auto_resumes`, `run_links`); it
   infers none of it. The evidence run of a run links the run it resumes and the run that
   resumes it, and the **Evidence runs** list says so too. On a failed or cancelled step of a stopped
-  run, **Try again** resumes it with the default choices. The button says **Resuming…**
+  run, **Try again** resumes it with the default choices (for a failed review that may not
+  change files it only runs the same review again, as its title says; **Fix with these
+  findings** beside it resumes the run with that review sent back, see [a review that changes
+  nothing](#review-that-changes-nothing)). The button you clicked says **Resuming…**
   while the request runs. If the run is still going or has no saved record, the card says
   why you can't retry. Once resumed, the step says **Resumed in plan N** (or **run**, when
   its plan isn't listed) and links to it, adding how the same step ended there when known (for example, *pull request #646
@@ -11194,10 +11258,14 @@ It opens these screens and dialogs:
   a route of the check's own gives ([e2e/ux/standin.mjs](e2e/ux/standin.mjs)), as the test
   agent has no model to judge one;
 - Documents (the form, and the linked repository's README with a table), From an idea, Get
-  started, and its Set up more with each capability's guided steps.
+  started, and its Set up more with each capability's guided steps;
+- New from an idea, filled with long text, at its idea step (a Lint check the folder doesn't
+  offer, warned about) and at its preview, with a reviewers squad of eight members that a
+  route of the check's own adds to the page ([e2e/ux/idea.mjs](e2e/ux/idea.mjs)).
 
 It opens each at 390 (a phone, 390 × 844), 1024, 1440 and 1920 px wide, in the light and the
-dark theme. A test fails when:
+dark theme; a screen can name sizes of its own (`sizes`), as New from an idea does: 1280×720
+and 390×844. A test fails when:
 
 - an element spills past its container or the window, or its text is cut off (content a
   scrolling container lets you scroll to is fine);
@@ -11207,7 +11275,7 @@ dark theme. A test fails when:
 - a line breaks inside a word, such as a step name at its hyphen (a run of more than 48
   characters without a space, such as a ticket or a hash, may break);
 - axe finds a serious or critical accessibility issue, under WCAG 2.1 AA, WCAG 2.2 AA or its
-  best practices;
+  best practices (any issue, on a screen with `axe: "all"`, such as New from an idea);
 - a control is under 24 × 24 px and a 24 px circle on it reaches another control or another
   small one's circle (WCAG 2.5.8; a checkbox counts with the label it sits in, and a link in
   a sentence is left alone; `e2e/ux/target-size.mjs`);
@@ -11247,7 +11315,10 @@ Links cell, its button and its links stay inside the row, on one line
 the plan runs, and the check waits for a row's link before it measures. Each tab of the
 Stand-in dialog checks that its form's Save changes stays in view as the tab scrolls, that each
 listed place's mode, when it answers and Remove sit beside its name, and that Try it's question
-and result are side by side (`e2e/ux/standin.mjs`).
+and result are side by side (`e2e/ux/standin.mjs`). New from an idea checks that its title,
+its steps and its buttons stay in view while only its body scrolls, at the body's top, middle
+and end; that nothing in it scrolls sideways; and that each select, the Reviewers list
+included, fits its field, its longest option within the dialog (`e2e/ux/idea.mjs`).
 
 For the general checks, the page draws no text under 12 px, keeps step and peer names whole
 in Tasks' plan cards (their chips never cut a name off), in the conversation's notices and in

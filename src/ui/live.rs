@@ -25,10 +25,7 @@ pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
     let (links, auto_resumes) = s.run_lists(&profile);
     v["auto_resumes"] = auto_resumes;
     v["run_links"] = links;
-    v["builtin_checks"] = crate::spec::BUILT_IN_CHECKS
-        .iter()
-        .map(|name| json!({ "name": name, "about": crate::spec::about(name) }))
-        .collect();
+    v["builtin_checks"] = folder_defaults::builtin_checks_json();
     Json(v)
 }
 

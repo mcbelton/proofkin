@@ -117,7 +117,10 @@ function confirmDialog({ title, body, confirm, cancel = "Cancel", danger = false
 /// dialog (one whose content is a form) whose fields changed since it opened, or since its form
 /// was last sent, or whose send failed (a .form-error says why), asks first: "Discard <what>?"
 /// (the dialog's data-discard, else "your changes"), with Keep editing, which has the focus and
-/// goes back to the field the owner left, and Discard.
+/// goes back to the field the owner left, and Discard. A dialog whose script sets
+/// `dialog.askToClose` (a function resolving whether to close, as New from an idea's does) has
+/// Escape, the browser's own close request and a backdrop click ask it instead, and its Cancel
+/// and Close buttons close it as they say.
 function guardDialog(dialog) {
   // Changed since it opened or its form was last sent, and changed at all since it opened.
   let dirty = false;
@@ -153,7 +156,17 @@ function guardDialog(dialog) {
     if (yes) discard();
     else if (back?.isConnected) back.focus();
   }
-  const changed = () => isForm() && (dirty || failed());
+  const closeAsked = async () => {
+    if (asking) return;
+    asking = true;
+    try {
+      if ((await dialog.askToClose()) && dialog.open) dialog.close();
+    } finally {
+      asking = false;
+    }
+  };
+  // A dialog with its own askToClose asks that instead, and its buttons close it as they say.
+  const changed = () => !dialog.askToClose && isForm() && (dirty || failed());
   dialog.addEventListener("input", (e) => {
     dirty = true;
     typed = true;
@@ -185,14 +198,23 @@ function guardDialog(dialog) {
     });
   }, { capture: true });
   dialog.addEventListener("click", (e) => {
-    if (e.target === dialog && !typed) dialog.close();
+    if (e.target !== dialog) return undefined;
+    if (dialog.askToClose) return closeAsked();
+    if (!typed) dialog.close();
+    return undefined;
   });
   dialog.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !e.defaultPrevented) {
-      e.preventDefault();
-      if (changed()) askDiscard(() => dialog.close(), e.target);
-      else dialog.close();
-    }
+    if (e.key !== "Escape" || e.defaultPrevented) return undefined;
+    e.preventDefault();
+    if (dialog.askToClose) return closeAsked();
+    if (changed()) askDiscard(() => dialog.close(), e.target);
+    else dialog.close();
+    return undefined;
+  });
+  dialog.addEventListener("cancel", (e) => {
+    if (!dialog.askToClose) return undefined;
+    e.preventDefault();
+    return closeAsked();
   });
 }
 
