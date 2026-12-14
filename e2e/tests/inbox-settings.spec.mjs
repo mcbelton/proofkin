@@ -28,7 +28,9 @@ async function heldToTheCheck(testInfo, walk) {
       await testInfo.attach("ux-failures", { body: JSON.stringify(found, null, 2), contentType: "application/json" });
     }
   }
-  expect(found, `${found.length} UX failure(s)\n${describeFailures(found)}`).toEqual([]);
+  // holdToTheCheck keeps the known and report-only findings on the list's own keys: only its
+  // failures are compared.
+  expect([...found], `${found.length} UX failure(s)\n${describeFailures(found)}`).toEqual([]);
 }
 
 test.describe("Inbox settings", () => {

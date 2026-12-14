@@ -1595,8 +1595,8 @@ async function addInboxChannelToStandIn(row, button) {
     row.inputs.team.value = saved.team ?? team;
     row.inputs.name.value = saved.channel ?? channel;
     const done = answer.replaced ? "still watches" : "now watches";
-    status.textContent = [`The stand-in ${done} it for @mentions of you: ${answer.shown}.`, answer.take_messages_only]
-      .filter(Boolean).join(" ");
+    status.replaceChildren(...wholeWords([`The stand-in ${done} it for @mentions of you: ${answer.shown}.`, answer.take_messages_only]
+      .filter(Boolean).join(" ")));
   } catch (err) {
     error.textContent = err.message;
   } finally {
@@ -2332,11 +2332,14 @@ function inboxHandlerFieldControl(field) {
 /** Says under the dialog's field `field` what is wrong with it, marks `control` and goes to it;
  * returns null. The actions have no field of their own: each of their boxes is marked. */
 function inboxHandlerInvalid(field, message, control) {
-  $(`#inbox-handler-${field}-error`).textContent = message;
+  const error = $(`#inbox-handler-${field}-error`);
+  error.textContent = message;
   const marked = field === "actions" ? [...document.querySelectorAll("#inbox-handler-actions input.inbox-handler-take")]
     : control && !["checkbox", "radio"].includes(control.getAttribute("type")) ? [control] : [];
   for (const node of marked) node.setAttribute("aria-invalid", "true");
   control?.focus();
+  // Focus scrolls the control into the body's view, not always its error under it (on a phone).
+  error.scrollIntoView?.({ block: "nearest" });
   return null;
 }
 

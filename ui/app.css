@@ -1602,7 +1602,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
   padding: 20px 20px 12px; border-bottom: 1px solid var(--border);
 }
 .inbox-handler-dialog-head h2, .inbox-handler-dialog-head p { margin: 0; }
-.inbox-handler-how summary { width: fit-content; cursor: pointer; font-size: 13px; color: var(--muted); }
+.inbox-handler-how summary { width: fit-content; min-height: 24px; cursor: pointer; font-size: 13px; color: var(--muted); }
 .inbox-handler-how[open] summary { margin-bottom: 4px; }
 .inbox-handler-dialog-body {
   flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
@@ -2541,6 +2541,8 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   .layout-top { display: contents; }
   /* Phones: one pane at a time, picked by its tab (the conversation first). */
   .pane-tabs { display: flex; position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--border); }
+  /* The address #inbox scrolls the panel to the top: below the tabs, its card's toggle shows. */
+  #inbox-panel { scroll-margin-top: 48px; }
   .layout[data-tab="main"] :is(.sidebar, .tasks-panel),
   .layout[data-tab="left"] :is(.main, .tasks-panel),
   .layout[data-tab="right"] :is(.main, .sidebar) { display: none; }
