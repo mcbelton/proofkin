@@ -591,10 +591,10 @@ const FILE_EXTENSIONS: &[&str] = &[
 /// with a file extension, and a folder or a known extension. Also, with or without an
 /// extension, a word that names a file no task may change for its name, as the policy names
 /// them (`.env`, `.git/hooks/pre-commit`: [`crate::llm::policy::off_limits_name`], #2443): a
-/// bare name only when it is a credential file's or an SSH key's, and a protected folder only
-/// with a path past it, not `.cursor` nor `.git` alone; but not a word of letters alone
-/// (`credentials`) nor a name a call's parenthesis follows (`.env("HOME", home)`). Links and
-/// addresses are not.
+/// bare name only when it is a credential file's, an SSH key's or a protected file's
+/// (`.gitmodules`), and a protected folder only with a path past it, not `.cursor` nor `.git`
+/// alone; but not a word of letters alone (`credentials`) nor a name a call's parenthesis
+/// follows (`.env("HOME", home)`). Links and addresses are not.
 pub fn files_named(text: &str) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
     let ends = |c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')');
@@ -930,6 +930,19 @@ fn prescribes(word: &str) -> bool {
     matches!(stem, "must" | "should" | "will" | "wo" | "would")
 }
 
+/// Whether the path in `words[i]` is what the step does likewise, with "as" up to 3 words
+/// before it and "does", "do" or "did" up to 3 words after it: `as X already does`, `as X and
+/// Y do`, also right after what a change word changes, where [`starts_as`] doesn't apply.
+fn as_does(words: &[&str], i: usize) -> bool {
+    let as_before = words[i.saturating_sub(3)..i]
+        .iter()
+        .any(|w| bare_word(w) == "as");
+    let does_after = words[i + 1..words.len().min(i + 4)]
+        .iter()
+        .any(|w| matches!(bare_word(w).as_str(), "does" | "do" | "did"));
+    as_before && does_after
+}
+
 /// Whether `word` (bare) names where change word `verb` puts or takes something: "to" after
 /// "add" (`Add … to X`), "from" after "remove" (`Remove … from X`).
 fn destination(verb: &str, word: &str) -> bool {
@@ -1068,7 +1081,10 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
         }
         if aside.is_none() && (changing || matches!(label, Some((_, false)))) {
             let paths = files_named(word);
-            let counted = !paths.is_empty() && before != "by" && (object || !subject(words, i));
+            let counted = !paths.is_empty()
+                && before != "by"
+                && !as_does(words, i)
+                && (object || !subject(words, i));
             if counted {
                 match &mut label {
                     Some((held, _)) => held.extend(paths),
@@ -1173,7 +1189,10 @@ impl Open<'_> {
 ///   as "Read first:" (#1171);
 /// - in a clause that starts with "as", also to its comma or colon: `as X does`, `as X asks`,
 ///   `as described in X` (#2443), but not `as well as X`, `such as X`, nor an "as" right
-///   after what a change word changes, which names what it becomes: `Add the fixture as X`.
+///   after what a change word changes, which names what it becomes: `Add the fixture as X`;
+/// - between an "as" a few words before it and a "does", "do" or "did" a few words after it,
+///   after what a change word changes too: `Add retries as X already does`, `Add tests as X
+///   and Y do`.
 ///
 /// A sentence goes on over a line break, but not into a list item or a heading, nor past a
 /// blank line.
@@ -2884,6 +2903,19 @@ mod tests {
         for text in [
             "Add a test as .proofkin/plan-conventions.md asks.",
             "Add a test as described in .proofkin/plan-conventions.md.",
+        ] {
+            assert!(files_changed(text).is_empty(), "{text}");
+        }
+    }
+
+    /// A path cited as what the step does likewise, with "as" before it and "does" or "do"
+    /// after it, isn't one the step changes, though the "as" comes right after what a change
+    /// word changes and an adverb or another path stands between.
+    #[test]
+    fn a_path_cited_as_doing_likewise_is_not_one_the_step_changes() {
+        for text in [
+            "Add retries as src/github.rs already does.",
+            "Add tests as src/a.rs and src/b.rs do.",
         ] {
             assert!(files_changed(text).is_empty(), "{text}");
         }

@@ -1774,13 +1774,18 @@ fn signoffs_words(ids: &[String]) -> String {
     format!("ready to merge once {noun} {named} {verb} approved")
 }
 
-/// What a ready pull request's step says while a merge hold by `by` holds it (#2424): not that
-/// the boss merges it once it's green, but once the hold is released and CI is green.
-fn merge_held_words(by: &str) -> String {
-    format!(
-        "ready to merge; merge held by {by}: the boss merges it once the hold is released and \
-         CI is green"
-    )
+/// What a ready pull request's step says while a merge hold by `by` holds it (#2424): when the
+/// boss merges it (`boss_merges`), not that it merges it once it's green, but once the hold is
+/// released and CI is green; when its owner does, that it's ready for them, held until released.
+fn merge_held_words(by: &str, boss_merges: bool) -> String {
+    if boss_merges {
+        format!(
+            "ready to merge; merge held by {by}: the boss merges it once the hold is released \
+             and CI is green"
+        )
+    } else {
+        format!("ready for you to merge; merge held by {by} until released")
+    }
 }
 
 /// While the boss holds a ready pull request, show why instead of promising a merge on green.
@@ -1798,7 +1803,7 @@ fn show_ready_note(pull: &mut Pull, progress: &mut Progress) {
         note = before;
     }
     let words = if let Some(by) = &pull.held_by {
-        Some(merge_held_words(by))
+        Some(merge_held_words(by, boss_merges(&pull.sent)))
     } else if boss_merges(&pull.sent) && !pull.signoffs.is_empty() {
         Some(signoffs_words(&pull.signoffs))
     } else {
@@ -3191,7 +3196,13 @@ pub(super) async fn watch_without_peer(
                         None,
                     );
                 } else if let Some(hold) = ctx.pauses.merge_hold(&step.id).or(freeze) {
-                    waiting(merge_held_words(&hold.by), Waiting::Merge, false, None);
+                    let boss = !step.merge_owner && mode != PlanMerge::Owner;
+                    waiting(
+                        merge_held_words(&hold.by, boss),
+                        Waiting::Merge,
+                        false,
+                        None,
+                    );
                 } else if step.merge_owner || mode == PlanMerge::Owner {
                     waiting("ready for you to merge".into(), Waiting::Merge, false, None);
                 } else if !holding.is_empty() {
@@ -3505,6 +3516,19 @@ mod tests {
         );
         states.insert("beside".into(), approved());
         assert!(held(&states).is_empty(), "{:?}", held(&states));
+    }
+
+    /// A held ready pull request's card promises the boss's merge only when the boss merges
+    /// it: one its owner merges (`merge=owner`, or `plan_merge` not auto) says it's ready for
+    /// them, held until released.
+    #[test]
+    fn a_held_pull_request_its_owner_merges_promises_no_merge_by_the_boss() {
+        let owner = merge_held_words("the release freeze", false);
+        assert_eq!(
+            owner,
+            "ready for you to merge; merge held by the release freeze until released"
+        );
+        assert!(merge_held_words("you", true).contains("the boss merges it"));
     }
 
     /// Issue #1517: a pull request the boss watches without its peer is told which sign-offs

@@ -3548,4 +3548,22 @@ ship after build pr #any:app",
             assert!(found.is_empty(), "{text}: {found:?}");
         }
     }
+
+    /// The plan check refuses a step that asks to change `.gitmodules`, a protected file whose
+    /// bare name is the repository's own, with the reason its task would be given, before the
+    /// run; a step that only reads it passes.
+    #[test]
+    fn the_plan_check_refuses_a_step_that_asks_to_change_gitmodules() {
+        let found =
+            checked_on_w("work @w:app Update .gitmodules to point the submodule at the fork");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].error && found[0].step.as_deref() == Some("work"),
+            "{found:?}"
+        );
+        let why = "is tool configuration that could run code; edit it yourself";
+        assert_eq!(found[0].message, refused_change(".gitmodules", why));
+        let read = checked_on_w("work @w:app Fix src/main.rs. Read first: .gitmodules.");
+        assert!(read.is_empty(), "{read:?}");
+    }
 }

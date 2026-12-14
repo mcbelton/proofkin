@@ -936,9 +936,9 @@ pub fn change_refusal(path: &str) -> Option<String> {
 /// `.git/hooks/pre-commit`), as [`change_refusal`] refuses it. Not for an extension alone
 /// (`*.pem`), which a word in code has too (`event.key`), nor for leaving the repository. A bare
 /// name counts only when it is a credential file's (`.env`, `.env.local` but a template,
-/// `id_ed25519`), and a protected folder only with a path past it (`.git/hooks/x`, but not
-/// `.git`, `.cursor` nor `.vscode/`): a step names those to say what a rule or a scan covers. The
-/// plan check counts such a word as a file its step names
+/// `id_ed25519`) or a protected file's (`.gitmodules`), and a protected folder only with a path
+/// past it (`.git/hooks/x`, but not `.git`, `.cursor` nor `.vscode/`): a step names those to say
+/// what a rule or a scan covers. The plan check counts such a word as a file its step names
 /// ([`crate::plan::waits::files_named`], #2443).
 pub fn off_limits_name(path: &str) -> bool {
     let Some(rel) = repository_path(path) else {
@@ -954,6 +954,7 @@ pub fn off_limits_name(path: &str) -> bool {
     if folders.is_empty() {
         let template = ENV_TEMPLATES.iter().any(|suffix| file.ends_with(suffix));
         return SENSITIVE_FILES.contains(&file.as_str())
+            || PROTECTED_FILES.contains(&file.as_str())
             || (file.starts_with(ENV_PREFIX) && !template)
             || SSH_KEYS.iter().any(|key| file.starts_with(key));
     }

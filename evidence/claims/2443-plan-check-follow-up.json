@@ -28,7 +28,7 @@
     {
       "id": "PLAN-PROTECTED-FOLDER-NAMES-2443",
       "area": "plans",
-      "claim": "A protected folder's bare name that a plan step names to say what a rule or a scan covers isn't a file the step changes: \"Change src/llm/policy.rs to also protect .cursor\" names only src/llm/policy.rs, and \"Fix the scanner in src/scan.rs to skip .git and .vscode\" only src/scan.rs. A bare name counts only as a credential file's or an SSH key's, so \"Add .env to .gitignore\" still names .env, which the plan check refuses, and a protected folder counts only with a path past it (.git/hooks/x) (issue #2443).",
+      "claim": "A protected folder's bare name that a plan step names to say what a rule or a scan covers isn't a file the step changes: \"Change src/llm/policy.rs to also protect .cursor\" names only src/llm/policy.rs, and \"Fix the scanner in src/scan.rs to skip .git and .vscode\" only src/scan.rs. A bare name counts only as a credential file's, an SSH key's or a protected file's (.gitmodules), so \"Add .env to .gitignore\" still names .env, which the plan check refuses, and a protected folder counts only with a path past it (.git/hooks/x) (issue #2443).",
       "tests": [
         "lib::plan::waits::a_protected_folders_bare_name_is_no_file_a_step_changes"
       ]

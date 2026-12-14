@@ -1185,7 +1185,8 @@ impl Intake<'_> {
 
     /// Drafts and starts the plan of issue `number`, at its verdict's priority, while this agent
     /// still holds the issue (see [`Intake::still_holds`]); a draft or start that fails is said
-    /// once, and tried again [`RETRY_MS`] later.
+    /// once, and tried again [`RETRY_MS`] later, but a failed read of who holds the issue fails
+    /// the look, and the next one tries again.
     async fn plan(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -1212,10 +1213,8 @@ impl Intake<'_> {
             Ok(text) => crate::plan::with_priority(&text, priority),
             Err(e) => return self.failed(repo, number, "draft its plan", &e),
         };
-        match self.still_holds(repo, number).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(e) => return self.failed(repo, number, "start its plan", &e),
+        if !self.still_holds(repo, number).await? {
+            return Ok(());
         }
         let (plan, run) = match self.boss.start(text).await {
             Ok(started) => started,

@@ -326,6 +326,8 @@ struct FakeBoss {
     /// answer to them, none while they wait.
     asked: Mutex<Vec<(String, String, String)>>,
     answer: Mutex<Option<bool>>,
+    /// Runs once, as the next draft is written.
+    on_draft: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeBoss {
@@ -358,6 +360,9 @@ impl Boss for FakeBoss {
             .lock()
             .unwrap()
             .push((ask.goal.unwrap_or_default(), issue.clone()));
+        if let Some(drafted) = self.on_draft.lock().unwrap().take() {
+            drafted();
+        }
         Ok(format!(
             "// Drafted by copilot (planner-1): issue {issue}\n\
              fix @alice:app issue={issue} Fix it\nship after fix pr @alice:app\n"
@@ -2021,6 +2026,54 @@ fn a_502_on_the_rerun_posts_no_verdict_and_the_next_look_finds_the_attempt() {
                 kept.repos["acme/app"].issues[&7].verdict,
                 Some(Verdict::Flaky)
             );
+        },
+    );
+}
+
+/// GitHub answers the read of issue #9's comments right after the boss drafted its plan with
+/// HTTP 502. That costs no 30-minute wait: the look reports the failure but keeps no problem,
+/// says nothing of a plan it couldn't start, and the next look drafts again and starts it.
+#[test]
+fn a_failed_read_of_who_holds_the_issue_after_drafting_is_tried_again_on_the_next_look() {
+    with_fake_gh(
+        "a_failed_read_of_who_holds_the_issue_after_drafting_is_tried_again_on_the_next_look",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let issue = json!({
+                "number": 9, "title": "The boss is blocked", "author": "alice",
+                "labels": ["P0"], "body": "It starts no plan since the upgrade.",
+            });
+            seed(gh, json!([issue]), json!({}));
+            let fake = FakeBoss::default();
+            let path = gh.to_path_buf();
+            *fake.on_draft.lock().unwrap() = Some(Box::new(move || {
+                change_state(&path, |state| {
+                    state["fail"] = json!({
+                        "GET repos/acme/app/issues/9/comments?per_page=100&page=1": {
+                            "status": 502, "message": "Bad Gateway",
+                        },
+                    });
+                });
+            }));
+
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(looked.problems.len(), 1, "{:?}", looked.problems);
+            assert!(
+                looked.problems[0].contains("(HTTP 502)"),
+                "{:?}",
+                looked.problems
+            );
+            assert_eq!(fake.drafts().len(), 1);
+            assert!(fake.started().is_empty());
+            assert!(!fake.said("couldn't start its plan"), "{:?}", fake.feed());
+            let kept = State::load(&profile).unwrap();
+            assert!(kept.repos["acme/app"].issues[&9].problem.is_none());
+
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(fake.drafts().len(), 2);
+            assert_eq!(fake.started().len(), 1);
         },
     );
 }
