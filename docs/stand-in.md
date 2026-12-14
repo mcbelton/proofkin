@@ -523,6 +523,22 @@ the web UI's **Stand-in** card), or answer it
   thread can't be sent: the owner answers it there, or only saves it. The queue
   (`proofkin standin queue` and the card) says for each question where sending the answer
   posts it, or why it can't be sent.
+
+  Both name the chat or channel, never by its raw Teams ID
+  ([#2488](https://github.com/mcbelton/proofkin/issues/2488)): a chat or channel the owner
+  listed goes by the name they gave it (`the group chat "Payments release"`, `the channel
+  "Releases" in the team "Payments"`). Any other group or meeting chat with a Teams topic goes
+  by its topic (`the group chat "Release planning"`). Any other chat goes by its asker: "your
+  chat with *Asker*" for a 1:1 chat, and "your group chat with *Asker* and 2 others" for a
+  group. The name is shown only to you, never given to the model, and a chat's other members'
+  names are never used, because they aren't kept. The
+  watcher keeps this name in the question's log entry (`chat_name`). For an entry logged
+  before it did, the name comes from the entry: a Teams channel, or a chat, group chat or
+  meeting chat with the asker. The web API's queue and log entries give it as `chat_name`,
+  next to the raw ID in `where`. They also give the question as the owner reads it, as
+  `question_shown`. A Teams message's text keeps one blank line between paragraphs, whatever
+  empty paragraphs and line breaks it was sent with, and one line for each list item. The
+  digest gives each question's place on an `in:` line, and as `chat_name` in its JSON.
 - **Save to topic** appends the question and answer to the first knowledge base topic of the
   chosen stand-in topic as an FAQ entry, which the stand-in answers from from then on:
 
@@ -546,8 +562,76 @@ saves nothing and leaves
 the question waiting, with the failure in the log, so the owner can try again.
 
 In the card, a question whose answer the stand-in held as a draft shows the draft, with
-**Send**, **Edit…** and **Discard** in place of **Answer…** and **Done**, which come back once
-the draft is discarded (see [A draft for the owner](#a-draft-for-the-owner)).
+**Send**, **Edit…**, **Answer…** and **Discard** in place of **Done**, which comes back once
+the draft is discarded (see [A draft for the owner](#a-draft-for-the-owner)). Its **Answer…**
+opens the answer dialog with the held draft in it, to redraft it as below.
+
+The answer dialog names where the question was asked (`chat_name`) and quotes it as the owner
+reads it (`question_shown`). A long question's quote is capped in height and scrolls on its
+own, a Tab stop for the keyboard, and the dialog's error and buttons stay at its bottom, so
+**Your answer** and **Send to asker** stay in view.
+
+#### Drafting the answer with the stand-in's model
+
+`proofkin standin queue draft <id>`, or `POST /api/standin/queue/{id}/draft` with
+`{"note", "text"}` (the answer dialog's **Draft** and **Redraft**), drafts the owner's answer
+to a waiting question with the stand-in's model, in one call, in the owner's voice
+([#2489](https://github.com/mcbelton/proofkin/issues/2489)). It sends nothing: the draft is
+the owner's to edit and send. It drafts from:
+
+- the question and the messages before it in its Teams chat or channel thread, read through
+  Work IQ on the stand-in's budget;
+- the knowledge of the question's topic, recalled for it, when the stand-in answers from that
+  topic where the question was asked;
+- the owner's earlier answers to like questions (sharing words of four letters or more, at
+  most 5): the FAQ entries in the knowledge of the topics the stand-in answers from there, and
+  the answers sent from the queue in the same chat;
+- where the question's own topic has a Microsoft 365 search source, what a Work IQ search
+  with that source's query and scope finds again, on the stand-in's Work IQ budget, when its
+  sensitivity labels are ones the stand-in's askers may get. It never searches for the
+  asker's words, and a question with no topic, or whose topic has no search source, searches
+  nothing. The search it ran comes back as `searched` (like `the topic payments-release's
+  search "payments release" in email`), and the dialog and `queue draft` say Microsoft 365
+  was searched.
+
+It uses only what the stand-in may use where the question was asked: the place's topics,
+those whose sensitivity labels its askers may get, and nothing but the messages before the
+question and the answers sent there when people outside the stand-in's audience asked it or
+can read the answer (rule 6). The model answers JSON, the draft and the numbers of the material
+it used, which come back as its sources (`topic`, `faq`, `answer` or `microsoft-365`, each
+with a title); what it went without, and why, comes back as `left_out`. The prompt names each
+piece of material without its title, since a title can be a question or an FAQ heading other
+people wrote: their words reach the model only inside its data envelope. A `note` ("shorter",
+"in Spanish", one line, at most 500 characters) says how the owner wants it; with `text`, the
+owner's current answer, edits included, it is rewritten as the note asks, from nothing else.
+A draft is plain text, at most 4,000 characters, cut there if longer.
+
+A question on a subject the stand-in never answers (one that mentions a never-answer subject,
+or that rule 5 or topic routing sent there) gets no draft, and the model isn't asked: the
+refusal names the field `never` and says why. A call that worked counts in the question's
+model use in the log, as the step `the owner's draft`; one that fails is answered with its
+error (502 from the web API) and changes nothing. The draft itself isn't kept. A queue entry
+gives the stand-in's held draft that still waits as `held_draft`, so the dialog opens with it,
+and why the question gets no draft as `no_draft` (null when it can have one), so the dialog
+says so in place of **Draft** and **Redraft**.
+
+In the answer dialog, **Draft** sends the note in **How should it change?**, if any, and puts
+the draft in **Your answer**, with its sources and what it went without under it. **Redraft**
+sends the note and **Your answer** as it is, edits included, and keeps the sources of the
+draft it rewrites. Either one is busy while the model works ("Drafting…"), with **Your
+answer** read-only and the other buttons waiting; Enter in the note redrafts. Closing the
+dialog gives them back at once, and a draft that comes back after it closed, or fails, is
+dropped: it never fills or blocks the dialog opened next. **Undo** brings
+back **Your answer** as it was before the last draft. A draft that fails says why under the
+note, in the server's words, and keeps what was typed. Under the draft, "Searched Microsoft
+365: …" names the search it ran, if any. The hints under **Send to asker** and
+**Save to topic** say when the answer goes with the AI label and the reviewed line: once it
+started from a draft, until **Your answer** is emptied.
+
+An answer that started from the model's draft is sent and saved with `drafted` (`queue answer
+--drafted`): it goes with the stand-in's AI label and "*Name* reviewed this answer before it
+was sent." (or saved), as a held draft's send does, and the log says it came from the draft.
+An answer the owner wrote without one posts and saves as above, with no label.
 
 ### Practicing in a place before going live
 
@@ -1319,7 +1403,8 @@ Each command below follows `proofkin standin`:
 | `queue grade <id> good\|small-edits\|wrong [--text "<answer>"] [--note "<note>"] [--save-to <topic>]` | Grades an answer the stand-in would have given where it practices: `good`; `small-edits`, with `--text`, the answer as edited; or `wrong`, with an optional `--note`. `--save-to` also adds a good or edited answer, as edited, to the topic's knowledge as an FAQ entry. It posts nothing, makes the question an eval case of the place's topics, and marks it done. See [Practicing in a place before going live](#practicing-in-a-place-before-going-live). | [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
 | `queue done <id>` | Marks a waiting question done: it leaves the queue and stays in the log. | [#830](https://github.com/mcbelton/proofkin/issues/830) |
 | `queue dismiss <id>` | Dismisses the reaction the stand-in suggested for a question: it no longer waits, and stays in the log. | [#2038](https://github.com/mcbelton/proofkin/issues/2038) |
-| `queue answer <id> --text "<answer>" [--send] [--save-to <topic>]` | Answers a waiting question: `--send` posts the answer as the owner where it was asked (in the asker's Teams chat, quoting the question, or in a watched channel's thread), with no label; `--save-to` adds it to the topic's knowledge as an FAQ entry. Either marks it done. See [Answering from the queue](#answering-from-the-queue). | [#842](https://github.com/mcbelton/proofkin/issues/842) |
+| `queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--drafted]` | Answers a waiting question: `--send` posts the answer as the owner where it was asked (in the asker's Teams chat, quoting the question, or in a watched channel's thread), with no label; `--save-to` adds it to the topic's knowledge as an FAQ entry. Either marks it done. `--drafted`, for an answer that started from the model's draft, sends and saves it with the stand-in's AI label and the owner's reviewed line. See [Answering from the queue](#answering-from-the-queue). | [#842](https://github.com/mcbelton/proofkin/issues/842), [#2489](https://github.com/mcbelton/proofkin/issues/2489) |
+| `queue draft <id> [--note "<note>"] [--text "<answer>"]` | Prints the stand-in model's draft of the owner's answer, with its sources, sending nothing; `--note` says how to change it, and with `--text` it rewrites that text. See [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model). | [#2489](https://github.com/mcbelton/proofkin/issues/2489) |
 | `queue send <id> [--text "<answer>"]`, `queue edit <id> --text "<answer>"`, `queue discard <id>` | For a question whose answer the stand-in held as a draft: `send` posts the draft as the stand-in's answer where it was asked, quoting the question, edited first with `--text`, and marks it done; `edit` changes it before it is sent; `discard` drops it, keeping the message taken. See [A draft for the owner](#a-draft-for-the-owner). | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
 | `log [--since <duration>]` | Shows the log, with `--since` only the questions asked within that time, each entry's model row with the model's calls and what they used, and an answer's confidence score and the thresholds that applied (see [7. What the log shows](#7-what-the-log-shows)). | [#830](https://github.com/mcbelton/proofkin/issues/830), [#1846](https://github.com/mcbelton/proofkin/issues/1846) |
 | `mark <id> right\|wrong\|clear` | Marks an answer the stand-in gave, or a draft the owner sent, right or wrong, or takes the mark off: the confidence score of the topic's next answers counts it (see [Marking answers right or wrong](#marking-answers-right-or-wrong)). An answer it would have given where it practices is graded with `queue grade` instead. | [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
@@ -2815,6 +2900,7 @@ the stand-in uses from each reply and what it must not keep.
 | Who can read a reply in a channel, for the watcher, `channel add` and the Where it listens tab | `fetch /teams/{teamId}/channels/{channelId}` (its `membershipType`), then `/teams/{teamId}/members` for a standard channel or `/teams/{teamId}/channels/{channelId}/members` for a private or shared one; for a shared channel, also `…/sharedWithTeams` and, for each of the organization's own teams there, `…/sharedWithTeams/{teamId}/allowedMembers`; batched, following `@odata.nextLink` (at most 5 fetches). The watcher reads them at most once in 15 minutes, and the tab reads all of a team's channels together, its members once ([#1785](https://github.com/mcbelton/proofkin/issues/1785)) | The channel's `membershipType`; each member's `@odata.type`, `tenantId` and `roles`; each team it is shared with's `id` and `tenantId`. The watcher keeps the result and its time in memory for at most 15 minutes; `channel add` and the tab only say it | The channel's other details, the members and the teams it is shared with |
 | Watched channels | `call_function /teams/{teamId}/channels/{channelId}/messages/delta`, keeping the delta link as the checkpoint; the first call filters `lastModifiedDateTime gt` the start of the away period | The delta link, as the channel's checkpoint, and each new message that @mentions the owner: its ID, time, sender and body | The channel's other messages |
 | Mentions in channel thread replies | `fetch /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`, for each root message the channel delta returns | Each reply after the checkpoint that @mentions the owner: its ID, time, sender and body. For a question, the thread's first message and the replies before it that were read, as its thread for the model, in memory only | The thread's other replies; the thread before a question goes to the model only, never to a file |
+| The owner's draft of an answer from the queue, on **Draft** or `queue draft` without `--text` ([#2489](https://github.com/mcbelton/proofkin/issues/2489)) | `fetch /chats/{chatId}/messages`, or the thread's `/teams/{teamId}/channels/{channelId}/messages/{rootId}/replies` for a channel's question; and, where the question's own topic has a Microsoft 365 search source, a `retrieve` with that source's query over its kinds, never with the question's words. Both on the stand-in's budget; a redraft reads nothing | The messages before the question (each sender's display name and text, at most 10 and 4,000 characters), and what the search found with its sensitivity labels, used only when the stand-in's askers may get them, for the draft's model call, in memory only (see [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)) | Everything it reads: the messages and what the search found go to the model only, never to a file |
 | Reply in a chat | `do_action /chats/{chatId}/messages/replyWithQuote` (quotes the question) | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | Reply in a channel thread | `create_entity /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`; the owner's answer from the queue to a channel's question goes the same way, in the thread its log entry keeps | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | The owner's presence | `fetch /me/presence`, before setting the status message and when the owner is back | Whether the owner has a status message, and whether it is still the stand-in's own | The owner's availability and activity, and the owner's own status message |
@@ -3051,7 +3137,7 @@ Kept, on the owner's machine only:
 | The owner's configuration (`standin.json`), with the watched channels' team and channel names and IDs | What to answer, for whom, where, and how | The owner's profile | Until the owner changes it | The owner |
 | What was last read of the Outlook automatic replies (`standin-away.json`): their status, the schedule's start and end, when they were read, and since when and why reads fail | Whether the owner is away, and until when | Owner-only file in the owner's profile | Until the next read replaces it | The owner |
 | The Teams status message the stand-in set (`standin-status.json`): its own text, when it set it and its expiry; never the owner's presence or own message | Clearing it on return only if it is still the stand-in's own | Owner-only file in the owner's profile | Until it is cleared, or found changed or gone | The owner |
-| Per question: the asker's name and ID, where it was asked, the question, the decision, the reply, its sources, the model, its calls by step and what they used, and the time; for an answer, its confidence score with how each signal counted and the thresholds that applied, a draft held for the owner with what they did with it, and the owner's right or wrong mark | Accountability for every decision, the digest, and the history signal of the topic's next scores | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
+| Per question: the asker's name and ID, where it was asked (with the name the stand-in gives that chat or channel: the owner's own name for it, else a group chat's Teams topic, else the asker and how many others are in it, never other members' names), the question, the decision, the reply, its sources, the model, its calls by step and what they used, and the time; for an answer, its confidence score with how each signal counted and the thresholds that applied, a draft held for the owner with what they did with it, and the owner's right or wrong mark | Accountability for every decision, the digest, and the history signal of the topic's next scores | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
 | Questions waiting for the owner, some with the stand-in's draft answer | The owner answers them when back, or sends, edits or discards the draft | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days | The owner |
 | The eval cases (`standin/cases.jsonl`): for each answer the owner graded where the stand-in practices, the question as the log keeps it and its ID, when it was graded, the place, the topic, the decision expected, the gist of the answer as edited (one line, at most 120 characters, secrets redacted) or, for a wrong one, "Wrong" and the gist of the owner's note, if any, and the grade | A place's score for going live, and the runs that check, after a topic changes, that it still decides as graded | Owner-only file in the owner's profile | Until the owner removes it, even past the log's retention period, with no end (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)) | The owner |
 | The eval runs (`standin/eval-runs.jsonl`): for each run of a place's eval cases after a topic changed, when it ran, the changed topics, the place, its name and its status then, each case's ID, question, decision expected and made, the topic it was routed to and why it was decided so, how many passed against the share, how many cases the place had, and whether it sent the place back to Practice; for a place it sent back, why, in `standin.json` (`sent_back`): the run, its share passed and each failed case with its question | Showing the runs in Try it and `proofkin standin place evals`, and why a place went back to Practice | Owner-only file in the owner's profile; why a place went back, in `standin.json` | The last 500 runs: each new one past them drops the oldest. Why a place went back, until it goes live again | The owner |
@@ -3076,7 +3162,8 @@ the owner something (except their checkpoint), and anything from `proofkin stand
 `proofkin standin calibrate` or the try-it box (except the eval runs that go through it, as
 above), including the [images](../README.md#attachments-in-a-message) attached to a try-it
 question, which go to the stand-in's model only, and the messages Learn from this place reads,
-which the agent holds in memory during the run only.
+which the agent holds in memory during the run only, and the model's drafts of the owner's
+answers from the queue (only the call and what it used are logged).
 
 Nothing leaves the owner's machine except:
 
@@ -3084,7 +3171,10 @@ Nothing leaves the owner's machine except:
   4,000 characters) and the chosen topic's knowledge, as for any Proofkin task (and, for topic
   routing, what each topic covers); for the grounding check, only the answer and its sources'
   titles, the excerpts it cites and what the place's topics cover; for Learn from this place,
-  each question and the answer found to it, with who answered and the place's name;
+  each question and the answer found to it, with who answered and the place's name; for a
+  draft of the owner's answer, the question, the messages before it, the material listed in
+  [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)
+  and the owner's note, or for a redraft, the question, the owner's text and note;
 - the reply posted to Teams (and the status message, when it is on), and a draft the owner
   sends, posted as the stand-in's reply;
 - the digest, when it goes by mail or Teams.

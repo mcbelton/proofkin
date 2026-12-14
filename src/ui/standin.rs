@@ -35,7 +35,7 @@ use crate::standin::{
     Topic, TopicMode, UNTIL_UNKNOWN, hosting_warning, owner_name, parse_asker, parse_cooldown,
     parse_mcp, parse_retention,
 };
-use crate::standin::{confidence, digest, drafts, teams_html};
+use crate::standin::{confidence, digest, drafting, drafts, teams_html};
 
 /// Refuses a request because of its field `field`, in `error`'s words.
 pub(super) fn refused(field: &str, error: impl std::fmt::Display) -> ApiError {
@@ -1110,12 +1110,27 @@ fn with_writing(value: &mut Value) {
 }
 
 /// `entry` as the page shows it: as `proofkin standin log --json` gives it, with when it was
-/// asked (`at_ms`) and marked done (`done_ms`) in milliseconds, whether it waits in the queue
-/// at `now` (`waits`), and where sending the owner's answer posts it (`send_to`: its `place`,
+/// asked (`at_ms`) and marked done (`done_ms`) in milliseconds, the question as it reads
+/// (`question_shown`: one blank line at most between its paragraphs, see
+/// [`Entry::question_shown`]), where it was asked, named, never by a raw Teams ID
+/// (`chat_name`, see [`Entry::chat_shown`]), whether it waits in the queue at `now`
+/// (`waits`), and where sending the owner's answer posts it (`send_to`: its `place`,
 /// `chat` or `thread`, and in words, `shown`; or no place, and why it can't be sent); each of
-/// the owner's answers with when it was written (`at_ms`).
+/// the owner's answers with when it was written (`at_ms`); and the stand-in's draft answer
+/// when it still waits for the owner (`held_draft`: its `text`, `topic` and `sources`), which
+/// the answer dialog opens with.
 fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
+    value["question_shown"] = json!(entry.question_shown());
+    value["chat_name"] = json!(entry.chat_shown());
+    value["held_draft"] = match entry.draft.as_ref().filter(|draft| draft.held()) {
+        Some(draft) => json!({
+            "text": draft.answer,
+            "topic": draft.topic,
+            "sources": draft.sources,
+        }),
+        None => Value::Null,
+    };
     value["at_ms"] = json!(entry.at.saturating_mul(1000));
     value["done_ms"] = json!(entry.done.map(|done| done.saturating_mul(1000)));
     value["waits"] = json!(entry.waits(now));
@@ -1147,10 +1162,20 @@ fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
     Ok(suggested.iter().map(|entry| entry_of(entry, now)).collect())
 }
 
-/// The questions waiting in `profile`'s queue at `now`, oldest first (see [`log::queue`]).
+/// The questions waiting in `profile`'s queue at `now`, oldest first (see [`log::queue`]),
+/// each with why the stand-in's model gives it no draft (`no_draft`, see [`drafting::never`]),
+/// or null.
 fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
     let queue = log::queue(profile, now).map_err(|e| internal(format!("{e:#}")))?;
-    Ok(queue.iter().map(|entry| entry_of(entry, now)).collect())
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    Ok(queue
+        .iter()
+        .map(|entry| {
+            let mut value = entry_of(entry, now);
+            value["no_draft"] = json!(drafting::never(&standin, entry));
+            value
+        })
+        .collect())
 }
 
 /// The questions waiting for the owner, as `proofkin standin queue` lists them: the taken
@@ -1201,21 +1226,23 @@ pub(super) async fn queue_done(
     })))
 }
 
-/// Answers the question `id` waiting in the queue with `{"text", "send", "topic"}`, as
-/// `proofkin standin queue answer <id>` does: `send` posts the answer as the owner where the
-/// question was asked (its entry's `send_to`: the Teams chat, quoting it, or the watched
-/// channel's thread), and `topic` (a stand-in topic's name, or null)
-/// saves it there as an FAQ entry; either marks the question done. Refuses what can't be done
-/// as asked, in its words, naming the field (`id`, `text`, `send` or `topic`), changing
-/// nothing; a send that fails is logged and answered 502, naming `send`. Answers the entry as
-/// changed (`answered`) and the queue now.
+/// Answers the question `id` waiting in the queue with `{"text", "send", "topic",
+/// "drafted"}`, as `proofkin standin queue answer <id>` does: `send` posts the answer as the
+/// owner where the question was asked (its entry's `send_to`: the Teams chat, quoting it, or
+/// the watched channel's thread), and `topic` (a stand-in topic's name, or null)
+/// saves it there as an FAQ entry; either marks the question done. `drafted` (true when the
+/// answer started from the stand-in model's draft, see [`queue_draft`]) gives the sent and
+/// saved answer the stand-in's AI label and a line saying the owner reviewed it. Refuses what
+/// can't be done as asked, in its words, naming the field (`id`, `text`, `send`, `topic` or
+/// `drafted`), changing nothing; a send that fails is logged and answered 502, naming `send`.
+/// Answers the entry as changed (`answered`) and the queue now.
 pub(super) async fn queue_answer(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("answer", &body)?;
-    only("answer", body, &["text", "send", "topic"])?;
+    only("answer", body, &["text", "send", "topic", "drafted"])?;
     let text = match body.get("text") {
         Some(given) => self::text("text", given)?,
         None => String::new(),
@@ -1224,6 +1251,11 @@ pub(super) async fn queue_answer(
         Some(Value::Bool(send)) => *send,
         None | Some(Value::Null) => false,
         Some(_) => return Err(refused("send", "send is true or false")),
+    };
+    let drafted = match body.get("drafted") {
+        Some(Value::Bool(drafted)) => *drafted,
+        None | Some(Value::Null) => false,
+        Some(_) => return Err(refused("drafted", "drafted is true or false")),
     };
     let save_to = match body.get("topic") {
         None | Some(Value::Null) => None,
@@ -1236,6 +1268,7 @@ pub(super) async fn queue_answer(
         text,
         send,
         save_to,
+        drafted,
     };
     let profile = s.profile_now();
     let now = crate::runs::unix_now();
@@ -1247,6 +1280,69 @@ pub(super) async fn queue_answer(
         "answered": entry_of(&entry, now),
         "queue": queue_of(&profile, now)?,
     })))
+}
+
+/// Drafts the owner's answer to the question `id` waiting in the queue with the stand-in's
+/// model, `{"note", "text"}` both optional, as `proofkin standin queue draft <id>` does (see
+/// [`drafting`]): from the question, the messages before it, the topic's knowledge, the
+/// owner's earlier answers and Microsoft 365, as `note` asks; or, given `text` and `note`,
+/// rewrites the text as the note asks. One call of the stand-in's model, on the running
+/// agent's executor when it runs that provider (else one started for the draft). Nothing is
+/// sent. Answers the draft (`text`, `sources`, each with `shown`, `left_out`, `model` and
+/// `model_use`). Refuses what can't be drafted, in its words, naming the field (`id`, `note`,
+/// `text`, or `never` for a question about a subject the stand-in never answers), without
+/// asking the model; a model call that fails is answered 502 with its error, changing
+/// nothing.
+pub(super) async fn queue_draft(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("draft", &body)?;
+    only("draft", body, &["note", "text"])?;
+    let given = |field: &str| -> Result<Option<String>, ApiError> {
+        match body.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(given) => Ok(Some(self::text(field, given)?)),
+        }
+    };
+    let (note, text) = (given("note")?, given("text")?);
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let request = drafting::request(&profile, &id, note.as_deref(), text.as_deref(), now)
+        .map_err(draft_refusal)?;
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let drafted = match (standin.answerer(&profile), &s.executor) {
+        (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
+            let asking = answerer.asking(executor.as_ref());
+            let reach = drafting::WorkIq::for_profile(&profile);
+            drafting::draft_requested(&profile, request, &asking, &reach).await
+        }
+        _ => {
+            let bridge = crate::setup::resolve_bridge(
+                crate::profile::env_setting_os("BRIDGE").map(PathBuf::from),
+            );
+            drafting::draft_with_model(&profile, request, bridge).await
+        }
+    }
+    .map_err(draft_refusal)?;
+    let mut answer = serde_json::to_value(&drafted).map_err(internal)?;
+    if let Some(sources) = answer.get_mut("sources").and_then(Value::as_array_mut) {
+        for (shown, source) in sources.iter_mut().zip(&drafted.sources) {
+            shown["shown"] = json!(source.describe());
+        }
+    }
+    answer["model_use"]["shown"] = json!(drafted.model_use.describe());
+    Ok(Json(answer))
+}
+
+/// The refusal of a draft as the API answers it: a model call that failed is answered 502
+/// with its error, the rest as [`refusal_of`] answers them.
+fn draft_refusal(e: anyhow::Error) -> ApiError {
+    match e.downcast_ref::<drafting::DraftFailed>() {
+        Some(failed) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": failed.0 }))),
+        None => refusal_of(e),
+    }
 }
 
 /// Answers the questions of a knowledge gap of the digest (its `waiting` IDs) with one answer,

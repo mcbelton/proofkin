@@ -149,6 +149,12 @@ pub struct Question {
     /// the stand-in's log: it is judged as a new question, its chat's cooldown doesn't hold
     /// it, and it gets no clarifying question of its own.
     pub clarifies: Option<String>,
+    /// Where it was asked, named for the owner to read, never by its raw ID: the chat by the
+    /// name the owner listed it by, else by its Teams topic, else by its asker and how many
+    /// others are in it, a watched channel by its team and its own name (see
+    /// [`super::chats`]). Never given to the model. None for a peer's question, and where
+    /// nothing names it.
+    pub chat_name: Option<String>,
 }
 
 /// The most messages before a question that topic routing and the answer get (see
@@ -1408,6 +1414,7 @@ mod tests {
         let clarified = reply_to("m0", adele, "chat-1", 60);
         let answer = Question {
             clarifies: Some("1a2b3c4d".to_owned()),
+            chat_name: None,
             ..asked("The payments release")
         };
         let judge =

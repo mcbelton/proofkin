@@ -538,6 +538,7 @@ mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         };
         let judged = standin.judge(&Owner::of(&profile), &earlier, &[], &profile.knowledge());
         log::record(&profile, &earlier, None, &judged).unwrap();

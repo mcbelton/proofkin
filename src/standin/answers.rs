@@ -6,8 +6,10 @@
 //! question was asked (see [`send_to`] and [`chats::post_owner_answer`]): in a Teams chat,
 //! quoting the question, with Work IQ's `replyWithQuote`; in a watched Teams channel, in the
 //! question's thread, with `create_entity` and the thread's `replies`. A channel's question
-//! logged before the log kept its thread can't be sent, only saved. It is the owner's own
-//! words, so it carries no label. Saving
+//! logged before the log kept its thread can't be sent, only saved. An answer the owner wrote
+//! is their own words, so it carries no label. One that started from the stand-in model's
+//! draft (see [`super::drafting`]) carries the stand-in's AI label and says the owner reviewed
+//! it, as a held draft's send does (see [`super::drafts`]), when sent and when saved. Saving
 //! appends the question and the answer to the first knowledge base topic the stand-in topic
 //! answers from, as an FAQ entry with a heading of its own ("Answered by *Name* on *date*."),
 //! which the stand-in's next answers from that topic recall. Either marks the question done.
@@ -46,6 +48,26 @@ pub struct Answer {
     pub send: bool,
     /// The stand-in topic to save it to as an FAQ entry, if any.
     pub save_to: Option<String>,
+    /// Whether it started from the stand-in model's draft (see [`super::drafting`]): then it
+    /// carries the stand-in's AI label and says the owner reviewed it.
+    pub drafted: bool,
+}
+
+/// `text`, the owner's answer, as sent or saved (`done`: "sent" or "saved"): as it is, or,
+/// when it started from the stand-in model's draft (`drafted`), with the stand-in's AI label
+/// first and the line saying `profile`'s owner reviewed it last, as a held draft's send says
+/// it (see [`super::drafts::send`]).
+fn as_given(profile: &Profile, text: &str, drafted: bool, done: &str) -> Result<String> {
+    if !drafted {
+        return Ok(text.to_owned());
+    }
+    let standin = StandIn::load(&profile.standin_path())?;
+    let owner = owner_name(profile);
+    let reviewed = format!("{owner} reviewed this answer before it was {done}.");
+    Ok(standin
+        .reply(&owner, &format!("{text}\n\n{reviewed}"))
+        .text()
+        .to_owned())
 }
 
 /// Why an answer wasn't taken: what is wrong with it, naming the field (`id`, `text`, `send`
@@ -122,11 +144,13 @@ pub async fn answer(
         Some(name) => Some(save_target(profile, name)?),
         None => None,
     };
+    let posted_text = as_given(profile, text, answer.drafted, "sent")?;
+    let saved_text = as_given(profile, text, answer.drafted, "saved")?;
 
     let mut sent = None;
     if let Some(to) = to {
         let client = connect();
-        let posted = chats::post_owner_answer(client.as_ref().ok(), &to, text);
+        let posted = chats::post_owner_answer(client.as_ref().ok(), &to, &posted_text);
         match posted.await {
             Ok(id) => sent = Some(Posting::Posted { at: now, id }),
             Err(not_posted) => {
@@ -139,6 +163,7 @@ pub async fn answer(
                         error: error.clone(),
                     }),
                     saved: None,
+                    drafted: answer.drafted,
                 };
                 log::record_answer(profile, &entry.id, failed)?;
                 return Err(anyhow::Error::new(Refused {
@@ -155,7 +180,7 @@ pub async fn answer(
 
     let saved = match target {
         Some(saved) => {
-            let faq = faq_entry(&entry.question, text, &owner_name(profile), now);
+            let faq = faq_entry(&entry.question, &saved_text, &owner_name(profile), now);
             let added = save(profile, &saved.knowledge, &faq);
             if let Err(e) = added {
                 if sent.is_some() {
@@ -164,6 +189,7 @@ pub async fn answer(
                         text: text.to_owned(),
                         sent,
                         saved: None,
+                        drafted: answer.drafted,
                     };
                     log::record_answer(profile, &entry.id, answered)?;
                     anyhow::bail!(
@@ -183,6 +209,7 @@ pub async fn answer(
         text: text.to_owned(),
         sent,
         saved,
+        drafted: answer.drafted,
     };
     log::record_answer(profile, &entry.id, answered)
 }
@@ -245,6 +272,7 @@ pub fn answer_gap(
                 text: text.to_owned(),
                 sent: None,
                 saved: Some(saved.clone()),
+                drafted: false,
             };
             log::record_answer(profile, &entry.id, answered)
         })
@@ -252,13 +280,22 @@ pub fn answer_gap(
 }
 
 /// Where sending the owner's answer to a question posts it: in a Teams chat, quoting the
-/// question, or in the thread of a watched Teams channel the question was asked in.
+/// question, or in the thread of a watched Teams channel the question was asked in. Each names
+/// the chat or channel as the owner reads it (see [`Entry::chat_shown`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendTo {
-    /// The chat `chat`, quoting its message `message`, the question.
-    Chat { chat: String, message: String },
-    /// The thread `thread` of the channel `channel`.
-    Thread { channel: String, thread: Thread },
+    /// The chat `chat`, named `name`, quoting its message `message`, the question.
+    Chat {
+        chat: String,
+        name: String,
+        message: String,
+    },
+    /// The thread `thread` of the channel `channel`, named `name`.
+    Thread {
+        channel: String,
+        name: String,
+        thread: Thread,
+    },
 }
 
 impl SendTo {
@@ -270,15 +307,11 @@ impl SendTo {
         }
     }
 
-    /// Where the answer goes, in words.
+    /// Where the answer goes, in words, naming the chat or channel, never by its ID.
     pub fn describe(&self) -> String {
         match self {
-            Self::Chat { chat, .. } => format!("the Teams chat {chat}, quoting their question"),
-            Self::Thread { channel, thread } => format!(
-                "their question's thread in the Teams channel {channel} (team {}, first \
-                 message {})",
-                thread.team, thread.root
-            ),
+            Self::Chat { name, .. } => format!("{name}, quoting their question"),
+            Self::Thread { name, .. } => format!("their question's thread in {name}"),
         }
     }
 }
@@ -289,35 +322,38 @@ impl SendTo {
 /// one without its message's ID.
 pub fn send_to(entry: &Entry) -> Result<SendTo, String> {
     let chat = entry.chat.as_str();
+    let name = entry.chat_shown();
     if !chat.starts_with("19:") || check_chat_id(chat).is_err() {
         return Err(format!(
-            "the question wasn't asked in a Teams chat but in {chat}, so your answer can't be \
+            "the question wasn't asked in a Teams chat but in {name}, so your answer can't be \
              sent there: answer them there yourself, or only save it to a topic"
         ));
     }
     if let Some(thread) = entry.thread() {
         if !channels::thread_ok(chat, &thread) {
             return Err(format!(
-                "the log keeps IDs for the thread of the question in the Teams channel {chat} \
-                 that aren't ones Teams gives, so your answer can't be sent: answer them in \
-                 the thread yourself, or only save it to a topic"
+                "the log keeps IDs for the thread of the question in {name} that aren't ones \
+                 Teams gives, so your answer can't be sent: answer them in the thread \
+                 yourself, or only save it to a topic"
             ));
         }
         return Ok(SendTo::Thread {
             channel: chat.to_owned(),
+            name,
             thread,
         });
     }
     if entry.team_id.is_some() || entry.root_id.is_some() || channels::is_channel(chat) {
         return Err(format!(
-            "the question was asked in the Teams channel {chat}, and the log doesn't have its \
-             thread (it was logged before Proofkin kept it), so your answer can't be sent: \
-             answer them in the thread yourself, or only save it to a topic"
+            "the question was asked in {name}, and the log doesn't have its thread (it was \
+             logged before Proofkin kept it), so your answer can't be sent: answer them in the \
+             thread yourself, or only save it to a topic"
         ));
     }
     match entry.question_id.as_deref() {
         Some(message) if !message.trim().is_empty() => Ok(SendTo::Chat {
             chat: chat.to_owned(),
+            name,
             message: message.to_owned(),
         }),
         _ => Err(NO_MESSAGE.to_owned()),
@@ -442,7 +478,7 @@ pub fn describe_answered(entry: &Entry) -> String {
     };
     let mut it = "your answer";
     if let Some(Posting::Posted { id, .. }) = &answer.sent {
-        let place = send_to(entry).map_or_else(|_| entry.chat.clone(), |to| to.describe());
+        let place = send_to(entry).map_or_else(|_| entry.chat_shown(), |to| to.describe());
         text.push_str(&format!(
             "Sent your answer to {} in {place} (message {id}).\n",
             entry.asker.name
@@ -566,6 +602,7 @@ pub(super) mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         };
         let reason = "no topic answers it".to_owned();
         let judged = Judgment {
@@ -698,6 +735,7 @@ pub(super) mod tests {
             text: format!("  {ANSWER}\n"),
             send: true,
             save_to: None,
+            drafted: false,
         };
 
         let answered = answer(&profile, &entry.id, &sending, work_iq.connect(), NOW)
@@ -724,6 +762,7 @@ pub(super) mod tests {
             text: ANSWER.to_owned(),
             sent: Some(sent),
             saved: None,
+            drafted: false,
         };
         assert_eq!(answered.answers, [logged]);
         let queue = log::queue(&profile, NOW).unwrap();
@@ -738,7 +777,7 @@ pub(super) mod tests {
         assert_eq!(
             describe_answered(&answered),
             format!(
-                "Sent your answer to Megan Bowen in the Teams chat {CHAT}, quoting their \
+                "Sent your answer to Megan Bowen in a group chat with Megan Bowen, quoting their \
                  question (message reply-1).\nThe question {} is done: it no longer waits for \
                  you.\n",
                 entry.id
@@ -748,6 +787,82 @@ pub(super) mod tests {
             knowledge(&profile),
             "The payments release ships on Friday.\n"
         );
+    }
+
+    /// An answer that started from the stand-in model's draft is sent and saved with the
+    /// stand-in's AI label and a line saying the owner reviewed it, as a held draft's send
+    /// does; the log keeps the owner's text and that it was drafted. An answer the owner wrote
+    /// without a draft posts and saves their words alone.
+    #[tokio::test]
+    async fn a_sent_model_draft_carries_the_ai_label_and_reviewed_line_and_an_unassisted_answer_does_not()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let drafted = taken(&profile, CHAT, MESSAGE);
+        let unassisted = taken(&profile, "19:other@thread.v2", "1700000000009");
+        let work_iq = FakeWorkIq::posting();
+        let sending = |drafted| Answer {
+            text: ANSWER.to_owned(),
+            send: true,
+            save_to: Some("payments-release".to_owned()),
+            drafted,
+        };
+
+        let answered = answer(
+            &profile,
+            &drafted.id,
+            &sending(true),
+            work_iq.connect(),
+            NOW,
+        )
+        .await
+        .unwrap();
+        answer(
+            &profile,
+            &unassisted.id,
+            &sending(false),
+            work_iq.connect(),
+            NOW,
+        )
+        .await
+        .unwrap();
+
+        let posted: Vec<Value> = work_iq
+            .posts()
+            .iter()
+            .map(|post| post["jsonBody"]["replyMessage"]["body"]["content"].clone())
+            .collect();
+        assert_eq!(
+            posted,
+            [
+                json!(format!(
+                    "Alice Smith's stand-in (AI)\n\n{ANSWER}\n\nAlice Smith reviewed this \
+                     answer before it was sent."
+                )),
+                json!(ANSWER),
+            ]
+        );
+        assert_eq!(answered.answers[0].text, ANSWER);
+        assert!(answered.answers[0].drafted);
+        assert!(
+            answered
+                .describe()
+                .contains("from the stand-in's draft, with its AI label and your review")
+        );
+        let saved = knowledge(&profile);
+        assert!(
+            saved.contains(&format!(
+                "Alice Smith's stand-in (AI)\n\n{ANSWER}\n\nAlice Smith reviewed this answer \
+                 before it was saved."
+            )),
+            "{saved}"
+        );
+        assert_eq!(
+            saved.matches("Alice Smith's stand-in (AI)").count(),
+            1,
+            "{saved}"
+        );
+        assert_eq!(saved.matches("reviewed this answer").count(), 1, "{saved}");
     }
 
     /// Save to topic appends the question and the answer to the topic's knowledge as an FAQ
@@ -763,6 +878,7 @@ pub(super) mod tests {
             text: ANSWER.to_owned(),
             send: false,
             save_to: Some("Payments-Release".to_owned()),
+            drafted: false,
         };
 
         let answered = answer(&profile, &entry.id, &saving, no_connection, NOW)
@@ -799,6 +915,7 @@ pub(super) mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         };
         let judged = standin.judge(&owner, &question, &[], &profile.knowledge());
         let asking = Asking {
@@ -893,11 +1010,13 @@ pub(super) mod tests {
             text: text.to_owned(),
             send: true,
             save_to: None,
+            drafted: false,
         };
         let save = |topic: &str| Answer {
             text: ANSWER.to_owned(),
             send: false,
             save_to: Some(topic.to_owned()),
+            drafted: false,
         };
         let neither = Answer {
             text: ANSWER.to_owned(),
@@ -1002,6 +1121,7 @@ pub(super) mod tests {
                 text: ANSWER.to_owned(),
                 send: true,
                 save_to,
+                drafted: false,
             };
             let error = answer(&profile, &old.id, &sending, no_connection, NOW)
                 .await
@@ -1010,12 +1130,9 @@ pub(super) mod tests {
             assert_eq!(field, "send");
             assert_eq!(
                 reason,
-                format!(
-                    "the question was asked in the Teams channel {channel}, and the log \
-                     doesn't have its thread (it was logged before Proofkin kept it), so your \
-                     answer can't be sent: answer them in the thread yourself, or only save it \
-                     to a topic"
-                )
+                "the question was asked in a Teams channel, and the log doesn't have its thread \
+                 (it was logged before Proofkin kept it), so your answer can't be sent: answer \
+                 them in the thread yourself, or only save it to a topic"
             );
         }
         assert_eq!(
@@ -1027,17 +1144,17 @@ pub(super) mod tests {
         let queue = log::queue(&profile, NOW).unwrap();
         let shown = log::describe_queue("alice", &queue);
         assert!(
-            shown.contains(&format!(
-                "  send      posts your answer in the Teams chat {CHAT}, quoting their \
+            shown.contains(
+                "  send      posts your answer in a group chat with Megan Bowen, quoting their \
                  question\n"
-            )),
+            ),
             "{shown}"
         );
         assert!(
-            shown.contains(&format!(
-                "  send      the question was asked in the Teams channel {channel}, and the \
-                 log doesn't have its thread"
-            )),
+            shown.contains(
+                "  send      the question was asked in a Teams channel, and the log doesn't \
+                 have its thread"
+            ),
             "{shown}"
         );
 
@@ -1045,6 +1162,7 @@ pub(super) mod tests {
             text: ANSWER.to_owned(),
             send: false,
             save_to: Some("payments-release".to_owned()),
+            drafted: false,
         };
         let answered = answer(&profile, &old.id, &saving, no_connection, NOW)
             .await
@@ -1075,6 +1193,7 @@ pub(super) mod tests {
             text: ANSWER.to_owned(),
             send: true,
             save_to: Some("payments-release".to_owned()),
+            drafted: false,
         };
 
         let error = answer(&profile, &entry.id, &both, work_iq.connect(), NOW)

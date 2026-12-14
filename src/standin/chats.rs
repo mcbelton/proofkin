@@ -61,6 +61,7 @@
 
 mod addressed;
 mod deciding;
+mod names;
 #[cfg(test)]
 mod readers;
 mod watcher;
@@ -89,7 +90,7 @@ use super::{
 use crate::llm::Executor;
 use crate::profile::Profile;
 use crate::workiq::audit::{CallContext, Clock, Purpose, SystemClock};
-use crate::workiq::changes::{self, Change, html_text};
+use crate::workiq::changes::{self, Change};
 use crate::workiq::client::{Class, Client, WorkIqError};
 use crate::workiq::document::number;
 use crate::workiq::notice::check_chat_id;
@@ -288,6 +289,9 @@ pub struct Asked {
     /// Whether the stand-in hears it only as the answer its clarifying question awaits there
     /// from its asker (see [`log::awaiting`]), not as a question it hears otherwise.
     pub awaited: bool,
+    /// The chat or channel, named for the owner to read (see [`names`]); none where nothing
+    /// names it.
+    pub chat_name: Option<String>,
 }
 
 impl Asked {
@@ -314,6 +318,7 @@ impl Asked {
             outsiders: self.outsiders,
             before: self.before.clone(),
             clarifies: None,
+            chat_name: self.chat_name.clone(),
         }
     }
 }
@@ -554,18 +559,20 @@ pub(super) fn question(
         outsiders: None,
         before: Vec::new(),
         awaited,
+        chat_name: None,
     })
 }
 
-/// The text of `message`'s body in plain text, trimmed, if it has any.
+/// The text of `message`'s body in plain text that reads like the message (see
+/// [`super::text::message_text`]), trimmed, if it has any.
 fn body_text(message: &Value) -> Option<String> {
     let body = message.get("body")?;
     let content = body.get("content")?.as_str()?;
     let html = str_of(body, "contentType").is_some_and(|t| t.eq_ignore_ascii_case("html"));
     let plain = if html {
-        html_text(content)
+        super::text::message_text(content)
     } else {
-        content.to_owned()
+        super::text::readable_lines(content)
     };
     let plain = plain.trim();
     (!plain.is_empty()).then(|| plain.to_owned())
@@ -653,8 +660,8 @@ pub(crate) mod tests {
         FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport, WorkIqErrorKind,
     };
 
-    /// Text no file or log may keep: the other messages, previews, chat names, the automatic
-    /// replies and the owner's profile.
+    /// Text no file or log may keep: the other messages, previews, members' names, the
+    /// automatic replies and the owner's profile.
     pub(in crate::standin) const PRIVATE: &str = "PRIVATE-TEXT";
     /// The questions' texts, which are handed on, and kept only in the stand-in's log.
     pub(super) const QUESTION: &str = "QUESTION-TEXT";
@@ -752,12 +759,12 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A chat of the chat list, with its last message's preview at `preview`, read by the
-    /// owner until `read`, and its members, all in Alice's tenant (see [`colleagues`]).
+    /// A chat of the chat list, untitled, with its last message's preview at `preview`, read
+    /// by the owner until `read`, and its members, all in Alice's tenant (see [`colleagues`]).
     pub(super) fn chat(id: &str, kind: &str, preview: &str, read: Option<&str>) -> Value {
         json!({
             "id": id,
-            "topic": format!("{PRIVATE} chat name"),
+            "topic": null,
             "chatType": kind,
             "viewpoint": { "isHidden": false, "lastMessageReadDateTime": read.map(iso) },
             "lastMessagePreview": {

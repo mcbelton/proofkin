@@ -268,7 +268,12 @@ and a profile signed in to no provider take a message instead, saying why."#)]
     /// have given wait as "Would have answered": queue grade <ID> good, small-edits (with
     /// --text, the answer as you edited it) or wrong (with --note, if you like) grades one, and
     /// makes it an eval case of the place's topics; --save-to TOPIC also saves a good or edited
-    /// one as an FAQ entry. After them, it lists the reactions the stand-in
+    /// one as an FAQ entry. queue draft <ID> prints the stand-in model's draft of your answer,
+    /// in your voice, from the question, the messages before it, the topic's knowledge, your
+    /// earlier answers and Microsoft 365, with its sources (--note says how you want it; with
+    /// --text, it rewrites that text as the note asks); answer --drafted sends or saves an
+    /// answer that started from it with the stand-in's AI label and a line saying you reviewed
+    /// it. After them, it lists the reactions the stand-in
     /// suggested for questions that mention you; queue dismiss <ID> dismisses one.
     #[command(after_help = "\
 examples:
@@ -276,6 +281,9 @@ examples:
   proofkin standin queue done 3f2a9c1e --profile alice
   proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --send --profile alice
   proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --save-to payments --profile alice
+  proofkin standin queue draft 3f2a9c1e --profile alice
+  proofkin standin queue draft 3f2a9c1e --text \"Dana does.\" --note \"more formal\" --profile alice
+  proofkin standin queue answer 3f2a9c1e --text \"Dana does.\" --send --drafted --profile alice
   proofkin standin queue send 3f2a9c1e --profile alice
   proofkin standin queue edit 3f2a9c1e --text \"It ships on Friday.\" --profile alice
   proofkin standin queue discard 3f2a9c1e --profile alice
@@ -286,14 +294,16 @@ examples:
   proofkin standin queue --json --profile alice
 A taken message stays in the queue until you mark it done, even past the log's retention
 period, for at most 90 days. An answer you send is your own words, without the stand-in's AI
-label; it can be sent to questions from Teams chats and watched channels only, and not to a
-channel's question logged before Proofkin kept its thread. A send that fails is logged, saves
-nothing and leaves the question in the queue.")]
+label, unless it started from the stand-in model's draft (--drafted); it can be sent to
+questions from Teams chats and watched channels only, and not to a channel's question logged
+before Proofkin kept its thread. A send that fails is logged, saves nothing and leaves the
+question in the queue. A draft makes one call of the stand-in's model, sends nothing, and isn't
+made for a question about a subject the stand-in never answers.")]
     Queue {
         /// done, to mark the question <ID> done; answer, to answer it (with --text, and --send,
-        /// --save-to or both); send, edit or discard, for the stand-in's draft answer to it;
-        /// grade, for the answer it would have given where it practices; dismiss, for the
-        /// reaction it suggested.
+        /// --save-to or both); draft, to draft your answer with the stand-in's model; send,
+        /// edit or discard, for the stand-in's draft answer to it; grade, for the answer it
+        /// would have given where it practices; dismiss, for the reaction it suggested.
         #[arg(value_enum, requires = "id")]
         action: Option<QueueAction>,
         /// The question's ID, as the queue lists it.
@@ -303,23 +313,32 @@ nothing and leaves the question in the queue.")]
         #[arg(value_enum, requires = "id")]
         grade: Option<proofkin::standin::practice::Grade>,
         /// With answer: your answer; with send or edit: the draft's answer as you change it;
-        /// with grade small-edits: the answer as you edited it; at most 4000 characters.
+        /// with grade small-edits: the answer as you edited it; with draft: the text to
+        /// rewrite as --note asks; at most 4000 characters.
         #[arg(long, value_name = "TEXT", requires = "id")]
         text: Option<String>,
         /// With answer: post your answer as you where they asked: in their Teams chat,
         /// quoting their question, or in a watched channel's thread.
         #[arg(long, requires = "text")]
         send: bool,
+        /// With answer: the answer started from the stand-in model's draft (queue draft): it
+        /// is sent and saved with the stand-in's AI label and a line saying you reviewed it.
+        #[arg(long, requires = "text")]
+        drafted: bool,
         /// With answer or grade: add the question and the answer to the knowledge of this
         /// stand-in topic, as an FAQ entry the stand-in answers from.
         #[arg(long, value_name = "TOPIC", requires = "id")]
         save_to: Option<String>,
-        /// With grade wrong: why it was wrong, at most 1000 characters.
-        #[arg(long, value_name = "NOTE", requires = "grade")]
+        /// With grade wrong: why it was wrong, at most 1000 characters; with draft: how you
+        /// want the draft, on one line, at most 500 characters, like "shorter".
+        #[arg(long, value_name = "NOTE", requires = "id")]
         note: Option<String>,
-        /// Print the questions, or the question marked done or answered, as JSON.
+        /// Print the questions, or the question marked done or answered, or the draft, as
+        /// JSON.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        bridge: BridgeArg,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -615,6 +634,9 @@ pub(super) enum QueueAction {
     Done,
     /// Answer the question: send your answer to the asker, save it to a topic, or both.
     Answer,
+    /// Print the stand-in model's draft of your answer (--note says how you want it; with
+    /// --text, the text it rewrites as the note asks). It sends nothing.
+    Draft,
     /// Send the stand-in's draft answer to the asker, quoting their question (--text edits it
     /// first).
     Send,
@@ -1323,19 +1345,35 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
             grade,
             text,
             send,
+            drafted,
             save_to,
             note,
             json,
+            bridge,
             profile,
         } => {
             if let Some(QueueAction::Grade) = action {
+                if drafted {
+                    bail!("--drafted goes with answer, not grade");
+                }
                 run_standin_grade(id, grade, text, note, save_to, send, json, &profile)?;
+                return Ok(());
+            }
+            if let Some(QueueAction::Draft) = action {
+                if grade.is_some() || send || drafted || save_to.is_some() {
+                    bail!(
+                        "a draft is only printed: send or save it with proofkin standin queue \
+                         answer <id> --text TEXT --send --drafted"
+                    );
+                }
+                run_standin_compose(id, note, text, bridge, json, &profile).await?;
                 return Ok(());
             }
             if grade.is_some() || note.is_some() {
                 bail!(
-                    "a grade and --note go with grade: proofkin standin queue grade <id> good, \
-                     small-edits --text TEXT or wrong [--note NOTE]"
+                    "a grade and --note go with grade or draft: proofkin standin queue grade <id> \
+                     good, small-edits --text TEXT or wrong [--note NOTE], or proofkin standin \
+                     queue draft <id> --note NOTE"
                 );
             }
             if save_to.is_some() && text.is_none() {
@@ -1344,11 +1382,15 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
                      with grade"
                 );
             }
+            if drafted && !matches!(action, Some(QueueAction::Answer)) {
+                bail!("--drafted goes with answer: proofkin standin queue answer <id> --drafted");
+            }
             let draft_text = text.clone();
             let answer = text.map(|text| proofkin::standin::answers::Answer {
                 text,
                 send,
                 save_to,
+                drafted,
             });
             match action {
                 Some(action @ (QueueAction::Send | QueueAction::Edit | QueueAction::Discard)) => {
@@ -1773,16 +1815,47 @@ async fn run_standin_draft(
             bail!("--text goes with send or edit, not discard: proofkin standin queue discard <id>")
         }
         (
-            QueueAction::Done | QueueAction::Answer | QueueAction::Grade | QueueAction::Dismiss,
+            QueueAction::Done
+            | QueueAction::Answer
+            | QueueAction::Draft
+            | QueueAction::Grade
+            | QueueAction::Dismiss,
             _,
         ) => {
-            bail!("done, answer, grade and dismiss don't change the stand-in's draft")
+            bail!("done, answer, draft, grade and dismiss don't change the stand-in's draft")
         }
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&entry)?);
     } else {
         print!("{}", drafts::describe_done(&entry));
+    }
+    Ok(())
+}
+
+/// Prints the stand-in model's draft of the owner's answer to the question `id` in the queue
+/// of the profile `profile` names, as `note` asks, or `text` rewritten as `note` asks, with
+/// the model started with the Node bridge `bridge` (see [`proofkin::standin::drafting`]).
+async fn run_standin_compose(
+    id: Option<String>,
+    note: Option<String>,
+    text: Option<String>,
+    bridge: BridgeArg,
+    json: bool,
+    profile: &ProfileArg,
+) -> Result<()> {
+    use proofkin::standin::drafting;
+    let Some(id) = id else {
+        bail!("give the question's ID: proofkin standin queue draft <id>");
+    };
+    let profile = Profile::open(&profile.name)?;
+    let now = proofkin::runs::unix_now();
+    let request = drafting::request(&profile, &id, note.as_deref(), text.as_deref(), now)?;
+    let drafted = drafting::draft_with_model(&profile, request, bridge.path()).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&drafted)?);
+    } else {
+        print!("{}", drafted.describe());
     }
     Ok(())
 }

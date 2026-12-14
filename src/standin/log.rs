@@ -135,6 +135,11 @@ pub struct Entry {
     /// Where it was asked: the chat's ID, or the peer's.
     #[serde(rename = "where")]
     pub chat: String,
+    /// Where it was asked, named for the owner to read (see [`Question::chat_name`]); none for
+    /// a peer's question, where nothing names it, and in entries logged before the log kept
+    /// it. [`Entry::chat_shown`] names it either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_name: Option<String>,
     /// The question's own ID (in Teams, the message's), so it is decided once and gets one
     /// reply at most; none in entries logged before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +275,11 @@ pub struct OwnerAnswer {
     /// Where it was saved as an FAQ entry; none when it wasn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Saved>,
+    /// Whether it started from the stand-in model's draft (see [`super::drafting`]): it was
+    /// then sent and saved with the stand-in's AI label and the line saying the owner reviewed
+    /// it; the log keeps the text as the owner sent it, without them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drafted: bool,
 }
 
 /// Where the owner's answer was saved as an FAQ entry: the stand-in topic, and the knowledge
@@ -284,6 +294,9 @@ impl OwnerAnswer {
     /// The answer in words: when, what it said, whether it was sent and where it was saved.
     pub fn describe(&self) -> String {
         let mut text = format!("{} {:?}", time(self.at), self.text);
+        if self.drafted {
+            text.push_str("\nfrom the stand-in's draft, with its AI label and your review");
+        }
         match &self.sent {
             Some(Posting::Posted { at, id }) => {
                 text.push_str(&format!("\nsent to the asker {} (message {id})", time(*at)))
@@ -309,6 +322,7 @@ impl OwnerAnswer {
             text: redacted(&self.text),
             sent: self.sent.map(Posting::redacted),
             saved: self.saved,
+            drafted: self.drafted,
         }
     }
 }
@@ -325,6 +339,7 @@ impl Entry {
                 name: redacted(&question.asker.name),
             },
             chat: redacted(&question.chat),
+            chat_name: question.chat_name.as_deref().map(redacted),
             question_id: Some(redacted(&question.id)),
             team_id: thread.map(|thread| redacted(&thread.team)),
             root_id: thread.map(|thread| redacted(&thread.root)),
@@ -362,6 +377,39 @@ impl Entry {
             team: self.team_id.clone()?,
             root: self.root_id.clone()?,
         })
+    }
+
+    /// The question as the owner reads it: each line's trailing whitespace trimmed, and each
+    /// run of blank lines one blank line, as the watcher keeps a new question's text (see
+    /// [`super::text::readable_lines`]), for entries logged before it did.
+    pub fn question_shown(&self) -> String {
+        super::text::readable_lines(&self.question)
+    }
+
+    /// Where it was asked, as the owner reads it, never by a Teams chat's or channel's raw ID:
+    /// the name the watcher gave it (see [`Entry::chat_name`]), or, for an entry logged
+    /// without one, a Teams channel, the owner's chat with the asker, a group or meeting chat
+    /// with them, or, for a peer's question, the peer.
+    pub fn chat_shown(&self) -> String {
+        let named = self.chat_name.as_deref().map(str::trim);
+        if let Some(name) = named.filter(|name| !name.is_empty()) {
+            return name.to_owned();
+        }
+        let chat = self.chat.trim().to_ascii_lowercase();
+        if self.team_id.is_some() || self.root_id.is_some() || super::channels::is_channel(&chat) {
+            return "a Teams channel".to_owned();
+        }
+        if !chat.starts_with("19:") {
+            return self.chat.clone();
+        }
+        let asker = &self.asker.name;
+        if chat.ends_with("@unq.gbl.spaces") {
+            format!("your chat with {asker}")
+        } else if chat.starts_with("19:meeting_") {
+            format!("a meeting chat with {asker}")
+        } else {
+            format!("a group chat with {asker}")
+        }
     }
 
     /// Whether it waits in the queue at `now`: a taken message, a reply whose posting failed,
@@ -791,6 +839,20 @@ pub fn record_answer(profile: &Profile, id: &str, answer: OwnerAnswer) -> Result
             entry.done.get_or_insert(answer.at);
         }
         entry.answers.push(answer.redacted());
+        Ok(())
+    })
+}
+
+/// Counts `used`, the model calls of a draft of the owner's answer to the question `id` in
+/// `profile`'s stand-in log (see [`super::drafting`]), in its entry's model use, after the
+/// calls it has. Returns the entry as changed.
+pub(super) fn add_model_use(profile: &Profile, id: &str, used: &ModelUse) -> Result<Entry> {
+    change(profile, id, |entry| {
+        let total = entry.model_use.get_or_insert_with(ModelUse::default);
+        total.calls.extend(used.calls.iter().cloned());
+        if let Some(usage) = &used.usage {
+            total.used(usage);
+        }
         Ok(())
     })
 }
@@ -1261,6 +1323,7 @@ mod tests {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         }
     }
 
@@ -1300,6 +1363,51 @@ mod tests {
     fn logged(profile: &Profile, decision: Decision, now: u64, age: u64) -> Entry {
         let question = question("When is the offsite?", now, age);
         record(profile, &question, None, &judged(decision)).unwrap()
+    }
+
+    #[test]
+    fn an_entry_names_where_it_was_asked_never_by_its_raw_teams_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(&dir);
+        let named = Question {
+            chat_name: Some("the group chat \"Payments release\"".to_owned()),
+            ..question("When is the offsite?\n\n\n \nThanks  ", NOW, 60)
+        };
+        let entry = record(&profile, &named, None, &judged(Decision::TakeMessage)).unwrap();
+        assert_eq!(entry.chat_shown(), "the group chat \"Payments release\"");
+        let kept = all(&profile).unwrap();
+        assert_eq!(kept[0].chat_name, named.chat_name, "the log keeps the name");
+        assert_eq!(entry.question_shown(), "When is the offsite?\n\nThanks");
+
+        let unnamed = |chat: &str| Entry {
+            chat: chat.to_owned(),
+            chat_name: None,
+            ..entry.clone()
+        };
+        let shown = [
+            "19:adele_alice@unq.gbl.spaces",
+            "19:meeting_standup@thread.v2",
+            "19:design@thread.v2",
+            "19:releases@thread.tacv2",
+            "peer:megan",
+        ]
+        .map(|chat| unnamed(chat).chat_shown());
+        assert_eq!(
+            shown,
+            [
+                "your chat with Adele Vance",
+                "a meeting chat with Adele Vance",
+                "a group chat with Adele Vance",
+                "a Teams channel",
+                "peer:megan",
+            ]
+        );
+        let thread = Entry {
+            team_id: Some("team".to_owned()),
+            root_id: Some("1001".to_owned()),
+            ..unnamed("19:design@thread.v2")
+        };
+        assert_eq!(thread.chat_shown(), "a Teams channel");
     }
 
     /// The IDs of `entries`, in order.

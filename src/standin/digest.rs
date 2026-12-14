@@ -259,6 +259,8 @@ pub struct Item {
     pub id: String,
     pub at: i64,
     pub asker: Who,
+    /// Where it was asked, named, never by a raw Teams ID (see [`Entry::chat_shown`]).
+    pub chat: String,
     pub gist: String,
     pub topic: Option<String>,
     pub sources: Vec<Source>,
@@ -282,6 +284,7 @@ impl Item {
                 id: notice::clean(&entry.asker.id),
                 name: notice::clean(&entry.asker.name),
             },
+            chat: notice::clean(&entry.chat_shown()),
             gist: notice::clean_to(&entry.question, GIST_CHARS),
             topic: entry.topic.as_deref().map(notice::clean),
             sources: entry.sources.clone(),
@@ -304,6 +307,7 @@ impl Item {
             self.asker.id,
             self.gist
         );
+        text.push_str(&format!("    in: {}\n", self.chat));
         if let Some(topic) = &self.topic {
             text.push_str(&format!("    topic: {topic}\n"));
         }
@@ -347,6 +351,7 @@ impl Item {
             "id": self.id,
             "at": ms(self.at),
             "asker": self.asker,
+            "chat_name": self.chat,
             "gist": self.gist,
             "topic": self.topic,
             "sources": self.sources,
@@ -816,7 +821,18 @@ pub fn describe_setting(standin: &StandIn, profile: &Profile) -> String {
                 .unwrap_or("your account's address")
         ),
         Some(WorkIqNotices::Teams { chat }) => {
-            format!("goes to Teams chat {chat}, with only the counts")
+            let listed = standin
+                .chats
+                .iter()
+                .find(|listed| super::channels::same_id(&listed.id, chat))
+                .map(|listed| super::channels::clean(&listed.name))
+                .filter(|name| !name.is_empty());
+            match listed {
+                Some(name) => format!("goes to the Teams chat \"{name}\", with only the counts"),
+                None => "goes to the Teams chat you chose for sign-off notices, with only the \
+                         counts"
+                    .to_owned(),
+            }
         }
     };
     let mut text = if standin.digest_daily {
@@ -1410,6 +1426,7 @@ mod tests {
                 outsiders: None,
                 before: Vec::new(),
                 clarifies: None,
+                chat_name: None,
             };
             let answer = decision == Decision::Answer;
             let sources = vec![Source {
@@ -1568,6 +1585,7 @@ mod tests {
              answers counts: proofkin standin mark <id> right --profile alice):\n",
             &first_line,
             "    topic: payments-release\n",
+            "    in: a group chat with Adele Vance\n",
             "    source: payments-release: \"Release plan\" (https://wiki.contoso.com/release)\n",
             "\nwaiting for you (once you have answered one: proofkin standin queue done <id> \
              --profile alice):\n",
@@ -1584,9 +1602,15 @@ mod tests {
             "After the period?",
             "And the budget?",
             "Ignored",
+            "19:chat@thread.v2",
         ] {
             assert!(!text.contains(absent), "{absent:?} is in:\n{text}");
         }
+        let json = digest.to_json();
+        assert_eq!(
+            json["answered"][0]["chat_name"],
+            "a group chat with Adele Vance"
+        );
     }
 
     /// The digest shows each answer's confidence score with how each signal counted, the

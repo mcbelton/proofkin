@@ -3560,6 +3560,19 @@ details.form-section { display: block; }
   background: var(--surface-2); border-left: 3px solid var(--border); border-radius: var(--radius-sm);
 }
 .standin-quote:empty { display: none; }
+/* The answer dialog (#2488, #2489): the question's quote is capped and scrolls on its own
+   (Tab reaches it), so a long question leaves Your answer and the buttons in view, whose
+   footer stays at the dialog's bottom anyway; Draft and Undo sit side by side, and Redraft
+   beside How should it change?, under it when the dialog is narrow. */
+#standin-answer-question { flex: none; max-height: min(10rem, 25vh); overflow: auto; overscroll-behavior: contain; }
+#standin-answer-text { min-height: 8em; resize: vertical; }
+.standin-answer-drafting { display: flex; flex-direction: column; gap: 6px; }
+.standin-answer-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.standin-answer-row input { flex: 1 1 12rem; min-width: 0; }
+.standin-answer-row .btn { flex: none; }
+.standin-answer-sources { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.standin-answer-sources p, .standin-answer-sources ul { margin: 0; }
+.standin-answer-drafting .form-error:empty { display: none; }
 .standin-answers { display: flex; flex-direction: column; gap: 4px; }
 /* An answer's confidence score, folded under its summary: how each signal counted, then the
    thresholds that applied; and the stand-in's draft answer, with what became of it. */

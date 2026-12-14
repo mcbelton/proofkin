@@ -778,17 +778,20 @@ async function logCases() {
   assert.deepEqual(ids(log), ["a1a1a1a1", "b2b2b2b2", "d4d4d4d4", "c3c3c3c3", "e5e5e5e5"]);
   counted(2, "2 questions wait for you");
 
-  // The queue: each taken message with who asked, when, where and the question, where
-  // sending an answer posts it (or why it can't be sent), and Done.
+  // The queue: each taken message with who asked, when, where (its chat named, never by its
+  // raw Teams ID) and the question, where sending an answer posts it (or why it can't be
+  // sent), and Done.
   assert.deepEqual(shown("#standin-queue"), ids(queue));
   const goes = {
     c3c3c3c3: "The question wasn't asked in a Teams chat but in bob, so your answer can't be sent there: answer them there yourself, or only save it to a topic.",
-    b2b2b2b2: "Sending your answer posts it in the Teams chat 19:design@thread.v2, quoting their question.",
+    b2b2b2b2: "Sending your answer posts it in a group chat with Megan Bowen, quoting their question.",
   };
+  const chats = { c3c3c3c3: "bob", b2b2b2b2: "a group chat with Megan Bowen" };
   for (const [i, li] of $("#standin-queue").children.entries()) {
     const entry = queue[i];
     const asker = entry.asker.id === entry.asker.name ? entry.asker.name : `${entry.asker.name} (${entry.asker.id})`;
-    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${entry.where} ${entry.question} ${goes[entry.id]} Answer… Done`);
+    assert.equal(entry.chat_name, chats[entry.id]);
+    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${chats[entry.id]} ${entry.question} ${goes[entry.id]} Answer… Done`);
     const done = li.querySelector(".standin-done");
     assert.equal(done.getAttribute("type"), "button");
     assert.equal(done.getAttribute("aria-label"), `Done: ${entry.asker.name}'s question, asked ${stamp(entry.at_ms)}`);
@@ -804,7 +807,8 @@ async function logCases() {
   const entry = (id) => log.find((e) => e.id === id);
   const answered = entry("a1a1a1a1");
   const a1 = words(item("a1a1a1a1"));
-  assert.ok(a1.startsWith(`Answered Adele Vance (adele@contoso.com) Asked ${stamp(answered.at_ms)} in ${answered.where} · rule ${answered.rule} · topic payments-release`), a1);
+  assert.ok(a1.startsWith(`Answered Adele Vance (adele@contoso.com) Asked ${stamp(answered.at_ms)} in a group chat with Adele Vance · rule ${answered.rule} · topic payments-release`), a1);
+  assert.ok(!words($("#standin-log")).includes("@thread.v2"), "no chat is named by its raw ID");
   for (const part of [`Question: ${answered.question}`, `Reply: ${answered.reply}`, "Sources:",
     "Payments release plan · Dates", "Runbook (javascript:alert(1))", `Why: ${answered.reason}`,
     `Reply posted ${stamp(answered.posting.at * 1000)}`]) {
@@ -1107,13 +1111,133 @@ async function answerCases() {
   assert.ok(!answering.open);
   assert.equal(document.activeElement, answerOf("c3c3c3c3"));
 
+  // Billing made a subject the stand-in never answers: Bob's question gets no draft. The
+  // dialog says why in the server's words, in place of Draft and Redraft, and asks nothing.
+  await raw("POST", "/api/standin/never", { subject: "billing" });
+  const never = await refusal("POST", "/api/standin/queue/c3c3c3c3/draft", {}, "never");
+  await S.loadStandin();
+  assert.equal(S.standinState.queue.find((e) => e.id === "c3c3c3c3").no_draft, never);
+  let sent = requests.length;
+  await fire(answerOf("c3c3c3c3"), "click");
+  assert.ok($("#standin-answer-drafting").hidden, "no Draft to press");
+  assert.ok(!$("#standin-answer-never").hidden);
+  assert.equal(textOf("#standin-answer-never"), `No draft: ${never.charAt(0).toUpperCase()}${never.slice(1)}.`);
+  assert.equal(requests.length, sent, "nothing is asked");
+  await fire($("#standin-answer-cancel"), "click");
+  assert.ok(!answering.open);
+  await raw("DELETE", "/api/standin/never/billing");
+  await S.loadStandin();
+  assert.equal(S.standinState.queue.find((e) => e.id === "c3c3c3c3").no_draft, null);
   // Megan asked in a Teams chat: Send to asker is ticked, and the button says what it does.
+  // Her chat is named, never by its raw ID.
   await fire(answerOf("b2b2b2b2"), "click");
+  const asked = (await raw("GET", "/api/standin/queue")).body.queue.find((e) => e.id === "b2b2b2b2");
+  assert.equal(asked.chat_name, "a group chat with Megan Bowen");
+  assert.equal(asked.no_draft, null);
+  assert.equal(textOf("#standin-answer-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(asked.at_ms)} in a group chat with Megan Bowen:`);
   assert.equal(textOf("#standin-answer-question"), "Can you review my design doc by Friday?");
   assert.ok(send.checked && !send.disabled);
-  assert.equal(textOf("#standin-answer-send-hint"), "Posts your answer as you in the Teams chat 19:design@thread.v2, quoting their question, without the stand-in's AI label.");
+  const unassisted = "Posts your answer as you in a group chat with Megan Bowen, quoting their question, without the stand-in's AI label.";
+  assert.equal(textOf("#standin-answer-send-hint"), unassisted);
+  assert.ok(!words(answering).includes("19:design"), words(answering));
   assert.ok(!save.checked && !save.disabled);
   assert.equal(textOf("#standin-answer-submit"), "Send to asker");
+
+  // A long question doesn't push the answer and the buttons out of the dialog: its quote's
+  // height is capped and it scrolls on its own, reached with Tab and named by who asked, and
+  // the error and buttons sit in the dialog's footer, which stays at its bottom.
+  const quote = $("#standin-answer-question");
+  assert.equal(quote.getAttribute("tabindex"), "0");
+  assert.equal(quote.getAttribute("aria-labelledby"), "standin-answer-asked");
+  const css = fs.readFileSync(require("node:path").join(ui, "app.css"), "utf8");
+  assert.match(css, /^#standin-answer-question \{[^}]*max-height: min\(10rem, 25vh\);[^}]*overflow: auto;/m, "the quote is capped and scrolls");
+  assert.match(css, /^dialog form > \.dialog-footer \{\s*position: sticky; bottom: 0;/m, "the footer stays in view");
+  const footer = $("#standin-answer-submit").parentNode.parentNode;
+  assert.ok(footer.matches(".dialog-footer") && footer.parentNode === $("#standin-answer-form"));
+  assert.equal($("#standin-answer-error").parentNode, footer);
+
+  // Draft fills Your answer with the stand-in's model's draft, busy while it drafts, and
+  // shows the sources it used, here Alice's earlier answer, as the server names them. The
+  // hints then say a send carries the AI label and that Alice reviewed it.
+  const draftPath = `/api/standin/queue/b2b2b2b2/draft`;
+  assert.equal(vm.runInContext(`requestLimit(${JSON.stringify(draftPath)})`, sandbox), 10 * 60 * 1000, "a draft waits for the model, not 15 s");
+  const expected = (await raw("POST", draftPath, {})).body;
+  assert.equal(expected.text, "Yes, I'll review it by Friday.");
+  assert.ok(expected.sources.some((s) => s.from === "faq"), JSON.stringify(expected.sources));
+  assert.ok($("#standin-answer-undo").hidden, "nothing to undo yet");
+  assert.ok($("#standin-answer-sources").hidden);
+  sent = requests.length;
+  const drafting = fire($("#standin-answer-draft"), "click");
+  assert.equal(textOf("#standin-answer-draft"), "Drafting…");
+  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok($(id).disabled, `${id} waits`);
+  assert.ok($("#standin-answer-text").readOnly, "Your answer waits for the draft");
+  await drafting;
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: draftPath }]);
+  assert.deepEqual(bodies.at(-1), {});
+  assert.equal(textOf("#standin-answer-draft"), "Draft");
+  assert.ok(!$("#standin-answer-submit").disabled && !$("#standin-answer-text").readOnly);
+  assert.equal($("#standin-answer-text").value, expected.text);
+  assert.equal(document.activeElement, $("#standin-answer-text"));
+  assert.ok(!$("#standin-answer-sources").hidden);
+  const shownSources = $("#standin-answer-sources").querySelectorAll("li").map((li) => words(li));
+  assert.deepEqual(shownSources, [...expected.sources.map((s) => s.shown), ...(expected.left_out ?? [])].map(clean));
+  assert.equal(textOf("#standin-answer-send-hint"), "Posts your answer as you in a group chat with Megan Bowen, quoting their question, with the stand-in's AI label and a line saying you reviewed it: the stand-in's model drafted it.");
+  assert.ok(!$("#standin-answer-undo").hidden);
+
+  // Redraft sends the note and the text as it is now, edits and all, and keeps the draft's
+  // sources; Undo brings back the text from before it.
+  const edited = `${expected.text} Thanks!`;
+  await type("#standin-answer-text", edited);
+  await type("#standin-answer-note", "shorter");
+  sent = requests.length;
+  const redrafting = fire($("#standin-answer-redraft"), "click");
+  assert.equal(textOf("#standin-answer-redraft"), "Redrafting…");
+  await redrafting;
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: draftPath }]);
+  assert.deepEqual(bodies.at(-1), { note: "shorter", text: edited });
+  assert.equal($("#standin-answer-text").value, "Yes, by Friday.");
+  assert.deepEqual($("#standin-answer-sources").querySelectorAll("li").map((li) => words(li)), shownSources);
+  await fire($("#standin-answer-undo"), "click");
+  assert.equal($("#standin-answer-text").value, edited);
+  assert.ok($("#standin-answer-undo").hidden, "one step back");
+  assert.equal(document.activeElement, $("#standin-answer-text"));
+
+  // A draft that fails keeps what was typed and says why, in the server's words.
+  const broke = await raw("POST", draftPath, { note: "break the draft" });
+  assert.equal(broke.status, 502, JSON.stringify(broke.body));
+  await type("#standin-answer-note", "break the draft");
+  await fire($("#standin-answer-draft"), "click");
+  assert.equal(textOf("#standin-answer-draft-error"), broke.body.error);
+  assert.equal($("#standin-answer-text").value, edited, "what was typed stays");
+  // Redraft says how the text should change: without a note it is refused by that field.
+  const noNote = await refusal("POST", draftPath, { text: edited }, "note");
+  await type("#standin-answer-note", "");
+  await fire($("#standin-answer-redraft"), "click");
+  shownAt("standin-answer-note", noNote, answering);
+  assert.equal(textOf("#standin-answer-draft-error"), "");
+
+  // A draft still working when the dialog closes leaves the next question's dialog alone: its
+  // buttons and Your answer are free at once, and the draft's failure doesn't show there.
+  await type("#standin-answer-note", "break the draft");
+  const stale = fire($("#standin-answer-draft"), "click");
+  assert.ok($("#standin-answer-text").readOnly);
+  await fire($("#standin-answer-cancel"), "click");
+  await fire(answerOf("c3c3c3c3"), "click");
+  assert.equal(textOf("#standin-answer-draft"), "Draft");
+  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(!$(id).disabled, `${id} is free`);
+  assert.ok(!$("#standin-answer-text").readOnly);
+  await type("#standin-answer-text", "Mine.");
+  await stale;
+  assert.equal(textOf("#standin-answer-draft-error"), "");
+  assert.equal($("#standin-answer-text").value, "Mine.");
+  assert.ok(!$("#standin-answer-text").readOnly && !$("#standin-answer-draft").disabled);
+  await fire($("#standin-answer-cancel"), "click");
+  await fire(answerOf("b2b2b2b2"), "click");
+
+  // Emptied, Your answer is the owner's own again: no AI label.
+  await type("#standin-answer-text", "");
+  assert.equal(textOf("#standin-answer-send-hint"), unassisted);
+  assert.ok($("#standin-answer-sources").hidden);
 
   // Each refusal shows next to the field the server names, in its words, keeping what was
   // typed, and nothing is sent.
@@ -1146,9 +1270,10 @@ async function answerCases() {
   // Send and save: busy while it sends, then the dialog closes, the question leaves the queue,
   // the log shows the answer, and focus goes to the next question's Answer….
   $("#standin-answer-topic").value = "payments-release";
-  let sent = requests.length;
+  sent = requests.length;
   await submit("#standin-answer-form", "#standin-answer-submit", "Sending…");
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: path("b2b2b2b2") }]);
+  assert.deepEqual(bodies.at(-1), { text: answer, send: true, topic: "payments-release", drafted: false });
   assert.ok(!answering.open);
   assert.deepEqual(queued(), ["c3c3c3c3"]);
   assert.equal(document.activeElement, answerOf("c3c3c3c3"));
@@ -1163,17 +1288,26 @@ async function answerCases() {
   assert.ok(megan.endsWith(`Marked done ${stamp(logged.done_ms)}`), megan);
   assert.ok($('#standin-log li[data-id="b2b2b2b2"] .standin-answers .standin-reply'));
 
-  // Save to topic alone: the dialog starts afresh, and the button says it saves.
+  // Save to topic alone: the dialog starts afresh, and the button says it saves. A drafted
+  // answer is saved with the AI label: the hint says so, and the answer says it was drafted.
   await fire(answerOf("c3c3c3c3"), "click");
   assert.equal($("#standin-answer-text").value, "");
   assert.equal(textOf("#standin-answer-text-error"), "");
   assert.equal(textOf("#standin-answer-send-error"), "");
+  assert.equal(textOf("#standin-answer-note-error"), "");
+  assert.equal($("#standin-answer-note").value, "");
+  assert.ok($("#standin-answer-undo").hidden && $("#standin-answer-sources").hidden);
+  assert.ok(!$("#standin-answer-drafting").hidden && $("#standin-answer-never").hidden);
   await type("#standin-answer-text", "The billing team owns it.");
+  await fire($("#standin-answer-draft"), "click");
+  assert.equal($("#standin-answer-text").value, "Yes, I'll review it by Friday.");
   await toggle(save, true);
+  assert.equal(textOf("#standin-answer-save-hint"), "Adds the question and your answer to the topic's knowledge as an FAQ entry, with the AI label and a line saying you reviewed it, so the stand-in answers from it next time.");
   assert.equal(textOf("#standin-answer-submit"), "Save to topic");
   sent = requests.length;
   await submit("#standin-answer-form", "#standin-answer-submit", "Saving…");
   assert.equal(requests.length - sent, 1);
+  assert.deepEqual(bodies.at(-1), { text: "Yes, I'll review it by Friday.", send: false, topic: "payments-release", drafted: true });
   assert.ok(!answering.open);
   assert.equal(lastToast(), "Saved your answer to the topic payments-release");
   assert.deepEqual((await raw("GET", "/api/standin/queue")).body.queue, []);
@@ -2240,23 +2374,39 @@ async function draftsCases() {
   assert.equal(textOf("#standin-queue-count"), "5 5 questions wait for you");
 
   // A held draft: its question, the stand-in's answer and its score, where Send posts it, and
-  // Send, Edit… and Discard in place of Answer… and Done.
+  // Send, Edit…, Answer… and Discard in place of Answer… and Done.
   const f6 = entry("f6f6f6f6");
   const shown = words(itemOf("f6f6f6f6"));
-  assert.ok(shown.startsWith(`Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.where} ${f6.question} `
+  assert.ok(shown.startsWith(`Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in a group chat with Megan Bowen ${f6.question} `
     + `The stand-in's draft answer, from the topic payments-release: ${f6.draft.answer} Payments release plan · Dates `
     + `Confidence ${f6.confidence.score} of 100 (${f6.confidence.level})`), shown);
-  assert.ok(shown.endsWith("Send posts it in the Teams chat 19:design@thread.v2, quoting their question, with the stand-in's label "
-    + "and a note that you reviewed it. Send Edit… Discard"), shown);
-  assert.equal(buttonOf("f6f6f6f6", ".standin-answer"), null);
+  assert.ok(shown.endsWith("Send posts it in a group chat with Megan Bowen, quoting their question, with the stand-in's label "
+    + "and a note that you reviewed it. Send Edit… Answer… Discard"), shown);
   assert.equal(buttonOf("f6f6f6f6", ".standin-done"), null);
   const about = `the stand-in's answer to Megan Bowen's question, asked ${stamp(f6.at_ms)}`;
   assert.deepEqual(itemOf("f6f6f6f6").querySelectorAll(".standin-entry-actions button").map((b) => [b.textContent, b.getAttribute("aria-label"), b.getAttribute("type")]),
-    [["Send", `Send ${about}`, "button"], ["Edit…", `Edit ${about}`, "button"], ["Discard", `Discard ${about}`, "button"]]);
+    [["Send", `Send ${about}`, "button"], ["Edit…", `Edit ${about}`, "button"],
+      ["Answer…", `Answer Megan Bowen's question, asked ${stamp(f6.at_ms)}`, "button"], ["Discard", `Discard ${about}`, "button"]]);
   // A peer's can't be sent: Send is disabled, and the queue says why.
   assert.ok(buttonOf("c7c7c7c7", ".standin-draft-send").disabled);
   assert.ok(words(itemOf("c7c7c7c7")).includes("The question wasn't asked in a Teams chat but in bob"), words(itemOf("c7c7c7c7")));
   audit(card);
+
+  // Answer… opens the answer dialog with the held draft in Your answer, its sources under
+  // Draft, and the hint saying it goes with the AI label: Redraft can rewrite it. Cancel
+  // closes it, changing nothing, and focus goes back to Answer….
+  assert.deepEqual(f6.held_draft.text, f6.draft.answer);
+  const answering = $("#standin-answer-dialog");
+  const answer = buttonOf("f6f6f6f6", ".standin-answer");
+  await fire(answer, "click");
+  assert.ok(answering.open);
+  assert.equal($("#standin-answer-text").value, f6.draft.answer);
+  assert.deepEqual($("#standin-answer-sources").querySelectorAll("li").map((li) => words(li)), ["Payments release plan · Dates"]);
+  assert.ok(!$("#standin-answer-sources").hidden);
+  assert.ok(textOf("#standin-answer-send-hint").includes("with the stand-in's AI label and a line saying you reviewed it"), textOf("#standin-answer-send-hint"));
+  await fire($("#standin-answer-cancel"), "click");
+  assert.ok(!answering.open);
+  assert.equal(document.activeElement, answer);
 
   // Edit… opens the dialog: the question quoted, the answer to change, focus in it. Escape
   // closes it, and focus goes back to Edit….
@@ -2265,7 +2415,7 @@ async function draftsCases() {
   assert.ok(editing.open);
   assert.equal(document.activeElement, $("#standin-draft-text"));
   assert.equal(textOf("#standin-draft-h"), "Edit the answer to Megan Bowen");
-  assert.equal(textOf("#standin-draft-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(f6.at_ms)} in ${f6.where}:`);
+  assert.equal(textOf("#standin-draft-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(f6.at_ms)} in a group chat with Megan Bowen:`);
   assert.equal(textOf("#standin-draft-question"), f6.question);
   assert.equal($("#standin-draft-text").value, f6.draft.answer);
   assert.ok(!$("#standin-draft-submit").disabled);
@@ -2414,7 +2564,8 @@ async function practiceCases() {
   assert.ok(grading.open);
   assert.equal(document.activeElement, document.querySelector('input[name="standin-grade"]'));
   assert.equal(textOf("#standin-grade-h"), "Grade the answer to Megan Bowen");
-  assert.equal(textOf("#standin-grade-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(a.at_ms)} in ${a.where}:`);
+  assert.ok(!a.chat_name.startsWith("19:"), a.chat_name);
+  assert.equal(textOf("#standin-grade-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(a.at_ms)} in ${a.chat_name}:`);
   assert.equal(textOf("#standin-grade-question"), a.question);
   assert.equal(textOf("#standin-grade-from"), "The stand-in would have answered, from the topic payments-release:");
   assert.equal(textOf("#standin-grade-answer"), a.practice.answer);
@@ -2980,25 +3131,29 @@ async function accessibilityCases() {
   $("#standin-queue-error").textContent = "";
 
   // The answer dialog: named, its fields labelled and tied to their errors, in order, the
-  // topic too once Save to topic is ticked; Escape gives focus back to Answer….
+  // topic too once Save to topic is ticked; the question's quote, which scrolls on its own, a
+  // Tab stop named by who asked; Escape gives focus back to Answer….
   const answering = $("#standin-answer-dialog");
   const opener = $('#standin-queue li[data-id="b2b2b2b2"] .standin-answer');
   await fire(opener, "click");
   assert.equal(document.activeElement, $("#standin-answer-text"));
   audit(answering);
-  inOrder(answering, "#standin-answer-text", "#standin-answer-send", "#standin-answer-save",
-    "#standin-answer-cancel", "#standin-answer-submit");
+  inOrder(answering, "#standin-answer-question", "#standin-answer-text", "#standin-answer-draft", "#standin-answer-note",
+    "#standin-answer-redraft", "#standin-answer-send", "#standin-answer-save", "#standin-answer-cancel", "#standin-answer-submit");
   tick("#standin-answer-save");
   await fire($("#standin-answer-save"), "change");
-  for (const id of ["standin-answer-text", "standin-answer-send", "standin-answer-topic"]) {
+  for (const id of ["standin-answer-text", "standin-answer-note", "standin-answer-send", "standin-answer-topic"]) {
     assert.ok(ref($(`#${id}`), "aria-describedby").some((p) => p.id === `${id}-error` && p.getAttribute("role") === "alert"),
       `#${id} must be described by its error`);
     $(`#${id}-error`).textContent = "the server's words";
   }
   $("#standin-answer-error").textContent = "the server's words";
+  $("#standin-answer-draft-error").textContent = "the server's words";
+  assert.equal($("#standin-answer-draft-error").getAttribute("role"), "alert");
   audit(answering);
-  inOrder(answering, "#standin-answer-text", "#standin-answer-send", "#standin-answer-save",
-    "#standin-answer-topic", "#standin-answer-cancel", "#standin-answer-submit");
+  inOrder(answering, "#standin-answer-question", "#standin-answer-text", "#standin-answer-draft", "#standin-answer-note",
+    "#standin-answer-redraft", "#standin-answer-send", "#standin-answer-save", "#standin-answer-topic",
+    "#standin-answer-cancel", "#standin-answer-submit");
   await key("Escape");
   assert.ok(!answering.open);
   assert.equal(document.activeElement, opener);
@@ -3192,7 +3347,8 @@ async function writingCases() {
   assert.equal(textOf("#standin-reactions-h"), "Suggested reactions");
   const item = (id) => $(`#standin-reactions li[data-id="${id}"]`);
   const f6 = suggested[0];
-  assert.equal(words(item("f6f6f6f6")), `Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.where} ${f6.question} `
+  assert.ok(!f6.chat_name.startsWith("19:"), f6.chat_name);
+  assert.equal(words(item("f6f6f6f6")), `Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.chat_name} ${f6.question} `
     + "Suggested reaction: 🎉 (congratulations): the message congratulates you or shares good news. Dismiss");
   const a7 = words(item("a7a7a7a7"));
   assert.ok(a7.includes("Suggested reaction: ✅ (answered or done): the stand-in answered it. Not added: Work IQ refused it "

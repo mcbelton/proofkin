@@ -26970,10 +26970,13 @@ async fn the_factory_api_answers_as_its_contract_says() {
 }
 /// The stand-in's model in the web UI's tests: topic routing picks the topic payments-release,
 /// the answer comes from its knowledge, with a source and the excerpt it cites, and the
-/// grounding check finds it grounded. With `writes`, it also writes each reply, greeting the
-/// asker by the first name it is given and putting the day in bold, and the reply check
-/// passes it; without, the writing step gets no reply it can use, and the template replies
-/// go. It keeps the prompts it gets. Copilot offers two models, standin-big and standin-small.
+/// grounding check finds it grounded. It drafts the owner's answer to a queued question from
+/// the first three items of its material, unless the owner's note asks to break the draft
+/// (then its answer isn't JSON), and rewrites one as "Yes, by Friday.". With `writes`, it also
+/// writes each reply, greeting the asker by the first name it is given and putting the day in
+/// bold, and the reply check passes it; without, the writing step gets no reply it can use,
+/// and the template replies go. It keeps the prompts it gets. Copilot offers two models,
+/// standin-big and standin-small.
 #[derive(Default)]
 struct StandinModel {
     prompts: Mutex<Vec<String>>,
@@ -27028,6 +27031,16 @@ impl Executor for StandinModel {
         }
         let output = if task.prompt.contains("You route a question") {
             "```json\n{\"topic\": \"payments-release\"}\n```"
+        } else if task.prompt.contains("You draft the answer") {
+            // A note asking to break the draft gets no JSON: the draft fails.
+            if task.prompt.contains("break the draft") {
+                "I can't draft that."
+            } else {
+                "```json\n{\"answer\": \"Yes, I'll review it by Friday.\", \"sources\": [1, 2, \
+                 3]}\n```"
+            }
+        } else if task.prompt.contains("You rewrite the answer") {
+            "```json\n{\"answer\": \"Yes, by Friday.\"}\n```"
         } else if task.prompt.contains("You check an answer") {
             "```json\n{\"claims\": [{\"claim\": \"it ships on Friday\", \"in_excerpts\": true, \
              \"on_subject\": true}]}\n```"
@@ -29426,6 +29439,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         at: now,
         asker: who("adele@contoso.com", "Adele Vance"),
         chat: "19:payments@thread.v2".into(),
+        chat_name: None,
         question_id: None,
         team_id: None,
         root_id: None,
@@ -29554,6 +29568,7 @@ fn standin_suggested(profile: &Profile) {
             name: "Megan Bowen".into(),
         },
         chat: "19:design@thread.v2".into(),
+        chat_name: None,
         question_id: Some("1700000000006".into()),
         team_id: None,
         root_id: None,
@@ -29908,6 +29923,14 @@ async fn the_standin_api_lists_the_queue_and_the_log_and_marks_only_a_taken_mess
     assert_eq!(bob["asker"], json!({ "id": "bob", "name": "bob" }));
     assert_eq!(bob["where"], "bob");
     assert_eq!(bob["question"], "Who owns the billing service?");
+    assert_eq!(bob["question_shown"], "Who owns the billing service?");
+    assert_eq!(bob["chat_name"], "bob");
+    let megan = &queue["queue"][1];
+    assert_eq!(megan["where"], "19:design@thread.v2");
+    assert_eq!(
+        megan["chat_name"], "a group chat with Megan Bowen",
+        "{megan}"
+    );
     assert_eq!(bob["at_ms"], json!((now - 2 * 86_400) * 1000));
     assert_eq!(bob["decision"], "take-message");
     assert_eq!(bob["waits"], true);
@@ -31153,14 +31176,21 @@ async fn the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_it
 }
 
 /// The Stand-in card answers a question in the queue in a dialog: Answer… opens it with the
-/// question quoted and focus in the answer; Send to asker is ticked for a question asked in a
+/// question quoted (its height capped, scrolling on its own), its chat named, never by its
+/// raw ID, and focus in the answer; Send to asker is ticked for a question asked in a
 /// Teams chat, and can't be ticked for a peer's (the hint says why); the topic shows once
 /// Save to topic is ticked; the primary button says what it does and that it is busy. Each
 /// refusal (an empty answer, neither send nor save, a topic the stand-in no longer has) shows
-/// next to its field in the server's words, keeping what was typed. Send and save posts the
+/// next to its field in the server's words, keeping what was typed. Draft fills the answer
+/// with the stand-in's model's draft and shows its sources (here an earlier FAQ answer);
+/// Redraft sends the note and the current text; Undo brings back the text from before; a
+/// failed draft keeps what was typed and says why; a question about a never-answer subject
+/// says why it gets no draft, with no Draft to press. Only a model's draft says it is sent
+/// with the AI label. Send and save posts the
 /// answer in Megan's chat through Work IQ (the fake Work IQ CLI) and adds the FAQ entry; the
 /// question leaves the queue, the log shows the answer, and focus goes to the next question's
-/// Answer…. Escape closes the dialog and gives focus back.
+/// Answer…, whose drafted answer is saved with the AI label and the reviewed line. Escape
+/// closes the dialog and gives focus back.
 #[tokio::test]
 async fn the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it() {
     let home = tempfile::tempdir().unwrap();
@@ -31170,6 +31200,10 @@ async fn the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_savi
     let topic = json!({ "about": "The payments release", "knowledge": ["payments-release"] });
     let pay = "/api/standin/topics/payments-release";
     standin_call(port, &token, "PUT", pay, topic, 200).await;
+    let kb = profile.knowledge();
+    let earlier = "The payments release ships on Friday.\n\n## FAQ: Can you review the release \
+                   notes by Friday?\n\nYes, send them over.\n";
+    kb.write("payments-release", earlier, "").unwrap();
     standin_logged(&profile);
 
     standin_page("answer", port, &token).await;
@@ -31182,15 +31216,18 @@ async fn the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_savi
         posted[0]["jsonBody"]["replyMessage"]["body"]["content"],
         "Yes: I'll review it on Thursday."
     );
-    let kb = profile.knowledge();
     let faq = kb.read_if_exists("payments-release").unwrap().unwrap();
     assert!(
         faq.contains("## FAQ: Can you review my design doc by Friday?"),
         "{faq}"
     );
+    let (_, bob) = faq
+        .split_once("## FAQ: Who owns the billing service?")
+        .expect(&faq);
+    assert!(bob.contains("Yes, I'll review it by Friday."), "{faq}");
     assert!(
-        faq.contains("## FAQ: Who owns the billing service?"),
-        "{faq}"
+        bob.contains("reviewed this answer before it was saved."),
+        "a drafted answer is saved with the reviewed line: {faq}"
     );
     agent.shutdown().await;
 }
@@ -31659,8 +31696,10 @@ async fn the_standin_general_tab_turns_the_confidence_label_off_and_on() {
 }
 
 /// A draft the stand-in held waits in Waiting for you with its question (tests/standin.test.cjs
-/// `drafts`): the stand-in's answer, its score, where Send posts it, and Send, Edit… and
-/// Discard in place of Answer… and Done. Edit… opens a dialog with the answer to change: an
+/// `drafts`): the stand-in's answer, its score, where Send posts it (its chat named, never by
+/// its raw Teams ID), and Send, Edit…, Answer… and Discard in place of Done; Answer… opens the
+/// answer dialog with the held draft and its sources in it. Edit… opens a dialog with the
+/// answer to change: an
 /// empty one is refused next to it in the server's words; Save draft keeps the edit unsent;
 /// Send posts it as edited. Send in the queue posts it as the stand-in wrote it, quoting the
 /// question in Megan's Teams chat (through the fake Work IQ CLI), and each sent question

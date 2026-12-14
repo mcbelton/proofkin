@@ -1185,6 +1185,7 @@ impl StandIn {
             outsiders: None,
             before: Vec::new(),
             clarifies: None,
+            chat_name: None,
         };
         let owner = Owner::of(profile);
         let kb = profile.knowledge();
@@ -3245,6 +3246,7 @@ mod tests {
             id: "m2".to_owned(),
             at: NOW + 60,
             clarifies: Some(entry.id.clone()),
+            chat_name: None,
             ..asked("the one from this morning")
         };
         let model = FakeModel::new(vec![clarifies("Which morning do you mean?")]);
@@ -3383,6 +3385,7 @@ mod tests {
             at: NOW + 60,
             before: thread,
             clarifies: Some(entry.id.clone()),
+            chat_name: None,
             ..asked("the payments release")
         };
         let model = FakeModel::new(vec![
@@ -3409,6 +3412,7 @@ mod tests {
 
         let without = Question {
             clarifies: None,
+            chat_name: None,
             ..answered.clone()
         };
         let held = standin.judge(&alice(), &without, &posted, &profile.knowledge());
