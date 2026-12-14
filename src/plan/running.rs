@@ -1759,11 +1759,12 @@ pub(crate) async fn run_plan_reporting(
                         _ => None,
                     })
                     .collect();
-                // The issue it works on, as its tracker has it (people wrote it).
+                // The issues it works on and names, as their tracker has them (people wrote
+                // them).
                 let mut issue = ctx
                     .issue_texts
                     .get(&step.id)
-                    .map(|text| issue_section(step, text))
+                    .map(|texts| issue_section(step, texts))
                     .unwrap_or_default();
                 // A later step makes the Microsoft 365 changes it proposes: it says how.
                 if plan
@@ -2509,7 +2510,8 @@ pub(crate) async fn run_plan_reporting(
                     task.subject = ctx
                         .issue_texts
                         .get(&step.id)
-                        .and_then(|text| crate::tracker::issue_title(text))
+                        .and_then(|texts| texts.iter().find(|t| t.works_on))
+                        .and_then(|t| crate::tracker::issue_title(&t.text))
                         .map(crate::llm::title_of);
                     task.issues = if step.pr {
                         pr_task_issues(plan, original, &states, &peer.name, &ctx.issues)
@@ -3890,6 +3892,18 @@ pub(crate) async fn run_plan_reporting(
                     on_update(&pr, &failed, None);
                     states.insert(pr, failed);
                 }
+                // A pull request step keeps the pull request it followed (#2468): the one its
+                // peer last said, else the open one it took over.
+                let state = if original.pr {
+                    let taken = routes
+                        .get(&id)
+                        .and_then(|route| route.pull.as_ref())
+                        .or_else(|| ctx.resume.pulls.get(&id))
+                        .map(|taken| &taken.request.pull);
+                    state.with_pull(open_pulls.get(&id).or(taken))
+                } else {
+                    state
+                };
                 on_update(&id, &state, None);
                 states.insert(id, state);
                 // A step ended: squads go by what its checks did, and by runs saved since.
@@ -4543,6 +4557,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             }
         };
         let mut states = BTreeMap::from([

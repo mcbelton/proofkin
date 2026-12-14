@@ -423,20 +423,13 @@ impl Run {
                 }
             }
         }
+        let texts = texts::step_texts(&tracker, plan, &steps, &mut problems).await;
         let mut run = Run {
             issue: StepIssue::from(&run_issue),
             previous: run_issue.status.clone(),
             own_issue: made_by_a_run(&run_issue),
             continues,
-            texts: plan
-                .steps
-                .iter()
-                .filter(|s| s.issue.is_some())
-                .filter_map(|s| {
-                    let issue = steps.get(&s.id)?;
-                    Some((s.id.clone(), issue_text(&issue.repo, issue)))
-                })
-                .collect(),
+            texts,
             steps: steps
                 .iter()
                 .map(|(id, i)| (id.clone(), StepIssue::from(i)))
@@ -616,11 +609,7 @@ impl Run {
                 "Filed an issue for each gap of the readiness report, ready to plan:\n\n{}",
                 filed.join("\n")
             );
-            let comment = op(
-                "addComment",
-                "AddCommentInput",
-                json!({ "subjectId": subject, "body": body }),
-            );
+            let comment = tracking_comment(&subject, &body);
             self.apply_ops("ReadinessGaps", vec![comment], "listing the readiness gaps")
                 .await;
         }
@@ -652,13 +641,7 @@ impl Run {
             return;
         };
         let mut ops = Vec::new();
-        let comment = |body: String| {
-            op(
-                "addComment",
-                "AddCommentInput",
-                json!({ "subjectId": issue.id, "body": body }),
-            )
-        };
+        let comment = |body: String| tracking_comment(&issue.id, &body);
         let close = |reason: &str| {
             op(
                 "closeIssue",
@@ -828,11 +811,7 @@ impl Run {
                  or no `track:`), and this one {why}, so it may hold other work."
             );
         }
-        let mut ops = vec![op(
-            "addComment",
-            "AddCommentInput",
-            json!({ "subjectId": self.issue.id, "body": comment }),
-        )];
+        let mut ops = vec![tracking_comment(&self.issue.id, &comment)];
         let now = match self.tracker.issues(&[self.issue.number]).await {
             Ok(mut now) => now.remove(&self.issue.number),
             Err(e) => {
@@ -978,10 +957,9 @@ impl Run {
                 }
                 with = pulls.iter().collect();
             }
-            ops.push(op(
-                "addComment",
-                "AddCommentInput",
-                json!({ "subjectId": issue.id, "body": merged_comment(&name, step, &with) }),
+            ops.push(tracking_comment(
+                &issue.id,
+                &merged_comment(&name, step, &with),
             ));
             closing.push((step, &issue.id, ops.len()));
             ops.push(op(
@@ -1477,11 +1455,7 @@ fn take_over(sub: &str, step: &str, issue: &NewIssue, run: &str, agent: &str) ->
             "UpdateIssueInput",
             json!({ "id": sub, "title": issue.title, "body": issue.body }),
         ),
-        op(
-            "addComment",
-            "AddCommentInput",
-            json!({ "subjectId": sub, "body": said }),
-        ),
+        tracking_comment(sub, &said),
     ]
 }
 
@@ -1548,7 +1522,7 @@ mod tests {
     use super::*;
     use crate::tracker::testing::{
         CROSS_REPO_PLAN, Fake, FakeIssue, PLAN, config, cross_repository_fake, done, evidence,
-        problems, running,
+        problems, running, said_by_tracking,
     };
     use crate::tracker::tracking::start_with;
     use std::sync::Mutex;
@@ -1568,7 +1542,11 @@ mod tests {
                     .url
                     .contains("acme/docs/issues/10")
             );
-            assert!(tracking.texts["docs"].starts_with("acme/docs#10 Document the API"));
+            assert!(
+                tracking.texts["docs"][0]
+                    .text
+                    .starts_with("acme/docs#10 Document the API")
+            );
             assert_eq!(tracking.refs.get("docs"), ["acme/docs#10"]);
             assert_eq!(
                 closing_lines(&tracking.refs.get("docs"), "acme/app"),
@@ -1887,7 +1865,7 @@ mod tests {
         let took = "🔁 Run `r2` of **boss** took this issue over for its step `review`: \
                     the title and text above are that step's now (the earlier run's are in \
                     the issue's history).";
-        assert_eq!(comments[0]["body"], took);
+        assert_eq!(comments[0]["body"], said_by_tracking(took));
         // The issue the docs step names, and the run's, are people's: they stay as they are.
         assert_eq!(fake.calls("updateIssue").len(), 1);
         assert_eq!(issue(12).title, "Document the API");
@@ -1948,7 +1926,7 @@ mod tests {
         assert_eq!(tracking.refs.get("docs"), ["acme/app#12"]);
         // The step that names #12 gets its title and body, its secrets redacted and
         // Proofkin's own marker left out; the others get no issue text.
-        let text = &tracking.texts["docs"];
+        let text = &tracking.texts["docs"][0].text;
         assert!(
             text.starts_with("acme/app#12 Document the API\n\nEvery endpoint, with an example."),
             "{text}"
@@ -2078,7 +2056,10 @@ mod tests {
         let stays = "This issue stays open: a run closes only an issue it made (`track: \
                      <title>`, or no `track:`), and this one was named with `track: #10`, so \
                      it may hold other work.";
-        assert!(end.contains("ended") && end.ends_with(stays), "{end}");
+        assert!(
+            end.contains("ended") && end.ends_with(&said_by_tracking(stays)),
+            "{end}"
+        );
 
         // An earlier version left #10 waiting, next to a run's own #11 and #99, which can't
         // be read now; a run added #13 to the file meanwhile.
@@ -2165,7 +2146,7 @@ mod tests {
         let stays = "This issue stays open: a run closes only an issue it made (`track: \
                      <title>`, or no `track:`), and this one was named with `track: #10`, so \
                      it may hold other work.";
-        assert!(end.ends_with(stays), "{end}");
+        assert!(end.ends_with(&said_by_tracking(stays)), "{end}");
     }
 
     /// A named issue a run leaves open goes back to any status it had other than Done.

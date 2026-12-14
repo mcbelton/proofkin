@@ -297,6 +297,7 @@ mod tests {
                 patch: Some(patch.into()),
                 model: None,
                 note: None,
+                pull: None,
             },
         )]
         .into_iter()
@@ -357,6 +358,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             }
         };
         let approved = |by: &iroh::SecretKey, name: &str| {
@@ -371,6 +373,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             }
         };
         let states: BTreeMap<String, StepState> = [
@@ -482,6 +485,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             },
         );
         let run = crate::runs::RunRecord::new(

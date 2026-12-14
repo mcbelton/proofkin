@@ -487,9 +487,14 @@ impl PullSeen {
     /// without being merged, else open once known; CI as its agent last said, or passing for
     /// a head its agent found ready to merge.
     fn saw(&mut self, state: &StepState, pull: bool) {
-        let closed = matches!(state, StepState::Done { .. } | StepState::Failed { .. })
-            && crate::runs::step_outcome(state, true)
-                .is_some_and(|outcome| outcome.contains("closed without being merged"));
+        let closed = match state.finished_pull() {
+            Some(finished) => !finished.merged,
+            None => {
+                matches!(state, StepState::Done { .. } | StepState::Failed { .. })
+                    && crate::runs::step_outcome(state, true)
+                        .is_some_and(|outcome| outcome.contains("closed without being merged"))
+            }
+        };
         self.state = match state {
             _ if closed => PullState::Closed,
             StepState::Done { .. } => PullState::Merged,
@@ -520,6 +525,13 @@ pub(super) fn show_state(
     at: u128,
     peer: impl FnOnce(&str) -> Option<PeerInfo>,
 ) {
+    // The pull request a done pull request step ended with: a reused step's task has it only
+    // from this (#2468).
+    if t.pull_request
+        && let Some(pull) = state.finished_pull()
+    {
+        t.pull = Some(pull.link());
+    }
     if t.card.saw(state, t.pull.is_some(), at)
         && let Some(info) = t.card.peer.as_deref().and_then(peer)
     {
@@ -914,6 +926,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
         }
     }
 
@@ -1346,6 +1359,102 @@ mod tests {
             card["failure"],
             "pull request #12 closed without being merged"
         );
+    }
+
+    /// Issue #2468: a pull request step that ends with its pull request merged keeps it in its
+    /// finished state and its saved run record. The run that resumes it reuses the step as it
+    /// ended, opening or following no pull request for it, and the reused step's task links
+    /// that pull request, its card saying it merged (tests/plan_graph.test.cjs draws this
+    /// task). A record saved before the pull request was kept still reads, and its task links
+    /// none.
+    #[test]
+    fn a_reused_pull_request_steps_task_links_the_pull_request_it_merged() {
+        let runs = tempfile::tempdir().unwrap();
+        let text = "mcp @w:app Add the tools\nship-mcp after mcp pr @w:app Ship them\n\
+                    ok after ship-mcp approve @me Sign it";
+        let url = "https://github.com/mcbelton/proofkin/pull/2401";
+        let followed = PullRef {
+            number: 2401,
+            url: url.into(),
+        };
+        let output = format!(
+            "Pull request #2401 was merged: {url}\n\nIt has the work of branch `p2p/boss/1-1`."
+        );
+        let kept = crate::plan::FinishedPull {
+            number: 2401,
+            url: url.into(),
+            merged: true,
+        };
+        // As the run ends the step: with the pull request its peer said it followed.
+        let finished = done(&output).with_pull(Some(&followed));
+        assert_eq!(finished.finished_pull(), Some(&kept));
+        let other = PullRef {
+            number: 7,
+            url: "https://github.com/mcbelton/proofkin/pull/7".into(),
+        };
+        assert_eq!(done(&output).with_pull(Some(&other)).finished_pull(), None);
+
+        let plan = Plan::parse(text).unwrap();
+        let states = BTreeMap::from([
+            ("mcp".to_owned(), done("did it")),
+            ("ship-mcp".to_owned(), finished),
+            (
+                "ok".to_owned(),
+                StepState::failed(None, "the agent stopped".into()),
+            ),
+        ]);
+        let mut run = crate::runs::RunRecord::new("boss", "boss-id", text, &plan, &states, 0);
+        run.id = "run-1".into();
+        run.save(runs.path()).unwrap();
+        let json = std::fs::read_to_string(runs.path().join("run-1").join("run.json")).unwrap();
+        let saved: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            saved["steps"][1]["state"]["pull"],
+            json!({ "number": 2401, "url": url, "merged": true })
+        );
+        let loaded = crate::runs::RunRecord::load(runs.path(), "run-1").unwrap();
+        assert_eq!(loaded.steps[1].state.finished_pull(), Some(&kept));
+        assert!(
+            loaded
+                .render_markdown()
+                .contains(&format!("- Pull request: #2401 merged: {url}\n"))
+        );
+
+        let resumed = crate::resume::prepare(
+            runs.path(),
+            "run-1",
+            "boss-id",
+            &crate::resume::Ask::default(),
+        )
+        .unwrap();
+        assert_eq!(resumed.reused, ["mcp", "ship-mcp"]);
+        assert_eq!(resumed.runs, ["ok"]);
+        assert_eq!(resumed.finished["ship-mcp"].finished_pull(), Some(&kept));
+        // Nothing opens, follows or ships a pull request for it again.
+        assert!(resumed.pulls.is_empty() && resumed.kept_branches.is_empty());
+        let running = crate::resume::running_plan(&resumed.plan, &resumed.reused);
+        assert!(running.steps.iter().all(|step| !step.pr), "{running:?}");
+
+        // Its task in the plan that resumes it, as /api/tasks gives it.
+        let none = |_: &str| None::<PeerInfo>;
+        let mut task = step_view(1975, 1973, &resumed.plan.steps[1], None);
+        show_state(&mut task, &resumed.finished["ship-mcp"], 1_000, none);
+        let shown = serde_json::to_value(&task).unwrap();
+        assert_eq!(shown["pull_request"], true);
+        assert_eq!(shown["pull"], json!({ "number": 2401, "url": url }));
+        assert_eq!(shown["card"]["pull"], json!({ "state": "merged" }));
+
+        // A record saved before: its step reads, merged as its result says, linking nothing.
+        let older: StepState = serde_json::from_value(json!({
+            "status": "done", "peer": "w", "output": output, "verified": false,
+        }))
+        .unwrap();
+        assert_eq!(older.finished_pull(), None);
+        let mut task = step_view(1975, 1973, &resumed.plan.steps[1], None);
+        show_state(&mut task, &older, 1_000, none);
+        let shown = serde_json::to_value(&task).unwrap();
+        assert_eq!(shown.get("pull"), None);
+        assert_eq!(shown["card"]["pull"], json!({ "state": "merged" }));
     }
 
     /// A plan's wait lines say how each stands: waiting (with whether its issue is open and

@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-REUSED-PULL-REQUEST-2468",
+      "area": "evidence",
+      "claim": "A pull request step that ends with its pull request keeps that pull request (number, link and whether it merged or closed) in its finished state, its saved run record and its report. A run that resumes it reuses the step as it ended, opening or following no pull request for it, and the reused step's card and its part's header link to that pull request, saying how it ended, never that it isn't open yet. A record saved before still reads: its step links no pull request and says how it ended, its number not kept (issue #2468).",
+      "tests": [
+        "lib::ui::plan_view::a_reused_pull_request_steps_task_links_the_pull_request_it_merged",
+        "ui::a_reused_pull_request_steps_card_and_part_header_link_the_pull_request_it_merged",
+        "pull_updates::the_boss_merges_a_green_pull_request_when_no_peer_can_take_over",
+        "pull_updates::resume_moves_an_open_pull_request_to_an_eligible_peer_that_maintains_it"
+      ]
+    }
+  ]
+}

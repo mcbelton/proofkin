@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
@@ -68,6 +69,7 @@ pub struct Worktree {
     hooks: PathBuf,
     slot: Slot,
     keep_caches: bool,
+    cache_warnings: Vec<String>,
     /// What to commit what is left with if the worktree goes before its work was committed
     /// (see [`Worktree::keep_unfinished`]).
     unfinished: Option<String>,
@@ -307,6 +309,31 @@ fn tracks_cache(listing: &str, name: &str) -> bool {
     })
 }
 
+async fn retry_cache_rename(
+    mut rename: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for _ in 0..3 {
+        if rename().is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    rename()
+}
+
+fn trash_build_tree(slot: &Path, name: &str) -> std::io::Result<()> {
+    let number = slot.file_name().expect("a numbered cache slot");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let trash = slot.with_file_name(TRASH_DIR);
+    fs::create_dir_all(&trash)?;
+    fs::rename(
+        slot.join(name),
+        trash.join(format!("{}-{name}-{stamp}", number.to_string_lossy())),
+    )
+}
+
 /// Kept outside the checkout so the slot stays reserved until cleanup finishes, even
 /// across agents sharing the same paths or a change to the folder's repository.
 struct Slot {
@@ -435,23 +462,17 @@ fn clear_marked(cache: &Path, number: &str) {
             return;
         }
     };
-    let trash = cache.join(TRASH_DIR);
+    let slot = cache.join(number);
     for name in names
         .lines()
         .map(str::trim)
         .filter(|name| is_build_tree(name))
     {
-        let tree = cache.join(number).join(name);
+        let tree = slot.join(name);
         if !tree.is_dir() {
             continue;
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let aside = trash.join(format!("{number}-{name}-{stamp}"));
-        if fs::create_dir_all(&trash)
-            .and_then(|()| fs::rename(&tree, &aside))
-            .is_err()
+        if trash_build_tree(&slot, name).is_err()
             && let Err(error) = fs::remove_dir_all(&tree)
         {
             eprintln!("could not clear build tree {}: {error}", tree.display());
@@ -924,7 +945,7 @@ impl Worktree {
         )
         .await?;
         drop(guard);
-        let wt = Self {
+        let mut wt = Self {
             repo: repo.to_owned(),
             git_lock,
             path,
@@ -933,6 +954,7 @@ impl Worktree {
             hooks,
             slot,
             keep_caches: true,
+            cache_warnings: Vec::new(),
             unfinished: None,
             handover: None,
             identity: None,
@@ -940,7 +962,7 @@ impl Worktree {
             folded: AtomicUsize::new(0),
             step_changes: None,
         };
-        wt.restore_caches().await?;
+        wt.restore_caches().await;
         Ok(wt)
     }
 
@@ -970,8 +992,8 @@ impl Worktree {
         branch: &str,
         head: &str,
     ) -> Result<Self> {
-        let wt = Self::detached(repo, root, branch, head, true).await?;
-        wt.restore_caches().await?;
+        let mut wt = Self::detached(repo, root, branch, head, true).await?;
+        wt.restore_caches().await;
         Ok(wt)
     }
 
@@ -1057,6 +1079,7 @@ impl Worktree {
             hooks,
             slot,
             keep_caches,
+            cache_warnings: Vec::new(),
             unfinished: None,
             handover: None,
             identity: None,
@@ -1093,29 +1116,64 @@ impl Worktree {
         }
     }
 
-    async fn restore_caches(&self) -> Result<()> {
-        let caches = root_caches_in(&self.slot.cache)?;
+    pub(crate) fn cache_warnings(&self) -> &[String] {
+        &self.cache_warnings
+    }
+
+    fn cache_restore_failed(&mut self, cache: &str, error: impl std::fmt::Display) {
+        let warning =
+            format!("couldn't restore the build cache {cache} ({error:#}): building from scratch");
+        eprintln!("{warning}");
+        self.cache_warnings.push(warning);
+    }
+
+    async fn restore_caches(&mut self) {
+        let caches = match root_caches_in(&self.slot.cache) {
+            Ok(caches) => caches,
+            Err(error) => {
+                self.cache_restore_failed("for this worktree", error);
+                return;
+            }
+        };
         if caches.is_empty() {
-            return Ok(());
+            return;
         }
         let base = git(
             &self.path,
             &self.hooks,
             &["ls-tree", "--name-only", "-z", &self.base],
         )
-        .await?;
+        .await;
+        let base = match base {
+            Ok(base) => base,
+            Err(error) => {
+                self.cache_restore_failed("for this worktree", error);
+                return;
+            }
+        };
         for name in caches {
             let saved = self.slot.cache.join(name);
             let dest = self.path.join(name);
-            if tracks_cache(&base, name) || entry_at(&dest)?.is_some() {
-                fs::remove_dir_all(&saved)
-                    .with_context(|| format!("discarding saved cache {}", saved.display()))?;
+            let occupied = if tracks_cache(&base, name) {
+                true
             } else {
-                fs::rename(&saved, &dest)
-                    .with_context(|| format!("restoring cache {}", dest.display()))?;
+                match entry_at(&dest) {
+                    Ok(entry) => entry.is_some(),
+                    Err(error) => {
+                        self.cache_restore_failed(name, error);
+                        continue;
+                    }
+                }
+            };
+            let moved = if occupied {
+                trash_build_tree(&self.slot.cache, name)
+            } else {
+                retry_cache_rename(|| fs::rename(&saved, &dest)).await
+            };
+            if let Err(error) = moved {
+                self.cache_restore_failed(name, error);
             }
         }
-        Ok(())
     }
 
     fn save_caches(&self) -> Result<()> {
@@ -1149,9 +1207,20 @@ impl Worktree {
         }
         for name in caches {
             let source = self.path.join(name);
-            if let Err(error) = fs::rename(&source, self.slot.cache.join(name)) {
+            let saved = self.slot.cache.join(name);
+            let save = || -> Result<()> {
+                // A cold build may have finished after the old cache's lock cleared.
+                if entry_at(&saved)?.is_some_and(|entry| entry.is_dir()) {
+                    trash_build_tree(&self.slot.cache, name).with_context(|| {
+                        format!("moving the old cache {} aside", saved.display())
+                    })?;
+                }
+                fs::rename(&source, &saved)?;
+                Ok(())
+            };
+            if let Err(error) = save() {
                 eprintln!(
-                    "could not save worktree cache {}: {error}",
+                    "could not save worktree cache {}: {error:#}",
                     source.display()
                 );
             }
@@ -2844,6 +2913,47 @@ pub(crate) mod tests {
         let path = dir.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_rename_that_recovers_stops_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "saved/warm", "warm");
+        let saved = dir.path().join("saved");
+        let dest = dir.path().join("target");
+        let start = tokio::time::Instant::now();
+        let mut tries = Vec::new();
+        retry_cache_rename(|| {
+            tries.push(start.elapsed());
+            if tries.len() == 1 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(&saved, &dest)
+        })
+        .await
+        .unwrap();
+        assert_eq!(tries, [Duration::ZERO, Duration::from_millis(500)]);
+        assert_eq!(start.elapsed(), tries[1], "no wait after success");
+        assert_eq!(fs::read_to_string(dest.join("warm")).unwrap(), "warm");
+        assert!(!saved.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_rename_that_keeps_failing_returns_the_last_error_after_four_attempts() {
+        let start = tokio::time::Instant::now();
+        let mut tries = Vec::new();
+        let error = retry_cache_rename(|| {
+            tries.push(start.elapsed().as_millis());
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("denied on attempt {}", tries.len()),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(tries, [0, 500, 1000, 1500]);
+        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+        assert_eq!(error.to_string(), "denied on attempt 4");
     }
 
     #[tokio::test]

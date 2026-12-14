@@ -705,6 +705,7 @@ fn signed_work(
             patch: _,
             model: _,
             note: _,
+            pull: _,
         } = states.get(&id)?
         else {
             return None;
@@ -2170,6 +2171,7 @@ mod tests {
                     patch: None,
                     model: None,
                     note: None,
+                    pull: None,
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
@@ -2372,6 +2374,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
         };
         let stopped = StepState::failed(Some("w".into()), "w stopped".into());
         let skipped = StepState::Skipped {
@@ -2573,6 +2576,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
         };
         let failed = StepState::failed(Some("w".into()), "broke".into());
         let skipped = StepState::Skipped {
@@ -2665,6 +2669,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             };
             // Older runs marked the model step done even though the boss had no work to send.
             let failed = StepState::failed(None, "step impl left no work to use".into());
@@ -2745,6 +2750,7 @@ review after impl @w:app apply=impl check it";
                 patch: Some(format!("the work of {id}")),
                 model: None,
                 note: None,
+                pull: None,
             };
             (id.to_owned(), state)
         };
@@ -2766,6 +2772,7 @@ review after impl @w:app apply=impl check it";
             patch: None,
             model: None,
             note: None,
+            pull: None,
         };
         let missing = StepState::failed(None, "step docs left no patch to apply".into());
         let states = BTreeMap::from([
@@ -2790,6 +2797,7 @@ review after impl @w:app apply=impl check it";
             patch: None,
             model: None,
             note: None,
+            pull: None,
         };
         let failed = StepState::failed(Some("w3".into()), "broke".into());
         saved(
@@ -2940,6 +2948,7 @@ review after impl @w:app apply=impl check it";
                 patch: patch.map(Into::into),
                 model: None,
                 note: None,
+                pull: None,
             }
         };
         let failed = StepState::failed(None, "worker holds the branch from step review".into());

@@ -570,9 +570,14 @@ const planGraph = (() => {
       : state === "merged" ? "merged" : state === "closed" ? "closed without merging" : null;
   }
 
-  /// That pull request step `n` has no pull request: not open yet, or none opened by a step
-  /// that ended.
-  const notOpen = (n) => (["failed", "skipped", "cancelled"].includes(n.status) ? "No pull request opened" : "Pull request not open yet");
+  /// That pull request step `n` has no pull request to link to: not open yet, none opened by a
+  /// step that ended without one, or, for a done step whose record didn't keep its number (a
+  /// run saved before #2468), how it ended, if its card says.
+  function notOpen(n) {
+    if (["failed", "skipped", "cancelled"].includes(n.status)) return "No pull request opened";
+    if (n.status !== "done") return "Pull request not open yet";
+    return `Pull request ${pullWords(n) ?? "ended"}, its number not kept`;
+  }
 
   /// How pull request step `n`'s pull request stands, in words: its number, and whether it is
   /// open (and how its CI stands), merged or closed; or that it isn't open (yet).

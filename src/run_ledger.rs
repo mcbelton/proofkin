@@ -2112,6 +2112,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
         }
     }
 
@@ -2921,6 +2922,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
         };
         ledger.state("build", &built);
         // A pull request step's round, as its member posted it on the pull request.

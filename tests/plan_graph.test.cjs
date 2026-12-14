@@ -1032,6 +1032,53 @@ function pullsCases() {
   box.remove();
 }
 
+/// Issue #2468: plan 1973 resumes plan 1824, reusing its pull request step ship-mcp, whose pull
+/// request #2401 merged there. Its task is as the boss serializes a reused step (see
+/// ui::plan_view's a_reused_pull_request_steps_task_links_the_pull_request_it_merged): done,
+/// with that pull request and its card saying it merged. Its card and its part's header link to
+/// it; neither says it isn't open. A reused step whose record kept no pull request (one saved
+/// before) links nowhere, and says how it ended instead.
+function resumedCases() {
+  const url = "https://github.com/mcbelton/proofkin/pull/2401";
+  const resumed = (kept) => [
+    task(1974, "mcp", "done", { plan: 1973, resumes: "20261213-015719-586ec", target: "w", card: { kind: "model", peer: "w" } }),
+    task(1975, "ship-mcp", "done", {
+      plan: 1973, after: ["mcp"], target: "w", pull_request: true, resumes: "20261213-015719-586ec",
+      ...(kept ? { pull: { number: 2401, url } } : {}),
+      card: { kind: "pr", peer: "w", pull: { state: "merged" } },
+    }),
+    task(1976, "docs", "running", { plan: 1973, after: ["ship-mcp"], target: "w", progress: { phase: "running", text: "writing" } }),
+    task(1977, "ship-docs", "waiting", { plan: 1973, after: ["docs"], target: "w", pull_request: true, card: { kind: "pr", pull: { state: "not_open" } } }),
+  ];
+  const texts = (box) => box.querySelectorAll("text").map((t) => t.textContent);
+
+  const kept = liveBox(resumed(true));
+  assert.deepEqual(kept.links("ship-mcp").map((a) => [a.getAttribute("href"), a.textContent]), [[url, "PR #2401 · merged"]]);
+  assert.equal(kept.said("ship-mcp", "pull-state"), "");
+  const header = kept.box.querySelectorAll(".pg-part .pg-link")
+    .filter((a) => a.getAttribute("aria-label").endsWith("part 1's pull request (opens a new tab)"));
+  assert.deepEqual(header.map((a) => [a.getAttribute("href"), a.textContent]), [[url, "Pull request #2401 · merged"]]);
+  assert.equal(toggleIn(kept.box, "ship-mcp").getAttribute("aria-label"), "Part 1 of 2 · do ship-mcp, 2/2 done, Pull request #2401 · merged");
+  assert.ok(kept.card("ship-mcp").getAttribute("aria-label").includes(", pull request #2401, merged, after mcp. "), kept.card("ship-mcp").getAttribute("aria-label"));
+  // Only the step still to open its pull request says so.
+  assert.deepEqual(texts(kept.box).filter((t) => t.includes("not open yet")), ["Pull request not open yet", "Pull request not open yet"]);
+  assert.equal(kept.said("ship-docs", "pull-state"), "Pull request not open yet");
+  namedAsShown(kept.box, "resumed");
+  fits(kept.box, kept.laid, "resumed");
+  kept.box.remove();
+
+  const older = liveBox(resumed(false));
+  assert.deepEqual(older.links("ship-mcp"), []);
+  assert.equal(older.said("ship-mcp", "pull-state"), "Pull request merged, its number not kept");
+  assert.equal(older.box.querySelectorAll(".pg-part .pg-link").length, 0, "no header links to a pull request");
+  assert.equal(toggleIn(older.box, "ship-mcp").getAttribute("aria-label"), "Part 1 of 2 · do ship-mcp, 2/2 done, Pull request merged, its number not kept");
+  assert.ok(!texts(older.box).some((t) => t.includes("2401")), "no pull request is made up");
+  assert.equal(texts(older.box).filter((t) => t.includes("not open yet")).length, 2, "only ship-docs says it isn't open, on its card and header");
+  namedAsShown(older.box, "resumed without its pull request");
+  fits(older.box, older.laid, "resumed without its pull request");
+  older.box.remove();
+}
+
 async function detailsCases() {
   const first = "Lay out the plan view's parts, layers and arrows so that every step reads at full size with nothing cut off, however many steps the plan has.";
   const long = `${first} Then check it at 760 px.\n\n- parts\n- arrows`;
@@ -1222,7 +1269,7 @@ async function fitCases() {
 const sections = {
   text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases,
   wrap: wrapCases, implied: impliedCases, whole: wholeCases, status: statusCases, waits: waitsCases,
-  pulls: pullsCases, details: detailsCases, fit: fitCases,
+  pulls: pullsCases, resumed: resumedCases, details: detailsCases, fit: fitCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);

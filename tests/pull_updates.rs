@@ -1395,6 +1395,7 @@ impl StoppedPull<'_> {
                 patch,
                 model: None,
                 note: None,
+                pull: None,
             },
         );
         let mut approval = Evidence::new(
@@ -1416,6 +1417,7 @@ impl StoppedPull<'_> {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             },
         );
         (text, plan, ctx)
@@ -2905,11 +2907,18 @@ impl StoppedPull<'_> {
                     model: _,
                     evidence: _,
                     note,
+                    pull,
                 } = ship
                 else {
                     panic!("expected a merge; got {ship:?}");
                 };
                 assert!(*verified);
+                // Its record keeps the pull request it merged (#2468).
+                assert_eq!(
+                    pull.as_deref().map(|pull| (pull.number, pull.merged)),
+                    Some((7, true)),
+                    "{ship:?}"
+                );
                 let dir = self.profile.runs_dir().join(&run.id);
                 let checks = run.verify(Some(&dir));
                 assert!(
@@ -4544,6 +4553,7 @@ async fn run_case(gh: &Path, case: Case) {
                     patch,
                     model: None,
                     note: None,
+                    pull: None,
                 },
             ),
             (

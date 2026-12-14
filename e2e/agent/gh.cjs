@@ -258,6 +258,14 @@ function graphql({ query = "", variables = {} }) {
       }
       case "Continuation":
         return { data: { repository: { issue: { comments: { pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: [] } } } } };
+      case "IssueComments": {
+        // The comments a step's task gets of the issues it works on and names: none here.
+        const repository = {};
+        for (const [alias, n] of asked(query, "issue")) {
+          repository[alias] = byNumber(n) ? { comments: { totalCount: 0, nodes: [] } } : null;
+        }
+        return { data: { repository } };
+      }
       case "MergeCommit":
         return { data: { repository: { pullRequest: { mergeCommit: null } } } };
       case "Docs": {

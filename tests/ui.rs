@@ -4065,6 +4065,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
             patch: None,
             model: None,
             note: None,
+            pull: None,
         },
     )]
     .into_iter()
@@ -16670,6 +16671,15 @@ fn a_pull_request_steps_graph_card_says_how_its_pull_request_stands() {
     plan_graph_cases("pulls");
 }
 
+/// Issue #2468: a resumed plan's reused pull request step, whose pull request merged in the
+/// run it resumes, links to that pull request on its card and its part's header, saying it
+/// merged, and neither says it isn't open yet. One whose record kept no pull request links
+/// nowhere and says how it ended.
+#[test]
+fn a_reused_pull_request_steps_card_and_part_header_link_the_pull_request_it_merged() {
+    plan_graph_cases("resumed");
+}
+
 /// Each plan graph card says what its step does (#1399): the first sentence of its task on two
 /// lines at most, the whole task under the card on focus and on hover (the pointer can move
 /// onto it, Escape hides it without closing the dialog) and as the card's description; its
@@ -20863,6 +20873,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         patch: None,
         model: None,
         note: None,
+        pull: None,
     };
     let states = std::collections::BTreeMap::from([("fix".to_owned(), state)]);
     let run = proofkin::runs::RunRecord::new("solo", "id", text, &plan, &states, 0);

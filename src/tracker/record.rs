@@ -510,7 +510,9 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::testing::{Fake, FakeIssue, config, done, evidence, problems, running};
+    use crate::tracker::testing::{
+        Fake, FakeIssue, config, done, evidence, problems, running, said_by_tracking,
+    };
     use crate::tracker::tracking::{start_planned, take_up_with};
 
     /// A tracked plan's record (#1030): one comment on its run's issue, headed by its plan ID
@@ -730,6 +732,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
         };
         tracking.update("pull", &merged);
         settle().await;
@@ -882,7 +885,7 @@ mod tests {
         assert!(
             said.starts_with(
                 "🔁 Plan 133 (run `r2`) of **boss** resumes plan 115 (run `r1`), which stopped"
-            ) && said.ends_with(&format!(" Its plan record: {second}")),
+            ) && said.ends_with(&said_by_tracking(&format!(" Its plan record: {second}"))),
             "{said}"
         );
         // Its step starts again on the same issue, which is told of the new plan.

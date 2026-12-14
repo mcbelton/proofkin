@@ -133,6 +133,7 @@ mod settings;
 mod settling;
 #[cfg(test)]
 mod testing;
+mod texts;
 mod tracking;
 
 pub use api::{Api, GhApi, GqlError, Reply};
@@ -234,6 +235,10 @@ const RECORD_EDIT_GAP: Duration = Duration::from_secs(30);
 const PLAN_RECORD_MARKER: &str = "<!-- proofkin:plan-record run=";
 /// The start of the marker that ends a step issue's comment saying its step started.
 const STEP_START_MARKER: &str = "<!-- proofkin:step-start ";
+/// The marker that ends each other comment a run's tracking posts (see [`tracking_comment`]):
+/// a step's issue text leaves such comments out, and keeps those people wrote (see
+/// [`texts`]), whichever account wrote them.
+const TRACKING_COMMENT: &str = "<!-- proofkin:tracking -->";
 const MERGE_COMMIT_QUERY: &str = "query MergeCommit($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeCommit { oid } } } }";
 
 /// Looking for a full issue's continuation and making one, one run at a time, so runs at
@@ -435,6 +440,37 @@ fn op(field: &'static str, input_type: &'static str, input: Value) -> Op {
         input,
         select: "clientMutationId",
     }
+}
+
+/// The comment `body` on issue `subject` (its id) that a run's tracking posts, marked as its
+/// own with [`TRACKING_COMMENT`] unless another marker of Proofkin's says so already.
+fn tracking_comment(subject: &str, body: &str) -> Op {
+    let body = if marked_comment(body) {
+        body.to_owned()
+    } else {
+        format!("{body}\n\n{TRACKING_COMMENT}")
+    };
+    op(
+        "addComment",
+        "AddCommentInput",
+        json!({ "subjectId": subject, "body": body }),
+    )
+}
+
+/// Whether comment `body` has a line that starts with one of the markers of the comments a
+/// run's tracking posts: [`TRACKING_COMMENT`], a plan record's, a step start's or a
+/// continuation's. Text quoted from elsewhere in such a comment is [`defused`], so it can't
+/// pass for one.
+fn marked_comment(body: &str) -> bool {
+    const MARKERS: [&str; 4] = [
+        TRACKING_COMMENT,
+        PLAN_RECORD_MARKER,
+        STEP_START_MARKER,
+        CONTINUED_IN,
+    ];
+    body.lines()
+        .map(str::trim_start)
+        .any(|line| MARKERS.iter().any(|marker| line.starts_with(marker)))
 }
 
 /// What GitHub answered to one mutation of a batch: its data (null if it failed) and the
@@ -876,8 +912,8 @@ struct Run {
     open_runs: Option<OpenRuns>,
     /// The step issues it works on, so a run at the same time doesn't share them.
     claim: Claim,
-    /// The text of the issue each step that names one (`issue=#N`) works on, by step.
-    texts: HashMap<String, String>,
+    /// The text of the plan's issues each step gets, by step (see [`texts::step_texts`]).
+    texts: HashMap<String, Vec<crate::plan::IssueText>>,
     /// The run's plan record on GitHub.
     record: Record,
     /// What it does once GitHub's limit for creating content allows it.

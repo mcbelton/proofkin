@@ -652,6 +652,13 @@ impl TeamRunner {
         // Work IQ and the retrospective stay local: the record goes to the requester.
         record.workiq.clear();
         record.lessons = None;
+        // So do the pull requests its steps ended with (#2468): a requester that doesn't know
+        // them would drop them and find the signed record changed.
+        for s in &mut record.steps {
+            if let StepState::Done { pull, .. } = &mut s.state {
+                *pull = None;
+            }
+        }
 
         let mut output = format!(
             "Team run {} by {}: {}\n",

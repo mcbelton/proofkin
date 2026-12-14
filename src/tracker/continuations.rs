@@ -182,7 +182,9 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::testing::{Fake, FakeIssue, TLS_TIMEOUT, config, done, problems};
+    use crate::tracker::testing::{
+        Fake, FakeIssue, TLS_TIMEOUT, config, done, problems, said_by_tracking,
+    };
     use crate::tracker::tracking::start_with;
 
     /// Issue `n`, "Small findings", and its sub-issues `subs`, closed: GitHub's maximum of
@@ -325,7 +327,9 @@ mod tests {
             .unwrap();
         let end = end["body"].as_str().unwrap();
         assert!(
-            end.ends_with("and this one continues #10, so it may hold other work."),
+            end.ends_with(&said_by_tracking(
+                "and this one continues #10, so it may hold other work."
+            )),
             "{end}"
         );
     }

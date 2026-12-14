@@ -1080,6 +1080,7 @@ mod tests {
             patch: Some(patch),
             model: None,
             note: None,
+            pull: None,
         }
     }
 
@@ -1099,6 +1100,7 @@ mod tests {
                         patch: None,
                         model: None,
                         note: None,
+                        pull: None,
                     },
                 )
             })
@@ -1451,6 +1453,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             },
         )]
         .into();

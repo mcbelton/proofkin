@@ -194,6 +194,7 @@ mod tests {
             patch: patch.map(Into::into),
             model: None,
             note: None,
+            pull: None,
         };
         (id.to_owned(), state)
     }

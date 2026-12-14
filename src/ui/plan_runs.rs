@@ -1914,6 +1914,7 @@ mod tests {
             patch: None,
             model: None,
             note: None,
+            pull: None,
         };
         let mut run = RunRecord::new(
             "boss",

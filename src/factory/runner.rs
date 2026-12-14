@@ -1833,6 +1833,7 @@ mod tests {
                 patch: None,
                 model: None,
                 note: None,
+                pull: None,
             }
         } else {
             StepState::Failed {

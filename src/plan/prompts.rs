@@ -29,18 +29,49 @@ pub fn step_prompt(step: &Step, deps: &[Earlier]) -> String {
     step_prompt_with(step, deps, "")
 }
 
-/// The issue a step works on, for its prompt (see [`step_prompt_with`]): its tracker's
-/// text of it, as external content (people wrote it).
-pub fn issue_section(step: &Step, text: &str) -> String {
-    let source = match &step.issue {
-        Some(NamedIssue::Local(n)) => format!("issue:{n}"),
-        Some(issue) => format!("issue:{issue}"),
-        None => "issue".to_owned(),
-    };
-    format!(
-        "The issue this task works on:\n{}\n",
-        crate::boundary::wrap(&source, text)
-    )
+/// The text of an issue of the plan a step's task gets, as its tracker has it (see
+/// [`super::RunContext::issue_texts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueText {
+    /// The issue, as `owner/repo#N`.
+    pub issue: String,
+    /// Whether the step works on it (`issue=`), rather than naming it in its own words.
+    pub works_on: bool,
+    /// Its title, body and the comments people wrote on it, redacted and cut.
+    pub text: String,
+}
+
+impl IssueText {
+    /// The text of `issue` (`owner/repo#N`), which the step works on (`issue=`).
+    pub fn works_on(issue: &str, text: &str) -> Self {
+        Self {
+            issue: issue.to_owned(),
+            works_on: true,
+            text: text.to_owned(),
+        }
+    }
+}
+
+/// The issues a step's task gets, for its prompt (see [`step_prompt_with`]): its tracker's
+/// text of the issue it works on, then of the other issues of the plan its own words name,
+/// each as external content (people wrote them).
+pub fn issue_section(step: &Step, texts: &[IssueText]) -> String {
+    let mut section = String::new();
+    for issue in texts {
+        let (what, source) = match (&step.issue, issue.works_on) {
+            (Some(NamedIssue::Local(n)), true) => {
+                ("The issue this task works on", format!("issue:{n}"))
+            }
+            (Some(named), true) => ("The issue this task works on", format!("issue:{named}")),
+            (None, true) => ("The issue this task works on", "issue".to_owned()),
+            (_, false) => (
+                "An issue of the plan this task names",
+                format!("issue:{}", issue.issue),
+            ),
+        };
+        section += &format!("{what}:\n{}\n", crate::boundary::wrap(&source, &issue.text));
+    }
+    section
 }
 
 /// [`step_prompt`] with `work` in front of the task: the issue the step works on (see
@@ -130,7 +161,13 @@ mod tests {
     fn a_step_working_on_an_issue_gets_its_text_as_external_content() {
         let plan = Plan::parse("docs @x issue=#12 Document it").unwrap();
         let step = &plan.steps[0];
-        let issue = issue_section(step, "acme/app#12 Document the API\n\nEvery endpoint.");
+        let issue = issue_section(
+            step,
+            &[IssueText::works_on(
+                "acme/app#12",
+                "acme/app#12 Document the API\n\nEvery endpoint.",
+            )],
+        );
         let prompt = step_prompt_with(step, &[], &issue);
         assert!(prompt.starts_with(crate::boundary::DIRECTIVE), "{prompt}");
         assert!(

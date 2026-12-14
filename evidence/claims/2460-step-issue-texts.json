@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-STEP-ISSUE-TEXTS-2460",
+      "area": "evidence",
+      "claim": "A step's task gets the text of the plan's issue it works on (issue=#N) and of each issue of the plan its own words name (#N, owner/repo#N or the issue's address), once each and no others, with the comments people wrote on it: newest first, redacted and cut like the body, as external content. A run's own tracking comments are marked and left out, as are older unmarked ones and apps' comments, while comments a person wrote from the same account are kept. The drafter is told never to have a step run gh or another network command, and the plan check warns, without refusing the plan, about a step that tells its task to run one (issue #2460).",
+      "tests": [
+        "lib::tracker::texts::a_comment_added_to_the_issue_reaches_the_linked_and_the_naming_steps",
+        "lib::tracker::texts::people_s_comments_come_newest_first_redacted_and_cut",
+        "lib::tracker::texts::a_step_names_an_issue_by_its_reference_or_address_only",
+        "lib::plan::checking::the_check_warns_about_a_step_that_tells_its_task_to_run_gh",
+        "lib::plan_draft::the_drafter_writes_what_a_step_changes_apart_from_what_it_reads",
+        "lib::plan_draft::the_prompt_for_an_issue_explains_which_form_closes_it"
+      ]
+    }
+  ]
+}

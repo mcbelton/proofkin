@@ -1398,6 +1398,7 @@ impl Inner {
             self.update_folder(id, task_id, share, task.refresh_before_start)
                 .await
         };
+        let mut updates = Vec::new();
         let mut worktree = if use_worktree {
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1411,6 +1412,11 @@ impl Inner {
             )
             .await
             .context("creating the task's worktree")?;
+            for warning in wt.cache_warnings() {
+                let warning = crate::redact::redact(warning).0;
+                self.send_progress(id, task_id, Progress::new(Phase::Running, &warning));
+                updates.push(warning);
+            }
             // Its commits are by the folder's owner, signed when their git signs (#1208).
             wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
                 .await;
@@ -1791,11 +1797,13 @@ Your task:
         let (mut model, mut effort, mut usage) = (None, None, None::<Usage>);
         let mut window_used = None;
         // A fan-in's result says how the work it joins came together (#2309).
-        let mut updates: Vec<String> = fan_in
-            .filter(|_| worktree.is_some())
-            .map(|fan_in| crate::evidence::fan_in_note(&fan_in.first, &merged_steps, &joined))
-            .into_iter()
-            .collect();
+        if let Some(fan_in) = fan_in.filter(|_| worktree.is_some()) {
+            updates.push(crate::evidence::fan_in_note(
+                &fan_in.first,
+                &merged_steps,
+                &joined,
+            ));
+        }
         let mut resolving_update = false;
         let mut fallback_progress = None;
         // What each attempt's model runs spent their time on, for the run ledger (#2470).

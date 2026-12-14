@@ -7,6 +7,7 @@ use iroh::EndpointId;
 use serde::Serialize;
 
 use super::finished_runs::base_patch;
+use super::network::network_instruction;
 use super::parsing::{TODO_CLAIM, TODO_TASK, is_option, with_agent, without_code_spans};
 use super::pull_requests::{PullRequestRoutes, reviewer_problems};
 use super::{ANY_SQUAD, ClaimDef, Plan, Recipients, SquadStore, Step, Target, ancestors};
@@ -808,6 +809,18 @@ pub fn preflight(
                 false,
                 format!(
                     "{word} is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example"
+                ),
+            );
+        }
+        // A task's sandbox has no network, so it can't read an issue with `gh` (#2460).
+        if step.runs_model()
+            && let Some(command) = network_instruction(step.own_text())
+        {
+            report(
+                Some(step),
+                false,
+                format!(
+                    "it tells its task to run `{command}`, which needs the network: a task's sandbox can't run it. Say in the step what it needs instead; its task gets the text and comments of the plan's issues it works on (issue=#N) or names (#N)"
                 ),
             );
         }
@@ -1883,6 +1896,62 @@ mod tests {
                 "verify=test is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example"
             ]
         );
+    }
+
+    /// #2460: a step that tells its task to run `gh issue view` (or another command that needs
+    /// the network) gets a warning, as its sandbox can't run it, and the plan still runs; one
+    /// that names the command only to say to use the text its task is given instead doesn't.
+    #[test]
+    fn the_check_warns_about_a_step_that_tells_its_task_to_run_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |step: &str| -> Vec<(bool, String)> {
+            let plan = Plan::parse(step).unwrap();
+            preflight(&plan, &[], &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.contains("needs the network"))
+                .map(|p| (p.error, p.message))
+                .collect()
+        };
+        let warning = |command: &str| {
+            vec![(
+                false,
+                format!(
+                    "it tells its task to run `{command}`, which needs the network: a task's \
+                     sandbox can't run it. Say in the step what it needs instead; its task gets \
+                     the text and comments of the plan's issues it works on (issue=#N) or names \
+                     (#N)"
+                ),
+            )]
+        };
+        for (step, command) in [
+            (
+                "a @alice:app Read the issue first with `gh issue view 2435 --repo acme/app`. Then fix it.",
+                "gh issue view",
+            ),
+            (
+                "a @alice:app Fix #12. Run gh issue view 12 --comments to read what people asked.",
+                "gh issue view",
+            ),
+            (
+                "a @alice:app `git fetch origin` and rebase on main",
+                "git fetch",
+            ),
+        ] {
+            assert_eq!(warned(step), warning(command), "{step}");
+        }
+        for step in [
+            "a @alice:app Fix #12 from the issue text and comments supplied with this task; don't \
+             run `gh issue view`.",
+            "a @alice:app Use the issue text you are given instead of `gh issue view`.",
+            "a @alice:app Fix #12: its text replaces `gh issue view 12`.",
+            "a @alice:app Make the GH badge link to the repository",
+            "ok approve @me Run `gh issue view 12` and check the issue is fixed",
+        ] {
+            assert!(warned(step).is_empty(), "{step}: {:?}", warned(step));
+        }
     }
 
     #[test]
