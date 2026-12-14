@@ -15,9 +15,9 @@
     {
       "id": "STANDIN-CHAT-NAMED-2488",
       "area": "stand-in",
-      "claim": "Where a question was asked is named, never shown by its raw Teams chat or channel ID (issue #2488): a chat or channel the owner listed by the name they gave it, any other chat by its asker and how many others are in it, never by the chat's topic or other members' names, which are never kept. The watcher keeps the name in the log entry (chat_name); an entry logged without one is named from its kind and asker. The queue's send line, the answer's sent and refused messages, the web API's queue entries (chat_name) and the digest (an in: line, and chat_name in its JSON) use the name.",
+      "claim": "Where a question was asked is named, never shown by its raw Teams chat or channel ID (issue #2488): a chat or channel the owner listed by the name they gave it, any other group or meeting chat by its Teams topic when it has one, any other chat by its asker and how many others are in it, never by other members' names, which are never kept; the name is shown to the owner only, never given to the model. The watcher keeps the name in the log entry (chat_name); an entry logged without one is named from its kind and asker. The queue's send line, the answer's sent and refused messages, the web API's queue entries (chat_name) and the digest (an in: line, and chat_name in its JSON) use the name.",
       "tests": [
-        "lib::standin::chats::names::a_listed_chat_is_named_as_the_owner_listed_it_never_by_its_topic",
+        "lib::standin::chats::names::a_listed_chat_is_named_as_the_owner_listed_it_else_by_its_topic",
         "lib::standin::chats::names::an_unlisted_chat_is_named_by_its_asker_and_how_many_others_are_in_it",
         "lib::standin::chats::names::a_watched_channel_is_named_by_its_team_and_channel",
         "lib::standin::chats::watcher::the_watcher_finds_exactly_the_questions_to_the_owner_and_skips_what_they_read",

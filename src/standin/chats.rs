@@ -660,8 +660,8 @@ pub(crate) mod tests {
         FixedToken, Incoming, Outgoing, RequestIds, Sleeper, Transport, WorkIqErrorKind,
     };
 
-    /// Text no file or log may keep: the other messages, previews, chat names, the automatic
-    /// replies and the owner's profile.
+    /// Text no file or log may keep: the other messages, previews, members' names, the
+    /// automatic replies and the owner's profile.
     pub(in crate::standin) const PRIVATE: &str = "PRIVATE-TEXT";
     /// The questions' texts, which are handed on, and kept only in the stand-in's log.
     pub(super) const QUESTION: &str = "QUESTION-TEXT";
@@ -759,12 +759,12 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A chat of the chat list, with its last message's preview at `preview`, read by the
-    /// owner until `read`, and its members, all in Alice's tenant (see [`colleagues`]).
+    /// A chat of the chat list, untitled, with its last message's preview at `preview`, read
+    /// by the owner until `read`, and its members, all in Alice's tenant (see [`colleagues`]).
     pub(super) fn chat(id: &str, kind: &str, preview: &str, read: Option<&str>) -> Value {
         json!({
             "id": id,
-            "topic": format!("{PRIVATE} chat name"),
+            "topic": null,
             "chatType": kind,
             "viewpoint": { "isHidden": false, "lastMessageReadDateTime": read.map(iso) },
             "lastMessagePreview": {

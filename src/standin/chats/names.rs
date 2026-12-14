@@ -1,23 +1,28 @@
 //! Where a question was asked, as the owner reads it in the queue, the digest and the answer
 //! dialog: a chat or a channel by a name, never by its raw ID (see [`Asked::chat_name`]). Each
 //! name is a phrase that reads in a sentence, like "Posts your answer as you in your chat with
-//! Adele Vance". Like the rest of what the chat list says, a chat's topic and its other
-//! members' names are never kept: a chat is named by the name the owner listed it by (which
-//! `standin.json` keeps already), or by its asker, whose name the log keeps, and how many
-//! others are in it; a channel by the names `standin.json` keeps for it or its team.
+//! Adele Vance". A chat is named by the name the owner listed it by (which `standin.json`
+//! keeps already), else a group or meeting chat by its Teams topic, else by its asker, whose
+//! name the log keeps, and how many others are in it; a channel by the names `standin.json`
+//! keeps for it or its team. The name is for the owner only, never for the model, and its
+//! other members' names are never kept.
 
 use super::*;
 
-/// What the chat list says of a chat that names it: the Teams user IDs of its members, when
-/// the list gave all of them; only how many there are is kept.
+/// What the chat list says of a chat that names it: its topic, and the Teams user IDs of its
+/// members, when the list gave all of them; of those, only how many there are is kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Naming {
+    topic: Option<String>,
     members: Option<Vec<String>>,
 }
 
 impl Naming {
     /// What the chat `chat` of the chat list says that names it.
     pub(super) fn of(chat: &Value) -> Self {
+        let topic = str_of(chat, "topic")
+            .map(channels::clean)
+            .filter(|topic| !topic.is_empty());
         let members = audience::listed(chat).map(|members| {
             members
                 .iter()
@@ -26,7 +31,7 @@ impl Naming {
                 .map(str::to_owned)
                 .collect()
         });
-        Self { members }
+        Self { topic, members }
     }
 }
 
@@ -35,6 +40,7 @@ impl Naming {
 /// `listed`, if they did:
 /// - a 1:1 chat: "your chat with" the asker;
 /// - a group or meeting chat the owner listed: the group (or meeting) chat "listed";
+/// - else one with a topic: the group (or meeting) chat "topic";
 /// - else, by the asker and how many others besides the owner are in it: "your group chat
 ///   with A", "... with A and 1 other" or "... with A and 3 others", or, when the list didn't
 ///   give its members, "... with A and others".
@@ -56,8 +62,9 @@ pub(super) fn chat(
     if kind == ChatKind::OneOnOne {
         return asker.map(|asker| format!("your chat with {asker}"));
     }
-    if let Some(listed) = listed.map(channels::clean).filter(|name| !name.is_empty()) {
-        return Some(format!("the {what} \"{listed}\""));
+    let listed = listed.map(channels::clean).filter(|name| !name.is_empty());
+    if let Some(name) = listed.or_else(|| naming.topic.clone()) {
+        return Some(format!("the {what} \"{name}\""));
     }
     let asker = asker?;
     let Some(members) = &naming.members else {
@@ -138,8 +145,8 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_chat_is_named_as_the_owner_listed_it_never_by_its_topic() {
-        let naming = listed("PRIVATE-TEXT topic", &[OWNER, "m"]);
+    fn a_listed_chat_is_named_as_the_owner_listed_it_else_by_its_topic() {
+        let naming = listed(" Release\nplanning ", &[OWNER, "m"]);
         let asked = asked_by("m", "Megan");
         assert_eq!(
             chat(
@@ -156,8 +163,27 @@ mod tests {
             chat(ChatKind::Meeting, &naming, OWNER, &asked, Some("Standup")).as_deref(),
             Some("the meeting chat \"Standup\""),
         );
-        let unlisted = chat(ChatKind::Group, &naming, OWNER, &asked, None).unwrap();
+        let unlisted = chat(ChatKind::Group, &naming, OWNER, &asked, Some(" ")).unwrap();
+        assert_eq!(unlisted, "the group chat \"Release planning\"");
+        let meeting = chat(ChatKind::Meeting, &naming, OWNER, &asked, None).unwrap();
+        assert_eq!(meeting, "the meeting chat \"Release planning\"");
+        let nameless = Asked {
+            sender: Sender {
+                name: None,
+                ..asked.sender.clone()
+            },
+            ..asked.clone()
+        };
+        let named = chat(ChatKind::Group, &naming, OWNER, &nameless, None);
+        assert_eq!(
+            named.as_deref(),
+            Some("the group chat \"Release planning\"")
+        );
+        let blank = listed(" \n ", &[OWNER, "m"]);
+        let unlisted = chat(ChatKind::Group, &blank, OWNER, &asked, None).unwrap();
         assert_eq!(unlisted, "your group chat with Megan");
+        let one = chat(ChatKind::OneOnOne, &naming, OWNER, &asked, None).unwrap();
+        assert_eq!(one, "your chat with Megan");
     }
 
     #[test]
