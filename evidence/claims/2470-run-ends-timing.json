@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "ATTEMPT-TIMING-RUN-END-1",
+      "area": "evidence",
+      "claim": "When a model run of an attempt ends (#2470), as on a timeout or a session error, a Copilot tool call it left without an end event counts until the run ended, not until the task finishes after later attempts and checks, and the provider's retries and rate-limit wait since its last model turn still count in the attempt's provider time, which an attempt with retries or a wait but no answered turn keeps too.",
+      "tests": [
+        "lib::llm::timing::a_runs_open_calls_and_rate_limit_waits_end_with_the_run"
+      ]
+    }
+  ]
+}

@@ -1589,6 +1589,7 @@ async fn run_connection(
                             round: None,
                             model_refused: None,
                             quota: inner.answer_quota(&peer_id, None),
+                            timing: None,
                         });
                         continue;
                     };
@@ -1678,6 +1679,7 @@ async fn run_connection(
                             round: None,
                             model_refused: None,
                             quota: None,
+                            timing: None,
                         };
                         let _ = tx.send(msg);
                     }
@@ -1756,6 +1758,7 @@ async fn run_connection(
                     round,
                     model_refused,
                     quota,
+                    timing,
                 } => {
                     // Where its hourly quota for this agent stands, and whether it refused the
                     // task for it (#2205).
@@ -1825,6 +1828,13 @@ async fn run_connection(
                             round: round.filter(|_| !ok),
                             model_refused,
                             quota_refused: quota.is_some_and(|quota| quota.refused),
+                            // A peer's word, kept within bounds.
+                            timing: timing
+                                .unwrap_or_default()
+                                .into_iter()
+                                .take(MAX_TIMED_ATTEMPTS)
+                                .map(crate::llm::timing::AttemptTiming::checked)
+                                .collect(),
                         }),
                     );
                 }
@@ -2138,8 +2148,12 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         round: None,
         model_refused: None,
         quota: None,
+        timing: None,
     }
 }
+
+/// The most attempts a peer's task result is kept timing for (see [`Delivered::timing`]).
+const MAX_TIMED_ATTEMPTS: usize = 50;
 
 impl Inner {
     /// What this agent answers `peer`'s task `task_id` with once it served it, from what
@@ -2169,6 +2183,7 @@ impl Inner {
                 round: None,
                 model_refused: None,
                 quota,
+                timing: (!served.timing.is_empty()).then_some(served.timing),
             },
             Err(e) => {
                 // Its provider refused the model at session start (#1963): the task never ran,
@@ -2196,6 +2211,7 @@ impl Inner {
                     round: moved.map(Box::new),
                     model_refused,
                     quota,
+                    timing: None,
                 }
             }
         }
@@ -2936,6 +2952,7 @@ pub(super) mod tests {
                     round: None,
                     model_refused: None,
                     quota: None,
+                    timing: None,
                 },
             );
         }
@@ -3045,6 +3062,7 @@ pub(super) mod tests {
                 round: None,
                 model_refused: None,
                 quota: None,
+                timing: None,
             }
         };
         inner.finish_serving((peer, 1), pull.clone(), result(1, followed));

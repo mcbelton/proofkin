@@ -451,6 +451,9 @@ resumes, in this order. Each threshold is a named constant in `src/run_bottlenec
 | `slot_waits` | The run's steps waited 30 minutes or more in all for free slots or hourly limits. | `waited_ms`; `places`, each member they waited at (`null` for the boss) with its `ms`, the longest first; `at_least_ms` (30 minutes) |
 | `slow_check` | A check took more than 2 times its member's median for it, and at least 5 minutes more. The median is of the member's last 5 passing runs of the check in other runs, in the 14 days before this one started, and needs 3 of them: a check with fewer isn't flagged. A step's slowest run of the check on a member counts. | `step`, `round` (when it ran in a pull request's round), `member` and `model`; `check`, `passed` and `ms`; `median_ms` and `earlier_runs`, the runs it is of; `times` (2), `margin_ms` (5 minutes) and `needs_runs` (3) |
 | `docs_on_costly_model` | A model step changed only documentation on the run's most expensive model: the one whose tasks report the most premium requests per attempt in the run, when that is more than 1, a standard model's. A run whose tasks report no premium requests has none. | `step`, `member` and `model`; `files_changed`; `premium_requests`, the step's; `premium_per_attempt`, the model's in the run; `more_than` (1) |
+| `shell_tests` ([#2470](https://github.com/mcbelton/proofkin/issues/2470)) | A step's models ran tests in their shell for at least 25% of their model time and at least 5 minutes, as their members [timed each attempt](run-ledger.md#time-inside-a-model-attempt). | `step`, and the `member` and `model` of the task whose models ran tests the longest; `test_ms`, `model_ms` and `share_percent`; `at_least_percent` (25) and `at_least_ms` (5 minutes) |
+| `loaded_machine` ([#2470](https://github.com/mcbelton/proofkin/issues/2470)) | A member's processor was at or above 90% in at least 25% of the load samples its member took, one every 30 seconds and at least 4, while the run's models ran there beside other tasks: not an attempt that ran alone, busy with its own builds and tests. | `member` and `steps`; `busy_samples`, `samples` and `share_percent`; `cpu_avg`, `cpu_peak` and `other_tasks_peak`; `busy_cpu` (90), `at_least_percent` (25) and `at_least_samples` (4) |
+| `rate_limits` ([#2470](https://github.com/mcbelton/proofkin/issues/2470)) | The run's model turns waited 5 minutes or more in all on their providers' rate limits, where the providers report them. | `waited_ms` and `retries`; `waits`, each step on a member with its `ms`, the longest first; `at_least_ms` (5 minutes) |
 
 ### What they suggest
 
@@ -489,7 +492,10 @@ branch, which a `verify: fmt, clippy, changed` convention adds to each model ste
 pull request's CI also runs (`proofkin share checks <folder> --ci claims,test`), and `checks: ci`
 leaves those to it. `slow_check` suggests running the step where the check runs at its usual
 speed, on another member of its squad (`#squad:<folder>`) than the slow one, or leaving the
-check to CI the same way.
+check to CI the same way. `shell_tests` says a step's model spent much of its time running
+tests in its shell, and suggests telling it to run only the tests it adds or changes, by name:
+the text after the front matter can say so for every step of the folder, with `checks: ci` for
+the suite.
 
 **Capacity.** `slot_waits` says where adding capacity helps most. Where the steps waited longest
 at a member: raise its machine's task budget (`proofkin agent limits --machine-tasks`) or its
@@ -506,7 +512,11 @@ away](pull-request-branch-holder.md)). The `squad:` convention is where a reposi
 squad its steps run on, and where a pinned step moves to ([Steps that need their
 machine](#steps-that-need-their-machine)). A member's budget and limits are its owner's to set
 ([A member at its hourly limit](#a-member-at-its-hourly-limit)): the flag says where they would
-help.
+help. `loaded_machine` says a member's machine was too busy while the run's models ran there,
+and suggests fewer tasks at once on it (`proofkin agent limits --machine-tasks`) or another
+member of the squad. `rate_limits` says the run's model turns waited on their providers' rate
+limits, and suggests running the steps that waited one after another (`<step> after <other>`),
+or on members signed in with other accounts.
 
 ### Writing down what they teach
 

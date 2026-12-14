@@ -2110,6 +2110,7 @@ mod tests {
             round: None,
             model_refused: None,
             quota_refused: false,
+            timing: Vec::new(),
         };
         assert!(RunRecord::worth_keeping(&task, &delivered));
         let mut run = RunRecord::for_task(
@@ -2167,6 +2168,7 @@ mod tests {
             round: None,
             model_refused: None,
             quota_refused: false,
+            timing: Vec::new(),
         };
         assert!(!RunRecord::worth_keeping(&question, &answer));
         // Without checks, a run's title is its task.

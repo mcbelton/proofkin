@@ -248,6 +248,7 @@ pub(super) fn ask_workiq(
             round: None,
             model_refused: None,
             quota_refused: false,
+            timing: Vec::new(),
         })
     }
 }
@@ -400,6 +401,7 @@ pub(super) fn apply_changes(
             round: None,
             model_refused: None,
             quota_refused: false,
+            timing: Vec::new(),
         })
     }
 }

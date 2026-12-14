@@ -640,6 +640,9 @@ pub struct Delivered {
     /// (see [`PeerLoad::quota`]): a plan step it refused waits for room, or goes to a member
     /// with room.
     pub quota_refused: bool,
+    /// What each of the task's model attempts spent its time on, as the peer timed it (#2470;
+    /// older peers don't say).
+    pub timing: Vec<crate::llm::timing::AttemptTiming>,
 }
 
 /// The first id for the tasks an agent gives peers: the one kept at `path` (see
@@ -1106,6 +1109,8 @@ struct Served {
     fallback: Option<Fallback>,
     /// What its model runs used, as the provider reported it (all its attempts').
     usage: Option<Usage>,
+    /// What each of its model attempts spent its time on (#2470).
+    timing: Vec<crate::llm::timing::AttemptTiming>,
 }
 
 struct Inner {

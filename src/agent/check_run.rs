@@ -188,6 +188,7 @@ impl Inner {
             model: None,
             fallback: None,
             usage: None,
+            timing: Vec::new(),
         })
     }
 

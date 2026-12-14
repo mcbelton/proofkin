@@ -1327,6 +1327,7 @@ impl Inner {
                 round: None,
                 model_refused: None,
                 quota_refused: false,
+                timing: Vec::new(),
             }));
         }
         drop(kept);
@@ -1348,6 +1349,7 @@ impl Inner {
                     round: None,
                     model_refused: None,
                     quota: None,
+                    timing: None,
                 });
             }
             let _ = self.events.send(Event::ApprovalClosed { id });

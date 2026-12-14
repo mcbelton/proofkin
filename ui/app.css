@@ -1696,6 +1696,8 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .run-stats-bar { display: inline-block; width: 64px; height: 8px; margin-right: 6px; overflow: hidden; vertical-align: middle; border-radius: 4px; background: var(--surface-3); }
 .run-stats-bar > span { display: block; height: 100%; background: var(--accent); }
 .run-stats-flags { display: flex; flex-direction: column; gap: 6px; }
+.run-stats-timing { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.run-stats-timing h4 { margin: 0; font-size: 13px; }
 .run-stats-flags h4 { margin: 0; font-size: 13px; }
 .run-stats-flag-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .run-stats-flag { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); background: var(--surface-2); }
