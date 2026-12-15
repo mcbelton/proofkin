@@ -11386,8 +11386,7 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
   best practices (any issue, on a screen with `axe: "all"`, such as New from an idea);
 - a control is under 24 × 24 px and a 24 px circle on it reaches another control or another
   small one's circle (WCAG 2.5.8; a checkbox counts with the label it sits in, and a link in
-  a sentence, or a control scrolled wholly out of a box that clips it, is left alone;
-  `e2e/ux/target-size.mjs`);
+  a sentence is left alone; `e2e/ux/target-size.mjs`);
 - a control that takes the focus, as Tab moves through the screen, is hidden whole under
   something the page draws, such as a sticky footer (WCAG 2.4.11;
   `e2e/ux/focus-obscured.mjs`, run after the screenshot).

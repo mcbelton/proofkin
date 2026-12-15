@@ -168,19 +168,6 @@ test.describe("target size (rule 2)", () => {
   test("leaves links in a sentence alone", async ({ page }) => {
     expect(only(await found(page, `<p>Read <a href="#guide">the guide</a> first, or <a href="#faq">the FAQ</a>.</p>`), "target-size")).toEqual([]);
   });
-
-  test("leaves a small target scrolled out of its list alone, and catches it drawn over the footer", async ({ page }) => {
-    /** A 60 px list, its overflow `overflow`, whose 16 px Pick skills starts 4 px under its
-     * bottom, over Run plan just under the list. */
-    const list = (overflow) => `<div style="height: 60px; overflow: ${overflow}">
-      <div style="height: 64px"></div>
-      <button type="button" id="pick" style="height: 16px; padding: 0 4px; font-size: 12px">Pick skills</button></div>
-      <button type="button" id="run" style="height: 32px">Run plan</button>`;
-    expect(only(await found(page, list("auto")), "target-size")).toEqual([]);
-    const failures = only(await found(page, list("visible")), "target-size");
-    expect(failures.map((f) => f.element)).toEqual(['button#pick "Pick skills"']);
-    expect(failures[0].measurement).toMatch(/^[\d.]+ × 16 px, under 24 × 24 px, and its 24 px circle reaches button#run "Run plan"/);
-  });
 });
 
 test.describe("focus not obscured (rule 3)", () => {
