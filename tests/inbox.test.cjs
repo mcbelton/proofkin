@@ -193,7 +193,7 @@ const goneSettings = {
   assert.deepEqual(actions(first), ["Open", "Ignore", "Triage again", "Grade…"]);
   assert.deepEqual(actions(second), ["Ignore", "Triage again", "Grade…"]);
   assert.deepEqual(actions(third), ["Ignore", "Triage again"], "no grade before a triage");
-  assert.deepEqual(actions(ignoredRows()[0]), ["Triage again", "Grade…"]);
+  assert.deepEqual(actions(ignoredRows()[0]), ["Stop ignoring", "Triage again", "Grade…"]);
   for (const li of [...rows(), ...ignoredRows()]) {
     for (const button of li.querySelectorAll("button")) assert.equal(button.getAttribute("aria-describedby"), `${li.getAttribute("aria-labelledby")}`);
   }

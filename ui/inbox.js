@@ -3,8 +3,10 @@
 // and why, and its state, those waiting for the owner first and those ignored folded apart. The
 // owner can ignore one, have it triaged again, open it where it was asked and grade its triage
 // (right or wrong kind, right or wrong repository), and sees how often triage was right, per
-// kind: those four are all a request offers itself. Each connected
-// repository's row (Settings › GitHub and the tracker) shows its Inbox settings, and Inbox
+// kind: those four are all a request offers itself. An ignored one offers Stop ignoring in the
+// Ignored fold, and the row it brings back offers Undo in Ignore's place (#2669). One that came
+// back on its own, when someone asked the owner directly again, says who, how and when. Each
+// connected repository's row (Settings › GitHub and the tracker) shows its Inbox settings, and Inbox
 // settings changes them (PUT /api/inbox/repos); a connected repository with no linked folder
 // here gets a row of its own there. A digital worker has no Inbox: the agent refuses it (403),
 // and the page then shows none of it, saying nothing.
@@ -42,8 +44,10 @@ const inboxState = {
   error: "",
   /** False once the agent said this profile has no Inbox (a digital worker's). */
   available: true,
-  /** What a request's button waits on, by its id: "ignore" or "retriage". */
+  /** What a request's button waits on, by its id: "ignore", "unignore" or "retriage". */
   busy: new Map(),
+  /** The requests the owner stopped ignoring here, whose rows offer Undo in Ignore's place. */
+  unignored: new Set(),
   /** A request's error, in the agent's words, by its id. */
   errors: new Map(),
   /** The open grade forms, by request id: { kind, repo } (true, false or null), the kind the
@@ -99,6 +103,14 @@ const inboxState = {
   /** Whether the owner typed in the dialog's What it covers, which a built-in picked fills only
    * while they haven't (#2564). */
   handlerAboutTyped: false,
+  /** The Rule of Two's legs of the handler the dialog describes, as the agent last weighed them
+   * (#2668): { untrusted, private, outside, acts_as_ask, drop }; null until it has. The timer
+   * that asks again once the owner pauses, and the count that drops older answers. */
+  ruleOfTwo: null,
+  ruleOfTwoTimer: null,
+  ruleOfTwoSeq: 0,
+  /** Gives each policy's Rule of Two note an id of its own. */
+  ruleNotes: 0,
   /** GET /api/standin's offer of skills and MCP servers, for the dialog's pickers, and why it
    * couldn't be read. */
   offer: null,
@@ -290,6 +302,21 @@ function inboxStateText(r) {
   return INBOX_STATES[r.state]?.text ?? r.state;
 }
 
+/** How someone asked the owner directly again, by a request's back.kind. */
+const INBOX_BACK_KINDS = {
+  mention: "in a new @mention",
+  review_request: "with a new review request",
+  direct_message: "in a new 1:1 message",
+  assignment: "with a new assignment",
+};
+
+/** Why an ignored request came back, in a line: who asked the owner again, how and when. */
+function inboxBackWords(back) {
+  const how = INBOX_BACK_KINDS[back.kind];
+  const when = Number.isFinite(back.at_ms) ? `, ${stamp(back.at_ms)}` : "";
+  return `Back: ${back.by || "Someone"} asked you again${how ? ` ${how}` : ""}${when}`;
+}
+
 /** The owner's grade `g` of a triage in a line, with the kind they said was right. */
 function inboxGradeWords(g) {
   if (!g) return "Not graded yet.";
@@ -310,9 +337,10 @@ function inboxHold(button, held, busy = false) {
   return button;
 }
 
-/** Request `r`'s row: what it is about and its state; who asked, where and when; its triage and
- * why, and the owner's grade; then Open, Ignore, Triage again and Grade…, all it offers itself;
- * then what its handlers did with it. */
+/** Request `r`'s row: what it is about and its state; who asked, where and when, and why it came
+ * back from the ignored ones; its triage and why, and the owner's grade; then Open, Ignore (Stop
+ * ignoring once ignored, Undo once the owner stopped ignoring it), Triage again and Grade…, all
+ * it offers itself; then what its handlers did with it. */
 function inboxRow(r) {
   const id = `inbox-${r.id}`;
   const busy = inboxState.busy.get(r.id);
@@ -337,6 +365,8 @@ function inboxRow(r) {
       : "Of an earlier version of the request: it is triaged again at the agent's next look." }),
     el("p", { class: "small" }, inboxGradeWords(r.graded)),
   ] : [el("p", { class: "muted small", text: untriaged ?? "Not triaged yet: the agent triages it at its next look." })];
+  // Why an ignored request is back: someone asked the owner directly again (#2669).
+  const back = r.back && r.state !== "ignored" ? el("p", { class: "small inbox-back" }, ...wholeWords(inboxBackWords(r.back))) : null;
   const places = r.places.length > 1 ? el("details", { class: "inbox-places" },
     el("summary", { text: `Asked in ${r.places.length} places` }),
     el("ul", {}, ...r.places.map((p) => el("li", {},
@@ -350,6 +380,7 @@ function inboxRow(r) {
       el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(r.headline || "No subject")),
       el("span", { class: `status ${look.chip}`, "data-wait": r.state === "waiting" ? "person" : null, text: inboxStateText(r) })),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
+    back,
     ...lines,
     places,
     grading ? inboxGradeForm(r, grading) : null,
@@ -357,11 +388,20 @@ function inboxRow(r) {
     el("div", { class: "task-actions" },
       r.link ? externalLink(r.link, "Open", `Open it in ${r.places.find((p) => p.link === r.link)?.source_name ?? "its source"}`,
         { class: "btn small", "data-icon": "external", "data-inbox-focus": "open" }) : null,
-      r.state === "ignored" ? null
-        : button("ignore", busy === "ignore" ? "Ignoring…" : "Ignore", {
-          title: "Leave it: it stays here, ignored, until you have it triaged again",
-          onclick: () => inboxChange(r, "ignore"),
-        }),
+      r.state === "ignored"
+        ? button("unignore", busy === "unignore" ? "Stopping…" : "Stop ignoring", {
+          "data-inbox-fallback": "undo", title: "Bring it back from the ignored ones, with the other requests",
+          onclick: () => inboxChange(r, "unignore"),
+        })
+        : inboxState.unignored.has(r.id)
+          ? button("undo", busy === "ignore" ? "Undoing…" : "Undo", {
+            title: "Ignore it again, as it was before you stopped ignoring it",
+            onclick: () => inboxChange(r, "ignore"),
+          })
+          : button("ignore", busy === "ignore" ? "Ignoring…" : "Ignore", {
+            title: "Leave it: it stays here, ignored, until someone asks you directly again or you stop ignoring it",
+            onclick: () => inboxChange(r, "ignore"),
+          }),
       button("retriage", busy === "retriage" ? "Asking…" : "Triage again", {
         "data-icon": "refresh", title: "Triage it again at the agent's next look",
         onclick: () => inboxChange(r, "retriage"),
@@ -389,9 +429,11 @@ function inboxKeep(answer) {
   inboxState.shown = inboxShown();
 }
 
-/** Ignores request `r`, or has it triaged again (`what`): the button says so while it waits,
- * and a refusal shows on its row in the agent's words. Once ignored, a request folded away
- * gives focus to the next request's first control, else to the Ignored fold's summary. */
+/** Ignores request `r`, stops ignoring it or has it triaged again (`what`): the button says so
+ * while it waits, and a refusal shows on its row in the agent's words. Once ignored, a request
+ * folded away gives focus to the next request's first control, else to the Ignored fold's
+ * summary. Once the owner stops ignoring it, its row offers Undo, which ignores it again, in
+ * Ignore's place, and focus goes there. */
 async function inboxChange(r, what) {
   if (inboxState.busy.has(r.id)) return;
   inboxState.busy.set(r.id, what);
@@ -405,7 +447,10 @@ async function inboxChange(r, what) {
     inboxKeep(answer);
     if (what === "ignore") {
       inboxState.grading.delete(r.id);
+      inboxState.unignored.delete(r.id);
       ignored = true;
+    } else if (what === "unignore") {
+      inboxState.unignored.add(r.id);
     }
   } catch (err) {
     inboxState.errors.set(r.id, err.message);
@@ -1789,6 +1834,25 @@ const INBOX_MODE_WORDS = {
   live: "Live: each change goes by its policy",
 };
 
+/** The Rule of Two's legs (#2668), in the order their chips show them, each with its chip's
+ * words: an action acts alone (auto) only while at most two of them hold. */
+const INBOX_LEGS = [
+  ["untrusted", "reads untrusted text"],
+  ["private", "reads private data"],
+  ["outside", "posts or changes state"],
+];
+
+/** What a policy at auto says when the Rule of Two makes it ask (#2668). */
+const INBOX_ACTS_AS_ASK = "acts as Ask: Rule of Two";
+
+/** Where the dialog asks the agent for the legs of the handler it describes: the route that
+ * adds a handler, plus /rule-of-two. */
+const INBOX_RULE_OF_TWO_PATH = "/api/inbox/actions/rule-of-two";
+
+/** How long the dialog waits after a change before it asks for the legs again, so that typing
+ * sends one request, not one a key. */
+const INBOX_RULE_OF_TWO_WAIT_MS = 300;
+
 /** `text` with its first letter a capital. */
 function inboxCapital(text) {
   const said = String(text ?? "");
@@ -1877,15 +1941,44 @@ function inboxFollowSettingWords(follow) {
 }
 
 /** A handler's actions with their policies, in the order the agent lists actions: "Review:
- * practice; Approve: ask (github.com/acme/app: auto)". */
-function inboxActionPolicyWords(actions) {
+ * practice; Approve: ask (github.com/acme/app: auto)". A policy at auto says when the Rule of Two
+ * (`rule`, the handler's rule_of_two) makes it ask (#2668). */
+function inboxActionPolicyWords(actions, rule = null) {
   const order = (inboxState.handlers?.actions ?? []).map((a) => a.action);
   const names = Object.keys(actions ?? {}).sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  const said = (policy) => (policy === "auto" && rule?.acts_as_ask ? `auto, ${INBOX_ACTS_AS_ASK}` : policy);
   return names.map((name) => {
     const given = actions[name];
-    const repos = Object.entries(given.repos ?? {}).map(([repo, policy]) => `${repo}: ${policy}`);
-    return `${INBOX_ACTIONS[name]?.name ?? name}: ${given.policy}${repos.length ? ` (${repos.join(", ")})` : ""}`;
+    const repos = Object.entries(given.repos ?? {}).map(([repo, policy]) => `${repo}: ${said(policy)}`);
+    return `${INBOX_ACTIONS[name]?.name ?? name}: ${said(given.policy)}${repos.length ? ` (${repos.join(", ")})` : ""}`;
   }).join("; ");
+}
+
+/** The Rule of Two's chips of a handler's legs (`rule`, its rule_of_two; #2668), each saying in
+ * its words whether its leg holds, never by its color alone. */
+function inboxLegChips(rule) {
+  return INBOX_LEGS.map(([leg, words]) => {
+    const holds = Boolean(rule?.[leg]);
+    return el("li", {
+      class: holds ? "badge warn" : "badge neutral", "data-leg": leg, "data-holds": String(holds), text: `${words}: ${holds ? "yes" : "no"}`,
+    });
+  });
+}
+
+/** What the Rule of Two (`rule`) says to drop to let auto act alone, in the agent's words, as one
+ * list: "untick Teams, remove Work IQ or Reply → Practice"; "" when it says nothing. */
+function inboxDropWords(rule) {
+  const drop = (rule?.drop ?? []).map((d) => String(d ?? "").trim()).filter(Boolean);
+  return drop.length > 1 ? `${drop.slice(0, -1).join(", ")} or ${drop[drop.length - 1]}` : drop[0] ?? "";
+}
+
+/** Handler `h`'s legs on its card (`id`, the card's id), under "Rule of Two"; nothing when the
+ * agent didn't weigh them. */
+function inboxHandlerLegs(h, id) {
+  if (!h.rule_of_two) return null;
+  return el("div", { class: "inbox-handler-legs" },
+    el("span", { class: "muted small", id: `${id}-legs-h`, text: "Rule of Two" }),
+    el("ul", { class: "inbox-legs", role: "list", "aria-labelledby": `${id}-legs-h` }, ...inboxLegChips(h.rule_of_two)));
 }
 
 /** Where a handler takes requests, in words, by the places the agent lists: "Everywhere the
@@ -1908,7 +2001,7 @@ function inboxHandlerFacts(h) {
   const facts = [
     ["Mode", INBOX_MODE_WORDS[h.mode] ?? INBOX_MODE_WORDS.live],
     ["Places", inboxPlacesWords(h.places)],
-    ["Actions", inboxActionPolicyWords(h.actions)],
+    ["Actions", inboxActionPolicyWords(h.actions, h.rule_of_two)],
     ["Auto acts", h.auto === "always" ? "Always" : "Only while you are away"],
     ["Follows", h.follow ? inboxFollowSettingWords(h.follow) : "No"],
     ["Instructions", cut],
@@ -1934,8 +2027,9 @@ function inboxHandlerFollows(h) {
     el("ul", { class: "inbox-follows", role: "list", "aria-labelledby": id }, ...follows.map((f) => inboxFollowNode(f, "settings"))));
 }
 
-/** Handler `h`'s card: its kind, whether it is on and the built-in it is, what it covers, what
- * it does, then Change…, Turn off (or on) and Remove, and what it follows now. */
+/** Handler `h`'s card: its kind, whether it is on and the built-in it is, what it covers, its
+ * Rule of Two's legs, what it does, then Change…, Turn off (or on) and Remove, and what it
+ * follows now. */
 function inboxHandlerItem(h) {
   const id = `inbox-handler-item-${h.kind}`;
   const button = (attrs, text) => el("button", { type: "button", class: "btn small", "aria-describedby": `${id}-h`, ...attrs }, text);
@@ -1946,6 +2040,7 @@ function inboxHandlerItem(h) {
       h.mode === "practice" ? el("span", { class: "badge neutral", text: "Practice" }) : null,
       h.builtin ? el("span", { class: "badge neutral" }, ...wholeWords(`Built in: ${h.builtin}`)) : null),
     h.about_shown ? el("p", { class: "inbox-handler-about" }, ...wholeWords(h.about_shown)) : null,
+    inboxHandlerLegs(h, id),
     inboxHandlerFacts(h),
     el("div", { class: "inbox-handler-buttons" },
       button({ "data-icon": "edit", "data-handler-change": "", "data-inbox-focus": "change", onclick: (e) => openInboxHandler(h.kind, e.currentTarget) }, "Change…"),
@@ -2065,6 +2160,8 @@ async function openInboxHandler(kind, opener, builtin = null) {
     inboxHandlerPickBuiltin();
   }
   $("#inbox-handler-dialog").showModal();
+  // The legs the agent gave the saved handler show at once; a new one's are asked for.
+  if (!handler?.rule_of_two) inboxHandlerRuleLater(0);
   (handler ? $("#inbox-handler-about") : picked ? $("#inbox-handler-builtin") : $("#inbox-handler-kind")).focus();
 }
 
@@ -2108,6 +2205,7 @@ function inboxHandlerFill(handler) {
   for (const [id, name] of [["model-calls", "model_calls_per_day"], ["workiq-calls", "workiq_calls_per_day"], ["looks", "looks_per_day"]]) {
     $(`#inbox-handler-${id}`).value = String(budget[name]);
   }
+  inboxHandlerShowRule(handler?.rule_of_two ?? null);
 }
 
 /** Picks whether the dialog's handler practices or is live. */
@@ -2236,7 +2334,68 @@ function inboxHandlerPolicySelect(action, policy, repo, saved) {
   const forbidden = inboxState.handlers?.auto_approvals_forbidden_by;
   const policies = (inboxState.handlers?.policies ?? ["off", "practice", "ask", "auto"]).filter((name) =>
     name !== "auto" || action !== "approve" || (repo && (!forbidden || saved === "auto")));
-  return el("select", {}, ...policies.map((name) => el("option", { value: name, text: inboxCapital(name), selected: name === policy })));
+  return el("select", { class: "inbox-handler-policy" }, ...policies.map((name) => el("option", { value: name, text: inboxCapital(name), selected: name === policy })));
+}
+
+/** The note under policy `select` that says when the Rule of Two makes its auto ask (#2668):
+ * empty unless it does; the select is described by it. */
+function inboxHandlerRuleNote(select) {
+  const id = `inbox-handler-rule-note-${++inboxState.ruleNotes}`;
+  const note = el("span", { class: "small warn-text inbox-handler-rule-note", id });
+  select.ruleNote = note;
+  select.setAttribute("aria-describedby", [select.getAttribute("aria-describedby"), id].filter(Boolean).join(" "));
+  inboxHandlerSyncRuleNote(select);
+  return note;
+}
+
+/** Says under policy `select`, while it is at auto and the dialog's handler has all three legs,
+ * that its auto acts as Ask; nothing otherwise. */
+function inboxHandlerSyncRuleNote(select) {
+  const said = inboxState.ruleOfTwo?.acts_as_ask && select.value === "auto" ? INBOX_ACTS_AS_ASK : "";
+  if (select.ruleNote && select.ruleNote.textContent !== said) select.ruleNote.textContent = said;
+}
+
+/** The note under each of the dialog's policies, as the Rule of Two stands now. */
+function inboxHandlerSyncRuleNotes() {
+  for (const select of document.querySelectorAll("#inbox-handler-actions select.inbox-handler-policy")) inboxHandlerSyncRuleNote(select);
+}
+
+/** Shows the Rule of Two's legs of the dialog's handler (`rule`; null: not weighed, hidden):
+ * its chips, which leg to drop to let auto act alone when all three hold, and the note under
+ * each policy at auto. Text unchanged isn't set again, so its status isn't said again. */
+function inboxHandlerShowRule(rule) {
+  inboxState.ruleOfTwo = rule ?? null;
+  $("#inbox-handler-legs").hidden = !rule;
+  $("#inbox-handler-legs-list").replaceChildren(...(rule ? inboxLegChips(rule) : []));
+  const drop = inboxDropWords(rule);
+  const said = rule?.acts_as_ask
+    ? `It has all three, so its Auto acts as Ask.${drop ? ` To let it act alone, drop one: ${drop}.` : ""}` : "";
+  const line = $("#inbox-handler-legs-said");
+  if (line.textContent !== said) line.textContent = said;
+  inboxHandlerSyncRuleNotes();
+}
+
+/** Asks the agent again for the legs of the handler the dialog describes, once the owner has
+ * paused for `wait` ms; a later change starts the wait again. */
+function inboxHandlerRuleLater(wait = INBOX_RULE_OF_TWO_WAIT_MS) {
+  clearTimeout(inboxState.ruleOfTwoTimer);
+  const seq = ++inboxState.ruleOfTwoSeq;
+  inboxState.ruleOfTwoTimer = setTimeout(() => inboxHandlerRuleNow(seq), wait);
+}
+
+/** Sends the dialog's draft to the agent, which answers its Rule of Two's legs, and shows them,
+ * unless the dialog closed or changed meanwhile. A draft the agent can't weigh keeps the legs
+ * shown: saving says what is wrong with it. */
+async function inboxHandlerRuleNow(seq) {
+  const current = () => seq === inboxState.ruleOfTwoSeq && $("#inbox-handler-dialog").open;
+  if (!current()) return;
+  let rule;
+  try {
+    rule = await api(INBOX_RULE_OF_TWO_PATH, { method: "POST", body: JSON.stringify(inboxHandlerDraft()) });
+  } catch {
+    return;
+  }
+  if (current()) inboxHandlerShowRule(rule);
 }
 
 /** The dialog's actions: one row for each action the agent lists, ticked with its policies where
@@ -2261,6 +2420,7 @@ function inboxHandlerActionRow(info, given) {
   const policy = inboxHandlerPolicySelect(name, given?.policy ?? info.policy, false, null);
   policy.id = `${id}-policy`;
   policy.setAttribute("aria-describedby", `${id}-policy-hint`);
+  const ruleNote = inboxHandlerRuleNote(policy);
   const repos = el("div", { class: "pair-rows inbox-handler-repos", id: `${id}-repos` });
   for (const [repo, set] of Object.entries(given?.repos ?? {})) repos.append(inboxHandlerRepoRow(name, repo, set, set));
   const connected = (inboxState.repos ?? []).some((r) => r.connected);
@@ -2269,11 +2429,13 @@ function inboxHandlerActionRow(info, given) {
     const row = inboxHandlerRepoRow(name, "", policy.value, null);
     repos.append(row);
     row.inputs.repo.focus();
+    inboxHandlerRuleLater();
   });
   const body = el("div", { class: "inbox-handler-action-body", id: `${id}-body`, hidden: !given },
     el("div", { class: "field" },
       el("label", { for: policy.id, text: "Its policy" }),
       policy,
+      ruleNote,
       el("span", { class: "muted small", id: `${id}-policy-hint`, text: "Where no repository below has a policy of its own, and where a request names none." })),
     repos,
     connected ? add : el("p", { class: "muted small", text: "Connect a repository to give it a policy of its own here." }));
@@ -2299,6 +2461,7 @@ function inboxHandlerRepoRow(action, repo, policy, saved) {
   const select = el("select", {}, el("option", { value: "", text: "Pick a repository" }),
     ...names.map((name) => el("option", { value: name, text: name, selected: name === repo })));
   const pick = inboxHandlerPolicySelect(action, policy, true, saved);
+  const ruleNote = inboxHandlerRuleNote(pick);
   const warn = el("p", { class: "small warn-text inbox-handler-warn", role: "status" });
   const row = el("div", { class: "inbox-handler-repo" },
     el("div", { class: "pair-row" },
@@ -2309,8 +2472,10 @@ function inboxHandlerRepoRow(action, repo, policy, saved) {
         onclick: () => {
           row.remove();
           $(`#inbox-handler-action-${action}-add`)?.focus();
+          inboxHandlerRuleLater();
         },
       }, "Remove")),
+    ruleNote,
     action === "approve" ? warn : null);
   const sync = () => {
     select.removeAttribute("aria-invalid");
@@ -2525,14 +2690,7 @@ function inboxHandlerBody() {
     budget[name] = n;
   }
   const values = (selector) => [...document.querySelectorAll(selector)].filter((c) => c.checked).map((c) => c.value);
-  const mcp = {};
-  for (const tool of document.querySelectorAll("#inbox-handler-form input.inbox-handler-tool")) {
-    if (tool.checked) (mcp[tool.dataset.server] ??= []).push(tool.value);
-  }
-  for (const input of document.querySelectorAll("#inbox-handler-form input.inbox-handler-tools")) {
-    const tools = input.value.split(",").map((t) => t.trim()).filter(Boolean);
-    if (tools.length) mcp[input.dataset.server] = tools;
-  }
+  const mcp = inboxHandlerMcp();
   const body = editing ? {} : { kind, ...(builtin ? { builtin } : {}) };
   Object.assign(body, {
     about: madeFrom && about === madeFrom.about ? "" : about,
@@ -2550,6 +2708,72 @@ function inboxHandlerBody() {
   if (settings) body.settings = settings;
   if (builtin && !Object.keys(actions).length) delete body.actions;
   return body;
+}
+
+/** The MCP tools the dialog gives its handler, by server: those ticked, and those typed for a
+ * server that doesn't list them. */
+function inboxHandlerMcp() {
+  const mcp = {};
+  for (const tool of document.querySelectorAll("#inbox-handler-form input.inbox-handler-tool")) {
+    if (tool.checked) (mcp[tool.dataset.server] ??= []).push(tool.value);
+  }
+  for (const input of document.querySelectorAll("#inbox-handler-form input.inbox-handler-tools")) {
+    const tools = input.value.split(",").map((t) => t.trim()).filter(Boolean);
+    if (tools.length) mcp[input.dataset.server] = tools;
+  }
+  return mcp;
+}
+
+/** The handler the dialog describes now, as POST /api/inbox/actions takes it, for the agent to
+ * weigh its Rule of Two's legs (#2668) as the owner changes it: inboxHandlerBody's fields but
+ * what it covers, its instructions and a built-in's own settings, which no leg depends on. It
+ * checks nothing and says nothing: a repository not picked yet is left out, a number not whole
+ * yet is at its default, and a changed handler is named by its kind. */
+function inboxHandlerDraft() {
+  const editing = inboxState.handlerEditing;
+  const builtin = editing ? editing.builtin ?? "" : $("#inbox-handler-builtin").value;
+  const boxes = [...document.querySelectorAll("#inbox-handler-form input.inbox-handler-place")];
+  const ticked = boxes.filter((box) => box.checked).map((box) => box.value);
+  const actions = {};
+  for (const row of $("#inbox-handler-actions").children) {
+    if (!row.inputs?.take.checked) continue;
+    const repos = {};
+    for (const line of row.repos.children) if (line.inputs.repo.value) repos[line.inputs.repo.value] = line.inputs.policy.value;
+    const policy = row.inputs.policy.value;
+    actions[row.dataset.action] = Object.keys(repos).length ? { policy, repos } : policy;
+  }
+  const number = (id, name) => {
+    const typed = $(`#inbox-handler-${id}`).value;
+    const n = String(typed).trim() ? inboxWhole(typed) : null;
+    return n === null ? INBOX_HANDLER_DEFAULTS[name] : n;
+  };
+  let follow = null;
+  if ($("#inbox-handler-follow").checked) {
+    const until = $("#inbox-handler-until").value;
+    follow = {
+      until: until === "custom" ? { custom: $("#inbox-handler-condition").value.trim() } : until,
+      every_mins: number("every", "every_mins"), for_hours: number("for", "for_hours"), max_runs: number("runs", "max_runs"),
+    };
+  }
+  const draft = {
+    kind: editing ? editing.kind : $("#inbox-handler-kind").value.trim(),
+    ...(builtin ? { builtin } : {}),
+    on: $("#inbox-handler-on").checked,
+    mode: document.querySelector('#inbox-handler-form input[name="inbox-handler-mode"]:checked')?.value ?? "live",
+    places: ticked.length === boxes.length ? null : ticked,
+    skills: [...document.querySelectorAll("#inbox-handler-form input.inbox-handler-skill")].filter((c) => c.checked).map((c) => c.value),
+    mcp: inboxHandlerMcp(),
+    actions,
+    auto: document.querySelector('#inbox-handler-form input[name="inbox-handler-auto"]:checked')?.value ?? "away",
+    follow,
+    budget: {
+      model_calls_per_day: number("model-calls", "model_calls_per_day"),
+      workiq_calls_per_day: number("workiq-calls", "workiq_calls_per_day"),
+      looks_per_day: number("looks", "looks_per_day"),
+    },
+  };
+  if (!editing && builtin && !Object.keys(actions).length) delete draft.actions;
+  return draft;
 }
 
 /** Adds the dialog's handler, or saves the one it changes: its button says "Saving…"
@@ -2977,9 +3201,20 @@ function initInboxHandlers() {
   $("#inbox-handler-about").addEventListener("input", (e) => {
     inboxState.handlerAboutTyped = Boolean(e.target.value.trim());
   });
+  // The Rule of Two's legs follow what the handler is given (#2668): a policy's note at once, the
+  // agent's legs once the owner pauses. The skill search only finds skills.
+  for (const type of ["input", "change"]) {
+    $("#inbox-handler-form").addEventListener(type, (e) => {
+      if (e.target?.id === "inbox-handler-skill-search") return;
+      inboxHandlerSyncRuleNotes();
+      inboxHandlerRuleLater();
+    });
+  }
   // Back to the button that opened it, or to the Change… of the handler it saved (or changed,
   // when the list was drawn again meanwhile).
   $("#inbox-handler-dialog").addEventListener("close", () => {
+    clearTimeout(inboxState.ruleOfTwoTimer);
+    inboxState.ruleOfTwoSeq += 1;
     const saved = inboxState.handlerSaved;
     const opener = inboxState.handlerOpener;
     const editing = inboxState.handlerEditing?.kind;

@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-RULE-OF-TWO-UI",
+      "area": "inbox",
+      "claim": "Each Inbox handler shows its Rule of Two's three legs as chips, reads untrusted text, reads private data and posts or changes state, each saying whether it holds (#2668): on its card, from GET /api/inbox/actions's rule_of_two, and in the Add a handler / Change… dialog, which sends its draft to POST /api/inbox/actions/rule-of-two once the owner pauses, once for changes in a row, nothing once it closes, dropping an older answer and keeping what shows when the agent refuses the draft. With all three, a policy at Auto, the action's or a repository's, still shows Auto with the note \"acts as Ask: Rule of Two\", the card's Actions say so, and the dialog says which leg to drop to let it act alone, in the agent's words as text.",
+      "tests": [
+        "ui::inbox_handlers_show_the_rule_of_two_legs_and_when_auto_acts_as_ask",
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows",
+        "ui::the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order"
+      ]
+    }
+  ]
+}

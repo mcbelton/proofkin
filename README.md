@@ -13758,7 +13758,10 @@ people ask you for in Teams, your mail, GitHub notifications and Azure Boards in
 It triages each request, with Proofkin's rules first and then your stand-in's model, and lists
 them in the web UI's **Tasks** pane and with `proofkin inbox list`, those that need action
 first. You can ignore a request, have it triaged again, open it where it was asked, and grade
-its triage. It looks only while a connected repository is on for it
+its triage. An ignored request comes back, to be triaged again, when someone asks you directly
+again (a new @mention, review request, one-on-one message or assignment), but not on ordinary
+chatter; `proofkin inbox unignore <id>` stops ignoring it. It looks only while a connected
+repository is on for it
 (`proofkin inbox repo set <repo> --on`, or **Inbox settings** on the repository's row under
 **Settings › GitHub and the tracker**). A request that isn't triaged says why (the Inbox is
 off, or triage can't run), and a place reads as its chat's topic or channel's name, never an
@@ -13790,7 +13793,9 @@ settings are under Settings › Inbox, and in `proofkin inbox assigned-work`; it
 about a member that matches no peer or squad and has an **Add the assigned-work handler…**
 button while no handler is made from it. The Inbox's handler form checks its fields before it
 sends them, shows an error the agent still gives under its own field, and keeps its title and
-buttons in view, as a repository's Inbox settings do.
+buttons in view, as a repository's Inbox settings do. Each handler's card and form show its Rule
+of Two as three chips (reads untrusted text, reads private data, posts or changes state); with
+all three, an **Auto** policy says it acts as Ask, and the form says which one to drop.
 
 See [docs/inbox.md](docs/inbox.md) for its sources and budget, a repository's Inbox settings,
 triage and its grading, the handlers with their policies, actions and follows, the commands,

@@ -817,6 +817,23 @@ function invokeWit(route) {
       .filter(Boolean);
     return { totalCount: comments.length, count: comments.length, comments: comments.reverse() };
   }
+  if (resource === "updates") {
+    // A work item's history (#2669): its `updates`, oldest first, each `{ changed, by,
+    // assignedTo }` (`assignedTo` its new assignee, when the update changed it), paged with
+    // `$skip` and `$top`.
+    const item = workItem(route.id);
+    const query = queryParameters();
+    const skip = Number(query.$skip || 0);
+    const top = Number(query.$top || 200);
+    const updates = (item.updates || []).map((update, at) => {
+      const fields = { "System.ChangedDate": { newValue: update.changed } };
+      if (update.assignedTo) fields["System.AssignedTo"] = { newValue: { uniqueName: update.assignedTo } };
+      const by = update.by || item.changedBy;
+      return { id: at + 1, rev: at + 1, workItemId: item.id, revisedBy: { uniqueName: by }, fields };
+    });
+    const value = updates.slice(skip, skip + top);
+    return { count: value.length, value };
+  }
   fail(`unexpected work item tracking call: ${method} ${resource}`, 2);
 }
 
@@ -1434,22 +1451,37 @@ if (command.startsWith("account show")) {
   // The Inbox's (#2192): the work items of project app assigned to the signed-in user
   // (`assignedTo`) that changed (`changed`, by `changedBy`) on or after the day the WIQL query
   // names, newest first, as az lists them; or the one whose `[System.Id]` it names, if it is
-  // assigned to them (#2193). Reading them needs the account's Work Items (Read).
+  // assigned to them (#2193); or, of those whose IDs it lists (`[System.Id] IN (...)`), the
+  // ones assigned to them as of the time its `ASOF` names (#2669): since `assignedAt`, when a
+  // work item has one, else always. Reading them needs the account's Work Items (Read).
   inProject();
   mayWorkItems("read");
   const wiql = flag("wiql") || "";
   const day = (wiql.match(/\[System\.ChangedDate\] >= '(\d{4}-\d{2}-\d{2})'/) || [])[1];
   const id = (wiql.match(/\[System\.Id\] = (\d+)/) || [])[1];
-  if (!wiql.includes("[System.AssignedTo] = @Me") || (!day && !id)) fail("unexpected query", 2);
-  const listed = boards()
-    .items.filter((item) => item.assignedTo === state.user && (id ? String(item.id) === id : (item.changed || "") >= day))
-    .sort((a, b) => (b.changed || "").localeCompare(a.changed || ""))
-    .map((item) => {
-      const listedItem = shown(item);
-      listedItem.fields["System.ChangedDate"] = item.changed;
-      listedItem.fields["System.ChangedBy"] = { displayName: item.changedBy, uniqueName: item.changedBy };
-      return listedItem;
-    });
+  const ids = (wiql.match(/\[System\.Id\] IN \(([\d, ]+)\)/) || [])[1];
+  const asOf = (wiql.match(/ ASOF '([^']+)'\s*$/) || [])[1];
+  if (!wiql.includes("[System.AssignedTo] = @Me")) fail("unexpected query", 2);
+  let listed;
+  if (ids || asOf) {
+    if (!ids || !asOf || day || id) fail("unexpected query", 2);
+    const wanted = ids.split(",").map((n) => n.trim());
+    listed = boards()
+      .items.filter((item) => wanted.includes(String(item.id)) && item.assignedTo === state.user)
+      .filter((item) => !item.assignedAt || item.assignedAt <= asOf)
+      .map((item) => ({ id: item.id, fields: { "System.Id": item.id } }));
+  } else {
+    if (!day && !id) fail("unexpected query", 2);
+    listed = boards()
+      .items.filter((item) => item.assignedTo === state.user && (id ? String(item.id) === id : (item.changed || "") >= day))
+      .sort((a, b) => (b.changed || "").localeCompare(a.changed || ""))
+      .map((item) => {
+        const listedItem = shown(item);
+        listedItem.fields["System.ChangedDate"] = item.changed;
+        listedItem.fields["System.ChangedBy"] = { displayName: item.changedBy, uniqueName: item.changedBy };
+        return listedItem;
+      });
+  }
   console.log(JSON.stringify(listed));
 } else {
   fail(`unexpected call: ${args.join(" ")}`, 2);

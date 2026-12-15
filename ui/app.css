@@ -1636,6 +1636,14 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-warn { margin: 0; overflow-wrap: anywhere; }
 .inbox-handler-warn:empty, #inbox-handler-approve-forbidden:empty { display: none; }
 #inbox-handler-approve-forbidden { margin: 0; overflow-wrap: anywhere; }
+/* The Rule of Two (#2668): a handler's three legs as chips, each saying whether it holds, on its
+   card and in its dialog; there, which leg to drop, and under a policy at auto that it asks. */
+.inbox-legs { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; }
+.inbox-handler-legs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.inbox-handler-rule-h { margin: 0; font-size: 13px; }
+.inbox-handler-legs-said { margin: 0; font-weight: 400; overflow-wrap: anywhere; }
+.inbox-handler-legs-said:empty, .inbox-handler-rule-note:empty, #inbox-handler-legs[hidden] { display: none; }
+.inbox-handler-rule-note { margin: 0; font-weight: 400; overflow-wrap: anywhere; }
 .idea-where, .repo-new-choices { display: flex; flex-direction: column; gap: 4px; }
 #idea-knowledge { display: flex; flex-direction: column; gap: 4px; }
 #idea-knowledge label.check { overflow-wrap: anywhere; }

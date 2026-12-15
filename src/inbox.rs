@@ -51,7 +51,7 @@ pub mod view;
 
 pub use refs::Ref;
 pub use repos::{ChannelRef, InboxRepos, RepoChange, RepoSettings, WorkItems};
-pub use requests::{Added, Grade, Held, Place, Request, Requests, State, Triage, Verdict};
+pub use requests::{Added, Back, Grade, Held, Place, Request, Requests, State, Triage, Verdict};
 
 /// A day, in seconds.
 const DAY_SECS: u64 = 24 * 60 * 60;
@@ -94,6 +94,35 @@ impl Source {
     }
 }
 
+/// How an item asks the owner directly (#2669): what brings back a request they ignored (see
+/// [`requests::Requests::add`]). An item without one is chatter: a comment, a reply, a channel
+/// message that doesn't name them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ask {
+    /// An @mention of the owner: in Teams, or an Outlook @mention in mail.
+    Mention,
+    /// A review requested of the owner: on GitHub, or a pull request in Azure Repos that lists
+    /// them as a reviewer.
+    ReviewRequest,
+    /// A message to the owner alone: in their 1:1 Teams chat, or mail to them only.
+    DirectMessage,
+    /// An issue, pull request or work item assigned to the owner.
+    Assignment,
+}
+
+impl Ask {
+    /// What it was, in words: "a new mention".
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Mention => "a new mention",
+            Self::ReviewRequest => "a new review request",
+            Self::DirectMessage => "a new message to you alone",
+            Self::Assignment => "a new assignment",
+        }
+    }
+}
+
 /// Who sent an item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sender {
@@ -131,6 +160,8 @@ pub struct Arrived {
     /// Whether the owner already answered it: they wrote after it in its Teams chat or
     /// thread (see [`requests::Requests::answered`]).
     pub answered: bool,
+    /// How it asks the owner directly, if it does (see [`Ask`]).
+    pub ask: Option<Ask>,
 }
 
 /// One message or notification, as the Inbox keeps it: cut, with secrets redacted.
@@ -170,6 +201,9 @@ pub struct Item {
     /// Whether the owner already answered it (see [`Arrived::answered`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub answered: bool,
+    /// How it asks the owner directly, if it does (see [`Arrived::ask`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -221,6 +255,7 @@ impl Item {
             account: arrived.account,
             cc_only: arrived.cc_only,
             answered: arrived.answered,
+            ask: arrived.ask,
         }
     }
 
@@ -348,6 +383,7 @@ mod tests {
             account: None,
             cc_only: false,
             answered: false,
+            ask: None,
         }
     }
 

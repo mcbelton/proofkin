@@ -217,7 +217,28 @@ A request is in one of these states:
 | `waiting` | Triage says it needs action. It waits for you |
 | `new` | Not triaged yet, or to be triaged again. The panel says why when it can: the Inbox is off, or triage can't run |
 | `triaged` | Triage says it is for your information or needs nothing |
-| `ignored` | You ignored it. A later message about it doesn't bring it back. Retriage does |
+| `ignored` | You ignored it. A later message about it doesn't bring it back, but a new direct ask does (see [Coming back](#an-ignored-request-coming-back)). Retriage and stop ignoring also bring it back |
+
+### An ignored request coming back
+
+A request you ignored comes back when someone asks you directly again: it waits for you once
+more, is triaged again, and says who asked, how and when ("Back: Bob asked you again, 09:41",
+in your local time), until you ignore it again. Chatter that only joins the thread leaves it
+ignored. A **direct ask** is:
+
+| Source | A direct ask | Chatter |
+| --- | --- | --- |
+| Teams | A new message that @mentions you, or a new message in a one-on-one chat | Other messages in a chat, channel or thread |
+| Mail | A new message that @mentions you (an Outlook mention), or one sent to you alone, with no one else on To or Cc | Other mail |
+| GitHub | A new notification that you were assigned or asked to review, unless its newest change is a comment | Comments, and a mention alone (notifications can't tell a new mention from a comment) |
+| Azure DevOps | A pull request newly listed for your review, or a work item assigned to you since the agent's last look | Other comments and state changes |
+
+In the [Inbox panel](#the-inbox-panel), **Ignored** keeps the requests you ignored, each with
+**Stop ignoring**, which puts it back where its triage left it: waiting if triage said it needs
+action or handed it to you; triaged if triage said it is for your information or needs nothing;
+new if it has no current triage. A request that came back shows its "Back:" line instead.
+Once you stop ignoring one, **Undo** shows inline on its row, in **Ignore**'s place, and
+ignores it again.
 
 ## Triage
 
@@ -301,6 +322,8 @@ Boards work item assigned to you in your repositories ([Work items](#work-items)
 - [Policies](#policies): `off`, `practice`, `ask` and `auto`, in each repository
 - [Approvals](#approvals): approving asks you unless you opt a repository in
 - [The away rule](#the-away-rule): `auto` acts only while you are away, or always
+- [The Rule of Two](#the-rule-of-two): `auto` asks for a handler that reads untrusted text,
+  reaches private data and acts outside Proofkin
 - [The stand-in's rules for every action](#the-stand-ins-rules-for-every-action)
 - [What the actions do](#what-the-actions-do), and [Undo](#undo)
 - [Follows](#follows): following what a request names until it is done
@@ -341,7 +364,8 @@ In the web UI, open **Settings › Inbox**. **Inbox actions** lists your handler
 whether it is on, a **Practice** badge while it practices, the built-in handler it was made
 from, what it covers, whether it practices or is live, where it takes requests, its actions and
 their policies, when `auto` acts, its follow, instructions, skills, tools and budget, a
-built-in handler's own settings, and **Change…**, **Turn off** (or **Turn on**) and **Remove**,
+built-in handler's own settings, its **Rule of Two** (see below), and **Change…**, **Turn off**
+(or **Turn on**) and **Remove**,
 which runs at once and offers **Undo** on the handler's card for ten minutes (its follows that
 stopped meanwhile stay stopped). Under them, **What it follows now** lists the handler's follows that still
 follow, each with where it stands, its runs and looks, when it looks next and its deadline:
@@ -379,6 +403,13 @@ its buttons stay in view while its sections scroll:
   may require a human reviewer, and once saved the card says so too, as it does when you take
   live a handler that approves on its own somewhere;
 - **When auto acts**: only while you are away, or always;
+- **Rule of Two**: three chips, **reads untrusted text**, **reads private data** and **posts or
+  changes state**, each saying `yes` or `no`, as the card shows them. As you change the form, it
+  asks the agent again once you pause (`POST /api/inbox/actions/rule-of-two`, which saves
+  nothing). When all three hold, each policy at `auto` still shows **Auto**, with the note
+  **acts as Ask: Rule of Two** under it (the card's actions say so too), and the form says which
+  leg to drop, such as unticking a place or a tool, to let it act on its own. A form the agent
+  can't check yet keeps the chips it showed; saving says what is wrong;
 - **Pull request reviews**, only for a handler made from `pr-review`: the most lines and files a
   pull request it reviews may change, how many times a day it reviews a pull request, the
   reply's tone (each place's own, or professional, friendly or brief) and the squad whose
@@ -510,7 +541,8 @@ automatic approvals are forbidden by PROOFKIN_APPROVE_AUTO: where a handler appr
 `list --json` answers as `GET /api/inbox/actions` does: each handler's settings, with whether
 it is on, whether it practices or is live (`mode`), where it takes requests (`places`, empty
 for everywhere), what its kind covers for triage (`about_shown`), a built-in handler's own
-settings in words (`settings_shown`, each `{name, value}`) and the handler in words (`shown`);
+settings in words (`settings_shown`, each `{name, value}`), the handler in words (`shown`) and
+its legs of the Rule of Two (`rule_of_two`, see [The Rule of Two](#the-rule-of-two));
 each action with what it does and its policy when none is given; the policies; the places a
 handler may take requests in, each with what it is (`places`); the built-in handlers, each with
 what a handler made from it starts with (its `mode`, `actions` and `follow`, and its own
@@ -588,12 +620,14 @@ proposal about no repository goes by the policy for the rest.
 | `off` | Nothing. Its model isn't offered the action there, and a proposal of an action turned off since its run says it was off |
 | `practice` | The action drafts the exact change it would make, for you to grade, as the stand-in's [places practice](stand-in.md#practicing-in-a-place-before-going-live) does: **good**, **small edits** (with the text as you edited it) or **wrong** (with a note if you want). Nothing is made |
 | `ask` | The exact change waits for your sign-off, as Chat's actions do. You can edit its text first. Signing off names the change's SHA-256, so a change that is no longer the one you were shown is refused. Then exactly that change is made, once. You can decline it instead |
-| `auto` | The change is made at once, within the handler's limits. Where they don't let it, it asks you instead, saying why |
+| `auto` | The change is made at once, within the handler's limits. Where they don't let it, it asks you instead, saying why. A handler with all three legs of [the Rule of Two](#the-rule-of-two) acts as `ask` |
 
 Each proposal goes by the policy of the moment Proofkin acts on it, right after its run, so a
 policy you changed meanwhile counts, and a handler turned off or removed meanwhile does nothing
 with it. `auto` asks you instead, saying why, when:
 
+- **the handler has all three legs of the Rule of Two** (see
+  [The Rule of Two](#the-rule-of-two));
 - **it would approve** outside the repositories you opted in, or while automatic approvals are
   forbidden (see [Approvals](#approvals));
 - **you aren't away**, unless the handler acts always (see [The away rule](#the-away-rule));
@@ -657,6 +691,44 @@ An approval is in your name, so approving stays yours:
   approval off.*, as Proofkin's automatic approvals do, so that readers and audits can tell it
   from a person's. One you signed off says *Approved by Alice Smith, who signed this approval
   off in their Inbox.* The handler's text comes after.
+
+### The Rule of Two
+
+An action may run alone (`auto`) only if its handler has at most two of these three **legs**:
+
+| Leg | Its chip | Worked out from |
+| --- | --- | --- |
+| It reads input someone untrusted wrote | **reads untrusted text** | The handler's places: it takes requests in Teams (1:1 chats, group chats or channels) or your mail, or everywhere, where anyone who can reach you writes. GitHub and Azure DevOps don't count: their requests come only from the private repositories and projects the Inbox reads, which only people with access write in |
+| It reaches private data or systems | **reads private data** | Its skills, which carry your knowledge, and its MCP tools, Work IQ's among them |
+| It changes state or speaks outside Proofkin | **posts or changes state** | Its actions at `auto`, by their policy or a repository's own: a reply, comment, review, approval (only in a repository you opted in), filing or plan. A plan counts since nothing holds it to Proofkin alone: its steps may write to its tracking issue or work item, or open a pull request |
+
+With one or two legs, `auto` acts alone, within the handler's limits and the
+[away rule](#the-away-rule). With all three, one message from a stranger could make Proofkin
+leak data or act in your name, so its `auto` **acts as `ask`**: the change waits for your
+sign-off, as `ask` does. For example, a handler that reads a Teams message, has Work IQ access
+and posts in your name has all three.
+
+- **Each handler shows its three legs as chips**, on its card in **Settings › Inbox** and in
+  **Add a handler…** and **Change…**, which update as you tick places, actions, skills and
+  tools.
+- **The policy select still shows Auto**, with the note "acts as Ask: Rule of Two".
+- **The dialog says which leg to drop**, so the action can act alone: for example "untick
+  Teams", "remove Work IQ", or "Reply → Practice". Dropping any one leg lets `auto` act. A
+  leg is dropped by unticking Teams and Mail under the handler's places, removing its skills
+  and MCP tools, or setting its outside actions to `practice` (or `ask`). With all three, the
+  handler's `auto` asks even when it acts always, its plans and their follows' runs included.
+- **The record says why.** A proposal's record keeps the policy it went by (`ask`) and why: the
+  Rule of Two, with its three legs. The Inbox panel shows it with the policy, as it shows
+  other reasons `auto` asked instead.
+- **Approving** still never runs alone without the per-repository opt-in (see
+  [Approvals](#approvals)); the Rule of Two only adds to what asks.
+- **A follow too.** Where a handler's follow acts later, such as its note handing a request
+  over to you (see [Follows](#follows)), the rule applies when it acts: a handler with all
+  three legs then asks, and the follow's record says so.
+
+The Rule of Two doesn't cover the stand-in's own live replies to questions: those go live per
+place after practice and evals (see [stand-in.md](stand-in.md)), and whether the rule applies
+to them is a separate decision.
 
 ### The away rule
 
@@ -1296,7 +1368,12 @@ the fields it is given. `mode` is `practice` or `live`; `places` a list of place
 for everywhere; and `settings`, an object of a built-in handler's own settings, changes only
 those it names, `null` putting one back at its default (`{"settings": {"max_lines": 800,
 "tone": null}}`). A handler `POST` makes from a built-in (`builtin`) starts with its mode,
-actions and follow, with what the body gives set over them.
+actions and follow, with what the body gives set over them. `POST
+/api/inbox/actions/rule-of-two` takes the body `POST /api/inbox/actions` takes, its `kind`
+optional, and answers the handler's legs of the Rule of Two without adding it: `{"untrusted",
+"private", "outside", "acts_as_ask", "drop"}`, `drop` holding one way to drop each leg it has
+(see [The Rule of Two](#the-rule-of-two)). Each handler the API answers carries the same as
+`rule_of_two`.
 
 A run's proposals show what Proofkin did with each (`acted`), with the SHA-256 of a drafted
 change (`digest`), and for a change made, whether it can be undone (`undo`: `can`, and `why`
@@ -1348,7 +1425,10 @@ view at any width: on a phone it opens the **Tasks** tab (never **Conversation**
 expands the pane and the panel if they are folded. Its head says in one line what the Inbox is;
 **How the Inbox works**, folded under it, says the rest. It lists the requests waiting for you
 first, then those not triaged yet, then the rest, each group newest first. Ignored requests
-are folded under **Ignored**. Its head counts the requests waiting for you, and the changes
+are folded under **Ignored**, each with **Stop ignoring** (as **Triage again** does today),
+and one that came back on a new direct ask shows "Back: Bob asked you again, 09:41" (see
+[An ignored request coming back](#an-ignored-request-coming-back)). Its head counts the
+requests waiting for you, and the changes
 that wait for your sign-off and the practice drafts that wait for your grade. Each request
 shows:
 
@@ -1363,7 +1443,9 @@ failing. A practice draft's grade is confirmed as "Graded the draft: small edits
 A request itself offers only four buttons:
 
 - **Open**: opens it where it was asked, in a new tab. It shows only for https links;
-- **Ignore**: focus goes to the next request, or to the **Ignored** fold when none is left;
+- **Ignore**: focus goes to the next request, or to the **Ignored** fold when none is left.
+  There the row offers **Stop ignoring**, and once you stop ignoring it, **Undo** shows inline
+  on the row in **Ignore**'s place;
 - **Triage again**;
 - **Grade…**.
 
@@ -1402,8 +1484,9 @@ it.
 | Command | What it does |
 | --- | --- |
 | `proofkin inbox list [--state waiting\|new\|triaged\|ignored] [--all] [--json] --profile P` | Lists the requests in the panel's order, one line each: its ID, state, what triage said, and when and where it was last asked (a Teams place by its topic or channel's name, as the panel shows it), then what it is about. Ignored requests are left out unless you add `--all` or `--state ignored`. `--json` adds how often triage was right, per kind |
-| `proofkin inbox show <id> [--json] --profile P` | Shows a request: each place it was asked, with its link; what it is about; its triage, with why, how sure and by which model; your grade; and its items |
-| `proofkin inbox ignore <id> --profile P` | Ignores a request |
+| `proofkin inbox show <id> [--json] --profile P` | Shows a request: each place it was asked, with its link; what it is about; its triage, with why, how sure and by which model; your grade; who asked you again, how and when, if it came back after you ignored it; and its items |
+| `proofkin inbox ignore <id> --profile P` | Ignores a request, until someone asks you directly again |
+| `proofkin inbox unignore <id> --profile P` | Stops ignoring a request: it goes back where its triage left it. Refuses a request that isn't ignored |
 | `proofkin inbox retriage <id> --profile P` | Has a request triaged again at the agent's next look, ignored or not |
 | `proofkin inbox digest [--daily on\|off] [--json] --profile P` | Says where the daily digest goes and where the last one went, and shows what it would hold now; `--daily` turns it on or off |
 | `proofkin inbox repo list [--json] --profile P` | Lists each connected repository's Inbox settings |
