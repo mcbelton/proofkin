@@ -25657,12 +25657,11 @@ async fn a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_tu
     let counted = |state: ToolState| Progress {
         tools: Some(ToolSummary {
             category: ToolCategory::Microsoft365,
-            // A peer's sources, as this agent keeps them: known ones, once each.
+            // A peer's sources, as this agent keeps them: all known, once each and in order.
             sources: vec![
                 ToolCategory::Calendar,
                 ToolCategory::Mail,
                 ToolCategory::Mail,
-                ToolCategory::Microsoft365,
             ],
             queued: Some(1),
             running: 2,
