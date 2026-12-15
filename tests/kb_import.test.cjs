@@ -93,12 +93,13 @@ async function fill(topic, keep, most) {
   }
 }
 
-/// Submits the dialog; the request's button is disabled and says so while it runs.
+/// Submits the dialog; the request's button is busy (aria-disabled, #2670) and says so while it runs.
 async function importing() {
   const done = fire($("#kb-import-form"), "submit");
-  if (submit.disabled) assert.equal(submit.textContent, "Importing…");
+  assert.ok(!submit.disabled, "never disabled: it keeps its focus");
+  if (submit.getAttribute("aria-disabled") === "true") assert.equal(submit.textContent, "Importing…");
   await done;
-  assert.ok(!submit.disabled);
+  assert.ok(!submit.disabled && !submit.hasAttribute("aria-disabled"));
   assert.equal(submit.textContent, "Import topic");
 }
 

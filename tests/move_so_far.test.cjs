@@ -34,6 +34,7 @@ class Node {
     this.value = children[0]?.attrs.value ?? "";
   }
   setAttribute(name, value) { this.attrs[name] = value; }
+  removeAttribute(name) { delete this.attrs[name]; }
   addEventListener(name, f) { this.listeners[name] = f; }
   focus() {}
   showModal() { this.open = true; }
@@ -96,10 +97,14 @@ const facts = () => {
   return pairs;
 };
 /** The dialog's buttons: Move now (when shown) and its primary one, with whether each is
- * disabled. */
+ * aria-disabled. Neither is ever disabled, so it keeps the focus (#2670). */
+const held = (button) => {
+  assert.ok(!button.disabled, `${button.textContent} is never disabled`);
+  return button.attrs["aria-disabled"] === "true";
+};
 const buttons = () => [
-  ...(part("#move-now").hidden ? [] : [[part("#move-now").textContent, part("#move-now").disabled]]),
-  [part("#move-submit").textContent, part("#move-submit").disabled],
+  ...(part("#move-now").hidden ? [] : [[part("#move-now").textContent, held(part("#move-now"))]]),
+  [part("#move-submit").textContent, held(part("#move-submit"))],
 ];
 
 const url = "https://github.com/acme/app/pull/7";
@@ -279,6 +284,17 @@ const soFar = (more) => ({
   page.openGroupMoveDialog({ plan: 3, steps: [checking] }, null);
   assert.deepEqual([calls.length, facts(), buttons()], [asked, [], [["Move steps", false]]]);
 
+  // Nothing to move it to: its button stays enabled (#2670); pressed, it says why under the
+  // form, with the focus on the field, and sends nothing.
+  const { peers, squads } = page.state;
+  Object.assign(page.state, { peers: [peers[0]], squads: [] });
+  page.openMoveDialog(step({ phase: "queued", text: "waiting for a free slot" }), null);
+  assert.equal(part("#move-to").value, "");
+  assert.deepEqual(buttons(), [["Move step", false]], "an incomplete form keeps its button");
+  await page.submitMove(event);
+  assert.equal(calls.length, asked);
+  assert.equal(part("#move-error").textContent, "No other peer or squad is connected to move it to.");
+  Object.assign(page.state, { peers, squads });
   console.log("ok: the Move dialog says how far a running step got and moves it now or when its attempt ends");
 })().catch((error) => {
   console.error(error);

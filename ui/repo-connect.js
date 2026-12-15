@@ -237,7 +237,8 @@ async function submitRepoConnect(e) {
   }
   const button = $("#repo-connect-submit");
   repoConnect.busy = true;
-  button.disabled = true;
+  // Busy, aria-disabled (#2670): it keeps its focus, and repoConnect.busy ignores another press.
+  button.setAttribute("aria-disabled", "true");
   button.textContent = "Checking…";
   try {
     // The owner picks from the accounts offered for this URL: not one they haven't seen yet.
@@ -266,7 +267,7 @@ async function submitRepoConnect(e) {
     error.textContent = err.message;
   } finally {
     repoConnect.busy = false;
-    button.disabled = false;
+    button.removeAttribute("aria-disabled");
     button.textContent = "Connect and review…";
   }
 }

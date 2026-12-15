@@ -144,7 +144,7 @@ async function openAddCi(name, button) {
     return;
   }
   const ok = await confirmDialog({
-    title: `Add CI to ${name}?`, body: res.summary, confirm: "Open pull request", focusFallback: () => button,
+    title: `Add CI to ${name}?`, body: res.summary, confirm: "Open pull request", irreversible: true, focusFallback: () => button,
   });
   if (!ok) return;
   busy("Opening…");
@@ -297,18 +297,16 @@ async function signInAnother() {
   const scopes = [["#github-new-project", "project"], ["#github-new-workflow", "workflow"]]
     .filter(([id]) => $(id).checked).map(([, scope]) => scope);
   const button = $("#github-new-btn");
-  button.disabled = true;
+  if (buttonBusy(button)) return;
   $("#github-error").textContent = "";
   try {
-    const res = await api("/api/github/login/new", {
+    const res = await busyButton(button, "Signing in…", () => api("/api/github/login/new", {
       method: "POST", body: JSON.stringify({ host: $("#github-new-host").value.trim() || "github.com", scopes }),
-    });
+    }));
     $("#github-dialog").close();
     showGhFlow(res.flow);
   } catch (err) {
     $("#github-error").textContent = err.message;
-  } finally {
-    button.disabled = false;
   }
 }
 
@@ -428,10 +426,10 @@ function openRepoDialog() {
 async function submitRepo(e) {
   e.preventDefault();
   const button = $("#repo-submit");
-  button.disabled = true;
+  if (buttonBusy(button)) return;
   $("#repo-error").textContent = "Cloning…";
   try {
-    const res = await api("/api/repos", {
+    const res = await busyButton(button, "Cloning…", () => api("/api/repos", {
       method: "POST",
       body: JSON.stringify({
         repo: $("#repo-slug").value.trim(),
@@ -440,7 +438,7 @@ async function submitRepo(e) {
         checks: $("#repo-checks").value.split("\n"),
         grant: [...document.querySelectorAll("#repo-grant input:checked")].map((i) => i.value),
       }),
-    });
+    }));
     $("#repo-dialog").close();
     toast(`Linked as folder ${res.name} (${res.branch})`);
     await loadGithub();
@@ -453,20 +451,16 @@ async function submitRepo(e) {
     });
   } catch (err) {
     $("#repo-error").textContent = err.message;
-  } finally {
-    button.disabled = false;
   }
 }
 
 async function syncRepo(r, button) {
-  button.disabled = true;
   try {
-    const res = await api(`/api/repos/${encodeURIComponent(r.name)}/sync`, { method: "POST" });
-    toast(`${r.name}: ${res.branch} at ${res.head}`);
+    const res = await busyButton(button, "Syncing…", () =>
+      api(`/api/repos/${encodeURIComponent(r.name)}/sync`, { method: "POST" }));
+    if (res) toast(`${r.name}: ${res.branch} at ${res.head}`);
   } catch (err) {
     toast(err.message, "error");
-  } finally {
-    button.disabled = false;
   }
 }
 
@@ -476,6 +470,7 @@ async function unlinkRepo(r) {
     body: `Peers can no longer use the folder ${r.name}. The clone and its branches stay on this machine.`,
     confirm: "Stop sharing repository",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -553,30 +548,30 @@ async function submitRepoNew(e) {
   }
   const button = $("#repo-new-submit");
   repoNew.busy = true;
-  button.disabled = true;
-  button.textContent = "Checking…";
   try {
-    const { plan } = await api("/api/new-repo", { method: "POST", body: JSON.stringify({ ...body, confirm: false }) });
-    const ok = await confirmDialog({
-      title: `Create ${plan.visibility} ${plan.slug}?`,
-      body: `${plan.summary} Its first commit: ${plan.files.join(", ")}.`,
-      confirm: "Create repository",
-      focusFallback: () => $("#repo-new-submit"),
+    await busyButton(button, "Checking…", async () => {
+      const { plan } = await api("/api/new-repo", { method: "POST", body: JSON.stringify({ ...body, confirm: false }) });
+      const ok = await confirmDialog({
+        title: `Create ${plan.visibility} ${plan.slug}?`,
+        body: `${plan.summary} Its first commit: ${plan.files.join(", ")}.`,
+        confirm: "Create repository",
+        irreversible: true,
+        focusFallback: () => $("#repo-new-submit"),
+      });
+      if (!ok) {
+        error.textContent = "Nothing was created.";
+        return;
+      }
+      button.textContent = "Creating…";
+      const answer = await api("/api/new-repo", { method: "POST", body: JSON.stringify({ ...body, confirm: true }) });
+      repoNewDone(answer);
+      loadGithub().catch(() => {});
     });
-    if (!ok) {
-      error.textContent = "Nothing was created.";
-      return;
-    }
-    button.textContent = "Creating…";
-    const answer = await api("/api/new-repo", { method: "POST", body: JSON.stringify({ ...body, confirm: true }) });
-    repoNewDone(answer);
-    loadGithub().catch(() => {});
   } catch (err) {
     // What was typed stays; the server says what is wrong.
     error.textContent = err.message;
   } finally {
     repoNew.busy = false;
-    button.disabled = false;
     button.textContent = "Review and create…";
   }
 }
@@ -664,22 +659,20 @@ async function submitPr(e) {
   e.preventDefault();
   if (!prTarget) return;
   const button = $("#pr-submit");
-  button.disabled = true;
+  if (buttonBusy(button)) return;
   $("#pr-error").textContent = "Pushing…";
   try {
-    const res = await api(`/api/repos/${encodeURIComponent(prTarget.repo.name)}/pr`, {
+    const res = await busyButton(button, "Pushing…", () => api(`/api/repos/${encodeURIComponent(prTarget.repo.name)}/pr`, {
       method: "POST",
       body: JSON.stringify({
         branch: prTarget.branch, title: $("#pr-title").value, body: $("#pr-body").value, proof: $("#pr-proof").checked,
       }),
-    });
+    }));
     $("#pr-dialog").close();
     toast(`Pull request opened${res.proof ? " with its proof" : ""}: ${res.url}`);
     window.open(res.url, "_blank", "noopener");
   } catch (err) {
     $("#pr-error").textContent = err.message;
-  } finally {
-    button.disabled = false;
   }
 }
 

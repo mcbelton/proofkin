@@ -42,7 +42,10 @@ const sandbox = Object.assign(loadApp({}), {
   statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),
   resumeOffer: () => ({}), resumeCardLine: () => null, icon: () => null, ICONS: {},
   resumeAnd: (words) => words.join(" and "), autoResumeEnabled: true,
-  renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
+  renderSquads: () => {}, loadBadge: () => null, clearTimeout, console,
+  // An Undo's 10-minute window doesn't keep the test running.
+  setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
+  undoOffers: new Map(),
   renderMergeCard() {},
 });
 for (const file of ["plan-family.js", "task-clear.js", "pane-filter.js", "pane-find.js", "task-groups.js"]) {
@@ -375,19 +378,6 @@ async function filterCases() {
   }
 }
 
-/** Clicks `button`, which asks in the confirmation dialog, says yes, and gives its title. */
-async function confirming(button) {
-  const done = fire(button, "click");
-  const dialog = $("#confirm-dialog");
-  assert.ok(dialog.open, "it asks first");
-  const title = $("#confirm-h").textContent;
-  const said = $("#confirm-body").textContent;
-  dialog.returnValue = "ok";
-  dialog.close();
-  await done;
-  return { title, said };
-}
-
 async function findCases() {
   // The find applies on top of the filters: the counts and what is shown say so.
   const { find } = open();
@@ -407,7 +397,8 @@ async function findCases() {
   open();
   assert.equal(G.taskGroupsShown(), null, "nothing hidden: nothing to scope");
 
-  // Clear finished and Select failed act on the cards shown, and say what the rest are.
+  // Clear finished and Select failed act on the cards shown, and say what the rest are. Clear
+  // finished clears at once, with an Undo that names what stays hidden (#2672).
   open("#tasks?q=plan%3A30");
   assert.equal($("#clear-tasks-why").textContent, "Clears the 1 finished shown; 3 more are hidden and stay");
   assert.equal($("#task-failed-count").textContent, "2 failed hidden");
@@ -415,20 +406,22 @@ async function findCases() {
   answer = (r) => {
     assert.equal(r.method, "DELETE");
     assert.deepEqual(JSON.parse(r.body), { plans: [30], tasks: [] }, "only the one shown");
-    return { body: { cleared: 1, tasks: TASKS().filter((t) => t.plan !== 30) } };
+    return { body: { cleared: 1, tasks: TASKS().filter((t) => t.plan !== 30), undo: { cleared: "c1", undo_ms: 600000 } } };
   };
-  const asked = await confirming($("#clear-tasks-btn"));
-  assert.equal(asked.title, "Clear the 1 plan shown?");
-  assert.match(asked.said, /3 more finished are hidden and stay\./);
+  await fire($("#clear-tasks-btn"), "click");
+  assert.ok(!$("#confirm-dialog").open, "recoverable: it doesn't ask first");
   assert.equal(requests.length, 1);
-  assert.equal(toasts.at(-1), "Cleared 1 plan. 3 more finished are hidden and stay.");
+  assert.equal($("#task-clear-undo").querySelector('[data-undo="tasks:c1"]').parentNode.children[0].textContent,
+    "Cleared the 1 plan shown; 3 more finished are hidden and stay: Undo brings it back for 10 minutes.");
   assert.equal(countOf("ended"), "0 of 3", "the hidden ones stay, still hidden by the find");
   assert.ok($('#task-group-ended [data-task="8"]') && $('#task-group-ended [data-task="5"]'));
 
   open("#tasks?on=carol");
   assert.equal($("#task-failed-count").textContent, "1 failed, kept until you clear them; 1 more failed hidden");
   assert.equal($("#clear-tasks-why").textContent, "Nothing finished is shown: 4 are hidden");
-  assert.ok($("#clear-tasks-btn").disabled);
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), "true");
+  await fire($("#clear-tasks-btn"), "click");
+  assert.equal(requests.length, 1, "nothing finished shown: nothing is sent");
   await fire($("#select-failed-head-btn"), "click");
   assert.deepEqual(document.querySelectorAll("#task-list input[data-clear]").filter((b) => b.checked)
     .map((b) => b.getAttribute("data-clear")), ["task:9"], "only the failed one shown");

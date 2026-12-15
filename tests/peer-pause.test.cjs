@@ -58,7 +58,7 @@ peerPausePending.add("boss1");
 renderPeers();
 const buttonsOf = (node) => (node?.tag ? [...(node.tag === "button" ? [node] : []), ...node.children.flatMap(buttonsOf)] : []);
 const saving = buttonsOf(peers.rows[0]).find((b) => b.children.includes("Saving…"));
-assert.deepEqual([saving.attrs.disabled, saving.attrs["aria-label"]], [true, null]);
+assert.deepEqual([saving.attrs["aria-disabled"], Boolean(saving.attrs.disabled), saving.attrs["aria-label"]], ["true", false, null]);
 peerPausePending.delete("boss1");
 
 // The allowlist: a peer that may run tasks here says so, with its access, limit and folders;

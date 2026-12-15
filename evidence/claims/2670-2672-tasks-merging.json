@@ -1,0 +1,50 @@
+{
+  "claims": [
+    {
+      "id": "UX-2670-TASKS-BUSY-BUTTONS",
+      "area": "web-ui",
+      "claim": "In Tasks, on plan and step cards and on the Merging card, a button whose request runs is busy (#2670): aria-disabled=\"true\", never disabled, saying what it does (\"Clearing…\", \"Resuming…\", \"Approving…\"), and pressed again it sends nothing. A button the card draws again while its request runs (Resume, Try the merge again, Release hold, Merge anyway, Ask again, the Merging switches) is drawn busy and keeps the focus it had; once the request ends, well or not, it is as it was. A button that can't act now (Clear finished with nothing to clear) is aria-disabled with its reason and does nothing when pressed.",
+      "tests": [
+        "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card",
+        "ui::step_cards_offer_the_right_retry_or_link_to_the_resumed_run",
+        "ui::a_resume_past_15_s_keeps_its_button_busy_until_the_agent_answers",
+        "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume",
+        "ui::ask_again_is_offered_on_a_cancelled_chat_question_and_links_the_two_cards",
+        "ui::a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking",
+        "ui::the_plan_card_shows_the_place_in_the_merge_queue",
+        "ui::the_merging_card_switches_show_their_state_and_set_it",
+        "ui::the_held_pull_requests_list_shows_each_hold_and_releases_one_after_asking",
+        "ui::a_held_pull_requests_card_says_main_is_failing_and_offers_merge_anyway",
+        "ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline"
+      ]
+    },
+    {
+      "id": "UX-2670-APPROVE-MERGE-IDEMPOTENCY-KEY",
+      "area": "web-ui",
+      "claim": "Approve (an approval request, a lesson's pull request) and Merge (Try the merge again, Merge anyway) send an Idempotency-Key header: the same key for a retry after a refusal or a failure, a new one once a request went through, so a double click or a retry can't approve or merge twice. Decline sends none.",
+      "tests": [
+        "ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline",
+        "ui::try_the_merge_again_shows_only_on_a_merge_left_to_its_owner",
+        "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for",
+        "ui::a_held_pull_requests_card_says_main_is_failing_and_offers_merge_anyway"
+      ]
+    },
+    {
+      "id": "UX-2670-MOVE-INCOMPLETE",
+      "area": "web-ui",
+      "claim": "The Move dialog's primary button is aria-disabled only while it sends or reads how far the step got, never because the form is incomplete: with no other peer or squad to move the step to it stays enabled and, pressed, says \"No other peer or squad is connected to move it to.\" under the form, focuses the field and sends nothing.",
+      "tests": [
+        "ui::the_move_dialog_says_how_far_a_running_step_got_and_moves_it_now_or_when_its_attempt_ends"
+      ]
+    },
+    {
+      "id": "UX-2672-CLEAR-TASKS-UNDO",
+      "area": "web-ui",
+      "claim": "Clearing plans and tasks is recoverable, so Clear finished, Clear selected and Clear finished under the filters or the find run at once, with no confirmation (#2672), and offer an inline Undo under the Tasks head that says what was cleared and what stays (\"Cleared 3 finished tasks; failed ones stay\", \"3 more finished are hidden and stay\"), said once in a polite status, not in a toast. Undo sends POST /api/tasks/restore with the clear's id and draws the cards it brings back, moving the focus to the Tasks heading; a refusal shows by the Undo in the agent's words and the Undo stays. An answer with no undo shows a toast and offers no Undo.",
+      "tests": [
+        "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    }
+  ]
+}

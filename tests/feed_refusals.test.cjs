@@ -12,6 +12,19 @@ const el = (tag, attrs, ...children) => ({
   tag, attrs, children: children.filter(Boolean), dataset: { peer: attrs["data-peer"] },
   textContent: attrs.text ?? children.filter((child) => typeof child === "string").join(""),
   remove() { this.removed = true; },
+  // What a busy button (markBusy, #2670) uses.
+  attributes: new Map(),
+  get childNodes() { return this.children; },
+  hasAttribute(name) { return this.attributes.has(name); },
+  getAttribute(name) { return this.attributes.get(name) ?? null; },
+  setAttribute(name, value) { this.attributes.set(name, String(value)); },
+  removeAttribute(name) { this.attributes.delete(name); },
+  addEventListener() {},
+  removeEventListener() {},
+  replaceChildren(...nodes) {
+    this.children = nodes;
+    this.textContent = nodes.filter((child) => typeof child === "string").join("");
+  },
 });
 const nodes = (node) => !node || typeof node === "string" || node.removed
   ? [] : [node, ...node.children.flatMap(nodes)];

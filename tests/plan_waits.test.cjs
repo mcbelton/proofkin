@@ -103,7 +103,8 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   assert.equal(runAfter.attrs["aria-label"], "Run after it: wait for plan 175");
   assert.equal(button(items[1], "Run after it"), undefined, "a pull request outside the tracker repository");
 
-  // Run after it adds the wait: while it does, its button is disabled and says so.
+  // Run after it adds the wait: while it does, its button is busy (aria-disabled, never
+  // disabled, #2670) and says so.
   let release;
   answer = () => new Promise((resolve) => { release = resolve; });
   const adding = runAfter.on.click();
@@ -112,14 +113,14 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { wait: "plan 175" });
   const busy = find(drawn[0], (n) => n.tag === "button" && n.attrs["data-wait-for"] === "9:plan 175");
   assert.equal(busy.textContent, "Adding…");
-  assert.equal(busy.attrs.disabled, "");
+  assert.deepEqual([busy.attrs["aria-disabled"], busy.attrs.disabled], ["true", undefined]);
   // A second click while it runs sends nothing.
   await busy.on.click();
   assert.equal(calls.length, 1);
   release({ message: "Plan 9 waits for plan 175" });
   await adding;
   assert.deepEqual(toasts.at(-1), { text: "Plan 9 waits for plan 175", kind: undefined });
-  assert.equal(button(drawn[0], "Run after it").attrs.disabled, undefined);
+  assert.equal(button(drawn[0], "Run after it").attrs["aria-disabled"], undefined);
 
   // A refusal shows in the server's words.
   answer = async () => { throw new Error("plan 175 waits for plan 9: waiting for it would never end"); };

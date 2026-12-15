@@ -90,8 +90,9 @@ function take(name) {
 }
 
 /** What a browser always gives the page's script, for a sandbox that doesn't fake it: api()
- * cancels a request with an AbortController past its limit, which a timer sets. */
-const BROWSER = { AbortController, setTimeout, clearTimeout };
+ * cancels a request with an AbortController past its limit, which a timer sets, and a busy
+ * button's idempotency key is random (crypto.getRandomValues). */
+const BROWSER = { AbortController, setTimeout, clearTimeout, crypto: require("node:crypto").webcrypto };
 
 /** Runs every top-level function declaration of app.js's parts in `sandbox` (made a vm context),
  * then `code`, the pieces of app.js (or the test's own lines) the test needs; returns the

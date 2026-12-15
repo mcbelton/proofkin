@@ -121,7 +121,7 @@ async function deleting(name, yes, says) {
   confirm.returnValue = "ok";
   confirm.close();
   await tick();
-  assert.ok(remove.disabled, "Delete topic is disabled while it deletes");
+  assert.ok(((b) => b.getAttribute("aria-disabled") === "true" && !b.disabled)(remove), "Delete topic is busy while it deletes, keeping its focus (#2670)");
   assert.equal(remove.textContent, "Deleting…");
   await done;
   return body;
@@ -147,7 +147,7 @@ async function run() {
   await deleting("payments-release", true, [pay]);
   assert.equal((await raw("GET", "/api/kb/payments-release")).status, 404, "it is deleted");
   assert.ok(!runDialog.open, "the dialog closes");
-  assert.ok(remove.hidden && !remove.disabled);
+  assert.ok(remove.hidden && ((b) => !b.disabled && !b.hasAttribute("aria-disabled"))(remove));
   assert.equal(toasts.at(-1), "Deleted topic payments-release: the stand-in topic pay only takes messages until you change it");
   assert.ok(!listed().some((line) => line.startsWith("payments-release")), `${listed()}`);
   assert.equal(listed().length, 2);
@@ -165,7 +165,7 @@ async function run() {
   assert.equal(error.textContent, missing.body.error);
   assert.equal(error.getAttribute("role"), "alert");
   assert.ok(runDialog.open, "the dialog stays open");
-  assert.ok(!remove.disabled);
+  assert.ok(((b) => !b.disabled && !b.hasAttribute("aria-disabled"))(remove));
   assert.equal(remove.textContent, "Delete topic");
   assert.equal(document.activeElement, remove);
   await fire($("#run-close"), "click");

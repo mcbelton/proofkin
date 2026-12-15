@@ -38,7 +38,10 @@
 //   it joins stacked in one layer, each card saying which run in parallel with it, the fan-in's
 //   card naming each step it applies, a solid arrow from each, in the table, the legend and how
 //   to read the view; joined to one step again in the Builder, it looks as a plan without a
-//   fan-in does.
+//   fan-in does;
+// - `undo`: the Builder removes a step or a claim at once, with no question, and offers its
+//   Undo under the list it left (#2672): Undo puts the plan's text back and the focus on the
+//   card, refuses once the plan changed since, and goes when another plan is drawn.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -72,8 +75,10 @@ class Event {
   }
 }
 const stored = new Map();
-const sandbox = Object.assign(loadApp({}, statement("let graphShown"), statement("let playbooks"), statement("const playbookPicker")), {
+const sandbox = Object.assign(loadApp({}, statement("let graphShown"), statement("let playbooks"), statement("const playbookPicker"),
+  statement("const undoOffers =")), {
   document, Node, Event, HTMLElement: Element, CSS: { escape: (s) => s }, setTimeout, clearTimeout, console,
+  crypto: require("node:crypto").webcrypto,
   localStorage: { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, String(value)) },
   api: async (url, options = {}) => answer(url, options),
   toast: () => {},
@@ -1614,9 +1619,78 @@ async function fanInCases() {
   $("#run-dialog").close();
 }
 
+async function undoCases() {
+  // The plan editor holds a plan with a claim its first step proves; its owner is in the
+  // Builder. A removal runs at once, with no question, and offers its Undo (#2672).
+  answer = (url) => {
+    assert.equal(url, "/api/plans/check");
+    return { ok: true, problems: [], steps: 2, claims: 1 };
+  };
+  const text = ["claim: C-1 The export works.", "a @w1:app claims=C-1 verify=test Do a.", "b after a @w1:app Do b."].join("\n");
+  $("#plan-editor-text").value = text;
+  $("#plan-editor").showModal();
+  Object.defineProperty(Element.prototype, "options", { configurable: true, get() { return this.querySelectorAll("option"); } });
+  Element.prototype.toggleAttribute ??= function toggleAttribute(name, force) {
+    const on = force === undefined ? !this.hasAttribute(name) : Boolean(force);
+    if (on) this.setAttribute(name, "");
+    else this.removeAttribute(name);
+    return on;
+  };
+  const tab = (name) => $("#plan-view").querySelectorAll('[role="radio"]').find((b) => b.textContent === name);
+  await fire(tab("Builder"), "click");
+  await settle();
+  const builder = $("#plan-builder");
+  const button = (label) => builder.querySelectorAll("button").find((b) => b.getAttribute("aria-label") === label);
+  const undo = () => builder.querySelector(".undo-inline");
+
+  // Remove step b: gone from the text at once; under the steps, its Undo says what went and for
+  // how long; the focus is on + Add a step.
+  await fire(button("Remove step b"), "click");
+  await settle();
+  assert.ok(!$("#confirm-dialog")?.open, "no question");
+  assert.deepEqual($("#plan-editor-text").value.split("\n").filter((l) => /^[ab] /.test(l)).map((l) => l[0]), ["a"]);
+  assert.equal(undo().parentNode.getAttribute("data-section"), "steps");
+  assert.equal(undo().querySelector("span").textContent, "Step b removed: Undo brings it back for 5 minutes.");
+  assert.equal(document.activeElement.getAttribute("data-key"), "add-step");
+  // Its Undo puts the plan's text back as it was, and the focus on the card it brought back.
+  undo().querySelector("button").focus();
+  await fire(undo().querySelector("button"), "click");
+  await settle();
+  assert.equal($("#plan-editor-text").value, text);
+  assert.equal(undo(), null);
+  assert.equal(document.activeElement.getAttribute("data-key"), "s1-id");
+
+  // Remove claim C-1, which step a proves: the claim goes from the text, and from step a's
+  // claims; the Undo is under the claims, and stays as the cards are drawn again.
+  await fire(button("Remove claim C-1"), "click");
+  await settle();
+  const removed = $("#plan-editor-text").value;
+  assert.ok(!removed.includes("C-1"), removed);
+  assert.equal(undo().parentNode.getAttribute("data-section"), "claims");
+  assert.equal(document.activeElement.getAttribute("data-key"), "add-claim");
+  await fire(builder.querySelector('[data-key="add-step"]'), "click");
+  await settle();
+  assert.equal(undo().parentNode.getAttribute("data-section"), "claims", "drawn again, the Undo is still offered");
+  // The plan changed since: Undo refuses, saying why, rather than lose that change, and stays.
+  await fire(undo().querySelector("button"), "click");
+  await settle();
+  assert.equal(undo().querySelector(".form-error").textContent,
+    "The plan changed since it was removed: Undo would lose that change.");
+  assert.notEqual($("#plan-editor-text").value, text);
+  // Another plan in the editor: the Undo goes as the Builder draws it.
+  $("#plan-editor-text").value = text;
+  await fire(tab("Graph"), "click");
+  await settle();
+  await fire(tab("Builder"), "click");
+  await settle();
+  assert.equal(undo(), null);
+  assert.equal(sandbox.undoOffered("plan-builder:remove"), null);
+  $("#plan-editor").close();
+}
+
 const sections = {
   editor: editorCases, dialog: dialogCases, live: liveCases, playbook: playbookCases, run: runCases, room: roomCases, help: helpCases,
-  table: tableCases, fit: fitCases, fanin: fanInCases,
+  table: tableCases, fit: fitCases, fanin: fanInCases, undo: undoCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);

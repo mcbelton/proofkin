@@ -97,7 +97,9 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.equal(calls.at(-1).options.method, "POST");
   const busy = button(card.taskNode(step(), true), "Holding…");
   assert.ok(busy, "the button says Holding… while it asks");
-  assert.equal(busy.attrs.disabled, "");
+  // Busy, it stays focusable (#2670): aria-disabled, never disabled.
+  assert.deepEqual([busy.attrs["aria-disabled"], busy.attrs["data-busy"], busy.attrs.disabled],
+    ["true", "", undefined]);
   finish({ message: "Held the merge of step ship of plan 3" });
   await holding;
   assert.equal(card.pauseRequests.size, 0);
@@ -132,7 +134,8 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.equal(calls.length, before, "a cancelled release asks nothing of the agent");
   const [asked] = shared.asked;
   assert.equal(asked.title, "Release the hold on #7?");
-  assert.equal(asked.body, "The boss merges it as soon as it's ready: CI passed and sign-offs approved.");
+  assert.equal(asked.body, "The boss merges it as soon as it's ready: CI passed and sign-offs "
+    + "approved. Once it is merged it can't be held again; the step and its plan go on as they are.");
   assert.equal(asked.confirm, "Release hold on #7");
   assert.equal(asked.irreversible, true);
   // Confirmed, it releases that step's hold, and the button says so while it does.
@@ -146,7 +149,7 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.equal(calls.at(-1).options.method, "POST");
   const busyRelease = button(held(card.taskNode(step({ paused: holdBy }), true))[0], "Releasing…");
   assert.ok(busyRelease, "it says Releasing… while it asks");
-  assert.equal(busyRelease.attrs.disabled, "");
+  assert.deepEqual([busyRelease.attrs["aria-disabled"], busyRelease.attrs.disabled], ["true", undefined]);
   assert.equal(busyRelease.attrs["aria-label"], "Releasing the hold on step ship");
   finish({ message: "Released the merge hold of step ship of plan 3" });
   await releasing;

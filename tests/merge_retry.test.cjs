@@ -13,16 +13,19 @@ const left = { ...ready, waiting: "person", merge_left: true };
 let send;
 let fail;
 const requests = [];
+const keys = [];
 const toasts = [];
 const scope = Object.assign(loadApp({}), {
   state: { runs: [], tasks: [] },
   stepRetryRequests: new Set(),
   stepRetryErrors: new Map(),
+  document: {},
   el: (tag, attrs, ...children) => ({ tag, attrs, children }),
   renderTasks() {},
   loadRuns: async () => {},
   toast: (text) => toasts.push(text),
   api: (url, opts) => {
+    keys.push(opts.headers?.["Idempotency-Key"]);
     requests.push([url, opts.method, JSON.parse(opts.body)]);
     return new Promise((resolve, reject) => { send = resolve; fail = reject; });
   },
@@ -47,12 +50,13 @@ async function cases() {
   assert.equal(button.tag, "button");
   assert.equal(button.children[0], "Try the merge again");
   assert.equal(button.attrs.title, "Ask the boss to check the pull request and merge it again");
-  assert.equal(button.attrs.disabled, false);
+  assert.equal(button.attrs["aria-disabled"], undefined);
 
   const asked = retryStep(live, merge);
   assert.deepEqual(requests, [["/api/pr/merge", "POST", { pr: pull.url }]]);
   const pending = stepRetryNode(live, merge).children[0];
-  assert.equal(pending.attrs.disabled, true);
+  // Busy, it stays focusable (#2670): aria-disabled, never disabled.
+  assert.deepEqual([pending.attrs["aria-disabled"], pending.attrs.disabled], ["true", undefined]);
   assert.equal(pending.children[0], "Merging…");
   send({ message: "Asked the boss to check pull request #1115 and merge it again." });
   await asked;
@@ -67,6 +71,15 @@ async function cases() {
   const error = stepRetryNode(live, merge).children[1];
   assert.equal(error.attrs.role, "alert");
   assert.equal(error.attrs.text, "the boss hasn't left the merge of step ship to you");
+
+  // Each merge it asks for has its own idempotency key (#2670), and asking again after a failure
+  // sends the same one, so the boss can tell a retry from a second merge.
+  const again = retryStep(live, merge);
+  send({ message: "merged" });
+  await again;
+  assert.match(keys[0], /^[0-9a-f]{32}$/);
+  assert.notEqual(keys[1], keys[0], "a merge that worked doesn't lend its key to the next");
+  assert.equal(keys[2], keys[1], "a retry after a failure sends the same key");
   console.log("ok: Try the merge again shows only on a merge left to its owner and asks the boss");
 }
 cases().catch((err) => {

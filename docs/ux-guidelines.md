@@ -34,9 +34,14 @@ not from a standard; where a number is WCAG's, it says so.
 2. **Show the consequence first.** Before anything is kept, run or shared, show
    what will happen: a plugin is reviewed before import, a schedule shows its next
    runs, a plan is checked before it runs.
-3. **Safe by default.** Defaults pick the least power (read-only access for peers,
-   the most restrictive minimum access for MCP servers). Destructive actions ask
-   first, in the page, naming what is lost and what stays.
+3. **Friction follows recoverability.** A recoverable action (ignore, snooze, hold, turn
+   off, pause, clear…) runs at once and offers a timed **Undo**, inline on the row or card it
+   changed, for as long as undoing is still possible. An unrecoverable action, or one that
+   leads to a merge, keeps one in-page confirm that names the object, what is lost and what
+   stays. A typed name is only for the rare irreversible action with a wide reach. A confirm
+   that appears for everything is clicked through for everything (the tiers and every
+   caller's: [Security-sensitive UX](#security-sensitive-ux)). Defaults still pick the least
+   power (read-only access for peers, the most restrictive minimum access for MCP servers).
 4. **Never lose work.** Typed input survives mode switches, dialog backdrop
    clicks and failed requests. Errors leave the form filled in. Closing a changed
    form dialog asks first; a long form whose script sets `dialog.askToClose` (New
@@ -151,8 +156,14 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
 - **Buttons:** one primary button per form or dialog (the action it exists for),
   on the right; Cancel to its left. Labels are verbs with an object ("Import
   plugin", "Save changes"). `.danger` for destructive actions. While a request
-  runs, the button is disabled and says so ("Importing…"). (Proposed: keep focus on a busy
-  button instead; see [Proposed rules](#proposed-rules).)
+  runs, the button is `aria-disabled="true"`, not `disabled`, and says so ("Importing…"):
+  `busyButton()` in `ui/app/10-core.js` keeps its focus, ignores a repeated click, Enter or
+  Space, and restores the button when the request ends, on success and on error. A caller whose
+  request isn't one function uses `markBusy()`, and a button drawn again while it runs
+  `drawnBusy()`; the page holds activation on any busy button before its handlers. It looks like
+  a disabled button, with the focus ring still visible. A `disabled` button can't be focused or
+  read, and loses the keyboard's place mid-action. `tests/ui.rs` lists the few controls the
+  scripts still disable, each with why (checkboxes, options that don't apply).
 - **Icons on buttons** (#1874): a `.btn` that does a common action shows its icon before its
   label: `data-icon="name"` in `ui/index.html`, `"data-icon": "name"` in `el()`. The stylesheet
   draws it (`.btn[data-icon]::before` in `ui/app.css`) as a mask in the text's color, so it
@@ -363,8 +374,10 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   `change`; a refused one shows in its `.form-error` (`role="alert"`) under the field,
   keeping what was typed, and what an edit did is said in a polite live region. The panel
   is drawn again only when its step changed, and keeps the focused field.
-- **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`. It is an
-  `alertdialog`. Every caller passes its own `title` and `confirm`: there is no "Are you
+- **Confirm dialog:** `confirmDialog()` in `app.js`, never `window.confirm`, and only for an
+  unrecoverable action or one that leads to a merge: a recoverable one runs at once with an
+  inline **Undo** (`offerUndo()`, see [Security-sensitive UX](#security-sensitive-ux)). It is
+  an `alertdialog`. Every caller passes its own `title` and `confirm`: there is no "Are you
   sure?" or "OK" to fall back on, and a missing one throws. The title names the object;
   the body says what is lost and what stays; the confirm button says the verb and its
   object ("Delete schedule", "Release hold on #1190", "Start plan 668 now"). `danger`
@@ -555,9 +568,11 @@ what the page shows true, still while someone reads it, and honest when it can't
   Marking something read can show at once; **Approve**, **Merge** and **Send** stay
   "Approving…", "Merging…" and "Sending…" until the server confirms, and carry an idempotency
   key so a second click or a retry can't act twice. Why: a click with no answer gets clicked
-  again, and a merge shown as done before it failed has already been believed. *Proposed:*
-  mark a busy button `aria-disabled`, keeping its focus, instead of `disabled` (see
-  [Proposed rules](#proposed-rules)).
+  again, and a merge shown as done before it failed has already been believed. A busy button
+  is `aria-disabled`, keeping its focus, not `disabled` (see [Buttons](#components)); the key
+  comes from `busyButton()` and stays the same across retries until one succeeds. The agent
+  acts once for a key: a repeat with it gets the first answer, and one sent while the first
+  still runs is refused with 409 (`src/ui/idempotency.rs`).
 - **Needs you is a state of its own.** *To follow:* work that waits for the owner is pinned
   above everything else, says in itself what it is, where, why, since when and what to
   decide, and can't be dismissed until it is resolved. Tasks groups it under **Needs you**
@@ -728,11 +743,13 @@ risk is a queue that hides what matters or looks emptier than it is.
   field messages tie to their field with `aria-describedby` and aren't live regions, so
   several at once don't talk over each other. Why: on a long form the owner can't see which
   field failed.
-- **Don't disable the primary action to say a form is incomplete.** *Proposed:* it stays
-  enabled, and pressing it lands on the summary; options that don't apply are
-  `aria-disabled` with a visible reason. Today a button is disabled while a request runs and
-  a field that doesn't apply says why in its description; both stay until the owner decides
-  (see [Proposed rules](#proposed-rules)). Why: a disabled button gives no hint what's
+- **Don't disable the primary action to say a form is incomplete.** It stays enabled, and
+  pressing it lands on the error summary, or on the first field in error
+  (`formReady()` in `ui/app/10-core.js`): each problem shows under its field and clears as
+  soon as the field passes. Options that don't apply are `aria-disabled`, with their reason
+  visible under them (`notApplicable()`), so they stay focusable and a click on one does
+  nothing. This covers the forms that were disabled until complete (New from an idea's Start,
+  the handler dialog, the plan editor's Run…). Why: a disabled button gives no hint what's
   missing, and can't be focused to read.
 - **A preview step is "check your answers".** It lists the answers with a **Change *field***
   link each, and its one primary button names the action ("Start plan", "Save topics"), not
@@ -774,12 +791,19 @@ risk is a queue that hides what matters or looks emptier than it is.
   Escape meant for a menu must not throw away a paragraph. *To
   follow:* arm the browser's `beforeunload` question only while a form is changed, so a
   reload or a closed tab doesn't lose it either.
-- **The confirm dialog is an alert dialog, with a contract.** `#confirm-dialog` has
+- **The confirm dialog is an alert dialog, with a contract.** It is for the unrecoverable and
+  for what leads to a merge; a recoverable action never opens it (see
+  [Security-sensitive UX](#security-sensitive-ux)). `#confirm-dialog` has
   `role="alertdialog"`, named by its title and described by its body. Where focus starts
   depends on what the action does, not how it looks: on **Cancel** when the action is
   irreversible or leads to a merge (**Release hold…** is not red, and still lands on
   Cancel); on the confirm button otherwise. The caller says so with a flag; red styling
-  (`danger`) decides only the color. Why: a held Enter must not merge a pull request.
+  (`danger`) decides only the color. Escape cancels. Why: a held Enter must not merge a pull
+  request.
+- **A typed name is for the rare irreversible action with a wide reach.** The dialog
+  (`typed: "name"`) starts focus in the field, refuses a wrong name under it and cancels on
+  Escape. Everything else confirms with a button. Why: typing a name every time is a ritual
+  that gets typed without reading.
 - **Every confirm names its verb and object.** The title names the object ("Release the hold
   on #1190?"), the confirm button repeats the verb and the object ("Release hold on #1190",
   "Delete schedule"), and the body says what is lost and what stays. Never "Are you sure?",
@@ -952,7 +976,8 @@ moves them onto it.
 - A change the agent makes for a button that can take long (a lead's approval, which closes an
   issue, say) isn't made in the button's request: the agent answers at once and makes it in a
   task of its own, so the page's wait never cuts it short and closing the tab doesn't stop it.
-  Until it is made, its card says what is going on (*Approving…*) with its buttons disabled;
+  Until it is made, its card says what is going on (*Approving…*) with its buttons
+  `aria-disabled`;
   the page reads the result as the event stream says it changed, and a failure shows on the card
   as an alert with a button that tries it again (#2349).
 
@@ -1009,12 +1034,23 @@ Proofkin's inputs are text from other people (a Teams message, an issue, a pull 
 a model reads and that can steer what it proposes; its outputs can merge, approve and post as
 the owner. These rules assume the text is hostile and the owner is hurried.
 
-- **Match friction to what can't be undone.** An action that is irreversible, or leads to a
-  merge, asks first, as Principle 3 and [Dialogs](#dialogs) say. *Proposed:* tier the friction
-  by recoverability: a recoverable action (ignore, snooze, hold) skips the confirm and offers
-  a timed **Undo** for as long as undoing is still possible, and only the unrecoverable keeps
-  a confirm. Principle 3's "destructive actions ask first" stays the rule until the owner
-  decides. Why: a confirm that appears for everything is clicked through for everything.
+- **Friction follows recoverability.** Three tiers, by what the owner can still do after:
+  - **A recoverable action** (ignore, snooze, hold, turn off, pause, clear…) skips the
+    confirm and runs at once. It offers a timed, inline **Undo** for as long as undoing is
+    still possible: on the row or card the action changed, never in a toast alone, and
+    announced politely (`offerUndo()` in `ui/app/10-core.js`, `#undo-status`). Undo calls the
+    server's restore path, shows the server's words next to it if it refuses, and goes away
+    when the window ends, after which the action is final. An action is recoverable when the
+    agent can restore it now, or with a short restore window that is simple to add (10
+    minutes, like a deleted conversation). Where it lacks a restore path, add the window on the
+    server, not a confirm.
+  - **An unrecoverable action, or one that leads to a merge,** keeps one in-page confirm
+    that names the object and says what is lost and what stays, with the contract under
+    [Dialogs](#dialogs). Releasing a hold is one.
+  - **A typed name** is only for the rare irreversible action with a wide reach.
+
+  Why: a confirm that appears for everything is clicked through for everything. The tier of
+  every `confirmDialog()` caller is in the [audit](#audit-of-confirmdialog-callers) below.
 - **The Rule of Two for `auto`.** An action may run alone (`auto`) only if its handler has at
   most two of these three: it reads input someone untrusted wrote, it reaches private data or
   systems, it changes state or speaks outside Proofkin. A handler that reads a Teams message,
@@ -1044,6 +1080,85 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   or "apply to all" raises autonomy, and `approve=auto` for every repository stays refused.
   Why: autonomy raised by accident acts before anyone notices.
 
+### Audit of `confirmDialog()` callers
+
+Every caller of `confirmDialog()` in `ui/`, by what can be done after it (#2672). Recoverable
+rows run at once with an inline **Undo**; the others keep their confirm. A new caller joins a
+row here. "None" means no restore path exists, and a window wasn't judged simple to add.
+
+**Tasks pane, plan cards and Merging**
+
+| Action | Tier | Why |
+| --- | --- | --- |
+| Clear finished tasks; clear the tasks shown; clear selected | Recoverable | New 10-minute window: `POST /api/tasks/restore` puts them back (the window lives in memory, so a restart ends it early) |
+| Stop step; pause step and stop its round | Unrecoverable | The step's work so far, or its uncommitted changes, is dropped |
+| Stop and open Resume | Unrecoverable | Stops the current run |
+| Stop step (refuse to share a topic) | Unrecoverable | The step fails |
+| Delete branch | Unrecoverable | The branch is gone |
+| Start plan now (drops its waits) | Merge-leading | Steps can merge ahead of what they waited for |
+| Resume a run another plan builds on | Merge-leading | The same work is redone and merged twice |
+| Release all merges; release the hold on a pull request | Merge-leading | Merges as soon as it's ready |
+| Approve or release a lessons pull request | Merge-leading | It merges |
+| Merge anyway | Merge-leading | Merges while main is failing |
+
+**Settings**
+
+| Action | Tier | Why |
+| --- | --- | --- |
+| Remove team plan, squad or project | Unrecoverable | The config is gone; a window would be simple to add |
+| Delete schedule | Unrecoverable | A window would be simple to add |
+| Remove playbook | Unrecoverable | A window would be simple to add |
+| Stop reviewing a repository | Unrecoverable | The offer's settings are lost |
+| Stop approving | Unrecoverable | Waiting approval requests are declined |
+| Approve automatically for other people's agents | Merge-leading | Approvals can meet a two-person review rule |
+| Remove monitor | Unrecoverable | Its open incidents are closed |
+| Delete lesson, decision or topic | Unrecoverable | Deleted |
+| Replace topics with shared ones | Unrecoverable | The old text is lost |
+| Add CI (opens a pull request) | Merge-leading | The pull request can merge |
+| Stop sharing a repository | Unrecoverable | No restore path |
+| Create repository | Unrecoverable | It is published |
+| Sign out of Work IQ; put issues on the board; unlink the tracker | Unrecoverable | The token is removed, GitHub is written to, or the config is lost |
+| Remove host | Unrecoverable | Tabs at that host stop working |
+| Make a new token; stop connections | Unrecoverable | The old token is dead |
+| Replace or remove the Dev Tunnel | Unrecoverable | The tunnel is deleted |
+| Remove plugin; stop offering a server; remove skill; remove agent | Unrecoverable | Files or config are deleted |
+| Draft again; discard a draft; stop using; learn (a repository's skill) | Unrecoverable | Edits are lost, or the repository is read by the model |
+| Remove peer from the allowlist | Unrecoverable | It disconnects, and needs a new ticket to come back |
+| Revoke an invite | Unrecoverable | The join command stops working |
+| Let another person's peer act as you | Unrecoverable | Its tasks act with your sign-ins, and what they do can't be taken back |
+| Delete digital worker | Unrecoverable | Its profile goes: key, allowlist, shares and audit log |
+| Retire an agent; cancel an evaluation | Unrecoverable | It can't be made active again; the runs still out stop |
+| Roll an agent forward or back | Unrecoverable | Its deployments restart and plans use the new release; going back is another roll, not a restore |
+| Accept a published report for an agent | Unrecoverable | It becomes active without an evaluation on your accounts |
+| Upgrade a peer now; take a peer offline now | Unrecoverable | The tasks it runs for peers stop |
+
+**The Inbox and the stand-in**
+
+| Action | Tier | Why |
+| --- | --- | --- |
+| Remove handler | Recoverable | New 10-minute window: `POST /api/inbox/actions/{kind}/restore` puts it back where it was, after the same checks as adding one (a follow that stopped meanwhile stays stopped) |
+| Stop following; stop follow-through | Unrecoverable | No resume path |
+| Undo a handler's change | Unrecoverable | Undone once, never made again |
+| Remove a never-answer subject; remove a topic; remove a source | Unrecoverable | No restore path |
+| Replace a topic | Unrecoverable | The knowledge is lost |
+| Reject a draft; discard the stand-in's answer | Unrecoverable | Deleted |
+
+**The chat, the composer and the rest**
+
+| Action | Tier | Why |
+| --- | --- | --- |
+| Save a retention that deletes conversations now | Recoverable | Existing Undo for 10 minutes: `POST /api/chat/conversations/{id}/undelete` |
+| Delete a conversation while an answer is coming | Unrecoverable | The coming answer is stopped; undelete brings the conversation back, but not the answer |
+| Remove claim; remove step (plan editor) | Recoverable | Editor text only; the editor's own Undo (Ctrl+Z) takes it back, so no server restore is needed |
+| Replace the plan in the editor | Unrecoverable | The model writes a new plan in place of the text |
+| Discard changes (closing a changed form dialog) | Unrecoverable | What was typed is lost; see principle 4 |
+| Close New from an idea | Unrecoverable | What was typed is lost if the tab is reloaded or closed |
+| Create repository and start (from an idea) | Unrecoverable | It is published |
+| Reload Proofkin | Unrecoverable | Unsaved text in the tab is lost |
+
+A forgotten memory item and a deleted conversation have no confirm: they already have their
+inline **Restore** and **Undo**.
+
 ## Proposed rules
 
 The research behind [#2565](https://github.com/mcbelton/proofkin/issues/2565) disagrees with
@@ -1052,9 +1167,12 @@ and leaves the rule it would replace in force until the owner decides:
 
 | Proposed | Rule that stays for now |
 | --- | --- |
-| `aria-disabled`, with focus kept, on a busy button and an incomplete form's primary action ([Live data](#live-data), [Forms](#forms)) | [Buttons](#components): the button is disabled while a request runs and says so |
 | The full-size plan editor [as a page of its own](#forms) | [Layout](#layout): a dedicated full-size editor dialog |
-| [Friction tiered by recoverability](#security-sensitive-ux): a timed **Undo** for what can be undone | Principle 3: destructive actions ask first, and a release that leads to a merge asks too |
+
+The owner adopted two proposals on 2026-12-14, and they are no longer here: a busy button
+`aria-disabled` with its focus kept, and an incomplete form's primary action left enabled
+(#2670, in [Buttons](#components), [Live data](#live-data) and [Forms](#forms)), and friction
+tiered by recoverability (#2672, Principle 3 and [Security-sensitive UX](#security-sensitive-ux)).
 
 ## Theming
 
@@ -1077,9 +1195,15 @@ and leaves the rule it would replace in force until the owner decides:
       transcription test (3.3.8).
 - [ ] Empty, loading and error states present and worded per this guide; an error is never
       shown as "nothing here".
-- [ ] Destructive actions, and releases that lead to a merge, use the in-page confirm dialog,
-      which names its verb and object (never "Are you sure?", "OK" or "Confirm") and starts
-      on Cancel when the action is irreversible or leads to a merge.
+- [ ] A recoverable action runs at once with an inline, timed **Undo** on the row or card it
+      changed (announced politely, never in a toast alone). Only an unrecoverable action, or
+      one that leads to a merge, uses the in-page confirm dialog, which names its verb and
+      object (never "Are you sure?", "OK" or "Confirm") and starts on Cancel when the action
+      is irreversible or leads to a merge. A new caller is in the
+      [audit](#audit-of-confirmdialog-callers).
+- [ ] A button that waits on a request is `aria-disabled` and says so ("Saving…"), keeps its
+      focus and ignores a repeated activation; an incomplete form's primary action stays
+      enabled and lands on the errors.
 - [ ] A form dialog asks "Discard …?" (Keep editing focused) when closed with changes, and
       closes at once without them.
 - [ ] A failed submit keeps what was typed and shows its error where the field is, and in a

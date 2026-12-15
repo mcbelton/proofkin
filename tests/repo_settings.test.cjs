@@ -68,6 +68,7 @@ const toasts = [];
 const hashListeners = [];
 const sandbox = Object.assign(loadApp({
   document, Node, HTMLElement: Element, console, setTimeout, clearTimeout, CSS: { escape: (s) => String(s) },
+  crypto: require("node:crypto").webcrypto,
   Event: function Event(type) {
     return newEvent(type);
   },
@@ -210,7 +211,7 @@ async function accountsCases() {
   const reads = requests.filter((r) => r.at === "GET /api/repo-accounts").length;
   const checking = fire($("#repo-account-form"), "submit");
   await tick();
-  assert.deepEqual([submit.disabled, words(submit)], [true, "Checking access…"]);
+  assert.deepEqual([submit.getAttribute("aria-disabled"), submit.disabled, words(submit)], ["true", false, "Checking access…"]);
   release();
   await checking;
   assert.deepEqual(sent().at(-1), { at: "POST /api/repo-accounts/account",
@@ -218,7 +219,7 @@ async function accountsCases() {
   assert.ok(dialog.open);
   assert.equal($("#repo-account-error").textContent, refusal);
   assert.equal($("#repo-account-error").getAttribute("role"), "alert");
-  assert.deepEqual([submit.disabled, words(submit)], [false, "Change account"]);
+  assert.deepEqual([submit.hasAttribute("aria-disabled"), submit.disabled, words(submit)], [false, false, "Change account"]);
   assert.deepEqual(choices().filter((i) => i.checked).map((i) => i.value), ["gh-auth:ada"]);
   assert.equal(requests.filter((r) => r.at === "GET /api/repo-accounts").length, reads, "nothing changed");
   assert.equal(accountOf("github.com/octo/app"), "Account: gh auth account bob on github.com");

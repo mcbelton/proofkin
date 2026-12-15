@@ -79,12 +79,16 @@ media.addEventListener("change", applyTheme);
 
 // ---------- dialogs ----------
 /// Asks before something is lost, in the page (never window.confirm). Resolves true when
-/// confirmed. Every caller names its own `title` (the object: "Release the hold on #1190?") and
-/// `confirm`, its action's label with the verb and the object ("Release hold on #1190"): there
-/// is no fallback, and a missing one throws. `body` says what is lost and what stays. `danger`
-/// only colors the action red. `irreversible`, for an action that merges or can't be undone,
-/// puts the first focus on Cancel (`cancel` names it); any other starts on its action.
-function confirmDialog({ title, body, confirm, cancel = "Cancel", danger = false, irreversible = false, focusFallback }) {
+/// confirmed. Only an action that is unrecoverable or leads to a merge asks (#2672): a
+/// recoverable one runs at once and offers its Undo (offerUndo). Every caller names its own
+/// `title` (the object: "Release the hold on #1190?") and `confirm`, its action's label with the
+/// verb and the object ("Release hold on #1190"): there is no fallback, and a missing one throws.
+/// `body` says what is lost and what stays. `danger` only colors the action red. `irreversible`,
+/// for an action that merges or can't be undone, puts the first focus on Cancel (`cancel` names
+/// it); any other starts on its action. `typed`, for the rare irreversible action with a wide
+/// reach, is the name the owner types to confirm it: the first focus is on its field, and the
+/// action, which stays enabled, refuses another name under it (#2670). Escape cancels.
+function confirmDialog({ title, body, confirm, cancel = "Cancel", danger = false, irreversible = false, typed = "", focusFallback }) {
   if (!title || !confirm) {
     throw new TypeError(`confirmDialog needs its own title and action label (title: ${JSON.stringify(title)}, confirm: ${JSON.stringify(confirm)})`);
   }
@@ -98,16 +102,57 @@ function confirmDialog({ title, body, confirm, cancel = "Cancel", danger = false
   ok.classList.toggle("primary", !danger);
   const no = $("#confirm-cancel");
   no.textContent = cancel;
+  const name = confirmTyped(typed);
   dialog.returnValue = "";
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => {
+      name?.stop();
       resolve(dialog.returnValue === "ok");
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
       else focusFallback?.()?.focus();
     }, { once: true });
     dialog.showModal();
-    (irreversible ? no : ok).focus();
+    (name?.field ?? (irreversible ? no : ok)).focus();
   });
+}
+
+/// The confirm dialog's field for the name `typed` the owner types to confirm (#2672): shown
+/// with its label, empty, when there is one, hidden otherwise. Sending the dialog with another
+/// name keeps it open, with the error under the field, which takes the focus; typing clears the
+/// error. Typing isn't a change guardDialog asks to discard: Escape cancels at once. Returns {
+/// field, stop } (stop ends its checks as the dialog closes), or null with no name to type.
+function confirmTyped(typed) {
+  const box = $("#confirm-typed");
+  if (box) box.hidden = !typed;
+  if (!typed) return null;
+  const field = $("#confirm-typed-input");
+  const error = $("#confirm-typed-error");
+  const form = $("#confirm-form");
+  $("#confirm-typed-label").textContent = `To confirm, type ${typed}`;
+  field.value = "";
+  field.removeAttribute("aria-invalid");
+  error.textContent = "";
+  const check = (e) => {
+    if (field.value.trim() === typed) return;
+    e.preventDefault();
+    error.textContent = `Type ${typed} exactly as shown, or press Cancel.`;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+  };
+  const typing = (e) => {
+    e.stopPropagation();
+    error.textContent = "";
+    field.removeAttribute("aria-invalid");
+  };
+  form.addEventListener("submit", check);
+  field.addEventListener("input", typing);
+  return {
+    field,
+    stop() {
+      form.removeEventListener("submit", check);
+      field.removeEventListener("input", typing);
+    },
+  };
 }
 
 /// A dialog closes on a backdrop click only while nothing was typed in it, so a stray click
@@ -235,6 +280,305 @@ function radioGroup(container, onSelect) {
     next.focus();
     onSelect(next, true);
   });
+}
+
+// ---------- busy buttons, incomplete forms and Undo (#2670, #2672) ----------
+// A button whose request runs stays focusable and says so: aria-disabled, not disabled, which
+// would drop the keyboard's focus and hide what it does. A form's primary action stays enabled
+// while the form is incomplete, and lands on what is missing. A recoverable action runs at once,
+// with a timed Undo where it acted; only an unrecoverable one, or one that leads to a merge,
+// asks first (confirmDialog).
+
+/** Stops a click, or an Enter or a Space, on a control marked aria-disabled by busyButton or
+ * notApplicable, before its own handlers: aria-disabled, unlike disabled, doesn't stop them. */
+function holdActivation(e) {
+  if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
+  e.preventDefault();
+  e.stopImmediatePropagation?.();
+  e.stopPropagation();
+}
+
+/** A new idempotency key: 32 random hex digits. */
+function newIdempotencyKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Whether `button` is busy with its request (see busyButton). */
+function buttonBusy(button) {
+  return Boolean(button?.hasAttribute("data-busy"));
+}
+
+/** Makes every button marked busy under `root` (data-busy: drawnBusy, markBusy) ignore a click,
+ * Enter or Space before its own handlers do (#2670), as aria-disabled doesn't stop them. */
+function holdBusyActivation(root) {
+  const hold = (e) => {
+    if (e.target?.closest?.("[data-busy]")) holdActivation(e);
+  };
+  root.addEventListener("click", hold, true);
+  root.addEventListener("keydown", hold, true);
+}
+
+/** Holds `buttons` while a request beside them runs (#2670): aria-disabled, so they keep their
+ * focus, and a click, Enter or Space on them does nothing. Those already aria-disabled stay as
+ * they are. Returns what lets them go. */
+function holdButtons(buttons) {
+  const held = buttons.filter((b) => b && b.getAttribute("aria-disabled") !== "true");
+  for (const b of held) {
+    b.setAttribute("aria-disabled", "true");
+    b.addEventListener("click", holdActivation, true);
+    b.addEventListener("keydown", holdActivation, true);
+  }
+  return () => {
+    for (const b of held) {
+      b.removeEventListener("click", holdActivation, true);
+      b.removeEventListener("keydown", holdActivation, true);
+      b.removeAttribute("aria-disabled");
+    }
+  };
+}
+
+/** Runs `action` with `button` busy (#2670): while it runs the button is aria-disabled="true",
+ * says `busyLabel` ("Saving…"), keeps its focus and ignores another click, Enter or Space; once
+ * it ends, well or not, the button is as it was (its words too, unless `action` changed them).
+ * `action` gets the button's idempotency key, for a request that must not act twice (Approve,
+ * Merge, Send): the same for every retry until one succeeds. Resolves with what `action`
+ * resolves (undefined when the button was busy already: that activation does nothing), and
+ * rejects with its error. */
+async function busyButton(button, busyLabel, action) {
+  if (buttonBusy(button)) return undefined;
+  const key = button.getAttribute("data-idempotency-key") || newIdempotencyKey();
+  button.setAttribute("data-idempotency-key", key);
+  const restore = markBusy(button, busyLabel);
+  try {
+    const result = await action(key);
+    button.removeAttribute("data-idempotency-key");
+    return result;
+  } finally {
+    restore();
+  }
+}
+
+/** Marks `button` busy while its request runs, as busyButton does (#2670), for a caller whose
+ * request isn't one function: aria-disabled="true", never disabled, saying `busyLabel` (its
+ * words stay without one), keeping its focus and ignoring another click, Enter or Space. A
+ * form's submit handler checks buttonBusy, as Enter in a field still submits it. Returns what
+ * restores it as it was, its words too unless they changed meanwhile; once only. */
+function markBusy(button, busyLabel = null) {
+  const label = [...button.childNodes];
+  const unavailable = button.getAttribute("aria-disabled");
+  button.setAttribute("data-busy", "");
+  button.setAttribute("aria-disabled", "true");
+  if (busyLabel != null) button.textContent = busyLabel;
+  button.addEventListener("click", holdActivation, true);
+  button.addEventListener("keydown", holdActivation, true);
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    button.removeEventListener("click", holdActivation, true);
+    button.removeEventListener("keydown", holdActivation, true);
+    button.removeAttribute("data-busy");
+    if (unavailable === null) button.removeAttribute("aria-disabled");
+    else button.setAttribute("aria-disabled", unavailable);
+    if (busyLabel != null && button.textContent === busyLabel) button.replaceChildren(...label);
+  };
+}
+
+/** Marks `control`, an option that doesn't apply now (#2670), aria-disabled, with `reason`
+ * shown under it and read as its description; clicks, Enter and Space on it do nothing. With
+ * no reason, it applies again. The control has an id. */
+function notApplicable(control, reason) {
+  const id = `${control.id}-why`;
+  const said = (control.getAttribute("aria-describedby") ?? "").split(/\s+/).filter((t) => t && t !== id);
+  document.getElementById(id)?.remove();
+  control.removeEventListener("click", holdActivation, true);
+  control.removeEventListener("keydown", holdActivation, true);
+  if (!reason) {
+    control.removeAttribute("aria-disabled");
+    if (said.length) control.setAttribute("aria-describedby", said.join(" "));
+    else control.removeAttribute("aria-describedby");
+    return;
+  }
+  control.setAttribute("aria-disabled", "true");
+  control.setAttribute("aria-describedby", [...said, id].join(" "));
+  control.addEventListener("click", holdActivation, true);
+  control.addEventListener("keydown", holdActivation, true);
+  control.after(el("p", { class: "muted small", id, text: reason }));
+}
+
+/** The words of the label of form field `field`: its <label for>, or the label it is in. */
+function fieldLabelText(field) {
+  const label = (field.id && document.querySelector(`label[for="${field.id}"]`)) || field.closest("label");
+  return label?.textContent.trim().replace(/:$/, "") ?? "";
+}
+
+/** Shows, or clears (`text` empty), the problem of form field `field` (#2670): under it, naming
+ * its label ("Repository: choose where this runs"), read as its description and not live, so
+ * that several don't talk over each other, with the field aria-invalid. The field has an id. */
+function fieldProblem(field, text) {
+  const id = `${field.id}-problem`;
+  let node = document.getElementById(id);
+  const said = (field.getAttribute("aria-describedby") ?? "").split(/\s+/).filter((t) => t && t !== id);
+  if (!text) {
+    if (!node) return;
+    node.remove();
+    field.removeAttribute("aria-invalid");
+    if (said.length) field.setAttribute("aria-describedby", said.join(" "));
+    else field.removeAttribute("aria-describedby");
+    return;
+  }
+  const label = fieldLabelText(field);
+  if (!node) {
+    node = el("p", { class: "field-problem small", id, "data-problem-for": field.id });
+    // After the label a field is in, so that the label's words stay its own.
+    (field.closest("label") ?? field).after(node);
+  }
+  node.textContent = label ? `${label}: ${text}` : text;
+  field.setAttribute("aria-invalid", "true");
+  field.setAttribute("aria-describedby", [...said, id].join(" "));
+}
+
+/** Form `form`'s problems as `problems` gives them now: [{ field, text }], each field an element
+ * or its id, in the form's order. */
+function formProblemList(form, problems) {
+  return problems().map(({ field, text }) => ({
+    field: typeof field === "string" ? document.getElementById(field) : field, text,
+  })).filter(({ field, text }) => field && text);
+}
+
+/** Draws form `form`'s problems `list` ({ field, text }): each under its field, and in the
+ * form's error summary (its .error-summary, if it has one), "There is a problem" with a link to
+ * each field; the fields it shows no longer are cleared. */
+function drawFormProblems(form, list) {
+  for (const old of form.querySelectorAll("[data-problem-for]")) {
+    const field = document.getElementById(old.getAttribute("data-problem-for"));
+    if (field && !list.some((p) => p.field === field)) fieldProblem(field, "");
+  }
+  for (const { field, text } of list) fieldProblem(field, text);
+  const summary = form.querySelector(".error-summary");
+  if (!summary) return;
+  summary.hidden = list.length === 0;
+  summary.setAttribute("tabindex", "-1");
+  const link = ({ field }) => el("li", {}, el("a", {
+    href: `#${field.id}`,
+    onclick: (e) => {
+      e.preventDefault();
+      field.focus();
+    },
+  }, document.getElementById(`${field.id}-problem`)?.textContent ?? ""));
+  summary.replaceChildren(...(list.length
+    ? [el("p", { class: "error-summary-title", text: "There is a problem" }), el("ul", {}, list.map(link))]
+    : []));
+}
+
+/** Checks form `form` as its primary action is pressed (#2670), which stays enabled while the
+ * form is incomplete: whether the form can be sent. `problems()` lists what is missing or
+ * wrong now: [{ field, text }], each field an element or its id, in the form's order; none
+ * when the form is complete. With some, each shows under its field and in the form's error
+ * summary (an .error-summary in it), which takes the focus, else the first field in error
+ * does. From then on each goes the moment its field passes, checked again as the owner types
+ * or chooses; none is added before the action is pressed again. */
+function formReady(form, problems) {
+  const list = formProblemList(form, problems);
+  drawFormProblems(form, list);
+  form.formProblems = problems;
+  if (!form.formProblemsWatched) {
+    form.formProblemsWatched = true;
+    const recheck = () => {
+      const shown = new Set([...form.querySelectorAll("[data-problem-for]")].map((n) => n.getAttribute("data-problem-for")));
+      if (!shown.size) return;
+      drawFormProblems(form, formProblemList(form, form.formProblems).filter(({ field }) => shown.has(field.id)));
+    };
+    form.addEventListener("input", recheck);
+    form.addEventListener("change", recheck);
+  }
+  if (!list.length) return true;
+  const summary = form.querySelector(".error-summary");
+  (summary ?? list[0].field).focus();
+  return false;
+}
+
+/** Says `text` once, politely, to screen readers (#undo-status, a polite status). */
+function announcePolitely(text) {
+  let status = $("#undo-status");
+  if (!status) {
+    status = el("p", { class: "visually-hidden", id: "undo-status", role: "status" });
+    document.body.append(status);
+  }
+  status.textContent = "";
+  status.textContent = text;
+}
+
+/** How long an Undo lasts, `ms`, in words: "for 10 minutes", "for 30 seconds". */
+function undoWindowWords(ms) {
+  if (ms < 60_000) {
+    const seconds = Math.max(1, Math.round(ms / 1000));
+    return `for ${seconds} second${seconds === 1 ? "" : "s"}`;
+  }
+  const minutes = Math.round(ms / 60_000);
+  return `for ${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+// The Undo each recoverable action offers now, by its key (see offerUndo).
+const undoOffers = new Map();
+
+/** Offers a timed Undo for a recoverable action that just ran (#2672), on the row or card it
+ * changed, `host` (the list it left, for one it removed), never in a toast alone: "<what>: Undo
+ * brings it back for 10 minutes." with Undo, said once in a polite status. `key` names the
+ * action's object ("handler:review"): an offer for it replaces its last one, and a host drawn
+ * again puts undoOffered(key) back in it. `ms` is how long the server's restore window lasts
+ * (its undo_ms); then the Undo goes, the action final, and `gone()` runs. Undo, busy while it
+ * runs (busyButton), calls `restore()`, the server's restore path: done, the Undo goes,
+ * "<what>: undone" is said and `undone(result)` runs; refused, its error shows by the Undo, in
+ * the server's words, and the Undo stays while the window lasts. Focus in the Undo as it goes
+ * moves to `focusAfter()`, if given. Returns the offer: { key, node, end() }, end() taking it
+ * back early. */
+function offerUndo({ key, host, what, ms, restore, undone, gone, focusAfter }) {
+  undoOffers.get(key)?.end();
+  const id = `undo-${newIdempotencyKey().slice(0, 12)}`;
+  const line = el("span", { id, text: `${what}: Undo brings it back ${undoWindowWords(ms)}.` });
+  const error = el("span", { class: "form-error", role: "alert" });
+  const button = el("button", { type: "button", class: "btn small", "data-undo": key, "aria-describedby": id }, "Undo");
+  const node = el("div", { class: "undo-inline" }, line, button, error);
+  let timer = null;
+  const offer = {
+    key,
+    node,
+    end(timedOut = false) {
+      if (undoOffers.get(key) !== offer) return;
+      clearTimeout(timer);
+      undoOffers.delete(key);
+      const had = node.contains(document.activeElement);
+      node.remove();
+      if (had) focusAfter?.()?.focus();
+      if (timedOut) gone?.();
+    },
+  };
+  button.addEventListener("click", () => busyButton(button, "Undoing…", async () => {
+    error.textContent = "";
+    let result;
+    try {
+      result = await restore();
+    } catch (err) {
+      showRequestError(error, err);
+      return;
+    }
+    offer.end();
+    announcePolitely(`${what}: undone.`);
+    undone?.(result);
+  }));
+  timer = setTimeout(() => offer.end(true), ms);
+  undoOffers.set(key, offer);
+  host.append(node);
+  announcePolitely(line.textContent);
+  return offer;
+}
+
+/** The Undo offered for `key` now (see offerUndo), for a host drawn again to put back: its
+ * node, or null. */
+function undoOffered(key) {
+  return undoOffers.get(key)?.node ?? null;
 }
 
 // ---------- sections drawn while they show (#2332) ----------
@@ -407,8 +751,9 @@ function showGithubSignIn(error) {
 async function startGithubSignIn() {
   if (githubFlow) return;
   const start = $("#github-signin-start");
-  start.disabled = true;
-  start.textContent = "Starting…";
+  if (buttonBusy(start)) return;
+  // Busy (#2670), aria-disabled so that it keeps the focus, until the flow ends (endGithubSignIn).
+  startGithubSignIn.restore = markBusy(start, "Starting…");
   $("#github-signin-error").textContent = "";
   let res;
   try {
@@ -436,7 +781,7 @@ async function startGithubSignIn() {
   $("#github-signin-cancel").hidden = false;
   start.textContent = "Waiting for GitHub…";
   pollGithubSignIn(body.flow);
-  // The start button is disabled now: the next step is the link to GitHub.
+  // The start button is busy now: the next step is the link to GitHub.
   link.focus();
 }
 
@@ -489,7 +834,8 @@ function endGithubSignIn(error) {
   $("#github-signin-status").textContent = "";
   $("#github-signin-error").textContent = error;
   const start = $("#github-signin-start");
-  start.disabled = false;
+  startGithubSignIn.restore?.();
+  startGithubSignIn.restore = null;
   start.textContent = "Sign in with GitHub";
   start.focus();
 }
@@ -529,8 +875,8 @@ async function openNewLink(e) {
     return;
   }
   const open = $("#session-open");
-  open.disabled = true;
-  open.textContent = "Opening…";
+  if (buttonBusy(open)) return;
+  const restore = markBusy(open, "Opening…");
   try {
     await exchangeLink(link.token);
     location.replace(location.pathname);
@@ -538,8 +884,7 @@ async function openNewLink(e) {
     $("#session-error").textContent = err.message;
     if (err.status === 401) input.setAttribute("aria-invalid", "true");
   } finally {
-    open.disabled = false;
-    open.textContent = "Open";
+    restore();
   }
 }
 
@@ -647,6 +992,7 @@ async function confirmAsYou(send) {
       title: "Let another person's peer act as you?",
       body: `${sentences.join(". ")}. Its tasks act with your sign-ins, which that person's own account might not reach. Each use is audited with their account.`,
       confirm: "Let it act as me",
+      irreversible: true,
     });
     return ok ? send(true) : null;
   }
@@ -886,9 +1232,10 @@ async function copy(text, what) {
 // A UX prototype or a review pack opens in a new tab. The server sandboxes it
 // (opaque origin, no network), and the tab is cut off from this page before it loads.
 async function openPreview(body, button) {
+  if (buttonBusy(button)) return;
   const tab = window.open("", "_blank");
   if (tab) tab.opener = null;
-  if (button) button.disabled = true;
+  const restore = button ? markBusy(button) : () => {};
   try {
     const { url } = await api("/api/previews", { method: "POST", body: JSON.stringify(body) });
     if (tab) tab.location.replace(url);
@@ -897,7 +1244,7 @@ async function openPreview(body, button) {
     tab?.close();
     toast(err.message, "error");
   } finally {
-    if (button) button.disabled = false;
+    restore();
   }
 }
 

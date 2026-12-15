@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
-const { loadApp } = require("./app-loader.cjs");
+const { loadApp, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
@@ -38,8 +38,8 @@ async function api(p, options = {}) {
 }
 
 const toasts = [];
-const sandbox = Object.assign(loadApp({}), {
-  document, Node, HTMLElement: Element, console, api,
+const sandbox = Object.assign(loadApp({}, statement("const undoOffers")), {
+  document, Node, HTMLElement: Element, console, api, crypto: globalThis.crypto,
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => `at ${ms}`,
 });
@@ -357,7 +357,7 @@ const PR_REVIEW = {
   await tick();
   assert.deepEqual(requests.splice(0), [`POST /api/inbox/actions ${JSON.stringify(sent)}`]);
   assert.equal(words($("#inbox-handler-save")), "Saving…");
-  assert.equal($("#inbox-handler-save").disabled, true);
+  assert.equal($("#inbox-handler-save").getAttribute("aria-disabled"), "true");
   release({ status: 400, body: { error: "what a kind covers is one line of text", field: "about" } });
   await submitted;
   assert.equal(words($("#inbox-handler-about-error")), "What a kind covers is one line of text.", "said as a sentence");
@@ -366,7 +366,7 @@ const PR_REVIEW = {
   assert.equal(dialog.open, true);
   assert.equal($("#inbox-handler-kind").value, "release-question");
   assert.equal(words($("#inbox-handler-save")), "Add handler");
-  assert.equal($("#inbox-handler-save").disabled, false);
+  assert.equal($("#inbox-handler-save").hasAttribute("aria-disabled"), false);
   // A refusal of one of a follow's or a budget's numbers shows under that number's own input,
   // which it marks, describes and goes to, not under the whole section (#2564).
   for (const [field, id, error, said] of [
@@ -499,7 +499,7 @@ const PR_REVIEW = {
   await tick();
   assert.deepEqual(requests.splice(0), ['PUT /api/inbox/actions/review {"on":false}']);
   assert.equal(words(button("review", "switch")), "Turning off…");
-  assert.equal(button("review", "switch").disabled, true);
+  assert.equal(button("review", "switch").getAttribute("aria-disabled"), "true");
   const off = { ...changed, on: false };
   release({ body: { handler: off, notice: null, handlers: handlers([off, deploy, added]) } });
   await switching;
@@ -507,33 +507,67 @@ const PR_REVIEW = {
   assert.equal(document.activeElement, button("review", "switch"));
   assert.equal(words(button("review", "switch")), "Turn on");
   assert.deepEqual(toasts.splice(0), [{ text: "Turned the handler review off", kind: undefined }]);
-  // Remove asks first, saying what stays; Cancel sends nothing.
+  // Remove runs at once (#2672): the agent brings a removed handler back for a while, so
+  // nothing asks first. A refusal shows on the card, in the agent's words.
+  answer = () => ({ status: 404, body: { error: "there is no handler of the kind \"deploy\"", field: "kind" } });
+  await fire(button("deploy", "remove"), "click");
+  assert.equal($("#confirm-dialog").open, false, "nothing asks first");
+  assert.deepEqual(requests.splice(0), ["DELETE /api/inbox/actions/deploy"]);
+  assert.equal(words($("#inbox-actions-error")), "there is no handler of the kind \"deploy\"");
+  // Remove says so while it waits, busy and keeping focus (#2670); removed, the list offers
+  // Undo where its card was, says so politely, and focus goes to the heading. No toast.
+  release = deferred();
+  button("deploy", "remove").focus();
   let removing = fire(button("deploy", "remove"), "click");
   await tick();
-  assert.equal(words($("#confirm-h")), "Remove the handler deploy?");
-  assert.match(words($("#confirm-body")), /Its runs stay in the Inbox until their retention ends\./);
-  assert.equal(words($("#confirm-ok")), "Remove handler");
-  confirmWith(false);
+  assert.equal(words(button("deploy", "remove")), "Removing…");
+  assert.equal(button("deploy", "remove").getAttribute("aria-disabled"), "true");
+  assert.equal(document.activeElement, button("deploy", "remove"));
+  await fire(button("deploy", "remove"), "click");
+  assert.deepEqual(requests.splice(0), ["DELETE /api/inbox/actions/deploy"], "a second click sends nothing");
+  release({ body: { removed: deploy, handlers: handlers([off, added]), undo_ms: 600000, undo_until_ms: 600000 } });
   await removing;
-  assert.deepEqual(requests, []);
-  // A refusal shows on the card, in the agent's words.
-  answer = () => ({ status: 404, body: { error: "there is no handler of the kind \"deploy\"", field: "kind" } });
-  removing = fire(button("deploy", "remove"), "click");
-  await tick();
-  confirmWith(true);
-  await removing;
-  requests.length = 0;
-  assert.equal(words($("#inbox-actions-error")), "there is no handler of the kind \"deploy\"");
-  answer = () => ({ body: { removed: deploy, handlers: handlers([off, added]) } });
-  removing = fire(button("deploy", "remove"), "click");
-  await tick();
-  confirmWith(true);
-  await removing;
-  assert.deepEqual(requests.splice(0), ["DELETE /api/inbox/actions/deploy"]);
-  assert.deepEqual($("#inbox-handlers").children.map((li) => li.dataset.handler), ["review", "release-question"]);
+  const listed = () => $("#inbox-handlers").children.map((li) => li.getAttribute("data-handler") ?? `removed ${li.getAttribute("data-handler-removed")}`);
+  assert.deepEqual(listed(), ["review", "removed deploy", "release-question"]);
+  const removedAt = () => $('#inbox-handlers [data-handler-removed="deploy"]');
+  const said = "Removed the handler deploy: Undo brings it back for 10 minutes.";
+  assert.equal(words(removedAt().querySelector(".undo-inline span")), said);
+  const undo = removedAt().querySelector("[data-undo]");
+  assert.equal(words(undo), "Undo");
+  assert.equal(words($("#undo-status")), said);
   assert.equal(words($("#inbox-actions-error")), "");
-  assert.equal(document.activeElement, $("#inbox-actions-h"));
-  assert.deepEqual(toasts.splice(0), [{ text: "Removed the handler deploy", kind: undefined }]);
+  assert.deepEqual(toasts.splice(0), []);
+  // The list drawn again keeps it in its place.
+  answer = () => ({ body: handlers([off, added]) });
+  await S.loadInboxHandlers();
+  requests.length = 0;
+  assert.deepEqual(listed(), ["review", "removed deploy", "release-question"]);
+  assert.equal(removedAt().querySelector("[data-undo]"), undo);
+  // Undo refused: the agent's words show by it, and it stays.
+  answer = () => ({ status: 404, body: { error: "the handler deploy was removed for good: its Undo has ended", field: "kind" } });
+  undo.focus();
+  await fire(undo, "click");
+  assert.deepEqual(requests.splice(0), ["POST /api/inbox/actions/deploy/restore"]);
+  assert.match(words(removedAt().querySelector(".undo-inline .form-error")), /its Undo has ended/);
+  assert.equal(removedAt().querySelector("[data-undo]"), undo);
+  // Undo brings it back where it was, with focus on its card, and says so.
+  answer = () => ({ body: { handler: deploy, handlers: handlers([off, deploy, added]) } });
+  await fire(undo, "click");
+  assert.deepEqual(requests.splice(0), ["POST /api/inbox/actions/deploy/restore"]);
+  assert.deepEqual(listed(), ["review", "deploy", "release-question"]);
+  assert.equal(document.activeElement, button("deploy", "remove"));
+  assert.equal(words($("#undo-status")), "Removed the handler deploy: undone.");
+  // Once the agent's window ends, the Undo goes and the removal stands.
+  answer = () => ({ body: { removed: deploy, handlers: handlers([off, added]), undo_ms: 20, undo_until_ms: 20 } });
+  await fire(button("deploy", "remove"), "click");
+  assert.deepEqual(requests.splice(0), ["DELETE /api/inbox/actions/deploy"]);
+  assert.equal(words(removedAt().querySelector(".undo-inline span")), "Removed the handler deploy: Undo brings it back for 1 second.");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(listed(), ["review", "release-question"]);
+  assert.equal($("#inbox-handlers").querySelector("[data-undo]"), null);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(toasts.splice(0), []);
+
 
   // ---------- a built-in handler: pull request reviews (#2189) ----------
   answer = () => ({ body: handlers([], { builtins: [PR_REVIEW] }) });
@@ -733,7 +767,7 @@ const PR_REVIEW = {
   await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/follows/5e6f7a8b/stop"]);
   assert.equal(words(cardControl("hf-5e6f7a8b-stop")), "Stopping…");
-  assert.equal(cardControl("hf-5e6f7a8b-stop").disabled, true);
+  assert.equal(cardControl("hf-5e6f7a8b-stop").getAttribute("aria-disabled"), "true");
   release({ body: { follow: { ...extended, status: "stopped", why: "stopped by you", next_ms: null, ended_ms: 20000 } } });
   await stopping;
   assert.equal(follows(), null, "it follows nothing now");

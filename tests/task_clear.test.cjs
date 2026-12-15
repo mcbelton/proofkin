@@ -1,7 +1,9 @@
 // Cases for picking finished plans and tasks in Tasks and clearing only those (ui/task-clear.js),
 // run by tests/ui.rs: the pure helpers, then the Tasks card as the page draws it (app.js's own
-// renderTasks, taskNode, planNode, $, el, api and confirmDialog, on the small fake page of
-// tests/fake-page.cjs), with the agent's answers to DELETE /api/tasks played by a fake fetch.
+// renderTasks, taskNode, planNode, $, el, api, busyButton and offerUndo, on the small fake page
+// of tests/fake-page.cjs), with the agent's answers to DELETE /api/tasks played by a fake fetch.
+// Clearing is recoverable (#2672): it runs at once, with no question, and offers Undo under the
+// Tasks head; its button is busy meanwhile, aria-disabled and never disabled (#2670).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -37,7 +39,10 @@ const sandbox = Object.assign(loadApp({}), {
   statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),
   resumeOffer: () => ({}), resumeCardLine: () => null, icon: () => null, ICONS: {},
   resumeAnd: (words) => words.join(" and "), autoResumeEnabled: true,
-  renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
+  renderSquads: () => {}, loadBadge: () => null, clearTimeout, console,
+  // An Undo's 10-minute window doesn't keep the test running.
+  setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
+  undoOffers: new Map(),
   renderMergeCard() {},
 });
 vm.runInContext(fs.readFileSync(path.join(ui, "plan-family.js"), "utf8"), sandbox, { filename: "plan-family.js" });
@@ -109,6 +114,13 @@ const keys = () => list.querySelectorAll("input[data-clear]").map((b) => b.getAt
 const ticked = () => list.querySelectorAll("input[data-clear]").filter((b) => b.checked)
   .map((b) => b.getAttribute("data-clear")).sort();
 const statusText = () => $("#task-clear-status").textContent;
+/** What the last Undo under the Tasks head says, if one shows. */
+const undoText = () => {
+  const offers = $("#task-clear-undo").children;
+  return offers.length ? offers[offers.length - 1].children[0].textContent : null;
+};
+/** The agent's answer to a clear that it keeps for 10 minutes. */
+const undoable = (id) => ({ cleared: id, undo_ms: 600000 });
 
 async function tick(key, on = true) {
   const b = box(key);
@@ -118,19 +130,10 @@ async function tick(key, on = true) {
   await fire(b, "change");
 }
 
-/// Clicks `button`, which asks in the confirmation dialog titled `title`, and answers it.
-async function confirming(button, yes, title, body) {
+/// Clicks `button`, which clears at once: no question first.
+async function clearing(button) {
   const done = fire(button, "click");
-  const dialog = $("#confirm-dialog");
-  assert.ok(dialog.open, "it asks first");
-  assert.equal($("#confirm-h").textContent, title);
-  if (body) assert.match($("#confirm-body").textContent, body);
-  if (yes) {
-    dialog.returnValue = "ok";
-    dialog.close();
-  } else {
-    await fire($("#confirm-cancel"), "click");
-  }
+  assert.ok(!$("#confirm-dialog").open, "clearing is recoverable: it doesn't ask first");
   return done;
 }
 
@@ -163,7 +166,7 @@ async function cardCases() {
   // Nothing picked: no bar, and Clear finished is there for the done and cancelled ones.
   assert.ok(bar.hidden);
   assert.ok(!$("#clear-tasks-btn").hidden);
-  assert.ok(!$("#clear-tasks-btn").disabled);
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), null);
   assert.equal($("#clear-tasks-btn").getAttribute("title"), null);
   assert.equal($("#clear-tasks-why").textContent, "");
   // The head counts the failed ones and offers Select failed.
@@ -183,7 +186,7 @@ async function cardCases() {
   for (const b of bar.querySelectorAll("button")) assert.equal(b.getAttribute("type"), "button");
   assert.deepEqual(bar.querySelectorAll("button").map((b) => b.textContent),
     ["Select failed", "Select all finished", "Clear selected (1)"]);
-  assert.ok(!$("#clear-tasks-btn").disabled, "Clear finished stays");
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), null, "Clear finished stays");
 
   // The list is drawn again on every update: what was ticked stays ticked, and the focused
   // checkbox keeps focus.
@@ -201,12 +204,8 @@ async function cardCases() {
   sandbox.renderTasks();
   assert.equal(statusText(), "No other failed plans or tasks to select.", "a redraw doesn't say it again");
 
-  // Cancel in the dialog clears nothing and keeps the picks.
-  await confirming($("#clear-selected-btn"), false, "Clear 1 plan and 2 tasks?");
-  assert.equal(requests.length, 0);
-  assert.deepEqual(ticked(), ["plan:10", "task:1", "task:2"]);
-
-  // Clear selected asks once, saying how many and that evidence runs stay, then clears only those.
+  // Clear selected clears only those at once, with Undo under the Tasks head; busy meanwhile,
+  // it says so and keeps the focus.
   let open;
   gate = new Promise((resolve) => { open = resolve; });
   answer = (r) => {
@@ -214,21 +213,26 @@ async function cardCases() {
     assert.equal(r.path, "/api/tasks");
     assert.deepEqual(JSON.parse(r.body), { plans: [10], tasks: [1, 2] });
     const gone = new Set([1, 2, 10, 11, 12]);
-    return { body: { cleared: 5, tasks: tasks().filter((t) => !gone.has(t.id)) } };
+    return { body: { cleared: 5, tasks: tasks().filter((t) => !gone.has(t.id)), undo: undoable("c1") } };
   };
-  const cleared = confirming($("#clear-selected-btn"), true, "Clear 1 plan and 2 tasks?", /evidence runs/);
+  $("#clear-selected-btn").focus();
+  const cleared = clearing($("#clear-selected-btn"));
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal($("#clear-selected-btn").textContent, "Clearing…");
-  assert.ok($("#clear-selected-btn").disabled, "the button is disabled while it clears");
+  assert.equal($("#clear-selected-btn").getAttribute("aria-disabled"), "true", "the button is busy while it clears");
+  assert.ok(!$("#clear-selected-btn").disabled, "never disabled");
+  assert.equal(document.activeElement, $("#clear-selected-btn"), "it keeps the focus");
+  await fire($("#clear-selected-btn"), "click");
   open();
   await cleared;
   gate = Promise.resolve();
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 1, "a click while it clears sends nothing");
   assert.deepEqual(keys().sort(), ["plan:30", "plan:40", "task:3"], "the others stay");
   assert.ok(list.querySelector('[data-task="4"]') && list.querySelector('[data-plan="20"]'), "running ones stay");
   assert.ok(bar.hidden, "nothing is picked any more");
   assert.equal(document.activeElement, $("#tasks-h"), "focus stays in the panel");
-  assert.equal(toasts.at(-1), "Cleared 1 plan and 2 tasks");
+  assert.equal(undoText(), "Cleared 1 plan and 2 tasks: Undo brings it back for 10 minutes.");
+  assert.ok(!toasts.some((t) => t.includes("Cleared")), "not in a toast");
   assert.equal(statusText(), "");
 
   // A refusal shows in the agent's words, by the button, and keeps the picks.
@@ -236,11 +240,11 @@ async function cardCases() {
   await tick("task:3");
   const refusal = "task #3 hasn't finished: only finished plans and tasks can be cleared";
   answer = () => ({ status: 409, body: { error: refusal } });
-  await confirming($("#clear-selected-btn"), true, "Clear 1 task?");
+  await clearing($("#clear-selected-btn"));
   assert.equal($("#task-clear-error").textContent, refusal);
   assert.deepEqual(ticked(), ["task:3"]);
   assert.ok(!bar.hidden);
-  assert.ok(!$("#clear-selected-btn").disabled);
+  assert.equal($("#clear-selected-btn").getAttribute("aria-disabled"), null);
   assert.equal($("#clear-selected-btn").textContent, "Clear selected (1)");
   assert.equal(document.activeElement, $("#clear-selected-btn"));
   // Changing the picks clears the error.
@@ -261,14 +265,15 @@ async function cardCases() {
   answer = (r) => {
     assert.equal(r.method, "DELETE");
     assert.equal(r.body, undefined, "Clear finished names nothing: the agent clears them all");
-    return { body: { cleared: 3, tasks: running } };
+    return { body: { cleared: 3, tasks: running, undo: undoable("c2") } };
   };
-  await confirming($("#clear-tasks-btn"), true, "Clear finished tasks?");
+  await clearing($("#clear-tasks-btn"));
   assert.deepEqual(keys(), []);
   assert.ok(bar.hidden);
   assert.equal(C.taskClearPicked.size, 0);
   assert.ok(list.querySelector('[data-plan="20"] [data-task="20"]'), "a plan that goes on keeps its done step");
-  assert.equal(toasts.at(-1), "3 tasks cleared");
+  assert.equal(undoText(), "Cleared 3 finished tasks; failed ones stay: Undo brings it back for 10 minutes.");
+  assert.equal($("#task-clear-undo").children.length, 2, "each clear has its own Undo");
 }
 
 // ---------- a plan and the runs that resume it ----------
@@ -304,7 +309,7 @@ async function familyCases() {
   assert.equal(box("plan:50").getAttribute("aria-label"),
     "Select the plan started T1050 with the 2 runs that resume it (done) to clear");
   assert.equal(list.querySelector('[data-plan="60"]').querySelector(".task-pick"), null);
-  assert.ok(!$("#clear-tasks-btn").disabled);
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), null);
   // Plan 80 failed and 90 resumes it: it has no checkbox, and its title line no note; once
   // something is selected, the bar says why it isn't and where to clear it.
   assert.equal(list.querySelector('[data-plan="80"] .task-pick'), null);
@@ -319,20 +324,29 @@ async function familyCases() {
   assert.ok(!kept.hidden);
   assert.equal(kept.textContent, "Plan 80 is resumed in plan 90: clear it with that run.");
   assert.equal(statusText(), "1 plan selected");
+  // An agent that can't bring them back (no undo in its answer) offers no Undo: a toast says it.
   answer = (r) => {
     assert.deepEqual(JSON.parse(r.body), { plans: [50, 60, 70], tasks: [] });
-    return { body: { cleared: 6, tasks: family().filter((t) => t.id >= 80) } };
+    return { body: { cleared: 6, tasks: family().filter((t) => t.id >= 80), undo: null } };
   };
-  await confirming($("#clear-selected-btn"), true, "Clear 1 plan?", /the runs that resume it/);
+  const offers = $("#task-clear-undo").children.length;
+  await clearing($("#clear-selected-btn"));
   assert.deepEqual(keys(), []);
+  assert.equal(toasts.at(-1), "Cleared 1 plan");
+  assert.equal($("#task-clear-undo").children.length, offers, "no Undo it can't keep");
   // Nothing left is finished: a stopped run whose resume goes on isn't. Clear finished stays,
-  // disabled, and says why, as its tooltip and its accessible description.
+  // aria-disabled (never disabled), and says why, as its tooltip and its accessible description;
+  // pressed, it sends nothing.
   const why = "Nothing finished to clear: plans that run, wait or are being resumed stay";
   const clear = $("#clear-tasks-btn");
   assert.ok(!clear.hidden, "Clear finished stays in the head");
-  assert.ok(clear.disabled);
+  assert.equal(clear.getAttribute("aria-disabled"), "true");
+  assert.ok(!clear.disabled);
   assert.equal(clear.getAttribute("title"), why);
   assert.equal(document.getElementById(clear.getAttribute("aria-describedby")).textContent, why);
+  const sent = requests.length;
+  await clearing(clear);
+  assert.equal(requests.length, sent, "nothing to clear: nothing is sent");
   assert.ok($("#task-failed-count").hidden, "nothing failed can be cleared");
   assert.ok($("#select-failed-head-btn").hidden);
 }
@@ -353,7 +367,7 @@ async function failedCases() {
   assert.equal(C.taskClearFinished(failedOnly()).length, 0);
   sandbox.state.tasks = failedOnly();
   sandbox.renderTasks();
-  assert.ok($("#clear-tasks-btn").disabled, "nothing but failed work is finished");
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), "true", "nothing but failed work is finished");
   assert.ok(!$("#clear-tasks-btn").hidden);
   assert.deepEqual(keys().sort(), failedKeys);
   assert.equal($("#task-failed-count").textContent, "3 failed, kept until you clear them");
@@ -377,23 +391,52 @@ async function failedCases() {
     assert.deepEqual(Array.from(C.taskClearFinished(all), (i) => i.key), [key]);
     sandbox.state.tasks = all;
     sandbox.renderTasks();
-    assert.ok(!$("#clear-tasks-btn").disabled, `${key} can go`);
+    assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), null, `${key} can go`);
   }
 
-  // Clear finished says the failed ones stay and how to clear them; afterwards only they are
-  // left, and the button is disabled.
-  sandbox.state.tasks = [...failedOnly(), task(1, "done"), step(30, 30, "a", "cancelled")];
+  // Clear finished clears at once, saying in its Undo that the failed ones stay; afterwards only
+  // they are left, and the button is aria-disabled.
+  const before = [...failedOnly(), task(1, "done"), step(30, 30, "a", "cancelled")];
+  sandbox.state.tasks = before;
   sandbox.renderTasks();
   answer = (r) => {
     assert.equal(r.body, undefined);
-    return { body: { cleared: 2, tasks: failedOnly() } };
+    return { body: { cleared: 2, tasks: failedOnly(), undo: undoable("c3") } };
   };
-  await confirming($("#clear-tasks-btn"), true, "Clear finished tasks?",
-    /^Done and cancelled plans and tasks leave this list.*Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected\./);
+  await clearing($("#clear-tasks-btn"));
   assert.deepEqual(keys().sort(), failedKeys, "the failed ones stay");
-  assert.ok($("#clear-tasks-btn").disabled);
-  assert.equal(document.activeElement, $("#tasks-h"));
-  assert.equal(toasts.at(-1), "2 tasks cleared");
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), "true");
+  assert.equal(undoText(), "Cleared 2 finished tasks; failed ones stay: Undo brings it back for 10 minutes.");
+  assert.equal($("#undo-status").textContent, undoText(), "said once in a polite status");
+
+  // Undo asks the agent to bring them back. A refusal shows by the Undo, in its words, and the
+  // Undo stays; once it is brought back the cards are again, and the Undo goes.
+  const offer = $("#task-clear-undo").querySelector('[data-undo="tasks:c3"]');
+  assert.ok(offer, "the Undo names the clear it takes back");
+  const late = "these tasks can't be brought back: cleared tasks can be for 10 minutes";
+  answer = (r) => {
+    assert.equal(r.method, "POST");
+    assert.equal(r.path, "/api/tasks/restore");
+    assert.deepEqual(JSON.parse(r.body), { cleared: "c3" });
+    return { status: 404, body: { error: late } };
+  };
+  await fire(offer, "click");
+  assert.equal(offer.parentNode.querySelector(".form-error").textContent, late);
+  assert.ok($("#task-clear-undo").querySelector('[data-undo="tasks:c3"]'), "the Undo stays");
+  assert.equal(offer.getAttribute("aria-disabled"), null, "not busy once it is refused");
+  answer = (r) => {
+    assert.deepEqual(JSON.parse(r.body), { cleared: "c3" });
+    return { body: { restored: 2, tasks: before } };
+  };
+  offer.focus();
+  await fire(offer, "click");
+  assert.equal($("#task-clear-undo").querySelector('[data-undo="tasks:c3"]'), null, "the Undo goes");
+  assert.deepEqual(keys().sort(), [...failedKeys, "plan:30", "task:1"].sort(), "they are back");
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), null);
+  assert.equal(document.activeElement, $("#tasks-h"), "focus goes to the panel, not lost");
+  assert.equal($("#undo-status").textContent, "Cleared 2 finished tasks; failed ones stay: undone.");
+  sandbox.state.tasks = failedOnly();
+  sandbox.renderTasks();
 
   // Picked, failed ones go: Select failed, then Clear selected.
   await tick("task:2");
@@ -403,7 +446,7 @@ async function failedCases() {
     assert.deepEqual(JSON.parse(r.body), { plans: [10, 50, 60], tasks: [2] });
     return { body: { cleared: 4, tasks: failedOnly().filter((t) => t.id === 4) } };
   };
-  await confirming($("#clear-selected-btn"), true, "Clear 2 plans and 1 task?");
+  await clearing($("#clear-selected-btn"));
   assert.deepEqual(keys(), []);
 }
 
@@ -412,7 +455,7 @@ async function failedCases() {
   await cardCases();
   await familyCases();
   await failedCases();
-  console.log("ok: finished plans and tasks are picked and cleared, the others stay, Clear finished clears the done and cancelled ones and keeps the failed ones, disabled with the reason when it has nothing to clear, the head counts the failed ones, a resumed plan says where, and a plan clears with its resumes");
+  console.log("ok: finished plans and tasks are picked and cleared at once with an Undo that brings them back, the others stay, Clear finished clears the done and cancelled ones and keeps the failed ones, aria-disabled with the reason when it has nothing to clear and busy while it clears, the head counts the failed ones, a resumed plan says where, and a plan clears with its resumes");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

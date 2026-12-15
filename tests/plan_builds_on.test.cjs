@@ -81,8 +81,8 @@ async function clickAsked(button, plan, ok) {
   const dialog = $("#confirm-dialog");
   const clicking = fire(button, "click");
   assert.ok(dialog.open, "it asks first");
-  assert.equal($("#confirm-h").textContent, `Plan ${plan} already builds on this run's work`);
-  assert.match($("#confirm-body").textContent, new RegExp(`^Plan ${plan} is running from run r10's work\\.`));
+  assert.equal($("#confirm-h").textContent, "Resume run r10?");
+  assert.match($("#confirm-body").textContent, new RegExp(`^Plan ${plan} is running from run r10's work\\..*Plan ${plan} and what it has done stay as they are\\.$`));
   dialog.returnValue = ok ? "ok" : "";
   dialog.close();
   await clicking;
