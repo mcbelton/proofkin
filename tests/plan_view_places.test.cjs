@@ -1648,7 +1648,7 @@ async function undoCases() {
   };
   const text = ["claim: C-1 The export works.", "a @w1:app claims=C-1 verify=test Do a.", "b after a @w1:app Do b."].join("\n");
   $("#plan-editor-text").value = text;
-  $("#plan-editor").showModal();
+  $("#plan-editor-page").hidden = false;
   Object.defineProperty(Element.prototype, "options", { configurable: true, get() { return this.querySelectorAll("option"); } });
   Element.prototype.toggleAttribute ??= function toggleAttribute(name, force) {
     const on = force === undefined ? !this.hasAttribute(name) : Boolean(force);
@@ -1705,7 +1705,7 @@ async function undoCases() {
   await settle();
   assert.equal(undo(), null);
   assert.equal(sandbox.undoOffered("plan-builder:remove"), null);
-  $("#plan-editor").close();
+  $("#plan-editor-page").hidden = true;
 }
 
 const sections = {

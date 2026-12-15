@@ -314,7 +314,7 @@ async function runCases() {
     api: async (url, options = {}) => {
       requests.push({ at: `${options.method ?? "GET"} ${url}`, body: options.body ? JSON.parse(options.body) : null });
       // Run plan's button says so while the plan starts.
-      assert.deepEqual([run.disabled, run.textContent], [true, "Starting…"]);
+      assert.deepEqual([run.disabled, run.getAttribute("aria-disabled"), run.textContent], [false, "true", "Starting…"]);
       sandbox.state.tasks.push({ id: requests.length, plan: 7 });
       return { plan: 7, steps: { core: 1, docs: 2 } };
     },
@@ -353,7 +353,7 @@ async function runCases() {
   assert.deepEqual(modes(), [["chat", "false"], ["task", "false"], ["plan", "true"], ["develop", "false"]]);
   assert.equal(page.hidden, true);
   assert.equal(error.textContent, "");
-  assert.deepEqual([run.disabled, run.textContent], [false, "Run plan"]);
+  assert.deepEqual([run.disabled, run.getAttribute("aria-disabled"), run.textContent], [false, null, "Run plan"]);
   assert.deepEqual(requests, [{ at: "POST /api/plans", body: { text: PLAN.trim() } }]);
   assert.deepEqual(toasts, ["Plan started: 2 steps"]);
   assert.deepEqual(revealed, ["plan:7"]);

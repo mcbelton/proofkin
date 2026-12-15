@@ -890,16 +890,13 @@ function runPlanEditor() {
 async function startEditorPlan() {
   const error = $("#plan-editor-error");
   const run = $("#plan-editor-run");
-  const label = run.textContent;
-  run.disabled = true;
-  run.textContent = "Starting…";
+  const restore = markBusy(run, "Starting…");
   let started = null;
   planDraftPass();
   try {
     started = await submitComposer();
   } finally {
-    run.disabled = false;
-    run.textContent = label;
+    restore();
   }
   if (started?.plan == null) {
     planDraftState().passing = false;
