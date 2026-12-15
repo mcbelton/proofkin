@@ -866,11 +866,13 @@ posts on GitHub or Azure Repos from the model's words, or from your edit of them
 comments, reviews, review threads, replies, the bodies of the issues it files, and the
 assigned-work handler's replies.
 
-- Markdown images (`![alt](url)` and `![alt][ref]`) and HTML media (the `img`, `picture`,
-  `source`, `video`, `audio`, `iframe`, `object` and `embed` tags, and the `src`, `srcset` and
-  `poster` attributes) become the text *(image removed: host)*.
+- Markdown images (`![alt](url)`, `![alt][ref]` and Azure Repos' sized
+  `![alt](url =WIDTHxHEIGHT)`) and HTML media (the `img`, `image`, `picture`, `source`,
+  `video`, `audio`, `iframe`, `object` and `embed` tags, and the `src`, `srcset` and `poster`
+  attributes) become the text *(image removed: host)*.
 - HTML comments are removed, since they hide text from the reader.
-- A link whose text isn't its address keeps working, and its host follows it in parentheses.
+- A link (Markdown, or HTML `<a href>`) whose text isn't its address keeps working, and its
+  host follows it in parentheses.
 - Code spans and code blocks stay as they are, since they don't render.
 - A note says how many were removed.
 

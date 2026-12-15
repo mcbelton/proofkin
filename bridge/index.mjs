@@ -684,7 +684,8 @@ function removedNote(removed, tags) {
 const J = "[\\u200C\\u200D]?";
 const NAME = `${[...TAG].join(J)}${J}\\b`;
 const SPACE = "[\\s\\u200C\\u200D]*";
-const CLOSING = new RegExp(`<${SPACE}\\/${SPACE}${NAME}[^>]*>`, "gi");
+// A closing tag needs no `>` to be escaped, as in src/boundary.rs.
+const CLOSING = new RegExp(`<${SPACE}\\/${SPACE}${NAME}`, "gi");
 const OPENING = new RegExp(`<${SPACE}${NAME}`, "gi");
 
 /** `body` in an `<external_content source="...">` envelope it can't close or reopen, without its
@@ -693,7 +694,7 @@ const OPENING = new RegExp(`<${SPACE}${NAME}`, "gi");
 export function externalContent(source, body, trim = true) {
   const label = String(source).replace(/[^\p{L}\p{N} :._\-/@]/gu, "_").slice(0, 120);
   const { text: visible, removed, tags } = stripHidden(String(body));
-  const text = visible.replace(CLOSING, `<\\/${TAG}>`).replace(OPENING, `<\\${TAG}`);
+  const text = visible.replace(CLOSING, `<\\/${TAG}`).replace(OPENING, `<\\${TAG}`);
   const note = removedNote(
     removed + hiddenIn(visible) - hiddenIn(text),
     tags + tagsIn(visible) - tagsIn(text),

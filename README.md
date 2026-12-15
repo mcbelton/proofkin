@@ -14374,12 +14374,14 @@ one outbound filter first ([#2711](https://github.com/mcbelton/proofkin/issues/2
 shows, so a model led by something it read could otherwise send data to another server by
 writing it into an image's address, without anyone clicking. The filter:
 
-- replaces Markdown images (`![alt](url)`, and `![alt][ref]`) and HTML media (`<img>`,
+- replaces Markdown images (`![alt](url)`, `![alt][ref]`, and Azure Repos' sized
+  `![alt](url =WIDTHxHEIGHT)`) and HTML media (`<img>`, `<image>`,
   `<picture>`, `<source>`, `<video>`, `<audio>`, `<iframe>`, `<object>`, `<embed>`, and any
   element with `src`, `srcset` or `poster`) with *(image removed: host)*, the host of their
   address, or *(image removed)* when it has none;
 - removes HTML comments, which hide text from the post's readers;
-- shows a link's host after it, in parentheses, when the link's text isn't its address;
+- shows a link's host after it, in parentheses, when the link's text isn't its address, for
+  a Markdown link and an HTML `<a href>` alike;
 - leaves code spans and code blocks exactly as they are, and Proofkin's own text and markers;
 - adds a note at the end saying how many images and comments it removed, and why.
 
@@ -14723,12 +14725,13 @@ Always enforced, at every level and for local tasks too:
   tools post, and the issues filed from a step's readiness report or performance analysis
   ([Outbound Markdown](#outbound-markdown)). Proofkin's own fixed text around them (run and
   evidence links, signatures, check marks, the words a reply starts with) stays as it is.
-  - Markdown images (`![alt](url)` and the reference form `![alt][ref]`) and HTML media (the
-    `img`, `picture`, `source`, `video`, `audio`, `iframe`, `object` and `embed` tags, and the
-    `src`, `srcset` and `poster` attributes) become the text *(image removed: host)*.
+  - Markdown images (`![alt](url)`, the reference form `![alt][ref]` and Azure Repos' sized
+    `![alt](url =WIDTHxHEIGHT)`) and HTML media (the `img`, `image`, `picture`, `source`,
+    `video`, `audio`, `iframe`, `object` and `embed` tags, and the `src`, `srcset` and
+    `poster` attributes) become the text *(image removed: host)*.
   - HTML comments are removed, since they hide text from the reader.
-  - A link whose text isn't its address keeps working, and its host follows it in
-    parentheses.
+  - A link (Markdown, or HTML `<a href>`) whose text isn't its address keeps working, and its
+    host follows it in parentheses.
   - Code spans and code blocks stay as they are, since they don't render.
   - A note says how many were removed.
 
