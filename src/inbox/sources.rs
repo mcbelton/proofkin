@@ -693,6 +693,16 @@ impl Looker {
         if heard && state.github.next.is_some_and(|next| next > now) {
             state.github.next = Some(now);
         }
+        // An event an account's poll interval (GitHub's `X-Poll-Interval`) holds back is read
+        // once that interval lets it, not a whole look later.
+        let held_back = heard
+            .then(|| {
+                (state.github.checkpoint.accounts.values())
+                    .filter_map(|account| account.next)
+                    .filter(|at| *at > now)
+                    .min()
+            })
+            .flatten();
         self.said = None;
         // The owner's organization, as the profile says it now.
         let current = self
@@ -790,7 +800,10 @@ impl Looker {
                             Meter::new(&mut looks.calls, set.calls_per_day, &today, None);
                         let found =
                             github::look(&tools, &mut meter, &looks.checkpoint, &on, now).await;
-                        ctx.settle(looks, found);
+                        let failed = ctx.settle(looks, found);
+                        if let Some(at) = held_back.filter(|_| !failed) {
+                            looks.next = Some(looks.next.map_or(at, |next| next.min(at)));
+                        }
                     } else {
                         let looks = &mut state.azure_boards;
                         let mut meter =

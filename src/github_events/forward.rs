@@ -250,7 +250,8 @@ pub async fn install_extension(gh: &Cli) -> Result<()> {
 
 /// A repository's running forward: it stops, with its processes, when dropped.
 pub(super) struct Forward {
-    task: JoinHandle<()>,
+    /// Its task, until it is stopped.
+    task: Option<JoinHandle<()>>,
     poke: Arc<Notify>,
 }
 
@@ -259,16 +260,26 @@ impl Forward {
     pub(super) fn poke(&self) {
         self.poke.notify_one();
     }
+
+    /// Stops it, with its processes; its task, which ends once they were killed.
+    pub(super) fn stop(mut self) -> Option<JoinHandle<()>> {
+        let task = self.task.take()?;
+        task.abort();
+        Some(task)
+    }
 }
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
 /// Starts the forward of `repo` (`github.com/owner/name`) with `runner`, paced by `timing`,
-/// telling the hub of `inner`; none outside a Tokio runtime.
+/// telling the hub of `inner`, once `after`, the task of the forward of `repo` that stopped
+/// before, ended (for up to [`Timing::end_wait`]); none outside a Tokio runtime.
 ///
 /// It runs while the hub is locked, so it doesn't call the hub itself: its task does, and
 /// keeps only a weak reference to the hub, as the hub keeps the forward.
@@ -277,6 +288,7 @@ pub(super) fn start(
     timing: Timing,
     repo: &str,
     runner: Arc<dyn Runner>,
+    after: Option<JoinHandle<()>>,
 ) -> Option<Forward> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;
     let poke = Arc::new(Notify::new());
@@ -287,8 +299,14 @@ pub(super) fn start(
         runner,
         poke: poke.clone(),
     };
+    let task = runtime.spawn(async move {
+        if let Some(stopped) = after {
+            let _ = tokio::time::timeout(timing.end_wait, stopped).await;
+        }
+        run.run().await;
+    });
     Some(Forward {
-        task: runtime.spawn(run.run()),
+        task: Some(task),
         poke,
     })
 }
@@ -503,6 +521,7 @@ fn why_of(said: &str) -> Why {
         || said.contains("admin:repo_hook")
         || said.contains("must have admin rights")
         || said.contains("resource not accessible")
+        || said.contains("you do not have access to this feature")
     {
         Why::NoRight
     } else {

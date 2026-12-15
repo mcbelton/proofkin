@@ -1659,6 +1659,11 @@ pub trait PullRequests: Send + Sync {
         Ok(None)
     }
 
+    /// Lets the merge rules kept for base branch `base` of folder `share`'s repository go
+    /// stale, as an event said they changed (#2522): the next [`PullRequests::merge_rules`]
+    /// reads them again, and a reading GitHub answers only in part still doesn't replace them.
+    fn forget_merge_rules(&self, _share: &str, _base: &str) {}
+
     /// Asks GitHub to request `reviewer`'s review of pull request `number`.
     async fn request_review(
         &self,
@@ -2684,6 +2689,14 @@ impl PullRequests for ProfilePulls {
             ),
         }
         Ok(Some(self.rules.keep(&repo.slug, base, rules)))
+    }
+
+    fn forget_merge_rules(&self, share: &str, base: &str) {
+        if let Ok(profile) = self.profile.reload()
+            && let Ok(Some(repo)) = Self::linked_repo(&profile, share)
+        {
+            self.rules.stale(&repo.slug, base);
+        }
     }
 
     async fn request_review(

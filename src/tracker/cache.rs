@@ -386,10 +386,11 @@ impl Entry {
 
     /// How often the items are refreshed: [`CacheTiming::every`] while their repository's
     /// GitHub event subscription is down, else as [`crate::github_events::look_interval`]
-    /// says.
+    /// says. Those of a board keep [`CacheTiming::every`]: its cards may be other
+    /// repositories' issues, and moving one sends no event of their repository.
     fn every(&self) -> Duration {
         let repo = self.key.events_repo();
-        if self.hub.listening(&repo) {
+        if self.key.project.is_none() && self.hub.listening(&repo) {
             crate::github_events::look_interval(true, &format!("tracker-items:{repo}"))
         } else {
             self.timing.every
@@ -424,6 +425,9 @@ impl Entry {
                     return;
                 };
                 {
+                    // Only that it was woken matters: what it heard is let go, so its queue
+                    // doesn't fill and report a reconnect that didn't happen.
+                    let _ = sub.heard();
                     let mut s = guard(&entry.state);
                     if s.asked.elapsed() >= entry.timing.idle {
                         s.timer = false;
@@ -1172,8 +1176,8 @@ mod tests {
     /// #2522: an issue changed in the tracker's repository has its items refreshed at once,
     /// as its GitHub event subscription hears, with only what changed read; an event of
     /// another repository, or not about its issues, refreshes nothing. Each time the
-    /// subscription connects every item is read again, and the refresh interval is the
-    /// cache's own (60 s by default) while it is down, 5 to 10 minutes while it is up.
+    /// subscription connects every item is read again, and a board's refresh interval stays
+    /// the cache's own (60 s by default) whether it is up or down.
     #[tokio::test]
     async fn an_issue_event_refreshes_the_board_items_and_a_reconnect_reads_them_all() {
         let hub = Hub::default();
@@ -1211,23 +1215,74 @@ mod tests {
         let now = settled(&cache, &key, &connect).await;
         assert_eq!(now.items[2].title, "Renamed");
 
-        // The subscription connects: every item is read again, and the interval is longer.
+        // The subscription connects: every item is read again; a board's interval stays.
         let asked = guard(&api.asked).len();
         hub.connected(repo, 1);
         let items = items_asked(&api, asked).await;
         assert!(items.iter().all(|q| !q.contains("updated:>=")), "{items:?}");
         settled(&cache, &key, &connect).await;
-        let up = every();
-        assert!(
-            (crate::github_events::LOOK_UP_MIN..=crate::github_events::LOOK_UP_MAX).contains(&up),
-            "{up:?}"
-        );
-        // It drops: the cache's own interval again.
+        assert_eq!(every(), Duration::from_secs(3600));
+        // It drops: the cache's own interval still.
         hub.looking(repo, crate::github_events::Why::NotStarted, None);
         assert_eq!(every(), Duration::from_secs(3600));
         assert_eq!(
             CacheTiming::default().every,
             crate::github_events::LOOK_DOWN
         );
+    }
+
+    /// #2522: a repository's items are refreshed every 5 to 10 minutes while its subscription
+    /// is up, but a board's keep the cache's own interval: its cards may be other
+    /// repositories' issues, and moving one sends no event of the repository.
+    #[test]
+    fn a_board_keeps_its_interval_while_its_repository_listens() {
+        let hub = Hub::default();
+        let repo = "github.com/acme/app";
+        let _held = hub.hold(repo);
+        hub.connected(repo, 1);
+        let timing = CacheTiming {
+            every: Duration::from_secs(3600),
+            ..CacheTiming::default()
+        };
+        let connect: Connect = Arc::new(|| Box::pin(async { Ok(None) }));
+        let entry = |config: &TrackerConfig| {
+            let key = CacheKey::new("alice", config, &ItemsRead::default());
+            Entry::new(key, timing, connect.clone(), hub.clone())
+        };
+        assert_eq!(entry(&config()).every(), Duration::from_secs(3600));
+        let issues = TrackerConfig {
+            project: None,
+            ..config()
+        };
+        let up = entry(&issues).every();
+        assert!(
+            (crate::github_events::LOOK_UP_MIN..=crate::github_events::LOOK_UP_MAX).contains(&up),
+            "{up:?}"
+        );
+    }
+
+    /// #2522: the events the refresh timer hears are let go as it wakes, so however many come,
+    /// one at a time, each reads only what changed: none counts as a reconnect.
+    #[tokio::test]
+    async fn many_issue_events_each_read_only_what_changed() {
+        let hub = Hub::default();
+        let (api, _, connect) = board(epic()).await;
+        let (cache, key) = (cache_with(hub.clone()), open_items("alice"));
+        settled(&cache, &key, &connect).await;
+        let repo = "github.com/acme/app";
+        let event = crate::github_events::GithubEvent {
+            repo: repo.into(),
+            event: "issues".into(),
+            action: Some("edited".into()),
+            issue: Some(3),
+            ..Default::default()
+        };
+        for _ in 0..=crate::github_events::MAX_HEARD {
+            let asked = guard(&api.asked).len();
+            assert_eq!(hub.publish(&event), 1);
+            let items = items_asked(&api, asked).await;
+            assert!(items.iter().all(|q| q.contains("updated:>=")), "{items:?}");
+            settled(&cache, &key, &connect).await;
+        }
     }
 }

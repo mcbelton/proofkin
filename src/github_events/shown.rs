@@ -82,14 +82,27 @@ pub async fn keep(profile: Profile) {
     let mut kept: Option<Vec<KeptRepo>> = None;
     loop {
         let repos: Vec<KeptRepo> = hub().statuses().into_iter().map(Into::into).collect();
-        if kept.as_ref() != Some(&repos) {
-            if let Err(error) = write(&path, process, &repos) {
-                eprintln!("could not keep the GitHub event subscriptions for doctor: {error:#}");
-            }
-            kept = Some(repos);
+        if let Err(error) = keep_changed(&path, process, repos, &mut kept) {
+            eprintln!("could not keep the GitHub event subscriptions for doctor: {error:#}");
         }
         tokio::time::sleep(KEEP_EVERY).await;
     }
+}
+
+/// Writes `repos` to `path` unless they are what `kept` says was written last; `kept` becomes
+/// them only once written, so one that couldn't be written is tried again next time.
+fn keep_changed(
+    path: &Path,
+    process: InstanceProcess,
+    repos: Vec<KeptRepo>,
+    kept: &mut Option<Vec<KeptRepo>>,
+) -> Result<()> {
+    if kept.as_ref() == Some(&repos) {
+        return Ok(());
+    }
+    write(path, process, &repos)?;
+    *kept = Some(repos);
+    Ok(())
 }
 
 fn write(path: &Path, process: InstanceProcess, repos: &[KeptRepo]) -> Result<()> {
@@ -186,5 +199,36 @@ mod tests {
             started: 2_000,
         };
         assert_eq!(read(&path, later), None);
+    }
+
+    /// Subscriptions that couldn't be kept are kept the next time, though they didn't change.
+    #[test]
+    fn subscriptions_that_couldnt_be_kept_are_kept_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("profile");
+        std::fs::write(&blocked, b"a file where the profile's folder goes").unwrap();
+        let path = blocked.join(FILE);
+        let process = InstanceProcess {
+            pid: 42,
+            started: 1_000,
+        };
+        let repos = vec![KeptRepo::from(RepoStatus::new(
+            "github.com/octo/app".to_owned(),
+            Status::Looking {
+                why: Why::NotStarted,
+                detail: None,
+            },
+            1,
+            0,
+        ))];
+        let mut kept = None;
+        assert!(keep_changed(&path, process, repos.clone(), &mut kept).is_err());
+        assert_eq!(kept, None);
+
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        keep_changed(&path, process, repos.clone(), &mut kept).unwrap();
+        assert_eq!(kept.as_ref(), Some(&repos));
+        assert_eq!(read(&path, process).map(|r| r.len()), Some(1));
     }
 }

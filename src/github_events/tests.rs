@@ -123,6 +123,36 @@ async fn an_event_wakes_only_the_subscriptions_it_is_about() {
     }
 }
 
+/// An event that names its pull requests wakes only their steps, even when another pull
+/// request shares its head: a review on 13 doesn't wake the step of 12 on the same head,
+/// while checks that name no pull request wake each step on that head.
+#[tokio::test]
+async fn a_numbered_event_wakes_only_its_pull_requests_even_on_a_shared_head() {
+    let hub = Hub::default();
+    let hold = hub.hold("github.com/octo/repo");
+    let names = &["pull_request_review", "check_suite.completed"];
+    let twelve = hold.subscribe(names, Subject::PullRequest(12));
+    let thirteen = hold.subscribe(names, Subject::PullRequest(13));
+    twelve.set_head(Some("abc"));
+    thirteen.set_head(Some("abc"));
+
+    let review = GithubEvent {
+        repo: "octo/repo".to_owned(),
+        event: "pull_request_review".to_owned(),
+        action: Some("submitted".to_owned()),
+        pulls: vec![13],
+        head: Some("abc".to_owned()),
+        ..GithubEvent::default()
+    };
+    assert_eq!(hub.publish(&review), 1);
+    assert!(woke(&thirteen).await);
+    assert!(!woke(&twelve).await);
+
+    assert_eq!(hub.publish(&checks_done("octo/repo", &[], "abc")), 2);
+    assert!(woke(&twelve).await);
+    assert!(woke(&thirteen).await);
+}
+
 /// Each connect of a repository's subscription, the first and every one after it dropped,
 /// raises its reconnect counter and wakes every subscription of the repository, whatever it
 /// wants, and each sees once that it should read again; a drop wakes them too, without a

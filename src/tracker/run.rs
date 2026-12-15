@@ -423,7 +423,8 @@ impl Run {
                 }
             }
         }
-        let plan_issues = texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
+        let (plan_issues, comments) =
+            texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
         let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
         let mut run = Run {
             issue: StepIssue::from(&run_issue),
@@ -432,6 +433,7 @@ impl Run {
             continues,
             texts,
             plan_issues,
+            comments,
             steps: steps
                 .iter()
                 .map(|(id, i)| (id.clone(), StepIssue::from(i)))

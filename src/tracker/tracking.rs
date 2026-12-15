@@ -596,7 +596,8 @@ async fn taken_up(
         steps.insert(step.clone(), issue.clone());
     }
     let mut problems = tracked.problems.clone();
-    let plan_issues = texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
+    let (plan_issues, comments) =
+        texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
     let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
     let mut run = Run {
         issue: StepIssue::from(run_issue),
@@ -605,6 +606,7 @@ async fn taken_up(
         continues: tracked.continues,
         texts,
         plan_issues,
+        comments,
         steps: steps
             .iter()
             .map(|(id, i)| (id.clone(), StepIssue::from(i)))
@@ -644,8 +646,7 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
     let held_by = holder.clone();
     // A comment on one of the plan's issues has it read again (#2522), and so does each of
     // them when their repository's subscription reconnects or drops.
-    let comments =
-        (run.plan_issues).subscribe(crate::github_events::hub(), &run.tracker.config.host);
+    let comments = std::mem::take(&mut run.comments);
     let task = tokio::spawn(async move {
         // The steps whose results held Microsoft 365 content, as they ended.
         let mut held = HashSet::new();

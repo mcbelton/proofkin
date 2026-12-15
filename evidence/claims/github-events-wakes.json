@@ -20,7 +20,7 @@
     {
       "id": "GITHUB-EVENTS-TRACKER-ITEMS",
       "area": "github events",
-      "claim": "The tracker's board items (GET /api/tracker/items) are refreshed at once, reading only what changed, when an issues event of the tracker's repository is heard; an event of another repository or a comment event refreshes nothing. Each time the repository's event subscription connects, the next refresh reads every item, and the timed refresh runs every 60 s while the subscription is down and every 5 to 10 minutes while it is up.",
+      "claim": "The tracker's board items (GET /api/tracker/items) are refreshed at once, reading only what changed, when an issues event of the tracker's repository is heard; an event of another repository or a comment event refreshes nothing. Each time the repository's event subscription connects, the next refresh reads every item, and the timed refresh of a board runs every 60 s whether the subscription is up or down, as its cards may be other repositories' issues.",
       "tests": [
         "lib::tracker::cache::an_issue_event_refreshes_the_board_items_and_a_reconnect_reads_them_all"
       ]

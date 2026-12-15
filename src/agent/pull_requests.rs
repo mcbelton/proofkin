@@ -885,8 +885,9 @@ impl Inner {
         // Meanwhile its repository's GitHub events about it wake it at once (#2522): by its
         // number, its branch or its head. Each wake reads its state, checks and threads; so
         // does each connect or drop of the repository's subscription, which wakes every step.
-        let events = pulls.events(&share.name).map(|(hub, repo)| {
-            let events = hub.hold(&repo).subscribe(
+        let repo_events = pulls.events(&share.name);
+        let events = repo_events.as_ref().map(|(hub, repo)| {
+            let events = hub.hold(repo).subscribe(
                 crate::pulls::STEP_EVENTS,
                 crate::github_events::Subject::PullRequest(opened.number),
             );
@@ -894,10 +895,23 @@ impl Inner {
             events.set_branch(Some(&ask.branch));
             events
         });
+        // A change to its repository's rulesets, branch protection or merge queue wakes it to
+        // read its base branch's merge rules again at once, not kept (#2496), and so does each
+        // connect or drop of the subscription.
+        let rule_events = repo_events.map(|(hub, repo)| {
+            hub.hold(&repo).subscribe(
+                crate::pulls::merge_rules::RULE_EVENTS,
+                crate::github_events::Subject::Repository,
+            )
+        });
+        let mut rules_changed = false;
+        let mut rules_stale = false;
+        // Its first look comes a poll after it subscribed, whether or not the subscription is
+        // up: what happened before it subscribed woke nothing.
         let mut poll_after = if ask.takeover.is_some() {
             Duration::ZERO
         } else {
-            look_after(pulls, events.as_ref(), opened)
+            pulls.poll()
         };
         let mut retry_requested = false;
         // Its owner asked it to address its review comments (#1388), until a review poll
@@ -929,6 +943,10 @@ impl Inner {
                 () = retry_signal.notified() => true,
                 () = asks.wake.notified() => false,
                 () = events_woken(events.as_ref()) => false,
+                () = events_woken(rule_events.as_ref()) => {
+                    rules_changed = true;
+                    false
+                }
                 Ok(()) = paused.changed() => false,
             };
             address_requested |= asks.address_reviews.swap(false, Ordering::SeqCst);
@@ -952,6 +970,14 @@ impl Inner {
                     .and_then(|(at, checked)| checked.ok().filter(|_| at == head))
                     .filter(|_| now.state == "MERGED");
                 return (now.state, checked);
+            }
+            // Its base branch's rules changed: the kept ones go stale now, and are read again
+            // the next time it looks at them.
+            if let Some(base) = now.base.as_deref()
+                && std::mem::take(&mut rules_changed)
+            {
+                pulls.forget_merge_rules(&share.name, base);
+                rules_stale = true;
             }
             // Each progress it reports from now on says how CI stands on the head (#1399).
             *asks.ci.lock().unwrap() = Some(now.ci());
@@ -1574,6 +1600,7 @@ impl Inner {
 
             if let Some(base) = now.base.as_deref()
                 && (!rules_read
+                    || rules_stale
                     || matches!(
                         now.merge_state.as_deref(),
                         Some(
@@ -1583,6 +1610,7 @@ impl Inner {
                         )
                     ))
             {
+                rules_stale = false;
                 match pulls.merge_rules(&share.name, base).await {
                     Ok(read) => {
                         rules_read = true;

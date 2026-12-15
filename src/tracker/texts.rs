@@ -263,13 +263,15 @@ pub(super) struct PlanIssues {
 
 impl PlanIssues {
     /// Those of `plan`, whose steps' issues are `steps`, with their comments read (see
-    /// [`PlanIssues::read`]).
+    /// [`PlanIssues::read`]), and the subscriptions to their comments (see
+    /// [`PlanIssues::subscribe`]), made before the read so a comment added meanwhile isn't
+    /// missed.
     pub(super) async fn of(
         tracker: &Tracker,
         plan: &Plan,
         steps: &BTreeMap<String, Issue>,
         problems: &mut Vec<String>,
-    ) -> Self {
+    ) -> (Self, Vec<Commented>) {
         let mut found = Self::default();
         for step in plan.steps.iter().filter(|s| s.issue.is_some()) {
             if let Some(issue) = steps.get(&step.id) {
@@ -279,9 +281,10 @@ impl PlanIssues {
                 }
             }
         }
+        let comments = found.subscribe(crate::github_events::hub(), &tracker.config.host);
         let all = found.wanted();
         found.read(tracker, &all, problems).await;
-        found
+        (found, comments)
     }
 
     /// Each issue, as `(owner/name, number)`.
@@ -660,6 +663,43 @@ mod tests {
         }
         assert_eq!(reads(), first + 2);
         assert!(has("fix") && has("docs"));
+    }
+
+    /// #2522: a comment added while a run's start first reads its plan's issues is read again
+    /// once its tracking follows them, as they were subscribed to before that read.
+    #[tokio::test]
+    async fn a_comment_added_during_the_first_read_is_read_again() {
+        use crate::github_events::GithubEvent;
+        use std::sync::atomic::Ordering;
+        let fake = Fake::with(&[FakeIssue {
+            number: 12,
+            title: "Keep held merges".into(),
+            open: true,
+            ..FakeIssue::default()
+        }]);
+        // A repository of its own, as the agent's hub is shared by every test.
+        let config = TrackerConfig {
+            repo: "acme/comment-during-read".into(),
+            ..config()
+        };
+        *fake.comment_during_read.lock().unwrap() = Some(GithubEvent {
+            repo: "github.com/acme/comment-during-read".into(),
+            event: "issue_comment".into(),
+            action: Some("created".into()),
+            issue: Some(12),
+            ..GithubEvent::default()
+        });
+        let plan = Plan::parse("fix @worker:app issue=#12 Hold it as #12 says").unwrap();
+        let _tracking = start_with(fake.clone(), config, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            if fake.comment_reads.load(Ordering::SeqCst) > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.comment_reads.load(Ordering::SeqCst), 2);
     }
 
     /// #2460: an issue's comments come newest first; an app's and a run's tracking's are left

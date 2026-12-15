@@ -969,6 +969,57 @@ async fn a_github_event_makes_the_github_source_look_before_its_next_look() {
     alice.at("2026-12-15 09:06").await;
     assert_eq!(hub.status(WIDGETS), None);
 }
+
+/// GitHub, listening: an event that comes before GitHub's poll interval (`X-Poll-Interval`)
+/// lets the account read its notifications again is read once that interval ends, not a whole
+/// look later.
+#[tokio::test]
+async fn a_github_event_held_back_by_the_poll_interval_is_read_once_it_ends() {
+    let mut alice = Alice::new(600);
+    let hub = Hub::default();
+    alice.looker.listen_through(hub.clone());
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let state = json!({
+        "notifications": { "github.com": { "gh-octo-token": {
+            "lastModified": "Tue, 15 Dec 2026 08:59:00 GMT", "pollInterval": 120,
+            "threads": [thread("10", "review_requested", widgets, "PullRequest", 12, "2026-12-15 08:55")],
+        }}},
+        "repos": { widgets: { "private": true } },
+    });
+    std::fs::write(
+        format!("{}.github.json", alice.gh_log.display()),
+        state.to_string(),
+    )
+    .unwrap();
+    let looks = |alice: &Alice| {
+        let calls = alice.gh_calls();
+        let notifications = |(args, _): &&(Vec<String>, Option<String>)| {
+            args[0] == "api"
+                && args
+                    .last()
+                    .is_some_and(|last| last.starts_with("notifications"))
+        };
+        calls.iter().filter(notifications).count()
+    };
+    alice.at("2026-12-15 09:00").await;
+    assert_eq!(looks(&alice), 1);
+    let connected = async {
+        while hub.status(WIDGETS).map(|status| status.reconnects) != Some(1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), connected)
+        .await
+        .expect("the subscription connects");
+
+    // The connect wakes it a minute later, while the account must wait two.
+    alice.at("2026-12-15 09:01").await;
+    assert_eq!(looks(&alice), 1);
+    alice.at("2026-12-15 09:02").await;
+    assert_eq!(looks(&alice), 2);
+}
 /// An ignored request comes back on a new direct ask from GitHub, and not on chatter (#2669):
 /// a notification whose latest change is a comment, or a mention, leaves it ignored; a new
 /// review request makes it wait for Alice, to be triaged again, saying it came back.

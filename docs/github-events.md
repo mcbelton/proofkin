@@ -47,7 +47,8 @@ looking:
 
 - **While the subscription is up**, they look every 5 to 10 minutes instead of every 60 s. A
   plan pull request step, which looked every 60 s, now reads its pull request on an event
-  and otherwise every 5 to 10 minutes.
+  and otherwise every 5 to 10 minutes. The tracker's board still looks every 60 s: its cards
+  may be other repositories' issues, and moving one sends no event of the repository.
 - **While it is down** (it hasn't connected, it ended, or it can't run), they look every 60 s,
   as before the subscription. A look that was slowed speeds up as soon as the subscription
   drops.

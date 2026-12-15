@@ -919,6 +919,9 @@ struct Run {
     /// The plan's issues and their comments as last read, to read again when one gets a
     /// comment (#2522).
     plan_issues: texts::PlanIssues,
+    /// The subscriptions to the comments on the plan's issues, made before they were first
+    /// read, until the run's tracking follows them (see [`texts::PlanIssues::subscribe`]).
+    comments: Vec<texts::Commented>,
     /// The run's plan record on GitHub.
     record: Record,
     /// What it does once GitHub's limit for creating content allows it.

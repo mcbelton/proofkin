@@ -38,6 +38,10 @@ struct FakeState {
     plans: VecDeque<Then>,
     started: Vec<(String, String)>,
     conns: Vec<Conn>,
+    /// How long killing a forward's process takes.
+    kill_takes: Duration,
+    /// Whether a forward started while one it started before still ran.
+    overlapped: bool,
 }
 
 /// A forward's connection, as the test sees it.
@@ -53,11 +57,12 @@ struct Pipes {
     stderr: DuplexStream,
 }
 
-/// A forward's process: killing it closes its output.
-struct Process(Conn);
+/// A forward's process, and how long killing it takes: killing it closes its output.
+struct Process(Conn, Duration);
 
 impl Drop for Process {
     fn drop(&mut self) {
+        std::thread::sleep(self.1);
         self.0.killed.store(true, Ordering::SeqCst);
         self.0.pipes.lock().unwrap().take();
     }
@@ -114,6 +119,7 @@ impl Runner for Fake {
     async fn forward(&self, slug: &str, events: &str) -> Result<Running, String> {
         let mut state = self.state.lock().unwrap();
         state.started.push((slug.to_owned(), events.to_owned()));
+        state.overlapped |= state.conns.iter().any(|conn| !conn.killed());
         let then = state.plans.pop_front().unwrap_or(Then::Stay);
         if let Then::Refuse(why) = then {
             return Err(why.to_owned());
@@ -129,7 +135,7 @@ impl Runner for Fake {
         Ok(Running {
             stdout: Box::new(out),
             stderr: Box::new(err),
-            process: Box::new(Process(conn)),
+            process: Box::new(Process(conn, state.kill_takes)),
         })
     }
 }
@@ -397,6 +403,38 @@ async fn a_forward_that_cant_run_says_why() {
     let status = hold.status().unwrap().status;
     assert_eq!(status, looking(Why::Disconnected, Some(missing)));
     assert_eq!(fake.started().len(), 3);
+}
+
+/// gh-webhook's own 403, which names no hooks URL, says the account may not manage the
+/// repository's webhooks.
+#[test]
+fn gh_webhook_s_403_says_the_account_may_not_manage_webhooks() {
+    let said = "error creating webhook: HTTP 403: You do not have access to this feature";
+    assert_eq!(why_of(said), Why::NoRight);
+    assert_eq!(why_of("connection reset by peer"), Why::Disconnected);
+}
+
+/// A repository held again soon after its last hold let go starts its forward once the one
+/// that stopped ended, as GitHub lets a repository have only one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_started_again_waits_for_the_one_that_stopped_to_end() {
+    let hub = Hub::default();
+    let fake = Arc::new(Fake::default());
+    fake.state.lock().unwrap().kill_takes = Duration::from_millis(300);
+    let hold = hub.hold_with("octo/repo", fake.clone());
+    hold.settled().await;
+    assert!(hold.listening());
+    drop(hold);
+    let again = hub.hold_with("octo/repo", fake.clone());
+    tokio::time::timeout(Duration::from_secs(20), again.settled())
+        .await
+        .expect("it starts again");
+    assert_eq!(fake.started().len(), 2);
+    assert!(fake.conn(0).killed());
+    assert!(
+        !fake.state.lock().unwrap().overlapped,
+        "it started before the one that stopped ended"
+    );
 }
 
 /// Each delivery becomes the event it is, with what routes it: its name from its headers or

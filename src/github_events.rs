@@ -259,6 +259,10 @@ struct Inner {
     /// What runs the forward of a repository held without a runner of its own, once the
     /// agent set it ([`Hub::run_with`]).
     runner: Option<Arc<dyn Runner>>,
+    /// The tasks of the forwards stopped as their repository's last hold let go, by
+    /// repository, until they end: a forward started for it again waits for its own to end
+    /// first, as GitHub lets a repository have only one.
+    stopping: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 /// A held repository's subscription.
@@ -298,10 +302,13 @@ impl Entry {
         });
         named
             && match &self.subject {
-                Subject::PullRequest(number) => {
+                // An event that names its pull requests is about those only; one that names
+                // none is about the pull request whose head or branch it names.
+                Subject::PullRequest(number) if !event.pulls.is_empty() => {
                     event.pulls.contains(number)
-                        || (self.head.as_ref())
-                            .is_some_and(|head| event.head.as_ref() == Some(head))
+                }
+                Subject::PullRequest(_) => {
+                    (self.head.as_ref()).is_some_and(|head| event.head.as_ref() == Some(head))
                         || (self.branch.as_deref()).is_some_and(|branch| {
                             event.reference.as_deref().map(|reference| {
                                 reference.strip_prefix("refs/heads/").unwrap_or(reference)
@@ -342,7 +349,9 @@ impl Hub {
         for (repo, held) in &mut inner.repos {
             let host = repo.split('/').next().unwrap_or_default();
             if held.forward.is_none() && Why::of_host(host).is_none() {
-                held.forward = forward::start(weak.clone(), inner.timing, repo, runner.clone());
+                let after = inner.stopping.remove(repo);
+                held.forward =
+                    forward::start(weak.clone(), inner.timing, repo, runner.clone(), after);
             }
         }
     }
@@ -387,7 +396,8 @@ impl Hub {
         };
         if let Some(runner) = runner.filter(|_| can && held.forward.is_none()) {
             let weak = Arc::downgrade(&self.inner);
-            held.forward = forward::start(weak, inner.timing, &repo, runner);
+            let after = inner.stopping.remove(&repo);
+            held.forward = forward::start(weak, inner.timing, &repo, runner, after);
         }
         drop(guard);
         Hold {
@@ -407,9 +417,18 @@ impl Hub {
             if held.holders > 0 {
                 return;
             }
-            inner.repos.remove(repo)
+            let mut stopped = inner.repos.remove(repo);
+            // Its forward stops; one started again for the repository waits for it to end.
+            if let Some(task) = stopped
+                .as_mut()
+                .and_then(|held| held.forward.take()?.stop())
+            {
+                inner.stopping.retain(|_, task| !task.is_finished());
+                inner.stopping.insert(repo.to_owned(), task);
+            }
+            stopped
         };
-        // The forward stops here, once the hub is unlocked.
+        // What else it kept goes here, once the hub is unlocked.
         drop(stopped);
     }
 
