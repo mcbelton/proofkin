@@ -18,7 +18,8 @@
 //! While the agent runs, the [`Watcher`] notes when an away period starts (the stand-in on
 //! and the owner away), and when the owner is back, it sends the digest of the period through
 //! the profile's sign-off notice setting (see [`crate::workiq::notice`]): by mail to the
-//! owner's own address, in full, or in the chosen Teams chat, which may have other members,
+//! owner's own address, in full, under a heading for each section with the messages waiting
+//! for them first, or in the chosen Teams chat, which may have other members,
 //! with only the counts and a pointer to the web UI: no question, place or gap's subject.
 //! Without a notice setting, it is in the web UI and `proofkin standin digest` only. With
 //! `digest daily on`, it also sends one each morning at the start of the owner's working
@@ -307,43 +308,60 @@ impl Item {
             self.asker.id,
             self.gist
         );
-        text.push_str(&format!("    in: {}\n", self.chat));
+        for (label, value) in self.details() {
+            text.push_str(&format!("    {label}: {value}\n"));
+        }
+        text
+    }
+
+    /// What the digest says of the question after who asked and its gist, each with its label:
+    /// where it was asked, the topic, the sources, the confidence, a draft held, the mark, the
+    /// reaction and why the reply wasn't posted.
+    fn details(&self) -> Vec<(&'static str, String)> {
+        let mut details = vec![("in", self.chat.clone())];
         if let Some(topic) = &self.topic {
-            text.push_str(&format!("    topic: {topic}\n"));
+            details.push(("topic", topic.clone()));
         }
         let topic = self.topic.as_deref().unwrap_or_default();
         for source in &self.sources {
-            let source = notice::clean(&source.describe(topic));
-            text.push_str(&format!("    source: {source}\n"));
+            details.push(("source", notice::clean(&source.describe(topic))));
         }
         if let Some(confidence) = &self.confidence {
-            text.push_str(&format!(
-                "    confidence: {} of 100 ({})\n",
-                confidence.score,
-                confidence.points()
-            ));
+            let score = format!("{} of 100 ({})", confidence.score, confidence.points());
+            details.push(("confidence", score));
         }
         if self.draft_held {
-            text.push_str(
-                "    draft: the stand-in's answer waits for you to send, edit or discard it\n",
-            );
+            let draft = "the stand-in's answer waits for you to send, edit or discard it";
+            details.push(("draft", draft.to_owned()));
         }
         if let Some(mark) = self.mark {
-            text.push_str(&format!("    marked: {}\n", mark.name()));
+            details.push(("marked", mark.name().to_owned()));
         }
         if let Some(reaction) = &self.reaction {
-            text.push_str(&format!(
-                "    reaction: {}\n",
-                notice::clean(&reaction.describe())
-            ));
+            details.push(("reaction", notice::clean(&reaction.describe())));
         }
         if self.dry_run {
-            text.push_str("    not posted: a dry run, as Teams replies are off\n");
+            let why = "a dry run, as Teams replies are off";
+            details.push(("not posted", why.to_owned()));
         }
         if self.practice {
-            text.push_str("    not posted: the stand-in practices where it was asked\n");
+            let why = "the stand-in practices where it was asked";
+            details.push(("not posted", why.to_owned()));
         }
-        text
+        details
+    }
+
+    /// The question as the digest by mail lists it, one labeled line each, with times in
+    /// `tz`: its gist first, who asked and when, the details, and its ID last.
+    fn mail_fields<Tz: TimeZone>(&self, tz: &Tz) -> Vec<(&'static str, String)> {
+        let mut fields = vec![
+            ("question", format!("\"{}\"", self.gist)),
+            ("from", format!("{} ({})", self.asker.name, self.asker.id)),
+            ("asked", time_in(self.at, tz)),
+        ];
+        fields.extend(self.details());
+        fields.push(("ID", self.id.clone()));
+        fields
     }
 
     fn to_json(&self) -> Value {
@@ -506,8 +524,8 @@ impl Digest {
         format!("Proofkin: your stand-in's digest: {}", self.summary())
     }
 
-    /// The digest in full, as `proofkin standin digest` prints it and the mail to the owner's
-    /// own address holds it, for the stand-in of the owner called `owner` (see
+    /// The digest in full, as `proofkin standin digest` prints it (the mail holds it as
+    /// [`Self::mail_text`] lays it out), for the stand-in of the owner called `owner` (see
     /// [`super::owner_name`]) of the profile `profile`, whose name only its commands give,
     /// with times in `tz`.
     pub fn describe<Tz: TimeZone>(&self, owner: &str, profile: &str, tz: &Tz) -> String {
@@ -516,11 +534,7 @@ impl Digest {
             time_in(self.from, tz),
             time_in(self.to, tz),
             self.counts.describe(),
-            match self.waiting.len() {
-                0 => "no messages wait for you".to_owned(),
-                1 => "1 message waits for you in the queue".to_owned(),
-                n => format!("{n} messages wait for you in the queue"),
-            }
+            self.waiting_line()
         );
         if !self.places.is_empty() {
             text.push_str("\nplaces:\n");
@@ -604,6 +618,137 @@ impl Digest {
             }
         }
         text
+    }
+
+    /// The digest by mail to the owner's own address, in full, for the stand-in of the owner
+    /// called `owner` of the profile `profile`, with times in `tz`: what [`Self::describe`]
+    /// holds, laid out to scan. Each section has a heading, underlined, with how many items it
+    /// lists; the messages waiting for the owner come first, after the summary; each item is
+    /// numbered, a blank line apart, with a label on each line: the question's cleaned gist
+    /// first, then who asked, when, the details and its ID. Plain text, as the mail is.
+    pub fn mail_text<Tz: TimeZone>(&self, owner: &str, profile: &str, tz: &Tz) -> String {
+        let mut text = format!(
+            "{owner}'s stand-in: the digest from {} to {}\n",
+            time_in(self.from, tz),
+            time_in(self.to, tz)
+        );
+        mail_heading(&mut text, "Summary", None, None);
+        text.push_str(&format!("- {}\n", self.counts.describe()));
+        text.push_str(&format!("- {}\n", self.waiting_line()));
+        if !self.waiting.is_empty() {
+            let hint = format!(
+                "Once you have answered one: proofkin standin queue done <id> --profile {profile}"
+            );
+            let waiting = Some(self.waiting.len());
+            mail_heading(&mut text, "Waiting for you", waiting, Some(&hint));
+            for (n, item) in self.waiting.iter().enumerate() {
+                push_fields(&mut text, &format!("{}. ", n + 1), &item.mail_fields(tz));
+            }
+        }
+        if !self.failed.is_empty() {
+            let hint = "They are never retried.";
+            let failed = Some(self.failed.len());
+            mail_heading(&mut text, "Replies whose post failed", failed, Some(hint));
+            for (n, failed) in self.failed.iter().enumerate() {
+                let mut fields = failed.question.mail_fields(tz);
+                let when = format!("{}: {}", time_in(failed.at, tz), failed.error);
+                fields.push(("failed", when));
+                push_fields(&mut text, &format!("{}. ", n + 1), &fields);
+            }
+        }
+        if !self.gaps.is_empty() {
+            let hint = format!(
+                "Messages taken because no source covered them. Add a source to a topic: \
+                 proofkin standin source add <topic> --profile {profile}; or answer one and \
+                 save it as an FAQ entry: proofkin standin queue answer <id> --text <answer> \
+                 --save-to <topic> --profile {profile}"
+            );
+            mail_heading(
+                &mut text,
+                "Knowledge gaps",
+                Some(self.gaps.len()),
+                Some(&hint),
+            );
+            for (n, gap) in self.gaps.iter().enumerate() {
+                let mut fields = vec![("gap", gap.shown())];
+                if let Some(topic) = &gap.topic {
+                    fields.push(("topic", topic.clone()));
+                }
+                push_fields(&mut text, &format!("{}. ", n + 1), &fields);
+                for asked in &gap.questions {
+                    let mut fields = asked.question.mail_fields(tz);
+                    let status = if asked.waiting {
+                        "waits for you"
+                    } else {
+                        "no longer waits"
+                    };
+                    fields.push(("status", status.to_owned()));
+                    push_fields(&mut text, "   - ", &fields);
+                }
+            }
+        }
+        if !self.answered.is_empty() {
+            let hint = format!(
+                "Mark one right or wrong, which the confidence of its topic's next answers \
+                 counts: proofkin standin mark <id> right --profile {profile}"
+            );
+            let answered = Some(self.answered.len());
+            mail_heading(&mut text, "Answered", answered, Some(&hint));
+            for (n, item) in self.answered.iter().enumerate() {
+                push_fields(&mut text, &format!("{}. ", n + 1), &item.mail_fields(tz));
+            }
+        }
+        if !self.reactions.is_empty() {
+            let title = "Reactions to questions that mention you";
+            let hint = "Suggested or added by the stand-in.";
+            mail_heading(&mut text, title, Some(self.reactions.len()), Some(hint));
+            for (n, item) in self.reactions.iter().enumerate() {
+                push_fields(&mut text, &format!("{}. ", n + 1), &item.mail_fields(tz));
+            }
+        }
+        if !self.places.is_empty() {
+            mail_heading(&mut text, "By place", Some(self.places.len()), None);
+            for place in &self.places {
+                text.push_str(&format!("- {}\n", place.describe().trim()));
+            }
+        }
+        let stops = self.not_running.len() + usize::from(self.not_running_since.is_some());
+        if stops > 0 {
+            let hint = "The agent wasn't running when polls were due (its machine off or \
+                        asleep), so nothing was answered.";
+            mail_heading(&mut text, "Agent not running", Some(stops), Some(hint));
+            for gap in &self.not_running {
+                text.push_str(&format!(
+                    "- {} to {} ({})\n",
+                    time_in(gap.from, tz),
+                    time_in(gap.to, tz),
+                    span(gap.to - gap.from)
+                ));
+            }
+            if let Some(due) = self.not_running_since {
+                let since = time_in(due, tz);
+                text.push_str(&format!("- since {since}: no poll has come since\n"));
+            }
+        }
+        if !self.budget_spent.is_empty() {
+            let hint = "The stand-in's daily Work IQ budget was spent, so polling paused until \
+                        midnight.";
+            let days = Some(self.budget_spent.len());
+            mail_heading(&mut text, "Work IQ budget spent", days, Some(hint));
+            for at in &self.budget_spent {
+                text.push_str(&format!("- {}\n", time_in(*at, tz)));
+            }
+        }
+        text
+    }
+
+    /// "1 message waits for you in the queue", or that none does.
+    fn waiting_line(&self) -> String {
+        match self.waiting.len() {
+            0 => "no messages wait for you".to_owned(),
+            1 => "1 message waits for you in the queue".to_owned(),
+            n => format!("{n} messages wait for you in the queue"),
+        }
     }
 
     /// The digest for a Teams chat, which may have other members: only the counts, and where
@@ -1133,7 +1278,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
         let sent = notifier
             .send_standin_digest(
                 &digest.subject(),
-                &digest.describe(&owner, name, &self.tz),
+                &digest.mail_text(&owner, name, &self.tz),
                 &digest.teams_text(&owner, name, &self.tz),
             )
             .await;
@@ -1173,6 +1318,36 @@ pub fn spawn(profile: &Profile, log: Log) {
             tokio::time::sleep(LOOK_EVERY).await;
         }
     });
+}
+
+/// Starts a section of the digest by mail: a blank line, its title in capitals with how many
+/// items it lists, if it counts them, underlined, and what to do about them, if anything.
+fn mail_heading(text: &mut String, title: &str, count: Option<usize>, hint: Option<&str>) {
+    let mut heading = title.to_uppercase();
+    if let Some(count) = count {
+        heading.push_str(&format!(" ({count})"));
+    }
+    let rule = "=".repeat(heading.chars().count());
+    text.push_str(&format!("\n\n{heading}\n{rule}\n"));
+    if let Some(hint) = hint {
+        text.push_str(&format!("{hint}\n"));
+    }
+}
+
+/// Writes an item of the digest by mail to `text` after a blank line: `fields`, one labeled
+/// line each, the first after `first` (like "1. "), the rest indented to line up under it.
+fn push_fields(text: &mut String, first: &str, fields: &[(&str, String)]) {
+    let indent = " ".repeat(first.chars().count());
+    text.push('\n');
+    for (i, (label, value)) in fields.iter().enumerate() {
+        let lead = if i == 0 { first } else { indent.as_str() };
+        let mut chars = label.chars();
+        let label: String = chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        text.push_str(&format!("{lead}{label}: {value}\n"));
+    }
 }
 
 /// `n` and the noun: "1 question", "3 questions".
@@ -1667,6 +1842,107 @@ mod tests {
         assert_eq!(digest.waiting[0].to_json()["draft_held"], true);
     }
 
+    /// The digest by mail gives each section a heading in capitals, underlined, with how many
+    /// items it lists, the messages waiting for the owner first, and each item numbered, a
+    /// blank line apart, with a label on each line. A question sent with paragraphs, numbered
+    /// and bulleted lists and a table shows only as its cleaned gist, on one line and cut to
+    /// 120 characters, its secrets redacted; the Teams digest of the same period still holds
+    /// only the counts.
+    #[test]
+    fn the_digest_by_mail_has_headings_and_labeled_items_with_the_waiting_ones_first() {
+        let alice = Alice::new(None, Away::On);
+        let profile = &alice.profile;
+        let adele = "Adele Vance <adele@contoso.com>";
+        let megan = "Megan Bowen <megan@contoso.com>";
+        let listed = "Two things on the release:\n\n\n1. Does it ship Friday?\n2. Who signs \
+                      off?\n\n- staging\n- prod\n\n| Env | Date |\n| EU | Dec 18 |";
+        let (token, tail) = ("a1B2".repeat(9), "word ".repeat(60));
+        let long = format!("{SECRET_QUESTION}\n\nghp_{token}\n{tail}");
+        let answered = alice.asked(adele, &long, "2026-12-14 10:00", Decision::Answer);
+        let waiting = alice.asked(megan, listed, "2026-12-14 11:00", Decision::TakeMessage);
+        let posting = Posting::Failed {
+            at: utc("2026-12-14 10:01") as u64,
+            error: "Work IQ answered 500".to_owned(),
+        };
+        log::record_posting(profile, &answered.id, posting).unwrap();
+        let (from, to) = (utc("2026-12-14 08:00"), utc("2026-12-14 17:00"));
+        let digest = Digest::build(profile, from, to, from, to, &plus_one()).unwrap();
+        let text = digest.mail_text("Alice Smith", "alice", &plus_one());
+
+        let gist = &digest.answered[0].gist;
+        assert_eq!(gist.chars().count(), GIST_CHARS);
+        assert!(gist.starts_with(SECRET_QUESTION), "{gist}");
+        assert!(gist.contains("[REDACTED"), "{gist}");
+        let listed_gist = &digest.waiting[0].gist;
+        assert!(listed_gist.starts_with("Two things on the release: 1. Does it ship"));
+        let summary = "Alice Smith's stand-in: the digest from Mon 2026-12-14 09:00 to Mon \
+                       2026-12-14 18:00\n\n\nSUMMARY\n=======\n- 2 questions: 1 answered, 1 \
+                       message taken, 0 skipped\n- 1 message waits for you in the queue\n";
+        let waiting_section = format!(
+            "\n\nWAITING FOR YOU (1)\n===================\nOnce you have answered one: \
+             proofkin standin queue done <id> --profile alice\n\n1. Question: \
+             \"{listed_gist}\"\n   From: Megan Bowen (megan@contoso.com)\n   Asked: Mon \
+             2026-12-14 12:00\n   In: a group chat with Megan Bowen\n   ID: {}\n",
+            waiting.id
+        );
+        let answered_section = format!(
+            "\n\nANSWERED (1)\n============\nMark one right or wrong, which the confidence of \
+             its topic's next answers counts: proofkin standin mark <id> right --profile \
+             alice\n\n1. Question: \"{gist}\"\n   From: Adele Vance (adele@contoso.com)\n   \
+             Asked: Mon 2026-12-14 11:00\n   In: a group chat with Adele Vance\n   Topic: \
+             payments-release\n   Source: payments-release: \"Release plan\" \
+             (https://wiki.contoso.com/release)\n   ID: {}\n",
+            answered.id
+        );
+        assert!(text.starts_with(summary), "{text}");
+        let failed_section = format!(
+            "\n\nREPLIES WHOSE POST FAILED (1)\n=============================\nThey are never \
+             retried.\n\n1. Question: \"{gist}\"\n"
+        );
+        let failed_at = "\n   Failed: Mon 2026-12-14 11:01: Work IQ answered 500\n";
+        for part in [
+            waiting_section.as_str(),
+            answered_section.as_str(),
+            &failed_section,
+            failed_at,
+        ] {
+            assert!(text.contains(part), "{part:?} is not in:\n{text}");
+        }
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("WAITING FOR YOU") < at("REPLIES WHOSE"), "{text}");
+        assert!(at("REPLIES WHOSE") < at("ANSWERED"), "{text}");
+        for absent in [
+            "ghp_".to_owned(),
+            token.clone(),
+            "\n2. Who signs off?".to_owned(),
+            "\n- prod".to_owned(),
+            "\n| EU".to_owned(),
+            "word ".repeat(30),
+        ] {
+            assert!(!text.contains(&absent), "{absent:?} is in:\n{text}");
+        }
+
+        let teams = digest.teams_text("Alice Smith", "alice", &plus_one());
+        assert_eq!(
+            teams,
+            "Proofkin: the digest of Alice Smith's stand-in from Mon 2026-12-14 09:00 to Mon \
+             2026-12-14 18:00: 2 questions: 1 answered, 1 message taken, 0 skipped; 1 message \
+             waits for you; 1 reply whose post failed. The details are only in Proofkin's web \
+             UI (the Stand-in card) and with: proofkin standin digest --profile alice"
+        );
+        for absent in [
+            "Adele",
+            "Megan",
+            "Question:",
+            "Contoso",
+            "ship",
+            "REDACTED",
+            "ghp_",
+        ] {
+            assert!(!teams.contains(absent), "{absent:?} is in: {teams}");
+        }
+    }
+
     /// When the owner is back, the digest of their whole time away goes once, by mail to their
     /// own address, in full: a `do_action` on /me/sendMail, audited with purpose stand-in so
     /// it counts toward the stand-in's own budget. The agent's log says where it went, never a
@@ -1704,6 +1980,10 @@ mod tests {
         assert!(body.contains(period), "{body}");
         assert!(body.contains("Adele Vance (adele@contoso.com)"), "{body}");
         assert!(body.contains(SECRET_QUESTION), "{body}");
+        let laid_out = "\n\nANSWERED (1)\n============\n";
+        assert!(body.contains(laid_out), "{body}");
+        let question = format!("\n1. Question: \"{SECRET_QUESTION}\"\n   From: Adele Vance");
+        assert!(body.contains(&question), "{body}");
         let audited = audit::read(&alice.profile.dir.join(audit::FILE)).unwrap();
         let sent: Vec<_> = audited
             .iter()

@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-QUESTION-LAYOUT-2742",
+      "area": "stand-in",
+      "claim": "The stand-in's web UI shows a question the same way in Waiting for you, the log and the suggested reactions, through one helper (issue #2742): under Question:, in a quote of its own apart from when and where it was asked and the reply, it keeps the saved paragraphs and line breaks, numbered and bulleted lines with their markers as written, and table rows and cells (cells apart by tabs or between |s, a row of dashes making the rows above it the header). Runs of blank lines show as one break, and an entry logged before question_shown, with its line breaks saved, reads the same way. No break is added where none was saved: a number inside a line, such as 'items 1. and 2.', starts no item. The text is built from text nodes only, so HTML, Markdown and link-like text stay text. A long question shows clamped, with a button the keyboard reaches (aria-expanded, aria-controls) that shows it whole and folds it again; a redraw keeps it open and gives the button back its focus; long tokens stay whole and wrap.",
+      "tests": [
+        "ui::the_standin_shows_a_question_as_it_was_laid_out_in_the_queue_the_log_and_the_reactions",
+        "ui::the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count",
+        "ui::the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held",
+        "ui::the_standin_sets_tones_and_reactions_and_shows_suggestions_and_written_replies"
+      ]
+    },
+    {
+      "id": "STANDIN-TEAMS-LISTS-TABLES-2742",
+      "area": "stand-in",
+      "claim": "The watcher saves a Teams question's numbered lists and tables as text the web UI lays out (issue #2742, message_text in src/standin/text.rs): a numbered list's items keep their numbers from the list's start, an item's paragraph on its number's line, as a bulleted list's items read '- '; a table's rows each on a line of their own, apart from the text around the table, each cell's text on one line and the cells apart by tabs, an empty cell kept in its place, and markup in a cell's text staying text. The web UI shows a row's empty cell in its column.",
+      "tests": [
+        "lib::standin::text::a_teams_numbered_list_keeps_its_numbers_one_item_a_line",
+        "lib::standin::text::a_teams_table_reads_a_row_a_line_with_its_cells_apart_by_tabs",
+        "lib::standin::text::a_teams_list_reads_one_item_a_line_and_apart_from_what_follows",
+        "ui::the_standin_shows_a_question_as_it_was_laid_out_in_the_queue_the_log_and_the_reactions"
+      ]
+    }
+  ]
+}

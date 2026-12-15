@@ -29855,6 +29855,29 @@ async fn standin_page(section: &str, port: u16, token: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Waiting for you, the log and the suggested reactions show a question the same way
+/// (tests/standin.test.cjs `questions`, #2742): under Question:, in a quote of its own apart
+/// from when it was asked and the reply, with its saved paragraphs and line breaks, numbered
+/// and bulleted items with their markers as written, and tables' rows and cells (by tabs or
+/// `|`s), surplus blank lines collapsed, also for an entry logged before question_shown. A
+/// number inside a line starts no item, and HTML, Markdown and link-like text stay text. A long
+/// question is clamped, with a button the keyboard reaches that shows it whole and folds it
+/// again, which a redraw keeps along with its focus; a long token stays whole and wraps. Runs on
+/// the page's own scripts with the entries given, so no agent is needed.
+#[test]
+fn the_standin_shows_a_question_as_it_was_laid_out_in_the_queue_the_log_and_the_reactions() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .args(["questions", "no-agent", "no-token"])
+        .output()
+        .expect("node must be installed to run the Stand-in card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Runs the case `name` of Set up answering here (tests/standin_setup.test.cjs, #1847) with
 /// `node --test`: the Stand-in dialog's Where it listens and the flow's dialog on the page's own
 /// scripts, with the agent played by a fake fetch that answers /api/standin/setup as the web API
