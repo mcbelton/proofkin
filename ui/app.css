@@ -585,6 +585,10 @@ textarea { resize: vertical; }
 .ask-question { white-space: pre-wrap; margin: 4px 0 12px; }
 .ask-status { margin: 4px 0; }
 .ask-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
+/* A tool summary's counts and the elapsed time each keep to one line (#2757): a narrow window
+   wraps the status line between them, never inside "2 running". */
+.ask-part, .ask-elapsed { white-space: nowrap; }
+.ask-part { font-variant-numeric: tabular-nums; }
 .ask-step { margin: 4px 0; }
 .workiq-citations ul { margin-block: 4px; padding-inline-start: 1.5rem; }
 /* An answer's Context chip (#2064, ui/app/21-chat-context.js): it opens its receipt under it, an

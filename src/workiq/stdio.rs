@@ -1,24 +1,31 @@
 //! The Work IQ CLI over stdio (see docs/work-iq.md, section 1): [`StdioTransport`] starts
 //! `workiq mcp` and speaks newline-delimited JSON-RPC to it. The CLI signs in by itself, so
 //! there is no bearer ([`NoToken`]).
+//!
+//! Reads sent together run together, at most [`MAX_IN_FLIGHT`] at once per transport: one
+//! task reads everything the CLI writes and hands each response to the request with its id,
+//! so answers that come out of order can't mix. Changes, tools not known to only read, and
+//! the handshake run alone, in the order they came, after the reads before them.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use super::client::{
-    Incoming, Outgoing, ProgressSink, READ_TOOLS, RequestIds, TokenSource, Transport, WorkIqError,
-    progress_for,
+    Incoming, Outgoing, ProgressSink, READ_TOOLS, RequestIds, Slot, SlotSink, TokenSource,
+    Transport, WorkIqError, progress_for,
 };
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
@@ -30,6 +37,14 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long Proofkin waits for a stopped CLI to finish, to read what it said on stderr.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 const STDERR_KEPT: usize = 600;
+/// How many reads one transport (one client, so one account) has in flight at the CLI at
+/// once. A read sent while all are taken waits for one to be answered.
+pub const MAX_IN_FLIGHT: usize = 3;
+/// How long a CLI with nothing in flight keeps running before it is stopped; the next message
+/// starts it again.
+const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// How often a running CLI is checked for being idle, or stuck on calls nobody waits for.
+const WATCH_EVERY: Duration = Duration::from_secs(5);
 
 /// The token source of a CLI account: there is no bearer, the CLI signs in by itself.
 pub struct NoToken;
@@ -41,17 +56,285 @@ impl TokenSource for NoToken {
     }
 }
 
-struct Running {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+/// A request waiting for its response.
+struct Waiter {
+    sent: Value,
+    progress: Option<ProgressSink>,
+    /// Gets the response; `None` once its caller stopped waiting, so the response is dropped.
+    reply: Option<oneshot::Sender<Value>>,
+    /// When its caller gives up on it.
+    deadline: Instant,
+    /// Its slot, kept until the CLI answers or stops, even when its caller stopped waiting:
+    /// the CLI is still working on it.
+    _slot: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+struct Calls {
+    waiting: HashMap<u64, Waiter>,
+    /// Set when the CLI stopped, or was stopped: no more requests go to it.
+    closed: bool,
+    /// Why reading from the CLI failed, when not because its output ended.
+    read_error: Option<String>,
+    last_used: Instant,
+}
+
+/// What the task that reads the CLI's output shares with those that send to it.
+struct Shared {
+    calls: std::sync::Mutex<Calls>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            calls: std::sync::Mutex::new(Calls {
+                waiting: HashMap::new(),
+                closed: false,
+                read_error: None,
+                last_used: Instant::now(),
+            }),
+        }
+    }
+
+    fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends every request still waiting: their callers learn that the CLI stopped.
+    fn close(&self, read_error: Option<String>) {
+        let mut calls = self.calls();
+        calls.closed = true;
+        if calls.read_error.is_none() {
+            calls.read_error = read_error;
+        }
+        calls.waiting.clear();
+    }
+
+    /// Ends every request still waiting, as [`Shared::close`], if `now` holds of the calls:
+    /// checked and closed under one lock, so a request sent in between is never cut off after
+    /// it was written. Whether it closed them.
+    fn close_if(&self, now: impl FnOnce(&Calls) -> bool) -> bool {
+        let mut calls = self.calls();
+        if calls.closed || !now(&calls) {
+            return false;
+        }
+        calls.closed = true;
+        calls.waiting.clear();
+        true
+    }
+
+    /// Hands a response to the request with its id. Progress goes to each request it is for;
+    /// other messages, and responses nobody waits for, are dropped.
+    fn deliver(&self, message: Value) {
+        let mut calls = self.calls();
+        let is_response = message.get("method").is_none()
+            && (message.get("result").is_some() || message.get("error").is_some());
+        if is_response {
+            let id = message.get("id").and_then(Value::as_u64);
+            if let Some(waiter) = id.and_then(|id| calls.waiting.remove(&id)) {
+                calls.last_used = Instant::now();
+                if let Some(reply) = waiter.reply {
+                    let _ = reply.send(message);
+                }
+            }
+            return;
+        }
+        let updates: Vec<_> = calls
+            .waiting
+            .values()
+            .filter(|waiter| waiter.reply.is_some())
+            .filter_map(|waiter| Some((waiter.progress.clone()?, &waiter.sent)))
+            .filter_map(|(sink, sent)| Some((sink, progress_for(&message, sent)?)))
+            .collect();
+        drop(calls);
+        for (sink, update) in updates {
+            sink(update);
+        }
+    }
+
+    /// Whether the CLI has nothing in flight and hasn't for `idle`.
+    fn idle_for(calls: &Calls, idle: Duration) -> bool {
+        calls.waiting.is_empty() && calls.last_used.elapsed() >= idle
+    }
+
+    /// Whether nobody waits for any of the requests in flight any more, and one of them is
+    /// past its time: the CLI may be stuck, and only holds slots.
+    fn hung(calls: &Calls) -> bool {
+        let now = Instant::now();
+        !calls.waiting.is_empty()
+            && calls.waiting.values().all(|waiter| waiter.reply.is_none())
+            && calls.waiting.values().any(|waiter| now >= waiter.deadline)
+    }
+}
+
+/// A request sent, until its response comes. Dropping it stops waiting: the response is
+/// dropped when it comes, and the request keeps its slot until then.
+struct Expected {
+    shared: Arc<Shared>,
+    id: u64,
+    reply: oneshot::Receiver<Value>,
+}
+
+impl Drop for Expected {
+    fn drop(&mut self) {
+        if let Some(waiter) = self.shared.calls().waiting.get_mut(&self.id) {
+            waiter.reply = None;
+        }
+    }
+}
+
+/// A running CLI. Dropping it kills the CLI.
+struct Conn {
+    child: Mutex<Child>,
+    /// Taken when the CLI is being stopped.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    shared: Arc<Shared>,
+    reader: JoinHandle<()>,
+    watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// Ends with the CLI's last words on stderr when the CLI stops.
-    stderr: JoinHandle<String>,
+    stderr: Mutex<Option<JoinHandle<String>>>,
+    farewell: OnceCell<String>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.reader.abort();
+        if let Some(watcher) = self
+            .watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            watcher.abort();
+        }
+    }
+}
+
+impl Conn {
+    /// Whether it takes requests: not closed, and the CLI hasn't exited.
+    fn is_open(&self) -> bool {
+        let exited = self
+            .child
+            .try_lock()
+            .is_ok_and(|mut child| !matches!(child.try_wait(), Ok(None)));
+        !exited && !self.shared.calls().closed
+    }
+
+    /// Waits for the response to `sent` (whose id is `id`) from now on; it gets `progress`.
+    fn expect(
+        &self,
+        id: u64,
+        sent: &Value,
+        progress: Option<ProgressSink>,
+        timeout: Duration,
+        slot: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> Result<Expected, Failure> {
+        let (reply, receiver) = oneshot::channel();
+        let mut calls = self.shared.calls();
+        if calls.closed {
+            return Err(Failure {
+                text: "the Work IQ CLI stopped without answering".to_string(),
+                retry: true,
+            });
+        }
+        if calls.waiting.contains_key(&id) {
+            return Err(Failure {
+                text: format!("request {id} to the Work IQ CLI is already waiting for an answer"),
+                retry: false,
+            });
+        }
+        let now = Instant::now();
+        calls.last_used = now;
+        calls.waiting.insert(
+            id,
+            Waiter {
+                sent: sent.clone(),
+                progress,
+                reply: Some(reply),
+                deadline: now + timeout,
+                _slot: slot,
+            },
+        );
+        Ok(Expected {
+            shared: self.shared.clone(),
+            id,
+            reply: receiver,
+        })
+    }
+
+    /// Writes `message` as one line. A task of its own writes it, so a caller that stops
+    /// waiting never leaves half a line for the next message.
+    async fn write(&self, message: &Value) -> io::Result<()> {
+        let mut line = serde_json::to_vec(message)?;
+        line.push(b'\n');
+        let stdin = self.stdin.clone();
+        let written = tokio::spawn(async move {
+            let mut stdin = stdin.lock().await;
+            let Some(stdin) = stdin.as_mut() else {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            };
+            stdin.write_all(&line).await?;
+            stdin.flush().await
+        });
+        written.await.unwrap_or_else(|e| Err(io::Error::other(e)))
+    }
+
+    /// Stops the CLI, and the requests still waiting learn that it stopped, if `now` holds of
+    /// its calls (checked as they are closed: see [`Shared::close_if`]). Whether it stopped it.
+    async fn stop_if(&self, now: impl FnOnce(&Calls) -> bool) -> bool {
+        if !self.shared.close_if(now) {
+            return false;
+        }
+        let _ = self.child.lock().await.start_kill();
+        true
+    }
+
+    /// Stops the CLI if it only holds slots for calls nobody waits for, one of them late.
+    async fn stop_if_hung(&self) {
+        self.stop_if(Shared::hung).await;
+    }
+
+    /// The CLI stopped or broke the pipe (`error`, if not seen by the reader): ends it, and
+    /// says what it said on stderr.
+    async fn stopped(&self, error: Option<&io::Error>) -> Failure {
+        self.shared.close(None);
+        let read_error = self.shared.calls().read_error.clone();
+        let mut text = "the Work IQ CLI stopped without answering".to_string();
+        let detail = error
+            .filter(|error| error.kind() != io::ErrorKind::UnexpectedEof)
+            .map(ToString::to_string)
+            .or(read_error);
+        if let Some(detail) = detail {
+            text.push_str(&format!(" ({detail})"));
+        }
+        let tail = self.farewell().await.trim();
+        if !tail.is_empty() {
+            text.push_str(&format!(": {tail}"));
+        }
+        let _ = self.child.lock().await.start_kill();
+        Failure { text, retry: true }
+    }
+
+    /// What the CLI said last on stderr, once it ended (waiting a little for that).
+    async fn farewell(&self) -> &str {
+        self.farewell
+            .get_or_init(|| async {
+                self.stdin.lock().await.take();
+                let _ = tokio::time::timeout(EXIT_WAIT, self.child.lock().await.wait()).await;
+                let Some(stderr) = self.stderr.lock().await.take() else {
+                    return String::new();
+                };
+                match tokio::time::timeout(EXIT_WAIT, stderr).await {
+                    Ok(Ok(tail)) => tail,
+                    _ => String::new(),
+                }
+            })
+            .await
+    }
 }
 
 #[derive(Default)]
 struct State {
-    running: Option<Running>,
+    conn: Option<Arc<Conn>>,
     /// What the CLI was told to start its session: `initialize` and `initialized`. A CLI that
     /// is started again gets them again before the message that was being sent.
     handshake: Vec<Value>,
@@ -65,14 +348,20 @@ struct Failure {
     retry: bool,
 }
 
-/// Runs the Work IQ CLI as a child process and talks to it over its stdin and stdout. One
-/// message at a time; the child is started again once if it exits, and killed when the
-/// transport is dropped.
+/// Runs the Work IQ CLI as a child process and talks to it over its stdin and stdout. Reads
+/// run together, up to [`MAX_IN_FLIGHT`]; other messages one at a time. The child is started
+/// again once if it exits during a message, stopped after it has been idle a while, and
+/// killed when the transport is dropped.
 pub struct StdioTransport {
     program: OsString,
     /// What comes before the CLI's own arguments (`-y @microsoft/workiq` for npx).
     base: Vec<OsString>,
     account: Option<String>,
+    /// [`MAX_IN_FLIGHT`] slots: a read takes one, any other message all of them. Fair, so a
+    /// message waits for those sent before it.
+    slots: Arc<Semaphore>,
+    idle_limit: Duration,
+    /// Held only to find or start the CLI, never while a message waits for its response.
     state: Mutex<State>,
 }
 
@@ -95,8 +384,16 @@ impl StdioTransport {
             program: program.into(),
             base: args.iter().map(OsString::from).collect(),
             account: account.map(str::to_string),
+            slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            idle_limit: IDLE_LIMIT,
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Stops the CLI once it has had nothing in flight for `limit` (10 minutes by default).
+    pub fn with_idle_limit(mut self, limit: Duration) -> Self {
+        self.idle_limit = limit;
+        self
     }
 
     /// The account the CLI signs in with when it is given none: `defaultAccount` in what
@@ -151,7 +448,7 @@ impl StdioTransport {
         command
     }
 
-    fn spawn(&self) -> Result<Running, Failure> {
+    fn spawn(&self) -> Result<Arc<Conn>, Failure> {
         let failed = |text: String| Failure { text, retry: false };
         let mut child = self
             .command()
@@ -161,56 +458,126 @@ impl StdioTransport {
         let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
             return Err(failed("could not connect to the Work IQ CLI".to_string()));
         };
-        Ok(Running {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-            stderr: tokio::spawn(read_tail(stderr)),
-        })
+        let shared = Arc::new(Shared::new());
+        let conn = Arc::new(Conn {
+            child: Mutex::new(child),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
+            reader: tokio::spawn(read_replies(BufReader::new(stdout), shared.clone())),
+            shared,
+            watcher: std::sync::Mutex::new(None),
+            stderr: Mutex::new(Some(tokio::spawn(read_tail(stderr)))),
+            farewell: OnceCell::new(),
+        });
+        let watcher = tokio::spawn(watch(Arc::downgrade(&conn), self.idle_limit));
+        *conn.watcher.lock().unwrap_or_else(PoisonError::into_inner) = Some(watcher);
+        Ok(conn)
+    }
+
+    /// The slots a message needs: one for a read, all of them for anything else. Says on
+    /// `sink` whether it has to wait for them, and when it has them.
+    async fn slots_for(&self, message: &Value, sink: Option<&SlotSink>) -> OwnedSemaphorePermit {
+        let wanted = if runs_alongside(message) {
+            1
+        } else {
+            MAX_IN_FLIGHT as u32
+        };
+        let permit = match self.slots.clone().try_acquire_many_owned(wanted) {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(sink) = sink {
+                    sink(Slot::Waiting);
+                }
+                self.slots
+                    .clone()
+                    .acquire_many_owned(wanted)
+                    .await
+                    .expect("the slots are never closed")
+            }
+        };
+        if let Some(sink) = sink {
+            sink(Slot::Running);
+        }
+        permit
+    }
+
+    /// The running CLI, starting it first when it isn't. A freshly started CLI first gets
+    /// the handshake again when `replay`, each step waiting up to `timeout`.
+    async fn connection(&self, replay: bool, timeout: Duration) -> Result<Arc<Conn>, Failure> {
+        let mut state = self.state.lock().await;
+        if let Some(conn) = state.conn.as_ref().filter(|conn| conn.is_open()) {
+            return Ok(conn.clone());
+        }
+        state.conn = None;
+        let conn = self.spawn()?;
+        if replay {
+            for step in state.handshake.clone() {
+                let id = step.get("id").and_then(Value::as_u64);
+                let expected = match id {
+                    Some(id) => Some(conn.expect(id, &step, None, timeout, None)?),
+                    None => None,
+                };
+                if let Err(error) = conn.write(&step).await {
+                    return Err(conn.stopped(Some(&error)).await);
+                }
+                if let Some(expected) = expected {
+                    response(&conn, expected, timeout).await?;
+                }
+            }
+        }
+        state.conn = Some(conn.clone());
+        Ok(conn)
     }
 
     /// Sends `outgoing` and waits up to its timeout for the response, starting the CLI first
-    /// when it isn't running. A freshly started CLI first gets the handshake again when
-    /// `replay`. Progress the CLI reports for the message goes to its progress sink.
+    /// when it isn't running. `written` says whether the message was written to a CLI.
     async fn attempt(
         &self,
-        state: &mut State,
         outgoing: &Outgoing,
         replay: bool,
+        slot: &Arc<OwnedSemaphorePermit>,
         written: &mut bool,
     ) -> Result<Option<Value>, Failure> {
-        let exited = state
-            .running
-            .as_mut()
-            .is_some_and(|run| !matches!(run.child.try_wait(), Ok(None)));
-        if exited {
-            state.running = None;
-        }
-        let fresh = state.running.is_none();
-        let handshake = if fresh && replay {
-            state.handshake.clone()
-        } else {
-            Vec::new()
-        };
-        let run = match &mut state.running {
-            Some(run) => run,
-            empty => empty.insert(self.spawn()?),
-        };
-        let exchange = exchange(run, &handshake, outgoing, written);
         let timeout = outgoing.timeout.unwrap_or(REQUEST_TIMEOUT);
-        match tokio::time::timeout(timeout, exchange).await {
-            Ok(Ok(body)) => Ok(body),
-            Ok(Err(error)) => Err(stopped(state, &error).await),
-            Err(_) => {
-                state.running = None;
-                Err(Failure {
-                    text: format!(
-                        "the Work IQ CLI did not answer in {} seconds",
-                        timeout.as_secs()
-                    ),
-                    retry: false,
-                })
+        let conn = self.connection(replay, timeout).await?;
+        let message = &outgoing.message;
+        let expected = match outgoing.expect_id {
+            Some(id) => {
+                let progress = outgoing.progress.clone();
+                Some(conn.expect(id, message, progress, timeout, Some(slot.clone()))?)
             }
+            None => None,
+        };
+        if let Err(error) = conn.write(message).await {
+            return Err(conn.stopped(Some(&error)).await);
+        }
+        *written = true;
+        match expected {
+            Some(expected) => Ok(Some(response(&conn, expected, timeout).await?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The response `expected` waits for, up to `timeout`. A CLI that stops fails it; one that
+/// doesn't answer in time is stopped if nobody else waits for it.
+async fn response(
+    conn: &Conn,
+    mut expected: Expected,
+    timeout: Duration,
+) -> Result<Value, Failure> {
+    match tokio::time::timeout(timeout, &mut expected.reply).await {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(_)) => Err(conn.stopped(None).await),
+        Err(_) => {
+            drop(expected);
+            conn.stop_if_hung().await;
+            Err(Failure {
+                text: format!(
+                    "the Work IQ CLI did not answer in {} seconds",
+                    timeout.as_secs()
+                ),
+                retry: false,
+            })
         }
     }
 }
@@ -229,11 +596,10 @@ impl Transport for StdioTransport {
         let message = &outgoing.message;
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let replay = method != "initialize";
-        let mut state = self.state.lock().await;
+        // Kept through a second attempt, so the CLI never has more in flight than its slots.
+        let slot = Arc::new(self.slots_for(message, outgoing.slot.as_ref()).await);
         let mut written = false;
-        let mut outcome = self
-            .attempt(&mut state, &outgoing, replay, &mut written)
-            .await;
+        let mut outcome = self.attempt(&outgoing, replay, &slot, &mut written).await;
         // A change that may have reached the CLI before it stopped is not sent again.
         let again = outcome
             .as_ref()
@@ -241,19 +607,16 @@ impl Transport for StdioTransport {
             .is_some_and(|failure| failure.retry && !(written && is_change(message)));
         if again {
             written = false;
-            outcome = self
-                .attempt(&mut state, &outgoing, replay, &mut written)
-                .await;
+            outcome = self.attempt(&outgoing, replay, &slot, &mut written).await;
         }
         let body = outcome.map_err(|failure| WorkIqError::transport(failure.text, ids.clone()))?;
         let result = body.as_ref().and_then(|body| body.get("result")).cloned();
-        match method {
-            "initialize" if result.is_some() => {
-                state.handshake = vec![message.clone()];
-                state.initialized = result;
-            }
-            "notifications/initialized" => state.handshake.push(message.clone()),
-            _ => {}
+        if method == "initialize" && result.is_some() {
+            let mut state = self.state.lock().await;
+            state.handshake = vec![message.clone()];
+            state.initialized = result;
+        } else if method == "notifications/initialized" {
+            self.state.lock().await.handshake.push(message.clone());
         }
         Ok(Incoming {
             body,
@@ -263,63 +626,39 @@ impl Transport for StdioTransport {
     }
 }
 
-/// Writes the handshake (and reads the answer to `initialize`), then the message, and reads
-/// the response to it. `written` says whether the message was written.
-async fn exchange(
-    run: &mut Running,
-    handshake: &[Value],
-    outgoing: &Outgoing,
-    written: &mut bool,
-) -> io::Result<Option<Value>> {
-    for step in handshake {
-        write_line(&mut run.stdin, step).await?;
-        if let Some(id) = step.get("id").and_then(Value::as_u64) {
-            read_response(&mut run.stdout, id, step, None).await?;
-        }
-    }
-    let message = &outgoing.message;
-    write_line(&mut run.stdin, message).await?;
-    *written = true;
-    let Some(id) = outgoing.expect_id else {
-        return Ok(None);
-    };
-    let progress = outgoing.progress.as_ref();
-    Ok(Some(
-        read_response(&mut run.stdout, id, message, progress).await?,
-    ))
-}
-
-async fn write_line(stdin: &mut ChildStdin, message: &Value) -> io::Result<()> {
-    let mut line = serde_json::to_vec(message)?;
-    line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
-}
-
-/// The response with `id`, skipping notifications, requests from the CLI and lines that
-/// aren't JSON. Progress the CLI reports for `sent` goes to `progress`.
-async fn read_response(
-    stdout: &mut BufReader<ChildStdout>,
-    id: u64,
-    sent: &Value,
-    progress: Option<&ProgressSink>,
-) -> io::Result<Value> {
+/// Reads what the CLI writes and hands it out (see [`Shared::deliver`]) until it ends; then
+/// the requests still waiting learn that the CLI stopped. Lines that aren't JSON are skipped.
+async fn read_replies(mut stdout: BufReader<ChildStdout>, shared: Arc<Shared>) {
     let mut line = Vec::new();
-    loop {
+    let error = loop {
         line.clear();
-        if stdout.read_until(b'\n', &mut line).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        match stdout.read_until(b'\n', &mut line).await {
+            Ok(0) => break None,
+            Ok(_) => {}
+            Err(error) => break Some(error.to_string()),
         }
-        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
-            continue;
+        if let Ok(message) = serde_json::from_slice::<Value>(&line) {
+            shared.deliver(message);
+        }
+    };
+    shared.close(error);
+}
+
+/// Stops the CLI of `conn` once it has had nothing in flight for `idle`, or only calls
+/// nobody waits for any more, one of them late; ends with it.
+async fn watch(conn: Weak<Conn>, idle: Duration) {
+    let every = idle.min(WATCH_EVERY);
+    loop {
+        tokio::time::sleep(every).await;
+        let Some(conn) = conn.upgrade() else {
+            return;
         };
-        let is_response = message.get("method").is_none()
-            && (message.get("result").is_some() || message.get("error").is_some());
-        if is_response && message.get("id") == Some(&json!(id)) {
-            return Ok(message);
+        if conn.shared.calls().closed {
+            return;
         }
-        if let (Some(sink), Some(update)) = (progress, progress_for(&message, sent)) {
-            sink(update);
+        let stuck = |calls: &Calls| Shared::idle_for(calls, idle) || Shared::hung(calls);
+        if conn.stop_if(stuck).await {
+            return;
         }
     }
 }
@@ -352,31 +691,6 @@ fn start_error(program: &OsStr, error: &io::Error) -> String {
     )
 }
 
-/// The CLI stopped or broke the pipe: ends it, and says what it said on stderr.
-async fn stopped(state: &mut State, error: &io::Error) -> Failure {
-    let mut text = "the Work IQ CLI stopped without answering".to_string();
-    if error.kind() != io::ErrorKind::UnexpectedEof {
-        text.push_str(&format!(" ({error})"));
-    }
-    if let Some(run) = state.running.take() {
-        let Running {
-            mut child,
-            stdin,
-            stderr,
-            ..
-        } = run;
-        drop(stdin);
-        let _ = tokio::time::timeout(EXIT_WAIT, child.wait()).await;
-        if let Ok(Ok(tail)) = tokio::time::timeout(EXIT_WAIT, stderr).await {
-            let tail = tail.trim();
-            if !tail.is_empty() {
-                text.push_str(&format!(": {tail}"));
-            }
-        }
-    }
-    Failure { text, retry: true }
-}
-
 /// Whether `message` is a call of a tool that may change things in Microsoft 365, or isn't
 /// known to only read.
 fn is_change(message: &Value) -> bool {
@@ -386,6 +700,16 @@ fn is_change(message: &Value) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|name| READ_TOOLS.contains(&name));
     is_call && !reads
+}
+
+/// Whether `message` may be in flight with others: the tools list, or a call of a tool that
+/// only reads. Everything else, the handshake and notifications included, runs alone.
+fn runs_alongside(message: &Value) -> bool {
+    match message.get("method").and_then(Value::as_str) {
+        Some("tools/list") => true,
+        Some("tools/call") => !is_change(message),
+        _ => false,
+    }
 }
 
 /// The first file called `name` in a PATH directory (with the extensions Windows runs).

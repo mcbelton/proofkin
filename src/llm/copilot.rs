@@ -104,6 +104,9 @@ const WORKIQ_QUESTION_SYSTEM: &str = concat!(
     "You answer one question a person asked in a chat. ",
     "You may use the read-only Work IQ tools to look up Microsoft 365 data ",
     "if it helps answer the question. You have no other tools, files, workspace or memory here. ",
+    "Look up only what the question needs. When it needs several Work IQ lookups that don't ",
+    "depend on each other, such as mail, the calendar and separate chats, request them ",
+    "together in one turn so they run at the same time. ",
     "Answer in plain text or Markdown, not with tool calls. ",
     "If you can't answer without more information, say briefly what you would need.",
 );
@@ -123,6 +126,9 @@ const WORKIQ_RECALL_QUESTION_SYSTEM: &str = concat!(
     "recall tool to read an earlier turn of this conversation whole, by the number your ",
     "context gives it, if they help answer the question. ",
     "You have no other tools, files, workspace or memory here. ",
+    "Look up only what the question needs. When it needs several Work IQ lookups that don't ",
+    "depend on each other, such as mail, the calendar and separate chats, request them ",
+    "together in one turn so they run at the same time. ",
     "Answer in plain text or Markdown, not with tool calls. ",
     "If you can't answer without more information, say briefly what you would need.",
 );
@@ -1225,6 +1231,26 @@ mod tests {
             text.contains("read-only Work IQ tools") && text.contains("no other tools"),
             "{text}"
         );
+    }
+
+    /// Issue #2757: Work IQ's CLI runs a few reads side by side, so a question's model is told
+    /// to request lookups that don't depend on each other in one turn, and to look up only
+    /// what the question needs, with or without the recall tool.
+    #[test]
+    fn a_chat_question_with_work_iq_is_told_to_request_independent_lookups_together() {
+        for recall in [false, true] {
+            let question = with_question_rules(CreateSessionOptions::default(), true, true, recall);
+            let text = question.system_message.unwrap().content.unwrap_or_default();
+            assert!(
+                text.contains("Look up only what the question needs")
+                    && text.contains("don't depend on each other")
+                    && text.contains("request them together in one turn"),
+                "{text}"
+            );
+        }
+        let plain = with_question_rules(CreateSessionOptions::default(), true, false, false);
+        let text = plain.system_message.unwrap().content.unwrap_or_default();
+        assert!(!text.contains("together"), "{text}");
     }
 
     /// Issue #1533: a full-access task, whose shell commands get the model's temp folder, is

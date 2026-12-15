@@ -426,6 +426,8 @@ function askTurnNode(turn, announce = false) {
   turn.view = { node };
   if (askRunning(task)) {
     const who = name.replace(/ \(Work IQ\)$/, "");
+    const said = el("span", { role: "status" });
+    const sep = el("span", { class: "ask-sep", "aria-hidden": "true" });
     const step = el("p", { class: "ask-step muted small", role: "status" });
     const partial = el("div", { class: "result ask-partial", tabindex: "0" });
     const stop = el("button", {
@@ -434,13 +436,13 @@ function askTurnNode(turn, announce = false) {
     }, icon(ICONS.stop), el("span", { text: "Stop" }));
     node.append(
       // The elapsed time stays out of the live region, so it isn't read out every second.
-      el("p", { class: "ask-status" }, el("span", { role: "status" }, ...wholeWords(`Asking ${who}…`)), " ",
+      el("p", { class: "ask-status" }, said, " ", sep,
         el("span", {
           class: "ask-elapsed", "data-start": task.started_ms,
           text: duration(Date.now() - task.started_ms),
         })),
       step, partial, el("div", { class: "task-actions" }, stop));
-    Object.assign(turn.view, { step, partial, stop, shown: null });
+    Object.assign(turn.view, { who, said, sep, step, partial, stop, shown: null, status: null });
     showAskProgress(turn);
   } else if (task.status === "done") {
     node.append(askAnswerNode(task));
@@ -499,10 +501,78 @@ function quoteInQuestion(text) {
   if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
 }
 
-/** What a running turn's responder reported: its step, and the answer so far. */
+/** The status line's words for the tool summary a running answer's progress carries (#2757),
+ * `progress.tools`: `{ category, sources, queued, running, complete, failed, state }`, its
+ * category one of mail, calendar, teams, microsoft365 or tool (or a list of them), its sources
+ * the mail, calendar and Teams a microsoft365 summary's calls read when they read several and
+ * only those, its state running, retrying, cancelled or done. The words say what it checks,
+ * then the counts it knows, e.g.
+ * ["Checking mail and calendar", "2 running", "3 complete"]. Mail, calendar and Teams are named
+ * only when every call is one of them; a call to Microsoft 365 of no known kind says Microsoft
+ * 365, any other tool "a tool". Queued shows only where the summary gives it, and never a total.
+ * Null with no summary, or one that says nothing yet: the line then says what the responder's
+ * text says. */
+function askToolStatus(tools) {
+  if (!tools || typeof tools !== "object" || Array.isArray(tools)) return null;
+  const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
+  const [queued, running, complete, failed] = [tools.queued, tools.running, tools.complete, tools.failed].map(count);
+  const calls = queued + running + complete + failed;
+  const places = { mail: "mail", calendar: "calendar", teams: "Teams", microsoft365: "Microsoft 365" };
+  // Several sources come as a microsoft365 category with its sources listed apart.
+  const listed = Array.isArray(tools.sources) ? tools.sources : [];
+  const sources = tools.category === "microsoft365" && listed.length > 1
+    && listed.every((kind) => ["mail", "calendar", "teams"].includes(kind)) ? listed : null;
+  const kinds = new Set((sources ?? [tools.category].flat()).filter((kind) => typeof kind === "string")
+    .map((kind) => (Object.hasOwn(places, kind) ? kind : "tool")));
+  if (!calls && !kinds.size) return null;
+  const several = calls > 1;
+  let doing;
+  let did;
+  if (!kinds.size || kinds.has("tool")) {
+    doing = several ? "Running tools" : "Running a tool";
+    did = several ? "Ran tools" : "Ran a tool";
+  } else {
+    const named = kinds.has("microsoft365") ? ["Microsoft 365"]
+      : ["mail", "calendar", "teams"].filter((kind) => kinds.has(kind)).map((kind) => places[kind]);
+    const what = named.length > 1 ? `${named.slice(0, -1).join(", ")} and ${named.at(-1)}` : named[0];
+    doing = `Checking ${what}`;
+    did = `Checked ${what}`;
+  }
+  const state = ["retrying", "cancelled", "done"].includes(tools.state) ? tools.state : "running";
+  const live = state === "running" || state === "retrying";
+  const words = [
+    state === "done" ? did : state === "cancelled" ? `Stopped ${doing[0].toLowerCase()}${doing.slice(1)}` : doing,
+  ];
+  if (state === "retrying") words.push("retrying");
+  if (live && queued) words.push(`${queued} queued`);
+  if (live && running) words.push(`${running} running`);
+  if (complete) words.push(`${complete} complete`);
+  if (failed) words.push(`${failed} failed`);
+  return words;
+}
+
+/** The status line's `words` as its parts: what it does, wrapping between words, then each
+ * count after a "·", on one line of its own, so a narrow window wraps the line between them. */
+function askStatusParts(words) {
+  const [first, ...rest] = words;
+  return [...wholeWords(first), ...rest.flatMap((part) => [" · ", el("span", { class: "ask-part", text: part })])];
+}
+
+/** What a running turn's responder reported: one status line, from its tools' summary where its
+ * progress carries one (else its step, under it), and the answer so far. Stop clears the
+ * summary: the line says it is stopping. */
 function showAskProgress(turn) {
   const { task, view } = turn;
-  const step = task.progress?.text ?? "";
+  const tools = turn.stopping ? null : askToolStatus(task.progress?.tools);
+  const words = turn.stopping ? ["Stopping…"] : tools ?? [`Asking ${view.who}…`];
+  const status = words.join(" · ");
+  if (view.status !== status) {
+    view.status = status;
+    view.said.replaceChildren(...askStatusParts(words));
+  }
+  const sep = tools ? "· " : "";
+  if (view.sep.textContent !== sep) view.sep.textContent = sep;
+  const step = tools ? "" : task.progress?.text ?? "";
   if (view.step.textContent !== step) view.step.textContent = step;
   view.step.hidden = !step;
   const partial = task.output ?? "";

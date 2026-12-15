@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "ASK-2757-UI-STATUS-LINE",
+      "area": "chat",
+      "claim": "While an answer runs in Chat > Ask an agent (#2757), for Microsoft 365 and for a peer's agent alike, its turn shows one status line, changed in place, built from the tool summary its progress carries: what it checks (mail, calendar and Teams named only when every call is one of them, else Checking Microsoft 365, or Running a tool for other tools), the queued count only where the summary gives it, the running, complete and failed counts, retrying, stopped or done, then the turn's elapsed time, which stays out of the live region; never a total. With no summary, as from an older peer or provider, the line says who is asked and the progress text shows under it. The answer so far and Stop stay usable; Stop clears the summary at once and the line says it is stopping (a refused Stop brings it back), and a stopped, failed or finished turn shows no status line. A turn never shows another turn's summary, updates add nothing to the conversation nor move its scroll position, and a narrow window wraps the line between its counts, each count and the elapsed time kept on one line.",
+      "tests": [
+        "ui::ask_shows_one_live_status_line_from_the_tools_summary_and_clears_it_when_the_turn_ends"
+      ]
+    }
+  ]
+}

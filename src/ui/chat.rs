@@ -880,7 +880,10 @@ async fn ask_workiq(
         let _work = work;
         let _label = shared.agent.name_active_work("Microsoft 365 chat".into());
         let progress = progress_sink(shared.clone(), id);
-        let ask = thread.ask_with_progress(&holder, &prompt, Some(progress));
+        // A new count for each ask: nothing of an earlier turn's calls carries over.
+        let tools = crate::tool_progress::ToolTally::default();
+        let ask = thread.ask_counted(&holder, &prompt, Some(progress), Some(&tools));
+        let ask = tools.during(ask, |summary| show_tools(&shared, id, summary));
         let outcome: anyhow::Result<_> = shared.agent.while_online(ask).await;
         // Kept while the next ask still waits for this one, so it goes on from it.
         if let Some(conversation) = &kept_in {
@@ -946,16 +949,37 @@ fn progress_sink(shared: AppState, id: u64) -> ProgressSink {
             }
             if let Some(step) = progress.step {
                 let step = crate::redact::redact(&step).0;
-                t.progress = Some(crate::protocol::Progress::new(
-                    crate::protocol::Phase::Running,
-                    step,
-                ));
+                // The step Work IQ is on, with its tool calls as counted so far.
+                let tools = t.progress.take().and_then(|p| p.tools);
+                t.progress = Some(crate::protocol::Progress {
+                    tools,
+                    ..crate::protocol::Progress::new(crate::protocol::Phase::Running, step)
+                });
             }
             if let Some(text) = progress.partial_text {
                 t.output = Some(crate::redact::redact(&text).0);
             }
         });
     })
+}
+
+/// Shows running ask `id`'s tool calls as `summary` counts them, beside the step Work IQ is on
+/// (or in words, before it says one). Never once the ask has ended or was stopped.
+pub(super) fn show_tools(shared: &AppState, id: u64, summary: crate::tool_progress::ToolSummary) {
+    shared.update_task(id, |t| {
+        if t.status != "running" {
+            return;
+        }
+        let words = summary.describe();
+        let progress = t.progress.get_or_insert_with(|| {
+            crate::protocol::Progress::new(crate::protocol::Phase::Running, words.clone())
+        });
+        // Words of the last count go with the new one; Work IQ's own step stays.
+        if progress.tools.as_ref().map(|s| s.describe()).as_ref() == Some(&progress.text) {
+            progress.text = words;
+        }
+        progress.tools = Some(summary);
+    });
 }
 
 #[derive(Deserialize)]

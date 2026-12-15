@@ -93,6 +93,7 @@ fn call(id: u64, tool: &str) -> Outgoing {
         client_request_id: "test".to_string(),
         progress: None,
         timeout: None,
+        slot: None,
     }
 }
 

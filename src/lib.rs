@@ -117,6 +117,7 @@ pub mod telemetry;
 #[cfg(any(test, feature = "test-peers"))]
 #[doc(hidden)]
 pub mod test_peers;
+pub mod tool_progress;
 pub mod tracker;
 pub mod trust;
 pub mod ui;

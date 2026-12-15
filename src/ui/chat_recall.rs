@@ -215,7 +215,13 @@ pub(super) async fn deliver(
             .agent
             .send_recalling_question(peer, task.clone(), Some(origin))?;
     let progress = shared.clone();
-    let finished = delegation.finish(|p| progress.update_task(id, |t| t.progress = Some(p)));
+    let finished = delegation.finish(|p| {
+        progress.update_task(id, |t| {
+            if t.status == "running" {
+                t.progress = Some(p);
+            }
+        })
+    });
     tokio::pin!(finished);
     loop {
         tokio::select! {

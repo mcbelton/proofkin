@@ -10316,7 +10316,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A Copilot question's model gets its own short instructions instead of the CLI's: it is
   told it has no tools unless it can use Work IQ, and is told nothing about the responder's machine.
   Its reply shows in the conversation and is kept there and under **Tasks**, never in the
-  activity feed. For a failed question, the
+  activity feed. While it runs, one status line shows what the turn is doing, without queries
+  or results ([Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat)). For a failed question, the
   responder's audit log records a fixed reason, not the provider's error text.
   Codex questions use the profile's sign-in but load nothing from its Codex `config.toml`.
   A model provider configured there, such as Azure OpenAI, does not apply to questions.
@@ -10333,6 +10334,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Responder**. Your question appears in the conversation at once and the box clears.
   Under it, **Asking Microsoft 365 Copilot…** shows how long it has waited, then each step
   Work IQ reports (such as "Searching your mail") and any partial answer as it arrives.
+  The task's progress also counts the answer's tool calls as they run, by kind (mail,
+  calendar, Teams, Microsoft 365, other tools): how many wait, run, finished or failed,
+  never what they asked ([tool progress](docs/work-iq.md#3-content-policy)).
+  When the responder reports its tool calls, as a peer's agent or Microsoft 365 can, that
+  line becomes one status that changes in place, such as **Checking mail and calendar · 2
+  running · 3 complete · 18s**. It names mail, calendar or Teams only when every call is
+  known to be one of them, and otherwise says **Checking Microsoft 365** or **Running a
+  tool**. It shows queued calls apart from running ones only when the responder reports
+  them, says when a call is retried or failed, and never shows a total that isn't known.
+  Responders that report no tool calls show their step as before. **Stop** clears it and
+  the line says **Stopping…**; the line is gone once the turn ends.
   The ask is a running task in **Tasks** from the moment you send it, and a page reload
   brings the running turn back. **Stop** on the pending turn cancels it: the turn says it
   was stopped and the conversation keeps its earlier turns. An answer may take up to three
@@ -12187,6 +12199,34 @@ a reload or a restart and goes on from there, Work IQ getting that responder's l
 in it within its token budget ([Chat conversations](#chat-conversations),
 [What a question carries of its conversation](docs/chat-context.md)). An ask waits up
 to three minutes, is not sent again after a timeout, and past the limit offers **Try again**.
+
+**One status line while it runs.** Under the question, a single line updates in place from
+the turn's real tool events, for an answer from this agent's model, a peer's agent using Work
+IQ, or Microsoft 365 directly: for example *Checking mail and calendar · 2 running · 3
+complete · 18s*.
+
+- **Shows**: what is being checked, only as far as it is reliably known (mail, calendar or
+  Teams; otherwise *Checking Microsoft 365*, and *Running a tool* for any other tool); how many
+  calls are running, queued (where the transport says so), retrying, complete and failed; the
+  elapsed time; *Stopping…* after **Stop**; and *Checked …* while the answer is written after
+  its calls are done. A call that failed while others went on shows as a count, and the answer
+  still comes. It shows no total before one is known.
+- **Never shows**: a query, a tool's arguments or output, a person's or item's identifier, or
+  the model's reasoning. The line belongs to its turn and to the chat that asked: no other
+  turn or requester sees it.
+- **Doesn't get in the way**: it is one line, not a message in the conversation, and it
+  doesn't move the scroll. Partial answers show as before and **Stop** stays usable; the line
+  ends with the turn, also when it fails or is stopped.
+- **Older peers and providers without tool events** show what they did before: Work IQ's
+  progress text and the time waited, with no counts.
+
+**Reads overlap.** Independent Work IQ reads submitted together (mail, the calendar, several
+Teams chats) run at the same time through the Work IQ CLI, **at most three in flight per
+client**; hosted Work IQ overlaps them as before. Writes, tools Proofkin doesn't know to be
+reads, and calls that depend on an earlier result stay serial, as do third-party MCP servers
+([MCP servers](#mcp-servers-owner-controlled-tools-for-peers-tasks)). Budget, audit,
+throttling, timeouts and **Stop** hold for each call. The design has the rules:
+[Overlapping independent reads](docs/work-iq.md#overlapping-independent-reads-2757).
 
 In the terminal agent:
 
@@ -14592,6 +14632,14 @@ look @alice:app mcp=browser Open http://localhost:3000 and report what the home 
 
 Servers run on your machine with your rights, outside the shell sandbox, so offer only
 servers you trust. Remote URLs must be `https://`, except `http://` on this machine.
+
+**Which calls overlap.** Only the Work IQ CLI's independent reads overlap (at most three in
+flight per client); hosted Work IQ keeps overlapping as before
+([Overlapping independent reads](docs/work-iq.md#overlapping-independent-reads-2757)). Any
+other server, including every third-party one, is called as before, and a change, a tool
+not known to be a read and a call that depends on another stay serial. Where a server sends
+tool events, a task's or ask's status line counts its calls generically (*Running a tool*),
+with no arguments or output.
 
 #### Other people's peers use a server as you
 

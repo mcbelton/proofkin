@@ -25412,6 +25412,28 @@ fn chat_tool_cards_show_exactly_what_they_make_and_read_only_on_click() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// While an answer runs in Ask an agent (#2757), its turn shows one status line, changed in
+/// place, from the tool summary its progress carries: what it checks (mail, calendar and Teams
+/// only when every call is one of them, else Microsoft 365 or a tool), the queued count only
+/// where given, the running, complete and failed counts, retrying, stopped or done, and the
+/// elapsed time out of the live region, never a total. With no summary, as from an older peer,
+/// the progress text shows under the line. The answer so far and Stop stay usable; Stop clears
+/// the summary, and a stopped, failed or finished turn has no line. A turn never shows another's
+/// summary, nothing is added to the conversation, and a narrow window wraps the line between its
+/// counts (tests/ask_status.test.cjs, run in node).
+#[test]
+fn ask_shows_one_live_status_line_from_the_tools_summary_and_clears_it_when_the_turn_ends() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ask_status.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Ask status line tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The next update of task `id` on the live stream `events` that `settled` holds for.
 async fn task_event(
     events: &mut Lines<BufReader<TcpStream>>,
@@ -25463,6 +25485,15 @@ async fn microsoft_365_ask_runs_as_a_task_that_shows_work_iq_progress_until_the_
     let reloaded = task_when(owner.port, &owner.token, id, |_| true).await;
     assert_eq!(reloaded["status"], "running");
     assert_eq!(reloaded["progress"]["text"], "Searching your mail");
+    // Its tool calls so far, beside the step: the ask runs, with nothing of what it asked.
+    let counted = |t: &Value| t["progress"]["tools"]["running"] == 1;
+    let counted = task_when(owner.port, &owner.token, id, counted).await;
+    let tools = &counted["progress"]["tools"];
+    assert_eq!(tools["category"], "microsoft365", "{tools}");
+    assert_eq!(tools["state"], "running", "{tools}");
+    assert_eq!(tools["complete"], 0, "{tools}");
+    assert_eq!(counted["progress"]["text"], "Searching your mail");
+    assert!(!tools.to_string().contains("launch"), "{tools}");
 
     std::fs::write(cli_state.path().join("go-on"), "").unwrap();
     let partial = task_event(&mut live, id, |t| t["output"] == "The launch moved").await;
@@ -25501,12 +25532,15 @@ async fn stopping_a_microsoft_365_ask_cancels_it_and_keeps_the_earlier_turns() {
     let id = ask(json!({ "target": "workiq", "prompt": slow, "conversation": first["id"] })).await;
     let searching = |t: &Value| t["progress"]["text"] == "Searching your mail";
     task_when(owner.port, &owner.token, &id, searching).await;
+    let counted = |t: &Value| t["progress"]["tools"]["running"] == 1;
+    task_when(owner.port, &owner.token, &id, counted).await;
     let stop = owner
         .call("DELETE", &format!("/api/tasks/{id}"), None)
         .await;
     assert_eq!(stop.status, 200, "{}", stop.body);
     let stopped = task_when(owner.port, &owner.token, &id, ended).await;
     assert_eq!(stopped["status"], "cancelled");
+    assert!(stopped["progress"].is_null(), "{stopped}");
     assert_eq!(
         stopped["output"],
         "Stopped by you before Microsoft 365 answered."
@@ -25529,6 +25563,254 @@ async fn stopping_a_microsoft_365_ask_cancels_it_and_keeps_the_earlier_turns() {
     let after = task_when(owner.port, &owner.token, &id, |_| true).await;
     assert_eq!(after["status"], "cancelled");
     owner.agent.shutdown().await;
+}
+
+/// A peer of `boss`'s, `signer`, that answers chat questions over the real protocol (#2757):
+/// its hello says it serves Copilot and takes context, and the test says what it reports and
+/// answers. `boss` allowlists it already.
+async fn chat_peer(boss: &ChatPage, signer: SecretKey) -> ReleasePeer {
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .secret_key(signer.clone())
+        .alpns(vec![proofkin::protocol::ALPN.to_vec()])
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let (connection, writer, reader) = tokio::time::timeout(wait(), async {
+        let addr = endpoint.addr();
+        let (dial, conn) = tokio::join!(boss.agent.connect(addr.clone()), async {
+            endpoint.accept().await.unwrap().await.unwrap()
+        });
+        dial.unwrap();
+        let (mut writer, recv) = conn.accept_bi().await.unwrap();
+        let hello = json!({
+            "type": "hello", "name": "responder", "addr": addr, "capabilities": ["copilot"],
+            "chat_context": true,
+        });
+        writer
+            .write_all(hello.to_string().as_bytes())
+            .await
+            .unwrap();
+        writer.write_all(&[10]).await.unwrap();
+        (conn, writer, BufReader::new(recv).lines())
+    })
+    .await
+    .expect("the chat peer's handshake");
+    let id = signer.public();
+    wait_until("the chat peer's hello is listed", || {
+        boss.agent.peers().iter().any(|peer| peer.id == id)
+    })
+    .await;
+    ReleasePeer {
+        signer,
+        _endpoint: endpoint,
+        _connection: connection,
+        writer,
+        reader,
+    }
+}
+
+/// #2757: what a peer answering a chat question says its tool calls do reaches the chat that
+/// asked it live, before the answer, as counts and only the sources this agent knows; an older
+/// peer's progress, with no summary, still shows its text. A question's progress goes when it
+/// is answered, fails or is stopped, nothing its peer sends later reaches it or the chat's
+/// next question, and a task that isn't a question keeps no summary.
+#[tokio::test]
+async fn a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_turn() {
+    use proofkin::Message;
+    use proofkin::protocol::{Phase, Progress};
+    use proofkin::tool_progress::{ToolCategory, ToolState, ToolSummary};
+
+    let home = tempfile::tempdir().unwrap();
+    let signer = SecretKey::generate();
+    let responder = ("responder", signer.public());
+    let model = Arc::new(ChatResponder::default());
+    let boss = model_chat_page(home.path(), "boss", SecretKey::generate(), responder, model).await;
+    let mut peer = chat_peer(&boss, signer).await;
+    let mut live = boss.events("/api/events").await;
+    let target = peer.signer.public().to_string();
+    let start = |path: &'static str, prompt: &str| {
+        let body = json!({
+            "target": target, "provider": "copilot", "prompt": prompt, "lookup_context": false,
+        });
+        let started = boss.call("POST", path, Some(body));
+        async move {
+            let started = started.await;
+            assert_eq!(started.status, 200, "{}", started.body);
+            started.json()["id"].clone()
+        }
+    };
+    let counted = |state: ToolState| Progress {
+        tools: Some(ToolSummary {
+            category: ToolCategory::Microsoft365,
+            // A peer's sources, as this agent keeps them: known ones, once each.
+            sources: vec![
+                ToolCategory::Calendar,
+                ToolCategory::Mail,
+                ToolCategory::Mail,
+                ToolCategory::Microsoft365,
+            ],
+            queued: Some(1),
+            running: 2,
+            complete: 3,
+            failed: 0,
+            state,
+        }),
+        ..Progress::new(
+            Phase::Running,
+            "Mail and calendar lookups: 2 running, 1 queued",
+        )
+    };
+    let has_tools = |t: &Value| !t["progress"]["tools"].is_null();
+
+    // A newer peer's summary shows while the question runs.
+    let first = start("/api/chat/ask", "What changed in the notes?").await;
+    let (asked, task) = peer.task().await;
+    assert!(task.question_only);
+    let progress = counted(ToolState::Running);
+    let message = Message::TaskProgress {
+        task_id: asked,
+        progress,
+    };
+    peer.send(message).await;
+    let shown = task_event(&mut live, &first, has_tools).await;
+    assert_eq!(shown["status"], "running");
+    assert_eq!(
+        shown["progress"]["tools"],
+        json!({
+            "category": "microsoft365", "sources": ["mail", "calendar"], "queued": 1,
+            "running": 2, "complete": 3, "failed": 0, "state": "running",
+        })
+    );
+    assert_eq!(
+        shown["progress"]["text"],
+        "Mail and calendar lookups: 2 running, 1 queued"
+    );
+    peer.result(asked, None).await;
+    let done = task_event(&mut live, &first, ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert!(done["progress"].is_null(), "{done}");
+    // Its peer's late word reaches neither it nor the next question.
+    let late = Message::TaskProgress {
+        task_id: asked,
+        progress: counted(ToolState::Running),
+    };
+    peer.send(late).await;
+
+    // An older peer says only what it does, in words.
+    let second = start("/api/chat/ask", "And the calendar?").await;
+    let (older, _) = peer.task().await;
+    assert_ne!(older, asked);
+    let working = Progress::new(Phase::Running, "the model is working");
+    let message = Message::TaskProgress {
+        task_id: older,
+        progress: working,
+    };
+    peer.send(message).await;
+    let text = |t: &Value| t["progress"]["text"] == "the model is working";
+    let shown = task_event(&mut live, &second, text).await;
+    assert!(shown["progress"]["tools"].is_null(), "{shown}");
+    let first_now = task_when(boss.port, &boss.token, &first, |_| true).await;
+    assert!(first_now["progress"].is_null(), "{first_now}");
+    peer.result(older, None).await;
+    let done = task_event(&mut live, &second, ended).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert!(done["progress"].is_null(), "{done}");
+
+    // A question that fails loses its summary, and gets no later one.
+    let third = start("/api/chat/ask", "And Teams?").await;
+    let (failing, _) = peer.task().await;
+    let message = Message::TaskProgress {
+        task_id: failing,
+        progress: counted(ToolState::Retrying),
+    };
+    peer.send(message).await;
+    let shown = task_event(&mut live, &third, has_tools).await;
+    assert_eq!(shown["progress"]["tools"]["state"], "retrying");
+    peer.send(Message::TaskResult {
+        task_id: failing,
+        ok: false,
+        output: "the model's run stopped".into(),
+        evidence: None,
+        patch: None,
+        refused: false,
+        stopped: None,
+        model: None,
+        usage: None,
+        round: None,
+        model_refused: None,
+        quota: None,
+        timing: None,
+    })
+    .await;
+    let failed = task_event(&mut live, &third, ended).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(failed["progress"].is_null(), "{failed}");
+    let late = Message::TaskProgress {
+        task_id: failing,
+        progress: counted(ToolState::Running),
+    };
+    peer.send(late).await;
+
+    // A question stopped loses its summary; its peer is told to stop and its late word is lost.
+    let fourth = start("/api/chat/ask", "Who moved it?").await;
+    let (stopped, _) = peer.task().await;
+    let message = Message::TaskProgress {
+        task_id: stopped,
+        progress: counted(ToolState::Running),
+    };
+    peer.send(message).await;
+    task_event(&mut live, &fourth, has_tools).await;
+    let stop = boss
+        .call(
+            "DELETE",
+            &format!("/api/tasks/{}", fourth.as_u64().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    let cancelled = task_when(boss.port, &boss.token, &fourth, ended).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["progress"].is_null(), "{cancelled}");
+    tokio::time::timeout(wait(), async {
+        loop {
+            let line = peer.reader.next_line().await.unwrap().expect("boss left");
+            if let Ok(Message::TaskCancel { task_id }) = serde_json::from_str(&line)
+                && task_id == stopped
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the boss told its peer to stop");
+    let late = Message::TaskProgress {
+        task_id: stopped,
+        progress: counted(ToolState::Running),
+    };
+    peer.send(late).await;
+
+    // A task that isn't a question keeps its peer's words but no summary.
+    let fifth = start("/api/tasks", "Build it").await;
+    let (built, task) = peer.task().await;
+    assert!(!task.question_only);
+    let message = Message::TaskProgress {
+        task_id: built,
+        progress: counted(ToolState::Running),
+    };
+    peer.send(message).await;
+    let shown = task_event(&mut live, &fifth, |t| !t["progress"].is_null()).await;
+    assert!(shown["progress"]["tools"].is_null(), "{shown}");
+    // The late words above came before it, and changed nothing.
+    for (id, status) in [(&first, "done"), (&third, "failed"), (&fourth, "cancelled")] {
+        let now = task_when(boss.port, &boss.token, id, |_| true).await;
+        assert_eq!(now["status"], status, "{now}");
+        assert!(now["progress"].is_null(), "{now}");
+    }
+    peer.result(built, None).await;
+    task_event(&mut live, &fifth, ended).await;
+    boss.agent.shutdown().await;
 }
 
 /// [`ui_of`]'s web UI, as a page to call.
