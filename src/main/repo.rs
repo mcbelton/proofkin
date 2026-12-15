@@ -1082,6 +1082,9 @@ fn print_deps(profile: &Profile, repo: &proofkin::github::Repo) -> Result<()> {
             State::Held { why, .. } => format!("waits for you: {why}"),
             State::Merged { head, .. } => format!("merged by the boss at {head}"),
             State::Queued { head, .. } => format!("in the merge queue at {head}"),
+            State::Rebasing { head, .. } => {
+                format!("behind its base branch at {head}: its bot was asked to rebase it")
+            }
         };
         println!("  #{number} ({}) {}: {what}", pull.bot, pull.title);
     }

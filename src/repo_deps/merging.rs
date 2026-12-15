@@ -6,24 +6,31 @@
 //! - at the head it reviewed, once GitHub reports that head ready as it reports a pull request
 //!   no peer follows: open into the repository's branch, its checks passed, mergeable, no open
 //!   review thread, and no review asking for changes;
+//! - under the strict merge queue (`proofkin plans merge-queue strict`, the default), only once
+//!   that head holds the base branch's current commit, as the boss's own pull requests merge
+//!   only once their CI ran on it: one behind it, its bot is asked to rebase (`@dependabot
+//!   rebase`, or Renovate's rebase checkbox), once for each head, and a later look reviews the
+//!   rebased head;
 //! - only as the base branch's rules allow, never bypassing them, through its merge queue when
 //!   they require one (#2496);
 //! - not while a merge freeze or a failing-main hold holds the repository's merges.
 //!
-//! One that a plan takes over, or supersedes, isn't merged. One the review holds, or whose merge
-//! is refused, waits for its owner, which the feed says once for each head and reason. Each
-//! merge goes to the feed and the audit.
+//! One that a plan takes over, or supersedes, isn't merged. One that changes a version's first
+//! non-zero number, which Cargo and npm count as breaking (lopdf 0.38 to 0.42), isn't merged
+//! either. One the review holds, or whose merge is refused, waits for its owner, which the feed
+//! says once for each head and reason. Each merge goes to the feed and the audit.
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use serde_json::json;
 
 use super::review::{Diffs, review_pull};
 use super::{BotPull, Github, Planner, State, Update, clip, now_ms, record};
 use crate::github::Repo;
-use crate::plan::superseded::bot;
-use crate::profile::Profile;
+use crate::profile::{PlanMergeQueue, Profile};
 use crate::pulls::retry::PullRef;
 use crate::repo_lessons::{By, audit_repo, merge_hold};
+use crate::tracker::GhApi;
 
 /// Whether GitHub reports a bot's pull request ready to merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +50,10 @@ pub trait Merges: Diffs {
     /// Merges pull request `pull` of `repo`, whose node ID is `id`, at `head`, as its base
     /// branch's rules allow: true once merged, false when their merge queue has it (#2496).
     async fn merge(&self, repo: &Repo, pull: &BotPull, id: &str, head: &str) -> Result<bool>;
+    /// Whether commit `head` of `repo` doesn't hold the current commit of its branch.
+    async fn behind(&self, repo: &Repo, head: &str) -> Result<bool>;
+    /// Asks `bot`, which opened pull request `pull` of `repo`, to rebase it on its base branch.
+    async fn rebase(&self, repo: &Repo, pull: &BotPull, bot: &str) -> Result<()>;
 }
 
 /// The first 12 characters of `commit`.
@@ -77,7 +88,7 @@ pub(super) async fn follow(
     by: &By,
 ) -> Result<()> {
     let them = format!("{}#{}", repo.slug, pull.number);
-    let Some(bot) = bot(&pull.author) else {
+    let Some(bot) = pull.bot() else {
         bail!("{them} isn't a Dependabot or Renovate pull request");
     };
     let reviewed = review_pull(merges, repo, pull).await?;
@@ -112,14 +123,57 @@ pub(super) async fn follow(
             reviewed.held.join("; ")
         ));
     }
+    let updates = super::updates(&pull.title, &pull.body).unwrap_or_default();
+    let breaking: Vec<&Update> = updates
+        .iter()
+        .filter(|update| update.breaking() != Some(false))
+        .collect();
+    if !breaking.is_empty() {
+        let breaking: Vec<Update> = breaking.into_iter().cloned().collect();
+        return hold(format!(
+            "it updates {}, which Cargo's and npm's version ranges count as breaking: the boss \
+             merges only compatible updates on its own",
+            named(&breaking)
+        ));
+    }
+    if merge_hold(profile, repo)?.is_some() {
+        return Ok(());
+    }
+    // Under the strict merge queue, it merges only once its CI ran on its base's current commit.
+    let strict = profile.reload()?.config.plan_merge_queue == PlanMergeQueue::Strict;
+    if strict && merges.behind(repo, &head).await? {
+        if matches!(had, Some(State::Rebasing { head: at, .. }) if *at == head) {
+            return Ok(());
+        }
+        if let Err(e) = merges.rebase(repo, pull, bot).await {
+            let why = clip(&crate::redact::redact(&format!("{e:#}")).0, 300);
+            return hold(format!(
+                "it is behind {}, and asking {bot} to rebase it failed: {why}",
+                repo.branch
+            ));
+        }
+        let state = State::Rebasing {
+            head: head.clone(),
+            at_ms: now_ms(),
+        };
+        record(profile, repo, pull, bot, state)?;
+        planner.tell(
+            "info",
+            &format!(
+                "{bot}'s pull request {them} passed the review at {}, which is behind {}: the \
+                 boss asked {bot} to rebase it, and merges it once its CI passes on the rebased \
+                 head",
+                short(&head),
+                repo.branch
+            ),
+        );
+        return Ok(());
+    }
     let id = match merges.ready(repo, pull, &head).await? {
         Ready::Ready { id, head: ready } if ready == head => id,
         // Its head moved since the review: the next look reviews the new one.
         Ready::Ready { .. } | Ready::Waiting(_) => return Ok(()),
     };
-    if merge_hold(profile, repo)?.is_some() {
-        return Ok(());
-    }
     let merged = match merges.merge(repo, pull, &id, &head).await {
         Ok(merged) => merged,
         Err(e) => {
@@ -131,7 +185,7 @@ pub(super) async fn follow(
     if !merged && queued {
         return Ok(());
     }
-    let updates = named(&super::updates(&pull.title, &pull.body).unwrap_or_default());
+    let updates = named(&updates);
     let at_ms = now_ms();
     let (state, done) = if merged {
         let state = State::Merged {
@@ -237,5 +291,44 @@ impl Merges for Github<'_> {
         };
         let start = creds.merge_plan_pull(&repo.slug, id, &ready).await?;
         Ok(start == crate::github::MergeStart::Merged)
+    }
+
+    async fn behind(&self, repo: &Repo, head: &str) -> Result<bool> {
+        let creds = self.creds(repo).await?;
+        creds.base_missing(&repo.slug, &repo.branch, head).await
+    }
+
+    /// Dependabot rebases on its `@dependabot rebase` command; Renovate on the rebase checkbox
+    /// it puts in its pull request's description.
+    async fn rebase(&self, repo: &Repo, pull: &BotPull, bot: &str) -> Result<()> {
+        let api = GhApi::new(self.creds(repo).await?);
+        let slug = &repo.slug;
+        let number = pull.number;
+        if bot == "Dependabot" {
+            let body = json!({ "body": "@dependabot rebase" });
+            api.rest(
+                "POST",
+                &format!("repos/{slug}/issues/{number}/comments"),
+                Some(&body),
+            )
+            .await?;
+            return Ok(());
+        }
+        let found = api
+            .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
+            .await?;
+        let text = found["body"].as_str().unwrap_or_default();
+        let unchecked = "- [ ] <!-- rebase-check -->";
+        if !text.contains(unchecked) {
+            bail!("its description has no rebase checkbox to tick");
+        }
+        let body = json!({ "body": text.replacen(unchecked, "- [x] <!-- rebase-check -->", 1) });
+        api.rest(
+            "PATCH",
+            &format!("repos/{slug}/pulls/{number}"),
+            Some(&body),
+        )
+        .await?;
+        Ok(())
     }
 }

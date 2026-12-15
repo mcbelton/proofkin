@@ -15,7 +15,14 @@
 //!
 //! A major version update, or one whose versions Proofkin can't read ([`judge`]), waits for its
 //! owner: the feed says so once, with the command that takes it over. One whose CI passes is
-//! reviewed and merged ([`merging`]), and one whose CI hasn't finished is left for a later look.
+//! reviewed and merged ([`merging`]), unless it changes a version's first non-zero number, which
+//! Cargo and npm count as breaking (lopdf 0.38 to 0.42, [`Update::breaking`]): that one waits
+//! for its owner, though a look takes it over with a plan when its CI fails. One whose CI hasn't
+//! finished is left for a later look.
+//!
+//! Only a pull request a GitHub App's bot account named `dependabot` or `renovate` opened, from
+//! a branch of the repository itself, is a bot's ([`BotPull::bot`]): a user who took the name,
+//! or a fork's pull request, is left alone.
 //!
 //! A bot's pull request's title and description are the bot's words, which repeat the release
 //! notes of what it updates: none reaches the model that drafts the plan. Its goal holds only
@@ -101,10 +108,27 @@ pub struct BotPull {
     pub url: String,
     /// Its author's login (`dependabot`, `renovate`, or `renovate[bot]` as REST says it).
     pub author: String,
+    /// Whether its author is a GitHub App's bot account (GraphQL's `Bot`), not a user.
+    pub by_app: bool,
+    /// Whether its head branch is in the repository itself, not in a fork.
+    pub in_repository: bool,
     pub open: bool,
     pub ci: Ci,
     /// Its failing checks.
     pub failing: Vec<Failing>,
+}
+
+impl BotPull {
+    /// The bot that opened it, Dependabot or Renovate: only a GitHub App's bot account by that
+    /// name, from a branch of the repository itself. Anyone may register a user named
+    /// `renovate`, or open a pull request from a fork.
+    pub fn bot(&self) -> Option<&'static str> {
+        if self.by_app && self.in_repository {
+            bot(&self.author)
+        } else {
+            None
+        }
+    }
 }
 
 /// A failing check of a pull request.
@@ -157,6 +181,31 @@ impl Update {
     fn major(&self) -> Option<bool> {
         Some(major_of(self.from.as_deref()?)? != major_of(&self.to)?)
     }
+
+    /// Whether Cargo's and npm's caret ranges count it as breaking: it changes the version's
+    /// first non-zero number, or one before it (0.38 to 0.42, 0.0.3 to 0.0.4, 1.2 to 2.0).
+    /// None when a version has no number, or the version it updates from isn't known.
+    pub fn breaking(&self) -> Option<bool> {
+        Some(compatible_of(self.from.as_deref()?)? != compatible_of(&self.to)?)
+    }
+}
+
+/// The numbers of `version` up to its first non-zero one, as Cargo compares them for a caret
+/// range (`0.38.1`: 0, 38; `1.2.3`: 1; `0.0.3`: 0, 0, 3).
+fn compatible_of(version: &str) -> Option<Vec<u64>> {
+    let core = version
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?;
+    let mut kept = Vec::new();
+    for part in core.split('.') {
+        let number: u64 = part.parse().ok()?;
+        kept.push(number);
+        if number != 0 {
+            break;
+        }
+    }
+    Some(kept)
 }
 
 /// The first number of `version` (`v1.2.3`: 1).
@@ -335,6 +384,9 @@ pub enum State {
     /// The boss added it at commit `head` to its base branch's merge queue at `at_ms`, once its
     /// diff passed the review.
     Queued { head: String, at_ms: u64 },
+    /// Its diff passed the review at commit `head`, which doesn't hold its base branch's current
+    /// commit: the boss asked its bot to rebase it at `at_ms`, under the strict merge queue.
+    Rebasing { head: String, at_ms: u64 },
 }
 
 /// A bot's pull request the boss handled.
@@ -642,9 +694,11 @@ pub async fn take(
         );
     }
     let pull = host.pull(repo, number).await?;
-    let Some(bot) = bot(&pull.author) else {
+    let Some(bot) = pull.bot() else {
         bail!(
-            "{them} isn't a Dependabot or Renovate pull request: Proofkin takes over only theirs"
+            "{them} isn't a Dependabot or Renovate pull request: Proofkin takes over only those \
+             their GitHub App's bot account opened from a branch of {}",
+            repo.slug
         );
     };
     if !pull.open {
@@ -779,7 +833,7 @@ pub async fn look(
         let bots: Vec<(BotPull, &'static str)> = open
             .into_iter()
             .filter(|pull| pull.open)
-            .filter_map(|pull| bot(&pull.author).map(|bot| (pull, bot)))
+            .filter_map(|pull| pull.bot().map(|bot| (pull, bot)))
             .collect();
         let numbers: BTreeSet<u64> = bots.iter().map(|(pull, _)| pull.number).collect();
         let records = Records::update(&profile.dir, repo, |records| {
@@ -876,7 +930,8 @@ pub async fn look(
 }
 
 /// A pull request's fields the GitHub reads ask for.
-const PULL_FIELDS: &str = "number title body url state author { login }
+const PULL_FIELDS: &str = "number title body url state author { __typename login }
+    isCrossRepository headRepositoryOwner { login }
     commits(last: 1) { nodes { commit { statusCheckRollup { state
         contexts(first: 50) { nodes {
             ... on CheckRun { name conclusion detailsUrl checkSuite { app { slug } } }
@@ -917,6 +972,11 @@ fn bot_pull(repo: &Repo, node: &Value) -> Option<BotPull> {
             })
         })
         .collect();
+    let owner = repo.slug.split('/').next().unwrap_or_default();
+    let in_repository = node["isCrossRepository"] == Value::Bool(false)
+        && node["headRepositoryOwner"]["login"]
+            .as_str()
+            .is_some_and(|login| !owner.is_empty() && login.eq_ignore_ascii_case(owner));
     Some(BotPull {
         number: node["number"].as_u64()?,
         title: node["title"].as_str().unwrap_or_default().to_owned(),
@@ -926,6 +986,8 @@ fn bot_pull(repo: &Repo, node: &Value) -> Option<BotPull> {
             .as_str()
             .unwrap_or_default()
             .to_owned(),
+        by_app: node["author"]["__typename"].as_str() == Some("Bot"),
+        in_repository,
         open: node["state"].as_str() == Some("OPEN"),
         ci,
         failing,
@@ -1034,6 +1096,8 @@ mod tests {
             body: String::new(),
             url: format!("https://github.com/acme/app/pull/{number}"),
             author: author.to_owned(),
+            by_app: true,
+            in_repository: true,
             open: true,
             ci,
             failing: if ci == Ci::Failing {
@@ -1075,19 +1139,26 @@ mod tests {
 
     /// A host's diffs and merges: the diff of each pull request (another's can't be read), the
     /// head GitHub reports ready for one whose branch `moved` since its review (else the diff's),
-    /// whether its rules need the merge queue, and the merges it was asked for.
+    /// whether its rules need the merge queue, the heads `behind` their base branch, the merges
+    /// it was asked for and the rebases.
     #[derive(Default)]
     struct Merger {
         diffs: BTreeMap<u64, review::PullDiff>,
         moved: BTreeMap<u64, String>,
         queue: bool,
+        behind: BTreeSet<String>,
         merged: Mutex<Vec<(u64, String)>>,
+        rebased: Mutex<Vec<(u64, String)>>,
     }
 
     #[async_trait]
     impl review::Diffs for Merger {
         async fn diff(&self, _: &Repo, number: u64) -> Result<review::PullDiff> {
             self.diffs.get(&number).cloned().context("no diff")
+        }
+
+        async fn tag_commit(&self, _: &Repo, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
         }
     }
 
@@ -1109,10 +1180,22 @@ mod tests {
                 .push((pull.number, head.to_owned()));
             Ok(!self.queue)
         }
+
+        async fn behind(&self, _: &Repo, head: &str) -> Result<bool> {
+            Ok(self.behind.contains(head))
+        }
+
+        async fn rebase(&self, _: &Repo, pull: &BotPull, bot: &str) -> Result<()> {
+            self.rebased
+                .lock()
+                .unwrap()
+                .push((pull.number, bot.to_owned()));
+            Ok(())
+        }
     }
 
     /// What Dependabot changes to update `package` from `from` to `to` in `Cargo.toml`, at head
-    /// `head`, with commits by `authors`.
+    /// `head`, with commits by `authors`, each signed by GitHub.
     fn cargo_diff(
         package: &str,
         from: &str,
@@ -1125,7 +1208,14 @@ mod tests {
         };
         review::PullDiff {
             head: head.to_owned(),
-            authors: authors.iter().map(|a| (*a).to_owned()).collect(),
+            commits: authors
+                .iter()
+                .map(|author| review::Commit {
+                    author: Some((*author).to_owned()),
+                    committer: Some("web-flow".to_owned()),
+                    verified: true,
+                })
+                .collect(),
             files: vec![review::FileChange {
                 path: "Cargo.toml".to_owned(),
                 before: Some(manifest(from)),
@@ -1413,7 +1503,7 @@ mod tests {
         let bot = ["dependabot[bot]"];
         let host = Host(
             vec![
-                green(40, "Bump lopdf from 0.38.0 to 0.42.0"),
+                green(40, "Bump lopdf from 0.38.0 to 0.38.1"),
                 green(41, "Bump serde from 1.0.1 to 1.0.2"),
                 green(42, "Bump rand from 0.8.0 to 0.8.1"),
                 green(43, "Bump tokio from 1.40.0 to 2.0.0"),
@@ -1423,7 +1513,10 @@ mod tests {
         );
         let merger = Merger {
             diffs: BTreeMap::from([
-                (40, cargo_diff("lopdf", "0.38", "0.42", &head('a'), &bot)),
+                (
+                    40,
+                    cargo_diff("lopdf", "0.38.0", "0.38.1", &head('a'), &bot),
+                ),
                 (
                     41,
                     cargo_diff("serde", "1.0.1", "1.0.2", &head('b'), &[bot[0], "mallory"]),
@@ -1477,7 +1570,7 @@ mod tests {
         assert_eq!(said("acme/app#41 waits for you"), 1, "{told:?}");
         assert!(
             told.iter()
-                .any(|t| t.contains("changes only lopdf 0.38.0 to 0.42.0"))
+                .any(|t| t.contains("changes only lopdf 0.38.0 to 0.38.1"))
         );
         let audit = std::fs::read_to_string(profile.audit_path()).unwrap();
         assert!(audit.contains(&format!(
@@ -1681,5 +1774,236 @@ mod tests {
         assert!(waits("Update dependency eslint to v9", "").contains("couldn't read"));
         assert!(waits("Bump node from `abc1234` to `def5678`", "").contains("couldn't read"));
         assert!(waits("Lock file maintenance", "").contains("couldn't read"));
+    }
+
+    /// PR review: GitHub has no account named `renovate`, so anyone may register one, and anyone
+    /// may open a pull request from a fork: only a GitHub App's bot account by Dependabot's or
+    /// Renovate's name, from a branch of the repository itself, is taken over or merged. A
+    /// user named `renovate` and a fork's pull request are refused by `take` and left alone by
+    /// a look, and GitHub's answer says which a pull request is.
+    #[tokio::test]
+    async fn a_user_named_like_a_bot_and_a_forks_pull_request_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "alice").unwrap();
+        let app = repo(root.path(), "app", "acme/app");
+        RepoStore {
+            repos: vec![app.clone()],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        crate::repo_lessons::set_deps(&profile, &app, true, &owner(), "the web UI").unwrap();
+        let user = BotPull {
+            by_app: false,
+            ..pull(
+                50,
+                "renovate",
+                "Update Rust crate rand to 0.8.1",
+                Ci::Failing,
+            )
+        };
+        let fork = BotPull {
+            in_repository: false,
+            ..pull(
+                51,
+                "dependabot",
+                "Bump rand from 0.8.0 to 0.8.1",
+                Ci::Failing,
+            )
+        };
+        let green_user = BotPull {
+            by_app: false,
+            ..pull(
+                52,
+                "dependabot",
+                "Bump log from 0.4.1 to 0.4.2",
+                Ci::Passing,
+            )
+        };
+        let green_fork = BotPull {
+            in_repository: false,
+            ..pull(
+                53,
+                "dependabot",
+                "Bump log from 0.4.1 to 0.4.2",
+                Ci::Passing,
+            )
+        };
+        let host = Host(vec![user, fork, green_user, green_fork], BTreeMap::new());
+        let head = "a".repeat(40);
+        let bot = ["dependabot[bot]"];
+        let merger = Merger {
+            diffs: BTreeMap::from([
+                (52, cargo_diff("log", "0.4.1", "0.4.2", &head, &bot)),
+                (53, cargo_diff("log", "0.4.1", "0.4.2", &head, &bot)),
+            ]),
+            ..Merger::default()
+        };
+        let boss = Boss {
+            plan: DRAFTED.to_owned(),
+            ..Boss::default()
+        };
+        for number in [50, 51] {
+            let taken = take(&profile, &host, &boss, &app, number, &owner(), "the web UI").await;
+            let error = format!("{:#}", taken.unwrap_err());
+            assert!(
+                error.contains("isn't a Dependabot or Renovate pull request"),
+                "{error}"
+            );
+        }
+        let looked = look(&profile, &host, &merger, &boss, &owner())
+            .await
+            .unwrap();
+        assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+        assert!(boss.started.lock().unwrap().is_empty());
+        assert!(merger.merged.lock().unwrap().is_empty());
+        assert!(boss.told.lock().unwrap().is_empty());
+        assert!(handled(&profile, &app).unwrap().is_empty());
+
+        let node = |typename: &str, cross: bool, owner: &str| {
+            json!({
+                "number": 54, "title": "Bump log from 0.4.1 to 0.4.2", "state": "OPEN",
+                "author": { "__typename": typename, "login": "renovate" },
+                "isCrossRepository": cross, "headRepositoryOwner": { "login": owner },
+            })
+        };
+        let bot_of = |node: Value| bot_pull(&app, &node).unwrap().bot();
+        assert_eq!(bot_of(node("Bot", false, "ACME")), Some("Renovate"));
+        assert_eq!(bot_of(node("User", false, "acme")), None);
+        assert_eq!(bot_of(node("Bot", true, "mallory")), None);
+        assert_eq!(bot_of(node("Bot", false, "mallory")), None);
+    }
+
+    /// PR review: Cargo's and npm's caret ranges count a change of a version's first non-zero
+    /// number as breaking, so a green 0.x minor update (lopdf 0.38 to 0.42) or 0.0.x patch
+    /// update waits for its owner rather than being merged, while 0.38.0 to 0.38.1 is merged.
+    #[tokio::test]
+    async fn a_green_update_cargo_counts_as_breaking_waits_for_its_owner() {
+        let update = |from: &str, to: &str| Update {
+            package: "lopdf".to_owned(),
+            from: Some(from.to_owned()),
+            to: to.to_owned(),
+        };
+        assert_eq!(update("0.38.0", "0.42.0").breaking(), Some(true));
+        assert_eq!(update("0.0.3", "0.0.4").breaking(), Some(true));
+        assert_eq!(update("0.38.0", "0.38.1").breaking(), Some(false));
+        assert_eq!(update("v1.2.0", "v1.40.0").breaking(), Some(false));
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "alice").unwrap();
+        let app = repo(root.path(), "app", "acme/app");
+        RepoStore {
+            repos: vec![app.clone()],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        crate::repo_lessons::set_deps(&profile, &app, true, &owner(), "the web UI").unwrap();
+        let green = |number: u64, title: &str| pull(number, "dependabot", title, Ci::Passing);
+        let head = |c: char| c.to_string().repeat(40);
+        let bot = ["dependabot[bot]"];
+        let host = Host(
+            vec![
+                green(60, "Bump lopdf from 0.38.0 to 0.42.0"),
+                green(61, "Bump tiny from 0.0.3 to 0.0.4"),
+                green(62, "Bump lopdf from 0.38.0 to 0.38.1"),
+            ],
+            BTreeMap::new(),
+        );
+        let merger = Merger {
+            diffs: BTreeMap::from([
+                (
+                    60,
+                    cargo_diff("lopdf", "0.38.0", "0.42.0", &head('a'), &bot),
+                ),
+                (61, cargo_diff("tiny", "0.0.3", "0.0.4", &head('b'), &bot)),
+                (
+                    62,
+                    cargo_diff("lopdf", "0.38.0", "0.38.1", &head('c'), &bot),
+                ),
+            ]),
+            ..Merger::default()
+        };
+        let boss = Boss::default();
+        look(&profile, &host, &merger, &boss, &owner())
+            .await
+            .unwrap();
+        assert_eq!(*merger.merged.lock().unwrap(), vec![(62, head('c'))]);
+        let handled = handled(&profile, &app).unwrap();
+        for number in [60, 61] {
+            let State::Held { why, .. } = &handled[&number].state else {
+                panic!("{:?}", handled[&number]);
+            };
+            assert!(why.contains("count as breaking"), "{why}");
+        }
+        let told = boss.told.lock().unwrap().clone();
+        assert!(
+            told.iter()
+                .any(|t| t.contains("acme/app#60 waits for you")
+                    && t.contains("lopdf 0.38.0 to 0.42.0")),
+            "{told:?}"
+        );
+    }
+
+    /// PR review: under the strict merge queue (the default), a green bot pull request whose
+    /// head doesn't hold its base branch's current commit isn't merged: its bot is asked to
+    /// rebase it, once for that head, and the feed says so. With the queue off, it merges.
+    #[tokio::test]
+    async fn under_the_strict_queue_a_bot_pull_request_behind_its_base_is_rebased_first() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "alice").unwrap();
+        let app = repo(root.path(), "app", "acme/app");
+        RepoStore {
+            repos: vec![app.clone()],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        crate::repo_lessons::set_deps(&profile, &app, true, &owner(), "the web UI").unwrap();
+        let head = "d".repeat(40);
+        let host = Host(
+            vec![pull(
+                70,
+                "dependabot",
+                "Bump log from 0.4.1 to 0.4.2",
+                Ci::Passing,
+            )],
+            BTreeMap::new(),
+        );
+        let merger = Merger {
+            diffs: BTreeMap::from([(
+                70,
+                cargo_diff("log", "0.4.1", "0.4.2", &head, &["dependabot[bot]"]),
+            )]),
+            behind: BTreeSet::from([head.clone()]),
+            ..Merger::default()
+        };
+        let boss = Boss::default();
+        for _ in 0..2 {
+            look(&profile, &host, &merger, &boss, &owner())
+                .await
+                .unwrap();
+        }
+        assert!(merger.merged.lock().unwrap().is_empty());
+        assert_eq!(
+            *merger.rebased.lock().unwrap(),
+            vec![(70, "Dependabot".to_owned())]
+        );
+        assert!(matches!(
+            &handled(&profile, &app).unwrap()[&70].state,
+            State::Rebasing { head: at, .. } if *at == head
+        ));
+        let told = boss.told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains("asked Dependabot to rebase it"),
+            "{told:?}"
+        );
+
+        profile
+            .set_plan_merge_queue(crate::profile::PlanMergeQueue::Off)
+            .unwrap();
+        look(&profile, &host, &merger, &boss, &owner())
+            .await
+            .unwrap();
+        assert_eq!(*merger.merged.lock().unwrap(), vec![(70, head)]);
+        assert_eq!(merger.rebased.lock().unwrap().len(), 1);
     }
 }

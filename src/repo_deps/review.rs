@@ -4,12 +4,17 @@
 //!
 //! The review reads each file the pull request changes where it branched from its base and at
 //! its head ([`Diffs`]), and holds the pull request for its owner when it:
-//! - has a commit by someone other than the bot that opened it;
+//! - has a commit that isn't the bot's: one GitHub doesn't link to the bot's account, or whose
+//!   signature GitHub doesn't verify as its own (`web-flow`) or the bot's. A commit's author
+//!   name and email are whatever its writer set, so they count for nothing;
 //! - changes a file that isn't a manifest or lockfile it reviews (`Cargo.toml`, `Cargo.lock`,
 //!   `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, and GitHub Actions workflows
 //!   and `action.yml`), or adds, deletes or renames one, or one it can't read as text;
 //! - changes in a manifest anything but the version of a named package's dependency, or in a
 //!   workflow anything but a named action's `uses:` reference;
+//! - pins a named action to a commit that isn't the commit of the named version's tag in the
+//!   action's repository ([`Pin`]): a commit pushed to a fork can be reached through its
+//!   parent's name;
 //! - changes in a lockfile any package it doesn't name, takes a named one from another source,
 //!   or doesn't update it to the version named;
 //! - updates a major version, or one it can't read ([`super::judge`]): those wait for their
@@ -39,6 +44,9 @@ const MAX_CHANGED_LINES: usize = 400;
 const MAX_HELD: usize = 10;
 /// The most packages a reason names.
 const MAX_NAMED: usize = 5;
+/// The most commits a pull request's workflows may pin for the review to check them against
+/// their tags.
+const MAX_PINS: usize = 10;
 
 /// A file a pull request changes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -57,10 +65,47 @@ pub struct FileChange {
 pub struct PullDiff {
     /// The commit it was read at, which a merge must match.
     pub head: String,
-    /// Who wrote each of its commits: their GitHub login, or the commit's author name when
-    /// GitHub doesn't know them.
-    pub authors: Vec<String>,
+    /// Its commits.
+    pub commits: Vec<Commit>,
     pub files: Vec<FileChange>,
+}
+
+/// One of a pull request's commits, as GitHub reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Commit {
+    /// The login of the account GitHub links its author to (`dependabot[bot]`): none when it
+    /// links none. Never the author name the commit itself gives.
+    pub author: Option<String>,
+    /// The login of the account GitHub links its committer to: `web-flow` when GitHub made the
+    /// commit and signed it with its own key.
+    pub committer: Option<String>,
+    /// Whether GitHub verified its signature (`verified`, with reason `valid`).
+    pub verified: bool,
+}
+
+/// A named action's `uses:` reference that a workflow pins to a commit rather than to a tag
+/// naming the version: that commit must be the one the version's tag names in the action's
+/// repository, since a commit pushed to a fork can be reached through its parent's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    /// The action's repository, `owner/name`.
+    pub repository: String,
+    /// The commit it pins.
+    pub commit: String,
+    /// The tags of the version named, in the order they are looked for (`v4.1.0`, `4.1.0`).
+    pub tags: Vec<String>,
+    /// The workflow, and the line of its `uses:`.
+    pub path: String,
+    pub line: usize,
+}
+
+/// What the review of a diff found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Found {
+    /// Why it waits for its owner.
+    pub held: Vec<String>,
+    /// The commits its workflows pin, which [`review_pull`] checks against their tags.
+    pub pins: Vec<Pin>,
 }
 
 /// Where a pull request's diff is read (GitHub; a fake in tests).
@@ -68,6 +113,9 @@ pub struct PullDiff {
 pub trait Diffs: Send + Sync {
     /// What pull request `number` of `repo` changes.
     async fn diff(&self, repo: &Repo, number: u64) -> Result<PullDiff>;
+    /// The commit that tag `tag` of GitHub repository `action` (`owner/name`) names, through
+    /// any annotated tags, read with `repo`'s account: none when it has no such tag.
+    async fn tag_commit(&self, repo: &Repo, action: &str, tag: &str) -> Result<Option<String>>;
 }
 
 /// A bot's pull request reviewed.
@@ -86,15 +134,19 @@ impl Reviewed {
     }
 }
 
-/// The bot that opened a pull request, or wrote a commit, as `login`: Dependabot or Renovate.
-fn bot_of(login: &str) -> Option<&'static str> {
-    crate::plan::superseded::bot(login)
+/// The bot whose GitHub App account has login `login` as GitHub's REST API says it
+/// (`dependabot[bot]`): no user's login holds brackets.
+fn bot_account(login: &str) -> Option<&'static str> {
+    login
+        .strip_suffix("[bot]")
+        .and_then(|_| crate::plan::superseded::bot(login))
 }
 
 /// Reviews the diff of pull request `pull` of `repo`, which Dependabot or Renovate opened (see
-/// the module's docs). Fails when it isn't a bot's, or its diff can't be read.
+/// the module's docs), and checks each commit its workflows pin against its tag. Fails when it
+/// isn't a bot's, or its diff can't be read.
 pub async fn review_pull(host: &dyn Diffs, repo: &Repo, pull: &BotPull) -> Result<Reviewed> {
-    let Some(bot) = bot_of(&pull.author) else {
+    let Some(bot) = pull.bot() else {
         bail!(
             "{}#{} isn't a Dependabot or Renovate pull request",
             repo.slug,
@@ -110,7 +162,9 @@ pub async fn review_pull(host: &dyn Diffs, repo: &Repo, pull: &BotPull) -> Resul
             super::updates(&pull.title, &pull.body).unwrap_or_default()
         }
     };
-    held.extend(review(bot, &named, &diff));
+    let found = review(bot, &named, &diff);
+    held.extend(found.held);
+    held.extend(pinned(host, repo, &found.pins).await);
     held.dedup();
     held.truncate(MAX_HELD);
     Ok(Reviewed {
@@ -119,23 +173,98 @@ pub async fn review_pull(host: &dyn Diffs, repo: &Repo, pull: &BotPull) -> Resul
     })
 }
 
-/// Why `diff`, of a pull request `bot` opened to update `named`, waits for its owner: none when
-/// it changes only what it names (see the module's docs).
-pub fn review(bot: &str, named: &[Update], diff: &PullDiff) -> Vec<String> {
+/// Why the commits `pins` name wait for their owner: each must be the commit its version's tag
+/// names in its action's repository.
+async fn pinned(host: &dyn Diffs, repo: &Repo, pins: &[Pin]) -> Vec<String> {
+    if pins.len() > MAX_PINS {
+        return vec![format!(
+            "it pins {} actions to commits, more than the {MAX_PINS} Proofkin checks",
+            pins.len()
+        )];
+    }
     let mut held = Vec::new();
-    if diff.authors.is_empty() {
+    for pin in pins {
+        let pinned = format!(
+            "{} pins {} to {}",
+            code(&pin.path),
+            code(&pin.repository),
+            code(pin.commit.get(..12).unwrap_or(&pin.commit))
+        );
+        let mut tagged = None;
+        let mut failed = false;
+        for tag in &pin.tags {
+            match host.tag_commit(repo, &pin.repository, tag).await {
+                Ok(Some(commit)) => {
+                    tagged = Some((tag, commit));
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        let line = pin.line;
+        match tagged {
+            Some((_, commit)) if commit.eq_ignore_ascii_case(&pin.commit) => {}
+            Some((tag, _)) => held.push(format!(
+                "{pinned}, which isn't the commit of its tag {} (line {line})",
+                code(tag)
+            )),
+            None if failed => held.push(format!(
+                "{pinned}: Proofkin couldn't read its tag to check it's that commit (line {line})"
+            )),
+            None => held.push(format!(
+                "{pinned}, but it has no tag {} (line {line})",
+                pin.tags
+                    .iter()
+                    .map(|tag| code(tag))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            )),
+        }
+    }
+    held
+}
+
+/// Why `diff`, of a pull request `bot` opened to update `named`, waits for its owner, and the
+/// commits its workflows pin, which [`review_pull`] checks: nothing held when it changes only
+/// what it names (see the module's docs).
+pub fn review(bot: &str, named: &[Update], diff: &PullDiff) -> Found {
+    let mut found = Found::default();
+    let held = &mut found.held;
+    if diff.commits.is_empty() {
         held.push("it has no commits".to_owned());
     }
     let others: BTreeSet<String> = diff
-        .authors
+        .commits
         .iter()
-        .filter(|author| bot_of(author) != Some(bot))
-        .map(|author| code(author))
+        .filter(|commit| commit.author.as_deref().and_then(bot_account) != Some(bot))
+        .map(|commit| match &commit.author {
+            Some(author) => code(author),
+            None => "someone GitHub links to no account".to_owned(),
+        })
         .collect();
     if !others.is_empty() {
         held.push(format!(
             "it has commits by {}, beyond {bot}'s",
             listed(others.into_iter().collect())
+        ));
+    }
+    let unsigned = diff
+        .commits
+        .iter()
+        .filter(|commit| {
+            let signer = commit.committer.as_deref();
+            !commit.verified
+                || !(signer == Some("web-flow") || signer.and_then(bot_account) == Some(bot))
+        })
+        .count();
+    if unsigned > 0 {
+        held.push(format!(
+            "{unsigned} of its commits {} no signature GitHub verifies as its own or {bot}'s",
+            if unsigned == 1 { "has" } else { "have" }
         ));
     }
     if diff.files.is_empty() {
@@ -149,11 +278,11 @@ pub fn review(bot: &str, named: &[Update], diff: &PullDiff) -> Vec<String> {
         held.push("Proofkin couldn't read which packages it updates".to_owned());
     } else {
         for file in &diff.files {
-            held.extend(review_file(named, file));
+            held.extend(review_file(named, file, &mut found.pins));
         }
     }
-    held.truncate(MAX_HELD);
-    held
+    found.held.truncate(MAX_HELD);
+    found
 }
 
 /// `text`, which a pull request gave, as inline code: on one line, without backticks, cut short.
@@ -222,8 +351,8 @@ impl Kind {
     }
 }
 
-/// Why the change to `file` waits for its owner.
-fn review_file(named: &[Update], file: &FileChange) -> Vec<String> {
+/// Why the change to `file` waits for its owner; the commits its workflow pins go to `pins`.
+fn review_file(named: &[Update], file: &FileChange, pins: &mut Vec<Pin>) -> Vec<String> {
     let path = code(&file.path);
     if let Some(from) = &file.renamed_from {
         return vec![format!("it renames {} to {path}", code(from))];
@@ -244,7 +373,7 @@ fn review_file(named: &[Update], file: &FileChange) -> Vec<String> {
         Kind::CargoLock => cargo_lock(named, before, after),
         Kind::NpmManifest => json_file(before, after, |b, a, p| npm_entry(named, b, a, p)),
         Kind::NpmLock => json_file(before, after, |b, a, p| npm_lock(named, b, a, p)),
-        Kind::Workflow => workflow(named, before, after),
+        Kind::Workflow => workflow(named, &file.path, before, after, pins),
     };
     problems
         .into_iter()
@@ -738,10 +867,17 @@ static USES: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-/// Why the change from `before` to `after` of a GitHub Actions workflow waits for its owner:
-/// each line it changes must be a named action's `uses:`, with only its reference (and the
-/// version in its comment) changed, to the version named.
-fn workflow(named: &[Update], before: &str, after: &str) -> Vec<String> {
+/// Why the change from `before` to `after` of GitHub Actions workflow `path` waits for its
+/// owner: each line it changes must be a named action's `uses:`, with only its reference (and
+/// the version in its comment) changed, to the version named. A reference to a commit goes to
+/// `pins`, to be checked against the version's tag: its comment proves nothing.
+fn workflow(
+    named: &[Update],
+    path: &str,
+    before: &str,
+    after: &str,
+    pins: &mut Vec<Pin>,
+) -> Vec<String> {
     let (old, new): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
     let pairs = match paired(&old, &new) {
         Ok(pairs) => pairs,
@@ -771,8 +907,20 @@ fn workflow(named: &[Update], before: &str, after: &str) -> Vec<String> {
         };
         let to = &update.to;
         let close = |version: &str| fits(version, to) || fits(to, version);
-        let comment = is.get(4).map_or("", |found| found.as_str());
-        if !close(&is[3]) && !comment.split_whitespace().any(close) {
+        let reference = &is[3];
+        if close(reference) {
+            continue;
+        }
+        if commit_id(reference) {
+            let bare = to.trim_start_matches(['v', 'V']);
+            pins.push(Pin {
+                repository,
+                commit: reference.to_owned(),
+                tags: vec![format!("v{bare}"), bare.to_owned()],
+                path: path.to_owned(),
+                line,
+            });
+        } else {
             problems.push(format!(
                 "doesn't update {} to {to} (line {line})",
                 code(action)
@@ -780,6 +928,11 @@ fn workflow(named: &[Update], before: &str, after: &str) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Whether `reference` names a commit by its full id.
+fn commit_id(reference: &str) -> bool {
+    matches!(reference.len(), 40 | 64) && reference.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// A commit's SHA in GitHub's answer `value`.
@@ -834,20 +987,22 @@ impl Diffs for Github<'_> {
             .with_context(|| format!("comparing {slug}#{number} with its base"))?;
         let branched = sha(&compared["merge_base_commit"]["sha"])?;
         let commits = compared["commits"].as_array().cloned().unwrap_or_default();
-        let unknown = "someone unknown";
-        let mut authors: Vec<String> = commits
+        let login = |account: &Value| account["login"].as_str().map(str::to_owned);
+        let mut commits: Vec<Commit> = commits
             .iter()
             .map(|commit| {
-                commit["author"]["login"]
-                    .as_str()
-                    .or(commit["commit"]["author"]["name"].as_str())
-                    .unwrap_or(unknown)
-                    .to_owned()
+                let verification = &commit["commit"]["verification"];
+                Commit {
+                    author: login(&commit["author"]),
+                    committer: login(&commit["committer"]),
+                    verified: verification["verified"] == json!(true)
+                        && verification["reason"] == "valid",
+                }
             })
             .collect();
         let total = compared["total_commits"].as_u64().unwrap_or(0) as usize;
-        authors.extend(std::iter::repeat_n(
-            unknown.to_owned(),
+        commits.extend(std::iter::repeat_n(
+            Commit::default(),
             total.saturating_sub(commits.len()),
         ));
         let mut files: Vec<FileChange> = compared["files"]
@@ -866,7 +1021,7 @@ impl Diffs for Github<'_> {
         if files.len() > MAX_FILES || files.iter().all(|file| file.renamed_from.is_some()) {
             return Ok(PullDiff {
                 head,
-                authors,
+                commits,
                 files,
             });
         }
@@ -907,9 +1062,59 @@ impl Diffs for Github<'_> {
         }
         Ok(PullDiff {
             head,
-            authors,
+            commits,
             files,
         })
+    }
+
+    /// Reads the tag's ref, and each annotated tag it names, until it reaches a commit.
+    async fn tag_commit(&self, repo: &Repo, action: &str, tag: &str) -> Result<Option<String>> {
+        let safe = |part: &str, more: &[char]| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.contains("..")
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c) || more.contains(&c))
+        };
+        let (owner, name) = action
+            .split_once('/')
+            .filter(|(owner, name)| safe(owner, &[]) && safe(name, &[]))
+            .with_context(|| format!("{} isn't a GitHub repository", code(action)))?;
+        anyhow::ensure!(
+            safe(tag, &['+']),
+            "{} isn't a tag Proofkin reads",
+            code(tag)
+        );
+        let api = GhApi::new(self.creds(repo).await?);
+        let read = |endpoint: String| {
+            let api = &api;
+            async move {
+                match api.rest("GET", &endpoint, None).await {
+                    Ok(found) => Ok(Some(found)),
+                    Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        let Some(found) = read(format!("repos/{owner}/{name}/git/ref/tags/{tag}")).await? else {
+            return Ok(None);
+        };
+        let mut object = found["object"].clone();
+        for _ in 0..5 {
+            let at = sha(&object["sha"])?;
+            match object["type"].as_str() {
+                Some("commit") => return Ok(Some(at)),
+                Some("tag") => {
+                    let annotated = read(format!("repos/{owner}/{name}/git/tags/{at}"))
+                        .await?
+                        .context("GitHub didn't find the annotated tag")?;
+                    object = annotated["object"].clone();
+                }
+                _ => bail!("tag {} doesn't name a commit", code(tag)),
+            }
+        }
+        bail!("tag {} names tags too deep", code(tag))
     }
 }
 
@@ -980,8 +1185,21 @@ mod tests {
 
     const WORKFLOW: &str = "name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    \
                             steps:\n      - uses: actions/checkout@v4\n      \
-                            - uses: actions/setup-node@1a2b3c4d # v4.0.2\n      \
+                            - uses: actions/setup-node@1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d \
+                            # v4.0.2\n      \
                             - run: cargo test\n";
+
+    /// The commit Dependabot pins actions/setup-node to: v4.1.0's, in [`Tags`].
+    const NEW_PIN: &str = "5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b";
+
+    /// A commit Dependabot made and GitHub signed.
+    fn signed(author: &str) -> Commit {
+        Commit {
+            author: Some(author.to_owned()),
+            committer: Some("web-flow".to_owned()),
+            verified: true,
+        }
+    }
 
     /// What Dependabot changes to update lopdf from 0.38.0 to 0.42.0, cross-spawn from 7.0.6 to
     /// 7.1.2 and actions/setup-node from 4.0.2 to 4.1.0, in one pull request.
@@ -1000,10 +1218,13 @@ mod tests {
         let package_lock = PACKAGE_LOCK
             .replace("7.0.6", "7.1.2")
             .replace("sha512-old", "sha512-new");
-        let workflow = WORKFLOW.replace("@1a2b3c4d # v4.0.2", "@5e6f7a8b # v4.1.0");
+        let workflow = WORKFLOW.replace(
+            "@1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d # v4.0.2",
+            &format!("@{NEW_PIN} # v4.1.0"),
+        );
         let diff = PullDiff {
             head: "abc1234".to_owned(),
-            authors: vec!["dependabot[bot]".to_owned()],
+            commits: vec![signed("dependabot[bot]")],
             files: vec![
                 changed("Cargo.toml", MANIFEST, &manifest),
                 changed("Cargo.lock", LOCK, &lock),
@@ -1022,35 +1243,13 @@ mod tests {
     #[tokio::test]
     async fn a_bots_diff_that_changes_only_the_named_packages_passes_the_review() {
         let (named, diff) = bot_diff();
-        assert_eq!(review("Dependabot", &named, &diff), Vec::<String>::new());
+        let found = review("Dependabot", &named, &diff);
+        assert_eq!(found.held, Vec::<String>::new());
+        assert_eq!(found.pins.len(), 1, "{:?}", found.pins);
 
-        struct Host(PullDiff);
-        #[async_trait]
-        impl Diffs for Host {
-            async fn diff(&self, _: &Repo, _: u64) -> Result<PullDiff> {
-                Ok(self.0.clone())
-            }
-        }
-        let repo = Repo {
-            name: "app".to_owned(),
-            slug: "acme/app".to_owned(),
-            host: "github.com".to_owned(),
-            path: std::env::temp_dir().join("app"),
-            branch: "main".to_owned(),
-        };
-        let pull = BotPull {
-            number: 12,
-            title: "Bump the deps group with 3 updates".to_owned(),
-            body: "Updates `lopdf` from 0.38.0 to 0.42.0\nUpdates `cross-spawn` from 7.0.6 to \
-                   7.1.2\nUpdates `actions/setup-node` from 4.0.2 to 4.1.0\n"
-                .to_owned(),
-            url: String::new(),
-            author: "dependabot[bot]".to_owned(),
-            open: true,
-            ci: Ci::Passing,
-            failing: Vec::new(),
-        };
-        let host = Host(diff);
+        let host = Tags(diff);
+        let repo = repo();
+        let pull = bot_pull();
         let reviewed = review_pull(&host, &repo, &pull).await.unwrap();
         assert!(reviewed.clean(), "{:?}", reviewed.held);
         assert_eq!(reviewed.head, "abc1234");
@@ -1071,6 +1270,93 @@ mod tests {
         assert!(review_pull(&host, &repo, &person).await.is_err());
     }
 
+    /// A host whose diff is `.0`, and whose actions/setup-node has tag `v4.1.0` at
+    /// [`NEW_PIN`], through an annotated tag.
+    struct Tags(PullDiff);
+
+    #[async_trait]
+    impl Diffs for Tags {
+        async fn diff(&self, _: &Repo, _: u64) -> Result<PullDiff> {
+            Ok(self.0.clone())
+        }
+
+        async fn tag_commit(&self, _: &Repo, action: &str, tag: &str) -> Result<Option<String>> {
+            Ok((action == "actions/setup-node" && tag == "v4.1.0").then(|| NEW_PIN.to_owned()))
+        }
+    }
+
+    fn repo() -> Repo {
+        Repo {
+            name: "app".to_owned(),
+            slug: "acme/app".to_owned(),
+            host: "github.com".to_owned(),
+            path: std::env::temp_dir().join("app"),
+            branch: "main".to_owned(),
+        }
+    }
+
+    fn bot_pull() -> BotPull {
+        BotPull {
+            number: 12,
+            title: "Bump the deps group with 3 updates".to_owned(),
+            body: "Updates `lopdf` from 0.38.0 to 0.42.0\nUpdates `cross-spawn` from 7.0.6 to \
+                   7.1.2\nUpdates `actions/setup-node` from 4.0.2 to 4.1.0\n"
+                .to_owned(),
+            url: String::new(),
+            author: "dependabot[bot]".to_owned(),
+            by_app: true,
+            in_repository: true,
+            open: true,
+            ci: Ci::Passing,
+            failing: Vec::new(),
+        }
+    }
+
+    /// PR review: a workflow that pins an action to a commit passes only when that commit is
+    /// the one the named version's tag names in the action's repository; its comment proves
+    /// nothing, as a commit pushed to a fork is reachable through its parent's name.
+    #[tokio::test]
+    async fn a_pinned_commit_that_isnt_the_versions_tag_is_held() {
+        let (_, mut diff) = bot_diff();
+        let imposter = "0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad";
+        let file = diff
+            .files
+            .iter_mut()
+            .find(|f| f.path.ends_with("ci.yml"))
+            .unwrap();
+        let after = file.after.as_mut().unwrap();
+        *after = after.replace(NEW_PIN, imposter);
+        let held = review_pull(&Tags(diff), &repo(), &bot_pull())
+            .await
+            .unwrap()
+            .held;
+        assert_eq!(
+            held,
+            vec![
+                "`.github/workflows/ci.yml` pins `actions/setup-node` to `0bad0bad0bad`, which \
+                 isn't the commit of its tag `v4.1.0` (line 8)"
+                    .to_owned()
+            ]
+        );
+
+        let (_, diff) = bot_diff();
+        let untagged = BotPull {
+            body: "Updates `lopdf` from 0.38.0 to 0.42.0\nUpdates `cross-spawn` from 7.0.6 to \
+                   7.1.2\nUpdates `actions/setup-node` from 4.0.2 to 4.1.1\n"
+                .to_owned(),
+            ..bot_pull()
+        };
+        let held = review_pull(&Tags(diff), &repo(), &untagged)
+            .await
+            .unwrap()
+            .held;
+        assert!(
+            held.iter()
+                .any(|h| h.ends_with("but it has no tag `v4.1.1` or `4.1.1` (line 8)")),
+            "{held:?}"
+        );
+    }
+
     /// Issue #2529: the review holds a bot's pull request for its owner when it changes more
     /// than the named packages' versions: another dependency, a named one's features or source,
     /// a version other than the one named, a section added to a manifest, a package the
@@ -1082,7 +1368,7 @@ mod tests {
         let held = |edit: &dyn Fn(&mut PullDiff)| {
             let mut diff = clean.clone();
             edit(&mut diff);
-            review("Dependabot", &named, &diff)
+            review("Dependabot", &named, &diff).held
         };
         let swap = |path: &'static str, from: &'static str, to: &'static str| {
             move |diff: &mut PullDiff| {
@@ -1203,12 +1489,73 @@ mod tests {
             "Proofkin couldn't read `Cargo.lock` as text",
         );
         says(
-            held(&|diff| diff.authors.push("mallory".to_owned())),
+            held(&|diff| diff.commits.push(signed("mallory"))),
             "it has commits by `mallory`, beyond Dependabot's",
         );
         assert_eq!(
-            held(&|diff| diff.authors = vec!["renovate[bot]".to_owned()]),
+            held(&|diff| diff.commits = vec![signed("renovate[bot]")]),
             vec!["it has commits by `renovate[bot]`, beyond Dependabot's".to_owned()]
+        );
+    }
+
+    /// PR review: a commit's author is only what the commit says, which anyone can forge, so
+    /// the review takes a commit as the bot's only when GitHub links it to the bot's account
+    /// and verifies its signature as GitHub's own (`web-flow`) or the bot's. A user named
+    /// `dependabot`, an unsigned commit, an author GitHub links to no account, or another
+    /// committer's signature holds it.
+    #[test]
+    fn the_review_holds_commits_github_doesnt_verify_as_the_bots() {
+        let (named, clean) = bot_diff();
+        let held = |commit: Commit| {
+            let mut diff = clean.clone();
+            diff.commits.push(commit);
+            review("Dependabot", &named, &diff).held
+        };
+        let unsigned = "1 of its commits has no signature GitHub verifies as its own or \
+                        Dependabot's"
+            .to_owned();
+        assert_eq!(
+            held(Commit {
+                verified: false,
+                ..signed("dependabot[bot]")
+            }),
+            vec![unsigned.clone()]
+        );
+        assert_eq!(
+            held(Commit {
+                committer: Some("mallory".to_owned()),
+                ..signed("dependabot[bot]")
+            }),
+            vec![unsigned.clone()]
+        );
+        assert_eq!(
+            held(Commit {
+                committer: Some("dependabot[bot]".to_owned()),
+                ..signed("dependabot[bot]")
+            }),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            held(signed("dependabot")),
+            vec!["it has commits by `dependabot`, beyond Dependabot's".to_owned()]
+        );
+        assert_eq!(
+            held(Commit {
+                author: None,
+                ..signed("dependabot[bot]")
+            }),
+            vec![
+                "it has commits by someone GitHub links to no account, beyond Dependabot's"
+                    .to_owned()
+            ]
+        );
+        assert_eq!(
+            held(Commit::default()),
+            vec![
+                "it has commits by someone GitHub links to no account, beyond Dependabot's"
+                    .to_owned(),
+                unsigned
+            ]
         );
     }
 }

@@ -312,7 +312,7 @@ impl GithubCredentials {
     }
 
     /// Whether `head` doesn't contain the current commit of the base branch `base`.
-    async fn base_missing(&self, slug: &str, base: &str, head: &str) -> Result<bool> {
+    pub(crate) async fn base_missing(&self, slug: &str, base: &str, head: &str) -> Result<bool> {
         if base.starts_with('-') || base.contains("..") || base.contains(['?', '#', ' ']) {
             bail!("GitHub reported an unexpected base branch name");
         }

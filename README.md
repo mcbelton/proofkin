@@ -6410,20 +6410,32 @@ CI passes needs no plan: the boss reviews its diff and merges it.
   one whose plan couldn't be drafted or started is tried again after six hours. Those whose
   CI hasn't finished wait for a later look, and pull requests a person opened are left to
   you.
+- **Only the bots' own pull requests.** The boss takes over or merges only a pull request a
+  GitHub App's bot account named Dependabot or Renovate opened (GitHub's API says its author
+  is a `Bot`), from a branch of the repository itself. A user who named their account
+  `renovate`, or any pull request from a fork, is left to you, and `proofkin repo deps take`
+  refuses it.
 - **Passing updates are merged after a review.** With it on, the same look reviews the diff
   of each bot pull request whose CI passes (see the diff review below), and once it passes,
   merges it as it merges a plan's pull request, with no model: only at the head it reviewed,
   once GitHub reports that head's checks passed, no conflict, no open review thread and no
-  review asking for changes; only as the base branch's rules allow, never bypassing them,
-  through the merge queue when they require one; and not while merges are frozen or main is
-  failing. The activity and the audit say so. One the review holds, or whose merge is
-  refused, waits for you, which the activity says once for each commit, with why; one a plan
-  takes over or supersedes isn't merged.
+  review asking for changes; under the strict merge queue (`proofkin plans merge-queue
+  strict`, the default), only once that head holds the base branch's current commit, so its
+  CI ran on it, and otherwise the boss asks the bot to rebase it (`@dependabot rebase`, or
+  Renovate's rebase checkbox), once for each commit, and merges the rebased head once its
+  CI passes; only as the base branch's rules allow, never bypassing them, through the merge
+  queue when they require one; and not while merges are frozen or main is failing. The
+  activity and the audit say so. One the review holds, or whose merge is refused, waits for
+  you, which the activity says once for each commit, with why; one a plan takes over or
+  supersedes isn't merged.
 - **Major version updates wait for you.** An update that changes a version's first number
   (tokio 1.40 to 2.0; lopdf 0.38 to 0.42 isn't one), one Renovate marks major, or one whose
   packages and versions Proofkin can't read, isn't taken over on its own: the activity says
   so once, with the command that takes it over. **Take over…** and
-  `proofkin repo deps take` start one when you decide to.
+  `proofkin repo deps take` start one when you decide to. Nor is a passing update merged on
+  its own when it changes a version's first non-zero number, which Cargo's and npm's caret
+  ranges count as breaking (lopdf 0.38 to 0.42, or 0.0.3 to 0.0.4): it waits for you with
+  why.
 - **Taking one over now.** `proofkin repo deps take N --repo R` (or
   `POST /api/repos/{name}/deps/take` with `{"pull": N}`) takes over bot pull request `#N`
   through the running web UI, a major update too, whether the setting is on or off.
@@ -6445,9 +6457,15 @@ CI passes needs no plan: the boss reviews its diff and merges it.
   - in `Cargo.toml` and `package.json`, only the named dependencies' versions change;
   - in `Cargo.lock`, `package-lock.json` and `npm-shrinkwrap.json`, only the named packages'
     entries change, from the same source, to the named version;
-  - in workflows and `action.yml`, only the named actions' `uses:` references change.
+  - in workflows and `action.yml`, only the named actions' `uses:` references change; one
+    pinned to a commit passes only when that commit is the one the named version's tag
+    (`v4.1.0` or `4.1.0`) names in the action's repository, which the boss reads, since a
+    commit pushed to a fork is reachable through its parent's name and the version comment
+    beside it proves nothing.
 
-  It holds the pull request for you, with the reason, for a commit by anyone but the bot;
+  It holds the pull request for you, with the reason, for a commit GitHub doesn't link to the
+  bot's account, or whose signature GitHub doesn't verify as its own (`web-flow`) or the
+  bot's, since anyone can write any author into a commit;
   any other file, or a file added, deleted, renamed or unreadable; more than 20 files; and a
   major version update. A lockfile that also changes a package the pull request doesn't
   name is held, even when the update pulls that package in. Only Cargo, npm and GitHub

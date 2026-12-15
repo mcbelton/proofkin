@@ -615,6 +615,7 @@ function depsPullSaid(p, on) {
   }
   if (p.state === "merged") return `Merged by the boss at ${String(p.head).slice(0, 12)} · ${stamp(p.at_ms)}`;
   if (p.state === "queued") return `In GitHub's merge queue at ${String(p.head).slice(0, 12)}, added by the boss · ${stamp(p.at_ms)}`;
+  if (p.state === "rebasing") return `Behind its base branch at ${String(p.head).slice(0, 12)}: the boss asked ${p.bot} to rebase it · ${stamp(p.at_ms)}`;
   return "";
 }
 
