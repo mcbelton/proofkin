@@ -4474,6 +4474,25 @@ makes no wait), like plan 1381 ...*).
     question first. A question you leave empty stays open, and the questions the new draft
     still has show again. With none left, the plan shows in the editor's views as after any
     draft. Opening the editor on another plan drops the questions.
+  - **A drafting session keeps every answer** (issue #2728). **Describe** remembers each
+    question and answer of the session, across all rounds, and sends them all with every
+    redraft: the answers on show as `answers`, and every earlier question and answer as
+    `earlier_answers`, oldest first. The earlier ones show folded, as **Your earlier answers**
+    (N), N being how many there are; a question asked again shows once, with your latest
+    answer. The drafter keeps each as your decision and writes it
+    in the plan as a `// decision:` line, which every later redraft keeps ([Decisions the
+    plan keeps](#draft-decisions)). So an answer from round 1 still holds in round 3.
+  - **Closing the editor ends the session.** The answers live only in the open editor's
+    memory: closing it clears them, and Proofkin keeps them nowhere else, not in the
+    browser's storage or cookies and not on the agent. Opening it again starts a new session
+    with no earlier answers, and closing it also clears the questions on show and what you
+    typed under them. Nothing is lost by that: the plan in the editor keeps its
+    `// decision:` lines, a later redraft keeps them, and the check still flags a redraft
+    that drops one.
+  - **A dropped decision is a problem before Run plan.** When a redraft no longer has a
+    `// decision:` line of the plan you sent, the editor's check lists it with the plan's
+    other problems, naming the decision, until the plan has the line again. It counts in
+    the *still has N errors* message.
   - **Run plan** stays your click, with the editor's check and tracking choice.
     The model leaves tracking to you; if a draft says `track: off`, **Describe** tells
     you. It starts the plan whatever mode the message box is in, as after a page reload
@@ -4484,7 +4503,8 @@ makes no wait), like plan 1381 ...*).
     **Describe** says why next to its field (*Couldn't read work item 42 of acme/shop: …*)
     and keeps what you typed.
 - **From the command line:** `plan draft` prints the plan, or writes it to `--out`, then
-  the questions the draft leaves open (`question: …`) and its problems. Answer the questions
+  the questions the draft leaves open (`question: …`) and its problems, including a
+  `// decision:` line of the `--from` plan that the new plan dropped. Answer the questions
   in a `--note` with `--from` the plan, as below. It exits 1 while errors remain. Choose a
   provider with `--using`, or override its defaults with `--model <name>` and
   `--effort <level>`. With
@@ -4505,13 +4525,18 @@ makes no wait), like plan 1381 ...*).
   ([Connect other agents](#connect-other-agents-mcp-and-a2a)).
   `run_plan` still runs a plan, so an agent can draft one, show it to its user, then run
   it.
-- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, answers?, project?, images?, attachments?}`
+- **The API:** `POST /api/plans/draft` with `{goal, issue?, provider?, model?, effort?, plan?, note?, answers?, earlier_answers?, project?, images?, attachments?}`
   answers `{plan, problems, questions, provider, model, effort, tries, untracked?, offers?}`.
   `questions` lists what the draft leaves open for you, a string each, at most 10 of one
   line: `[]` when nothing is open. `answers` are your answers to an earlier draft's
   questions, `[{"question": "...", "answer": "..."}]`: at most 20, each with the question it
   answers, and a blank answer is left out. They go into the prompt as your decisions
-  ([questions](#draft-questions)), and with a `plan` they can stand for the `note`. With no
+  ([questions](#draft-questions)), and with a `plan` they can stand for the `note`.
+  `earlier_answers` is the same list, `[{"question": "...", "answer": "..."}]`, for every
+  earlier round of the drafting session, oldest first, at most 100. A question the
+  latest `answers` (or a later earlier answer) answers again keeps only that answer, and
+  earlier answers don't stand for the `note`. They go into the prompt as decisions to keep
+  ([decisions](#draft-decisions)). The server stores no answers. With no
   provider named, the first signed-in provider writes it. Omit model or effort to use the
   profile's default.
   Issue references can be a number or an `owner/repo#N` string, and an Azure Boards work
@@ -4572,6 +4597,12 @@ makes no wait), like plan 1381 ...*).
 - **Your answers** to the questions an earlier draft asked, when you draft again with them:
   as your decisions for this plan, as external content. They outrank your other decisions
   and any lesson where they disagree, and the model doesn't ask them again.
+- **Your earlier answers**, when the request carries `earlier_answers`: the answers of the
+  drafting session's earlier rounds, as your decisions to keep, apart from the latest ones.
+  The model is told to write each as a `// decision:` line in the plan.
+- **The previous plan's `// decision:` lines**, on every redraft, with answers or without:
+  the model is told to keep each one word for word, and they are listed in the prompt
+  ([decisions](#draft-decisions)).
 - **The tracker's other open issues** that no plan running here works on, for your own
   draft in the Plan box: at most 50, each with its number, title and labels, as external
   content. The model takes in those that touch the same work and leaves the rest out.
@@ -4616,6 +4647,23 @@ asks you after it, in a block of its own with one question a line, never in the 
 The draft answers them as `questions`, empty when nothing is open, and **Describe** shows
 them with a field for each answer. Your answers go back with the next draft (`answers`) as
 your decisions for that plan, and the model doesn't ask them again.
+
+<a id="draft-decisions"></a>
+
+**Decisions the plan keeps** (issue #2728). Answers from every earlier round of a drafting
+session go back with each redraft (`earlier_answers`), so a later round can't forget them.
+The drafter writes each answer in the plan as a line starting with `// decision:`, and keeps
+the `// decision:` lines of the previous plan word for word in every redraft, whether or not
+the request carries answers. The check compares the previous plan the request carries with
+the new one: each `// decision:` line (compared trimmed, so moving or indenting it is fine)
+that the new plan no longer has is a problem in the draft's `problems`, a warning with code
+`dropped_decision` that names the decision. It is not sent back to the model to retry, so a
+decision you changed in your `note` isn't undone; it shows before **Run plan**, where you
+can put the line back, or run the plan with the change, since a warning doesn't stop it. The
+web UI's plan editor shows it in its check with the plan's other problems, until the plan has
+that line again. The agent keeps no
+answers between drafts: once the session ends, a redraft carries only the plan and its
+`// decision:` lines, which are still kept and checked.
 
 **How it is written.** The model answers with the plan in one ```` ```plan ```` block, and
 its questions, if any, in a ```` ```questions ```` block after it; the text around them is

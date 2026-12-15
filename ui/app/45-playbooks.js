@@ -499,6 +499,9 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
     return false;
   }
   const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
+  // The plan editor's check also says what the last draft found that the check of the text
+  // alone can't, such as a `// decision:` line the draft dropped (#2728).
+  if (graphing) Object.assign(res, planDraftProblems(text, res));
   // Each problem is underlined on its line of the plan's text, too.
   planLayer()?.checked(input, text, res.problems);
   // And marked on its step in the Graph view.
@@ -1049,8 +1052,11 @@ async function submitPlanDraft(e) {
   const editor = $("#plan-editor-text");
   const plan = editor.value.trim();
   const note = $("#plan-draft-note-field").hidden ? "" : $("#plan-draft-note").value.trim();
-  // What the owner answered of the questions the last draft left open (#2277).
+  // What the owner answered of the questions the last draft left open (#2277), and of the
+  // questions of the drafting session's rounds before it (#2728), which every draft sends again.
   const answers = planDraftAnswers();
+  const session = planDraftEarlier();
+  const earlier = session.slice();
   const goal = $("#plan-draft-goal").value.trim();
   const issueInput = $("#plan-draft-issue");
   const issue = issueInput.value.trim();
@@ -1113,6 +1119,7 @@ async function submitPlanDraft(e) {
   if (tree) body.tree = tree;
   // The plan to change goes with what should change in it: the note, the answers, or both.
   if (note || answers.length) Object.assign(body, { plan }, note ? { note } : {}, answers.length ? { answers } : {});
+  if (earlier.length) body.earlier_answers = earlier;
   planDrafting = true;
   const restore = markBusy(button, "Drafting…");
   images?.disable(true);
@@ -1121,6 +1128,11 @@ async function submitPlanDraft(e) {
     const drafted = await api("/api/plans/draft", { method: "POST", body: JSON.stringify(body) });
     // The model wrote this plan: it no longer comes from a playbook.
     state.playbook = null;
+    // The answers it got join the session's earlier ones, unless the editor closed meanwhile,
+    // which ended that session; and its problems the editor's check can't find stay with it.
+    planDraftRemember(session, answers);
+    if (session === planDraftEarlier()) planDraftFlag(drafted);
+    showPlanDraftEarlier();
     editor.value = drafted.plan;
     editor.dispatchEvent(new Event("input", { bubbles: true }));
     $("#plan-draft-note").value = "";
@@ -1193,6 +1205,74 @@ function planDraftAnswers() {
   return [...box.querySelectorAll("textarea")]
     .map((field) => ({ question: field.getAttribute("data-question"), answer: field.value.trim() }))
     .filter((a) => a.answer);
+}
+
+/// The questions and answers of the drafting session's earlier rounds (#2728), oldest first, as
+/// POST /api/plans/draft takes them (`earlier_answers`, each {question, answer}): every draft
+/// sends them all again, with the answers on show, so the model keeps each decision. A session
+/// lasts while the plan editor shows: they live in this page's memory only, never in the
+/// browser's storage or on the agent, and go as it closes (endPlanDraftSession).
+function planDraftEarlier() {
+  planDraftEarlier.list ??= [];
+  return planDraftEarlier.list;
+}
+
+/// Shows the session's earlier answers in Describe, folded under "Your earlier answers (N)"
+/// below the questions on show; none hides them.
+function showPlanDraftEarlier() {
+  const box = $("#plan-draft-earlier");
+  if (!box) return;
+  const earlier = planDraftEarlier();
+  box.hidden = !earlier.length;
+  $("#plan-draft-earlier-summary").textContent = `Your earlier answers (${earlier.length})`;
+  $("#plan-draft-earlier-list").replaceChildren(...earlier.map(({ question, answer }) => el("li", {},
+    el("p", { class: "draft-earlier-q" }, ...wholeWords(question)),
+    el("p", { class: "draft-earlier-a", text: answer }))));
+}
+
+/// The plan editor closed: its drafting session ends (#2728). The earlier answers, the
+/// questions on show with what was typed in them, and the last draft's problems are forgotten,
+/// so the editor opens next on a new session; the plan keeps its `// decision:` lines.
+function endPlanDraftSession() {
+  planDraftEarlier.list = [];
+  planDraftFlag.kept = null;
+  showPlanDraftQuestions([]);
+  const box = $("#plan-draft-earlier");
+  if (box) box.open = false;
+  showPlanDraftEarlier();
+}
+
+/// Adds `answers`, the latest round's, to `session`, the drafting session's earlier answers, in
+/// place: an earlier answer to the same question goes, as the agent drops it too, so each
+/// question shows and goes once, with its latest answer.
+function planDraftRemember(session, answers) {
+  const same = (a, b) => a.question.trim().toLowerCase() === b.question.trim().toLowerCase();
+  for (const answer of answers) {
+    const at = session.findIndex((one) => same(one, answer));
+    if (at >= 0) session.splice(at, 1);
+    session.push(answer);
+  }
+}
+
+/// A plan's `// decision:` lines, trimmed: the owner's decisions it states, which a redraft keeps.
+function planDecisionLines(text) {
+  return String(text ?? "").split("\n").map((line) => line.trim()).filter((line) => line.startsWith("// decision:"));
+}
+
+/// Keeps what the plan editor's check shows of `drafted` (POST /api/plans/draft's answer): its
+/// problems for the `// decision:` lines it dropped (code dropped_decision, the line in its
+/// details), which the check of the plan's text alone can't find.
+function planDraftFlag(drafted) {
+  planDraftFlag.kept = (drafted.problems ?? []).filter((p) => p.code === "dropped_decision");
+}
+
+/// The plan editor's check `res` (POST /api/plans/check's answer for `text`), with the last
+/// draft's problem for each `// decision:` line it dropped (#2728) that `text` still lacks:
+/// { ok, problems }.
+function planDraftProblems(text, res) {
+  const now = planDecisionLines(text);
+  const added = (planDraftFlag.kept ?? []).filter((p) => !now.includes(String(p.details?.[0] ?? "").trim()));
+  return { ok: res.ok && !added.some((p) => p.error), problems: [...res.problems, ...added] };
 }
 
 /// The drafter's offers (#1840) to save what was attached to the request as knowledge topics:

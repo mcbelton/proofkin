@@ -1528,6 +1528,11 @@
             <div class="draft-questions-list" id="plan-draft-questions-list"></div>
             <span class="muted small" id="plan-draft-questions-hint">The draft leaves these open. Answer what you can and press Draft plan: the model gets the plan in the editor and your answers, as your decisions, and writes the whole plan again. A question you leave empty stays open.</span>
           </fieldset>
+          <details class="draft-earlier" id="plan-draft-earlier" hidden>
+            <summary id="plan-draft-earlier-summary">Your earlier answers</summary>
+            <ol class="draft-earlier-list" id="plan-draft-earlier-list"></ol>
+            <p class="muted small" id="plan-draft-earlier-hint">Draft plan sends these again with every draft, as your decisions, so the plan keeps them. Closing the plan editor forgets them.</p>
+          </details>
           <div class="field" id="plan-draft-note-field" hidden>
             <label for="plan-draft-note">What should change?</label>
             <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…" aria-describedby="plan-draft-note-hint"></textarea>

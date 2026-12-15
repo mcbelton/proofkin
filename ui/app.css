@@ -2827,6 +2827,13 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 /* The questions a draft leaves open for the owner (#2277), each over the field for its answer. */
 .draft-questions-list { display: flex; flex-direction: column; gap: 10px; }
 .draft-questions-list label { overflow-wrap: break-word; }
+/* The answers of the drafting session's earlier rounds (#2728), folded under their count. */
+.draft-earlier[hidden] { display: none; }
+.draft-earlier summary { cursor: pointer; }
+.draft-earlier-list { margin: 8px 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.draft-earlier-list p { overflow-wrap: break-word; }
+.draft-earlier-q { font-weight: 600; }
+.draft-earlier-a { white-space: pre-wrap; }
 /* Graph: the plan's steps drawn from its text (ui/plan-graph.js), with the check's problems below. */
 .pg-view { display: none; }
 .editor-body[data-view="graph"] { grid-template-columns: minmax(0, 1fr); }

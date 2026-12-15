@@ -762,7 +762,8 @@ keeps what you typed (*Couldn't read work item 42 of acme/shop: no repository of
 project acme/shop is connected …*). `POST /api/plans/draft` then answers HTTP 400 with
 `"field": "issue"`. Otherwise it answers the plan with its `questions`: what none of your
 goal, the work item's text and your decisions settles, which **Describe** shows with a field
-for each answer (it takes your `answers` with the next draft, as for an issue: [Drafting a
+for each answer (it takes your `answers` with the next draft, as for an issue, and keeps
+every earlier answer of the session as `// decision:` lines in the plan: [Drafting a
 plan with a model](../README.md#drafting-a-plan-with-a-model)).
 
 A lead's `draft_plan` drafts with its session's provider and model, in the background (see

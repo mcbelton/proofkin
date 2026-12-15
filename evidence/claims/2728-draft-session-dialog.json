@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-SESSION-DIALOG-2728",
+      "area": "plans",
+      "claim": "Plan › Draft with a model… keeps every question and answer of one drafting session. Each draft sends the answers to the questions on show in answers, and every earlier round's question and answer in earlier_answers ({question, answer}, oldest first, a question asked again once, with its latest answer); Describe shows the earlier ones folded under Your earlier answers (N). They are kept only in the open page's memory, never in the browser's storage, cookies or on the agent: closing the plan editor ends the session, forgetting them and the questions on show, so the next draft after it opens again carries no earlier answers. The problem a redraft answers for a // decision: line it dropped (code dropped_decision), in the session or after the editor opens again, shows in the editor's check with the check's own, before Run plan, while the plan lacks that line, as a warning that doesn't keep the plan from running; the draft's other problems show as the check finds them now.",
+      "tests": [
+        "ui::plan_draft_sends_every_answer_of_the_session_and_forgets_them_when_the_editor_closes",
+        "ui::plan_draft_shows_the_drafts_questions_and_sends_the_answers_with_the_redraft"
+      ]
+    }
+  ]
+}
