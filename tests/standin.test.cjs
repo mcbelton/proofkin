@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change|questions> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change|questions|messages|reading|compose> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -19,7 +19,7 @@ const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "
   "digest", "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
   "practice", "going-live", "evals", "learning", "learning-stop", "a-topic-is-added-with-no-knowledge-then-given-sources",
   "the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits", "a-knowledge-refusal-shows-the-web-apis-words",
-  "a-topic-with-knowledge-keeps-its-card-and-change", "questions"];
+  "a-topic-with-knowledge-keeps-its-card-and-change", "questions", "messages", "reading", "compose"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -66,11 +66,11 @@ const sandbox = Object.assign(loadApp({}), {
 });
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "standin-setup-dialog", "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
-for (const id of ["#standin-dialog", "#standin-setup-dialog", "#standin-answer-dialog", "#standin-gap-dialog", "#standin-draft-dialog", "#standin-grade-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
+for (const id of ["#standin-dialog", "#standin-setup-dialog", "#standin-gap-dialog", "#standin-grade-dialog"]) assert.ok(guarded.includes(`"${id}"`), `app.js guards ${id}`);
 for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guardDialog($(id));
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
@@ -141,16 +141,18 @@ async function pickFrom(sel, value) {
 /// The options of the select `sel`: each one's value and text.
 const optionsOf = (sel) => $(sel).querySelectorAll("option").map((o) => [o.value, o.textContent]);
 
-/// Submits the form `sel`, checking its button says `busy` and is held while it sends.
+/// Submits the form `sel`, checking its button says `busy` and is held while it sends, then
+/// given back (the button itself: a reply's form goes once it is sent).
 async function submit(sel, button, busy) {
   const sent = requests.length;
+  const pressed = button ? $(button) : null;
   const done = fire($(sel), "submit");
   if (busy) {
-    assert.equal($(button).textContent, busy);
-    assert.ok(held($(button)), `${button} must be held, keeping its focus, while it sends`);
+    assert.equal(pressed.textContent, busy);
+    assert.ok(held(pressed), `${button} must be held, keeping its focus, while it sends`);
   }
   await done;
-  if (busy) assert.ok(free($(button)) && $(button).textContent !== busy);
+  if (busy) assert.ok(free(pressed) && pressed.textContent !== busy);
   return requests.length - sent;
 }
 
@@ -184,6 +186,40 @@ async function confirming(button, yes, title) {
 }
 
 const lastToast = () => toasts.at(-1);
+
+/// The messages Messages lists, as it shows them: each one's ID.
+const rows = () => $("#standin-messages").querySelectorAll("li.standin-row").map((li) => li.dataset.id);
+/// The row of the message `id` in Messages: the button that shows it.
+const rowOf = (id) => $(`#standin-messages .standin-row-open[data-id="${id}"]`);
+/// Shows Messages' view `name` (waiting or all), as pressing its button does.
+async function view(name) {
+  const button = $(`#standin-view-${name}`);
+  if (button.getAttribute("aria-pressed") !== "true") await fire(button, "click");
+}
+/// Shows the message `id` in the reading pane, as clicking its row does: in All messages if
+/// the view shown doesn't list it.
+async function openMessage(id) {
+  if (!rowOf(id)) await view("all");
+  assert.ok(rowOf(id), `Messages lists ${id}`);
+  await fire(rowOf(id), "click");
+}
+/// The question `id` that waits for you, as the reading pane shows it, with its buttons.
+const waitingIn = (id) => $(`#standin-reader .standin-waiting[data-id="${id}"]`);
+/// What the stand-in decided for `id`, as the reading pane shows it.
+const loggedIn = (id) => $(`#standin-reader .standin-logged[data-id="${id}"]`);
+/// Shows the question `id` that waits for you, and gives its card in the reading pane.
+async function waitingCard(id) {
+  await openMessage(id);
+  assert.ok(waitingIn(id), `${id} waits for you`);
+  return waitingIn(id);
+}
+/// Shows the message `id`, and gives what the stand-in decided for it in the reading pane.
+async function loggedCard(id) {
+  await openMessage(id);
+  assert.ok(loggedIn(id), `the log has ${id}`);
+  return loggedIn(id);
+}
+
 const join = (items) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 
 // How a score's signals and where a threshold comes from read on the page.
@@ -766,7 +802,6 @@ async function tryPlaceCases() {
 async function logCases() {
   const queueNow = async () => (await raw("GET", "/api/standin/queue")).body.queue;
   const ids = (entries) => entries.map((entry) => entry.id);
-  const shown = (sel) => $(sel).children.map((li) => li.dataset.id);
   const count = $("#standin-queue-count");
   const counted = (n, words) => {
     assert.equal(count.children.length, 2, "the count shows");
@@ -787,40 +822,67 @@ async function logCases() {
   assert.deepEqual(ids(log), ["a1a1a1a1", "b2b2b2b2", "d4d4d4d4", "c3c3c3c3", "e5e5e5e5"]);
   counted(2, "2 questions wait for you");
 
-  // The queue: each taken message with who asked, when, where (its chat named, never by its
-  // raw Teams ID) and the question, where sending an answer posts it (or why it can't be
-  // sent), and Done.
-  assert.deepEqual(shown("#standin-queue"), ids(queue));
+  // Messages shows Waiting for you first when something waits, each view with its count; All
+  // messages lists each message once.
+  assert.equal($("#standin-view-waiting").getAttribute("aria-pressed"), "true");
+  assert.equal($("#standin-view-all").getAttribute("aria-pressed"), "false");
+  assert.equal(textOf("#standin-view-waiting"), "Waiting for you (2)");
+  assert.equal(textOf("#standin-view-all"), "All messages (5)");
+  assert.equal(textOf("#standin-messages-status"), "2 messages wait for you.");
+  assert.equal(textOf("#standin-reader-h"), "No message picked");
+
+  // Waiting for you: each taken message in a row with who asked, what waits, where (its chat
+  // named, never by its raw Teams ID), when and the question; picked, the reading pane shows
+  // where sending an answer posts it (or why it can't be sent), Answer… and Done.
+  assert.deepEqual(rows(), ids(queue));
   const goes = {
     c3c3c3c3: "The question wasn't asked in a Teams chat but in bob, so your answer can't be sent there: answer them there yourself, or only save it to a topic.",
     b2b2b2b2: "Sending your answer posts it in a group chat with Megan Bowen, quoting their question.",
   };
   const chats = { c3c3c3c3: "bob", b2b2b2b2: "a group chat with Megan Bowen" };
-  for (const [i, li] of $("#standin-queue").children.entries()) {
-    const entry = queue[i];
-    const asker = entry.asker.id === entry.asker.name ? entry.asker.name : `${entry.asker.name} (${entry.asker.id})`;
+  for (const entry of queue) {
+    assert.equal(words(rowOf(entry.id)), `${entry.asker.name} Waits for you ${chats[entry.id]} · ${stamp(entry.at_ms)} ${entry.question}`);
+    const li = await waitingCard(entry.id);
+    assert.equal(rowOf(entry.id).getAttribute("aria-current"), "true");
+    // Who asked, by name only: their ID is under Diagnostics.
+    const asker = entry.asker.name || entry.asker.id;
     assert.equal(entry.chat_name, chats[entry.id]);
-    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${chats[entry.id]} Question: ${entry.question} ${goes[entry.id]} Answer… Done`);
+    // Who asked, when and where, and where an answer goes; the question once; the stand-in's
+    // response under it; then the bar with who and where, View reply, Answer… and Done.
+    const shown = words(li);
+    assert.ok(shown.startsWith(`Took a message ${asker} Asked ${stamp(entry.at_ms)} in ${chats[entry.id]} ${goes[entry.id]} `
+      + `Question: ${entry.question} Stand-in (AI) response Replied Its reply went to the asker. Reply: ${entry.reply}`), shown);
+    assert.ok(shown.includes("Status: Waits for you"), shown);
+    assert.ok(shown.endsWith("View reply Answer… Done"), shown);
+    const bar = { c3c3c3c3: "bob, in bob", b2b2b2b2: "Your answer goes to Megan Bowen, in a group chat with Megan Bowen, quoting their question" };
+    assert.equal(said(li.querySelector(".standin-message-bar .standin-message-to")), bar[entry.id]);
     const done = li.querySelector(".standin-done");
     assert.equal(done.getAttribute("type"), "button");
     assert.equal(done.getAttribute("aria-label"), `Done: ${entry.asker.name}'s question, asked ${stamp(entry.at_ms)}`);
     const answer = li.querySelector(".standin-answer");
     assert.equal(answer.getAttribute("type"), "button");
     assert.equal(answer.getAttribute("aria-label"), `Answer ${entry.asker.name}'s question, asked ${stamp(entry.at_ms)}`);
+    // What the stand-in decided is in the same card: the question shows once.
+    assert.equal(loggedIn(entry.id), li);
+    assert.equal($("#standin-reader").querySelectorAll(".standin-question").length, 1);
   }
-  assert.equal(textOf('#standin-queue li[data-id="b2b2b2b2"] .standin-entry-head'), "Megan Bowen (megan@contoso.com)");
+  assert.equal(textOf('#standin-reader .standin-waiting[data-id="b2b2b2b2"] .standin-entry-head'), "Took a message Megan Bowen");
 
-  // The log: newest first, each with its decision, the reply, the sources and why.
-  assert.deepEqual(shown("#standin-log"), ids(log));
-  const item = (id) => $(`#standin-log li[data-id="${id}"]`);
+  // All messages: newest first, each with its decision, the reply, the sources and why.
+  await view("all");
+  assert.deepEqual(rows(), ids(log));
+  assert.equal(textOf("#standin-messages-status"), "5 messages.");
+  const item = loggedIn;
   const entry = (id) => log.find((e) => e.id === id);
   const answered = entry("a1a1a1a1");
+  await openMessage("a1a1a1a1");
+  assert.equal(textOf("#standin-reader-h"), "Message 1 of 5");
   const a1 = words(item("a1a1a1a1"));
-  assert.ok(a1.startsWith(`Answered Adele Vance (adele@contoso.com) Asked ${stamp(answered.at_ms)} in a group chat with Adele Vance · rule ${answered.rule} · topic payments-release`), a1);
-  assert.ok(!words($("#standin-log")).includes("@thread.v2"), "no chat is named by its raw ID");
-  for (const part of [`Question: ${answered.question}`, `Reply: ${answered.reply}`, "Sources:",
-    "Payments release plan · Dates", "Runbook (javascript:alert(1))", `Why: ${answered.reason}`,
-    `Reply posted ${stamp(answered.posting.at * 1000)}`]) {
+  assert.ok(a1.startsWith(`Answered Adele Vance Asked ${stamp(answered.at_ms)} in a group chat with Adele Vance Question:`), a1);
+  assert.ok(!words($("#standin-workspace")).includes("@thread.v2"), "no chat is named by its raw ID");
+  for (const part of [`Question: ${answered.question}`, `Stand-in (AI) response Posted Reply posted ${stamp(answered.posting.at * 1000)}.`,
+    `Reply: ${answered.reply}`, `Why ${answered.reason}`, `Sources (${answered.sources.length})`,
+    "Payments release plan · Dates", "Runbook (javascript:alert(1))", `Rule: ${answered.rule}`, "Topic: payments-release"]) {
     assert.ok(a1.includes(part), `${part} in ${a1}`);
   }
   assert.ok(item("a1a1a1a1").querySelector(".standin-reply"), "the reply reads as the asker saw it");
@@ -833,15 +895,21 @@ async function logCases() {
   assert.deepEqual((links[0].getAttribute("rel") ?? "").split(" ").sort(), ["noopener", "noreferrer"]);
   assert.equal(links[0].getAttribute("referrerpolicy"), "no-referrer");
   assert.equal(links[0].getAttribute("aria-label"), "Payments release plan (opens a new tab)");
+  await openMessage("b2b2b2b2");
   const b2 = words(item("b2b2b2b2"));
-  assert.ok(b2.startsWith("Took a message Megan Bowen (megan@contoso.com)"), b2);
-  assert.ok(b2.endsWith(`Why: ${entry("b2b2b2b2").reasons.join(" ")} Waits for you`), b2);
-  assert.deepEqual(item("b2b2b2b2").querySelectorAll("ol li").map((li) => li.textContent), entry("b2b2b2b2").reasons);
+  assert.ok(b2.startsWith("Took a message Megan Bowen Asked"), b2);
+  assert.ok(b2.includes("Diagnostics Asker's ID: megan@contoso.com"), "the asker's ID is under Diagnostics, not beside their name");
+  const reasons = entry("b2b2b2b2").reasons;
+  assert.ok(b2.includes(`Why (${reasons.length} reasons) ${reasons.join(" ")} Status: Waits for you`), b2);
+  assert.deepEqual(item("b2b2b2b2").querySelectorAll(".standin-reasons li").map((li) => li.textContent), reasons);
+  await openMessage("d4d4d4d4");
   const d4 = words(item("d4d4d4d4"));
   assert.ok(d4.startsWith("Skipped "), d4);
-  assert.ok(d4.includes("No reply: the asker saw nothing from the stand-in."), d4);
-  assert.ok(words(item("e5e5e5e5")).endsWith(`Marked done ${stamp(entry("e5e5e5e5").done_ms)}`));
-  assert.ok($("#standin-log-more").hidden, "five entries fit on one page");
+  assert.ok(d4.includes("Stand-in (AI) response No reply The asker saw nothing from the stand-in."), d4);
+  assert.equal(waitingIn("d4d4d4d4"), null, "a skipped question doesn't wait");
+  await openMessage("e5e5e5e5");
+  assert.ok(words(item("e5e5e5e5")).includes(`Status: Marked done ${stamp(entry("e5e5e5e5").done_ms)}`));
+  assert.ok($("#standin-messages-more").hidden, "five entries fit on one page");
   assert.ok(queueDays > 0);
 
   // The digest: with no time away yet it says so, and that without sign-off notices it shows
@@ -887,83 +955,103 @@ async function logCases() {
     await fire(kind, "change");
   };
   const badge = { answer: "Answered", "take-message": "Took a message", skip: "Skipped" };
+  const waits = new Set(ids(queue));
   for (const value of ["answer", "take-message", "skip"]) {
     await filter(value);
-    assert.deepEqual(shown("#standin-log"), ids(log.filter((e) => e.decision === value)), value);
-    for (const li of $("#standin-log").children) assert.equal(li.querySelector(".badge").textContent, badge[value]);
+    const kept = ids(log.filter((e) => e.decision === value));
+    assert.deepEqual(rows(), kept, value);
+    assert.equal(textOf("#standin-messages-status"), `${kept.length} of 5 messages ${kept.length === 1 ? "matches" : "match"}.`);
+    assert.ok(!$("#standin-messages-reset").hidden);
+    for (const li of $("#standin-messages").children) {
+      assert.equal(li.querySelector(".badge").textContent, waits.has(li.dataset.id) ? "Waits for you" : badge[value]);
+    }
   }
   await filter("");
-  assert.deepEqual(shown("#standin-log"), ids(log));
+  assert.deepEqual(rows(), ids(log));
+  assert.ok($("#standin-messages-reset").hidden);
 
-  // Done: busy while it sends, then the question leaves the queue and the count, the log says
-  // when, and focus goes to the next question's Done.
+  // Done: busy while it sends, then the question leaves Waiting for you and the count, the
+  // log says when, and the next question shows with focus on its Done.
   await filter("take-message");
+  await view("waiting");
   let sent = requests.length;
-  const first = $('#standin-queue li[data-id="c3c3c3c3"] .standin-done');
+  const first = (await waitingCard("c3c3c3c3")).querySelector(".standin-done");
   const marking = fire(first, "click");
   assert.equal(first.textContent, "Marking done…");
   assert.ok(held(first), "Done is held while it sends");
   await marking;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/c3c3c3c3/done" }]);
   assert.deepEqual(ids(await queueNow()), ["b2b2b2b2"]);
-  assert.deepEqual(shown("#standin-queue"), ["b2b2b2b2"]);
+  assert.deepEqual(rows(), ["b2b2b2b2"]);
+  assert.equal(textOf("#standin-view-waiting"), "Waiting for you (1)");
   counted(1, "1 question waits for you");
-  assert.equal(document.activeElement, $('#standin-queue li[data-id="b2b2b2b2"] .standin-done'));
+  assert.equal(document.activeElement, waitingIn("b2b2b2b2").querySelector(".standin-done"));
+  assert.equal(rowOf("b2b2b2b2").getAttribute("aria-current"), "true");
   const marked = (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === "c3c3c3c3");
   assert.ok(marked.done_ms, "the log keeps it, marked done");
-  assert.ok(words(item("c3c3c3c3")).endsWith(`Marked done ${stamp(marked.done_ms)}`), words(item("c3c3c3c3")));
-  assert.deepEqual(shown("#standin-log"), ["b2b2b2b2", "c3c3c3c3", "e5e5e5e5"], "the filter stays");
+  await view("all");
+  assert.deepEqual(rows(), ["b2b2b2b2", "c3c3c3c3", "e5e5e5e5"], "the filter stays");
+  assert.ok(words(await loggedCard("c3c3c3c3")).includes(`Status: Marked done ${stamp(marked.done_ms)}`), words(item("c3c3c3c3")));
+  assert.equal(waitingIn("c3c3c3c3"), null);
   assert.equal(lastToast(), "Marked done: bob's question");
   assert.equal(textOf("#standin-queue-error"), "");
 
   // A question that isn't a taken message (a page out of date) is refused in the server's
   // words; it stays, and so does the count.
+  await filter("");
+  await view("waiting");
   S.standinState.queue = [answered, ...S.standinState.queue];
   S.renderStandinQueue();
   counted(2, "2 questions wait for you");
   const why = await refusal("POST", "/api/standin/queue/a1a1a1a1/done", undefined, "id");
-  const stale = $('#standin-queue li[data-id="a1a1a1a1"] .standin-done');
+  const stale = (await waitingCard("a1a1a1a1")).querySelector(".standin-done");
   await fire(stale, "click");
   assert.equal(textOf("#standin-queue-error"), why);
   assert.equal($("#standin-queue-error").getAttribute("role"), "alert");
-  assert.deepEqual(shown("#standin-queue"), ["a1a1a1a1", "b2b2b2b2"]);
+  assert.deepEqual(rows(), ["a1a1a1a1", "b2b2b2b2"]);
   assert.equal(document.activeElement, stale);
   assert.ok(free(stale) && stale.textContent === "Done");
   // Reading the queue again puts it right.
   await S.loadStandin();
-  assert.deepEqual(shown("#standin-queue"), ["b2b2b2b2"]);
+  assert.deepEqual(rows(), ["b2b2b2b2"]);
   counted(1, "1 question waits for you");
   assert.equal(textOf("#standin-queue-error"), "");
 
-  // The last one: the queue says nothing waits, the count goes, focus stays in the queue.
+  // The last one: Waiting for you says nothing waits, the count goes, focus stays in the list.
   sent = requests.length;
-  await fire($('#standin-queue li[data-id="b2b2b2b2"] .standin-done'), "click");
+  await fire((await waitingCard("b2b2b2b2")).querySelector(".standin-done"), "click");
   assert.equal(requests.length - sent, 1);
   assert.deepEqual(await queueNow(), []);
-  assert.equal(textOf("#standin-queue"), "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, a reply fails to post, or it would have answered where it practices, the question shows here until you deal with it.");
+  assert.equal(textOf("#standin-messages"), "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, a reply fails to post, or it would have answered where it practices, the question shows here until you deal with it.");
+  assert.equal(textOf("#standin-view-waiting"), "Waiting for you (0)");
   assert.equal(count.childNodes.length, 0, "no count when nothing waits");
   assert.equal(count.getAttribute("title"), null);
-  assert.equal(document.activeElement, $("#standin-queue"));
-  assert.ok(words(item("b2b2b2b2")).includes("Marked done"));
+  assert.equal(document.activeElement, $("#standin-messages"));
+  assert.ok(words(item("b2b2b2b2")).includes("Marked done"), "the message picked stays, as the log has it");
 
-  // A kind the log has none of says so; a long log shows 20 at a time.
+  // A kind the log has none of says so; a long log shows 20 at a time, and Show 5 more gives
+  // focus to the first row it adds.
   const many = Array.from({ length: 25 }, (_, i) => ({ ...answered, id: `f${String(i).padStart(7, "0")}` }));
   S.standinState.log = { ...S.standinState.log, log: many };
+  await view("all");
   await filter("skip");
-  assert.equal(textOf("#standin-log"), "The stand-in skipped none of the questions in the log.");
+  assert.equal(textOf("#standin-messages"), "The stand-in skipped none of the questions in the log.");
+  assert.equal(textOf("#standin-messages-status"), "None of 25 messages matches.");
   await filter("");
-  assert.equal($("#standin-log").children.length, 20);
-  const more = $("#standin-log-more");
+  assert.equal(rows().length, 20);
+  assert.equal(textOf("#standin-messages-status"), "25 messages; showing the newest 20.");
+  const more = $("#standin-messages-more");
   assert.ok(!more.hidden);
   assert.equal(more.textContent, "Show 5 more");
   more.focus();
   await fire(more, "click");
-  assert.equal($("#standin-log").children.length, 25);
+  assert.equal(rows().length, 25);
   assert.ok(more.hidden);
-  assert.equal(document.activeElement, $("#standin-log"), "focus stays in the log, not on a hidden button");
+  assert.equal(document.activeElement, rowOf("f0000020"), "focus goes to the first row added, not a hidden button");
   S.standinState.log = { ...S.standinState.log, log: [] };
   S.renderStandinLog();
-  assert.equal(textOf("#standin-log"), "No questions yet: what the stand-in decides for each question from Teams and peers shows here.");
+  assert.equal(textOf("#standin-messages"), "No questions yet: what the stand-in decides for each question from Teams and peers shows here.");
+  assert.equal(textOf("#standin-reader-h"), "No message picked", "a message gone from the log is no longer picked");
 }
 
 // ---------- the digest's places and knowledge gaps (#1848) ----------
@@ -1074,17 +1162,18 @@ async function digestCases() {
   assert.ok(!answering.open);
   const queue = (await raw("GET", "/api/standin/queue")).body.queue.map((entry) => entry.id);
   assert.ok(!queue.includes("f1f1f1f1") && !queue.includes("f2f2f2f2"), JSON.stringify(queue));
-  assert.deepEqual($("#standin-queue").children.map((li) => li.dataset.id), queue);
   for (const li of questions()) assert.ok(words(li).endsWith("(no longer waits)"), words(li));
   assert.ok(answerButton().disabled, "nothing of the gap waits");
   assert.ok(hint().endsWith("None of these questions waits for you now."), hint());
   assert.equal(document.activeElement, sourceButton());
   assert.equal(lastToast(), "Saved your answer to the topic payments-release as an FAQ entry and marked 2 questions done");
+  await view("waiting");
+  assert.deepEqual(rows(), queue);
   const logged = (await raw("GET", "/api/standin/log")).body.log.filter((e) => e.id.startsWith("f"));
   for (const id of ["f1f1f1f1", "f2f2f2f2"]) {
     const entry = logged.find((e) => e.id === id);
     assert.equal(entry.answers[0].text, text, id);
-    assert.ok($(`#standin-log li[data-id="${id}"]`), `${id} shows in the log`);
+    assert.ok(await loggedCard(id), `${id} shows in Messages`);
   }
   audit(card);
 }
@@ -1093,77 +1182,93 @@ async function digestCases() {
 // tests/ui.rs seeds alice's log as for the log cases, gives the stand-in the topic
 // payments-release and signs alice in to the fake Work IQ CLI, which keeps what it posts.
 async function answerCases() {
-  const answering = $("#standin-answer-dialog");
-  const send = $("#standin-answer-send");
-  const save = $("#standin-answer-save");
-  const queued = () => $("#standin-queue").children.map((li) => li.dataset.id);
-  const answerOf = (id) => $(`#standin-queue li[data-id="${id}"] .standin-answer`);
+  const queued = rows;
+  const answerOf = (id) => waitingIn(id)?.querySelector(".standin-answer");
+  /// The selector of the part `name` of the reply to `id`, and the part.
+  const at = (id, name) => `#standin-compose-${id}-${name}`;
+  const part = (id, name) => $(at(id, name));
+  const replyTo = (id) => $(`#standin-compose-${id}`);
+  // Shows the question `id` in the reading pane and presses its Answer….
+  const openAnswer = async (id) => {
+    await openMessage(id);
+    await fire(answerOf(id), "click");
+  };
   const path = (id) => `/api/standin/queue/${id}/answer`;
-  const toggle = async (box, on) => {
-    tick(`#${box.id}`, on);
-    await fire(box, "change");
+  const toggle = async (sel, on) => {
+    tick(sel, on);
+    await fire($(sel), "change");
   };
   await S.loadStandin();
   assert.deepEqual(queued(), ["c3c3c3c3", "b2b2b2b2"]);
 
-  // Bob asked as a peer, not in a Teams chat: his question can only be saved, and the hint
-  // says why. Escape closes the dialog, and focus goes back to the button that opened it.
-  await fire(answerOf("c3c3c3c3"), "click");
-  assert.ok(answering.open);
-  assert.equal(document.activeElement, $("#standin-answer-text"));
-  assert.equal(textOf("#standin-answer-h"), "Answer bob");
-  assert.equal(textOf("#standin-answer-question"), "Who owns the billing service?");
-  assert.ok(send.disabled && !send.checked, "a peer's question can't be sent");
-  assert.ok(textOf("#standin-answer-send-hint").startsWith("The question wasn't asked in a Teams chat but in bob"));
-  assert.ok($("#standin-answer-topic-field").hidden, "the topic shows once Save to topic is ticked");
+  // Answer… opens the reply in the reading pane, right under the stand-in's response, with
+  // focus in it, and sends nothing. Bob asked as a peer, not in a Teams chat: his question can
+  // only be saved, the hint says why, and the line by the buttons says it goes nowhere yet.
+  // Escape hides the reply, Resume taking focus; unchanged, Discard drops it without asking,
+  // and focus goes back to Answer….
+  const C3 = "c3c3c3c3";
+  let sent = requests.length;
+  await openAnswer(C3);
+  assert.equal(requests.length, sent, "opening a reply sends nothing");
+  const bob = replyTo(C3);
+  const children = waitingIn(C3).children;
+  assert.equal(children.indexOf(bob), children.findIndex((n) => n.matches(".standin-response")) + 1, "the reply is under the response");
+  assert.equal(answerOf(C3).getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, part(C3, "text"));
+  assert.equal(textOf(at(C3, "h")), "Your answer to bob");
+  assert.ok(part(C3, "send").disabled && !part(C3, "send").checked, "a peer's question can't be sent");
+  assert.ok(textOf(at(C3, "send-hint")).startsWith("The question wasn't asked in a Teams chat but in bob"));
+  assert.ok(part(C3, "topic-field").hidden, "the topic shows once Save to topic is ticked");
+  assert.equal(textOf(at(C3, "to")), "Goes nowhere yet: tick Send to asker, Save to topic, or both.");
   await fire(document.activeElement, "keydown", { key: "Escape" });
-  assert.ok(!answering.open);
-  assert.equal(document.activeElement, answerOf("c3c3c3c3"));
+  assert.equal(replyTo(C3), null, "Escape hides the reply");
+  const hidden = $(`#standin-compose-${C3}-held`);
+  assert.equal(words(hidden.querySelector("p")), "Your answer, not sent (empty).");
+  assert.equal(document.activeElement, hidden.querySelector(".standin-compose-resume"));
+  assert.equal(answerOf(C3).getAttribute("aria-expanded"), "false");
+  await fire(hidden.querySelector(".standin-compose-drop"), "click");
+  assert.ok(!$("#confirm-dialog").open, "an unchanged reply goes without asking");
+  assert.equal($(`#standin-compose-${C3}-held`), null);
+  assert.equal(document.activeElement, answerOf(C3));
 
   // Billing made a subject the stand-in never answers: Bob's question gets no draft. The
-  // dialog says why in the server's words, in place of Draft and Redraft, and asks nothing.
+  // reply says why in the server's words, in place of Draft and Redraft, and asks nothing.
   await raw("POST", "/api/standin/never", { subject: "billing" });
   const never = await refusal("POST", "/api/standin/queue/c3c3c3c3/draft", {}, "never");
   await S.loadStandin();
-  assert.equal(S.standinState.queue.find((e) => e.id === "c3c3c3c3").no_draft, never);
-  let sent = requests.length;
-  await fire(answerOf("c3c3c3c3"), "click");
-  assert.ok($("#standin-answer-drafting").hidden, "no Draft to press");
-  assert.ok(!$("#standin-answer-never").hidden);
-  assert.equal(textOf("#standin-answer-never"), `No draft: ${never.charAt(0).toUpperCase()}${never.slice(1)}.`);
+  assert.equal(S.standinState.queue.find((e) => e.id === C3).no_draft, never);
+  sent = requests.length;
+  await openAnswer(C3);
+  assert.ok(part(C3, "drafting").hidden, "no Draft to press");
+  assert.ok(!part(C3, "never").hidden);
+  assert.equal(textOf(at(C3, "never")), `No draft: ${never.charAt(0).toUpperCase()}${never.slice(1)}.`);
   assert.equal(requests.length, sent, "nothing is asked");
-  await fire($("#standin-answer-cancel"), "click");
-  assert.ok(!answering.open);
+  await fire(part(C3, "cancel"), "click");
+  assert.equal(replyTo(C3), null, "unchanged, Cancel drops it without asking");
   await raw("DELETE", "/api/standin/never/billing");
   await S.loadStandin();
-  assert.equal(S.standinState.queue.find((e) => e.id === "c3c3c3c3").no_draft, null);
+  assert.equal(S.standinState.queue.find((e) => e.id === C3).no_draft, null);
   // Megan asked in a Teams chat: Send to asker is ticked, and the button says what it does.
-  // Her chat is named, never by its raw ID.
-  await fire(answerOf("b2b2b2b2"), "click");
-  const asked = (await raw("GET", "/api/standin/queue")).body.queue.find((e) => e.id === "b2b2b2b2");
+  // Her chat is named, never by its raw ID, and the line by the buttons says where it goes.
+  const B2 = "b2b2b2b2";
+  await openAnswer(B2);
+  const megan = replyTo(B2);
+  const asked = (await raw("GET", "/api/standin/queue")).body.queue.find((e) => e.id === B2);
   assert.equal(asked.chat_name, "a group chat with Megan Bowen");
   assert.equal(asked.no_draft, null);
-  assert.equal(textOf("#standin-answer-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(asked.at_ms)} in a group chat with Megan Bowen:`);
-  assert.equal(textOf("#standin-answer-question"), "Can you review my design doc by Friday?");
-  assert.ok(send.checked && !send.disabled);
+  assert.equal(textOf(at(B2, "h")), "Your answer to Megan Bowen");
+  assert.ok(part(B2, "send").checked && !part(B2, "send").disabled);
   const unassisted = "Posts your answer as you in a group chat with Megan Bowen, quoting their question, without the stand-in's AI label.";
-  assert.equal(textOf("#standin-answer-send-hint"), unassisted);
-  assert.ok(!words(answering).includes("19:design"), words(answering));
-  assert.ok(!save.checked && !save.disabled);
-  assert.equal(textOf("#standin-answer-submit"), "Send to asker");
-
-  // A long question doesn't push the answer and the buttons out of the dialog: its quote's
-  // height is capped and it scrolls on its own, reached with Tab and named by who asked, and
-  // the error and buttons sit in the dialog's footer, which stays at its bottom.
-  const quote = $("#standin-answer-question");
-  assert.equal(quote.getAttribute("tabindex"), "0");
-  assert.equal(quote.getAttribute("aria-labelledby"), "standin-answer-asked");
-  const css = fs.readFileSync(require("node:path").join(ui, "app.css"), "utf8");
-  assert.match(css, /^#standin-answer-question \{[^}]*max-height: min\(10rem, 25vh\);[^}]*overflow: auto;/m, "the quote is capped and scrolls");
-  assert.match(css, /^dialog form > \.dialog-footer \{\s*position: sticky; bottom: 0;/m, "the footer stays in view");
-  const footer = $("#standin-answer-submit").parentNode.parentNode;
-  assert.ok(footer.matches(".dialog-footer") && footer.parentNode === $("#standin-answer-form"));
-  assert.equal($("#standin-answer-error").parentNode, footer);
+  assert.equal(textOf(at(B2, "send-hint")), unassisted);
+  assert.ok(!words(megan).includes("19:design"), words(megan));
+  assert.ok(!part(B2, "save").checked && !part(B2, "save").disabled);
+  assert.equal(textOf(at(B2, "submit")), "Send to asker");
+  assert.equal(textOf(at(B2, "to")), "Goes to Megan Bowen in a group chat with Megan Bowen, quoting their question.");
+  assert.ok(part(B2, "submit").getAttribute("aria-describedby").split(" ").includes(`standin-compose-${B2}-to`));
+  // The error and the buttons sit in the reply's footer, with where it goes.
+  const footer = part(B2, "submit").closest(".standin-compose-footer");
+  assert.ok(footer && footer.parentNode === megan);
+  assert.ok(footer.contains(part(B2, "error")) && footer.contains(part(B2, "to")));
 
   // Draft fills Your answer with the stand-in's model's draft, busy while it drafts, and
   // shows the sources it used, here Alice's earlier answer, as the server names them. The
@@ -1173,161 +1278,179 @@ async function answerCases() {
   const expected = (await raw("POST", draftPath, {})).body;
   assert.equal(expected.text, "Yes, I'll review it by Friday.");
   assert.ok(expected.sources.some((s) => s.from === "faq"), JSON.stringify(expected.sources));
-  assert.ok($("#standin-answer-undo").hidden, "nothing to undo yet");
-  assert.ok($("#standin-answer-sources").hidden);
+  assert.ok(part(B2, "undo").hidden, "nothing to undo yet");
+  assert.ok(part(B2, "sources").hidden);
   sent = requests.length;
-  const drafting = fire($("#standin-answer-draft"), "click");
-  assert.equal(textOf("#standin-answer-draft"), "Drafting…");
-  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(held($(id)), `${id} waits`);
-  assert.ok($("#standin-answer-text").readOnly, "Your answer waits for the draft");
+  const drafting = fire(part(B2, "draft"), "click");
+  assert.equal(textOf(at(B2, "draft")), "Drafting…");
+  for (const name of ["draft", "redraft", "submit"]) assert.ok(held(part(B2, name)), `${name} waits`);
+  assert.ok(part(B2, "text").readOnly, "Your answer waits for the draft");
   await drafting;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: draftPath }]);
   assert.deepEqual(bodies.at(-1), {});
-  assert.equal(textOf("#standin-answer-draft"), "Draft");
-  assert.ok(free($("#standin-answer-submit")) && !$("#standin-answer-text").readOnly);
-  assert.equal($("#standin-answer-text").value, expected.text);
-  assert.equal(document.activeElement, $("#standin-answer-text"));
-  assert.ok(!$("#standin-answer-sources").hidden);
-  const shownSources = $("#standin-answer-sources").querySelectorAll("li").map((li) => words(li));
+  assert.equal(textOf(at(B2, "draft")), "Draft");
+  assert.ok(free(part(B2, "submit")) && !part(B2, "text").readOnly);
+  assert.equal(part(B2, "text").value, expected.text);
+  assert.equal(document.activeElement, part(B2, "text"));
+  assert.ok(!part(B2, "sources").hidden);
+  const shownSources = part(B2, "sources").querySelectorAll("li").map((li) => words(li));
   assert.deepEqual(shownSources, [...expected.sources.map((s) => s.shown), ...(expected.left_out ?? [])].map(clean));
-  assert.equal(textOf("#standin-answer-send-hint"), "Posts your answer as you in a group chat with Megan Bowen, quoting their question, with the stand-in's AI label and a line saying you reviewed it: the stand-in's model drafted it.");
-  assert.ok(!$("#standin-answer-undo").hidden);
+  assert.equal(textOf(at(B2, "send-hint")), "Posts your answer as you in a group chat with Megan Bowen, quoting their question, with the stand-in's AI label and a line saying you reviewed it: the stand-in's model drafted it.");
+  assert.ok(!part(B2, "undo").hidden);
 
   // Redraft sends the note and the text as it is now, edits and all, and keeps the draft's
   // sources; Undo brings back the text from before it.
   const edited = `${expected.text} Thanks!`;
-  await type("#standin-answer-text", edited);
-  await type("#standin-answer-note", "shorter");
+  await type(at(B2, "text"), edited);
+  await type(at(B2, "note"), "shorter");
   sent = requests.length;
-  const redrafting = fire($("#standin-answer-redraft"), "click");
-  assert.equal(textOf("#standin-answer-redraft"), "Redrafting…");
+  const redrafting = fire(part(B2, "redraft"), "click");
+  assert.equal(textOf(at(B2, "redraft")), "Redrafting…");
   await redrafting;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: draftPath }]);
   assert.deepEqual(bodies.at(-1), { note: "shorter", text: edited });
-  assert.equal($("#standin-answer-text").value, "Yes, by Friday.");
-  assert.deepEqual($("#standin-answer-sources").querySelectorAll("li").map((li) => words(li)), shownSources);
-  await fire($("#standin-answer-undo"), "click");
-  assert.equal($("#standin-answer-text").value, edited);
-  assert.ok($("#standin-answer-undo").hidden, "one step back");
-  assert.equal(document.activeElement, $("#standin-answer-text"));
+  assert.equal(part(B2, "text").value, "Yes, by Friday.");
+  assert.deepEqual(part(B2, "sources").querySelectorAll("li").map((li) => words(li)), shownSources);
+  await fire(part(B2, "undo"), "click");
+  assert.equal(part(B2, "text").value, edited);
+  assert.ok(part(B2, "undo").hidden, "one step back");
+  assert.equal(document.activeElement, part(B2, "text"));
 
   // A draft that fails keeps what was typed and says why, in the server's words.
   const broke = await raw("POST", draftPath, { note: "break the draft" });
   assert.equal(broke.status, 502, JSON.stringify(broke.body));
-  await type("#standin-answer-note", "break the draft");
-  await fire($("#standin-answer-draft"), "click");
-  assert.equal(textOf("#standin-answer-draft-error"), broke.body.error);
-  assert.equal($("#standin-answer-text").value, edited, "what was typed stays");
+  await type(at(B2, "note"), "break the draft");
+  await fire(part(B2, "draft"), "click");
+  assert.equal(textOf(at(B2, "draft-error")), broke.body.error);
+  assert.equal(part(B2, "text").value, edited, "what was typed stays");
   // Redraft says how the text should change: without a note it is refused by that field.
   const noNote = await refusal("POST", draftPath, { text: edited }, "note");
-  await type("#standin-answer-note", "");
-  await fire($("#standin-answer-redraft"), "click");
-  shownAt("standin-answer-note", noNote, answering);
-  assert.equal(textOf("#standin-answer-draft-error"), "");
+  await type(at(B2, "note"), "");
+  await fire(part(B2, "redraft"), "click");
+  shownAt(`standin-compose-${B2}-note`, noNote, megan);
+  assert.equal(textOf(at(B2, "draft-error")), "");
 
-  // A draft still working when the dialog closes leaves the next question's dialog alone: its
-  // buttons and Your answer are free at once, and the draft's failure doesn't show there.
-  await type("#standin-answer-note", "break the draft");
-  const stale = fire($("#standin-answer-draft"), "click");
-  assert.ok($("#standin-answer-text").readOnly);
-  await confirming($("#standin-answer-cancel"), true, "Discard your answer?");
+  // A draft still working when its reply is discarded leaves the other replies alone: the next
+  // question's reply is free at once, and the draft's failure shows nowhere. Changed, the
+  // reply asks before it goes.
+  await type(at(B2, "note"), "break the draft");
+  const stale = fire(part(B2, "draft"), "click");
+  assert.ok(part(B2, "text").readOnly);
+  await confirming(part(B2, "cancel"), true, "Discard your answer?");
   await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(!$("#standin-answer-dialog").open, "Discard closes it");
-  await fire(answerOf("c3c3c3c3"), "click");
-  assert.equal(textOf("#standin-answer-draft"), "Draft");
-  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(free($(id)), `${id} is free`);
-  assert.ok(!$("#standin-answer-text").readOnly);
-  await type("#standin-answer-text", "Mine.");
+  assert.equal(replyTo(B2), null, "Discard drops it");
+  await openAnswer(C3);
+  assert.equal(textOf(at(C3, "draft")), "Draft");
+  for (const name of ["draft", "redraft", "submit"]) assert.ok(free(part(C3, name)), `${name} is free`);
+  assert.ok(!part(C3, "text").readOnly);
+  await type(at(C3, "text"), "Mine.");
   await stale;
-  assert.equal(textOf("#standin-answer-draft-error"), "");
-  assert.equal($("#standin-answer-text").value, "Mine.");
-  assert.ok(!$("#standin-answer-text").readOnly && free($("#standin-answer-draft")));
-  await fire($("#standin-answer-cancel"), "click");
-  await fire(answerOf("b2b2b2b2"), "click");
+  assert.equal(textOf(at(C3, "draft-error")), "");
+  assert.equal(part(C3, "text").value, "Mine.");
+  assert.ok(!part(C3, "text").readOnly && free(part(C3, "draft")));
+  await openMessage(B2);
+  assert.equal(replyTo(B2), null, "the discarded reply stays gone");
+  assert.equal($(`#standin-compose-${B2}-held`), null);
+  await openMessage(C3);
+  await confirming(part(C3, "cancel"), true, "Discard your answer?");
+  assert.equal(document.activeElement, answerOf(C3));
 
-  // Emptied, Your answer is the owner's own again: no AI label.
-  await type("#standin-answer-text", "");
-  assert.equal(textOf("#standin-answer-send-hint"), unassisted);
-  assert.ok($("#standin-answer-sources").hidden);
+  // Megan's reply starts afresh. Drafted, then emptied, Your answer is the owner's own again:
+  // no AI label.
+  await openAnswer(B2);
+  assert.equal(part(B2, "text").value, "");
+  assert.ok(part(B2, "undo").hidden);
+  await fire(part(B2, "draft"), "click");
+  assert.equal(part(B2, "text").value, expected.text);
+  await type(at(B2, "text"), "");
+  assert.equal(textOf(at(B2, "send-hint")), unassisted);
+  assert.ok(part(B2, "sources").hidden);
 
   // Each refusal shows next to the field the server names, in its words, keeping what was
   // typed, and nothing is sent.
-  const empty = await refusal("POST", path("b2b2b2b2"), { text: "", send: true, topic: null }, "text");
-  await submit("#standin-answer-form");
-  shownAt("standin-answer-text", empty, answering);
+  const empty = await refusal("POST", path(B2), { text: "", send: true, topic: null }, "text");
+  await submit(`#standin-compose-${B2}`);
+  shownAt(`standin-compose-${B2}-text`, empty, replyTo(B2));
   const answer = "Yes: I'll review it on Thursday.";
-  await type("#standin-answer-text", answer);
-  await toggle(send, false);
-  assert.equal(textOf("#standin-answer-submit"), "Send to asker");
-  const neither = await refusal("POST", path("b2b2b2b2"), { text: answer, send: false, topic: null }, "send");
-  await submit("#standin-answer-form");
-  shownAt("standin-answer-send", neither, answering);
-  assert.equal($("#standin-answer-text").value, answer, "what was typed stays");
-  await toggle(send, true);
-  await toggle(save, true);
-  assert.ok(!$("#standin-answer-topic-field").hidden);
-  assert.equal(document.querySelector('label[for="standin-answer-topic"]').textContent, "Topic");
-  assert.deepEqual($("#standin-answer-topic").querySelectorAll("option").map((o) => o.value), ["payments-release"]);
-  assert.equal(textOf("#standin-answer-submit"), "Send and save");
-  // A topic the stand-in no longer has (a page out of date).
-  $("#standin-answer-topic").append(S.el("option", { value: "billing", text: "billing" }));
-  $("#standin-answer-topic").value = "billing";
-  const gone = await refusal("POST", path("b2b2b2b2"), { text: answer, send: true, topic: "billing" }, "topic");
-  await submit("#standin-answer-form");
-  shownAt("standin-answer-topic", gone, answering);
-  assert.ok(answering.open);
-  assert.deepEqual(queued(), ["c3c3c3c3", "b2b2b2b2"]);
+  await type(at(B2, "text"), answer);
+  await toggle(at(B2, "send"), false);
+  assert.equal(textOf(at(B2, "submit")), "Send to asker");
+  assert.equal(textOf(at(B2, "to")), "Goes nowhere yet: tick Send to asker, Save to topic, or both.");
+  const neither = await refusal("POST", path(B2), { text: answer, send: false, topic: null }, "send");
+  await submit(`#standin-compose-${B2}`);
+  shownAt(`standin-compose-${B2}-send`, neither, replyTo(B2));
+  assert.equal(part(B2, "text").value, answer, "what was typed stays");
+  await toggle(at(B2, "send"), true);
+  await toggle(at(B2, "save"), true);
+  assert.ok(!part(B2, "topic-field").hidden);
+  assert.equal(document.querySelector(`label[for="standin-compose-${B2}-topic"]`).textContent, "Topic");
+  assert.deepEqual(part(B2, "topic").querySelectorAll("option").map((o) => o.value), ["payments-release"]);
+  assert.equal(textOf(at(B2, "submit")), "Send and save");
+  assert.equal(textOf(at(B2, "to")),
+    "Goes to Megan Bowen in a group chat with Megan Bowen, quoting their question, and to the topic payments-release as an FAQ entry.");
+  // A topic the stand-in no longer has (a page out of date, its topics too: a redraw keeps the
+  // reply's topics as the page knows them).
+  const info = S.standinState.info;
+  S.standinState.info = { ...info, topics: [...info.topics, { name: "billing" }] };
+  part(B2, "topic").append(S.el("option", { value: "billing", text: "billing" }));
+  part(B2, "topic").value = "billing";
+  const gone = await refusal("POST", path(B2), { text: answer, send: true, topic: "billing" }, "topic");
+  await submit(`#standin-compose-${B2}`);
+  shownAt(`standin-compose-${B2}-topic`, gone, replyTo(B2));
+  assert.deepEqual(queued(), [C3, B2]);
+  S.standinState.info = info;
 
-  // Send and save: busy while it sends, then the dialog closes, the question leaves the queue,
-  // the log shows the answer, and focus goes to the next question's Answer….
-  $("#standin-answer-topic").value = "payments-release";
+  // Send and save: busy while it sends, then the reply goes, the question leaves Waiting for
+  // you, the log shows the answer, and the next question shows with focus on its Answer….
+  part(B2, "topic").value = "payments-release";
   sent = requests.length;
-  await submit("#standin-answer-form", "#standin-answer-submit", "Sending…");
-  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: path("b2b2b2b2") }]);
+  await submit(`#standin-compose-${B2}`, at(B2, "submit"), "Sending…");
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: path(B2) }]);
   assert.deepEqual(bodies.at(-1), { text: answer, send: true, topic: "payments-release", drafted: false });
-  assert.ok(!answering.open);
-  assert.deepEqual(queued(), ["c3c3c3c3"]);
-  assert.equal(document.activeElement, answerOf("c3c3c3c3"));
+  assert.equal((keys.at(-1) ?? "").length, 32, "a send carries an Idempotency-Key");
+  assert.equal(replyTo(B2), null);
+  assert.deepEqual(queued(), [C3]);
+  assert.equal(document.activeElement, answerOf(C3));
   assert.equal(lastToast(), "Sent your answer to Megan Bowen and saved it to the topic payments-release");
-  const logged = (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === "b2b2b2b2");
+  const logged = (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === B2);
   const [written] = logged.answers;
   assert.equal(written.text, answer);
-  const megan = words($('#standin-log li[data-id="b2b2b2b2"]'));
+  const meganLogged = words(await loggedCard(B2));
   const notes = `Your answer: ${answer} Written ${stamp(written.at_ms)}, sent to the asker `
     + `${stamp(written.sent.at * 1000)}, saved to the topic payments-release as an FAQ entry.`;
-  assert.ok(megan.includes(notes), megan);
-  assert.ok(megan.endsWith(`Marked done ${stamp(logged.done_ms)}`), megan);
-  assert.ok($('#standin-log li[data-id="b2b2b2b2"] .standin-answers .standin-reply'));
+  assert.ok(meganLogged.includes(notes), meganLogged);
+  assert.ok(meganLogged.includes(`Status: Marked done ${stamp(logged.done_ms)} Your answer:`), meganLogged);
+  assert.ok(loggedIn(B2).querySelector(".standin-answers .standin-reply"));
 
-  // Save to topic alone: the dialog starts afresh, and the button says it saves. A drafted
+  // Save to topic alone: the reply starts afresh, and the button says it saves. A drafted
   // answer is saved with the AI label: the hint says so, and the answer says it was drafted.
-  await fire(answerOf("c3c3c3c3"), "click");
-  assert.equal($("#standin-answer-text").value, "");
-  assert.equal(textOf("#standin-answer-text-error"), "");
-  assert.equal(textOf("#standin-answer-send-error"), "");
-  assert.equal(textOf("#standin-answer-note-error"), "");
-  assert.equal($("#standin-answer-note").value, "");
-  assert.ok($("#standin-answer-undo").hidden && $("#standin-answer-sources").hidden);
-  assert.ok(!$("#standin-answer-drafting").hidden && $("#standin-answer-never").hidden);
-  await type("#standin-answer-text", "The billing team owns it.");
-  await fire($("#standin-answer-draft"), "click");
-  assert.equal($("#standin-answer-text").value, "Yes, I'll review it by Friday.");
-  await toggle(save, true);
-  assert.equal(textOf("#standin-answer-save-hint"), "Adds the question and your answer to the topic's knowledge as an FAQ entry, with the AI label and a line saying you reviewed it, so the stand-in answers from it next time.");
-  assert.equal(textOf("#standin-answer-submit"), "Save to topic");
+  await view("waiting");
+  await openAnswer(C3);
+  assert.equal(part(C3, "text").value, "");
+  for (const name of ["text", "send", "note"]) assert.equal(textOf(at(C3, `${name}-error`)), "");
+  assert.equal(part(C3, "note").value, "");
+  assert.ok(part(C3, "undo").hidden && part(C3, "sources").hidden);
+  assert.ok(!part(C3, "drafting").hidden && part(C3, "never").hidden);
+  await type(at(C3, "text"), "The billing team owns it.");
+  await fire(part(C3, "draft"), "click");
+  assert.equal(part(C3, "text").value, "Yes, I'll review it by Friday.");
+  await toggle(at(C3, "save"), true);
+  assert.equal(textOf(at(C3, "save-hint")), "Adds the question and your answer to the topic's knowledge as an FAQ entry, with the AI label and a line saying you reviewed it, so the stand-in answers from it next time.");
+  assert.equal(textOf(at(C3, "submit")), "Save to topic");
+  assert.equal(textOf(at(C3, "to")), "Goes to the topic payments-release only, as an FAQ entry: nothing is sent to bob.");
   sent = requests.length;
-  await submit("#standin-answer-form", "#standin-answer-submit", "Saving…");
+  await submit(`#standin-compose-${C3}`, at(C3, "submit"), "Saving…");
   assert.equal(requests.length - sent, 1);
   assert.deepEqual(bodies.at(-1), { text: "Yes, I'll review it by Friday.", send: false, topic: "payments-release", drafted: true });
-  assert.ok(!answering.open);
+  assert.equal(replyTo(C3), null);
   assert.equal(lastToast(), "Saved your answer to the topic payments-release");
   assert.deepEqual((await raw("GET", "/api/standin/queue")).body.queue, []);
-  assert.equal($("#standin-queue").children.length, 1);
-  assert.ok($("#standin-queue li.empty"), "the queue says nothing waits");
-  assert.equal(document.activeElement, $("#standin-queue"));
-  const bob = words($('#standin-log li[data-id="c3c3c3c3"]'));
-  assert.ok(bob.includes("saved to the topic payments-release as an FAQ entry."), bob);
-  assert.ok(!bob.includes("sent to the asker"), bob);
+  assert.deepEqual(rows(), []);
+  assert.ok($("#standin-messages li.empty"), "Waiting for you says nothing waits");
+  assert.equal(document.activeElement, $("#standin-messages"));
+  const bobLogged = words(await loggedCard(C3));
+  assert.ok(bobLogged.includes("saved to the topic payments-release as an FAQ entry."), bobLogged);
+  assert.ok(!bobLogged.includes("sent to the asker"), bobLogged);
 }
 
 // ---------- Where it listens ----------
@@ -2030,8 +2153,9 @@ async function confidenceCases() {
 
   // The log: a scored answer, folded under its score, unfolds to how each signal counted, in
   // the server's words, and the thresholds that applied, each with whose it is.
-  const item = (id) => $(`#standin-log li[data-id="${id}"]`);
+  const item = loggedIn;
   const scoreOf = (li) => li.querySelector("details.standin-confidence");
+  await openMessage("a1a1a1a1");
   const details = scoreOf(item("a1a1a1a1"));
   assert.ok(details && !details.open, "the score shows folded");
   assert.equal(a1.confidence.level, "medium");
@@ -2051,9 +2175,11 @@ async function confidenceCases() {
   S.renderStandinLog();
   assert.ok(scoreOf(item("a1a1a1a1")).open, "an unfolded score stays unfolded");
   // A held draft: the stand-in's answer, and its score.
+  await openMessage("f6f6f6f6");
   const drafted = words(item("f6f6f6f6"));
   assert.ok(drafted.includes(`The stand-in's draft answer, from the topic payments-release: ${f6.draft.answer} Payments release plan · Dates`), drafted);
   assert.equal(scoreOf(item("f6f6f6f6")).querySelector("summary").textContent, summary(f6.confidence));
+  await openMessage("b2b2b2b2");
   assert.ok(!words(item("b2b2b2b2")).includes("Confidence"), "a taken message has no score");
 
   // The digest: each answer's score and your mark; that a draft waits for you.
@@ -2149,21 +2275,24 @@ async function marksCases() {
   S.standinState.digest = { ...day, period: "away" };
   S.renderStandinDigest();
   const inDigest = (id) => $(`#standin-digest li[data-id="${id}"]`);
-  const inLog = (id) => $(`#standin-log li[data-id="${id}"]`);
+  const inLog = loggedIn;
   const pressed = (li) => ["right", "wrong"].filter((v) => li.querySelector(`.standin-mark-${v}`).getAttribute("aria-pressed") === "true");
   const both = () => [inDigest("a1a1a1a1"), inLog("a1a1a1a1")];
 
+  // Only answers: not a taken message, nor an answer held as a draft.
+  for (const id of ["b2b2b2b2", "f6f6f6f6"]) {
+    await openMessage(id);
+    assert.ok(!inLog(id).querySelector(".standin-mark"), id);
+    assert.ok(!inDigest(id).querySelector(".standin-mark"), id);
+  }
+
   // The digest's answer and the log's show your mark, Right pressed, and what marks do.
+  await openMessage("a1a1a1a1");
   for (const li of both()) {
     assert.deepEqual(pressed(li), ["right"]);
     const shown = "You marked it right. Your marks count in the confidence of the topic's next answers; press a mark again to take it off. Right Wrong";
     assert.ok(words(li).includes(shown), words(li));
     assert.equal(li.querySelector(".standin-entry-actions").getAttribute("aria-label"), "Mark Adele Vance's answer");
-  }
-  // Only answers: not a taken message, nor an answer held as a draft.
-  for (const id of ["b2b2b2b2", "f6f6f6f6"]) {
-    assert.ok(!inLog(id).querySelector(".standin-mark"), id);
-    assert.ok(!inDigest(id).querySelector(".standin-mark"), id);
   }
   audit(card);
 
@@ -2371,9 +2500,8 @@ async function labelCases() {
 // answer the stand-in held as a draft; f6 and a8, Megan's, held as drafts too.
 async function draftsCases() {
   const { audit, inOrder } = auditing();
-  const editing = $("#standin-draft-dialog");
-  const queued = () => $("#standin-queue").children.map((li) => li.dataset.id);
-  const itemOf = (id) => $(`#standin-queue li[data-id="${id}"]`);
+  const queued = rows;
+  const itemOf = waitingIn;
   const buttonOf = (id, cls) => itemOf(id).querySelector(cls);
   const queueNow = async () => (await raw("GET", "/api/standin/queue")).body.queue;
   const logged = async (id) => (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === id);
@@ -2383,78 +2511,98 @@ async function draftsCases() {
   assert.deepEqual(queue.map((e) => e.id), ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2", "f6f6f6f6", "a8a8a8a8"]);
   assert.deepEqual(queued(), queue.map((e) => e.id));
   assert.equal(textOf("#standin-queue-count"), "5 5 questions wait for you");
+  assert.equal(said(rowOf("f6f6f6f6").querySelector(".badge")), "Draft to send");
+  assert.equal(said(rowOf("c3c3c3c3").querySelector(".badge")), "Waits for you");
 
-  // A held draft: its question, the stand-in's answer and its score, where Send posts it, and
-  // Send, Edit…, Answer… and Discard in place of Answer… and Done.
+  // A held draft: where Send posts it, its question, the stand-in's response holding its
+  // answer and score, what waits, and Send, Edit…, Answer… and Discard in place of Answer…
+  // and Done.
   const f6 = entry("f6f6f6f6");
+  await openMessage("f6f6f6f6");
   const shown = words(itemOf("f6f6f6f6"));
-  assert.ok(shown.startsWith(`Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in a group chat with Megan Bowen Question: ${f6.question} `
+  assert.ok(shown.startsWith(`Took a message Megan Bowen Asked ${stamp(f6.at_ms)} in a group chat with Megan Bowen `
+    + "Send posts it in a group chat with Megan Bowen, quoting their question, with the stand-in's label and a note that you reviewed it. "
+    + `Question: ${f6.question} Stand-in (AI) response Held Held for you as a draft: nothing of it is posted until you send it. `
     + `The stand-in's draft answer, from the topic payments-release: ${f6.draft.answer} Payments release plan · Dates `
-    + `Confidence ${f6.confidence.score} of 100 (${f6.confidence.level})`), shown);
-  assert.ok(shown.endsWith("Send posts it in a group chat with Megan Bowen, quoting their question, with the stand-in's label "
-    + "and a note that you reviewed it. Send Edit… Answer… Discard"), shown);
+    + `Meanwhile the asker got: ${f6.reply}`), shown);
+  assert.ok(shown.includes(`Confidence ${f6.confidence.score} of 100 (${f6.confidence.level})`), shown);
+  assert.ok(shown.includes("Status: Waits for you to send, edit or discard its draft"), shown);
+  assert.ok(shown.endsWith("Your answer goes to Megan Bowen, in a group chat with Megan Bowen, quoting their question "
+    + "View reply Send Edit… Answer… Discard"), shown);
   assert.equal(buttonOf("f6f6f6f6", ".standin-done"), null);
   const about = `the stand-in's answer to Megan Bowen's question, asked ${stamp(f6.at_ms)}`;
   assert.deepEqual(itemOf("f6f6f6f6").querySelectorAll(".standin-entry-actions button").map((b) => [b.textContent, b.getAttribute("aria-label"), b.getAttribute("type")]),
     [["Send", `Send ${about}`, "button"], ["Edit…", `Edit ${about}`, "button"],
       ["Answer…", `Answer Megan Bowen's question, asked ${stamp(f6.at_ms)}`, "button"], ["Discard", `Discard ${about}`, "button"]]);
-  // A peer's can't be sent: Send is disabled, and the queue says why.
+  // A peer's can't be sent: Send is disabled, and the card says why.
+  await openMessage("c7c7c7c7");
   assert.ok(buttonOf("c7c7c7c7", ".standin-draft-send").disabled);
   assert.ok(words(itemOf("c7c7c7c7")).includes("The question wasn't asked in a Teams chat but in bob"), words(itemOf("c7c7c7c7")));
   audit(card);
 
-  // Answer… opens the answer dialog with the held draft in Your answer, its sources under
-  // Draft, and the hint saying it goes with the AI label: Redraft can rewrite it. Cancel
-  // closes it, changing nothing, and focus goes back to Answer….
+  // Answer… opens the reply under the response with the held draft in Your answer, its
+  // sources under Draft, and the hint saying it goes with the AI label: Redraft can rewrite
+  // it. Unchanged, Cancel drops it without asking, sending nothing, and focus goes back to
+  // Answer….
   assert.deepEqual(f6.held_draft.text, f6.draft.answer);
-  const answering = $("#standin-answer-dialog");
-  const answer = buttonOf("f6f6f6f6", ".standin-answer");
-  await fire(answer, "click");
-  assert.ok(answering.open);
-  assert.equal($("#standin-answer-text").value, f6.draft.answer);
-  assert.deepEqual($("#standin-answer-sources").querySelectorAll("li").map((li) => words(li)), ["Payments release plan · Dates"]);
-  assert.ok(!$("#standin-answer-sources").hidden);
-  assert.ok(textOf("#standin-answer-send-hint").includes("with the stand-in's AI label and a line saying you reviewed it"), textOf("#standin-answer-send-hint"));
-  await fire($("#standin-answer-cancel"), "click");
-  assert.ok(!answering.open);
-  assert.equal(document.activeElement, answer);
+  const at = (name) => `#standin-compose-f6f6f6f6-${name}`;
+  const reply = () => $("#standin-compose-f6f6f6f6");
+  await openMessage("f6f6f6f6");
+  let sent = requests.length;
+  await fire(buttonOf("f6f6f6f6", ".standin-answer"), "click");
+  assert.ok(reply() && itemOf("f6f6f6f6").contains(reply()));
+  assert.equal(textOf(at("h")), "Your answer to Megan Bowen");
+  assert.equal($(at("text")).value, f6.draft.answer);
+  assert.deepEqual($(at("sources")).querySelectorAll("li").map((li) => words(li)), ["Payments release plan · Dates"]);
+  assert.ok(!$(at("sources")).hidden);
+  assert.ok(textOf(at("send-hint")).includes("with the stand-in's AI label and a line saying you reviewed it"), textOf(at("send-hint")));
+  await fire($(at("cancel")), "click");
+  assert.ok(!$("#confirm-dialog").open, "nothing changed: it doesn't ask");
+  assert.equal(reply(), null);
+  assert.equal(requests.length, sent, "nothing is sent");
+  assert.equal(document.activeElement, buttonOf("f6f6f6f6", ".standin-answer"));
 
-  // Edit… opens the dialog: the question quoted, the answer to change, focus in it. Escape
-  // closes it, and focus goes back to Edit….
-  const edit = buttonOf("f6f6f6f6", ".standin-draft-edit");
-  await fire(edit, "click");
-  assert.ok(editing.open);
-  assert.equal(document.activeElement, $("#standin-draft-text"));
-  assert.equal(textOf("#standin-draft-h"), "Edit the answer to Megan Bowen");
-  assert.equal(textOf("#standin-draft-asked"), `Megan Bowen (megan@contoso.com) asked ${stamp(f6.at_ms)} in a group chat with Megan Bowen:`);
-  assert.equal(textOf("#standin-draft-question"), f6.question);
-  assert.equal($("#standin-draft-text").value, f6.draft.answer);
-  assert.ok(!$("#standin-draft-submit").disabled);
+  // Edit… opens the stand-in's answer to change in its place, under the response, focus in
+  // it, with where Send posts it by the buttons. Escape hides it, kept, Resume taking focus;
+  // Resume shows it again as it was.
+  await fire(buttonOf("f6f6f6f6", ".standin-draft-edit"), "click");
+  const editing = reply();
+  assert.ok(editing && itemOf("f6f6f6f6").contains(editing));
+  assert.equal(buttonOf("f6f6f6f6", ".standin-draft-edit").getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, $(at("text")));
+  assert.equal(textOf(at("h")), "Your edit of the stand-in's answer to Megan Bowen");
+  assert.equal($(at("text")).value, f6.draft.answer);
+  assert.ok(!$(at("submit")).disabled);
+  assert.equal(textOf(at("to")), "Send posts it in a group chat with Megan Bowen, quoting their question, with the stand-in's label and a note that you reviewed it.");
   audit(editing);
-  inOrder(editing, "#standin-draft-text", "#standin-draft-cancel", "#standin-draft-save", "#standin-draft-submit");
+  inOrder(editing, at("text"), at("hide"), at("cancel"), at("save-edit"), at("submit"));
   await fire(document.activeElement, "keydown", { key: "Escape" });
-  assert.ok(!editing.open);
-  assert.equal(document.activeElement, edit);
+  assert.equal(reply(), null);
+  const resume = $("#standin-compose-f6f6f6f6-held .standin-compose-resume");
+  assert.equal(document.activeElement, resume);
+  assert.equal(resume.getAttribute("aria-label"), "Resume your edit of the stand-in's answer to Megan Bowen");
+  await fire(resume, "click");
+  assert.equal(reply(), editing);
+  assert.equal(document.activeElement, $(at("text")));
 
   // An empty answer is refused next to it, in the server's words, sending nothing.
-  await fire(edit, "click");
-  await type("#standin-draft-text", " ");
+  await type(at("text"), " ");
   const empty = await refusal("POST", "/api/standin/queue/f6f6f6f6/edit", { text: " " }, "text");
-  await fire($("#standin-draft-save"), "click");
-  shownAt("standin-draft-text", empty, editing);
-  assert.ok(editing.open);
+  await fire($(at("save-edit")), "click");
+  shownAt("standin-compose-f6f6f6f6-text", empty, editing);
+  assert.equal(reply(), editing);
 
   // Save draft: busy, both buttons waiting; the edit is kept, unsent, and shows in the queue.
   const EDITED = "It ships on Friday, after the design review.";
-  await type("#standin-draft-text", EDITED);
-  let sent = requests.length;
-  const saving = fire($("#standin-draft-save"), "click");
-  assert.equal($("#standin-draft-save").textContent, "Saving…");
-  assert.ok(held($("#standin-draft-save")) && held($("#standin-draft-submit")), "both buttons wait");
+  await type(at("text"), EDITED);
+  sent = requests.length;
+  const saving = fire($(at("save-edit")), "click");
+  assert.equal($(at("save-edit")).textContent, "Saving…");
+  assert.ok(held($(at("save-edit"))) && held($(at("submit"))), "both buttons wait");
   await saving;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/f6f6f6f6/edit" }]);
   assert.deepEqual(bodies[sent], { text: EDITED });
-  assert.ok(!editing.open);
+  assert.equal(reply(), null);
   assert.equal(document.activeElement, buttonOf("f6f6f6f6", ".standin-draft-edit"));
   assert.equal(lastToast(), "Saved your edit of the stand-in's answer to Megan Bowen");
   const kept = (await queueNow()).find((e) => e.id === "f6f6f6f6").draft;
@@ -2465,23 +2613,26 @@ async function draftsCases() {
   // Edit… again and Send: posted as edited, quoting the question; it leaves the queue, and
   // focus goes to the next question.
   await fire(buttonOf("f6f6f6f6", ".standin-draft-edit"), "click");
-  assert.equal($("#standin-draft-text").value, EDITED);
+  assert.equal($(at("text")).value, EDITED);
   const FINAL = "It ships on Friday, after the design review on Thursday.";
-  await type("#standin-draft-text", FINAL);
+  await type(at("text"), FINAL);
   sent = requests.length;
-  await submit("#standin-draft-form", "#standin-draft-submit", "Sending…");
+  await submit("#standin-compose-f6f6f6f6", at("submit"), "Sending…");
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/f6f6f6f6/send" }]);
   assert.deepEqual(bodies[sent], { text: FINAL });
-  assert.ok(!editing.open);
+  assert.equal(reply(), null);
   assert.deepEqual(queued(), ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2", "a8a8a8a8"]);
   assert.equal(document.activeElement, buttonOf("a8a8a8a8", ".standin-draft-send"));
   assert.equal(lastToast(), "Sent the stand-in's answer to Megan Bowen, as you edited it");
   const sentDraft = (await logged("f6f6f6f6")).draft;
   assert.equal(sentDraft.sent.result, "posted");
-  const inLog = words($('#standin-log li[data-id="f6f6f6f6"]'));
+  const inLog = words(await loggedCard("f6f6f6f6"));
   assert.ok(inLog.includes(`${FINAL} Payments release plan · Dates Edited by you ${stamp(sentDraft.edited * 1000)}. Sent ${stamp(sentDraft.sent.at * 1000)}.`), inLog);
 
-  // Send in the queue: busy, then posted as the stand-in wrote it; focus goes to the next one.
+  // Send in Waiting for you: busy, then posted as the stand-in wrote it; the next question
+  // shows, with focus on its first button.
+  await view("waiting");
+  await openMessage("a8a8a8a8");
   const send = buttonOf("a8a8a8a8", ".standin-draft-send");
   const a8 = entry("a8a8a8a8");
   sent = requests.length;
@@ -2501,6 +2652,7 @@ async function draftsCases() {
   // Discard asks first; cancelled, nothing changes. Confirmed, the message stays taken: the
   // question still waits, with Answer… and Done, and focus goes to its Answer….
   const title = "Discard the stand-in's answer to bob?";
+  await openMessage("c7c7c7c7");
   sent = requests.length;
   await confirming(buttonOf("c7c7c7c7", ".standin-draft-discard"), false, title);
   assert.equal(requests.length, sent, "a cancelled discard sends nothing");
@@ -2513,12 +2665,13 @@ async function draftsCases() {
   assert.ok(buttonOf("c7c7c7c7", ".standin-done"));
   assert.equal(lastToast(), "Discarded the stand-in's answer: bob's question still waits for you");
   const discarded = (await logged("c7c7c7c7")).draft.discarded;
-  assert.ok(words($('#standin-log li[data-id="c7c7c7c7"]')).includes(`Discarded by you ${stamp(discarded * 1000)}: the message stays taken.`));
+  assert.ok(words(loggedIn("c7c7c7c7")).includes(`Discarded by you ${stamp(discarded * 1000)}: the message stays taken.`));
 
-  // A draft no longer held (a page out of date): Send is refused under the queue in the
+  // A draft no longer held (a page out of date): Send is refused under the question in the
   // server's words, and the question stays.
   S.standinState.queue = [...S.standinState.queue, a8];
   S.renderStandinQueue();
+  await openMessage("a8a8a8a8");
   const why = await refusal("POST", "/api/standin/queue/a8a8a8a8/send", {}, "id");
   const stale = buttonOf("a8a8a8a8", ".standin-draft-send");
   await fire(stale, "click");
@@ -2537,10 +2690,10 @@ async function practiceCases() {
   const { audit, inOrder } = auditing();
   const grading = $("#standin-grade-dialog");
   const gradePath = "/api/standin/queue/9a9a9a9a/grade";
-  const queued = () => $("#standin-queue").children.map((li) => li.dataset.id);
-  const itemOf = (id) => $(`#standin-queue li[data-id="${id}"]`);
+  const queued = rows;
+  const itemOf = waitingIn;
   const gradeOf = (id) => itemOf(id).querySelector(".standin-grade");
-  const inLog = (id) => $(`#standin-log li[data-id="${id}"]`);
+  const inLog = loggedIn;
   const logged = async (id) => (await raw("GET", "/api/standin/log")).body.log.find((e) => e.id === id);
   const shownFields = () => ["text", "note", "save", "topic"].filter((f) => !$(`#standin-grade-${f}-field`).hidden);
   await S.loadStandin();
@@ -2552,6 +2705,11 @@ async function practiceCases() {
   // What it would have answered where it practices waits for your grade: the question, then
   // the answer from its topic, its sources, and whom it would name for the rest. Nothing says
   // where it posts, and Grade… stands in place of Answer… and Done.
+  assert.equal(said(rowOf("9a9a9a9a").querySelector(".badge")), "To grade");
+  await openMessage("9b9b9b9b");
+  assert.equal(said(itemOf("9b9b9b9b").querySelector(".standin-practice").children.at(-1)),
+    "For the rest of the question, it would name Megan Bowen.");
+  await openMessage("9a9a9a9a");
   assert.deepEqual(itemOf("9a9a9a9a").querySelector(".standin-practice").children.map(said), [
     "Would have answered It practices there, so it posted nothing. From the topic payments-release:",
     a.practice.answer,
@@ -2560,13 +2718,12 @@ async function practiceCases() {
   assert.equal(itemOf("9a9a9a9a").querySelector(".standin-send-to"), null);
   assert.deepEqual(itemOf("9a9a9a9a").querySelectorAll(".standin-entry-actions button").map((b) => [b.textContent, b.getAttribute("aria-label")]),
     [["Grade…", `Grade the stand-in's answer to Megan Bowen's question, asked ${stamp(a.at_ms)}`]]);
-  assert.equal(said(itemOf("9b9b9b9b").querySelector(".standin-practice").children.at(-1)),
-    "For the rest of the question, it would name Megan Bowen.");
-  // The log says it posted nothing and waits to be graded, with no Right or Wrong to mark.
+  // Its response says it posted nothing, and the status that it waits to be graded, with no
+  // Right or Wrong to mark.
   assert.equal(said(inLog("9a9a9a9a").querySelector(".standin-entry-head span")), "Would have answered");
   assert.equal(inLog("9a9a9a9a").querySelector(".standin-mark"), null);
-  assert.ok(said(inLog("9a9a9a9a")).endsWith("Practice: the stand-in would reply, but posted nothing where it practices. "
-    + "Waits for you to grade it"), said(inLog("9a9a9a9a")));
+  assert.ok(words(inLog("9a9a9a9a")).includes("Stand-in (AI) response Practice Nothing was posted where it practices."), words(inLog("9a9a9a9a")));
+  assert.equal(said(inLog("9a9a9a9a").querySelector(".standin-message-status")), "Status: Waits for you to grade it");
   audit(card);
 
   // Grade… opens the dialog: the question and the answer quoted, no grade picked, focus on
@@ -2623,11 +2780,14 @@ async function practiceCases() {
   assert.equal(document.activeElement, gradeOf("9b9b9b9b"));
   assert.equal(lastToast(), "Graded the answer to Megan Bowen's question small edits and saved it to the topic payments-release");
   const graded = (await logged("9a9a9a9a")).practice.graded;
-  assert.ok(said(inLog("9a9a9a9a")).endsWith(`Graded small edits by you ${stamp(graded.at * 1000)}; as you edited it: ${EDITED}; `
-    + "saved to the topic payments-release as an FAQ entry"), said(inLog("9a9a9a9a")));
+  await openMessage("9a9a9a9a");
+  assert.equal(said(inLog("9a9a9a9a").querySelector(".standin-message-status")), `Status: Graded small edits by you ${stamp(graded.at * 1000)}; as you edited it: ${EDITED}; `
+    + "saved to the topic payments-release as an FAQ entry");
 
   // Wrong takes a note, optional, in place of the answer and the topic; each grading starts
   // afresh.
+  await view("waiting");
+  await openMessage("9b9b9b9b");
   await fire(gradeOf("9b9b9b9b"), "click");
   assert.deepEqual(shownFields(), ["save"]);
   await pick("standin-grade", "wrong");
@@ -2640,6 +2800,7 @@ async function practiceCases() {
   assert.equal(lastToast(), "Graded the answer to Adele Vance's question wrong");
 
   // Good, as it was: once none waits to be graded, focus goes to the question left.
+  await openMessage("9c9c9c9c");
   await fire(gradeOf("9c9c9c9c"), "click");
   await pick("standin-grade", "good");
   sent = requests.length;
@@ -3126,10 +3287,16 @@ async function accessibilityCases() {
   const selected = () => document.querySelectorAll("#standin-tabs [role=tab]").filter((t) => t.getAttribute("aria-selected") === "true").map((t) => t.id);
 
   await S.loadStandin();
-  assert.ok($("#standin-queue button") && $("#standin-log a[href]"), "tests/ui.rs seeds the queue and the log");
+  assert.deepEqual(rows(), ["c3c3c3c3", "b2b2b2b2"], "tests/ui.rs seeds the queue and the log");
   audit(card);
-  inOrder(card, "#standin-toggle", "#standin-open", "#standin-try-open", "#standin-queue button",
-    "#standin-log-kind", "#standin-log a[href]");
+  // Messages: its views, the digest's jump, the search, the filter, then the list as one Tab
+  // stop; a message picked, the reading pane's buttons and the message's links follow.
+  await openMessage("a1a1a1a1");
+  audit(card);
+  inOrder(card, "#standin-toggle", "#standin-open", "#standin-try-open", "#standin-view-waiting", "#standin-view-all",
+    "#standin-jump-digest", "#standin-messages-search", "#standin-log-kind", '#standin-messages .standin-row-open[tabindex="0"]',
+    "#standin-reader-next", "#standin-reader a[href]");
+  assert.deepEqual(stops($("#standin-messages")), [rowOf("a1a1a1a1")], "the arrow keys move between the rows");
   // The filter, as the keyboard changes it: the list it shows passes too.
   const kind = $("#standin-log-kind");
   kind.value = "skip";
@@ -3142,39 +3309,49 @@ async function accessibilityCases() {
   audit(card);
   $("#standin-queue-error").textContent = "";
 
-  // The answer dialog: named, its fields labelled and tied to their errors, in order, the
-  // topic too once Save to topic is ticked; the question's quote, which scrolls on its own, a
-  // Tab stop named by who asked; Escape gives focus back to Answer….
-  const answering = $("#standin-answer-dialog");
-  const opener = $('#standin-queue li[data-id="b2b2b2b2"] .standin-answer');
-  await fire(opener, "click");
-  assert.equal(document.activeElement, $("#standin-answer-text"));
+  // The reply Answer… opens under the response: named by its heading, its fields labelled and
+  // tied to their errors, in order, the topic too once Save to topic is ticked, then Hide,
+  // Cancel and the button that sends, described by where it goes. Escape hides it, focus on
+  // Resume; Discard gives focus back to Answer….
+  const at = (id, name) => `#standin-compose-${id}-${name}`;
+  await openMessage("b2b2b2b2");
+  await fire(waitingIn("b2b2b2b2").querySelector(".standin-answer"), "click");
+  const answering = $("#standin-compose-b2b2b2b2");
+  assert.equal(document.activeElement, $(at("b2b2b2b2", "text")));
+  assert.equal(textOf(`#${answering.getAttribute("aria-labelledby")}`), "Your answer to Megan Bowen");
   audit(answering);
-  inOrder(answering, "#standin-answer-question", "#standin-answer-text", "#standin-answer-draft", "#standin-answer-note",
-    "#standin-answer-redraft", "#standin-answer-send", "#standin-answer-save", "#standin-answer-cancel", "#standin-answer-submit");
-  tick("#standin-answer-save");
-  await fire($("#standin-answer-save"), "change");
-  for (const id of ["standin-answer-text", "standin-answer-note", "standin-answer-send", "standin-answer-topic"]) {
+  inOrder(answering, at("b2b2b2b2", "text"), at("b2b2b2b2", "draft"), at("b2b2b2b2", "note"), at("b2b2b2b2", "redraft"),
+    at("b2b2b2b2", "send"), at("b2b2b2b2", "save"), at("b2b2b2b2", "hide"), at("b2b2b2b2", "cancel"), at("b2b2b2b2", "submit"));
+  tick(at("b2b2b2b2", "save"));
+  await fire($(at("b2b2b2b2", "save")), "change");
+  for (const name of ["text", "note", "send", "topic"]) {
+    const id = `standin-compose-b2b2b2b2-${name}`;
     assert.ok(ref($(`#${id}`), "aria-describedby").some((p) => p.id === `${id}-error` && p.getAttribute("role") === "alert"),
       `#${id} must be described by its error`);
     $(`#${id}-error`).textContent = "the server's words";
   }
-  $("#standin-answer-error").textContent = "the server's words";
-  $("#standin-answer-draft-error").textContent = "the server's words";
-  assert.equal($("#standin-answer-draft-error").getAttribute("role"), "alert");
+  $(at("b2b2b2b2", "error")).textContent = "the server's words";
+  $(at("b2b2b2b2", "draft-error")).textContent = "the server's words";
+  assert.equal($(at("b2b2b2b2", "draft-error")).getAttribute("role"), "alert");
   audit(answering);
-  inOrder(answering, "#standin-answer-question", "#standin-answer-text", "#standin-answer-draft", "#standin-answer-note",
-    "#standin-answer-redraft", "#standin-answer-send", "#standin-answer-save", "#standin-answer-topic",
-    "#standin-answer-cancel", "#standin-answer-submit");
+  inOrder(answering, at("b2b2b2b2", "text"), at("b2b2b2b2", "draft"), at("b2b2b2b2", "note"), at("b2b2b2b2", "redraft"),
+    at("b2b2b2b2", "send"), at("b2b2b2b2", "save"), at("b2b2b2b2", "topic"), at("b2b2b2b2", "hide"), at("b2b2b2b2", "cancel"),
+    at("b2b2b2b2", "submit"));
   await key("Escape");
-  assert.ok(!answering.open);
-  assert.equal(document.activeElement, opener);
+  const kept = $("#standin-compose-b2b2b2b2-held");
+  assert.equal(document.activeElement, kept.querySelector(".standin-compose-resume"));
+  audit($("#standin-reader"));
+  await confirming(kept.querySelector(".standin-compose-drop"), true, "Discard your answer?");
+  assert.equal(document.activeElement, waitingIn("b2b2b2b2").querySelector(".standin-answer"));
   // A question asked as a peer can't be sent: the box is out of the keyboard order, and its
   // hint says why.
-  await fire($('#standin-queue li[data-id="c3c3c3c3"] .standin-answer'), "click");
-  audit(answering);
-  assert.ok(!stops(answering).includes($("#standin-answer-send")));
-  await key("Escape");
+  await openMessage("c3c3c3c3");
+  await fire(waitingIn("c3c3c3c3").querySelector(".standin-answer"), "click");
+  const peer = $("#standin-compose-c3c3c3c3");
+  audit(peer);
+  assert.ok(!stops(peer).includes($(at("c3c3c3c3", "send"))));
+  await fire($(at("c3c3c3c3", "cancel")), "click");
+  assert.equal($("#standin-compose-c3c3c3c3"), null);
   await fire($("#standin-open"), "click");
   audit(dialog);
   // Status, Replies, then Digest and retention (#1849): the away message is in Status, after
@@ -3368,11 +3545,17 @@ async function writingCases() {
   const dismiss = item("f6f6f6f6").querySelector(".standin-reaction-dismiss");
   assert.equal(dismiss.getAttribute("type"), "button");
   assert.equal(dismiss.getAttribute("aria-label"), `Dismiss the reaction suggested for Megan Bowen's question, asked ${stamp(f6.at_ms)}`);
-  const logged = words($('#standin-log li[data-id="f6f6f6f6"]'));
+  const logged = words(await loggedCard("f6f6f6f6"));
   assert.ok(logged.includes("Reaction: 🎉 (congratulations), suggested to you; it fits as the message congratulates you or shares good news."), logged);
   audit(card);
+  // Messages' jump button names them and takes focus to them, past the messages.
+  assert.ok(!$("#standin-jump-reactions").hidden);
+  assert.equal(textOf("#standin-jump-reactions"), "Suggested reactions (2)");
+  await fire($("#standin-jump-reactions"), "click");
+  assert.equal(document.activeElement, $("#standin-reactions"));
 
-  // Dismiss takes one off, the log keeping it, and focus goes to the next; the last, to the queue.
+  // Dismiss takes one off, the log keeping it, and focus goes to the next; the last, to
+  // Messages' list.
   let sent = requests.length;
   const done = fire(dismiss, "click");
   assert.equal(dismiss.textContent, "Dismissing…");
@@ -3382,11 +3565,13 @@ async function writingCases() {
   assert.deepEqual($("#standin-reactions").children.map((li) => li.dataset.id), ["a7a7a7a7"]);
   assert.equal(document.activeElement, item("a7a7a7a7").querySelector(".standin-reaction-dismiss"));
   assert.equal(lastToast(), "Dismissed the reaction suggested for Megan Bowen's question");
-  const kept = words($('#standin-log li[data-id="f6f6f6f6"]'));
+  assert.equal(textOf("#standin-jump-reactions"), "Suggested reactions (1)");
+  const kept = words(loggedIn("f6f6f6f6"));
   assert.ok(kept.includes("you dismissed it"), kept);
   await fire(item("a7a7a7a7").querySelector(".standin-reaction-dismiss"), "click");
   assert.ok($("#standin-reactions").hidden && $("#standin-reactions-h").hidden, "nothing more waits");
-  assert.equal(document.activeElement, $("#standin-queue"));
+  assert.ok($("#standin-jump-reactions").hidden);
+  assert.equal(document.activeElement, $("#standin-messages"));
   const again = await raw("POST", "/api/standin/log/a7a7a7a7/reaction/dismiss");
   assert.equal(again.status, 400, "a dismissed suggestion waits no more");
 
@@ -3921,8 +4106,11 @@ async function questionsCases() {
   const shape = (n) => (n.childNodes
     ? [n.localName, n.getAttribute("class") ?? "", ...n.childNodes.map(shape)]
     : n.textContent);
-  const quoteIn = (sel, id) => $(`${sel} li[data-id="${id}"] .standin-question-text`);
-  const moreIn = (sel, id) => $(`${sel} li[data-id="${id}"] .standin-question-more`);
+  // A message's card in the reading pane, as it waits for you or as the log has it, or its
+  // suggested reaction.
+  const cardOf = { queue: waitingIn, log: loggedIn, reactions: (id) => $(`#standin-reactions li[data-id="${id}"]`) };
+  const quoteIn = (where, id) => cardOf[where](id).querySelector(".standin-question-text");
+  const moreIn = (where, id) => cardOf[where](id).querySelector(".standin-question-more");
   const injection = '<img src=x onerror="alert(1)"> <script>alert(2)</script> **bold** [link](https://evil.example) javascript:alert(3) &lt;b&gt;';
   const token = `https://example.com/${"a".repeat(300)}`;
   // A question from Teams as saved, with its paragraphs, lists, tables, runs of blank lines
@@ -3957,16 +4145,27 @@ async function questionsCases() {
   Q.renderStandinReactions();
   S.renderStandinLog();
 
-  // The question is a block of its own under "Question:", after when and where it was asked.
-  const item = $('#standin-queue li[data-id="q1q1q1q1"]');
+  // A row shows the start of the question on one line, as text.
+  const preview = said(rowOf("q1q1q1q1").querySelector(".standin-row-preview"));
+  assert.ok(preview.startsWith("Hi Alice, Two things for the release: 1. the date 2) the owner"), preview);
+  assert.ok(preview.length <= 200 && preview.endsWith("…"), preview);
+  assert.equal(rowOf("q1q1q1q1").querySelectorAll("a, img, script, b").length, 0);
+  assert.equal(said(rowOf("q5q5q5q5").querySelector(".standin-row-preview")), "When is the release? Thanks");
+
+  // The question is a block of its own under "Question:", right after who asked, when and
+  // where, and shows once in the reading pane.
+  await openMessage("q1q1q1q1");
+  const item = waitingIn("q1q1q1q1");
   const question = item.querySelector(".standin-question");
   assert.deepEqual(question.children.map((n) => [n.localName, said(n)]).slice(0, 1), [["p", "Question:"]]);
-  assert.equal(question.previousElementSibling.textContent, `Asked ${stamp(multiline.at_ms)} in Release chat`);
+  assert.ok(question.previousElementSibling.matches("header.standin-message-head"));
+  assert.equal(question.previousElementSibling.children[1].textContent, `Asked ${stamp(multiline.at_ms)} in Release chat`);
   assert.ok(question.children[1].matches("blockquote.standin-quote.standin-question-text"));
+  assert.equal($("#standin-reader").querySelectorAll(".standin-question").length, 1, "the question shows once");
 
   // Paragraphs keep their saved line breaks, lists their items and markers, tables their rows
   // and cells; surplus blank lines are gone, and a number in prose starts nothing.
-  const quote = quoteIn("#standin-queue", "q1q1q1q1");
+  const quote = quoteIn("queue", "q1q1q1q1");
   const td = (...cells) => ["tr", "", ...cells.map((c) => ["td", "", c])];
   const li = (marker, text) => ["li", "", ["span", "standin-question-marker", marker], ["span", "standin-question-item", text]];
   assert.deepEqual(quote.childNodes.map(shape), [
@@ -3991,26 +4190,30 @@ async function questionsCases() {
   assert.equal(item.querySelectorAll("a, img, script, b").length, 0);
   // A long question shows clamped; a short one shows whole, with no button.
   assert.ok(quote.className.split(" ").includes("clamped"));
-  assert.equal(moreIn("#standin-queue", "q1q1q1q1").getAttribute("aria-controls"), quote.id);
-  assert.equal(moreIn("#standin-queue", "q5q5q5q5"), null);
-  assert.ok(!quoteIn("#standin-queue", "q5q5q5q5").className.includes("clamped"));
-  assert.deepEqual(quoteIn("#standin-queue", "q5q5q5q5").childNodes.map(shape), [["p", "", short.question]]);
+  assert.equal(moreIn("queue", "q1q1q1q1").getAttribute("aria-controls"), quote.id);
 
   // The log and the reactions show it the same way, under the same label.
-  for (const sel of ["#standin-log", "#standin-reactions"]) {
-    assert.deepEqual(shape(quoteIn(sel, "q1q1q1q1")), shape(quote), sel);
-    assert.equal(said($(`${sel} li[data-id="q1q1q1q1"] .standin-question`).firstElementChild), "Question:", sel);
+  for (const where of ["log", "reactions"]) {
+    assert.deepEqual(shape(quoteIn(where, "q1q1q1q1")), shape(quote), where);
+    assert.equal(said(cardOf[where]("q1q1q1q1").querySelector(".standin-question").firstElementChild), "Question:", where);
   }
-  const log = words($('#standin-log li[data-id="q1q1q1q1"]'));
-  assert.ok(log.includes(`rule no-topic Question: Hi Alice, Two things for the release: 1. the date`), log);
-  assert.ok(log.includes("Kind regards, Megan Show the whole question No reply: the asker saw nothing from the stand-in."), log);
+  const log = words(loggedIn("q1q1q1q1"));
+  assert.ok(log.includes(`in Release chat Question: Hi Alice, Two things for the release: 1. the date`), log);
+  assert.ok(log.includes("Kind regards, Megan Show the whole question Stand-in (AI) response No reply The asker saw nothing"), log);
+
+  await openMessage("q5q5q5q5");
+  assert.equal(moreIn("queue", "q5q5q5q5"), null);
+  assert.ok(!quoteIn("queue", "q5q5q5q5").className.includes("clamped"));
+  assert.deepEqual(quoteIn("queue", "q5q5q5q5").childNodes.map(shape), [["p", "", short.question]]);
 
   // An entry logged before question_shown, with its line breaks saved, reads the same way.
-  assert.deepEqual(quoteIn("#standin-log", "q2q2q2q2").childNodes.map(shape), [
+  await openMessage("q2q2q2q2");
+  assert.deepEqual(quoteIn("log", "q2q2q2q2").childNodes.map(shape), [
     ["p", "", "Before the cut-off:"], ["ol", "standin-question-list", li("1.", "tests"), li("2.", "docs")], ["p", "", "Thanks"],
   ]);
   // No break is guessed: numbers in a long paragraph keep it one paragraph.
-  const one = quoteIn("#standin-queue", "q4q4q4q4");
+  await openMessage("q4q4q4q4");
+  const one = quoteIn("queue", "q4q4q4q4");
   assert.deepEqual(one.childNodes.map(shape), [["p", "", prose.question.trimEnd()]]);
   assert.equal(JSON.stringify(Q.standinQuestionBlocks("Ship 1. first\nthen 2. after")), JSON.stringify([{ kind: "p", lines: ["Ship 1. first", "then 2. after"] }]));
   // A table's empty cell keeps its column, as the watcher saves a Teams table's rows.
@@ -4019,15 +4222,16 @@ async function questionsCases() {
 
   // A long question shows clamped, with a button, reached by keyboard, that shows it whole and
   // folds it again; its long token stays whole and wraps.
-  const cut = quoteIn("#standin-log", "q3q3q3q3");
-  const more = moreIn("#standin-log", "q3q3q3q3");
+  await openMessage("q3q3q3q3");
+  const cut = quoteIn("log", "q3q3q3q3");
+  const more = moreIn("log", "q3q3q3q3");
   assert.ok(cut.className.split(" ").includes("clamped"));
   assert.equal(cut.querySelector("p").textContent.split("\n").at(-1), token, "the token is never cut or broken by the page");
   assert.equal(more.getAttribute("type"), "button");
   assert.equal(more.textContent, "Show the whole question");
   assert.equal(more.getAttribute("aria-expanded"), "false");
   assert.equal(document.getElementById(more.getAttribute("aria-controls")), cut);
-  assert.ok(stops($("#standin-log")).includes(more), "the keyboard reaches it");
+  assert.ok(stops($("#standin-reader")).includes(more), "the keyboard reaches it");
   await fire(more, "click");
   assert.ok(!cut.className.includes("clamped"));
   assert.equal(more.textContent, "Show less");
@@ -4035,23 +4239,686 @@ async function questionsCases() {
   // A redraw keeps it whole, and gives the button back its focus.
   more.focus();
   S.renderStandinLog();
-  const again = moreIn("#standin-log", "q3q3q3q3");
+  const again = moreIn("log", "q3q3q3q3");
   assert.notEqual(again, more, "the log was drawn again");
   assert.equal(document.activeElement, again);
   assert.equal(again.getAttribute("aria-expanded"), "true");
-  assert.ok(!quoteIn("#standin-log", "q3q3q3q3").className.includes("clamped"));
-  // The queue's copy of it has its own button and stays clamped.
-  assert.equal(moreIn("#standin-queue", "q3q3q3q3").getAttribute("aria-expanded"), "false");
-  assert.notEqual(moreIn("#standin-queue", "q3q3q3q3").getAttribute("aria-controls"), again.getAttribute("aria-controls"));
+  assert.ok(!quoteIn("log", "q3q3q3q3").className.includes("clamped"));
   await fire(again, "click");
-  assert.ok(quoteIn("#standin-log", "q3q3q3q3").className.includes("clamped"));
+  assert.ok(quoteIn("log", "q3q3q3q3").className.includes("clamped"));
   assert.equal(again.textContent, "Show the whole question");
   // Long text wraps rather than widen the card.
   const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
   assert.match(css, /\.standin-quote \{[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere;/);
   assert.match(css, /\.standin-question-item \{[^}]*overflow-wrap: anywhere;/);
+  assert.match(css, /\.standin-row-preview \{[^}]*overflow-wrap: anywhere;/);
 
-  for (const sel of ["#standin-queue", "#standin-log", "#standin-reactions"]) audit($(sel));
+  for (const sel of ["#standin-messages", "#standin-reader", "#standin-reactions"]) audit($(sel));
+}
+
+// ---------- Messages: the queue and the log in one workspace (#2749) ----------
+// On the page's own scripts with the entries given, so no agent is needed: m2 waits for you and
+// the log has it; m4 waits and the log no longer keeps it; m1 and m3 are only in the log.
+async function messagesCases() {
+  const { audit } = auditing();
+  const workspace = $("#standin-workspace");
+  const key = async (value) => assert.ok((await fire(document.activeElement, "keydown", { key: value })).defaultPrevented, `${value} should be handled`);
+  const pressedView = () => ["waiting", "all"].filter((v) => $(`#standin-view-${v}`).getAttribute("aria-pressed") === "true");
+  const at0 = 1_700_000_000_000;
+  const msg = (id, minutes, extra) => ({
+    id, at_ms: at0 - minutes * 60_000, asker: { id: "megan@contoso.com", name: "Megan Bowen" }, chat_name: "Design review",
+    where: "19:design@thread.v2", decision: "take-message", rule: "no-topic", reason: "No topic covers it",
+    question: "Can you review my design doc by Friday?", ...extra,
+  });
+  const m1 = msg("m1m1m1m1", 1, {
+    asker: { id: "adele@contoso.com", name: "Adele Vance" }, chat_name: "Payments crew", where: "19:pay@thread.v2",
+    decision: "answer", rule: "topic", topic: "payments-release", question: "When does the payments release ship?", reply: "On Friday.",
+  });
+  const m2 = msg("m2m2m2m2", 2, { waits: true });
+  const m3 = msg("m3m3m3m3", 3, { asker: { id: "bob", name: "bob" }, chat_name: "bob", where: "bob", decision: "skip", question: "Who owns the billing service?" });
+  const m4 = msg("m4m4m4m4", 90 * 24 * 60, { asker: { id: "sam@contoso.com", name: "Sam Lee" }, chat_name: "Weekly sync", question: "Is the weekly sync moved?" });
+  S.standinState.queue = [m2, m4];
+  S.standinState.log = { log: [m1, m2, m3], queue_days: 7 };
+  S.renderStandinQueue();
+
+  // Waiting for you shows first when something waits; each view says how many it lists, and
+  // All messages lists each message once, newest first, the one the log no longer keeps too.
+  assert.deepEqual(pressedView(), ["waiting"]);
+  assert.equal(textOf("#standin-view-waiting"), "Waiting for you (2)");
+  assert.equal(textOf("#standin-view-all"), "All messages (4)");
+  assert.deepEqual(rows(), ["m2m2m2m2", "m4m4m4m4"]);
+  assert.equal(textOf("#standin-messages-status"), "2 messages wait for you.");
+  assert.equal(textOf("#standin-reader-body"), "Pick a message in the list to read it here.");
+  await view("all");
+  assert.deepEqual(pressedView(), ["all"]);
+  assert.deepEqual(rows(), ["m1m1m1m1", "m2m2m2m2", "m3m3m3m3", "m4m4m4m4"]);
+  assert.equal(textOf("#standin-messages-status"), "4 messages.");
+  // A row: who asked by name, what waits or what it decided, where and when, the question.
+  assert.equal(words(rowOf("m1m1m1m1")), `Adele Vance Answered Payments crew · ${stamp(m1.at_ms)} ${m1.question}`);
+  assert.equal(said(rowOf("m2m2m2m2").querySelector(".badge")), "Waits for you");
+  assert.equal(said(rowOf("m3m3m3m3").querySelector(".badge")), "Skipped");
+  assert.equal(rowOf("m1m1m1m1").getAttribute("aria-controls"), "standin-reader");
+
+  // The search finds who asked, where, and words of the question, all its words, with the
+  // decision filter; the status says how many match, and Clear gives the whole list back.
+  for (const [words, want] of [["adele", ["m1m1m1m1"]], ["DESIGN review", ["m2m2m2m2"]], ["billing", ["m3m3m3m3"]],
+    ["sam@contoso.com", ["m4m4m4m4"]], ["megan friday", ["m2m2m2m2"]], ["megan payments", []]]) {
+    await type("#standin-messages-search", words);
+    assert.deepEqual(rows(), want, words);
+  }
+  await type("#standin-messages-search", "friday");
+  assert.equal(textOf("#standin-messages-status"), "1 of 4 messages matches.");
+  assert.ok(!$("#standin-messages-reset").hidden);
+  await pickFrom("#standin-log-kind", "skip");
+  assert.equal(textOf("#standin-messages"), "No message matches “friday” with the decision picked.");
+  assert.equal(textOf("#standin-messages-status"), "None of 4 messages matches.");
+  await fire($("#standin-messages-reset"), "click");
+  assert.deepEqual([$("#standin-messages-search").value, $("#standin-log-kind").value], ["", ""]);
+  assert.deepEqual(rows(), ["m1m1m1m1", "m2m2m2m2", "m3m3m3m3", "m4m4m4m4"]);
+  assert.ok($("#standin-messages-reset").hidden);
+  assert.equal(document.activeElement, $("#standin-messages-search"));
+  // In Waiting for you, the same search and filter say what doesn't wait.
+  await view("waiting");
+  await type("#standin-messages-search", "billing");
+  assert.equal(textOf("#standin-messages"), "No message that waits for you matches “billing”.");
+  await type("#standin-messages-search", "");
+  await pickFrom("#standin-log-kind", "skip");
+  assert.equal(textOf("#standin-messages"), "No message that waits for you has the decision picked.");
+  await pickFrom("#standin-log-kind", "");
+
+  // Picking a row shows its message in the reading pane and marks the row; Previous and Next
+  // move along the list, each held at its end, and focus leaves a button that is held.
+  await view("all");
+  await fire(rowOf("m1m1m1m1"), "click");
+  assert.ok(workspace.hasAttribute("data-reading"));
+  assert.equal(rowOf("m1m1m1m1").getAttribute("aria-current"), "true");
+  assert.equal(textOf("#standin-reader-h"), "Message 1 of 4");
+  assert.ok($("#standin-reader-prev").disabled && !$("#standin-reader-next").disabled);
+  assert.ok(loggedIn("m1m1m1m1") && !waitingIn("m1m1m1m1"), "a message that doesn't wait shows as the log has it");
+  await fire($("#standin-reader-next"), "click");
+  assert.equal(textOf("#standin-reader-h"), "Message 2 of 4");
+  assert.equal(rowOf("m2m2m2m2").getAttribute("aria-current"), "true");
+  assert.equal(rowOf("m1m1m1m1").getAttribute("aria-current"), null);
+  // One that waits shows with its buttons, and what the stand-in decided in the same card.
+  assert.ok(waitingIn("m2m2m2m2").querySelector(".standin-answer"));
+  assert.equal(waitingIn("m2m2m2m2"), loggedIn("m2m2m2m2"), "one card: the queue's and the log's");
+  assert.equal($("#standin-reader").querySelectorAll(".standin-message").length, 1);
+  await fire($("#standin-reader-next"), "click");
+  $("#standin-reader-next").focus();
+  await fire($("#standin-reader-next"), "click");
+  assert.equal(textOf("#standin-reader-h"), "Message 4 of 4");
+  assert.ok(waitingIn("m4m4m4m4") && !loggedIn("m4m4m4m4"), "a waiting question the log no longer keeps");
+  assert.ok($("#standin-reader-next").disabled && !$("#standin-reader-prev").disabled);
+  assert.equal(document.activeElement, $("#standin-reader"), "focus leaves Next once it is held");
+  await fire($("#standin-reader-prev"), "click");
+  assert.equal(textOf("#standin-reader-h"), "Message 3 of 4");
+
+  // A refresh keeps the message picked by its ID, wherever it moved in the list.
+  await fire(rowOf("m2m2m2m2"), "click");
+  const m0 = msg("m0m0m0m0", 0, { decision: "skip", question: "Lunch?" });
+  S.standinState.queue = [{ ...m2 }, { ...m4 }];
+  S.standinState.log = { log: [m0, m1, { ...m2 }, m3], queue_days: 7 };
+  S.renderStandinQueue();
+  assert.deepEqual(rows(), ["m0m0m0m0", "m1m1m1m1", "m2m2m2m2", "m3m3m3m3", "m4m4m4m4"]);
+  assert.equal(textOf("#standin-reader-h"), "Message 3 of 5");
+  assert.equal(rowOf("m2m2m2m2").getAttribute("aria-current"), "true");
+  assert.ok(waitingIn("m2m2m2m2"));
+  // A search that hides it keeps it in the pane, saying so.
+  await type("#standin-messages-search", "adele");
+  assert.equal(textOf("#standin-reader-h"), "A message the list doesn't show");
+  assert.ok($("#standin-reader-prev").disabled && $("#standin-reader-next").disabled);
+  assert.ok(waitingIn("m2m2m2m2"));
+  await fire($("#standin-messages-reset"), "click");
+
+  // The list is one Tab stop, the row picked; the arrow keys, Home and End move between rows.
+  assert.deepEqual(stops($("#standin-messages")), [rowOf("m2m2m2m2")]);
+  rowOf("m2m2m2m2").focus();
+  await key("ArrowDown");
+  assert.equal(document.activeElement, rowOf("m3m3m3m3"));
+  assert.deepEqual(stops($("#standin-messages")), [rowOf("m3m3m3m3")]);
+  await key("End");
+  assert.equal(document.activeElement, rowOf("m4m4m4m4"));
+  await key("ArrowDown");
+  assert.equal(document.activeElement, rowOf("m4m4m4m4"), "the last row stays");
+  await key("Home");
+  assert.equal(document.activeElement, rowOf("m0m0m0m0"));
+  await key("ArrowUp");
+  assert.equal(document.activeElement, rowOf("m0m0m0m0"));
+  // A redraw keeps focus on the row that had it.
+  S.renderStandinLog();
+  assert.equal(document.activeElement, rowOf("m0m0m0m0"));
+
+  // Narrow, the message takes the list's place, with focus; Back gives the list back, focus on
+  // the row of the message that was shown.
+  sandbox.getComputedStyle = (n) => ({
+    display: n === $("#standin-messages-pane") && workspace.hasAttribute("data-reading") ? "none" : "block",
+  });
+  await fire($("#standin-reader-back"), "click");
+  assert.ok(!workspace.hasAttribute("data-reading"));
+  await fire(rowOf("m1m1m1m1"), "click");
+  assert.ok(workspace.hasAttribute("data-reading"));
+  assert.equal(document.activeElement, $("#standin-reader"));
+  await fire($("#standin-reader-back"), "click");
+  assert.ok(!workspace.hasAttribute("data-reading"));
+  assert.equal(document.activeElement, rowOf("m1m1m1m1"));
+  delete sandbox.getComputedStyle;
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  assert.match(css, /\.standin-list-pane \{[^}]*overflow-y: auto;/, "the list scrolls on its own");
+  assert.match(css, /\.standin-reader \{[^}]*overflow-y: auto;/, "the message scrolls on its own");
+  assert.match(css, /@container \(max-width: 640px\) \{[^@]*\.standin-workspace\[data-reading\] \.standin-list-pane \{ display: none; \}/);
+  assert.match(css, /@container \(max-width: 640px\) \{[^@]*\.standin-workspace:not\(\[data-reading\]\) \.standin-reader \{ display: none; \}/);
+
+  // The digest's jump takes focus past the messages.
+  await fire($("#standin-jump-digest"), "click");
+  assert.equal(document.activeElement, $("#standin-digest"));
+  audit($(".standin-messages"));
+
+  // A long list shows 20 at a time; Next past the rows shown shows more.
+  const many = Array.from({ length: 25 }, (_, i) => msg(`p${String(i).padStart(7, "0")}`, 10 + i, { decision: "skip" }));
+  S.standinState.queue = [];
+  S.standinState.log = { log: many, queue_days: 7 };
+  S.renderStandinQueue();
+  assert.equal(textOf("#standin-view-waiting"), "Waiting for you (0)");
+  assert.equal(rows().length, 20);
+  await fire(rowOf("p0000019"), "click");
+  assert.equal(textOf("#standin-reader-h"), "Message 20 of 25");
+  await fire($("#standin-reader-next"), "click");
+  assert.equal(rows().length, 25);
+  assert.ok($("#standin-messages-more").hidden);
+  assert.equal(rowOf("p0000020").getAttribute("aria-current"), "true");
+  assert.equal(textOf("#standin-reader-h"), "Message 21 of 25");
+
+  // With nothing waiting when it is first read, All messages shows first.
+  S.standinState.view = null;
+  S.renderStandinQueue();
+  assert.deepEqual(pressedView(), ["all"]);
+  S.standinState.log = { log: [], queue_days: 7 };
+  S.renderStandinLog();
+  assert.equal(textOf("#standin-messages"), "No questions yet: what the stand-in decides for each question from Teams and peers shows here.");
+  assert.equal(textOf("#standin-reader-h"), "No message picked");
+  await view("waiting");
+  assert.ok(textOf("#standin-messages").startsWith("Nothing waits for you."));
+  audit($(".standin-messages"));
+}
+
+// ---------- the reading pane: one message, its response and its actions (#2749) ----------
+// On the page's own scripts with synthetic entries, and a stand-in for the agent that answers
+// Done, so no agent is needed. r1 to r4 wait for you: r1 a taken message with a 10,000
+// character question ending in a long link, its reply posted; r2 an answer held as a draft;
+// r3 what it would have answered where it practices; r4 an answer whose posting failed. r5 is
+// a dry run's answer and r6 a skipped question, only in the log.
+async function readingCases() {
+  const { audit } = auditing();
+  const at0 = 1_700_000_000_000;
+  const secs = Math.floor(at0 / 1000);
+  const link = `https://example.com/${"x".repeat(400)}`;
+  const long = `${Array.from({ length: 180 }, (_, i) => `Line ${i + 1} of the question, ${"and more words ".repeat(3)}`).join("\n")}\n${link}`;
+  assert.ok(long.length >= 10_000, `${long.length}`);
+  const sendTo = { place: { chat: "19:design@thread.v2" }, shown: "Design review, quoting their question" };
+  const msg = (id, minutes, extra) => ({
+    id, at_ms: at0 - minutes * 60_000, asker: { id: "megan@contoso.com", name: "Megan Bowen" }, chat_name: "Design review",
+    where: "19:design@thread.v2", decision: "take-message", rule: 8, reason: "no topic answers it",
+    question: "Can you review my design doc by Friday?", ...extra,
+  });
+  const taken = "Alice's stand-in (AI): Alice is away. I've taken a message for her.";
+  const r1 = msg("r1r1r1r1", 1, {
+    waits: true, question: long, reply: taken, posting: { result: "posted", at: secs, id: "msg-1" },
+    reasons: ["it asks Alice to do something", "no topic answers it"], send_to: sendTo,
+  });
+  const r2 = msg("r2r2r2r2", 2, { waits: true, reply: taken, draft: { answer: "It ships on Friday.", topic: "release", sources: [] }, send_to: sendTo });
+  const r3 = msg("r3r3r3r3", 3, { waits: true, practice: { answer: "On Friday.", topic: "release", sources: [] }, posting: { result: "practice" } });
+  const r4 = msg("r4r4r4r4", 4, {
+    waits: true, decision: "answer", topic: "release", reply: "Alice's stand-in (AI): It ships on Friday.",
+    posting: { result: "failed", at: secs, error: "Work IQ refused the post" }, send_to: sendTo,
+  });
+  const r5 = msg("r5r5r5r5", 5, {
+    decision: "answer", topic: "release", reply: "Alice's stand-in (AI): On Friday.", posting: { result: "dry-run" },
+    sources: [{ title: "Release plan", link: "https://wiki.contoso.com/release", section: "Dates" }],
+  });
+  const r6 = msg("r6r6r6r6", 6, { decision: "skip", reason: "it isn't a question for Alice" });
+  S.standinState.view = null;
+  S.standinState.selected = null;
+  S.standinState.queue = [r1, r2, r3, r4];
+  S.standinState.log = { log: [r1, r2, r3, r4, r5, r6], queue_days: 7 };
+  S.standinState.logShown = 20;
+  S.renderStandinQueue();
+  const cardOf = (id) => {
+    const card = $(`#standin-reader .standin-message[data-id="${id}"]`);
+    assert.ok(card, `the reading pane shows ${id}: ${textOf("#standin-reader").slice(0, 200)}`);
+    return card;
+  };
+  const responseOf = (id) => cardOf(id).querySelector(".standin-response");
+
+  // Picking messages, moving along the list, unfolding and Back send nothing and mark nothing.
+  let sent = requests.length;
+  await openMessage("r1r1r1r1");
+  await fire($("#standin-reader-next"), "click");
+  await fire($("#standin-reader-prev"), "click");
+  await view("all");
+  await openMessage("r6r6r6r6");
+  await view("waiting");
+  await openMessage("r1r1r1r1");
+  assert.equal(requests.length, sent, "reading sends nothing");
+  assert.deepEqual(rows(), ["r1r1r1r1", "r2r2r2r2", "r3r3r3r3", "r4r4r4r4"]);
+
+  // The message: who asked, what it decided, when, where and where an answer goes; the
+  // question once; the stand-in's response, a card of its own right under it; the status
+  // apart; the diagnostics, folded; then the bar with who and where, View reply and the
+  // buttons.
+  const card = cardOf("r1r1r1r1");
+  assert.equal($("#standin-reader").querySelectorAll(".standin-message").length, 1);
+  assert.deepEqual(card.children.map((n) => n.getAttribute("class")), ["standin-message-head", "standin-question",
+    "standin-response", "small standin-message-status", "standin-fold standin-diagnostics", "standin-message-bar"]);
+  assert.equal(words(card.querySelector(".standin-message-head")), `Took a message Megan Bowen `
+    + `Asked ${stamp(r1.at_ms)} in Design review Sending your answer posts it in Design review, quoting their question.`);
+  assert.equal($("#standin-reader").querySelectorAll(".standin-question").length, 1, "the question shows once");
+  const response = responseOf("r1r1r1r1");
+  assert.equal(response.localName, "section");
+  assert.equal(response.getAttribute("tabindex"), "-1");
+  assert.equal(said(document.getElementById(response.getAttribute("aria-labelledby"))), "Stand-in (AI) response");
+  assert.equal(words(response.querySelector(".standin-response-head")), "Stand-in (AI) response Posted");
+  assert.equal(said(response.querySelector(".standin-response-note")), `Reply posted ${stamp(secs * 1000)}.`);
+  assert.equal(words(response.querySelector(".standin-reply")), `Reply: ${taken}`);
+  const status = card.querySelector(".standin-message-status");
+  assert.equal(said(status), "Status: Waits for you");
+  assert.ok(!response.contains(status), "the status is apart from the reply");
+
+  // A 10,000 character question shows clamped, its link whole, with Show the whole question;
+  // who asked, where and the buttons stay in the bar, which stays in view as the pane scrolls.
+  const quote = card.querySelector(".standin-question-text");
+  assert.ok(quote.className.split(" ").includes("clamped"));
+  assert.equal(quote.textContent.split("\n").at(-1), link, "the link is never cut");
+  const more = card.querySelector(".standin-question-more");
+  assert.equal(more.textContent, "Show the whole question");
+  await fire(more, "click");
+  assert.ok(!quote.className.includes("clamped"));
+  const bar = card.querySelector(".standin-message-bar");
+  assert.equal(said(bar.querySelector(".standin-message-to")), "Your answer goes to Megan Bowen, in Design review, quoting their question");
+  assert.deepEqual(bar.querySelectorAll("button").map((b) => b.textContent), ["View reply", "Answer…", "Done"]);
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  assert.match(css, /\.standin-message-bar \{[^}]*position: sticky; bottom: 0;/, "the bar stays in view");
+  assert.match(css, /\.standin-message-to \{[^}]*min-width: 0;[^}]*overflow-wrap: anywhere;/, "a long name or place wraps");
+  assert.match(css, /\.standin-response \{[^}]*min-width: 0;/);
+
+  // View reply takes focus to the response.
+  const viewReply = bar.querySelector(".standin-view-reply");
+  assert.equal(viewReply.getAttribute("type"), "button");
+  assert.equal(viewReply.getAttribute("aria-controls"), response.id);
+  assert.equal(viewReply.getAttribute("aria-label"), null, "its name is what it shows");
+  await fire(viewReply, "click");
+  assert.equal(document.activeElement, response);
+
+  // Why, the sources and the diagnostics are folded; one unfolded stays so when the pane
+  // shows again, focus on it.
+  const why = response.querySelector("details.standin-reasons");
+  assert.ok(!why.hasAttribute("open"));
+  assert.equal(said(why.querySelector("summary")), "Why (2 reasons)");
+  assert.deepEqual(why.querySelectorAll("li").map(said), r1.reasons);
+  why.setAttribute("open", "");
+  await fire(why, "toggle");
+  why.querySelector("summary").focus();
+  S.renderStandinQueue();
+  const again = responseOf("r1r1r1r1").querySelector("details.standin-reasons");
+  assert.notEqual(again, why, "the pane was drawn again");
+  assert.ok(again.hasAttribute("open"));
+  assert.equal(document.activeElement, again.querySelector("summary"));
+  assert.ok(!cardOf("r1r1r1r1").querySelector(".standin-question-text").className.includes("clamped"), "the question stays whole");
+  const diagnostics = cardOf("r1r1r1r1").querySelector("details.standin-diagnostics");
+  assert.ok(!diagnostics.hasAttribute("open"));
+  assert.equal(words(diagnostics), `Diagnostics Asker's ID: megan@contoso.com Rule: 8 The reply's posting: posted ${stamp(secs * 1000)}`);
+
+  // Each response's badge says what became of it, with a short explanation; the status says
+  // what waits.
+  const shown = {
+    r2r2r2r2: ["Held", "Held for you as a draft: nothing of it is posted until you send it.", "Waits for you to send, edit or discard its draft"],
+    r3r3r3r3: ["Practice", "Nothing was posted where it practices.", "Waits for you to grade it"],
+    r4r4r4r4: ["Failed", `Posting the reply failed ${stamp(secs * 1000)}: Work IQ refused the post. It isn't retried.`,
+      "Waits for you: its reply wasn't posted, and isn't retried"],
+    r5r5r5r5: ["Dry run", "It would reply, but this is a dry run: nothing was posted.", null],
+    r6r6r6r6: ["No reply", "The asker saw nothing from the stand-in.", null],
+  };
+  await view("all");
+  for (const [id, [badge, note, waits]] of Object.entries(shown)) {
+    await openMessage(id);
+    assert.equal(said(responseOf(id).querySelector(".standin-response-head .badge")), badge, id);
+    assert.equal(said(responseOf(id).querySelector(".standin-response-note")), note, id);
+    const line = cardOf(id).querySelector(".standin-message-status");
+    assert.equal(line && said(line), waits && `Status: ${waits}`, id);
+  }
+  // A dry run's sources fold under their count; the held draft and the practice answer are
+  // in the response; a skipped question's bar has no buttons but View reply.
+  assert.deepEqual(cardOf("r6r6r6r6").querySelectorAll(".standin-message-bar button").map((b) => b.textContent), ["View reply"]);
+  await openMessage("r5r5r5r5");
+  assert.equal(said(responseOf("r5r5r5r5").querySelector("details.standin-sources summary")), "Sources (1)");
+  assert.equal(responseOf("r5r5r5r5").querySelectorAll("a").length, 1);
+  await view("waiting");
+  await openMessage("r2r2r2r2");
+  assert.ok(responseOf("r2r2r2r2").querySelector(".standin-draft"));
+  assert.deepEqual(cardOf("r2r2r2r2").querySelectorAll(".standin-message-bar .standin-entry-actions button").map((b) => b.textContent),
+    ["Send", "Edit…", "Answer…", "Discard"]);
+  await openMessage("r3r3r3r3");
+  assert.ok(responseOf("r3r3r3r3").querySelector(".standin-practice"));
+  assert.equal(cardOf("r3r3r3r3").querySelector(".standin-send-to"), null, "nothing says where it posts");
+  assert.equal(said(cardOf("r3r3r3r3").querySelector(".standin-message-to")), "Megan Bowen, in Design review");
+  audit($("#standin-reader"));
+
+  // Done acts on the message shown; once it no longer waits, the next message that waits
+  // shows, focus on its first button, as the agent answers (here, a stand-in for it).
+  const answers = {};
+  const agent = sandbox.fetch;
+  sandbox.fetch = async (p, options) => {
+    requests.push({ method: options?.method ?? "GET", path: p });
+    assert.ok(answers[p], `unexpected ${p}`);
+    return { ok: true, status: 200, statusText: "OK", json: async () => answers[p] };
+  };
+  const doneOf = (entry, queue) => {
+    answers[`/api/standin/queue/${entry.id}/done`] = { queue, done: { ...entry, waits: false, done_ms: at0 } };
+  };
+  try {
+    await openMessage("r1r1r1r1");
+    doneOf(r1, [r2, r3, r4]);
+    sent = requests.length;
+    await fire(cardOf("r1r1r1r1").querySelector(".standin-done"), "click");
+    assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/r1r1r1r1/done" }]);
+    assert.deepEqual(rows(), ["r2r2r2r2", "r3r3r3r3", "r4r4r4r4"]);
+    assert.equal(rowOf("r2r2r2r2").getAttribute("aria-current"), "true");
+    assert.equal(document.activeElement, cardOf("r2r2r2r2").querySelector(".standin-draft-send"));
+
+    // In All messages, the next that waits is found past those that don't; with none after,
+    // the nearest before it.
+    await view("all");
+    await openMessage("r4r4r4r4");
+    doneOf(r4, [r2, r3]);
+    sent = requests.length;
+    await fire(cardOf("r4r4r4r4").querySelector(".standin-done"), "click");
+    assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/r4r4r4r4/done" }]);
+    assert.equal(rowOf("r3r3r3r3").getAttribute("aria-current"), "true");
+    assert.equal(document.activeElement, cardOf("r3r3r3r3").querySelector(".standin-grade"));
+    assert.ok(words(cardOf("r3r3r3r3")).includes("Status: Waits for you to grade it"));
+    await openMessage("r4r4r4r4");
+    assert.equal(said(cardOf("r4r4r4r4").querySelector(".standin-message-status")), `Status: Marked done ${stamp(at0)}`);
+  } finally {
+    sandbox.fetch = agent;
+  }
+  audit($("#standin-reader"));
+}
+
+// ---------- replying inline in the reading pane (#2749) ----------
+// On the page's own scripts with synthetic entries, and a stand-in for the agent that answers
+// only the sends, saves and drafts the cases make, so no agent is needed and nothing else can
+// be sent. k1 to k4 wait for you: k1, k3 and k4 taken messages (k3 asked as a peer, so it
+// can't be sent), k2 an answer held as a draft.
+async function composeCases() {
+  const { audit } = auditing();
+  const at0 = 1_700_000_000_000;
+  const secs = Math.floor(at0 / 1000);
+  const design = { place: { chat: "19:design@thread.v2" }, shown: "Design review, quoting their question" };
+  const msg = (id, minutes, extra) => ({
+    id, at_ms: at0 - minutes * 60_000, asker: { id: "megan@contoso.com", name: "Megan Bowen" }, chat_name: "Design review",
+    where: "19:design@thread.v2", decision: "take-message", rule: 8, reason: "no topic answers it", waits: true,
+    question: "Can you review my design doc by Friday?", reply: "Alice's stand-in (AI): Alice is away. I've taken a message for her.",
+    send_to: design, ...extra,
+  });
+  const k1 = msg("k1k1k1k1", 1, {});
+  const k2 = msg("k2k2k2k2", 2, {
+    question: "When does it ship?", draft: { answer: "It ships on Friday.", topic: "release", sources: [] },
+  });
+  const k3 = msg("k3k3k3k3", 3, {
+    asker: { id: "bob", name: "bob" }, chat_name: null, where: "peer:bob", question: "Who owns billing?", send_to: null,
+  });
+  const k4 = msg("k4k4k4k4", 4, { question: "Is the release on track?" });
+  const info = S.standinState.info;
+  S.standinState.info = { ...(info ?? {}), topics: [{ name: "release" }] };
+  S.standinState.view = null;
+  S.standinState.selected = null;
+  S.standinState.queue = [k1, k2, k3, k4];
+  S.standinState.log = { log: [k1, k2, k3, k4], queue_days: 7 };
+  S.standinState.logShown = 20;
+  S.renderStandinQueue();
+  const at = (id, name) => `#standin-compose-${id}-${name}`;
+  const part = (id, name) => $(at(id, name));
+  const replyTo = (id) => $(`#standin-compose-${id}`);
+  const heldOf = (id) => $(`#standin-compose-${id}-held`);
+  const cardOf = (id) => $(`#standin-reader .standin-message[data-id="${id}"]`);
+  const unsent = () => rows().filter((id) => $(`#standin-messages li[data-id="${id}"] .standin-row-unsent`));
+  const press = async (id, cls) => fire(cardOf(id).querySelector(cls), "click");
+  /// Sends the reply `id`'s form while what the confirmation dialog asks is `title`, and answers it.
+  const sendAsked = async (id, title, yes) => {
+    const done = fire(replyTo(id), "submit");
+    assert.ok($("#confirm-dialog").open, "it asks first");
+    assert.equal($("#confirm-h").textContent, title);
+    if (yes) {
+      $("#confirm-dialog").returnValue = "ok";
+      $("#confirm-dialog").close();
+    } else {
+      await fire($("#confirm-cancel"), "click");
+    }
+    await done;
+  };
+
+  // A stand-in for the agent: each path the cases expect, and its answer.
+  const answers = {};
+  const agent = sandbox.fetch;
+  sandbox.fetch = async (p, options) => {
+    requests.push({ method: options?.method ?? "GET", path: p });
+    bodies.push(options?.body === undefined ? undefined : JSON.parse(options.body));
+    keys.push(options?.headers?.["Idempotency-Key"]);
+    const answer = answers[p];
+    assert.ok(answer, `unexpected ${options?.method ?? "GET"} ${p}`);
+    const body = typeof answer === "function" ? await answer() : answer;
+    return { ok: true, status: 200, statusText: "OK", json: async () => body };
+  };
+  const start = requests.length;
+  try {
+    // Answer… opens the reply right under the stand-in's response, focus in it, and says by
+    // its buttons where it goes before anything is sent; its row says a reply is unsent.
+    await openMessage("k1k1k1k1");
+    await press("k1k1k1k1", ".standin-answer");
+    const k1Reply = replyTo("k1k1k1k1");
+    const children = cardOf("k1k1k1k1").children;
+    assert.equal(children.indexOf(k1Reply), children.findIndex((n) => n.matches(".standin-response")) + 1);
+    assert.equal(document.activeElement, part("k1k1k1k1", "text"));
+    assert.equal(cardOf("k1k1k1k1").querySelector(".standin-answer").getAttribute("aria-expanded"), "true");
+    assert.equal(textOf(at("k1k1k1k1", "to")), "Goes to Megan Bowen in Design review, quoting their question.");
+    assert.deepEqual(unsent(), ["k1k1k1k1"]);
+    assert.equal(said($('#standin-messages li[data-id="k1k1k1k1"] .standin-row-unsent')), "Unsent reply");
+    audit(k1Reply);
+    // Where it goes follows Send to asker and Save to topic as they are ticked.
+    tick(at("k1k1k1k1", "save"), true);
+    await fire(part("k1k1k1k1", "save"), "change");
+    assert.equal(textOf(at("k1k1k1k1", "to")), "Goes to Megan Bowen in Design review, quoting their question, and to the topic release as an FAQ entry.");
+    tick(at("k1k1k1k1", "send"), false);
+    await fire(part("k1k1k1k1", "send"), "change");
+    assert.equal(textOf(at("k1k1k1k1", "to")), "Goes to the topic release only, as an FAQ entry: nothing is sent to Megan Bowen.");
+    assert.equal(textOf(at("k1k1k1k1", "submit")), "Save to topic");
+    tick(at("k1k1k1k1", "save"), false);
+    await fire(part("k1k1k1k1", "save"), "change");
+    assert.equal(textOf(at("k1k1k1k1", "to")), "Goes nowhere yet: tick Send to asker, Save to topic, or both.");
+    tick(at("k1k1k1k1", "send"), true);
+    await fire(part("k1k1k1k1", "send"), "change");
+    await type(at("k1k1k1k1", "text"), "Yes, by Friday.");
+
+    // Each message keeps its own reply as the owner reads others: Next shows k2 without k1's,
+    // and its Edit… opens a reply of its own; Previous, the search, the views and Back bring
+    // each back as it was left.
+    await fire($("#standin-reader-next"), "click");
+    assert.equal(S.standinState.selected, "k2k2k2k2");
+    assert.ok(!k1Reply.isConnected, "k1's reply shows only with k1");
+    assert.equal(cardOf("k2k2k2k2").querySelector(".standin-compose"), null);
+    await press("k2k2k2k2", ".standin-draft-edit");
+    assert.equal(part("k2k2k2k2", "text").value, "It ships on Friday.");
+    await type(at("k2k2k2k2", "text"), "It ships on Friday, after the review.");
+    assert.deepEqual(unsent(), ["k1k1k1k1", "k2k2k2k2"]);
+    await fire($("#standin-reader-prev"), "click");
+    assert.equal(replyTo("k1k1k1k1"), k1Reply);
+    assert.equal(part("k1k1k1k1", "text").value, "Yes, by Friday.");
+    assert.equal(cardOf("k1k1k1k1").querySelectorAll(".standin-compose").length, 1);
+    await type("#standin-messages-search", "ship");
+    assert.deepEqual(rows(), ["k2k2k2k2"]);
+    await type("#standin-messages-search", "");
+    await view("all");
+    await view("waiting");
+    await fire($("#standin-reader-back"), "click");
+    await openMessage("k2k2k2k2");
+    assert.equal(part("k2k2k2k2", "text").value, "It ships on Friday, after the review.");
+    await openMessage("k1k1k1k1");
+    assert.equal(part("k1k1k1k1", "text").value, "Yes, by Friday.");
+    assert.equal(requests.length, start, "reading and moving between replies sends nothing");
+
+    // A refresh of the queue (the agent's same entries, anew) keeps the reply, what was typed
+    // and the focus in it.
+    part("k1k1k1k1", "text").focus();
+    S.standinState.queue = S.standinState.queue.map((e) => ({ ...e }));
+    S.renderStandinQueue();
+    assert.equal(replyTo("k1k1k1k1"), k1Reply);
+    assert.equal(document.activeElement, part("k1k1k1k1", "text"));
+    assert.equal(part("k1k1k1k1", "text").value, "Yes, by Friday.");
+
+    // Where it goes changed since the reply started: it says so, and sending asks first;
+    // refused, nothing is sent and the reply stays as it was.
+    const moved = { place: { chat: "19:release@thread.v2" }, shown: "Release chat, quoting their question" };
+    S.standinState.queue = S.standinState.queue.map((e) => (e.id === "k1k1k1k1" ? { ...e, send_to: moved } : e));
+    S.renderStandinQueue();
+    assert.ok(!part("k1k1k1k1", "notice").hidden);
+    assert.equal(textOf(at("k1k1k1k1", "notice")), "Where this goes changed since you started: it now goes to Megan Bowen "
+      + "in Release chat, quoting their question, not in Design review, quoting their question. Sending asks you first.");
+    assert.equal(textOf(at("k1k1k1k1", "to")), "Goes to Megan Bowen in Release chat, quoting their question.");
+    await sendAsked("k1k1k1k1", "Send your reply to Megan Bowen in the new place?", false);
+    assert.equal(requests.length, start, "a refused move sends nothing");
+    assert.equal(part("k1k1k1k1", "text").value, "Yes, by Friday.");
+    // Confirmed, it sends; the reply goes, and the next message that waits shows, focus on
+    // its Answer….
+    answers["/api/standin/queue/k1k1k1k1/answer"] = {
+      queue: S.standinState.queue.filter((e) => e.id !== "k1k1k1k1"),
+      answered: { ...k1, waits: false, done_ms: at0, answers: [{ text: "Yes, by Friday.", at_ms: at0, sent: { at: secs, result: "posted" } }] },
+    };
+    await sendAsked("k1k1k1k1", "Send your reply to Megan Bowen in the new place?", true);
+    assert.deepEqual(requests.slice(start), [{ method: "POST", path: "/api/standin/queue/k1k1k1k1/answer" }]);
+    assert.deepEqual(bodies.at(-1), { text: "Yes, by Friday.", send: true, topic: null, drafted: false });
+    assert.equal((keys.at(-1) ?? "").length, 32, "a send carries an Idempotency-Key");
+    assert.equal(lastToast(), "Sent your answer to Megan Bowen");
+    assert.deepEqual(rows(), ["k2k2k2k2", "k3k3k3k3", "k4k4k4k4"]);
+    assert.equal(S.standinState.selected, "k2k2k2k2");
+    assert.equal(document.activeElement, cardOf("k2k2k2k2").querySelector(".standin-answer"));
+    assert.deepEqual(unsent(), ["k2k2k2k2"]);
+
+    // Hide folds the reply to its start, focus on Resume; Resume shows it again as it was, and
+    // Escape folds it too.
+    assert.ok(replyTo("k2k2k2k2"), "k2's reply shows with it");
+    await fire(part("k2k2k2k2", "hide"), "click");
+    assert.equal(replyTo("k2k2k2k2"), null);
+    assert.equal(words(heldOf("k2k2k2k2").querySelector("p")), "Your edit, not saved or sent: It ships on Friday, after the review.");
+    const resume = heldOf("k2k2k2k2").querySelector(".standin-compose-resume");
+    assert.equal(document.activeElement, resume);
+    assert.equal(cardOf("k2k2k2k2").querySelector(".standin-draft-edit").getAttribute("aria-expanded"), "false");
+    assert.deepEqual(unsent(), ["k2k2k2k2"], "hidden, it is still unsent");
+    audit($("#standin-reader"));
+    await fire(resume, "click");
+    assert.equal(document.activeElement, part("k2k2k2k2", "text"));
+    assert.equal(part("k2k2k2k2", "text").value, "It ships on Friday, after the review.");
+    await fire(document.activeElement, "keydown", { key: "Escape" });
+    assert.ok(heldOf("k2k2k2k2"));
+    await fire(heldOf("k2k2k2k2").querySelector(".standin-compose-resume"), "click");
+
+    // Answer… on a message whose edit is open asks before the edit goes; kept, nothing changes.
+    await confirming(cardOf("k2k2k2k2").querySelector(".standin-answer"), false, "Discard your edits to the answer?");
+    assert.equal(textOf(at("k2k2k2k2", "h")), "Your edit of the stand-in's answer to Megan Bowen");
+    assert.equal(part("k2k2k2k2", "text").value, "It ships on Friday, after the review.");
+    // Changed, Cancel asks: Keep editing keeps it as it was; Discard drops it, focus on Edit….
+    await confirming(part("k2k2k2k2", "cancel"), false, "Discard your edits to the answer?");
+    assert.equal(part("k2k2k2k2", "text").value, "It ships on Friday, after the review.");
+    await confirming(part("k2k2k2k2", "cancel"), true, "Discard your edits to the answer?");
+    assert.equal(replyTo("k2k2k2k2"), null);
+    assert.equal(document.activeElement, cardOf("k2k2k2k2").querySelector(".standin-draft-edit"));
+    assert.deepEqual(unsent(), []);
+    // Opened again, it starts from the stand-in's answer; unchanged, Cancel doesn't ask.
+    await press("k2k2k2k2", ".standin-draft-edit");
+    assert.equal(part("k2k2k2k2", "text").value, "It ships on Friday.");
+    await fire(part("k2k2k2k2", "cancel"), "click");
+    assert.ok(!$("#confirm-dialog").open);
+    assert.equal(replyTo("k2k2k2k2"), null);
+
+    // Save draft keeps the edit, unsent, focus on Edit…; Send then posts it, and the next
+    // message that waits shows, focus on its first button.
+    const savedK2 = { ...k2, draft: { ...k2.draft, answer: "On Friday, after the review.", edited: secs } };
+    answers["/api/standin/queue/k2k2k2k2/edit"] = { queue: [savedK2, k3, k4], draft: savedK2 };
+    await press("k2k2k2k2", ".standin-draft-edit");
+    await type(at("k2k2k2k2", "text"), "On Friday, after the review.");
+    let sent = requests.length;
+    await fire(part("k2k2k2k2", "save-edit"), "click");
+    assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/k2k2k2k2/edit" }]);
+    assert.deepEqual(bodies.at(-1), { text: "On Friday, after the review." });
+    assert.equal(replyTo("k2k2k2k2"), null);
+    assert.equal(document.activeElement, cardOf("k2k2k2k2").querySelector(".standin-draft-edit"));
+    assert.equal(lastToast(), "Saved your edit of the stand-in's answer to Megan Bowen");
+    const sentK2 = { ...savedK2, waits: false, done_ms: at0, draft: { ...savedK2.draft, answer: "On Friday.", sent: { at: secs, result: "posted" } } };
+    answers["/api/standin/queue/k2k2k2k2/send"] = { queue: [k3, k4], draft: sentK2 };
+    await press("k2k2k2k2", ".standin-draft-edit");
+    assert.equal(part("k2k2k2k2", "text").value, "On Friday, after the review.");
+    await type(at("k2k2k2k2", "text"), "On Friday.");
+    sent = requests.length;
+    await submit("#standin-compose-k2k2k2k2", at("k2k2k2k2", "submit"), "Sending…");
+    assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/k2k2k2k2/send" }]);
+    assert.deepEqual(bodies.at(-1), { text: "On Friday." });
+    assert.equal((keys.at(-1) ?? "").length, 32);
+    assert.equal(lastToast(), "Sent the stand-in's answer to Megan Bowen, as you edited it");
+    assert.deepEqual(rows(), ["k3k3k3k3", "k4k4k4k4"]);
+    assert.equal(document.activeElement, cardOf("k3k3k3k3").querySelector(".standin-answer"));
+
+    // A question that can't be sent: its reply says it goes nowhere until Save to topic is
+    // ticked. A draft goes on while the owner reads another message, and lands in its own
+    // reply only; the other's reply is free meanwhile.
+    await press("k3k3k3k3", ".standin-answer");
+    assert.ok(part("k3k3k3k3", "send").disabled && !part("k3k3k3k3", "send").checked);
+    assert.equal(textOf(at("k3k3k3k3", "to")), "Goes nowhere yet: tick Send to asker, Save to topic, or both.");
+    let drafted;
+    answers["/api/standin/queue/k3k3k3k3/draft"] = () => new Promise((resolve) => {
+      drafted = resolve;
+    });
+    sent = requests.length;
+    const drafting = fire(part("k3k3k3k3", "draft"), "click");
+    assert.equal(textOf(at("k3k3k3k3", "draft")), "Drafting…");
+    await fire($("#standin-reader-next"), "click");
+    assert.equal(S.standinState.selected, "k4k4k4k4");
+    await press("k4k4k4k4", ".standin-answer");
+    assert.ok(free(part("k4k4k4k4", "draft")) && !part("k4k4k4k4", "text").readOnly);
+    await type(at("k4k4k4k4", "text"), "Yes, on track.");
+    await new Promise((resolve) => setImmediate(resolve));
+    drafted({ text: "The billing team owns it.", sources: [] });
+    await drafting;
+    assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/k3k3k3k3/draft" }]);
+    assert.equal(part("k4k4k4k4", "text").value, "Yes, on track.", "the draft lands in its own reply only");
+    assert.equal(document.activeElement, part("k4k4k4k4", "text"));
+    await fire($("#standin-reader-prev"), "click");
+    assert.equal(part("k3k3k3k3", "text").value, "The billing team owns it.");
+    assert.equal(textOf(at("k3k3k3k3", "draft")), "Draft");
+    assert.deepEqual(unsent(), ["k3k3k3k3", "k4k4k4k4"]);
+
+    // A message answered elsewhere no longer takes its reply: what was typed stays, it says
+    // why, nothing can be sent, and it asks before it goes.
+    const doneK4 = { ...k4, waits: false, done_ms: at0 };
+    S.standinState.queue = [k3];
+    S.standinState.log = { ...S.standinState.log, log: S.standinState.log.log.map((e) => (e.id === "k4k4k4k4" ? doneK4 : e)) };
+    S.renderStandinQueue();
+    await openMessage("k4k4k4k4");
+    assert.equal(part("k4k4k4k4", "text").value, "Yes, on track.");
+    assert.equal(textOf(at("k4k4k4k4", "notice")), "This question no longer waits for you: it was answered or marked done. "
+      + "Nothing here can be sent or saved: copy what you need, then discard it.");
+    assert.ok(part("k4k4k4k4", "submit").disabled);
+    assert.equal(textOf(at("k4k4k4k4", "to")), "Nothing can be sent or saved from here.");
+    sent = requests.length;
+    await fire(replyTo("k4k4k4k4"), "submit");
+    assert.equal(requests.length, sent, "a reply to a message that no longer waits sends nothing");
+    await confirming(part("k4k4k4k4", "cancel"), true, "Discard your answer?");
+    assert.equal(replyTo("k4k4k4k4"), null);
+    assert.equal(document.activeElement, $("#standin-reader"));
+    assert.deepEqual(requests.slice(start).map((r) => r.path), ["/api/standin/queue/k1k1k1k1/answer",
+      "/api/standin/queue/k2k2k2k2/edit", "/api/standin/queue/k2k2k2k2/send", "/api/standin/queue/k3k3k3k3/draft"],
+    "only what was sent, saved or drafted reached the agent");
+  } finally {
+    sandbox.fetch = agent;
+    S.standinState.info = info;
+  }
 }
 
 const cases = {
@@ -4066,6 +4933,9 @@ const cases = {
   "a-knowledge-refusal-shows-the-web-apis-words": aKnowledgeRefusalShowsTheWebApisWords,
   "a-topic-with-knowledge-keeps-its-card-and-change": aTopicWithKnowledgeKeepsItsCardAndChange,
   questions: questionsCases,
+  messages: messagesCases,
+  reading: readingCases,
+  compose: composeCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),

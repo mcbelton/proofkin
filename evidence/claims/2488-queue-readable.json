@@ -3,7 +3,7 @@
     {
       "id": "STANDIN-QUESTION-READABLE-2488",
       "area": "stand-in",
-      "claim": "A Teams question's text reads cleanly in the queue and the answer dialog (issue #2488): Teams' empty paragraphs, runs of line breaks and whitespace-only or invisible lines become one blank line between paragraphs, each list item is one line and the list stands apart from what follows, trailing spaces go, and plain text is tidied the same way. The web API's queue and log entries give the question so tidied as question_shown, also for entries logged before.",
+      "claim": "A Teams question's text reads cleanly in the queue and the reading pane (issue #2488): Teams' empty paragraphs, runs of line breaks and whitespace-only or invisible lines become one blank line between paragraphs, each list item is one line and the list stands apart from what follows, trailing spaces go, and plain text is tidied the same way. The web API's queue and log entries give the question so tidied as question_shown, also for entries logged before.",
       "tests": [
         "lib::standin::text::a_teams_message_with_empty_paragraphs_and_break_runs_reads_with_single_blank_lines",
         "lib::standin::text::a_teams_list_reads_one_item_a_line_and_apart_from_what_follows",
