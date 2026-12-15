@@ -6655,7 +6655,11 @@ It:
   and how to install it;
 - runs them on a scratch copy of the repository with the step's change staged, never in the
   step's folder: pre-commit hooks on the files the step changed, and commit-msg hooks on the
-  message the step's commit gets.
+  message the step's commit gets;
+- runs them only on a worker that can isolate them, denying them the network and writes
+  outside the check's scratch folder. No worker can yet: checks run on the host without an OS
+  sandbox. So there it launches no hook and fails, naming the hooks it found and why it ran
+  none; Connect and `proofkin doctor` still say which hook setup the repository has.
 
 With no hook setup, or no change, it passes, saying "Nothing to run". It needs full access in
 the folder. It isn't run on demand, nor in a pull request's review, CI-fix or merge rounds,
@@ -15177,7 +15181,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`, and the developer prompt's MSVC environment its model's shell gets on Windows), with per-access tool allowlists and the path-checking permission handler
 - [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, Proofkin's profile folders, the files of a repository's `.proofkin/` a step may change (and the plan check's rule for a file a step asks to change, and the paths no task may touch that the plan drafter is told), shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker and C compiler with their developer prompt's environment, the Windows SDK and Node.js, and the model's temp folder
 - [src/changed_tests.rs](src/changed_tests.rs): the built-in [`changed` check](#the-changed-check): the Rust tests a change adds or edits and the unit tests of the source files it changes, each run by name, and checked again on the commit the step started from when they fail
-- [src/hooks_check.rs](src/hooks_check.rs): the built-in [`hooks` check](#the-hooks-check): the base branch's pre-commit, husky, lefthook and committed `core.hooksPath` hooks, taken from the commit the step started from and run on a scratch copy of its change, after checking the tools they need are installed
+- [src/hooks_check.rs](src/hooks_check.rs): the built-in [`hooks` check](#the-hooks-check): the base branch's pre-commit, husky, lefthook and committed `core.hooksPath` hooks, taken from the commit the step started from and run on a scratch copy of its change, after checking the tools they need are installed, and only on a worker that isolates them (none yet)
 - [src/hook_setup.rs](src/hook_setup.rs): the git hook setups a repository has (pre-commit, husky, lefthook, a committed `core.hooksPath` folder), read from a working tree or a commit's tree, and the hook tools and pre-commit hook environments they need that the machine lacks: what Connect, `proofkin doctor` and the `hooks` check say
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach

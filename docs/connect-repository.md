@@ -270,14 +270,17 @@ environment that isn't installed. Each line says what is missing and how to inst
 it on that worker, or leave `hooks` out of `verify:`.
 
 The hooks run only as the `hooks` check, never as git hooks. `verify=hooks` runs the
-repository's pre-commit and commit-msg hooks on a step's changes in the checks sandbox,
-without credentials and with a time limit, using the hook config and scripts on the base
-branch, never the copies the step changed. It finds the setup and checks its tools the same
-way as Connect and `proofkin doctor`. A missing tool or hook environment fails the check
-without running the hooks, and says what is missing, on which member and how to install it; it
-never passes with a warning. Its failures go back to the model like other checks', and a folder's
-[plan conventions](plan-conventions.md) can add it with `verify: fmt, clippy, hooks`
-([the `hooks` check](../README.md#the-hooks-check)).
+repository's pre-commit and commit-msg hooks on a step's changes, without credentials and with
+a time limit, using the hook config and scripts on the base branch, never the copies the step
+changed. It runs them only on a worker that can isolate them, denying them the network and
+writes outside the check's scratch folder. No worker can yet, since checks run on the host
+without an OS sandbox, so there the check finds the hooks and checks their tools but launches
+none: it fails, naming the hooks it found and why it ran none. It finds the setup and checks its
+tools the same way as Connect and `proofkin doctor`. A missing tool or hook environment fails
+the check without running the hooks, and says what is missing, on which member and how to
+install it; it never passes with a warning. Its failures go back to the model like other
+checks', and a folder's [plan conventions](plan-conventions.md) can add it with
+`verify: fmt, clippy, hooks` ([the `hooks` check](../README.md#the-hooks-check)).
 
 Proofkin's own git operations still run no repository hook: worktrees run git with
 `core.hooksPath` set to Proofkin's own folder and commit with `--no-verify`, and the clone

@@ -856,8 +856,9 @@ changes, never a whole integration test file nor the whole suite (CI runs that);
 whose work goes to a pull request uses `verify=fmt,clippy,changed` to run them before the pull \
 request opens. `changed` needs full access. The built-in `hooks` runs the repository's own \
 pre-commit and commit-msg hooks (pre-commit, husky, lefthook or a `core.hooksPath` folder) on \
-the step's changes, from the hook config on the base branch, in the checks sandbox, and fails \
-if a hook tool is missing; it needs full access.
+the step's changes, from the hook config on the base branch, only on a worker that can isolate \
+them (no network, writes only in a scratch folder; none can yet, so elsewhere it fails without \
+running them), and fails if a hook tool is missing; it needs full access.
 - `attempts=N` (1 to 5): the model tries again after failed checks or if it leaves no work \
 that a later `apply=` or pull request step needs; needs `verify=`.
 - `claims=ID,ID` (or `claim=ID`): the claims the step's checks prove.

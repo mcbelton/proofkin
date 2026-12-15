@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "HOOKS-CHECK-ISOLATED-ONLY",
+      "area": "checks",
+      "claim": "The hooks check launches the repository's hooks only on a worker that can isolate them, with no network and writes only in the check's scratch folder. Where the worker can't, as no worker can yet, it still finds the hooks but launches none: it fails, naming the hooks it found and why it ran none, and leaves the step's folder as it was and removes its scratch folder.",
+      "tests": [
+        "lib::hooks_check::hooks_are_not_launched_where_the_worker_cannot_isolate_them"
+      ]
+    }
+  ]
+}

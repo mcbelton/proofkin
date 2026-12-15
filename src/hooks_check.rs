@@ -20,7 +20,11 @@
 //! - first checks that what they need is installed, as [`crate::hook_setup`] checks it (pre-commit
 //!   and the hook environments its config needs, lefthook, Node for husky), and the scripts'
 //!   shell: checks have no network to fetch them. If anything is missing, it fails without
-//!   running a hook, saying what is missing, on which member, and how to install it.
+//!   running a hook, saying what is missing, on which member, and how to install it;
+//! - runs them only on a worker that can isolate them: no network, and writes only in the
+//!   check's scratch folder (see [`isolation`]). No worker can yet, since checks run on the
+//!   host without an OS sandbox, so it fails without launching a hook, saying which hooks it
+//!   found and why it ran none.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -498,11 +502,24 @@ fn arg_of(path: &Path) -> String {
     }
 }
 
+/// Whether this worker can run the hooks isolated, with no network and writing nowhere but the
+/// check's scratch folder, and why not when it can't. A hook is the repository's code, so the
+/// check launches none where they can't be isolated (#2523). No worker can yet: checks run on
+/// the host, without an OS sandbox.
+fn isolation() -> std::result::Result<(), String> {
+    Err(
+        "checks run on its host, with no OS sandbox to deny the hooks the network and writes \
+         outside the check's scratch folder"
+            .to_owned(),
+    )
+}
+
 /// Runs the `hooks` check in the step's folder `dir`: the pre-commit and commit-msg hooks of
 /// the repository's hook setups on the commit the step started from (`base`), on the step's
 /// change since and its commit `message`, for at most `timeout`, with the environment
 /// variables `env`. `member` is the agent it runs on, which a missing tool's result names.
-/// Passes, saying so, when there is nothing to run.
+/// Passes, saying so, when there is nothing to run, and fails without launching a hook where
+/// the worker can't isolate them (see [`isolation`]).
 pub(crate) async fn run(
     dir: &Path,
     base: Option<Base<'_>>,
@@ -510,6 +527,31 @@ pub(crate) async fn run(
     member: &str,
     timeout: Duration,
     env: &[(String, String)],
+    progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    run_with(
+        dir,
+        base,
+        message,
+        member,
+        timeout,
+        env,
+        isolation(),
+        progress,
+    )
+    .await
+}
+
+/// [`run`], with `isolated` saying whether the hooks would run isolated, and why not.
+#[allow(clippy::too_many_arguments)]
+async fn run_with(
+    dir: &Path,
+    base: Option<Base<'_>>,
+    message: Option<&str>,
+    member: &str,
+    timeout: Duration,
+    env: &[(String, String)],
+    isolated: std::result::Result<(), String>,
     mut progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
     let started = Instant::now();
@@ -537,7 +579,7 @@ pub(crate) async fn run(
         base.root
             .join(format!(".hooks-check-{}", uuid::Uuid::new_v4().simple())),
     );
-    match prepare(dir, &base, message, member, env, &scratch.0).await {
+    match prepare(dir, &base, message, member, env, &isolated, &scratch.0).await {
         Err(error) => done(
             false,
             format!("check hooks could not prepare the hooks: {error:#}"),
@@ -618,14 +660,15 @@ enum Prepared {
     },
 }
 
-/// Finds the hook setups, checks that what they need is installed, and makes the copy and the
-/// scratch config they run on, in folder `scratch`.
+/// Finds the hook setups, checks that what they need is installed and that they would run
+/// `isolated`, and makes the copy and the scratch config they run on, in folder `scratch`.
 async fn prepare(
     dir: &Path,
     base: &Base<'_>,
     message: Option<&str>,
     member: &str,
     env: &[(String, String)],
+    isolated: &std::result::Result<(), String>,
     scratch: &Path,
 ) -> Result<Prepared> {
     let no_hooks = scratch.join("no-hooks");
@@ -881,6 +924,20 @@ async fn prepare(
             ),
         ));
     }
+    if let Err(why) = isolated {
+        let mut lines = vec![format!(
+            "check hooks ran no hook: {member} can't run the repository's hooks isolated, with \
+             no network and writing only in the check's scratch folder ({why}). A hook is the \
+             repository's code, so the check runs it nowhere else. The hooks it found:"
+        )];
+        lines.extend(runs.iter().map(|hook| format!("- {}", hook.label)));
+        lines.push(
+            "Leave `hooks` out of the step's checks on this worker; Connect and `proofkin \
+             doctor` still say which hook setup the repository has."
+                .to_owned(),
+        );
+        return Ok(Prepared::Done(false, lines.join("\n")));
+    }
     // lefthook reads its config, and pre-commit's local script hooks their scripts, from the
     // repository they run in: the copy gets the base commit's.
     let restore: Vec<&str> = found
@@ -972,6 +1029,8 @@ mod tests {
         fi\n\
         echo \"no bad files\"\n";
 
+    /// Runs the check as on a worker that isolates the hooks: no worker does yet (see
+    /// [`isolation`]), so this tests what such a worker would run.
     async fn run_hooks(
         dir: &Path,
         base: &str,
@@ -981,7 +1040,17 @@ mod tests {
         env: &[(String, String)],
     ) -> CheckResult {
         let base = Base { commit: base, root };
-        run(dir, Some(base), message, "devbox", timeout, env, |_| {}).await
+        run_with(
+            dir,
+            Some(base),
+            message,
+            "devbox",
+            timeout,
+            env,
+            Ok(()),
+            |_| {},
+        )
+        .await
     }
 
     /// The hook setups the check finds at commit `base` of the repository at `dir`.
@@ -1305,6 +1374,57 @@ mod tests {
         );
         assert!(!output.contains("local hooks"), "{output}");
         assert!(!mark.exists(), "a hook ran");
+    }
+
+    /// Issue #2523: where the worker can't isolate the hooks (no network, writes only in the
+    /// check's scratch folder), the check finds them but launches none: it fails, naming the
+    /// hooks it found and why it ran none, and leaves the step's folder as it was.
+    #[tokio::test]
+    async fn hooks_are_not_launched_where_the_worker_cannot_isolate_them() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let marks = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let mark = marks.path().join("hook-ran");
+        let marking = format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", arg_of(&mark));
+        let base = repo_at(
+            dir,
+            &[
+                ("a.txt", "a\n"),
+                (".githooks/pre-commit", &marking),
+                (".githooks/commit-msg", &marking),
+            ],
+            Some(".githooks"),
+        );
+        write(dir, "a.txt", "b\n");
+        let why = isolation().expect_err("no worker isolates the hooks yet");
+
+        let base = Base {
+            commit: &base,
+            root: root.path(),
+        };
+        let result = run(
+            dir,
+            Some(base),
+            Some("Change a"),
+            "devbox",
+            Duration::from_secs(120),
+            &[],
+            |_| {},
+        )
+        .await;
+        assert!(!result.passed, "{}", result.output);
+        let output = &result.output;
+        for said in [
+            "check hooks ran no hook: devbox can't run the repository's hooks isolated",
+            why.as_str(),
+            "- core.hooksPath (.githooks/), pre-commit",
+            "- core.hooksPath (.githooks/), commit-msg",
+        ] {
+            assert!(output.contains(said), "{said:?} not in {output}");
+        }
+        assert!(!mark.exists(), "a hook ran");
+        assert_eq!(git_in(dir, &["status", "--porcelain"]), "M a.txt");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     /// Issue #2523: scripts only in a clone's `.git/hooks` aren't the repository's hook setup,
