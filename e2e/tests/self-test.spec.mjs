@@ -198,6 +198,35 @@ test.describe("focus not obscured (rule 3)", () => {
     expect(await pane(page, "scroll-padding-bottom: 64px")).toEqual([]);
     expect(await page.evaluate(() => [document.querySelector("#pane").scrollTop, document.activeElement === document.body])).toEqual([0, true]);
   });
+
+  test("fails a control out of view only when each move to it leaves it so, not when the page moved once on its own", async ({ page }) => {
+    /** A page whose #late, as it takes the focus, has 1200 px drawn above it a moment later:
+     * the first time only, or `every` time. */
+    async function moving(every) {
+      await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+        <style>body { font: 16px/1.4 sans-serif; margin: 8px; overflow-anchor: none; }</style></head><body><main>
+        <div id="above"></div>
+        <button type="button" id="first">First</button>
+        <div style="height: 1200px"></div>
+        <button type="button" id="late">Late</button>
+        <div style="height: 1200px"></div></main></body></html>`);
+      await page.evaluate((each) => {
+        const above = document.querySelector("#above");
+        let moved = false;
+        document.querySelector("#late").addEventListener("focus", () => {
+          if (moved && !each) return;
+          moved = true;
+          setTimeout(() => { above.style.height = `${above.offsetHeight + 1200}px`; }, 0);
+        });
+      }, every);
+      return focusFailures(page, { root: "body" });
+    }
+    expect(await moving(false)).toEqual([]);
+    const failures = await moving(true);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ check: "focus-obscured", rule: 3, element: 'button#late "Late"' });
+    expect(failures[0].measurement).toMatch(/^focused, it is out of view: /);
+  });
 });
 
 test.describe("rules: what fails, what is known and what only reports", () => {

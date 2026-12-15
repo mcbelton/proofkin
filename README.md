@@ -11731,8 +11731,9 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
   small one's circle (WCAG 2.5.8; a checkbox counts with the label it sits in, and a link in
   a sentence is left alone; `e2e/ux/target-size.mjs`);
 - a control that takes the focus, as Tab moves through the screen, is hidden whole under
-  something the page draws, such as a sticky footer (WCAG 2.4.11;
-  `e2e/ux/focus-obscured.mjs`, run after the screenshot);
+  something the page draws, such as a sticky footer, or out of view, each time Tab moves to it
+  from the control before (WCAG 2.4.11; `e2e/ux/focus-obscured.mjs`, run after the
+  screenshot);
 - on the Inbox's request from outside, whose text holds an `<img onerror>`, a remote Markdown
   image, zero-width and bidi characters, an HTML comment and a link whose text hides its host
   (`UNTRUSTED` in [e2e/agent/seed.mjs](e2e/agent/seed.mjs)): the page sends a request to a
