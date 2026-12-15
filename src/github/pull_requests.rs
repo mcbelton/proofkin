@@ -116,6 +116,7 @@ impl GithubCredentials {
                 "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
                         id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
+                        author { login }
                         mergedBy { login }
                         commits(last: 1) { nodes { commit { oid statusCheckRollup { state
                             contexts(first: 100) { pageInfo { hasNextPage } nodes {

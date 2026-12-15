@@ -1,0 +1,50 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-SUPERSEDES-LINE",
+      "area": "plans",
+      "claim": "Issue #2529: a plan's supersedes: line names the pull requests it takes over, as #N (in the repository of its steps' folders) or owner/repo#N, separated by commas or spaces, over one line or several, and the plan keeps them, also as saved. The plan check refuses a supersedes: line that names none, an entry written otherwise, one named twice whatever the repository's case, and a wait: line for one of them, whichever line comes first.",
+      "tests": [
+        "lib::plan::waits::supersedes_lines_name_the_pull_requests_a_plan_takes_over_and_refuse_bad_ones"
+      ]
+    },
+    {
+      "id": "PLAN-SUPERSEDES-NO-WAIT",
+      "area": "plans",
+      "claim": "Issue #2529: where a repository's plan conventions say wait: overlapping, the open pull requests a plan supersedes make no wait, at drafting or at its start, while the other open pull requests that change the same files still do; a pull request of another repository with the same number doesn't take one out.",
+      "tests": [
+        "lib::plan::conventions::a_plan_makes_no_overlap_wait_for_the_pull_requests_it_supersedes"
+      ]
+    },
+    {
+      "id": "PLAN-SUPERSEDES-DESCRIPTION",
+      "area": "pull-requests",
+      "claim": "Issue #2529: the pull request a plan with a supersedes: line opens names those pull requests in its description, after the issues it closes: #N for those of its own repository, owner/repo#N for others, each once, leaving out entries written otherwise; a plan without any adds no line. A pull request step's card names a peer before v0.56.19, which opens it without the line.",
+      "tests": [
+        "lib::pulls::a_description_names_the_pull_requests_its_plan_supersedes",
+        "lib::plan::checking::a_pull_request_steps_card_names_a_peer_before_superseded_pull_requests_are_named"
+      ]
+    },
+    {
+      "id": "PLAN-SUPERSEDES-CLOSE",
+      "area": "pull-requests",
+      "claim": "Issue #2529: once a plan's pull request merges, the boss closes each pull request the plan supersedes in that repository that is still open, after a comment naming the merged pull request and its link; one Dependabot or Renovate opened gets the comment only, since its bot closes it itself; those already merged or closed stay as they are, one whose comment fails stays open, and those of another repository, or the merged pull request itself, aren't touched. It closes none unless GitHub reports its own pull request merged from its step's branch, and only for a GitHub pull request.",
+      "tests": [
+        "lib::plan::superseded::a_merged_pull_request_closes_the_open_ones_it_supersedes_and_leaves_the_rest",
+        "lib::plan::superseded::a_dependency_bots_superseded_pull_request_gets_a_comment_and_isnt_closed",
+        "lib::plan::superseded::nothing_is_closed_unless_github_reports_the_plans_pull_request_merged_from_its_branch",
+        "lib::plan::superseded::a_superseded_pull_request_whose_comment_fails_stays_open",
+        "lib::plan::superseded::only_the_superseded_pull_requests_in_the_merged_ones_repository_are_closed",
+        "lib::plan::superseded::only_a_github_pull_request_can_close_the_ones_it_supersedes"
+      ]
+    },
+    {
+      "id": "PLAN-SUPERSEDES-DRAFTER",
+      "area": "plans",
+      "claim": "Issue #2529: the plan language the drafter reads describes the supersedes: line among the plan's settings, and the drafter is told to write it when the goal or the issue says the plan takes over pull requests, naming each one the goal names, once, and no other, with no wait: line for any of them; the example line it is shown checks out, and a wait for one of its pull requests doesn't.",
+      "tests": [
+        "lib::plan_draft::the_drafter_writes_supersedes_naming_each_pull_request_a_take_over_goal_names"
+      ]
+    }
+  ]
+}

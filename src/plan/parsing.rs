@@ -138,6 +138,7 @@ impl Plan {
         let mut checks = None;
         let mut waits = Vec::new();
         let mut wait_off = false;
+        let mut supersedes = Vec::new();
         let mut priority = None;
         let mut errors = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
@@ -268,8 +269,13 @@ impl Plan {
                     wait_off = true;
                     Ok(())
                 } else {
-                    waits::parse_line(rest, &mut waits)
+                    waits::parse_line(rest, &mut waits).and_then(|()| match waits.last() {
+                        Some(wait) => waits::refuse_superseded_wait(wait, &supersedes),
+                        None => Ok(()),
+                    })
                 }
+            } else if let Some(rest) = line.strip_prefix("supersedes:") {
+                waits::parse_supersedes(rest, &mut supersedes, &waits)
             } else if let Some(rest) = line.strip_prefix("priority:") {
                 if priority.is_some() {
                     Err(anyhow!("priority: is given twice; a plan has one"))
@@ -314,6 +320,7 @@ impl Plan {
             checks,
             waits,
             wait_off,
+            supersedes,
             priority,
         };
         (plan.validate().map(|()| plan), untracked)
@@ -817,6 +824,11 @@ request: merged), or until plan N (running or run here) has finished with its pu
 merged. A plan may have several, each once. If what it waits for fails, or is closed as not \
 planned, the plan waits for its owner. Use it for plans that change the same files as a \
 running plan, so their pull requests don't conflict.
+- `supersedes: #N, owner/repo#N`: the pull requests the plan takes over, redoing their work in \
+its own (`#N`: a pull request of the repository its steps' folders are in); commas or spaces \
+between them, each once, and several lines add up. They make the plan no wait: `wait: \
+overlapping` adds none for them, and the plan has no `wait:` line for one, since each closes \
+only once the plan's own pull request merges.
 - A step: `id [after a,b] [approve|team|pr] who [or #squad] [using provider] [options] what to do`.
 
 A step's id is letters, digits, '-', '_' or '.', and unique in the plan. `after a,b` runs it \

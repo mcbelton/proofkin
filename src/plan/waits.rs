@@ -109,6 +109,78 @@ pub(crate) fn parse_line(rest: &str, waits: &mut Vec<Wait>) -> Result<()> {
     Ok(())
 }
 
+/// Whether `a` and `b` name the same issue or pull request as plan text writes them: the same
+/// number, in the same repository (whatever its case) or both in the plan's own.
+fn same_named(a: &NamedIssue, b: &NamedIssue) -> bool {
+    a.number() == b.number()
+        && match (a.repo(), b.repo()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+}
+
+/// Reads a `supersedes:` line's value (#2529) into `superseded`: the pull requests the plan
+/// takes over, `#N` (in the repository of its steps' folders) or `owner/repo#N`, separated by
+/// commas or spaces. Refuses one that isn't written so, one named twice, and one the plan
+/// waits for (`waits`): it closes only once the plan's own pull request merges.
+pub(crate) fn parse_supersedes(
+    rest: &str,
+    superseded: &mut Vec<NamedIssue>,
+    waits: &[Wait],
+) -> Result<()> {
+    let entries: Vec<&str> = rest
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        bail!(
+            "supersedes: needs the pull requests the plan takes over, e.g. supersedes: #2502, \
+             owner/repo#7"
+        );
+    }
+    for entry in entries {
+        let number_ok = entry
+            .rsplit_once('#')
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|d| d.is_ascii_digit()));
+        let pull = NamedIssue::parse(entry)
+            .filter(|_| number_ok)
+            .ok_or_else(|| {
+                anyhow!("supersedes: takes pull requests as #N or owner/repo#N, got {entry:?}")
+            })?;
+        if superseded.iter().any(|p| same_named(p, &pull)) {
+            bail!("supersedes: {pull} is given twice");
+        }
+        for wait in waits {
+            refuse_superseded_wait(wait, std::slice::from_ref(&pull))?;
+        }
+        superseded.push(pull);
+    }
+    Ok(())
+}
+
+/// Refuses `wait` when it waits for one of `superseded`, the pull requests the plan takes
+/// over: that wait would never end, since such a pull request closes only once the plan's own
+/// merges (#2529).
+pub(crate) fn refuse_superseded_wait(wait: &Wait, superseded: &[NamedIssue]) -> Result<()> {
+    match wait {
+        Wait::Issue(issue) if superseded.iter().any(|p| same_named(p, issue)) => bail!(
+            "wait: {issue} waits for a pull request the plan supersedes (supersedes: {issue}), \
+             which closes only once the plan's own pull request merges: leave out the wait: line"
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `superseded`, a plan's `supersedes:` pull requests, names pull request `number` of
+/// repository `repo` (`owner/repo`), which the plan's steps' folders are in: a bare `#N` is
+/// one of theirs.
+pub fn supersedes(superseded: &[NamedIssue], repo: &str, number: u64) -> bool {
+    superseded.iter().any(|pull| {
+        pull.number() == number && pull.repo().is_none_or(|r| r.eq_ignore_ascii_case(repo))
+    })
+}
+
 /// A wait of a running plan as its card shows it: what it says, and whether it waits for its
 /// owner (what it waits for failed or was closed as not planned).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1857,6 +1929,77 @@ mod tests {
             (
                 "wait: plan 4\nwait: Plan 4\na @w:f Do",
                 "line 2: wait: plan 4 is given twice",
+            ),
+        ] {
+            let err = Plan::parse(text).unwrap_err().to_string();
+            assert!(err.contains(said), "{text:?}: {err}");
+        }
+    }
+
+    /// Issue #2529: `supersedes:` names the pull requests a plan takes over, `#N` or
+    /// `owner/repo#N`, separated by commas or spaces, over one line or several; the plan keeps
+    /// them, also as saved. The plan check refuses a line that names none, an entry written
+    /// otherwise (a bare number, a repository without its number), one given twice (whatever
+    /// the repository's case) and one the plan waits for, whichever line comes first: that
+    /// wait would never end.
+    #[test]
+    fn supersedes_lines_name_the_pull_requests_a_plan_takes_over_and_refuse_bad_ones() {
+        let plan = Plan::parse(
+            "supersedes: #2502, Acme/App#2506\nsupersedes: other/lib#9 #3\nwait: #4\na @w:f Do",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.supersedes,
+            [
+                NamedIssue::Local(2502),
+                NamedIssue::Qualified {
+                    repo: "Acme/App".into(),
+                    number: 2506,
+                },
+                NamedIssue::Qualified {
+                    repo: "other/lib".into(),
+                    number: 9,
+                },
+                NamedIssue::Local(3),
+            ]
+        );
+        assert!(plan.supersedes_pull("acme/app", 2502));
+        assert!(plan.supersedes_pull("acme/app", 2506));
+        assert!(!plan.supersedes_pull("other/lib", 2506));
+        assert!(plan.supersedes_pull("other/lib", 9));
+        assert!(!plan.supersedes_pull("acme/app", 9));
+        let saved: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(saved.supersedes, plan.supersedes);
+        assert!(Plan::parse("a @w:f Do").unwrap().supersedes.is_empty());
+
+        for (text, said) in [
+            (
+                "supersedes:\na @w:f Do",
+                "line 1: supersedes: needs the pull requests the plan takes over",
+            ),
+            (
+                "supersedes: 2502\na @w:f Do",
+                "line 1: supersedes: takes pull requests as #N or owner/repo#N, got \"2502\"",
+            ),
+            ("supersedes: #12, acme/app\na @w:f Do", "got \"acme/app\""),
+            ("supersedes: #+5\na @w:f Do", "got \"#+5\""),
+            ("supersedes: #0\na @w:f Do", "got \"#0\""),
+            ("supersedes: dependabot\na @w:f Do", "got \"dependabot\""),
+            (
+                "supersedes: #12, #12\na @w:f Do",
+                "line 1: supersedes: #12 is given twice",
+            ),
+            (
+                "supersedes: acme/app#7\nsupersedes: Acme/App#7\na @w:f Do",
+                "line 2: supersedes: Acme/App#7 is given twice",
+            ),
+            (
+                "wait: #2502\nsupersedes: #2502\na @w:f Do",
+                "line 2: wait: #2502 waits for a pull request the plan supersedes",
+            ),
+            (
+                "supersedes: acme/app#7\nwait: acme/app#7\na @w:f Do",
+                "line 2: wait: acme/app#7 waits for a pull request the plan supersedes",
             ),
         ] {
             let err = Plan::parse(text).unwrap_err().to_string();

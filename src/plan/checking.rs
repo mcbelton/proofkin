@@ -286,6 +286,19 @@ pub(super) fn work_item_version_note(peer: &PeerInfo) -> Option<String> {
     ))
 }
 
+/// What a pull request step's card says when its plan supersedes pull requests but `peer`
+/// runs a release from before [`crate::pulls::SUPERSEDES_SINCE`], which opens the pull request
+/// without naming them (#2529). The boss still closes them once it merges.
+pub(super) fn supersedes_version_note(peer: &PeerInfo) -> Option<String> {
+    let since = crate::pulls::SUPERSEDES_SINCE;
+    let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
+    Some(format!(
+        "its pull request won't name the pull requests the plan supersedes: {} runs v{version} \
+         (v{since} names them)",
+        peer.name
+    ))
+}
+
 /// What the check says of a step that names skills only its folder's repository keeps
 /// (`names`, see [`Skills::sections_in`]) when peers `able` to run it are from before
 /// [`crate::repository_skills::SINCE`]: they don't read repository skills, so they would run
@@ -3081,6 +3094,24 @@ ship after build pr #any:app",
             ))
         );
         assert_eq!(work_item_version_note(&peers[1]), None);
+    }
+
+    /// Issue #2529: a pull request step of a plan that supersedes pull requests names, on its
+    /// card, a peer from before pull requests name them: its description wouldn't.
+    #[test]
+    fn a_pull_request_steps_card_names_a_peer_before_superseded_pull_requests_are_named() {
+        let since = crate::pulls::SUPERSEDES_SINCE;
+        let mut peers = worktree_peers(&["old", "new"]);
+        peers[0].version = Some("0.56.18".into());
+        peers[1].version = Some(since.into());
+        assert_eq!(
+            supersedes_version_note(&peers[0]),
+            Some(format!(
+                "its pull request won't name the pull requests the plan supersedes: old runs \
+                 v0.56.18 (v{since} names them)"
+            ))
+        );
+        assert_eq!(supersedes_version_note(&peers[1]), None);
     }
 
     /// Issue #2309: a fan-in goes only to a peer whose release merges the work of each step it
