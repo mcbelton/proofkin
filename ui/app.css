@@ -3317,11 +3317,12 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
   position: sticky; bottom: 0; z-index: 1; background: var(--bg);
   border-top: 1px solid var(--border); padding-block: 10px 12px;
 }
-/* The footer's actions: Run plan and Schedule… on their line, the unsaved changes and the
-   error under them when they don't fit beside them. */
+/* The footer's actions: Run plan and Schedule… together on their line, the unsaved changes and
+   the error under them when they don't fit beside them. */
 .editor-actions {
   flex: 1 1 240px; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; align-items: center; gap: 8px;
 }
+.editor-buttons { flex: none; display: flex; align-items: center; gap: 8px; }
 /* Beside the choices, the buttons line up with their fields, which sit under a 12.5 px label. */
 @media (min-width: 1181px) {
   .editor-foot:has(> :is(.plan-track, .plan-kind, .plan-models):not([hidden])) > .editor-actions { padding-top: calc(12.5px * 1.5 + 3px); }

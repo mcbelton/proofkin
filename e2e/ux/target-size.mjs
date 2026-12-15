@@ -8,7 +8,8 @@
 // A target is a control a pointer can press: a link, button, field, summary, a widget role or
 // anything in the tab order. A checkbox or radio inside its label (a chip), or beside a label
 // that toggles it, is as big as the two together. A link or button in a line of text (drawn
-// inline) is the SC's inline exception, and a disabled control is no target.
+// inline) is the SC's inline exception, and a disabled control is no target, nor one scrolled
+// or cut wholly out of a box that clips it, which isn't drawn where it is.
 //
 // targetSize is self-contained (Playwright sends its source to the page), so it uses nothing
 // from outside its own body.
@@ -52,6 +53,20 @@ export function targetSize({ root = "body", min = 24 } = {}) {
     "[role=slider]", "[role=separator][tabindex]", "[tabindex]:not([tabindex^='-'])",
   ].join(", ");
   const disabled = (el) => el.matches(":disabled") || el.closest("[aria-disabled=true], [inert]");
+  /** A target scrolled or cut out of a box that clips it, such as a card under the bottom of a
+   * scrolling list, behind the list's sticky footer: it isn't drawn there, so nothing presses it. */
+  const clippedOut = (el) => {
+    const r = el.getBoundingClientRect();
+    for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (s.overflowX === "visible" && s.overflowY === "visible") continue;
+      const b = p.getBoundingClientRect();
+      const left = b.left + p.clientLeft;
+      const top = b.top + p.clientTop;
+      if (r.right <= left || r.left >= left + p.clientWidth || r.bottom <= top || r.top >= top + p.clientHeight) return true;
+    }
+    return false;
+  };
   /** A link or button drawn inline in a line of text. */
   const inline = (el) => {
     if (getComputedStyle(el).display !== "inline") return false;
@@ -81,7 +96,7 @@ export function targetSize({ root = "body", min = 24 } = {}) {
 
   const targets = [];
   for (const el of scope.querySelectorAll(TARGET)) {
-    if (!visible(el) || helper(el) || disabled(el) || inline(el)) continue;
+    if (!visible(el) || helper(el) || disabled(el) || inline(el) || clippedOut(el)) continue;
     const r = box(el);
     targets.push({ el, r, small: r.width < min - 0.05 || r.height < min - 0.05, cx: (r.left + r.right) / 2, cy: (r.top + r.bottom) / 2 });
   }
