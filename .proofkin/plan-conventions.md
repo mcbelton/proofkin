@@ -37,6 +37,8 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   in the same plan and pull request (for example #2187 with #1847). Each step names the issue
   it does (`issue=#N`), so they share one docs step, one review and one CI run. Leave
   unrelated issues out.
+- A change to a rule on untrusted or unrelated text, responsible AI, privacy, compliance, or
+  showing and posting updates `docs/trust.md` in the same change.
 - Run steps in parallel where nothing ties them. Independent parts that can go in separate
   pull requests run as separate chains side by side, each with its own pull request. Parts of
   one pull request that don't need each other's work (code in one area, the web UI, the docs)

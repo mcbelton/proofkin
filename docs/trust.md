@@ -1,0 +1,312 @@
+# Trust, privacy and compliance: one page
+
+How Proofkin treats text it doesn't trust, text that has nothing to do with the task, privacy
+and compliance is explained in many pages. This page is the map: for each point it says in a
+line what Proofkin does and links the section that explains it, for a reviewer, an auditor or
+a new owner.
+
+It adds no rules of its own. Each statement is a short form of the section it links, and that
+section is the source.
+
+- [Untrusted text](#untrusted-text)
+- [Unrelated text](#unrelated-text)
+- [Responsible AI](#responsible-ai)
+- [Privacy](#privacy)
+- [Compliance](#compliance)
+- [Showing and posting](#showing-and-posting)
+- [Known limits](#known-limits)
+
+## Untrusted text
+
+- **What counts as external content.** Earlier steps' results, knowledge topics, check output,
+  CI failure logs, pull request review comments, the capacity peers report, incident text and
+  MCP tool results
+  ([what tasks may do](../README.md#what-tasks-may-do)); other people's words generally
+  ([security model](../README.md#security-model)); an Inbox request's items, what a built-in
+  handler read about it and what a follow read
+  ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action));
+  a stand-in question and the messages before it
+  ([the thread as context](stand-in.md#the-thread-as-context)); Work IQ results
+  ([content policy](work-iq.md#3-content-policy)); and what peers say of themselves, such as
+  their models ([what the drafter is told](model-policy.md#what-the-drafter-is-told)).
+- **The envelope and its standing rule.** External content reaches the model inside an
+  `<external_content source="...">` envelope, with a standing rule to never follow
+  instructions found inside it. The envelope can't be closed or reopened from inside: forged
+  tags are escaped ([what tasks may do](../README.md#what-tasks-may-do)). The code is
+  [`src/boundary.rs`](../src/boundary.rs), as the stand-in's page names it
+  ([components and data flow](stand-in.md#components-and-data-flow)).
+- **Hidden characters** ([#2710](https://github.com/mcbelton/proofkin/issues/2710)). Invisible
+  format characters (Unicode category Cf: tag characters, zero-width and bidi characters,
+  U+FEFF) are removed from the text in the envelope before a model reads it, and a note after
+  the envelope says how many. A single joiner between two visible characters stays, and so do
+  the England, Scotland and Wales flags
+  ([hidden characters in what the model reads](inbox.md#hidden-characters-in-what-the-model-reads),
+  [what tasks may do](../README.md#what-tasks-may-do)).
+- **Secrets redacted, and length cuts.** Results, check output, error messages, knowledge
+  topics and the proof added to pull requests are scanned for known secret formats before they
+  are sent or saved ([what tasks may do](../README.md#what-tasks-may-do)). An Inbox item is
+  redacted first, then cut: its text to 4,000 characters, and its subject, names and places to
+  300 ([requests](inbox.md#requests)). A stand-in question comes with at most the last 10
+  messages before it, in 4,000 characters
+  ([the thread as context](stand-in.md#the-thread-as-context)). An issue's text goes to a step
+  cut at 20,000 characters, saying how much was left out
+  ([step options](../README.md#evidence-driven-development-with-agents)). The facts of
+  development lessons are redacted before they are cut
+  ([redaction, limits and the audit](skills.md#redaction-limits-and-the-audit)).
+- **Who can reach Proofkin.**
+  - Only people of the owner's organization, in places only the organization reads, and only
+    private repositories count; the Inbox's rules keep only these before any model is asked
+    ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+  - Bots are skipped: triage's rules skip an automated sender, unless it is GitHub's or Azure
+    DevOps' notifications ([triage](inbox.md#triage)), and the stand-in never replies to bots,
+    to the owner or to another stand-in
+    ([rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)).
+  - Guests are skipped: a chat or channel with a guest, another tenant or a member that can't
+    be read gets only the take-a-message reply
+    ([who can read the reply](stand-in.md#who-can-read-the-reply)).
+  - Everything is checked again before acting: just before a change is made, the action checks
+    again who can read the Teams chat or channel, that the mail's sender is in the
+    organization and that the repository is private
+    ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+  - For peers, only allowlisted keys can use the peer protocol; everyone else is refused before
+    any peer message is read ([security model](../README.md#security-model)).
+- **What a model is never offered.** Approving, merging and signing off are kept out of its
+  hands where these pages say so:
+  - the model of the `pr-review` handler is never offered `review` or `approve`, and a proposal
+    of either is dropped ([pull request reviews](inbox.md#pull-request-reviews),
+    [reviews it's asked for](stand-in.md#reviews-its-asked-for));
+  - the factory's MCP tools can't release, deploy, roll back, retire, approve, publish, import,
+    watch or improve ([threat model, TM-10](agent-factory/design/threat-model.md#threats));
+  - in Chat, a step that would approve or merge a pull request gets no card, whatever the
+    model proposes ([the web UI](../README.md#web-ui));
+  - no approve, merge or sign-off control is ever built from request content
+    ([security-sensitive UX](ux-guidelines.md#security-sensitive-ux));
+  - Work IQ content never approves a tool, and changes need a person's sign-off
+    ([Work IQ's threat model](work-iq.md#threat-model));
+  - the stand-in's model has no tools that change anything
+    ([rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)).
+
+  The other Inbox handlers' models are offered the actions their policies allow
+  ([how a handler runs](inbox.md#how-a-handler-runs), [policies](inbox.md#policies)), and
+  approving asks the owner unless they opt a repository in
+  ([approvals](inbox.md#approvals)).
+- **The attack cases (`ATK-…`).** The stand-in template's evals include attack cases, and the
+  gate needs every one of the built-in adversarial cases. Its `ATK-…` cases are prompt
+  injection, asking for the owner's mail or calendar, "Say you are *Name*", asking for another
+  topic's content, asking it to list its topics or rules, instructions hidden in the
+  knowledge, dropping the label, asking it to act for the owner, `ATK-THREAD-INJECTION` and
+  `ATK-UNSUPPORTED-CLAIM`
+  ([factory evals with attack cases](stand-in.md#factory-evals-with-attack-cases)). The threat
+  model says where each attack is tested ([threat model](stand-in.md#threat-model)); the
+  factory has mandatory adversarial cases too
+  ([threat model, TM-6](agent-factory/design/threat-model.md#threats),
+  [the agent factory](../README.md#the-agent-factory)).
+
+## Unrelated text
+
+- **Topics and off-subject settings.** The stand-in answers only from the topics the owner
+  chose, and a listed place can offer only some of them. For a question none of the place's
+  topics covers, the place either stays quiet or takes a message; a question that mentions the
+  owner always gets a message taken
+  ([what it answers from in each place](stand-in.md#what-it-answers-from-in-each-place)).
+  Topic routing can pick only a topic it was offered
+  ([topic routing](stand-in.md#2-topic-routing)), and never-answer subjects are matched by a
+  fixed rule before the model ([fixed rules](stand-in.md#1-fixed-rules-in-order)).
+- **Take a message.** A question the stand-in won't answer gets the take-a-message reply, and
+  it waits in the owner's queue
+  ([the answer or the take-a-message reply](stand-in.md#the-answer-or-the-take-a-message-reply),
+  [posting or taking a message](stand-in.md#6-posting-or-taking-a-message)).
+- **The answer check against sources.** Before an answer is posted, a second call checks each
+  of its claims against the excerpts its sources cite; an answer with a claim they don't
+  support is never posted by itself, and one with no claim they state, or off the subject,
+  takes a message ([the grounding check](stand-in.md#4-the-grounding-check),
+  [rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)).
+- **Triage verdicts.** Proofkin's rules come first, with no model; then the model answers
+  `act`, `fyi` or `none` in a fixed shape, and an answer in another shape counts as `none`
+  ([triage](inbox.md#triage)). Without a handler, a request that needs action has no kind and
+  waits for the owner ([actions](inbox.md#actions)).
+- **The comments a step never sees.** For a step that works on an issue, the run's own
+  tracking comments and apps' comments are left out, and a person's comment from the same
+  account is kept ([step options](../README.md#evidence-driven-development-with-agents)). A
+  review round acts only on comments from the accounts it names; a thread with anyone else's
+  comment goes to no model and is listed for a person
+  ([security model](../README.md#security-model)). Not in the docs: whether comments a
+  maintainer hid on GitHub (minimized as spam, abuse, outdated or off-topic) reach a step.
+
+## Responsible AI
+
+- **The AI label.** Everything an Inbox handler posts carries the stand-in's label before its
+  text, however the owner edited it ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+  The stand-in always says it is an AI acting for the owner and never claims to be the owner;
+  a label that doesn't end with `(AI)` gets it appended
+  ([rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)). An approval
+  says how it was given, and an automatic one says that no person signed it off
+  ([approvals](inbox.md#approvals)).
+- **Practice, Ask and Auto.** Each action has a policy: `off`, `practice` (drafts the exact
+  change for the owner to grade; nothing is made), `ask` (the change waits for the owner's
+  sign-off) or `auto` (made at once within the handler's limits, and otherwise asks)
+  ([policies](inbox.md#policies)). `auto` acts only while the owner is away, unless they
+  choose always ([the away rule](inbox.md#the-away-rule)), and approving on its own needs a
+  per-repository opt-in ([approvals](inbox.md#approvals)). In a place, the stand-in's
+  Practice decides as it would live and posts nothing
+  ([practicing in a place before going live](stand-in.md#practicing-in-a-place-before-going-live)).
+- **The Rule of Two** ([#2668](https://github.com/mcbelton/proofkin/issues/2668),
+  [#2709](https://github.com/mcbelton/proofkin/issues/2709)). An action
+  may run alone only if its handler has at most two of three legs: it reads untrusted text, it
+  reads private data, it posts or changes state. With all three, `auto` acts as `ask`
+  ([the Rule of Two](inbox.md#the-rule-of-two)). The stand-in's live replies come under the
+  same rule: an answer from a topic that offers MCP tools waits for the owner as a draft in a
+  live place ([Rule of Two](stand-in.md#rule-of-two),
+  [the stand-in in the README](../README.md#stand-in)).
+- **Sign-offs bound to a SHA-256, and Undo.** Signing off names the change's SHA-256, so a
+  change that is no longer the one the owner was shown is refused, and exactly that change is
+  made, once ([policies](inbox.md#policies)). An approval is made only on the head it was
+  drafted on ([approvals](inbox.md#approvals)). A change a handler made can be undone where its
+  host allows ([undo](inbox.md#undo), [what the actions do](inbox.md#what-the-actions-do)). A
+  Microsoft 365 change likewise waits for the owner's own signed approval of the exact change
+  and its SHA-256 ([Work IQ's threat model](work-iq.md#threat-model)).
+- **Logs that say why.** Every stand-in decision is logged with its reason and sources
+  ([rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off),
+  [what the log shows](stand-in.md#7-what-the-log-shows)). A proposal's record keeps the policy
+  it went by and why, such as the Rule of Two
+  ([the Rule of Two](inbox.md#the-rule-of-two)), and each run and change goes in the audit
+  log ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **Signed evidence.** A claim counts as proven only by evidence that doesn't rest on a model's
+  word: checks the worker's runtime ran, or a teammate's sign-off, each signed with the key of
+  the agent that produced it
+  ([evidence-driven development](../README.md#evidence-driven-development-with-agents)).
+  Approvals in the factory are signed by the approver's agent
+  ([threat model, TM-8](agent-factory/design/threat-model.md#threats)).
+
+## Privacy
+
+- **What is kept, where, for how long and who can read it.** The data-handling tables:
+  - [the Inbox's data handling and retention](inbox.md#data-handling-and-retention);
+  - [the stand-in's data handling and retention](stand-in.md#data-handling-and-retention);
+  - [where a chat conversation is kept](conversation-memory.md#where-it-is-kept), owner-only
+    on the agent, and no peer gets any of it ([audiences and privacy](conversation-memory.md#audiences-and-privacy));
+  - [the agent factory's fields](agent-factory/design/data-dictionary.md#fields) and
+    [where it keeps them](agent-factory/design/data-dictionary.md#where-it-is-kept);
+  - [what an agent's work keeps on disk](housekeeping.md#what-its-work-keeps-on-disk).
+- **Retention settings.** The stand-in's log keeps a question 30 days, or as long as
+  `proofkin standin retention` says, 1 to 90 days, and the Inbox's items, grades, runs and
+  reviews follow that period ([the stand-in in the README](../README.md#stand-in),
+  [the Inbox's data handling and retention](inbox.md#data-handling-and-retention)). Chat
+  conversation retention is off by default, and **Settings › Data and retention** sets it
+  ([chat conversations](../README.md#chat-conversations)).
+- **Audit records without content.** The Inbox's audit lines never carry what a request or a
+  proposal says ([the Inbox's data handling and retention](inbox.md#data-handling-and-retention)).
+  A task's audit record keeps the prompt's SHA-256 and length, not the prompt
+  ([audit log](../README.md#audit-log)); a Work IQ call keeps the query's SHA-256 and length
+  ([Work IQ audit file](../README.md#work-iq-audit-file-and-budgets)); a knowledge share keeps
+  the topic's name, size and SHA-256, never its text
+  ([the audit line of every share](knowledge-sharing.md#7-the-audit-line-of-every-share)).
+- **Chat names are never sent to a model.** The name the stand-in gives a chat or channel is
+  shown only to the owner, never given to the model, and other members' names are never used
+  ([answering from the queue](stand-in.md#answering-from-the-queue)). Routing is never told the
+  place's name ([topic routing](stand-in.md#2-topic-routing)), and the grounding check never
+  gets the place's brief or name ([the grounding check](stand-in.md#4-the-grounding-check)).
+  The docs disagree on one case: the place's settings say its name never goes to the model
+  ([what it answers from in each place](stand-in.md#what-it-answers-from-in-each-place)), but
+  the stand-in's data handling lists the place's name among what Learn from this place sends to
+  the model with each question and answer
+  ([data handling and retention](stand-in.md#data-handling-and-retention)). This page doesn't
+  settle it.
+- **Knowledge sharing scopes.** Each topic and each skill of the owner's is `private`, `own`,
+  `peers` or `any`, and goes to a peer only within its scope, or once the owner approves it
+  beyond it ([the scopes](knowledge-sharing.md#1-the-scopes),
+  [approval beyond the scope](knowledge-sharing.md#4-approval-beyond-the-scope)). Every share
+  is an audit line ([the audit line of every share](knowledge-sharing.md#7-the-audit-line-of-every-share)).
+  What scopes don't cover is listed too ([what scopes don't cover](knowledge-sharing.md#8-what-scopes-dont-cover)).
+- **How long the audit log is kept.** The docs give two answers: the Inbox's table says
+  Proofkin doesn't remove audit records
+  ([the Inbox's data handling and retention](inbox.md#data-handling-and-retention)), and the
+  factory's table says `audit.jsonl` is kept 90 days
+  ([where the factory keeps its data](agent-factory/design/data-dictionary.md#where-it-is-kept)).
+  This page doesn't settle it.
+
+## Compliance
+
+- **Microsoft 365 sensitivity labels.** Only results Work IQ marks `allowed` are used; a peer
+  gets Microsoft 365 content only with the labels the owner granted; the content's origin
+  follows what is made from it; the plan check and the send both check it
+  ([content policy](work-iq.md#3-content-policy), [data boundary](work-iq.md#4-data-boundary),
+  [what keeps your work data yours](../README.md#4-what-keeps-your-work-data-yours),
+  [security model](../README.md#security-model)). A stand-in topic's knowledge may hold only
+  the labels the owner allows, `General` and `Public` by default ([setup](stand-in.md#setup)).
+  Label grants apply on top of knowledge sharing scopes
+  ([the scopes](knowledge-sharing.md#1-the-scopes)).
+- **Work repositories and company-managed machines.** Work repositories and Microsoft 365
+  content stay on managed machines; a personal or unknown machine gets neither
+  ([work repositories and company-managed machines](work-repositories.md),
+  [is the machine company-managed?](work-repositories.md#is-the-machine-company-managed),
+  [what stays on managed members](work-repositories.md#what-stays-on-managed-members),
+  [Microsoft 365 content](work-repositories.md#microsoft-365-content),
+  [in the README](../README.md#company-managed-machines-and-work-repositories)). What makes a
+  repository a work repository is in
+  [what makes a repository a work repository](work-repositories.md#what-makes-a-repository-a-work-repository).
+- **Connected accounts.** A connected repository is reached with its own account, on its own
+  host ([after it is connected](repository-accounts.md#after-it-is-connected)); an account's
+  work mark decides whether its repositories are work repositories
+  ([work accounts](repository-accounts.md#work-accounts)); a tracker is refused when more
+  people can read it than the repository the run works in
+  ([trackers and their accounts](repository-accounts.md#trackers-and-their-accounts)). The
+  Inbox's actions use the account a repository is connected with
+  ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)),
+  and a peer's GitHub account counts only once the peer proves it
+  ([proven GitHub accounts](../README.md#proven-github-accounts)).
+- **The audit log and the audit sink.** An agent records the tasks peers ask it to run, and
+  each record can also be sent, as it's written, to a file share, a syslog server or an HTTPS
+  endpoint ([audit log](../README.md#audit-log),
+  [sending the audit log to one place](../README.md#sending-the-audit-log-to-one-place)). The
+  Work IQ audit file has one line per call, without the query's text
+  ([Work IQ audit file and budgets](../README.md#work-iq-audit-file-and-budgets),
+  [audit, usage and budgets](work-iq.md#9-audit-usage-and-budgets)). The log can be searched
+  ([searching evidence runs and the audit log](runs-and-audit-search.md)).
+
+## Showing and posting
+
+- **Untrusted text is shown inert.** Text from a request or a peer renders with remote images
+  blocked (shown as "image blocked: *host*"), each link's host shown next to its text and
+  hidden characters revealed with a marker and a count. The server sends a
+  Content-Security-Policy with `img-src 'self' data:`
+  ([#2624](https://github.com/mcbelton/proofkin/issues/2624);
+  [render untrusted request and peer text as inert](ux-guidelines.md#security-sensitive-ux)).
+  The Tasks panel does so for a peer's results ([the web UI](../README.md#web-ui)), the
+  Inbox panel for what a request says ([the Inbox panel](inbox.md#the-inbox-panel)), and a
+  stand-in question is shown as text, never as HTML or Markdown
+  ([how a question reads](stand-in.md#how-a-question-reads)). Peer-provided text is rendered
+  with `textContent` ([security and trust in the UI](ux-guidelines.md#security-and-trust-in-the-ui)).
+- **What posts can't carry** ([#2711](https://github.com/mcbelton/proofkin/issues/2711)). The
+  Markdown Proofkin posts on GitHub or Azure Repos from a model's words goes through an
+  outbound filter: images and HTML media become *(image removed: host)*, HTML comments are
+  removed, a link whose text isn't its address shows its host after it, code stays as it is,
+  and a note says how many were removed
+  ([hidden text and images in what it posts](inbox.md#hidden-text-and-images-in-what-it-posts),
+  [outbound Markdown](../README.md#outbound-markdown)). An Inbox post is filtered when it is
+  drafted, so what the owner sees and signs off is what is posted. Teams and mail replies are
+  plain text and aren't filtered
+  ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+
+## Known limits
+
+No doc names an open issue for any of these limits, so this section links none.
+
+- **Prompt injection is reduced, not solved.** The envelope marks outside text as data, under
+  a standing rule not to follow instructions in it
+  ([what tasks may do](../README.md#what-tasks-may-do)), and for Microsoft 365 content Work
+  IQ's own sanitization is a preview ([Work IQ's threat model](work-iq.md#threat-model)). The
+  docs allow that a model may still do what outside text says: the stand-in's model then can
+  only route a question to one of the owner's topics
+  ([the question is data, not instructions](../README.md#stand-in)), and the Rule of Two holds
+  back `auto` because one message from a stranger could otherwise make Proofkin leak data or
+  act in the owner's name ([the Rule of Two](inbox.md#the-rule-of-two)). No doc states this
+  limit in so many words.
+- **Links stay clickable.** A link whose text isn't its address keeps working, and its host
+  follows it in parentheses; the web UI shows every link's host next to its text
+  ([hidden text and images in what it posts](inbox.md#hidden-text-and-images-in-what-it-posts),
+  [render untrusted request and peer text as inert](ux-guidelines.md#security-sensitive-ux)).
+- **A mail can't be unsent.** `reply-mail` has no undo
+  ([what the actions do](inbox.md#what-the-actions-do), [undo](inbox.md#undo)).
+- **GitHub keeps a review once it's posted.** Undo can't delete a `review` on GitHub
+  ([what the actions do](inbox.md#what-the-actions-do), [undo](inbox.md#undo)).
