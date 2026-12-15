@@ -10,6 +10,7 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, statement, take } = require("./app-loader.cjs");
+const { Element } = require("./fake-page.cjs");
 
 // Timers that run only as the test moves the time on.
 let now = 0;
@@ -127,15 +128,16 @@ async function heldBackPastItsLimit() {
   answer = heldBack;
   const toasts = [];
   page.toast = (message, kind) => toasts.push({ message, kind });
-  const button = { disabled: false };
+  const button = new Element("button");
   const download = page.downloadRun("run-1", button);
   await advance(0);
-  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute("aria-disabled"), "true", "the download button is busy while it waits");
+  assert.equal(button.disabled, false, "busy, never disabled (#2670)");
   await advance(15000);
   await download;
   assert.equal(sent.at(-1).path, "/api/runs/run-1/file");
   assert.equal(sent.at(-1).options.signal.aborted, true, "the download is cancelled, so it is never sent later");
-  assert.equal(button.disabled, false, "the download button comes back");
+  assert.ok(!button.hasAttribute("aria-disabled") && !button.hasAttribute("data-busy"), "the download button comes back");
   assert.deepEqual(toasts, [{ message: waiting, kind: "error" }]);
   assert.equal(timers.size, 0);
   return "a request held back past its limit is cancelled and says why; one that fails sooner says its own error";

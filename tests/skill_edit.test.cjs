@@ -120,8 +120,12 @@ async function saving(label) {
   assert.deepEqual([f.save.getAttribute("aria-disabled"), f.save.disabled], ["true", false], "the save button is busy while it saves");
   assert.equal(f.save.textContent, "Saving…");
   assert.equal(document.activeElement, f.save, "it keeps its focus");
-  assert.ok(f.cancel.disabled, "Cancel waits for the save");
+  assert.deepEqual([f.cancel.getAttribute("aria-disabled"), f.cancel.disabled], ["true", false], "Cancel waits for the save");
+  const edit = page.tools.skillEdit;
+  assert.equal(f.cancel.click(), false, "a click on Cancel does nothing while it saves");
+  assert.equal(page.tools.skillEdit, edit, "the edit goes on");
   await done;
+  assert.ok(!f.cancel.hasAttribute("aria-disabled"), "Cancel comes back once saved");
   assert.ok(!f.save.hasAttribute("aria-disabled") && !f.save.disabled);
 }
 

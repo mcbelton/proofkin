@@ -20020,7 +20020,7 @@ async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dial
     // It starts the run, saying so meanwhile; a refusal shows in the server's words.
     for words in [
         r#"api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST""#,
-        r#"button.textContent = "Resuming…";"#,
+        r#"busyButton(button, "Resuming…","#,
         r##"$("#resume-error").textContent = err.message;"##,
     ] {
         assert!(js.contains(words), "{words}");
