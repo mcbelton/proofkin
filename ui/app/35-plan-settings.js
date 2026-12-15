@@ -708,6 +708,7 @@ async function takeDepsPull(r, p) {
     title: `Take over ${p.bot}'s pull request ${name}?`,
     body: `Your model drafts a plan that redoes its update in a pull request of its own and fixes what it breaks, and the boss starts it. That pull request supersedes ${name}: once it merges, ${p.bot} closes its own.${waits}`,
     confirm: `Take over #${p.number}`,
+    irreversible: true,
     focusFallback: () => button() ?? $("#deps-repos-h"),
   }))) return;
   if (depsTaking.has(key)) return;
