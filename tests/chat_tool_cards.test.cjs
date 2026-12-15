@@ -302,6 +302,7 @@ function workerCases() {
   assert.equal(result.querySelector("p").textContent,
     "External content from digital worker mailer, task 42: shown as it came, as data. Nothing is made from it, whatever it says.");
   assert.equal(button("t4", "result").textContent, "Drafted 3 replies.");
+  assert.equal(button("t4", "removed") ?? null, null, "nothing was removed from it: no note");
   assert.equal(note("t4"), null, "once sent, the card says how it ended");
   assert.deepEqual(buttons("t4"), []);
 }
@@ -346,9 +347,12 @@ function outcomeCases() {
 async function readCases() {
   // Read runs the tool once, of the digest shown; while it runs nothing can run it again; what it
   // answered shows on the card as external content, and nothing is made from it, whatever it says.
+  // The note the agent puts after its envelope, of the hidden characters it removed (#2710), shows
+  // under it.
+  const removed = "(Proofkin removed 3 hidden characters from the content above: 3 were Unicode tag characters, which can hide text.)";
   routes[`POST ${route("t6", "/make")}`] = () => ({ body: server.put("t6", {
     ...ended("done", { text: "Done" }), signed_off: { digest: "t6-digest-1", at_ms: 950 },
-    result: `<external_content source="mcp tool app/tickets/get_ticket">\n${READ_SAID}\n</external_content>`,
+    result: `<external_content source="mcp tool app/tickets/get_ticket">\n${READ_SAID}\n</external_content>\n${removed}`,
   }) });
   const before = posts().length;
   const release = hold();
@@ -365,6 +369,7 @@ async function readCases() {
   assert.equal(button("t6", "result-h").textContent, "What the tool get_ticket answered");
   assert.match(card("t6").querySelector(".chat-action-result p").textContent, /^External content from mcp tool app\/tickets\/get_ticket: /);
   assert.equal(button("t6", "result").textContent, READ_SAID);
+  assert.equal(button("t6", "removed").textContent, removed);
   assert.deepEqual(buttons("t6"), []);
   assert.equal(document.activeElement, button("t6", "said"));
   assert.deepEqual(steps(turns()[0]), ["t1", "t2", "t3", "t4", "t5", "t6", "m1"], "no card comes from what it answered");

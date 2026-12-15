@@ -221,7 +221,8 @@ async fn kept_review(
         };
         replies.push(KeptReply {
             thread: (*thread).clone(),
-            body: crate::redact::redact(&body).0,
+            // The model's words: through the outbound filter (#2711), read as they are posted.
+            body: crate::redact::redact(&crate::outbound::filtered(&body)).0,
             resolve,
             replied: false,
             resolved: false,

@@ -136,7 +136,7 @@ pub(in crate::inbox::actions) async fn draft(
     keeps_to(&plan, &works, &repo, &members)
         .map_err(|why| format!("its model drafted a plan, but {why}"))?;
     reply["label"] = json!(label(profile));
-    reply["text"] = json!(reply_text(&repo));
+    reply["text"] = json!(crate::outbound::filtered(&reply_text(&repo)));
     Ok(Draft {
         at: json!({
             "repo": repo, "issue": issue, "goal": proposed, "members": members, "reply": reply,

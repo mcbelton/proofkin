@@ -1235,6 +1235,16 @@ fn read_words(failures: &[(FailedCheck, CiLog)]) -> String {
     words
 }
 
+/// What a CI fix's or a merge's fix commit's comment says of why: the reason its model gave
+/// (see [`FailedCheck::fix_reason`]), its own words, through the outbound filter (#2711, see
+/// [`crate::outbound::filtered_inline`]), or that it gave none.
+fn reason_words(reason: Option<String>) -> String {
+    reason.map_or_else(
+        || "The model gave no reason.".to_owned(),
+        |reason| format!("Reason: {}", crate::outbound::filtered_inline(&reason)),
+    )
+}
+
 /// What a CI fix's report says of the jobs re-run for GitHub's reasons, `reran` with the
 /// checks it says it of, in their order.
 fn reran_words(reran: &[(String, String)]) -> String {
@@ -1627,10 +1637,7 @@ impl Inner {
                 if paths.len() > listed {
                     files += &format!(", and {} more", paths.len() - listed);
                 }
-                let reason = fixed.ci_reason.map_or_else(
-                    || "The model gave no reason.".to_owned(),
-                    |reason| format!("Reason: {reason}"),
-                );
+                let reason = reason_words(fixed.ci_reason);
                 let mut details = format!("{}. ", read_words(&failures));
                 if !reran.is_empty() {
                     details += &format!("{} ", reran_words(&reran));
@@ -2220,10 +2227,7 @@ impl Inner {
                         .unwrap_or("its checks failed")
                         .trim()
                         .to_owned();
-                    let reason = fixed.ci_reason.map_or_else(
-                        || "The model gave no reason.".to_owned(),
-                        |reason| format!("Reason: {reason}"),
-                    );
+                    let reason = reason_words(fixed.ci_reason);
                     let short: String = commit.chars().take(7).collect();
                     fixed_merge = Some(merge_commit);
                     (

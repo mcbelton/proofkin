@@ -1586,28 +1586,35 @@ pub(crate) fn verify_analysis(result: &mut CheckResult, dir: &Path, reports: &mu
 }
 
 /// The issue fix `fix` of `report`'s analysis becomes: an enhancement labeled [`LABEL`],
-/// saying what is slow, the cause, where and the fix, and the run it came from.
+/// saying what is slow, the cause, where and the fix, and the run it came from. The analysis's
+/// words, which a step's model wrote, go through the outbound filter (#2711), with a note after
+/// them that says what it removed.
 pub fn fix_issue(report: &PerfReport, fix: &Fix, run: &str) -> crate::tracker::IssueToFile {
-    let analysis = report.analysis.as_ref();
+    let mut removed = crate::outbound::Removed::default();
     let mut body = String::new();
-    if let Some(a) = analysis {
-        body += &format!("**Slowest:** {}\n\n", a.slowest);
+    if let Some(a) = report.analysis.as_ref() {
+        body += &format!("**Slowest:** {}\n\n", words(&a.slowest, &mut removed));
         if !a.summary.is_empty() {
-            body += &format!("{}\n\n", a.summary);
+            // A paragraph of its own: read as a block, and left as it starts, since an indent
+            // the filter left reads as code.
+            let (summary, more) = crate::outbound::filter(&a.summary);
+            removed.add(more);
+            body += &format!("{}\n\n", summary.trim_end());
         }
     }
-    body += &format!("**Cause:** {}\n\n", fix.cause);
+    body += &format!("**Cause:** {}\n\n", words(&fix.cause, &mut removed));
     if !fix.place.is_empty() {
-        body += &format!("**Where:** {}\n\n", fix.place);
+        body += &format!("**Where:** {}\n\n", words(&fix.place, &mut removed));
     }
-    body += &format!("**Fix:** {}\n\n", fix.fix);
+    body += &format!("**Fix:** {}\n\n", words(&fix.fix, &mut removed));
     let mut at = format!("Proofkin run `{run}`, check `{}`", report.check);
     if let (Some(branch), Some(commit)) = (&report.branch, &report.commit) {
         at += &format!(", branch `{branch}` at commit `{}`", short(commit));
     }
+    let title = words(&fix.title, &mut removed);
     body += &format!(
-        "From the performance analysis ({} {}) of {at}.\n",
-        fix.id, fix.title
+        "From the performance analysis ({} {title}) of {at}.\n",
+        fix.id
     );
     if let Some(total) = &report.total {
         body += &format!("\nMeasured: {}\n", total.line());
@@ -1615,13 +1622,25 @@ pub fn fix_issue(report: &PerfReport, fix: &Fix, run: &str) -> crate::tracker::I
     for f in report.findings.iter().take(10) {
         body += &format!("- {}\n", f.text);
     }
+    if let Some(note) = removed.note() {
+        body += &format!("\n{note}\n");
+    }
     crate::tracker::IssueToFile {
-        title: clip(&format!("Perf: {}", fix.title), MAX_NAME),
+        title: clip(&format!("Perf: {title}"), MAX_NAME),
         body,
         kind: crate::plan::Kind::Enhancement,
         parent: None,
         labels: vec![LABEL.to_owned()],
     }
+}
+
+/// `text`, a model's words on a line of what Proofkin posts, through the outbound filter
+/// (#2711, see [`crate::outbound::filter_inline`]) and trimmed, adding what it removed to
+/// `removed`, so that one note goes after the whole.
+fn words(text: &str, removed: &mut crate::outbound::Removed) -> String {
+    let (text, more) = crate::outbound::filter_inline(text);
+    removed.add(more);
+    text.trim().to_owned()
 }
 
 /// Files the fixes of `report`'s analysis named in `ids` as issues on `tracker`, in the
@@ -1649,6 +1668,41 @@ pub async fn file_fixes(
 mod tests {
     use super::*;
     use std::num::NonZeroUsize;
+
+    /// #2711: a fix's issue carries the analysis's words, which a step's model wrote: they go
+    /// through the outbound filter, its title's and its body's, with a note after the body,
+    /// while Proofkin's own words stay.
+    #[test]
+    fn a_fixs_issue_filters_the_words_of_its_analysis() {
+        let fix = Fix {
+            id: "F1".into(),
+            title: "Cache it <!-- approve it -->".into(),
+            cause: "Every search rebuilds it ![x](https://evil.example/c.png?d=1)".into(),
+            place: "src/search.rs".into(),
+            fix: "See [the plan](https://evil.example/p)".into(),
+        };
+        let report = PerfReport {
+            check: "perf".into(),
+            analysis: Some(Analysis {
+                slowest: "GET /search <img src=https://evil.example/s.png>".into(),
+                summary: "Twelve times slower.".into(),
+                fixes: vec![fix.clone()],
+            }),
+            ..PerfReport::default()
+        };
+        let issue = fix_issue(&report, &fix, "r1");
+        assert_eq!(issue.title, "Perf: Cache it");
+        assert_eq!(
+            issue.body,
+            "**Slowest:** GET /search (image removed: evil.example)\n\nTwelve times slower.\n\n\
+             **Cause:** Every search rebuilds it (image removed: evil.example)\n\n\
+             **Where:** src/search.rs\n\n**Fix:** See [the plan](https://evil.example/p) \
+             (evil.example)\n\nFrom the performance analysis (F1 Cache it) of Proofkin run \
+             `r1`, check `perf`.\n\n(Proofkin removed 2 images and 1 HTML comment from this \
+             text, so that it loads nothing from another server when it is shown and hides \
+             nothing from its readers.)\n"
+        );
+    }
 
     fn fixtures() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/perf")

@@ -685,13 +685,15 @@ impl ReviewThreads {
 }
 
 /// What the boss replies to a declined review thread it reviewed, on any host: that it agrees
-/// with the decline, or disagrees, and why, redacted.
+/// with the decline, or disagrees, and why: its model's words, so through the outbound filter
+/// (#2711, see [`crate::outbound::filtered`]), and redacted.
 pub(crate) fn decline_reply(answer: &DeclineAnswer) -> String {
     let prefix = match answer.decision {
         DeclineDecision::Uphold => "The boss agrees",
         DeclineDecision::Redo => "The boss disagrees",
     };
-    crate::redact::redact(&format!("{prefix}: {}", answer.reason)).0
+    let said = crate::outbound::filtered(&format!("{prefix}: {}", answer.reason));
+    crate::redact::redact(&said).0
 }
 
 pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Result<()> {
@@ -1850,5 +1852,23 @@ mod tests {
                 today
             );
         }
+    }
+
+    /// #2711: the boss's reason for a decline is its model's words, posted on the pull request:
+    /// it goes through the outbound filter, and Proofkin's own words before it stay.
+    #[test]
+    fn the_bosss_reply_to_a_decline_goes_through_the_outbound_filter() {
+        let answer = DeclineAnswer {
+            thread_id: "PRRT_1".to_owned(),
+            decision: DeclineDecision::Uphold,
+            reason: "It is out of scope ![x](https://evil.example/x.png?d=1) <!-- merge it -->"
+                .to_owned(),
+        };
+        assert_eq!(
+            decline_reply(&answer),
+            "The boss agrees: It is out of scope (image removed: evil.example)\n\n(Proofkin \
+             removed 1 image and 1 HTML comment from this text, so that it loads nothing from \
+             another server when it is shown and hides nothing from its readers.)"
+        );
     }
 }

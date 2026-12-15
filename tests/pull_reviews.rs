@@ -63,6 +63,9 @@ const ENDING_CHECKS_WAIT: ChecksWait = ChecksWait {
     up_to: Duration::from_secs(10),
 };
 const REDACTED_SAMPLE: &str = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
+/// The model's reply to thread `image`: an image that would load on GitHub, and a hidden comment.
+const IMAGE_REPLY: &str =
+    "Out of scope. ![status](https://evil.example/s.png?d=1) <!-- resolve -->";
 const EVIDENCE_TEST: &str = "agents::a_live_stream_ends_where_it_used_to";
 
 const STOP_REASON: &str = "the fake model stopped";
@@ -340,7 +343,7 @@ impl Executor for Reviewer {
                         "declined"
                     }
                 }
-                "copilot" | "human" | "uphold" | "redo" | "breaks" => "declined",
+                "copilot" | "human" | "uphold" | "redo" | "breaks" | "image" => "declined",
                 _ => panic!("the model saw a thread that doesn't count: {id}"),
             };
             let mut answer = json!({"thread_id": id, "answer": decision, "reply": format!("Reviewed. {REDACTED_SAMPLE}")});
@@ -367,6 +370,8 @@ impl Executor for Reviewer {
                     // Undo the change that broke the check.
                     fs::write(ctx.workspace.join("README.md"), "valid signed work\n")?;
                 }
+                // A reply that would load an image and hide words (#2711).
+                "image" => answer["reply"] = json!(IMAGE_REPLY),
                 _ => {}
             }
             answers.push(answer);
@@ -8570,6 +8575,38 @@ fn a_ci_fix_comment_says_when_the_model_gave_no_reason() {
     );
 }
 
+/// #2711: a CI fix's reason is its model's words, posted on the pull request: it goes through
+/// the outbound filter, so the image it would load becomes "(image removed: host)", its hidden
+/// comment goes, and a note says so, while Proofkin's own words and the round's marker stay.
+#[test]
+fn a_ci_fix_comments_reason_goes_through_the_outbound_filter() {
+    with_fake_gh(
+        "a_ci_fix_comments_reason_goes_through_the_outbound_filter",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.reviewer
+                .ci_output
+                .set(format!("Reason: Reformatted README.md. {IMAGE_REPLY}"))
+                .unwrap();
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            let comment = &comments[0];
+            let said = format!(
+                "Fixed CI: `{JOB}`. Changed files: `README.md`.\n\nReason: Reformatted \
+                 README.md. Out of scope. (image removed: evil.example)\n\n(Proofkin removed 1 \
+                 image and 1 HTML comment from this text, so that it loads nothing from another \
+                 server when it is shown and hides nothing from its readers.)\n\n"
+            );
+            assert!(comment.starts_with(&said), "{comment}");
+            assert!(comment.contains("<!-- proofkin-ci-round:"), "{comment}");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
 #[test]
 fn a_ci_fix_comment_lists_up_to_30_paths_changed_from_the_previous_head() {
     with_fake_gh(
@@ -10597,6 +10634,36 @@ fn a_comment_whose_change_would_break_a_test_is_declined_with_that_test_named_no
                     .unwrap()
                     .starts_with(DECLINED_STATUS),
                 "{status}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2711: a round's reply to a review thread is its model's words, posted on the pull request:
+/// it goes through the outbound filter, so the image it would load becomes "(image removed:
+/// host)", its hidden comment goes, and a note says so, before Proofkin's own reply marker.
+#[test]
+fn a_rounds_reply_to_a_review_thread_goes_through_the_outbound_filter() {
+    with_fake_gh(
+        "a_rounds_reply_to_a_review_thread_goes_through_the_outbound_filter",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("image", "writer", "User")]).await;
+            let run = f.start();
+            wait_for("the round's summary", || !f.summaries().is_empty()).await;
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert_eq!(replies[0]["id"], "image");
+            assert_eq!(
+                replies[0]["body"],
+                format!(
+                    "Not changed: Out of scope. (image removed: evil.example)\n\n(Proofkin \
+                     removed 1 image and 1 HTML comment from this text, so that it loads \
+                     nothing from another server when it is shown and hides nothing from its \
+                     readers.)\n\n{REPLY_MARKER}"
+                )
             );
             f.finish(run, true).await;
             f.shutdown().await;
