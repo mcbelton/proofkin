@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "QUEUE-CI-2780",
+      "area": "pull-requests",
+      "claim": "Proofkin's own CI, Windows and UX workflows run on pushes to main and to the merge queue's batch branches (`proofkin/queue/**`, UX without path filters there), so the boss's batch check finds CI on them and tests ready pull requests together. On a batch branch push, whatever its jobs did, no job opens or closes a failure issue, the container image isn't built and no build cache is saved; on main they still act as before, and a pull request that changes what the image is built from still builds it. The boss builds a batch branch with a push for its start and one per pull request it merges in, so each workflow's concurrency group is per batch branch there and a push cancels the run in progress for the one before: CI, Windows and UX finish once, on the batch's head. Main's runs share no group with a batch's, every commit on main still finishes, and a pull request's push still cancels only its own earlier run.",
+      "tests": [
+        "lib::github::batches::this_repositorys_ci_runs_on_batch_branches_and_acts_for_main_only_on_main",
+        "lib::github::batches::a_push_to_a_batch_branch_cancels_the_run_for_the_one_before_and_main_keeps_every_run",
+        "build_profiles::the_ux_check_runs_on_every_push_to_main_nightly_by_hand_and_for_ui_pull_requests",
+        "build_profiles::a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci"
+      ]
+    }
+  ]
+}

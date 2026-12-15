@@ -5,13 +5,13 @@ name: ux
 # misaligned rows, text under 12 px, words broken across lines and serious accessibility
 # issues. Apart from ci.yml: its node tests and evidence don't run it.
 # It runs on every push to main (no paths: a change outside ui/ can change what the screens
-# show, and a release waits for this check on its commit), nightly, by hand, and for pull
-# requests that change the UI or the check. A failure on main opens or updates the issue
-# "UX check is failing on main", labeled P0; the next pass on main closes it, as windows.yml
-# does.
+# show, and a release waits for this check on its commit), on every push to the merge queue's
+# batch branches (proofkin/queue/**, no paths either), nightly, by hand, and for pull requests
+# that change the UI or the check. A failure on main opens or updates the issue "UX check is
+# failing on main", labeled P0; the next pass on main closes it, as windows.yml does.
 on:
   push:
-    branches: [main]
+    branches: [main, 'proofkin/queue/**']
   schedule:
     - cron: '0 4 * * *'
   pull_request:
@@ -24,9 +24,16 @@ on:
       - .github/workflows/ux.yml
   workflow_dispatch:
 
+# As ci.yml's: a push to a pull request or to a batch branch cancels its run in progress, so a
+# batch is checked once, on its head (#2780); every commit on main finishes.
 concurrency:
-  group: ux-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ux-${{ github.event.pull_request.number
+    || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+    || github.sha }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request'
+    || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
 
 jobs:
   ux:
@@ -163,7 +170,9 @@ jobs:
           fi
 
   # Closes report-failure's issue once the UX check passes on main again: a push, the nightly
-  # run or a run by hand on main. Never for a pull request or another branch.
+  # run or a run by hand on main. Never for a pull request or another branch. Only a pass on
+  # main's current head closes it: runs on consecutive commits finish out of order, and a pass
+  # on an older commit says nothing about the newer one that failed (#2779).
   close-failure-issue:
     needs: ux
     if: >-
@@ -172,6 +181,7 @@ jobs:
       || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
     # report-failure's group: the two never change the issue at once.
     concurrency: ux-failure-issue
@@ -189,8 +199,21 @@ jobs:
             echo "No open issue titled '$title': nothing to close."
             exit 0
           fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) || head=''
+          if [[ -z "$head" ]]; then
+            echo "::warning::Could not read main's head commit: issue #$issue stays open."
+            exit 0
+          fi
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            head_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$head"
+            body="The UX check passed on an older commit of main: [UX check run]($run_url)"
+            body+=" on commit [${GITHUB_SHA:0:7}]($commit_url). Main is now at"
+            body+=" [${head:0:7}]($head_url), so this issue stays open until a run on it passes."
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+            exit 0
+          fi
           body="The UX check passes on main again: [UX check run]($run_url)"
           body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
           gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"

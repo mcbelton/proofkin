@@ -729,7 +729,9 @@ lists their failing tests when `test-windows` left its evidence report
 (`evidence-report-windows`). Its `close-failure-issue` job, which follows `test-windows` too,
 comments on the issue with links to the next run that passes on `main` (a push, the nightly
 run or one by hand) and its commit, and closes it; runs for pull requests and on other
-branches leave it open. The
+branches leave it open. A pass on a commit that is no longer `main`'s head, as when runs on
+consecutive commits finish out of order, only comments, naming main's head, and leaves it open.
+The
 `ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
 Both issues, and the UX check's, open labeled `P0`.
 

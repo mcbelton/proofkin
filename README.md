@@ -523,7 +523,9 @@ halves and then for `test-windows` before it merges a pull request its step labe
 ([the checks a label starts](#labeled-checks)). windows.yml's `report-failure` and
 `close-failure-issue` jobs follow `test-windows`: a failure on `main` or in the nightly run
 opens or updates the issue **Windows CI is failing on main**, and the next pass on `main`
-closes it with a comment linking that run and its commit. In the same way, a failure of
+closes it with a comment linking that run and its commit. Only a pass on `main`'s current head
+closes it: a pass on an older commit, whose run started earlier and ended later, only comments
+that main has moved on (#2779). In the same way, a failure of
 `ci`'s tests or image on `main` opens or updates **CI is failing on main**, with the failing
 tests, and the next pass closes it. Each of these issues, and the UX check's ([The UX
 check](#the-ux-check)), opens labeled `P0`, the first of the repository's priority labels
@@ -4018,7 +4020,23 @@ requests that pass at the same time can conflict or break main.
   ```
 
   The boss reads the workflows again every 10 minutes, so batches start once that is on
-  main. If CI still doesn't start on a batch branch within 10 minutes, the queue goes back
+  main. On GitHub the boss makes the branch with one push for its start and one for each pull
+  request it merges in, so CI also starts on the commits before its head. To run it once, give
+  batch branches a concurrency group of their own that cancels in progress, as Proofkin's own
+  `ci.yml` does:
+
+  ```yaml
+  concurrency:
+    group: >-
+      ci-${{ github.event.pull_request.number
+      || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+      || github.sha }}
+    cancel-in-progress: >-
+      ${{ github.event_name == 'pull_request'
+      || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
+  ```
+
+  If CI still doesn't start on a batch branch within 10 minutes, the queue goes back
   to one at a time and says so. On Azure Repos, the boss itself queues the pipeline of each
   required build validation of main on the batch branch, so batches need one there
   ([Merge-queue batches](docs/azure-devops.md#merge-queue-batches)).
@@ -11961,8 +11979,9 @@ that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on
 screen (or a failing self-test). It also runs on every push to `main`, whatever it changes
 (a release waits for it on its commit, see [Releasing](#releasing)), nightly at 04:00 UTC
 and on manual dispatch. Failures on `main` or in the nightly run open or update the issue
-**UX check is failing on main**, labeled `P0`, and the next pass on `main` closes it with a
-comment linking that run and its commit. It lists every failure in the job's summary, and
+**UX check is failing on main**, labeled `P0`, and the next pass on `main`'s current head closes
+it with a comment linking that run and its commit (a pass on an older commit only comments). It
+lists every failure in the job's summary, and
 uploads the screenshots and the report as the `ux-report` artifact whether it passes or
 fails, and its failures alone (`summary.md` and `failures.json`) as the small `ux-summary`
 artifact. The node tests and the evidence job don't run it. After the full run, it runs Board
