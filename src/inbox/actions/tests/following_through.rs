@@ -65,9 +65,10 @@ fn opened_by(plan: u64, run: &str) -> String {
     )
 }
 
-/// A listener with no subscription yet, as the agent's at its start.
+/// A listener with no subscription yet, as the agent's at its start, on a hub of its own.
 fn listener() -> Listener {
-    Listener::new(Arc::new(Notify::new()))
+    let hub = crate::github_events::Hub::default();
+    Listener::on(hub, Arc::new(Notify::new()), Arc::new(Store::default()))
 }
 
 /// What the follows of `profile` do at one look of the engine: their looks without the model,

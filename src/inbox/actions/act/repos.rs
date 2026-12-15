@@ -881,11 +881,6 @@ impl Repository {
         &self.repo
     }
 
-    /// The token of its account.
-    pub(in crate::inbox::actions) fn token(&self) -> &str {
-        &self.token
-    }
-
     /// The login or user its account acts as, when the account names one.
     pub(in crate::inbox::actions) fn login(&self) -> Option<&str> {
         match &self.account {

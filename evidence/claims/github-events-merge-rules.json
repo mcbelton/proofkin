@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "GITHUB-EVENTS-MERGE-RULES-WAKE",
+      "area": "github events",
+      "claim": "While the boss waits for what a base branch's merge rules still need before it merges a plan pull request (#2496), a repository_ruleset, branch_protection_rule or merge_group event of that repository wakes the wait at once to read the rules again (#2522); the same events of another repository, and other events of its own, don't wake it.",
+      "tests": [
+        "lib::pulls::merge_rules::wait::rule_events_of_its_repository_wake_the_merge_rules_wait_to_read_them_again"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-MERGE-RULES-LOOK",
+      "area": "github events",
+      "claim": "The boss's merge-rules wait reads the rules again once the look interval of the agent's GitHub event hub has passed since it last read them, 60 s while the repository's subscription is down and 5 to 10 minutes while it is up, and at once after the subscription connects, the first time or again.",
+      "tests": [
+        "lib::pulls::merge_rules::wait::the_merge_rules_wait_reads_again_on_its_look_interval_and_after_a_reconnect"
+      ]
+    }
+  ]
+}

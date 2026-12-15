@@ -1834,8 +1834,9 @@ pub struct RunContext {
     /// [`crate::tracker::Tracking::texts`]): the issue it works on (`issue=#N`) first, then
     /// each other issue of the plan its own words name. They are put in front of its task as
     /// external content, so the plan needn't repeat them and the model needn't look them up:
-    /// its sandbox can't reach GitHub (#2460).
-    pub issue_texts: HashMap<String, Vec<IssueText>>,
+    /// its sandbox can't reach GitHub (#2460). A comment added to one of them while the run
+    /// runs is in the tasks sent from then on (#2522).
+    pub issue_texts: crate::tracker::IssueTexts,
     /// Who may receive Microsoft 365 content: each marked step is checked against it
     /// (with the allowlist as it is then) before its task is sent.
     pub recipients: Recipients,

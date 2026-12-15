@@ -197,6 +197,12 @@ const SETTINGS = [
     },
   },
   {
+    id: "github-events", section: "github", name: "GitHub events",
+    what: "Whether this agent hears each repository's GitHub events, which wake the plan steps, Fix main first, the tracker and the Inbox that need them at once: listening since when, with the events heard, or why they look every minute instead.",
+    words: "webhook webhooks gh-webhook extension forward subscription listen listening looking poll events heard check suite ci review doctor 2522",
+    value: ({ repoSettings: r }) => githubEventsValue(r),
+  },
+  {
     id: "projects", section: "github", name: "Projects",
     what: "Apps of several repositories planned together: a lead reads them all, each step goes to its repository, one repository tracks their plans, and their pull requests merge in the order the changes land.",
     words: "project repositories repos app services frontend api web infra order landing merge develop documents 1158",
@@ -351,6 +357,17 @@ function inboxActionsValue(inbox) {
   if (!handlers.length) return "No handlers yet";
   const kinds = handlers.map((h) => (!h.on ? `${h.kind} (off)` : h.mode === "practice" ? `${h.kind} (practice)` : h.kind));
   return `${settingsCount(handlers.length, "handler")}: ${kinds.join(", ")}`;
+}
+
+/// The repositories' GitHub event subscriptions (#2522) in words, from `events` on
+/// /api/repo-accounts: how many of them listen.
+function githubEventsValue(r) {
+  if (!r?.info) return r?.error ? "Couldn't be read" : null;
+  const events = r.info.events;
+  if (!Array.isArray(events)) return "Not reported by this agent";
+  if (!events.length) return "No repository needs one now";
+  const listening = events.filter((s) => s.state === "listening").length;
+  return `${listening} of ${settingsCount(events.length, "repository", null, "repositories")} listening`;
 }
 
 /// What the address asks for: the Settings page (open) and its section, or the main page.

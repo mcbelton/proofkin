@@ -104,6 +104,12 @@ first look (see [Looks](#looks)).
   `If-Modified-Since`.
   GitHub answers 304 when nothing changed, which costs no rate limit, and Proofkin looks no
   more often than GitHub's `X-Poll-Interval` asks. A look reads at most 3 pages of any list.
+- **Sooner on github.com.** The GitHub source also listens to the events of the github.com
+  repositories on for the Inbox, through the agent's subscription to each (see
+  [Follows](#follows)): an issue or pull request opened or assigned, a review asked for, or a
+  comment or review written makes it look at once instead of at its next look, still no more
+  often than `X-Poll-Interval` asks. It looks at once too after the subscription connects
+  again.
 - **Failures.** A failed look waits longer each time it fails again, up to an hour, or longer
   when Work IQ says it is throttled. A chat, channel, account, project or repository that fails
   keeps its checkpoint, and the others go on.
@@ -943,24 +949,34 @@ it started: a follow setting you change counts for the follows it starts next.
   from people of your organization reach its model in envelopes, as data, 5 at most a look,
   and aren't kept.
 - **Listening on github.com.** A pull request follow on github.com listens to the pull
-  request's events instead of looking. It runs `gh webhook forward` (gh's webhook extension:
-  `gh extension install cli/gh-webhook`) with the repository's account, for the repository's
-  pull request, review, check suite and push events. A review submitted, the pull request's
-  state or head changed, a check suite completed, or its base branch moved (which can make it
-  conflict) wakes the follow, which reads the pull request again. What an event says is never
-  kept nor given to a model.
-  - A repository has one forward, which all its follows share: GitHub may allow only one at a
-    time. It counts the follows that use it, and stops, with the extension gh runs for it, when
-    the last of them ends or is stopped. An event wakes only the follows it is about.
+  request's events instead of looking. It takes them from the agent's subscription to the
+  repository's events, which runs one `gh webhook forward` (gh's webhook extension:
+  `gh extension install cli/gh-webhook`) with the repository's account, for every event any
+  part of Proofkin listens to there. A follow asks it for the pull request, review, review
+  comment, check suite and push events. A review submitted, the pull request's state or head
+  changed, a check suite completed, or its base branch moved (which can make it conflict)
+  wakes the follow, which reads the pull request again. What an event says is never kept nor
+  given to a model: each delivery is cut down to what routes it (its event, action, pull
+  request or issue number, branch and head commit) and its payload dropped.
+  - A repository has one forward, which all its follows, the Inbox's GitHub source and the
+    agent's other parts (plan pull request steps, Fix main first, the tracker and merge rules)
+    share: GitHub may allow only one at a time. It starts with the first of them, and stops,
+    with the extension gh runs for it, when the last of them ends or is stopped. An event wakes
+    only the follows it is about.
   - The subscription is renewed every 24 hours, once the forward it replaces has stopped. When
     it ends, it connects again a minute later, and if it ends again soon, five minutes later.
     After each connect, its follows read their pull requests again, for what they missed.
+  - Before each connect it checks that gh has its webhook extension (`gh extension list`);
+    without it, gh isn't run, and it checks again every five minutes until gh has it.
   - While it doesn't run, its follows look every so often instead, as on GHE.com and Azure
     Repos. A follow's card, `proofkin inbox action follows list` and the API (`looks_instead`)
     say so and why: *It looks every 10 minutes instead of listening to its pull request's
     events: gh has no webhook extension (gh extension install cli/gh-webhook)*. Other reasons
     are gh not installed, the account unable to manage the repository's webhooks, or gh's own
-    last words when the forward ended.
+    last words when the forward ended. **Settings › GitHub and the tracker › GitHub events**
+    and `proofkin doctor` show the same for each repository, with the events heard.
+  - GHE.com and Azure Repos aren't supported, and there is no public receiver; see [what
+    isn't supported](github-events.md#what-isnt-supported).
   - When it can't connect 3 times in a row, it tries again a day later, and says so.
 - **For and max runs** (`for_hours`: 1 hour to 14 days, 3 days by default; `max_runs`: 1 to
   100, 10 by default). Past its deadline, or at a change once it has made all its runs, the
@@ -1681,8 +1697,10 @@ Nothing leaves the owner's machine except:
   before it drafts a plan for one;
 - the follows' looks at what they follow, through GitHub and Azure DevOps with the
   repository's account and through Work IQ with your sign-in, and a follow-through's reads of
-  its repository's newest pull requests, to find its plan's; their subscriptions to a pull
-  request's events on github.com (`gh webhook forward`, with the repository's account); and
+  its repository's newest pull requests, to find its plan's; the agent's subscription to a
+  repository's events on github.com (`gh webhook forward`, with the repository's account,
+  shared with plans, Fix main first, the tracker and merge rules: the events' content is never
+  kept, see [GitHub events](github-events.md)); and
   the checks of your own conditions, with what a look read, as model calls;
 - the changes the handlers make by their policies, signed off or on their own, and undo at
   your ask: through Work IQ with your sign-in, and through GitHub and Azure DevOps with the

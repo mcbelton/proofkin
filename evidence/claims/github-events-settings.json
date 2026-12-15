@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "GITHUB-EVENTS-SETTINGS",
+      "area": "github events",
+      "claim": "Settings › GitHub and the tracker › GitHub events (#2522), after Repository trackers, shows each repository's GitHub event subscription as GET /api/repo-accounts gives it in events (src/github_events.rs's statuses): Listening since when, with how many of each event it heard, or Looking with why in the agent's words, gh's words when it gives them, and gh extension install cli/gh-webhook, each word kept whole, where gh has no webhook extension. Its value says how many repositories listen; no subscription now and an agent that doesn't report them each say so in the card, and a failed read keeps what loaded, with no toast.",
+      "tests": [
+        "ui::settings_show_each_repositorys_github_event_subscription_or_why_it_looks"
+      ]
+    }
+  ]
+}

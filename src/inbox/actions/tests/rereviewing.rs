@@ -71,9 +71,10 @@ fn widgets_at(head: &str) -> Value {
     json!({ "contoso-labs/widgets#12": widgets_pull(head, "Add the widget cache", "") })
 }
 
-/// A listener with no subscription yet, as the agent's at its start.
+/// A listener with no subscription yet, as the agent's at its start, on a hub of its own.
 fn listener() -> Listener {
-    Listener::new(Arc::new(Notify::new()))
+    let hub = crate::github_events::Hub::default();
+    Listener::on(hub, Arc::new(Notify::new()), Arc::new(Store::default()))
 }
 
 /// Alice's only follow.

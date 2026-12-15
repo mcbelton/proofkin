@@ -42,6 +42,7 @@ pub mod factory;
 pub mod fix_main;
 pub mod gh_auth;
 pub mod github;
+pub mod github_events;
 pub mod github_policy;
 pub(crate) mod hidden;
 pub mod hook_setup;

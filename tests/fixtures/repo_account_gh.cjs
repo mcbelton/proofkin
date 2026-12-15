@@ -32,7 +32,10 @@
 // file <log>.<after> exists when it names one, then waits to be killed if it should `stay`, or
 // else ends, as a dropped connection does. With `extension`, it first runs the extension as gh
 // does, a process of its own that shares its output and stays until killed, whose process ID it
-// adds to <log>.extensions.json.
+// adds to <log>.extensions.json. A connection with `until` ends, as a dropped one does, once the
+// file <log>.<until> exists after it printed its events. gh has its webhook extension
+// (`gh extension list` lists it) unless `extension` is false; `gh extension install
+// cli/gh-webhook` installs it.
 //
 // The assigned-work handler (#2193) reads an issue's `title`, `body`, `assignees` (logins),
 // `labels` (names) and its discussion: its own `comments` (each `{ user: { login }, body,
@@ -124,6 +127,10 @@ if (args[0] === "auth" && args[1] === "token") {
   }
 } else if (args[0] === "webhook" && args[1] === "forward") {
   forward();
+} else if (args[0] === "extension" && args[1] === "list") {
+  if (inbox.extension !== false) console.log("gh webhook\tcli/gh-webhook\tv0.0.1");
+} else if (args[0] === "extension" && args[1] === "install" && args[2] === "cli/gh-webhook") {
+  fs.writeFileSync(inboxPath, JSON.stringify({ ...inbox, extension: true }));
 } else {
   console.error(`unexpected call: ${args.join(" ")}`);
   process.exit(2);
@@ -149,16 +156,17 @@ function forward() {
   fs.writeFileSync(countFile, JSON.stringify(counts));
   const connections = (inbox.webhooks || {})[slug] || [{ stay: true }];
   const connection = connections[Math.min(counts[slug], connections.length) - 1];
-  if (connection.fail) {
+  if (connection.fail || inbox.extension === false) {
     console.error('unknown command "webhook" for "gh"');
     process.exitCode = 1;
     return;
   }
   console.error(`Forwarding Webhook events from GitHub...`);
+  let extension;
   if (connection.extension) {
     // As Go's exec runs it: on Windows outside the job node puts its children in, which would
     // end it with node.
-    const extension = require("node:child_process").spawn(
+    extension = require("node:child_process").spawn(
       process.execPath,
       ["-e", "setInterval(() => {}, 1 << 30)"],
       { stdio: ["ignore", "inherit", "inherit"], detached: process.platform === "win32" },
@@ -169,7 +177,15 @@ function forward() {
   }
   const emit = () => {
     for (const event of connection.events || []) process.stdout.write(`${JSON.stringify(event)}\n`);
-    if (connection.stay) {
+    const dropped = () => {
+      console.error("websocket: close 1006 (abnormal closure): unexpected EOF");
+      if (extension) extension.kill();
+      process.exit(1);
+    };
+    if (connection.until) {
+      const signal = `${log}.${connection.until}`;
+      setInterval(() => fs.existsSync(signal) && dropped(), 20);
+    } else if (connection.stay) {
       setInterval(() => {}, 1 << 30);
     } else {
       console.error("websocket: close 1006 (abnormal closure): unexpected EOF");

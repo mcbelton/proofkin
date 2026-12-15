@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "GITHUB-EVENTS-PULL-STEP-WAKE",
+      "area": "github events",
+      "claim": "While a plan pull request step follows its pull request, it holds its repository's GitHub event subscription (#2522) and subscribes to check_suite, check_run and workflow_run completed, pull_request synchronize, closed, reopened, ready_for_review and edited, pull_request_review, pull_request_review_comment and pull_request_review_thread about that pull request, by its number, its branch or its head. Such an event, a CI completed one included, makes the step read its pull request's state, checks and threads at once; events about another pull request, or other events, don't wake it; each connect of the subscription makes it read again; and it lets go of the repository once the pull request is merged.",
+      "tests": [
+        "agents::a_ci_completed_event_wakes_the_step_that_owns_the_pull_request_which_reads_it_at_once"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-PULL-STEP-LOOK",
+      "area": "github events",
+      "claim": "A plan pull request step's events are those of its folder's linked repository, and its timer uses the GitHub events interval helper instead of a fixed 60 s: it looks every 60 s while the repository's subscription is down, every 5 to 10 minutes while it is up, and every 60 s again once it drops, slower still while GitHub's rate limit runs low.",
+      "tests": [
+        "lib::pulls::a_step_looks_every_5_to_10_minutes_while_its_repository_listens_and_every_minute_once_it_drops",
+        "agents::a_ci_completed_event_wakes_the_step_that_owns_the_pull_request_which_reads_it_at_once"
+      ]
+    }
+  ]
+}

@@ -458,6 +458,16 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     tokio::spawn(proofkin::standin::log::keep_pruned(profile.clone()));
     // The Inbox's requests are kept no longer than the stand-in log's retention period.
     tokio::spawn(proofkin::inbox::keep_pruned(profile.clone()));
+    // Every part of the agent that holds a repository's GitHub event subscription starts it
+    // (#2522), a plan's pull request step, Fix main first, the tracker and merge rules as the
+    // Inbox does, with the account the profile reaches the repository with.
+    proofkin::github_events::hub().run_with(Arc::new(proofkin::github_events::Reached::new(
+        profile.clone(),
+        proofkin::repo_account::Cli::gh(),
+    )));
+    // The GitHub event subscriptions of the repositories the agent's parts hold are kept in the
+    // profile for `proofkin doctor`, which runs in a process of its own.
+    tokio::spawn(proofkin::github_events::keep(profile.clone()));
     // The Inbox's sources look for what people ask the owner for while a connected repository
     // is on for it; the agent's log says only how many requests they found.
     proofkin::inbox::sources::spawn(&profile, Arc::new(|line: &str| println!("{line}")));

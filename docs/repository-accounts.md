@@ -113,6 +113,10 @@ repository connected to none uses it.
 repository's runs are tracked. The profile's tracker link (the **Tracker** card) tracks the runs
 of the repositories on its host that have no tracker of their own.
 
+**GitHub events** shows, for each linked github.com repository, whether the agent
+[listens to its events](github-events.md#what-settings-and-proofkin-doctor-show): since when
+and the events heard, or that it looks instead and why (no gh webhook extension, the account
+can't manage the repository's webhooks, GHE.com or Azure Repos).
 **Change** on a repository's account sets it. It offers the accounts of the repository's host and
 a token. The account must reach the repository first, as Connect checks it
 ([The reach check](#the-reach-check)). If it can't, Change is refused with the reason, and the
@@ -133,7 +137,9 @@ The web UI uses these endpoints:
 
 - `GET /api/repo-accounts` returns `hosts` (each host's `accounts`: `kind`, `login`,
   `signed_in`, `default` and `repos`), `repos` (each repository's `account`, `by_default` and
-  `tracker`), `trackers` and `default`, the profile's GitHub account. It changes nothing.
+  `tracker`), `trackers`, `default`, the profile's GitHub account, and `events`, each
+  subscribed repository's GitHub events (`repo`, `state` `listening` with `since` and `heard`,
+  or `looking` with `why`, `says`, `detail` and `fix`). It changes nothing.
 - `POST /api/repo-accounts/account` with `{repo, account, token}` takes the account as
   `/api/repo-connect/account` does (see [Connect a repository](connect-repository.md#the-agent-api)).
 - `POST /api/repo-accounts/tracker` with `{repo, tracker, project, account}` takes what

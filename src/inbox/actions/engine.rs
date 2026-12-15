@@ -1330,6 +1330,7 @@ impl Engine {
         log: Log,
     ) -> Self {
         let wake = Arc::new(Notify::new());
+        let store: Arc<dyn CredentialStore> = Arc::new(OsCredentialStore::new(profile.clone()));
         Self {
             profile: profile.clone(),
             running,
@@ -1338,13 +1339,13 @@ impl Engine {
             client: None,
             gh: Cli::gh(),
             az: Cli::az(),
-            store: Arc::new(OsCredentialStore::new(profile.clone())),
+            store: store.clone(),
             clock: Arc::new(SystemClock),
             audit: AuditLog::new(profile.audit_path()),
             builtins: super::builtin::all(),
             actions: act::all(),
             log,
-            listener: Listener::new(wake.clone()),
+            listener: Listener::new(wake.clone(), store),
             wake,
             said: Vec::new(),
         }

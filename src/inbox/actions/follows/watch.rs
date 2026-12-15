@@ -159,9 +159,7 @@ pub async fn watch(
     let now = seconds(tools.clock);
     let follows = Follows::load(profile)?;
     let current: Vec<&Followed> = follows.following().collect();
-    let wakes = listener
-        .sync(profile, (tools.gh, tools.az, tools.store), &current, now)
-        .await;
+    let wakes = listener.sync(profile, tools.gh, &current).await;
     let ids: Vec<String> = current.iter().map(|follow| follow.id.clone()).collect();
     Follows::update(profile, |follows| {
         for follow in follows.follows.iter_mut().filter(|f| f.following()) {

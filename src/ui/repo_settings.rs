@@ -2,8 +2,9 @@
 //!
 //! - `GET /api/repo-accounts`: the owner's accounts per host (`hosts`), each with the
 //!   repositories mapped to it; each repository's one account and its tracker (`repos`); each
-//!   tracker with its repositories (`trackers`); and the profile's GitHub account (`default`),
-//!   the default for linking new repositories on its host. Changes nothing.
+//!   tracker with its repositories (`trackers`); the profile's GitHub account (`default`),
+//!   the default for linking new repositories on its host; and each repository's GitHub event
+//!   subscription (`events`, #2522), listening or looking and why. Changes nothing.
 //! - `POST /api/repo-accounts/account` `{repo, account, token?}`: Change sets the repository's
 //!   account (`{"kind": "gh-auth", "user": "..."}`, `{"kind": "github-token"}` with `token`, and
 //!   on Azure DevOps `az-login` or `azure-token`) once it reaches the repository again, as
@@ -33,7 +34,10 @@ pub(super) async fn repo_accounts(State(s): State<AppState>) -> Result<Json<Valu
     };
     let settings = crate::repo_settings::read(&profile, &gh, az.as_deref())
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    Ok(Json(json!(settings)))
+    let events = super::settings::github_events_shown(&profile, crate::github_events::hub())?;
+    let mut shown = json!(settings);
+    shown["events"] = json!(events);
+    Ok(Json(shown))
 }
 
 #[derive(Deserialize)]

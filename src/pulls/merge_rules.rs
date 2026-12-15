@@ -8,6 +8,10 @@
 //! needed (see [`super::approvals`]), a required check that is pending or never started, and
 //! signed commits, linear history, required deployments or a merge queue.
 //!
+//! The boss, before it merges a plan pull request, waits for what the rules still need, and
+//! reads them again when its repository's GitHub events say they changed ([`RulesWait`],
+//! #2522).
+//!
 //! Doctor's and Connect's report of the rules (`RulesSeen`, see [`crate::repo_fit`]) and the
 //! approval policy read the rulesets and the protection the same way, through
 //! [`read_branch`].
@@ -27,6 +31,10 @@ use serde_json::{Value, json};
 use super::approvals::{Hub, Policy, add_protection, add_rules, branch_path, said};
 use crate::protocol::{MergeRule, RuleLink};
 use crate::repo_fit::{CheckSource, RequiredCheck};
+
+mod wait;
+
+pub use wait::{RULE_EVENTS, RulesWait};
 
 /// How long a repository's rules are kept before a step reads them again.
 pub const RULES_KEPT: Duration = Duration::from_secs(5 * 60);
@@ -379,6 +387,24 @@ impl RulesCache {
         }
         kept.insert(key, (Instant::now(), rules.clone()));
         rules
+    }
+
+    /// Lets the rules kept for `branch` of `slug` go stale, as they changed: [`Self::get`]
+    /// no longer gives them, but [`Self::keep`] still goes by them when a new reading reads
+    /// less.
+    pub fn stale(&self, slug: &str, branch: &str) {
+        let mut kept = self.0.lock().unwrap();
+        let key = Self::key(slug, branch);
+        match Instant::now().checked_sub(RULES_KEPT) {
+            Some(stale) => {
+                if let Some((at, _)) = kept.get_mut(&key) {
+                    *at = (*at).min(stale);
+                }
+            }
+            None => {
+                kept.remove(&key);
+            }
+        }
     }
 }
 
@@ -994,6 +1020,30 @@ mod tests {
         changed.rules.protection_error = Some("Must have admin rights (HTTP 403)".to_owned());
         assert_eq!(cache.keep("acme/app", "main", changed.clone()), changed);
         assert_eq!(cache.get("acme/app", "main"), Some(changed));
+    }
+
+    /// #2522: rules an event said changed are no longer given, so they are read again, but a
+    /// reading that reads less still doesn't replace them.
+    #[test]
+    fn rules_that_changed_are_read_again_and_a_partial_reading_still_keeps_them() {
+        let cache = RulesCache::default();
+        let full = MergeRules {
+            branch: "main".to_owned(),
+            rules: BranchRules {
+                merge_queue: true,
+                ..BranchRules::default()
+            },
+            ..MergeRules::default()
+        };
+        cache.keep("acme/app", "main", full.clone());
+        cache.keep("acme/app", "next", full.clone());
+        cache.stale("Acme/App", "main");
+        assert_eq!(cache.get("acme/app", "main"), None);
+        assert_eq!(cache.get("acme/app", "next"), Some(full.clone()));
+
+        let mut failed = full.clone();
+        failed.rules.rules_error = Some("HTTP 502".to_owned());
+        assert_eq!(cache.keep("acme/app", "main", failed), full);
     }
 
     #[test]

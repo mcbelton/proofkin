@@ -1107,7 +1107,7 @@ pub(crate) async fn run_plan_reporting(
                 step,
                 &agent.peers(),
                 &recipients,
-                ctx.issue_texts.get(&step.id).map_or(&[], Vec::as_slice),
+                &ctx.issue_texts.get(&step.id),
             ),
         };
         let squads = live.now();
@@ -1792,11 +1792,7 @@ pub(crate) async fn run_plan_reporting(
                     .collect();
                 // The issues it works on and names, as their tracker has them (people wrote
                 // them).
-                let mut issue = ctx
-                    .issue_texts
-                    .get(&step.id)
-                    .map(|texts| issue_section(step, texts))
-                    .unwrap_or_default();
+                let mut issue = issue_section(step, &ctx.issue_texts.get(&step.id));
                 // A later step makes the Microsoft 365 changes it proposes: it says how.
                 if plan
                     .steps
@@ -1858,9 +1854,7 @@ pub(crate) async fn run_plan_reporting(
                                                 step,
                                                 &agent.peers(),
                                                 &recipients,
-                                                ctx.issue_texts
-                                                    .get(&step.id)
-                                                    .map_or(&[], Vec::as_slice),
+                                                &ctx.issue_texts.get(&step.id),
                                             ),
                                         };
                                         super::managed::sign_off_refusal(
@@ -2546,10 +2540,8 @@ pub(crate) async fn run_plan_reporting(
                     task.context_window = step.context_window.clone();
                     task.title = Some(crate::llm::title_of(step.own_text()));
                     // A step working on an issue commits with the issue's title.
-                    task.subject = ctx
-                        .issue_texts
-                        .get(&step.id)
-                        .and_then(|texts| texts.iter().find(|t| t.works_on))
+                    task.subject = (ctx.issue_texts.get(&step.id).iter())
+                        .find(|t| t.works_on)
                         .and_then(|t| crate::tracker::issue_title(&t.text))
                         .map(crate::llm::title_of);
                     task.issues = if step.pr {

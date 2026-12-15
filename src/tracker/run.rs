@@ -423,13 +423,17 @@ impl Run {
                 }
             }
         }
-        let texts = texts::step_texts(&tracker, plan, &steps, &mut problems).await;
+        let (plan_issues, comments) =
+            texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
+        let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
         let mut run = Run {
             issue: StepIssue::from(&run_issue),
             previous: run_issue.status.clone(),
             own_issue: made_by_a_run(&run_issue),
             continues,
             texts,
+            plan_issues,
+            comments,
             steps: steps
                 .iter()
                 .map(|(id, i)| (id.clone(), StepIssue::from(i)))
@@ -1543,7 +1547,7 @@ mod tests {
                     .contains("acme/docs/issues/10")
             );
             assert!(
-                tracking.texts["docs"][0]
+                tracking.texts.get("docs")[0]
                     .text
                     .starts_with("acme/docs#10 Document the API")
             );
@@ -1926,7 +1930,8 @@ mod tests {
         assert_eq!(tracking.refs.get("docs"), ["acme/app#12"]);
         // The step that names #12 gets its title and body, its secrets redacted and
         // Proofkin's own marker left out; the others get no issue text.
-        let text = &tracking.texts["docs"][0].text;
+        let docs = tracking.texts.get("docs");
+        let text = &docs[0].text;
         assert!(
             text.starts_with("acme/app#12 Document the API\n\nEvery endpoint, with an example."),
             "{text}"
@@ -1936,7 +1941,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("proofkin:step"), "{text}");
-        assert!(!tracking.texts.contains_key("api"));
+        assert!(tracking.texts.get("api").is_empty());
         assert_eq!(fake.status(10).as_deref(), Some("🏗 In progress"));
 
         tracking.update(

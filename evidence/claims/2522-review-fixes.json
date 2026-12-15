@@ -1,0 +1,70 @@
+{
+  "claims": [
+    {
+      "id": "GITHUB-EVENTS-NUMBERED-WAKES-2522",
+      "area": "github events",
+      "claim": "An event that names its pull requests by number wakes only the subscriptions about those pull requests, even when another pull request shares its head or branch; an event that names none wakes those about its head or branch.",
+      "tests": [
+        "lib::github_events::a_numbered_event_wakes_only_its_pull_requests_even_on_a_shared_head"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-FORWARD-403-2522",
+      "area": "github events",
+      "claim": "When gh's webhook extension answers that the account doesn't have access to the feature (its 403), the repository looks and says the account may not manage its webhooks.",
+      "tests": [
+        "lib::github_events::forward::gh_webhook_s_403_says_the_account_may_not_manage_webhooks"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-FORWARD-RESTART-2522",
+      "area": "github events",
+      "claim": "A repository's forward started again soon after its last hold let go waits for the one that stopped to end before it runs gh, as GitHub lets a repository have only one forward.",
+      "tests": [
+        "lib::github_events::forward::a_forward_started_again_waits_for_the_one_that_stopped_to_end"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-SHOWN-RETRY-2522",
+      "area": "github events",
+      "claim": "Subscriptions the agent's process couldn't write for doctor are written again the next time, even when they haven't changed since.",
+      "tests": [
+        "lib::github_events::shown::subscriptions_that_couldnt_be_kept_are_kept_next_time"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-TRACKER-REFRESH-2522",
+      "area": "github events",
+      "claim": "The tracker's items read only what changed for each of many issue events heard one after another, as each refresh lets go of the events it heard; a board's items keep the cache's own interval while its repository's subscription is up, and a repository's issues without a board look every 5 to 10 minutes then.",
+      "tests": [
+        "lib::tracker::cache::many_issue_events_each_read_only_what_changed",
+        "lib::tracker::cache::a_board_keeps_its_interval_while_its_repository_listens"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-RULE-EVENTS-PULL-STEP-2522",
+      "area": "github events",
+      "claim": "A plan pull request step woken by a repository_ruleset or branch protection event of its repository reads its merge rules again at once, past the rules cache, which keeps a reading GitHub answered only in part; its first read, while the repository already listens, comes a poll later, not after the slower interval.",
+      "tests": [
+        "lib::pulls::merge_rules::rules_that_changed_are_read_again_and_a_partial_reading_still_keeps_them",
+        "agents::a_ci_completed_event_wakes_the_step_that_owns_the_pull_request_which_reads_it_at_once"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-INBOX-POLL-INTERVAL-2522",
+      "area": "github events",
+      "claim": "A GitHub event heard while GitHub's poll interval holds an account's look back has the Inbox look again once that interval ends, not only at its next timed look.",
+      "tests": [
+        "lib::inbox::sources::a_github_event_held_back_by_the_poll_interval_is_read_once_it_ends"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-TRACKER-COMMENTS-FIRST-READ-2522",
+      "area": "github events",
+      "claim": "A run's plan issues are subscribed to before their comments are first read, so a comment added during that read is read again once the run's tracking follows them.",
+      "tests": [
+        "lib::tracker::texts::a_comment_added_during_the_first_read_is_read_again"
+      ]
+    }
+  ]
+}

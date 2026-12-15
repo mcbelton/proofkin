@@ -150,6 +150,11 @@ pub(super) struct Fake {
     pub(super) full_unlinked: bool,
     /// The account GitHub answers as, `(id, login)` (none: alice, `U1`).
     pub(super) viewer: Option<(&'static str, &'static str)>,
+    /// How many times issues' comments were read.
+    pub(super) comment_reads: std::sync::atomic::AtomicUsize,
+    /// What the agent's hub publishes as issues' comments are next read, as a comment added
+    /// meanwhile.
+    pub(super) comment_during_read: Mutex<Option<crate::github_events::GithubEvent>>,
 }
 
 /// How GitHub fails a request that creates issues (see [`Fake::create_failures`]): it makes the
@@ -642,6 +647,10 @@ impl Api for Fake {
                     "pageInfo": { "hasPreviousPage": false, "startCursor": null }, "nodes": nodes } } } })
             }
             "IssueComments" => {
+                (self.comment_reads).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(event) = self.comment_during_read.lock().unwrap().take() {
+                    crate::github_events::hub().publish(&event);
+                }
                 let (_, login) = self.viewer.unwrap_or(("U1", "alice"));
                 let issues = self.issues.lock().unwrap();
                 let mut repo = serde_json::Map::new();

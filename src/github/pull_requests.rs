@@ -442,7 +442,11 @@ impl GithubCredentials {
     /// the check run of a job that needs them only as it starts (#2059). A cancelled check run
     /// that another run of its job on the head replaced counts for nothing, so a head GitHub
     /// calls `UNSTABLE` only for it is clean; one that none replaced fails the check, as a
-    /// failed one does (#1717).
+    /// failed one does (#1717). Once its checks passed, it waits for what the base branch's
+    /// rules still need (#2496), reading the rules again when the repository's rulesets,
+    /// branch protection or merge queue change, as its GitHub events say, after the
+    /// repository's event subscription connects or drops, and once the rules' look interval
+    /// passed (see [`merge_rules::RulesWait`], #2522).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_plan_merge(
         &self,
@@ -481,8 +485,12 @@ impl GithubCredentials {
         let mut extended = false;
         // The jobs of the repository's workflows that call another, read once (#1717).
         let mut calls = None;
-        // The base branch's rules, read once its checks passed (#2496).
+        // The base branch's rules, read once its checks passed (#2496), and the wait that
+        // says when to read them again: on a change to the repository's rules, as its GitHub
+        // events tell (#2522), after a reconnect, or once their look interval passed.
         let mut rules: Option<MergeRules> = None;
+        let mut rules_wait: Option<merge_rules::RulesWait> = None;
+        let mut reread = false;
         loop {
             let mut unmet = Vec::new();
             let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
@@ -578,13 +586,24 @@ impl GithubCredentials {
             if passed && missing.is_empty() {
                 // The boss merges only once the base branch's rules are met, though its
                 // account could bypass them (#2496): it waits for what they still need.
-                let read = match rules.take() {
+                let read = match rules.take().filter(|_| !reread) {
                     Some(read) => read,
                     None => {
                         let base = pr["baseRefName"]
                             .as_str()
                             .filter(|base| safe_branch(base))
                             .context("GitHub didn't report the pull request's base branch")?;
+                        // Subscribed before the read, so a change during it isn't missed.
+                        rules_wait
+                            .get_or_insert_with(|| {
+                                merge_rules::RulesWait::new(
+                                    crate::github_events::hub(),
+                                    &format!("{host}/{slug}"),
+                                    base,
+                                )
+                            })
+                            .reading();
+                        reread = false;
                         merge_rules::read(&api, slug, base).await
                     }
                 };
@@ -677,7 +696,11 @@ impl GithubCredentials {
             } else {
                 every.min(left)
             };
-            tokio::time::sleep(pause).await;
+            match rules_wait.as_mut() {
+                // A change to the rules wakes it to read them again (#2522).
+                Some(rules_wait) => reread |= rules_wait.wait(pause).await,
+                None => tokio::time::sleep(pause).await,
+            }
         }
     }
 

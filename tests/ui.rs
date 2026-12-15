@@ -21170,6 +21170,16 @@ fn the_merging_card_turns_taking_over_dependency_bot_pull_requests_on_per_reposi
     settings_cases("deps");
 }
 
+/// Issue #2522: GitHub and the tracker › GitHub events, after Repository trackers, shows each
+/// repository's GitHub event subscription as /api/repo-accounts gives it: Listening since when
+/// with the events heard, or Looking with why, gh's words and the command that installs gh's
+/// webhook extension where it is missing; no subscription now and an agent that doesn't report
+/// them each say so in the card (tests/settings.test.cjs events).
+#[test]
+fn settings_show_each_repositorys_github_event_subscription_or_why_it_looks() {
+    settings_cases("events");
+}
+
 /// Issue #2670: a setting's button while it saves (automatic resumes, Pause, the CI's checks
 /// menu) is aria-disabled, not disabled, keeps its focus, even in the button drawn again, says
 /// "Saving…" (the menu named so too), sends nothing on a second click, and is as it was once
