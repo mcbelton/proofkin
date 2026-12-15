@@ -992,6 +992,7 @@ async function confirmAsYou(send) {
       title: "Let another person's peer act as you?",
       body: `${sentences.join(". ")}. Its tasks act with your sign-ins, which that person's own account might not reach. Each use is audited with their account.`,
       confirm: "Let it act as me",
+      irreversible: true,
     });
     return ok ? send(true) : null;
   }

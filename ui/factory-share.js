@@ -452,6 +452,7 @@ async function importFactoryEntry(e, accept, button, error) {
       title: `Accept ${e.publisher}'s report for ${e.name} ${e.version}?`,
       body: `It becomes active without an evaluation on your accounts: its models, folders and grants were ${e.publisher}'s when it passed. This is kept in its history. What it asks for beyond read-only access still needs your sign-off.`,
       confirm: "Import and accept report",
+      irreversible: true,
       focusFallback: () => factoryCatalogControl(entry, "button"),
     });
     if (!ok) return;

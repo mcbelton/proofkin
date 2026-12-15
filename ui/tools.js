@@ -323,6 +323,7 @@ async function removePlugin(p) {
     body: `Its files and skills are deleted${offered.length ? `, and your folders stop offering its MCP servers (${offered.join(", ")})` : ""}. You can import it again later.`,
     confirm: "Remove plugin",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -519,6 +520,7 @@ async function removeServer(sh, s, path) {
     body: `Peers' tasks in ${sh.name} can no longer use it.${s.plugin ? ` The plugin ${s.plugin.plugin} stays imported, so you can offer it again.` : " To offer it again, add it again."}`,
     confirm: "Stop offering server",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {

@@ -263,6 +263,7 @@ async function signOutWorkiq() {
       + " The budgets and the audit file stay.",
     confirm: "Sign out of Work IQ",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -399,6 +400,7 @@ async function addAllToBoard(t, button) {
     title: `Put ${t.repo}'s issues on the board?`,
     body: "Every issue and pull request goes on it: open issues to do, open pull requests in review, closed and merged ones done. Statuses already set stay.",
     confirm: "Put issues on the board",
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -535,6 +537,7 @@ async function unlinkTracker(tasks) {
     body: `${next} ${made}`,
     confirm,
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {

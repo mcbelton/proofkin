@@ -932,6 +932,7 @@ async function ideaStart() {
         title: `Create ${made.visibility} ${made.slug}?`,
         body: `${made.summary} Then the flow starts there.`,
         confirm: "Create repository and start",
+        irreversible: true,
         focusFallback: () => $("#idea-new-submit"),
       });
       if (!ok) {

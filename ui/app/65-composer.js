@@ -754,6 +754,7 @@ async function removePeer(t) {
     body: "It is disconnected and can no longer connect or run tasks here. You can add it again with its ticket.",
     confirm: "Remove peer",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -812,6 +813,7 @@ async function revokeInvite(name, button) {
     body: "The join command will stop working. If the machine has already joined, it stays on the allowlist.",
     confirm: "Revoke invite",
     danger: true,
+    irreversible: true,
   });
   if (!ok) {
     if (!button.isConnected && focusLost()) $("#invite-open").focus();

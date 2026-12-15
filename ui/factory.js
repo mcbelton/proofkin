@@ -1311,6 +1311,7 @@ function factoryRollbackForm(agent, earlier) {
       body: `Its deployments take release ${to.value} within seconds (those running here start again), and plans use it as agent=${agent.name}. Release ${active} stays, for audit and to go back to.`,
       confirm: `Roll ${agent.name} ${way()}`,
       danger: true,
+      irreversible: true,
     });
     if (!ok) return;
     if (buttonBusy(go)) return;

@@ -534,6 +534,7 @@ async function removeSquad(name) {
     body: "Plans that name it will no longer run. Its members stay on the allowlist.",
     confirm: "Remove squad",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -638,6 +639,7 @@ async function removeProject(name) {
     body: "Plans that name it will no longer check out. Its repositories and their folders stay as they are.",
     confirm: "Remove project",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {

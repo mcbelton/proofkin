@@ -158,6 +158,7 @@ async function removeMonitor(name) {
     body: "This agent stops running its check, and closes its open incidents. Its history stays in the incident log and ops reports.",
     confirm: "Remove monitor",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {

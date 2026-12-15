@@ -910,6 +910,7 @@ async function standinRemoveNever(subject) {
     body: "Questions on it may then get an answer from a topic. You can add it again.",
     confirm: "Remove subject",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   $("#standin-never-list-error").textContent = "";

@@ -243,6 +243,7 @@ async function removeUiHost(host) {
     body: "The web UI stops answering at this host name, so tabs opened through it stop working. It still answers on this computer, and its other hosts stay.",
     confirm: "Remove host",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   removingUiHost = host;

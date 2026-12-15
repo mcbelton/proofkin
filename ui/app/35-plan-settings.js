@@ -1243,6 +1243,7 @@ function peerReviewsConfirmation(people, commentOnly) {
     title: one ? `Approve automatically for @${people[0].login}'s agent?` : "Approve automatically for other people's agents?",
     body: `${whose}. ${effect}`,
     confirm: `Approve ${one ? "its" : "their"} pull requests automatically`,
+    irreversible: true,
     focusFallback: () => $("#peer-reviews-save"),
   };
 }
@@ -1378,6 +1379,7 @@ async function stopPeerReviews(offer) {
     body: `${offer.requesters.join(", ")} can no longer ask this agent to review ${offer.repo}'s pull requests. Reviews it already posted stay on GitHub.`,
     confirm: "Stop reviewing pull requests",
     danger: true,
+    irreversible: true,
     focusFallback: () => $("#peer-reviews-repo"),
   });
   if (!yes) return;

@@ -144,7 +144,7 @@ async function openAddCi(name, button) {
     return;
   }
   const ok = await confirmDialog({
-    title: `Add CI to ${name}?`, body: res.summary, confirm: "Open pull request", focusFallback: () => button,
+    title: `Add CI to ${name}?`, body: res.summary, confirm: "Open pull request", irreversible: true, focusFallback: () => button,
   });
   if (!ok) return;
   busy("Opening…");
@@ -470,6 +470,7 @@ async function unlinkRepo(r) {
     body: `Peers can no longer use the folder ${r.name}. The clone and its branches stay on this machine.`,
     confirm: "Stop sharing repository",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -554,6 +555,7 @@ async function submitRepoNew(e) {
         title: `Create ${plan.visibility} ${plan.slug}?`,
         body: `${plan.summary} Its first commit: ${plan.files.join(", ")}.`,
         confirm: "Create repository",
+        irreversible: true,
         focusFallback: () => $("#repo-new-submit"),
       });
       if (!ok) {

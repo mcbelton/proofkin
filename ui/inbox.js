@@ -920,6 +920,7 @@ async function inboxStopFollow(f, view = "panel") {
     body: "It looks no more, and the request stays as it is. Its handler still runs on the request's next triage, which may follow it again.",
     confirm: "Stop following request",
     danger: true,
+    irreversible: true,
     focusFallback: () => document.querySelector(`${root} [data-inbox-focus="${key}-stop"]`) ?? $(view === "panel" ? "#inbox-h" : "#inbox-actions-h"),
   });
   if (!ok) return;
@@ -2824,6 +2825,7 @@ async function inboxAssignedStop(f) {
     body: "It looks no more, and reports nothing more on the issue or work item. Its plan runs on.",
     confirm: "Stop follow-through",
     danger: true,
+    irreversible: true,
     focusFallback: () => document.querySelector(`#inbox-assigned [data-assigned-focus="${f.id}-stop"]`) ?? $("#inbox-assigned-h"),
   });
   if (!ok) return;
