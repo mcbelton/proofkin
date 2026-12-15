@@ -150,7 +150,8 @@ section is the source.
   per-repository opt-in ([approvals](inbox.md#approvals)). In a place, the stand-in's
   Practice decides as it would live and posts nothing
   ([practicing in a place before going live](stand-in.md#practicing-in-a-place-before-going-live)).
-- **The Rule of Two** ([#2709](https://github.com/mcbelton/proofkin/issues/2709)). An action
+- **The Rule of Two** ([#2668](https://github.com/mcbelton/proofkin/issues/2668),
+  [#2709](https://github.com/mcbelton/proofkin/issues/2709)). An action
   may run alone only if its handler has at most two of three legs: it reads untrusted text, it
   reads private data, it posts or changes state. With all three, `auto` acts as `ask`
   ([the Rule of Two](inbox.md#the-rule-of-two)). The stand-in's live replies come under the
