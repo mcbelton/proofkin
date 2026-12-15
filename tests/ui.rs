@@ -8652,10 +8652,110 @@ fn plan_draft_with_no_questions_works_as_before() {
 /// Issue #2459: the plan editor's Run plan starts the plan with the message box in Chat (new),
 /// as it is after a page reload, or in Run task: it puts the box in Plan, then sends the plan.
 /// A plan it can't run now (none, or the box still sending) keeps the editor open, saying why,
-/// and sends nothing.
+/// and sends nothing. Issue #2671: while it starts, Run plan is disabled and says so; started,
+/// the editor's page closes and Tasks shows the plan's card.
 #[test]
 fn run_plan_in_the_plan_editor_starts_the_plan_when_the_composer_is_in_chat_mode() {
     plan_draft_questions_case("run");
+}
+
+/// Runs one section of the cases for the plan editor's page (tests/plan_editor_page.test.cjs,
+/// #2671) in node.
+fn plan_editor_page_case(section: &str) {
+    plan_editor_case("tests/plan_editor_page.test.cjs", section);
+}
+
+/// Runs one section of the cases for the plan editor's keeping of unsaved work
+/// (tests/plan_keep.test.cjs, #2671) in node.
+fn plan_keep_case(section: &str) {
+    plan_editor_case("tests/plan_keep.test.cjs", section);
+}
+
+/// Runs one section of the node test file `file` (relative to the crate), each case of which
+/// names its section; the page is from ui/index.html, with app.js's own functions
+/// (tests/app-loader.cjs).
+fn plan_editor_case(file: &str, section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan editor's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+/// Issue #2671: the plan editor's page has an address for each of its views
+/// (#plan/edit/builder, text, describe and graph), and #plan/edit alone opens it on the view
+/// used last; the Tasks pane's find and filters leave its addresses alone.
+#[test]
+fn the_plan_editor_page_has_an_address_for_each_view() {
+    plan_editor_page_case("routes");
+}
+
+/// Issue #2671: Open editor, Draft with a model… and the page's address alone (a link, a
+/// bookmark, a reload) open the plan editor as a page in place of the conversation, on its own
+/// address after the main page's in the history, saying what it edits, its heading focused, with
+/// the controls it had as a dialog.
+#[test]
+fn every_way_into_the_plan_editor_opens_its_page_with_the_heading_focused() {
+    plan_editor_page_case("ways");
+}
+
+/// Issue #2671: each view chosen on the plan editor's page gets an entry in the history; the
+/// browser's Back and Forward go through them, Back from the first view leaves the page with the
+/// edited plan back in the message box and the focus on what opened it, and the page's Back
+/// leaves at once from any view. Another page's address closes it.
+#[test]
+fn back_and_forward_go_through_the_plan_editors_views_and_leave_its_page() {
+    plan_editor_page_case("history");
+}
+
+/// Issue #2671: Run plan on the plan editor's page leaves it as its Back does and shows Tasks,
+/// expanded (its tab on a phone), with the started plan's card revealed once its steps come; a
+/// plan that doesn't start keeps the page open, saying so, its Run plan focused.
+#[test]
+fn run_plan_on_the_editor_page_returns_to_tasks_with_the_plans_card_shown() {
+    plan_editor_page_case("run");
+}
+
+/// Issue #2671: the plan editor keeps its plan, the view it is edited in and Describe's fields
+/// in the browser's storage as they change, never in the address: after a reload the editor
+/// opens on them again, as a dialog and as the routed page at #plan/edit, still unsaved.
+#[test]
+fn the_plan_editor_keeps_its_plan_view_and_describe_fields_through_a_reload() {
+    plan_keep_case("reload");
+}
+
+/// Issue #2671: a second tab opens the plan editor on the unsaved plan; an open tab takes up
+/// what another tab changes rather than writing its older copy over it, and the tabs stop
+/// writing once they agree; opening another plan while one is unsaved asks Replace your unsaved
+/// plan? first, and either answer is followed by every open tab.
+#[test]
+fn the_plan_editors_tabs_share_its_unsaved_plan_and_ask_before_replacing_it() {
+    plan_keep_case("tabs");
+}
+
+/// Issue #2671: the plan editor's footer says when it has unsaved changes, and the browser's
+/// question before the tab closes or reloads (beforeunload) is set only then; Run plan and
+/// Schedule… forget the kept plan once it has started or been scheduled, and a run that fails
+/// keeps it.
+#[test]
+fn the_plan_editor_says_when_its_plan_is_unsaved_until_it_runs_or_is_scheduled() {
+    plan_keep_case("unsaved");
+}
+
+/// Issues #2671 and #2565: leaving the plan editor with unsaved changes, by Done or Escape, or
+/// as the routed page by the browser's Back or another route, asks Discard your changes to the
+/// plan? first: Keep editing stays (back at the editor's address), Discard puts the plan back
+/// as it opened and forgets it. Leaving with nothing unsaved asks nothing.
+#[test]
+fn leaving_the_plan_editor_with_unsaved_changes_asks_before_discarding_them() {
+    plan_keep_case("discard");
 }
 
 /// Issue #1049: the switch (in Settings, Shared folders and checks) for where the checks a
@@ -16613,7 +16713,7 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(page.contains(r#"<meta name="theme-color""#));
     for id in [
         "confirm-dialog",
-        "plan-editor",
+        "plan-editor-page",
         "tools-dialog",
         "when-repeat",
         "when-preview",

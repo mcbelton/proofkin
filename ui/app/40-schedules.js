@@ -300,6 +300,8 @@ async function submitSchedule(e) {
       });
     }
     renderSchedules(res.schedules);
+    // Scheduled, the plan editor no longer keeps the plan as unsaved.
+    if (!editing) planDraftDone($("#composer-input").value);
     const saved = res.schedules.find((s) => s.name === (editing?.name ?? name));
     $("#schedule-dialog").close();
     toast(`${editing ? "Saved" : "Scheduled"} '${saved?.name ?? name}'${saved?.next_unix ? `; next run ${when(saved.next_unix)}` : ""}`);

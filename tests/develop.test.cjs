@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { Element, Node, document, $, fire, mount, newEvent } = require("./fake-page.cjs");
 const { app, loadApp, statement, take } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
@@ -24,6 +24,10 @@ let routes = {};
 let gate = Promise.resolve();
 const sandbox = {
   document, Node, HTMLElement: Element,
+  // The page's Event, as the plan editor's page closes with one.
+  Event: function Event(type) {
+    return newEvent(type);
+  },
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
@@ -73,9 +77,9 @@ Object.assign(sandbox, {
   providerLabel: (p) => ({ copilot: "Copilot", claude: "Claude", codex: "Codex" })[p] ?? p,
   planSuggestions: () => ({ on: (...args) => sandbox.suggested.push(args) }),
   chatRefs: () => ({ issues: "acme/api" }),
-  openPlanEditor: () => {
+  openPlanEditor: (view, how) => {
     $("#plan-editor-text").value = $("#composer-input").value;
-    $("#plan-editor").showModal();
+    sandbox.planEditorShow(view ?? "builder", how);
   },
   renderPlanExplain() {},
   showStep: (id) => shownSteps.push(id),
@@ -99,10 +103,11 @@ mount(index, "div", 'class="develop-view" id="develop-view"');
 mount(index, "label", 'for="develop-input"');
 mount(index, "textarea", 'id="develop-input"');
 mount(index, "section", 'id="develop-after"');
-const editor = new Element("dialog");
-editor.id = "plan-editor";
-for (const [tag, id, text] of [["textarea", "plan-editor-text"], ["button", "plan-editor-run", "Run plan"],
-  ["button", "plan-editor-schedule", "Schedule…"]]) {
+const editor = new Element("section");
+editor.id = "plan-editor-page";
+editor.hidden = true;
+for (const [tag, id, text] of [["h1", "plan-editor-h"], ["p", "plan-editor-what"], ["textarea", "plan-editor-text"],
+  ["button", "plan-editor-run", "Run plan"], ["button", "plan-editor-schedule", "Schedule…"]]) {
   const node = new Element(tag);
   node.id = id;
   if (text) node.textContent = text;
@@ -113,7 +118,7 @@ mount(index, "div", 'class="plan-editor-develop" id="plan-editor-develop"');
 const composer = new Element("textarea");
 composer.id = "composer-input";
 document.body.append(composer);
-// app.js's own: however the editor closes, its text goes back to the composer (before
+// app.js's own: however the editor's page closes, its text goes back to the composer (before
 // ui/develop.js puts the composer's own text back, its listener being added later).
 editor.addEventListener("close", () => { composer.value = $("#plan-editor-text").value; });
 D.initDevelop();
@@ -685,14 +690,16 @@ async function planCases() {
   const edit = button(cards().at(-1), "Edit plan");
   edit.focus();
   await fire(edit, "click");
-  assert.ok(editor.open);
+  assert.ok(!editor.hidden);
+  assert.equal($("#plan-editor-h").textContent, "The lead's plan", "the page says what it edits");
   assert.equal($("#plan-editor-text").value, plan);
   assert.ok(!$("#plan-editor-develop").hidden);
   assert.equal($("#plan-editor-run").textContent, "Approve and run plan");
   assert.ok($("#plan-editor-schedule").hidden, "Schedule doesn't answer the lead");
 
-  // Closed without running: nothing is sent, the composer and the editor are as they were.
-  editor.close();
+  // Left without running: nothing is sent, the composer and the editor are as they were.
+  sandbox.planEditorLeave();
+  assert.ok(editor.hidden);
   assert.equal(composer.value, "my own draft");
   assert.equal($("#plan-editor-run").textContent, "Run plan");
   assert.ok(!$("#plan-editor-schedule").hidden && $("#plan-editor-develop").hidden);
@@ -706,7 +713,7 @@ async function planCases() {
   routes = { "POST /api/plans": () => ({ status: 400, body: { error: "the request was answered already" } }) };
   await D.developRunEdited();
   assert.equal($("#plan-editor-develop-error").textContent, "the request was answered already");
-  assert.ok(editor.open);
+  assert.ok(!editor.hidden);
   assert.equal($("#plan-editor-text").value, edited);
   assert.equal($("#plan-editor-run").textContent, "Approve and run plan");
   assert.ok(!$("#plan-editor-run").disabled);
@@ -724,7 +731,7 @@ async function planCases() {
   };
   sandbox.state.tasks = [{ id: 1, plan: 9, status: "done" }, { id: 2, plan: 9, status: "running" }];
   await D.developRunEdited();
-  assert.ok(!editor.open);
+  assert.ok(editor.hidden);
   assert.equal(composer.value, "my own draft", "the composer gets its own text back");
   assert.equal($("#plan-editor-run").textContent, "Run plan");
   assert.equal(toasts.at(-1), "Plan 9 started: 2 steps. The lead's request is approved.");

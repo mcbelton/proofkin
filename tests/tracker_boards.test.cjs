@@ -496,7 +496,7 @@ async function draftCases() {
   const sandbox = loadApp(page,
     ...["let tracker = null;", "let planDrafting", "let draftListState", "let draftTree"].map(statement),
     slice('$("#plan-describe").addEventListener("submit"', '$("#plan-draft-cancel")'),
-    slice('$("#plan-draft-issue").addEventListener("input"', '$("#plan-editor-close")'));
+    slice('$("#plan-draft-issue").addEventListener("input"', '$("#plan-editor-text").addEventListener("input"'));
   // The agent: each request as `METHOD path` with its body; `answer` answers it.
   const requests = [];
   let answer = (request) => assert.fail(`no request was expected: ${request.at}`);

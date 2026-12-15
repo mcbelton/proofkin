@@ -102,8 +102,10 @@ not from a standard; where a number is WCAG's, it says so.
   explainer keeps its height (`flex: none`; past its maximum it scrolls in itself): a
   box that scrolls in itself is the first a flex column shrinks, so a short window
   would otherwise squeeze it to a sliver.
-- Large editing (plans) gets a dedicated full-size editor dialog with the tools for
-  the job beside it, instead of a cramped text box.
+- Large editing (plans) gets a routed page of its own (`#plan/edit`), with its own
+  address, a header that says what it edits, a **Back** and the browser's Back and
+  Forward, and the tools for the job beside it, instead of a cramped text box or a
+  full-size dialog. See [Forms](#forms), "Pick the container by the work".
 - Dialogs are at most `100vw - 32px` wide and `100vh - 64px` tall; their body
   scrolls (`overscroll-behavior: contain`), their title and actions stay visible, pinned
   above and below it, even in a dialog with many fields (a handler's form, a repository's
@@ -758,9 +760,11 @@ risk is a queue that hides what matters or looks emptier than it is.
 - **Pick the container by the work.** Sections are the default; steps only when later
   questions depend on earlier answers; a page of its own, with its own address and way back,
   when the work needs its own navigation. Why: steps hide what comes next, and a dialog with
-  navigation of its own breaks the browser's Back. *Proposed:* the full-size plan editor as
-  a routed page instead of a dialog. The dedicated editor dialog described under
-  [Layout](#layout) stays the rule until the owner decides.
+  navigation of its own breaks the browser's Back. The full-size plan editor (Builder, Text,
+  Describe and Graph) is such work: it is a routed page, `#plan/edit`, not a dialog (see
+  [Layout](#layout)). Its address names the editor and its view, never the plan's text, and
+  the text, the view and Describe's fields survive a reload, Back and Forward and a second
+  tab. Leaving with unsaved changes asks first.
 - **Pre-fill from context and never ask twice** (WCAG 3.3.7): the repository of the plan
   you are in, "Same as your last plan". A reference to something deleted (a squad) shows as
   "unavailable", never silently replaced by another. Why: typing it again is where mistakes
@@ -788,9 +792,10 @@ risk is a queue that hides what matters or looks emptier than it is.
   principle 4), which loses nothing. A
   backdrop click closes a dialog with no changes only, and never throws away typing. What
   counts as a change is what the owner typed or chose, not what the page filled in. Why: an
-  Escape meant for a menu must not throw away a paragraph. *To
-  follow:* arm the browser's `beforeunload` question only while a form is changed, so a
-  reload or a closed tab doesn't lose it either.
+  Escape meant for a menu must not throw away a paragraph. The browser's `beforeunload`
+  question is armed only while a form is changed, so a reload or a closed tab doesn't lose
+  it either: the plan editor does so (`ui/app/47-plan-keep.js`), and keeps what it holds in
+  the browser besides. *To follow:* the other forms.
 - **The confirm dialog is an alert dialog, with a contract.** It is for the unrecoverable and
   for what leads to a merge; a recoverable action never opens it (see
   [Security-sensitive UX](#security-sensitive-ux)). `#confirm-dialog` has
@@ -1189,17 +1194,19 @@ inline **Restore** and **Undo**.
 ## Proposed rules
 
 The research behind [#2565](https://github.com/mcbelton/proofkin/issues/2565) disagrees with
-current design in three places. Each is written above as **proposed**, changes no behaviour,
-and leaves the rule it would replace in force until the owner decides:
+current design in two places the owner hasn't decided yet. Each is written above as
+**proposed**, changes no behaviour, and leaves the rule it would replace in force until the
+owner decides:
 
 | Proposed | Rule that stays for now |
 | --- | --- |
-| The full-size plan editor [as a page of its own](#forms) | [Layout](#layout): a dedicated full-size editor dialog |
 
 The owner adopted two proposals on 2026-12-14, and they are no longer here: a busy button
 `aria-disabled` with its focus kept, and an incomplete form's primary action left enabled
 (#2670, in [Buttons](#components), [Live data](#live-data) and [Forms](#forms)), and friction
 tiered by recoverability (#2672, Principle 3 and [Security-sensitive UX](#security-sensitive-ux)).
+The full-size plan editor as a routed page of its own (`#plan/edit`, in [Layout](#layout) and
+[Forms](#forms)) was adopted too, and is no longer here either.
 
 ## Theming
 

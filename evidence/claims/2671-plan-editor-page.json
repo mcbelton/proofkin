@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-EDITOR-PAGE",
+      "area": "web ui",
+      "claim": "The full-size plan editor is a page in place of the conversation, not a dialog. Each of its views has its own address (#plan/edit/builder, text, describe and graph; #plan/edit alone opens the view its unsaved work was kept on, else the one used last, and then names it), so a link, a bookmark or a reload opens it, with the main page under it in the history. Open editor, Draft with a model…, the lead's Edit plan and the address all open it, saying what it edits, its heading focused, with the controls it had as a dialog under the same ids. Each view chosen gets an entry in the history: the browser's Back and Forward go through them, and Back from the first view leaves the page; its own Back leaves at once from any view. Leaving puts the plan, as edited, back in the message box and the focus on what opened it. Run plan, in a footer that stays in view, is disabled and says Starting… while the plan starts; started, the page leaves as its Back does and Tasks shows, expanded (its tab on a phone), with the plan's card revealed once its steps come. A plan that doesn't start keeps the page open, saying so. The Tasks pane's find and filters leave the page's addresses alone.",
+      "tests": [
+        "ui::the_plan_editor_page_has_an_address_for_each_view",
+        "ui::every_way_into_the_plan_editor_opens_its_page_with_the_heading_focused",
+        "ui::back_and_forward_go_through_the_plan_editors_views_and_leave_its_page",
+        "ui::run_plan_on_the_editor_page_returns_to_tasks_with_the_plans_card_shown",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

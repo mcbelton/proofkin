@@ -22,6 +22,7 @@ import { boardItemsFlow } from "./board-items.mjs";
 import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
 import { PAGED, servePages } from "./pages.mjs";
 import { IDEA_SIZES, ideaLayout, openIdeaFilled } from "./idea.mjs";
+import { LONG_PLAN, PLAN_EDITOR_SIZES, PLAN_EDITOR_VIEWS, openPlanEditor, planEditorFooter } from "./plan-editor.mjs";
 import { handlerLayout, openHandlerChecked, openHandlerRefused } from "./inbox-handler.mjs";
 import { watchUntrusted } from "./untrusted.mjs";
 import { UNTRUSTED } from "../agent/seed.mjs";
@@ -816,6 +817,25 @@ export const SCREENS = [
       await openGraph(page, plans.oneRow);
     },
   },
+  {
+    // The plan editor, a page of its own (#2671, e2e/ux/plan-editor.mjs), opened by its address
+    // at a laptop's window and a phone's: its heading focused on arrival, and Run plan in its
+    // sticky footer, in view.
+    name: "Plan editor",
+    root: "#plan-editor-page",
+    sizes: PLAN_EDITOR_SIZES,
+    measure: planEditorFooter,
+    open: (page) => openPlanEditor(page),
+  },
+  // Each view by its own address, with a long plan: Run plan stays in view wherever the page
+  // scrolls.
+  ...PLAN_EDITOR_VIEWS.map(({ view, name }) => ({
+    name: `Plan editor: ${name}`,
+    root: "#plan-editor-page",
+    sizes: PLAN_EDITOR_SIZES,
+    measure: planEditorFooter,
+    open: (page) => openPlanEditor(page, { view, plan: LONG_PLAN }),
+  })),
   {
     name: "Board items",
     root: "#tracker-items-dialog",
