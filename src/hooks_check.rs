@@ -15,8 +15,8 @@
 //!   worktree, so a hook config or script the step changed never runs;
 //! - runs them on a copy: a repository of its own with that commit checked out and the step's
 //!   changes on it, staged, so they never change the step's work. They run as programs, never
-//!   through git as git hooks: pre-commit on the files the step changed, commit-msg on the
-//!   step's commit message;
+//!   through git as git hooks: pre-commit on the files the step changed (each passed as a file
+//!   name, never an option: see [`file_operand`]), commit-msg on the step's commit message;
 //! - first checks that what they need is installed, as [`crate::hook_setup`] checks it (pre-commit
 //!   and the hook environments its config needs, lefthook, Node for husky), and the scripts'
 //!   shell: checks have no network to fetch them. If anything is missing, it fails without
@@ -780,10 +780,7 @@ async fn prepare(
                     "--config".to_owned(),
                     arg_of(&config_file),
                 ];
-                for files in file_chunks(&changed) {
-                    let mut argv = head.clone();
-                    argv.push("--files".to_owned());
-                    argv.extend(files);
+                for argv in pre_commit_file_runs(&head, &changed) {
                     runs.push(HookRun {
                         label: format!("{label}, {PRE_COMMIT}"),
                         argv,
@@ -955,6 +952,32 @@ async fn prepare(
     .await?;
     link_node_modules(&top, &work);
     Ok(Prepared::Run { work, runs, notes })
+}
+
+/// Changed file `path`, relative to the copy, as an operand no program reads as an option: a
+/// name starting with `-` (say `--config=x.yaml`) gets `./` before it, so it names the same
+/// file but can't change which config pre-commit runs, or a hook's options.
+fn file_operand(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
+/// The pre-commit runs, `head` then `--files` and a list of the `changed` files, as operands
+/// (see [`file_operand`]), short enough for one command line.
+fn pre_commit_file_runs(head: &[String], changed: &[String]) -> Vec<Vec<String>> {
+    let operands: Vec<String> = changed.iter().map(|p| file_operand(p)).collect();
+    file_chunks(&operands)
+        .into_iter()
+        .map(|files| {
+            let mut argv = head.to_vec();
+            argv.push("--files".to_owned());
+            argv.extend(files);
+            argv
+        })
+        .collect()
 }
 
 /// `files` in lists short enough for one command line each, without the files a link is.
@@ -1544,6 +1567,39 @@ mod tests {
             result.output.contains("token=none other=given"),
             "{}",
             result.output
+        );
+    }
+
+    /// A changed file named like an option stays a file name in pre-commit's arguments: it
+    /// can't replace the base commit's config with one the step wrote, or add an option.
+    #[test]
+    fn an_option_like_changed_file_cannot_change_pre_commits_config() {
+        let head: Vec<String> = ["pre-commit", "run", "--config", "/scratch/base.yaml"]
+            .map(str::to_owned)
+            .to_vec();
+        let changed: Vec<String> = ["--config=evil.yaml", "--c=evil.yaml", "-v", "src/a.rs"]
+            .map(str::to_owned)
+            .to_vec();
+
+        let runs = pre_commit_file_runs(&head, &changed);
+
+        assert_eq!(runs.len(), 1);
+        let argv = &runs[0];
+        assert_eq!(&argv[..head.len()], &head[..]);
+        assert_eq!(
+            &argv[head.len()..],
+            [
+                "--files",
+                "./--config=evil.yaml",
+                "./--c=evil.yaml",
+                "./-v",
+                "src/a.rs"
+            ]
+        );
+        assert_eq!(
+            argv.iter().filter(|a| a.starts_with('-')).count(),
+            2,
+            "only --config and --files are options: {argv:?}"
         );
     }
 }
