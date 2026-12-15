@@ -1388,13 +1388,17 @@ async function answerCases() {
   assert.equal(textOf(at(B2, "submit")), "Send and save");
   assert.equal(textOf(at(B2, "to")),
     "Goes to Megan Bowen in a group chat with Megan Bowen, quoting their question, and to the topic payments-release as an FAQ entry.");
-  // A topic the stand-in no longer has (a page out of date).
+  // A topic the stand-in no longer has (a page out of date, its topics too: a redraw keeps the
+  // reply's topics as the page knows them).
+  const info = S.standinState.info;
+  S.standinState.info = { ...info, topics: [...info.topics, { name: "billing" }] };
   part(B2, "topic").append(S.el("option", { value: "billing", text: "billing" }));
   part(B2, "topic").value = "billing";
   const gone = await refusal("POST", path(B2), { text: answer, send: true, topic: "billing" }, "topic");
   await submit(`#standin-compose-${B2}`);
   shownAt(`standin-compose-${B2}-topic`, gone, replyTo(B2));
   assert.deepEqual(queued(), [C3, B2]);
+  S.standinState.info = info;
 
   // Send and save: busy while it sends, then the reply goes, the question leaves Waiting for
   // you, the log shows the answer, and the next question shows with focus on its Answer….
