@@ -685,8 +685,10 @@ function init() {
       $("#plan-editor-run").click();
     }
   });
-  // However the editor's page closes, the plan goes back to the composer.
+  // However the editor's page closes, the plan goes back to the composer, and its drafting
+  // session ends.
   $("#plan-editor-page").addEventListener("close", () => {
+    endPlanDraftSession();
     $("#composer-input").value = $("#plan-editor-text").value;
     if (!$("#composer-input").value.trim()) state.playbook = null;
     renderPlanExplain();

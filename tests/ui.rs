@@ -8633,11 +8633,24 @@ fn plan_draft_questions_case(section: &str) {
 /// answer, the first one focused. Draft plan sends the plan with what the owner answered (each
 /// with its question as the draft asked it) and any note, asking nothing before the plan
 /// changes, and the questions the redraft leaves open show again. What was answered stays
-/// through a refusal and while the editor closes and opens on the same plan; another plan, or
-/// none, drops them.
+/// through a refusal; another plan, or none, drops them. Every draft sends the session's earlier
+/// answers again (#2728).
 #[test]
 fn plan_draft_shows_the_drafts_questions_and_sends_the_answers_with_the_redraft() {
     plan_draft_questions_case("questions");
+}
+
+/// Issue #2728: Plan › Draft with a model… keeps every question and answer of one drafting
+/// session. After two rounds of questions, the second redraft carries every answer: those on
+/// show in `answers`, the earlier ones in `earlier_answers`, oldest first, which Describe shows
+/// folded under "Your earlier answers (N)", a question asked again once with its latest answer.
+/// Closing the plan editor ends the session: opened again, the next redraft carries no earlier
+/// answers, and no answer was ever written to the browser's storage or cookies. The problem for
+/// a `// decision:` line a redraft dropped, in the session or after the editor opens again,
+/// shows in the editor's check, before Run plan, until the plan has the line again.
+#[test]
+fn plan_draft_sends_every_answer_of_the_session_and_forgets_them_when_the_editor_closes() {
+    plan_draft_questions_case("session");
 }
 
 /// Issue #2277: a draft that asks nothing, or an agent that answers no questions list, leaves

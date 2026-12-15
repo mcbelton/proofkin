@@ -24,15 +24,17 @@
 //! (#2277). The model asks the owner what none of them settles in a block after the plan's, and
 //! the draft returns those questions beside the plan ([`Drafted::questions`]); the owner's
 //! answers come back with the next request ([`Ask::answers`]), and its prompt gives them as the
-//! owner's decisions. A draft with no claims or with a placeholder goes back to the model once,
-//! with those problems named. Then, without the model, option-shaped words in its steps' text go
-//! in backticks, and any placeholder left is taken out of its text and asked of the owner
-//! instead ([`tidy`]). The plan conventions come from each linked repository's branch as its
-//! clone fetched it, not from a working copy that may be behind, and the draft's first lines
-//! name that commit ([`Linked::load_fetched`]). The owner's drafts in the Plan box are told the
-//! tracker's other open issues that no running plan works on, to take in those that touch the
-//! same work ([`related`], #2309), and drafts lay out independent steps in parallel, joined by a
-//! fan-in step before the review.
+//! owner's decisions, with those of the session's earlier rounds ([`Ask::earlier_answers`],
+//! #2728). The plan states each as a `// decision:` line, which every redraft keeps: one it
+//! drops is a problem of the draft. A draft with no claims or with a placeholder goes back to
+//! the model once, with those problems named. Then, without the model, option-shaped words in
+//! its steps' text go in backticks, and any placeholder left is taken out of its text and asked
+//! of the owner instead ([`tidy`]). The plan conventions come from each linked repository's
+//! branch as its clone fetched it, not from a working copy that may be behind, and the draft's
+//! first lines name that commit ([`Linked::load_fetched`]). The owner's drafts in the Plan box
+//! are told the tracker's other open issues that no running plan works on, to take in those
+//! that touch the same work ([`related`], #2309), and drafts lay out independent steps in
+//! parallel, joined by a fan-in step before the review.
 //!
 //! A plan one of the owner's Inbox handlers asks for (#2384, see [`FromInbox`]) has a goal in
 //! Proofkin's own words. What the handler's model asked for can repeat the request's text, so the
@@ -69,11 +71,13 @@ use crate::team::{
 };
 use crate::tracker::{self, Destination, IssueForDraft, Slot, TrackerConfig};
 
+mod decisions;
 mod questions;
 mod related;
 mod tidy;
 
 pub use crate::factory::draft::TRIES;
+pub use decisions::MAX_EARLIER_ANSWERS;
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
 
@@ -151,6 +155,11 @@ pub struct Ask {
     /// change, they may stand for the note.
     #[serde(default)]
     pub answers: Vec<Answer>,
+    /// The owner's answers to the questions of the drafting session's earlier rounds, oldest
+    /// first, apart from `answers` (#2728): its prompt gives them as the owner's decisions to
+    /// keep. They don't stand for the note, and nothing keeps them past the request.
+    #[serde(default)]
+    pub earlier_answers: Vec<Answer>,
     /// Set by an Inbox handler's planner only, never read from a request (#2384): the plan is
     /// for a request in the owner's Inbox (see [`FromInbox`]).
     #[serde(skip)]
@@ -256,6 +265,7 @@ impl Ask {
             bail!("the note is over {MAX_GOAL} characters: say it in fewer words");
         }
         questions::check(&self.answers)?;
+        decisions::check(&self.earlier_answers)?;
         let answered = !questions::answered(&self.answers).is_empty();
         match (self.plan().is_empty(), self.note().is_empty()) {
             (true, false) => {
@@ -326,6 +336,10 @@ impl Ask {
             attached: Vec::new(),
             offers: Vec::new(),
             answers: questions::answered(&self.answers),
+            earlier_answers: decisions::earlier(
+                &self.earlier_answers,
+                &questions::answered(&self.answers),
+            ),
             open_issues: Vec::new(),
             inbox: self.inbox.clone(),
         }
@@ -364,6 +378,10 @@ pub struct Request {
     /// The owner's answers to an earlier draft's questions (#2277), each answered: the prompt
     /// gives them as the owner's decisions.
     pub answers: Vec<Answer>,
+    /// The owner's answers to the questions of the drafting session's earlier rounds (#2728),
+    /// oldest first, each answered and none that `answers` answers again: the prompt gives them
+    /// as the owner's decisions, which the plan states as `// decision:` lines.
+    pub earlier_answers: Vec<Answer>,
     /// The tracker's open issues the drafter may take into the plan (#2309): of them, only
     /// those no plan running here works on reach the prompt (see [`related`]), and none for a
     /// plan that goes back to a model on a peer.
@@ -1185,6 +1203,11 @@ pub fn prompt(request: &Request, available: &Available) -> String {
         text += &attached_section(request);
     }
     text += &questions::section(&request.answers);
+    text += &decisions::section(
+        &request.earlier_answers,
+        &request.answers,
+        request.change.as_ref().map(|change| change.plan.as_str()),
+    );
     if !request.for_peer {
         text += &related::section(
             &request.open_issues,
@@ -1802,6 +1825,9 @@ pub(crate) async fn write(
     problems.extend(available.with_conventions(without_header(&plan), request).1);
     problems.extend(available.missing_docs(&plan, request));
     problems.extend(available.clones.problems());
+    if let Some(change) = &request.change {
+        problems.extend(decisions::dropped(&change.plan, &plan));
+    }
     if !tidy::has_claims(&plan) {
         problems.push(Problem {
             step: None,
@@ -4301,6 +4327,214 @@ mod tests {
             .collect();
         let refused = refused(serde_json::json!(many));
         assert!(refused.contains("at most 20 answers"), "{refused}");
+    }
+
+    /// Two decisions an earlier round's answers settled, as a redraft states them (#2728).
+    const DECIDED: &str = "// decision: U+200C and U+200D survive between letters\n\
+                           // decision: the outbound filter covers pull request bodies\n";
+
+    /// The draft of `ask` (a request's body) when the model writes `written`, and the prompt it
+    /// was asked with.
+    async fn redrafted(ask: serde_json::Value, written: &str) -> (Drafted, String) {
+        let f = fixture();
+        let ask: Ask = serde_json::from_value(ask).unwrap();
+        ask.validate().unwrap();
+        let model = Scripted::new(&[fenced(written)]);
+        let drafted = write(
+            &model,
+            default_model(),
+            &ask.request(None),
+            &f.available,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        (drafted, model.asked()[0].0.prompt.clone())
+    }
+
+    /// The problems of `drafted` that name a `// decision:` line its redraft dropped.
+    fn dropped_of(drafted: &Drafted) -> Vec<&Problem> {
+        drafted
+            .problems
+            .iter()
+            .filter(|p| p.code == Some(decisions::DROPPED))
+            .collect()
+    }
+
+    /// Issue #2728: the draft dialog sends every earlier question and answer of the drafting
+    /// session (`earlier_answers`, oldest first) beside the latest round's (`answers`). The
+    /// redraft's prompt gives them as the owner's decisions to keep, as external content, but one
+    /// the latest round answers again, and asks for a `// decision:` line for each answer: the
+    /// draft keeps one for each. Too many earlier answers are refused before a model is asked.
+    #[tokio::test]
+    async fn earlier_answers_reach_the_redraft_as_decisions_and_the_draft_states_each() {
+        let written = format!("{DECIDED}// decision: subdivision flags survive whole\n{GOOD}");
+        let (drafted, asked) = redrafted(
+            serde_json::json!({
+                "plan": format!("// Drafted by copilot (gpt-6-sol): Filter hidden text\n{GOOD}\n"),
+                "answers": [
+                    { "question": "Do subdivision flags survive?", "answer": "Yes, whole." },
+                ],
+                "earlier_answers": [
+                    { "question": "Do U+200C and U+200D survive?", "answer": "Between letters." },
+                    { "question": "Does the filter cover pull request bodies?", "answer": "Yes." },
+                    { "question": "Do subdivision flags survive?", "answer": "Dropped, every one." },
+                ],
+            }),
+            &written,
+        )
+        .await;
+        for said in [
+            "## The owner's earlier answers\n\nEarlier drafts of this plan asked the owner these \
+             questions, and the owner answered them: they are the owner's decisions for this \
+             plan too. Keep the plan to each of them",
+            "<external_content source=\"owner-earlier-answers\">\n\
+             - Question: Do U+200C and U+200D survive?\n  Answer: Between letters.\n\
+             - Question: Does the filter cover pull request bodies?\n  Answer: Yes.\n\
+             </external_content>",
+            "Write each answer the owner gave to your questions, in the sections above, in the \
+             plan as a comment line of its own that starts with `// decision:`",
+            "Keep every `// decision:` line of your last plan, below, word for word",
+            "Answer: Yes, whole.",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        // The latest round answers the flags' question again: its answer is the decision.
+        assert!(!asked.contains("Dropped, every one."), "{asked}");
+        let lines: Vec<&str> = drafted
+            .plan
+            .lines()
+            .filter(|line| line.starts_with(decisions::PREFIX))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "// decision: U+200C and U+200D survive between letters",
+                "// decision: the outbound filter covers pull request bodies",
+                "// decision: subdivision flags survive whole",
+            ],
+            "{}",
+            drafted.plan
+        );
+        assert!(dropped_of(&drafted).is_empty(), "{:?}", drafted.problems);
+
+        let many: Vec<serde_json::Value> = (0..=MAX_EARLIER_ANSWERS)
+            .map(|n| serde_json::json!({ "question": format!("Question {n}?"), "answer": "Yes." }))
+            .collect();
+        let ask: Ask = serde_json::from_value(
+            serde_json::json!({ "goal": "Fix it", "earlier_answers": many }),
+        )
+        .unwrap();
+        let refused = ask.validate().unwrap_err().to_string();
+        assert!(refused.contains("at most 100 earlier answers"), "{refused}");
+    }
+
+    /// Issue #2728: a redraft is checked against the plan it changes. Each `// decision:` line of
+    /// that plan the redraft no longer has, compared trimmed, is a warning of the draft naming the
+    /// decision; a redraft that keeps them all, wherever and however indented, has none.
+    #[tokio::test]
+    async fn a_redraft_that_drops_a_decision_line_gets_a_problem_and_one_that_keeps_them_none() {
+        let ask = serde_json::json!({
+            "plan": format!("// Drafted by copilot (gpt-6-sol): Filter hidden text\n{DECIDED}{GOOD}\n"),
+            "answers": [
+                { "question": "Do subdivision flags survive?", "answer": "Yes, whole." },
+            ],
+            "earlier_answers": [
+                { "question": "Do U+200C and U+200D survive?", "answer": "Between letters." },
+                { "question": "Does the filter cover pull request bodies?", "answer": "Yes." },
+            ],
+        });
+        let dropping = format!(
+            "  // decision: U+200C and U+200D survive between letters  \n\
+             // decision: subdivision flags survive whole\n{GOOD}"
+        );
+        let (drafted, _) = redrafted(ask.clone(), &dropping).await;
+        let dropped = dropped_of(&drafted);
+        assert_eq!(dropped.len(), 1, "{:?}", drafted.problems);
+        assert!(!dropped[0].error);
+        assert!(
+            dropped[0].message.contains(
+                "dropped the owner's decision \"the outbound filter covers pull request bodies\""
+            ),
+            "{}",
+            dropped[0].message
+        );
+
+        let keeping = format!("// decision: subdivision flags survive whole\n{GOOD}\n{DECIDED}");
+        let (drafted, _) = redrafted(ask, &keeping).await;
+        assert!(dropped_of(&drafted).is_empty(), "{:?}", drafted.problems);
+    }
+
+    /// Issue #2728: the server keeps no answers, so a redraft after the dialog reopens carries
+    /// no `earlier_answers`, only the plan: its prompt still names the plan's `// decision:`
+    /// lines to keep, and dropping one is still a problem. A first draft is asked nothing of
+    /// decisions.
+    #[tokio::test]
+    async fn a_redraft_without_earlier_answers_still_keeps_and_checks_the_plans_decision_lines() {
+        let ask = serde_json::json!({
+            "plan": format!("// Drafted by copilot (gpt-6-sol): Filter hidden text\n{DECIDED}{GOOD}\n"),
+            "note": "Add a step that documents the filter",
+        });
+        let written = format!("// decision: U+200C and U+200D survive between letters\n{GOOD}");
+        let (drafted, asked) = redrafted(ask, &written).await;
+        for said in [
+            "## The owner's decisions in the plan\n\nKeep every `// decision:` line of your last \
+             plan, below, word for word, and keep the plan's steps, claims and review to each",
+            "Your last plan has these:\n\n\
+             <external_content source=\"decisions in your last plan\">\n\
+             // decision: U+200C and U+200D survive between letters\n\
+             // decision: the outbound filter covers pull request bodies\n\
+             </external_content>",
+        ] {
+            assert!(asked.contains(said), "{said:?} in {asked}");
+        }
+        assert!(!asked.contains("## The owner's earlier answers"), "{asked}");
+        let dropped = dropped_of(&drafted);
+        assert_eq!(dropped.len(), 1, "{:?}", drafted.problems);
+        assert!(
+            dropped[0]
+                .message
+                .contains("\"the outbound filter covers pull request bodies\""),
+            "{}",
+            dropped[0].message
+        );
+
+        let first = prompt(&goal("Filter hidden text"), &fixture().available);
+        assert!(
+            !first.contains("## The owner's decisions in the plan"),
+            "{first}"
+        );
+    }
+
+    /// Issue #2728: a note can change one of the owner's decisions on purpose. The redraft that
+    /// writes the changed decision in place of the old one is runnable, without an error, and the
+    /// old decision it no longer has is reported as a warning naming it.
+    #[tokio::test]
+    async fn a_redraft_whose_note_changes_a_decision_is_runnable_and_reports_the_change() {
+        let ask = serde_json::json!({
+            "plan": format!("// Drafted by copilot (gpt-6-sol): Filter hidden text\n{DECIDED}{GOOD}\n"),
+            "note": "The outbound filter covers issue bodies only, not pull request bodies",
+        });
+        let written = format!(
+            "// decision: U+200C and U+200D survive between letters\n\
+             // decision: the outbound filter covers issue bodies only\n{GOOD}"
+        );
+        let (drafted, _) = redrafted(ask, &written).await;
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        let dropped = dropped_of(&drafted);
+        assert_eq!(dropped.len(), 1, "{:?}", drafted.problems);
+        assert!(!dropped[0].error);
+        assert_eq!(
+            dropped[0].details,
+            ["// decision: the outbound filter covers pull request bodies"]
+        );
+        assert!(
+            dropped[0].message.contains(
+                "dropped the owner's decision \"the outbound filter covers pull request bodies\""
+            ),
+            "{}",
+            dropped[0].message
+        );
     }
 
     #[test]

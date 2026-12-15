@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-EARLIER-ANSWERS-2728",
+      "area": "plans",
+      "claim": "POST /api/plans/draft takes, beside answers (the latest round's), earlier_answers: every earlier question and answer of the drafting session, each {question, answer}, oldest first. The redraft's prompt gives the answered ones as the owner's decisions to keep, as external content, leaving out one whose question a later answer or the latest round answers again, and asks the drafter to state each answer in the plan as a line starting with // decision:, which the draft keeps. More than 100 earlier answers, or one without its question, are refused before anything is read or a model is asked. The server keeps no answers between requests.",
+      "tests": [
+        "lib::plan_draft::earlier_answers_reach_the_redraft_as_decisions_and_the_draft_states_each"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-DECISION-LINES-2728",
+      "area": "plans",
+      "claim": "Every redraft's prompt asks the drafter to keep the // decision: lines of the plan it changes, word for word, and names them, with or without answers in the request. The draft is checked against that plan: each of its // decision: lines, compared with surrounding whitespace trimmed, that the redraft no longer has is a warning of the draft's problems (code dropped_decision) naming the decision, so a draft whose note changed a decision on purpose can still run; a redraft that keeps them all has none. A first draft, without a plan, is asked nothing of decisions.",
+      "tests": [
+        "lib::plan_draft::a_redraft_that_drops_a_decision_line_gets_a_problem_and_one_that_keeps_them_none",
+        "lib::plan_draft::a_redraft_without_earlier_answers_still_keeps_and_checks_the_plans_decision_lines"
+      ]
+    }
+  ]
+}
